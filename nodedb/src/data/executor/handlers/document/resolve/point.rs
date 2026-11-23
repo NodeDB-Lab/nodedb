@@ -6,8 +6,10 @@
 //! reuse is what stops resolve and apply diverging on the admitted image.
 
 use nodedb_physical::physical_plan::{
-    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue,
+    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue, ValidTimeChange,
 };
+
+use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use nodedb_types::{RlsWriteCheck, Surrogate};
 
 use super::context::{
@@ -38,6 +40,8 @@ pub(super) struct ResolvePointUpdate<'a> {
     /// Declared `PRIMARY KEY` column of a schemaless collection, `None`
     /// otherwise — see `PointUpdateImage::declared_primary_key`.
     pub declared_primary_key: Option<&'a str>,
+    /// See `PointUpdateParams::valid_time`.
+    pub valid_time: ValidTimeChange,
 }
 
 /// Borrowed arguments for [`CoreLoop::resolve_point_delete`].
@@ -74,6 +78,7 @@ impl CoreLoop {
             rls_write_check,
             resolved_sum_targets,
             declared_primary_key,
+            valid_time,
         } = args;
         // An unbound key names no row: `{"affected": 0}`, as for a gone row.
         let Some(surrogate) = surrogate else {
@@ -120,6 +125,20 @@ impl CoreLoop {
         } else {
             0
         };
+        // The resolve decides the interval once, from the version it read,
+        // and every replica stores the decided interval.
+        let valid = self
+            .resolve_valid_time(
+                ValidTimeRow {
+                    database_id: ctx.database_id,
+                    tid,
+                    collection,
+                    key: &row_key,
+                },
+                ctx.bitemporal,
+                valid_time,
+            )
+            .map_err(ErrorCode::from)?;
         let image_params = PointUpdateImage {
             config_key: &config_key,
             current_bytes: &current_bytes,
@@ -127,6 +146,7 @@ impl CoreLoop {
             is_strict,
             bitemporal: ctx.bitemporal,
             sys_from,
+            valid,
             declared_primary_key,
         };
         let body = self.compute_point_update_body(image_params)?;
@@ -166,6 +186,7 @@ impl CoreLoop {
                     value,
                     precondition: Some(current_bytes),
                     resolved_sum_targets,
+                    valid_time: valid,
                 },
             )?],
             response_payload,

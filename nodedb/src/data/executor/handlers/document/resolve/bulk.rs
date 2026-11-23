@@ -12,7 +12,7 @@
 //! primary key so its row triggers fire.
 
 use nodedb_physical::physical_plan::{
-    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue,
+    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue, ValidTimeChange,
 };
 use nodedb_types::{RlsWriteCheck, SystemTimeScope};
 
@@ -47,6 +47,8 @@ pub(super) struct ResolveBulkUpdate<'a> {
     /// The scope the predicate matches rows at — see
     /// `DocumentOp::BulkUpdate::system_time`.
     pub system_time: &'a SystemTimeScope,
+    /// See `DocumentOp::BulkUpdate::valid_time`.
+    pub valid_time: ValidTimeChange,
 }
 
 /// Borrowed arguments for [`CoreLoop::resolve_bulk_delete`].
@@ -81,6 +83,7 @@ impl CoreLoop {
             resolved_sum_targets,
             declared_primary_key,
             system_time,
+            valid_time,
         } = args;
         let ctx = self.doc_resolve_ctx(task, tid, collection);
         let config_key = (
@@ -113,6 +116,7 @@ impl CoreLoop {
                 // bitemporal image takes the bitemporal tuple layout. The
                 // apply mints its own system time on write.
                 bitemporal_sys_from: ctx.bitemporal.then(|| self.bitemporal_ordinal()),
+                valid_time,
             })
             .map_err(ErrorCode::from)?;
 
@@ -125,6 +129,7 @@ impl CoreLoop {
                 old_doc: _,
                 doc,
                 updated_bytes: _,
+                valid,
             } = row;
             // Decided against the post-update image, exactly as
             // `execute_bulk_update` decides it — on the same JSON document.
@@ -143,6 +148,7 @@ impl CoreLoop {
                     value: doc_format::encode_to_msgpack(&doc),
                     precondition: Some(current_bytes),
                     resolved_sum_targets,
+                    valid_time: valid,
                 },
             )?);
             if returning.is_some() {

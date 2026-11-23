@@ -227,6 +227,7 @@ mod tests {
                 unique: crate::data::executor::enforcement::unique::UniqueJudge::Row,
                 wal_lsn: None,
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                valid_time: Default::default(),
             },
         )
         .unwrap();

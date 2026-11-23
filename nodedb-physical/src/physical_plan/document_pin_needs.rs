@@ -205,6 +205,7 @@ mod tests {
                 ResolvedSumTarget::new("ledgers", "l1", Surrogate::new(8)),
             ],
             deferred_sum_targets: deferred,
+            valid_time: Default::default(),
         }
     }
 
@@ -257,6 +258,7 @@ mod tests {
             value: vec![0x80],
             precondition: None,
             resolved_sum_targets: Vec::new(),
+            valid_time: Default::default(),
         };
         let op = DocumentOp::ResolvedWrite {
             mutations: vec![put("a", "1"), put("a", "2"), put("b", "3")],

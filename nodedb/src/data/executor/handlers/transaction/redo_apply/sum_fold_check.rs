@@ -289,6 +289,10 @@ impl CoreLoop {
     /// The image the install's `apply_point_put` builds for the folded target
     /// body `submitted`: its frozen body, with the guards it injects and the
     /// version stamp of a write that carries none.
+    ///
+    /// A balance move names no valid time, so the install keeps the target
+    /// row's interval. The image carries the row's committed interval, else
+    /// all time.
     pub(in crate::data::executor) fn folded_target_image(
         &self,
         config_key: &(DatabaseId, TenantId, String),
@@ -300,16 +304,27 @@ impl CoreLoop {
             .calvin_txn_ordinal
             .or(self.apply_scope.replicated_ordinal)
             .unwrap_or(i64::MAX);
-        let version = RowVersion {
-            sys_from,
-            valid_from_ms: i64::MIN,
-            valid_until_ms: i64::MAX,
-        };
         let bitemporal = self.install_is_bitemporal(
             config_key.0.as_u64(),
             config_key.1.as_u64(),
             &config_key.2,
         )?;
+        let committed = if bitemporal {
+            self.sparse.versioned_current_validity(
+                config_key.0.as_u64(),
+                config_key.1.as_u64(),
+                &config_key.2,
+                &StorageKey::for_surrogate(surrogate),
+            )?
+        } else {
+            None
+        };
+        let (valid_from_ms, valid_until_ms) = committed.unwrap_or((i64::MIN, i64::MAX));
+        let version = RowVersion {
+            sys_from,
+            valid_from_ms,
+            valid_until_ms,
+        };
         let body = self.build_stored_body(StoredBodyInput {
             config_key,
             surrogate,

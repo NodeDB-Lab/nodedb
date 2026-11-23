@@ -8,10 +8,11 @@
 //! after earlier rows were already durable. Projecting a row is pure: it
 //! reads the stored body and computes the new one, writing nothing.
 
-use nodedb_physical::physical_plan::UpdateValue;
+use nodedb_physical::physical_plan::{UpdateValue, ValidTimeBounds, ValidTimeChange};
 use nodedb_types::columnar::StrictSchema;
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use crate::data::executor::doc_format;
 use crate::data::executor::handlers::identity_guard::IdentitySnapshot;
 use crate::data::executor::handlers::transaction::redo_apply::{assigns, rewrite_keeps_field};
@@ -31,6 +32,9 @@ pub(in crate::data::executor) struct ProjectedUpdateRow {
     pub(in crate::data::executor) doc: serde_json::Value,
     /// The post-update image encoded in the collection's storage mode.
     pub(in crate::data::executor) updated_bytes: Vec<u8>,
+    /// The valid interval the new version takes: the row's current one,
+    /// changed by the bounds the SET clause names.
+    pub(in crate::data::executor) valid: ValidTimeBounds,
 }
 
 /// Inputs to [`CoreLoop::project_bulk_update_rows`].
@@ -50,6 +54,9 @@ pub(in crate::data::executor) struct ProjectUpdateRows<'a> {
     /// tuple carries it in its reserved slot. Any other body ignores it.
     /// `None` when the caller projects images it does not write.
     pub(in crate::data::executor) bitemporal_sys_from: Option<i64>,
+    /// The valid-time change of the SET clause, applied to each row's
+    /// current interval.
+    pub(in crate::data::executor) valid_time: ValidTimeChange,
 }
 
 /// What every row of one update projects under.
@@ -62,6 +69,7 @@ struct RowShape<'a> {
     strict_schema: Option<&'a StrictSchema>,
     declared_primary_key: Option<&'a str>,
     bitemporal_sys_from: Option<i64>,
+    valid_time: ValidTimeChange,
     /// Resolves the SRIDs assignment expressions meet.
     crs: &'a nodedb_crs::CrsContext<'a>,
 }
@@ -94,6 +102,7 @@ impl CoreLoop {
             strict_schema,
             declared_primary_key,
             bitemporal_sys_from,
+            valid_time,
         } = p;
         // Each post-image is a row body: it derives under the install
         // config's CRS set. A pinned write's is its proposer's.
@@ -106,6 +115,7 @@ impl CoreLoop {
             strict_schema,
             declared_primary_key,
             bitemporal_sys_from,
+            valid_time,
             crs: &crs,
         };
         let rows = match rows {
@@ -145,6 +155,7 @@ impl CoreLoop {
             strict_schema,
             declared_primary_key,
             bitemporal_sys_from,
+            valid_time,
             crs,
         } = shape;
         let config_key = (
@@ -239,8 +250,14 @@ impl CoreLoop {
         // dependency changed. A column the engine cannot recompute fails the
         // statement.
         if let Some(config) = install {
+            let assigned = super::super::write_body::assigned_names(updates);
+            crate::data::executor::strict_format::refuse_reserved_strict_field(
+                &config.storage_mode,
+                &config.name,
+                crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
+                std::iter::empty(),
+            )?;
             if !config.crdt_enabled && !config.type_guards.is_empty() {
-                let assigned = super::super::write_body::assigned_names(updates);
                 crate::data::executor::enforcement::typeguard::enforce_type_guards(
                     &config.type_guards,
                     &mut doc,
@@ -283,11 +300,24 @@ impl CoreLoop {
         }
         let encode_schema = rewrite.or(strict_schema);
 
+        // The new version keeps the row's current interval except for the
+        // bounds the SET clause names.
+        let valid = self.resolve_valid_time(
+            ValidTimeRow {
+                database_id,
+                tid,
+                collection,
+                key: &key,
+            },
+            self.install_is_bitemporal(database_id, tid, collection)?,
+            valid_time,
+        )?;
+
         // Re-encode — format depends on storage mode. An encode error
         // carries its own typed cause, such as a field the strict schema
         // does not declare.
-        // A bitemporal strict tuple stamps the version's system time, valid
-        // for all time, as the point update encodes it.
+        // A bitemporal strict tuple stamps the version's system time and
+        // valid interval, as the point update encodes it.
         let updated_bytes = match (encode_schema, bitemporal_sys_from) {
             (Some(schema), Some(sys_from)) if schema.bitemporal => {
                 let ndb_val: nodedb_types::Value = doc.clone().into();
@@ -295,8 +325,8 @@ impl CoreLoop {
                     &ndb_val,
                     schema,
                     sys_from,
-                    i64::MIN,
-                    i64::MAX,
+                    valid.from_ms,
+                    valid.until_ms,
                     collection,
                 )?
             }
@@ -315,6 +345,7 @@ impl CoreLoop {
             old_doc,
             doc,
             updated_bytes,
+            valid,
         })
     }
 }

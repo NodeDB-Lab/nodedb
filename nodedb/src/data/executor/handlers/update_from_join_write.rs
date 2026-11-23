@@ -676,6 +676,7 @@ mod tests {
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         assert_eq!(
             inserted.status,

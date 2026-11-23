@@ -12,7 +12,9 @@
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::wal_replication::types::{BalanceDeltaFields, ReplicatedSumTarget};
 use crate::types::DatabaseId;
-use nodedb_physical::physical_plan::{DocumentOp, ResolvedSumTarget, ReturningSpec, UpdateValue};
+use nodedb_physical::physical_plan::{
+    DocumentOp, ResolvedSumTarget, ReturningSpec, UpdateValue, ValidTimeBounds, ValidTimeChange,
+};
 use nodedb_types::QualifiedCollection;
 
 /// A decoded RETURNING projection spec plus the read filters gating it.
@@ -84,6 +86,8 @@ pub(super) struct SumDecisions<'a> {
 pub(super) struct PointInsertOptions<'a> {
     pub sums: SumDecisions<'a>,
     pub fields: PutFields<'a>,
+    /// The valid interval the inserted version takes.
+    pub valid_time: ValidTimeBounds,
 }
 
 pub(super) fn point_insert(
@@ -95,7 +99,11 @@ pub(super) fn point_insert(
     surrogate: u32,
     options: PointInsertOptions<'_>,
 ) -> crate::Result<PhysicalPlan> {
-    let PointInsertOptions { sums, fields } = options;
+    let PointInsertOptions {
+        sums,
+        fields,
+        valid_time,
+    } = options;
     let SumDecisions {
         resolved: resolved_sum_targets,
         deferred: deferred_sum_targets,
@@ -113,6 +121,8 @@ pub(super) fn point_insert(
         // Read off the record — see this module's doc.
         resolved_sum_targets: plan_targets(resolved_sum_targets),
         deferred_sum_targets: deferred_sum_targets.to_vec(),
+        // Read off the record, so every replica stores the same interval.
+        valid_time,
     }))
 }
 
@@ -148,6 +158,8 @@ pub(super) struct PointUpdateExtras<'a> {
     pub resolved_sum_targets: &'a [ReplicatedSumTarget],
     pub returning: ReturningFields<'a>,
     pub declared_primary_key: Option<String>,
+    /// The valid-time change of the SET clause.
+    pub valid_time: ValidTimeChange,
 }
 
 pub(super) fn point_update(
@@ -162,6 +174,7 @@ pub(super) fn point_update(
         resolved_sum_targets,
         returning,
         declared_primary_key,
+        valid_time,
     } = extras;
     let pk_bytes = document_id.as_bytes().to_vec();
     Ok(PhysicalPlan::Document(DocumentOp::PointUpdate {
@@ -180,6 +193,8 @@ pub(super) fn point_update(
         // Read off the record so this apply enforces NOT NULL on the
         // computed post-image, the same as the proposer's own apply.
         declared_primary_key,
+        // Read off the record — see `point_insert`.
+        valid_time,
     }))
 }
 
@@ -189,20 +204,36 @@ pub(super) fn point_update(
 pub(super) struct UpsertExtras<'a> {
     pub resolved_sum_targets: &'a [ReplicatedSumTarget],
     pub returning: ReturningFields<'a>,
+    /// See `DocumentOp::Upsert::on_conflict_valid_time`.
+    pub on_conflict_valid_time: ValidTimeChange,
+}
+
+/// The one row a replicated upsert carries: its key, body, surrogate and
+/// the valid interval it names.
+pub(super) struct UpsertRow<'a> {
+    pub document_id: &'a str,
+    pub value: &'a [u8],
+    pub surrogate: u32,
+    pub valid_time: Option<ValidTimeBounds>,
 }
 
 pub(super) fn doc_upsert(
     database_id: DatabaseId,
     collection: &str,
-    document_id: &str,
-    value: &[u8],
+    row: UpsertRow<'_>,
     on_conflict_updates: &[(String, UpdateValue)],
-    surrogate: u32,
     extras: UpsertExtras<'_>,
 ) -> crate::Result<PhysicalPlan> {
+    let UpsertRow {
+        document_id,
+        value,
+        surrogate,
+        valid_time,
+    } = row;
     let UpsertExtras {
         resolved_sum_targets,
         returning,
+        on_conflict_valid_time,
     } = extras;
     Ok(PhysicalPlan::Document(DocumentOp::Upsert {
         collection: QualifiedCollection::from_stored(database_id, collection.to_owned())?,
@@ -217,34 +248,44 @@ pub(super) fn doc_upsert(
         rls_filters: returning.rls_filters.to_vec(),
         // Read off the record — see this module's doc.
         resolved_sum_targets: plan_targets(resolved_sum_targets),
+        // Read off the record — see `point_insert`.
+        valid_time,
+        on_conflict_valid_time,
     }))
 }
 
-/// Reconstruct a `BatchUpsert` plan with each row's carried surrogate.
+/// Reconstruct a `BatchUpsert` plan with each row's carried surrogate and
+/// valid interval.
 pub(super) fn batch_upsert(
     database_id: DatabaseId,
     collection: &str,
-    documents: &[(String, Vec<u8>)],
-    surrogates: &[u32],
+    rows: BatchUpsertRows<'_>,
     on_conflict_updates: &[(String, UpdateValue)],
     extras: UpsertExtras<'_>,
 ) -> crate::Result<PhysicalPlan> {
+    let BatchUpsertRows {
+        documents,
+        surrogates,
+        valid_times,
+    } = rows;
     // `zip` stops at the shorter side, silently truncating rows with no
     // identity. Refuse here, where the record is visibly malformed.
-    if documents.len() != surrogates.len() {
+    if documents.len() != surrogates.len() || documents.len() != valid_times.len() {
         return Err(crate::Error::Serialization {
             format: "replicated_write".into(),
             detail: format!(
-                "batch upsert record for '{collection}' carries {} documents but {} \
-                 surrogates; every row must carry its own surrogate",
+                "batch upsert record for '{collection}' carries {} documents, {} \
+                 surrogates and {} valid times; every row must carry its own",
                 documents.len(),
                 surrogates.len(),
+                valid_times.len(),
             ),
         });
     }
     let UpsertExtras {
         resolved_sum_targets,
         returning,
+        on_conflict_valid_time,
     } = extras;
     Ok(PhysicalPlan::Document(DocumentOp::BatchUpsert {
         collection: QualifiedCollection::from_stored(database_id, collection.to_owned())?,
@@ -261,13 +302,26 @@ pub(super) fn batch_upsert(
         rls_filters: returning.rls_filters.to_vec(),
         // Read off the record — see this module's doc.
         resolved_sum_targets: plan_targets(resolved_sum_targets),
+        // Read off the record — see `point_insert`.
+        valid_times: valid_times.to_vec(),
+        on_conflict_valid_time,
     }))
 }
 
-/// The materialized-sum targets a replicated batch insert carries.
-pub(super) struct BatchSumTargets<'a> {
+/// The rows a replicated batch upsert carries, each with its surrogate and
+/// the valid interval it names.
+pub(super) struct BatchUpsertRows<'a> {
+    pub documents: &'a [(String, Vec<u8>)],
+    pub surrogates: &'a [u32],
+    pub valid_times: &'a [Option<ValidTimeBounds>],
+}
+
+/// The materialized-sum targets a replicated batch insert carries, with the
+/// valid interval of each of its rows.
+pub(super) struct BatchInsertExtras<'a> {
     pub resolved: &'a [ReplicatedSumTarget],
     pub deferred: &'a [String],
+    pub valid_times: &'a [ValidTimeBounds],
 }
 
 /// Reconstruct a `BatchInsert` plan with each row's carried surrogate
@@ -278,19 +332,25 @@ pub(super) fn batch_insert(
     documents: &[(String, Vec<u8>)],
     surrogates: &[u32],
     if_absent: bool,
-    sum_targets: BatchSumTargets<'_>,
+    extras: BatchInsertExtras<'_>,
     fields: PutFields<'_>,
 ) -> crate::Result<PhysicalPlan> {
+    let BatchInsertExtras {
+        resolved,
+        deferred,
+        valid_times,
+    } = extras;
     // `zip` stops at the shorter side, silently truncating rows with no identity.
     // Refuse here, where the discrepancy is still visibly a malformed record.
-    if documents.len() != surrogates.len() {
+    if documents.len() != surrogates.len() || documents.len() != valid_times.len() {
         return Err(crate::Error::Serialization {
             format: "replicated_write".into(),
             detail: format!(
-                "batch insert record for '{collection}' carries {} documents but {} \
-                 surrogates; every row must carry its own surrogate",
+                "batch insert record for '{collection}' carries {} documents, {} \
+                 surrogates and {} valid times; every row must carry its own",
                 documents.len(),
                 surrogates.len(),
+                valid_times.len(),
             ),
         });
     }
@@ -307,8 +367,10 @@ pub(super) fn batch_insert(
         rls_filters: fields.returning.rls_filters.to_vec(),
         rls_write_check: fields.rls_write_check.clone(),
         // Read off the record — see this module's doc.
-        resolved_sum_targets: plan_targets(sum_targets.resolved),
-        deferred_sum_targets: sum_targets.deferred.to_vec(),
+        resolved_sum_targets: plan_targets(resolved),
+        deferred_sum_targets: deferred.to_vec(),
+        // Read off the record — see `point_insert`.
+        valid_times: valid_times.to_vec(),
     }))
 }
 
@@ -318,6 +380,8 @@ pub(super) struct BulkDmlExtras<'a> {
     pub resolved_sum_targets: &'a [ReplicatedSumTarget],
     pub returning: ReturningFields<'a>,
     pub declared_primary_key: Option<String>,
+    /// The valid-time change of an update. Unchanged on the delete arm.
+    pub valid_time: ValidTimeChange,
 }
 
 /// Reconstruct the bulk plan in its plain (non-OLLP) form. `ollp_predicted_surrogates
@@ -335,6 +399,7 @@ pub(super) fn bulk_dml(
         resolved_sum_targets,
         returning,
         declared_primary_key,
+        valid_time,
     } = extras;
     // Matches are re-derived locally; target identity is read off the record.
     let resolved_sum_targets = plan_targets(resolved_sum_targets);
@@ -355,6 +420,8 @@ pub(super) fn bulk_dml(
             // Read off the record — see `point_update`.
             declared_primary_key,
             system_time: nodedb_types::SystemTimeScope::Current,
+            // Read off the record — see `point_insert`.
+            valid_time,
         }))
     } else {
         Ok(PhysicalPlan::Document(DocumentOp::BulkDelete {
@@ -411,60 +478,6 @@ pub(super) fn apply_balance_delta(
     }))
 }
 
-/// Reconstruct a resolved document write plan (`DocumentOp::ResolvedWrite`).
-/// Every mutation travels on the record, surrogate included.
-pub(super) fn resolved_write(
-    database_id: DatabaseId,
-    mutations: &[super::super::types::DocumentResolvedMutationWire],
-    response_payload: &[u8],
-) -> crate::Result<PhysicalPlan> {
-    use super::super::types::DocumentResolvedMutationWire as W;
-    use nodedb_physical::physical_plan::DocumentResolvedMutation as M;
-
-    let decoded = mutations
-        .iter()
-        .map(|m| match m {
-            W::Put {
-                collection,
-                document_id,
-                surrogate,
-                value,
-                precondition,
-                resolved_sum_targets,
-            } => Ok(M::Put {
-                surrogate: nodedb_types::Surrogate::new(*surrogate),
-                collection: QualifiedCollection::from_stored(database_id, collection.clone())?,
-                document_id: document_id.clone(),
-                pk_bytes: document_id.as_bytes().to_vec(),
-                value: value.clone(),
-                precondition: precondition.clone(),
-                resolved_sum_targets: plan_targets(resolved_sum_targets),
-            }),
-            W::Delete {
-                collection,
-                document_id,
-                surrogate,
-                precondition,
-                resolved_sum_targets,
-            } => Ok(M::Delete {
-                surrogate: nodedb_types::Surrogate::new(*surrogate),
-                collection: QualifiedCollection::from_stored(database_id, collection.clone())?,
-                document_id: document_id.clone(),
-                pk_bytes: document_id.as_bytes().to_vec(),
-                precondition: precondition.clone(),
-                resolved_sum_targets: plan_targets(resolved_sum_targets),
-            }),
-        })
-        .collect::<crate::Result<Vec<_>>>()?;
-
-    Ok(PhysicalPlan::Document(DocumentOp::ResolvedWrite {
-        mutations: decoded,
-        response_payload: response_payload.to_vec(),
-        // Decided before this entry was proposed; the record proves it.
-        rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,6 +529,7 @@ mod tests {
                 rls_write_check: check.clone(),
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BatchInsert {
                 collection,
@@ -527,6 +541,7 @@ mod tests {
                 rls_write_check: check.clone(),
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
+                valid_times: vec![Default::default()],
             }),
         ];
         for plan in plans {
@@ -573,6 +588,10 @@ mod tests {
             ],
             deferred_sum_targets: vec!["accounts_elsewhere".to_string()],
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: ValidTimeBounds {
+                from_ms: 100,
+                until_ms: 200,
+            },
         });
         let bytes = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
             .expect("encode must not error")
@@ -585,8 +604,17 @@ mod tests {
             PhysicalPlan::Document(DocumentOp::PointInsert {
                 resolved_sum_targets,
                 deferred_sum_targets,
+                valid_time,
                 ..
             }) => {
+                assert_eq!(
+                    valid_time,
+                    ValidTimeBounds {
+                        from_ms: 100,
+                        until_ms: 200
+                    },
+                    "every replica stores the interval the leader stored"
+                );
                 assert_eq!(
                     resolved_sum_targets,
                     vec![
@@ -732,6 +760,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_times: vec![ValidTimeBounds::default(); 3],
         });
         let entry = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
             .expect("encode must not error")
@@ -878,6 +907,10 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: ValidTimeChange {
+                from_ms: None,
+                until_ms: Some(500),
+            },
         });
         let entry = to_replicated_entry(
             TenantId::new(1),
@@ -895,8 +928,17 @@ mod tests {
             PhysicalPlan::Document(DocumentOp::PointUpdate {
                 returning,
                 rls_filters,
+                valid_time,
                 ..
             }) => {
+                assert_eq!(
+                    valid_time,
+                    ValidTimeChange {
+                        from_ms: None,
+                        until_ms: Some(500)
+                    },
+                    "a partial valid-time change survives replication"
+                );
                 assert_eq!(
                     returning,
                     Some(spec),
@@ -981,6 +1023,8 @@ mod tests {
             returning: Some(spec.clone()),
             rls_filters: b"rls-predicate".to_vec(),
             resolved_sum_targets: Vec::new(),
+            valid_time: None,
+            on_conflict_valid_time: ValidTimeChange::default(),
         });
         let entry = to_replicated_entry(
             TenantId::new(1),

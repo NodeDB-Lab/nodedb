@@ -60,6 +60,7 @@ fn apply(
             wal_lsn: None,
             resolved_targets: &[],
             guards: GuardScope::Document,
+            valid_time: Default::default(),
         },
     )
     .unwrap()

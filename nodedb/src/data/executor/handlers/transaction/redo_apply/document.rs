@@ -159,6 +159,8 @@ impl CoreLoop {
                 // A committed transaction's redo: the guards inject again, and
                 // the commit already judged them.
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::InjectOnly,
+                // The redo's stamp carries the interval and overrides this.
+                valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
             },
         ) {
             Ok(outcome) => outcome,

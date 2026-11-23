@@ -31,6 +31,7 @@ use super::staged_sidecar::{PkBytes, StagedTtl};
 use crate::data::executor::handlers::spill::tiered::{SpillSpace, SpillWeight, TieredMap};
 use crate::engine::timeseries::columnar_memtable::ColumnarSchema;
 use crate::types::{DatabaseId, TenantId};
+use nodedb_physical::physical_plan::ValidTimeBounds;
 
 /// An overlay collection key: `(database, tenant, collection)`.
 pub(super) type CollKey = (DatabaseId, TenantId, String);
@@ -90,6 +91,10 @@ pub struct CollectionOverlay {
     /// Staged KV TTL delta per surrogate — sibling to `by_surrogate`, never
     /// consulted by non-KV engines. See [`StagedTtl`].
     pub(super) ttl_by_surrogate: TieredMap<u32, StagedTtl>,
+    /// The valid interval of a staged document put, per surrogate. Written
+    /// at the same journal position as its `by_surrogate` put. See
+    /// [`super::staged_valid`].
+    pub(super) valid_by_surrogate: TieredMap<u32, ValidTimeBounds>,
     /// Primary key (MessagePack) of the base row a staged columnar write
     /// displaced, per surrogate. Recorded when a statement first stages a
     /// base row, read by COMMIT resolve so the redo names the row it removes.
@@ -116,6 +121,7 @@ impl CollectionOverlay {
         self.by_surrogate.is_empty()
             && self.doc_id_to_surrogate.is_empty()
             && self.ttl_by_surrogate.is_empty()
+            && self.valid_by_surrogate.is_empty()
             && self.base_pk_by_surrogate.is_empty()
             && self.ingest_now_by_surrogate.is_empty()
             && self.unkeyed_ingest_now.is_empty()
@@ -127,6 +133,7 @@ impl CollectionOverlay {
         self.by_surrogate.hot_bytes()
             + self.doc_id_to_surrogate.hot_bytes()
             + self.ttl_by_surrogate.hot_bytes()
+            + self.valid_by_surrogate.hot_bytes()
             + self.base_pk_by_surrogate.hot_bytes()
     }
 
@@ -135,6 +142,7 @@ impl CollectionOverlay {
         self.by_surrogate.spill(space, "value")?;
         self.doc_id_to_surrogate.spill(space, "binding")?;
         self.ttl_by_surrogate.spill(space, "ttl")?;
+        self.valid_by_surrogate.spill(space, "valid")?;
         self.base_pk_by_surrogate.spill(space, "base-pk")
     }
 
@@ -143,6 +151,7 @@ impl CollectionOverlay {
         self.by_surrogate.rollback(bound, space, "value")?;
         self.doc_id_to_surrogate.rollback(bound, space, "binding")?;
         self.ttl_by_surrogate.rollback(bound, space, "ttl")?;
+        self.valid_by_surrogate.rollback(bound, space, "valid")?;
         self.base_pk_by_surrogate.rollback(bound, space, "base-pk")
     }
 }
@@ -258,6 +267,12 @@ impl TxnOverlay {
     ) -> crate::Result<u64> {
         self.guard()?;
         let reader = self.space.reader();
+        let prev_valid = self.collections.get(coll_key).and_then(|overlay| {
+            overlay
+                .valid_by_surrogate
+                .hot(&surrogate)
+                .map(|hot| (hot.value, hot.seq))
+        });
         let (prev_value, prev_ttl, prev_doc_binding, was_staged) =
             match self.collections.get(coll_key) {
                 Some(overlay) => {
@@ -292,6 +307,7 @@ impl TxnOverlay {
                 doc_id: doc_id.clone(),
                 prev_value,
                 prev_ttl,
+                prev_valid,
                 prev_doc_binding,
                 prev_body_tag,
             }));

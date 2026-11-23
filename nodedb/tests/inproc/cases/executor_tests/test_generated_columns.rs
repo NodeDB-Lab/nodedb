@@ -250,6 +250,7 @@ fn update_recomputes_generated_column() {
             pk_bytes: Vec::new(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         }),
     );
 
@@ -320,6 +321,7 @@ fn update_generated_column_directly_rejected() {
             pk_bytes: Vec::new(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         }),
     );
 

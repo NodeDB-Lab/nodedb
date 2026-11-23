@@ -260,6 +260,7 @@ impl CoreLoop {
                             txn_id,
                             &coll_key,
                             strict_schema.as_ref(),
+                            mode.valid_at_ms(),
                             &mut filtered,
                             &matches,
                         ) {

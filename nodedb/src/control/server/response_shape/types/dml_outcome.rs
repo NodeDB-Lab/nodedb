@@ -394,6 +394,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: vec!["accts".to_owned()],
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 

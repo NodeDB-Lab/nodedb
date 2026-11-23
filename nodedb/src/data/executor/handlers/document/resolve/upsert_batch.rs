@@ -9,8 +9,11 @@
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::{
-    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue,
+    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue, UpsertValidTime,
+    ValidTimeBounds, ValidTimeChange,
 };
+
+use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use nodedb_types::{RlsWriteCheck, Surrogate};
 
 use super::context::{
@@ -35,6 +38,10 @@ pub(super) struct ResolveUpsertBatch<'a> {
     pub rls_filters: &'a [u8],
     pub rls_write_check: &'a RlsWriteCheck,
     pub resolved_sum_targets: &'a [ResolvedSumTarget],
+    /// The interval each row names, parallel to `documents`.
+    pub valid_times: &'a [Option<ValidTimeBounds>],
+    /// The valid-time change of `DO UPDATE SET`, one for every row.
+    pub on_conflict_valid_time: ValidTimeChange,
 }
 
 /// One key the page writes.
@@ -47,6 +54,8 @@ struct ResolvedKey<'a> {
     body: Vec<u8>,
     /// The fields the merges wrote. `None` for an absent key.
     assigned: Option<Vec<String>>,
+    /// The valid interval the page stores.
+    valid: ValidTimeBounds,
 }
 
 impl CoreLoop {
@@ -66,14 +75,17 @@ impl CoreLoop {
             rls_filters,
             rls_write_check,
             resolved_sum_targets,
+            valid_times,
+            on_conflict_valid_time,
         } = args;
-        if surrogates.len() != documents.len() {
+        if surrogates.len() != documents.len() || valid_times.len() != documents.len() {
             return Err(ErrorCode::Internal {
                 detail: format!(
-                    "document batch upsert for '{collection}' carries {} documents but {} \
-                     surrogates; every row must carry its own surrogate",
+                    "document batch upsert for '{collection}' carries {} documents, {} \
+                     surrogates and {} valid times; every row must carry its own",
                     documents.len(),
                     surrogates.len(),
+                    valid_times.len(),
                 ),
             });
         }
@@ -82,7 +94,14 @@ impl CoreLoop {
         let mut slot_of: HashMap<Surrogate, usize> = HashMap::new();
         // The key slot of every row, in `documents` order.
         let mut row_slots: Vec<usize> = Vec::with_capacity(documents.len());
-        for ((document_id, value), &surrogate) in documents.iter().zip(surrogates) {
+        for (((document_id, value), &surrogate), &row_valid) in
+            documents.iter().zip(surrogates).zip(valid_times)
+        {
+            let valid_time = UpsertValidTime {
+                row: row_valid,
+                on_conflict: on_conflict_valid_time,
+            };
+            let assigns = valid_time.conflict_assigns(!on_conflict_updates.is_empty());
             if let Some(&slot) = slot_of.get(&surrogate) {
                 let Some(key) = keys.get_mut(slot) else {
                     continue;
@@ -91,9 +110,20 @@ impl CoreLoop {
                     .map_err(|_| ErrorCode::Internal {
                         detail: "failed to decode document for upsert".into(),
                     })?;
-                let merged =
-                    merge_upsert_body(existing, value, on_conflict_updates, &self.crs_context())?;
+                let merged = merge_upsert_body(
+                    existing,
+                    value,
+                    on_conflict_updates,
+                    assigns,
+                    &self.crs_context(),
+                )?;
                 key.body = merged.body;
+                // A repeated key merges into the version its earlier row
+                // stored, interval included.
+                key.valid = valid_time
+                    .on_conflict(assigns)
+                    .apply_to(key.valid)
+                    .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
                 if let Some(assigned) = &mut key.assigned {
                     assigned.extend(merged.assigned);
                 }
@@ -101,6 +131,23 @@ impl CoreLoop {
                 continue;
             }
             let existing = self.doc_resolve_read(&ctx, collection, &row_key_of(surrogate))?;
+            let change = if existing.is_some() {
+                valid_time.on_conflict(assigns)
+            } else {
+                valid_time.on_insert()
+            };
+            let valid = self
+                .resolve_valid_time(
+                    ValidTimeRow {
+                        database_id: ctx.database_id,
+                        tid,
+                        collection,
+                        key: &row_key_of(surrogate),
+                    },
+                    ctx.bitemporal,
+                    change,
+                )
+                .map_err(ErrorCode::from)?;
             let (body, assigned) = match &existing {
                 Some(current_bytes) => {
                     let existing_value =
@@ -112,6 +159,7 @@ impl CoreLoop {
                         existing_value,
                         value,
                         on_conflict_updates,
+                        assigns,
                         &self.crs_context(),
                     )?;
                     (merged.body, Some(merged.assigned))
@@ -126,6 +174,7 @@ impl CoreLoop {
                 precondition: existing,
                 body,
                 assigned,
+                valid,
             });
         }
 
@@ -167,8 +216,8 @@ impl CoreLoop {
                     value: &key.body,
                     bitemporal: ctx.bitemporal,
                     sys_from,
-                    valid_from_ms: i64::MIN,
-                    valid_until_ms: i64::MAX,
+                    valid_from_ms: key.valid.from_ms,
+                    valid_until_ms: key.valid.until_ms,
                     guards,
                 })
                 .map_err(ErrorCode::from)?
@@ -201,6 +250,7 @@ impl CoreLoop {
                             value: key.body,
                             precondition: key.precondition,
                             resolved_sum_targets,
+                            valid_time: key.valid,
                         },
                     )
                 })

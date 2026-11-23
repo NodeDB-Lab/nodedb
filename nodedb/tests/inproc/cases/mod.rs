@@ -97,6 +97,8 @@ mod dml_resolve_pass;
 mod doc_index_declared_fields;
 mod document_bitemporal_dml;
 mod document_bitemporal_store;
+mod document_valid_time_refusals;
+mod document_valid_time_writes;
 mod drop_user_reassigns_owned_objects;
 mod enforcement_materialized_sum_point;
 mod engine_surface_timeseries;

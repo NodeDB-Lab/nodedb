@@ -144,6 +144,7 @@ impl CoreLoop {
                 returning,
                 rls_filters,
                 rls_write_check,
+                valid_time,
                 ..
             } => {
                 let ctx = StageCtx::new(
@@ -158,7 +159,15 @@ impl CoreLoop {
                     &ctx,
                     StageReturning::of(returning, rls_filters),
                     StagedImage::After,
-                    |core, ctx| core.stage_point_insert(ctx, value, *if_absent, rls_write_check),
+                    |core, ctx| {
+                        core.stage_point_insert(
+                            ctx,
+                            value,
+                            *if_absent,
+                            rls_write_check,
+                            *valid_time,
+                        )
+                    },
                 )
             }
             DocumentOp::PointPut {
@@ -227,6 +236,7 @@ impl CoreLoop {
                 declared_primary_key,
                 returning,
                 rls_filters,
+                valid_time,
                 ..
             } => {
                 let Some(surrogate) = surrogate else {
@@ -255,6 +265,7 @@ impl CoreLoop {
                             updates,
                             rls_write_check,
                             declared_primary_key.as_deref(),
+                            *valid_time,
                         )
                     },
                 )
@@ -277,6 +288,8 @@ impl CoreLoop {
                 rls_write_check,
                 returning,
                 rls_filters,
+                valid_time,
+                on_conflict_valid_time,
                 ..
             } => {
                 let ctx = StageCtx::new(
@@ -287,12 +300,22 @@ impl CoreLoop {
                     RowIdentity::from_user_key(document_id.as_str()),
                     *surrogate,
                 );
+                let upsert_valid = nodedb_physical::physical_plan::UpsertValidTime {
+                    row: *valid_time,
+                    on_conflict: *on_conflict_valid_time,
+                };
                 self.stage_point_returning(
                     &ctx,
                     StageReturning::of(returning, rls_filters),
                     StagedImage::After,
                     |core, ctx| {
-                        core.stage_document_upsert(ctx, value, on_conflict_updates, rls_write_check)
+                        core.stage_document_upsert(
+                            ctx,
+                            value,
+                            on_conflict_updates,
+                            rls_write_check,
+                            upsert_valid,
+                        )
                     },
                 )
             }

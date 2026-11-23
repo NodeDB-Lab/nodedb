@@ -35,6 +35,8 @@ pub(in crate::control::planner::sql_plan_convert::dml) struct BalancedBatch<'a> 
     pub surrogates: Vec<Surrogate>,
     /// `ON CONFLICT DO NOTHING`: a stored or repeated key skips its row.
     pub if_absent: bool,
+    /// The valid interval of each row, parallel to `documents`.
+    pub valid_times: Vec<nodedb_physical::physical_plan::ValidTimeBounds>,
 }
 
 /// The declarations that decide which shape an INSERT lowers to.
@@ -96,6 +98,7 @@ pub(in crate::control::planner::sql_plan_convert::dml) fn balanced_batch_task(
         documents,
         surrogates,
         if_absent,
+        valid_times,
     } = batch;
     PhysicalTask {
         tenant_id,
@@ -116,6 +119,7 @@ pub(in crate::control::planner::sql_plan_convert::dml) fn balanced_batch_task(
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            valid_times,
         }),
         post_set_op: PostSetOp::None,
         txn_id: None,

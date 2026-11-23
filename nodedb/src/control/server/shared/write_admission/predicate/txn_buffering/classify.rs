@@ -611,6 +611,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::PointDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -633,6 +634,7 @@ mod tests {
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::Scan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -705,6 +707,8 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_time: None,
+                on_conflict_valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BatchUpsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -715,6 +719,8 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_times: vec![None; 2],
+                on_conflict_valid_time: Default::default(),
             }),
             // BulkUpdate / BulkDelete: non-OLLP (both None) — the buffered case.
             PhysicalPlan::Document(DocumentOp::BulkUpdate {
@@ -729,6 +735,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BulkDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -771,6 +778,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_times: Vec::new(),
             }),
         ];
         for p in &plans {
@@ -796,6 +804,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BulkDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -826,6 +835,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BulkDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

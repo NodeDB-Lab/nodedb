@@ -5,13 +5,14 @@
 use crate::engine_rules::*;
 use crate::error::Result;
 use crate::types::*;
-use crate::valid_time::{DOCUMENT_WRITE, refuse_assign, refuse_row_intervals};
 
 pub struct SchemalessRules;
 
+/// A document write plan carries each row's valid interval, and an UPDATE's
+/// valid-time change, as typed fields. The resolver admits a valid-time
+/// column only on a bitemporal collection.
 impl EngineRules for SchemalessRules {
     fn plan_insert(&self, p: InsertParams) -> Result<Vec<SqlPlan>> {
-        refuse_row_intervals(&p.collection, DOCUMENT_WRITE, &p.valid_time)?;
         Ok(vec![SqlPlan::Insert(InsertPlan {
             returning: None,
             collection: p.collection,
@@ -37,8 +38,6 @@ impl EngineRules for SchemalessRules {
     }
 
     fn plan_upsert(&self, p: UpsertParams) -> Result<Vec<SqlPlan>> {
-        refuse_row_intervals(&p.collection, DOCUMENT_WRITE, &p.valid_time)?;
-        refuse_assign(&p.collection, DOCUMENT_WRITE, &p.on_conflict_valid_time)?;
         Ok(vec![SqlPlan::Upsert(UpsertPlan {
             returning: None,
             collection: p.collection,
@@ -88,7 +87,6 @@ impl EngineRules for SchemalessRules {
     }
 
     fn plan_update(&self, p: UpdateParams) -> Result<Vec<SqlPlan>> {
-        refuse_assign(&p.collection, DOCUMENT_WRITE, &p.valid_time)?;
         Ok(vec![SqlPlan::Update {
             collection: p.collection,
             engine: EngineType::DocumentSchemaless,

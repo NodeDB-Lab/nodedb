@@ -17,7 +17,7 @@
 //! helpers these methods call) to keep both files within the source-size
 //! limit.
 
-use nodedb_physical::physical_plan::UpdateValue;
+use nodedb_physical::physical_plan::{UpdateValue, ValidTimeBounds, ValidTimeChange};
 
 use super::constraint::StagedStatement;
 use super::context::StageCtx;
@@ -36,6 +36,7 @@ impl CoreLoop {
         value: &[u8],
         if_absent: bool,
         rls_write_check: &nodedb_types::RlsWriteCheck,
+        valid_time: ValidTimeBounds,
     ) -> Response {
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document",
@@ -73,7 +74,14 @@ impl CoreLoop {
         if let Err(e) = self.stage_check_unique(ctx, value) {
             return self.response_error(ctx.task, e);
         }
-        self.stage_encode_and_commit(ctx, value, rls_write_check)
+        // An inserted row takes its own interval, never one an earlier
+        // version of the key held.
+        self.stage_encode_and_commit(
+            ctx,
+            value,
+            rls_write_check,
+            ValidTimeChange::replace_with(valid_time),
+        )
     }
 
     pub(in crate::data::executor) fn stage_point_put(
@@ -94,7 +102,8 @@ impl CoreLoop {
         if let Err(e) = self.stage_check_unique(ctx, value) {
             return self.response_error(ctx.task, e);
         }
-        self.stage_encode_and_commit(ctx, value, rls_write_check)
+        // A PUT names no valid time: an overwritten row keeps its interval.
+        self.stage_encode_and_commit(ctx, value, rls_write_check, ValidTimeChange::default())
     }
 
     pub(in crate::data::executor) fn stage_point_delete(
@@ -161,6 +170,7 @@ impl CoreLoop {
         updates: &[(String, UpdateValue)],
         rls_write_check: &nodedb_types::RlsWriteCheck,
         declared_primary_key: Option<&str>,
+        valid_time: ValidTimeChange,
     ) -> Response {
         let config_key = (
             crate::types::DatabaseId::new(ctx.database_id),
@@ -186,15 +196,21 @@ impl CoreLoop {
             Ok(None) => return self.stage_count_response(ctx.task, 0),
             Err(e) => return self.response_error(ctx.task, e),
         };
+        // The change resolves over the interval this transaction sees.
+        let valid = match self.stage_resolve_valid(ctx, valid_time) {
+            Ok(valid) => valid,
+            Err(e) => return self.response_error(ctx.task, e),
+        };
 
-        let body = match self.stage_apply_update(
-            ctx.database_id,
-            ctx.tid,
-            ctx.collection,
-            &current_bytes,
+        let body = match self.stage_apply_update(super::body::StagedUpdateInput {
+            database_id: ctx.database_id,
+            tid: ctx.tid,
+            collection: ctx.collection,
+            current_bytes: &current_bytes,
             updates,
             declared_primary_key,
-        ) {
+            valid,
+        }) {
             Ok(b) => b,
             Err(e) => return self.response_error(ctx.task, e),
         };
@@ -226,7 +242,7 @@ impl CoreLoop {
         ) {
             return self.response_error(ctx.task, e);
         }
-        if let Err(e) = self.stage_put(ctx, body) {
+        if let Err(e) = self.stage_put_valid(ctx, body, valid) {
             return self.response_error(ctx.task, e);
         }
         self.stage_count_response(ctx.task, 1)
@@ -248,19 +264,26 @@ impl CoreLoop {
     }
 
     /// Encode `value` as the row the COMMIT install writes, gate it on the
-    /// collection's write policy, and stage it.
+    /// collection's write policy, and stage it with the interval `change`
+    /// gives the row.
     fn stage_encode_and_commit(
         &mut self,
         ctx: &StageCtx<'_>,
         value: &[u8],
         rls_write_check: &nodedb_types::RlsWriteCheck,
+        change: ValidTimeChange,
     ) -> Response {
+        let valid = match self.stage_resolve_valid(ctx, change) {
+            Ok(valid) => valid,
+            Err(e) => return self.response_error(ctx.task, e),
+        };
         let body = match self.stage_encode_put_body(
             ctx.database_id,
             ctx.tid,
             ctx.collection,
             ctx.surrogate,
             value,
+            valid,
         ) {
             Ok(b) => b,
             Err(e) => return self.response_error(ctx.task, e),
@@ -280,7 +303,7 @@ impl CoreLoop {
         ) {
             return self.response_error(ctx.task, e);
         }
-        if let Err(e) = self.stage_put(ctx, body) {
+        if let Err(e) = self.stage_put_valid(ctx, body, valid) {
             return self.response_error(ctx.task, e);
         }
         self.stage_count_response(ctx.task, 1)

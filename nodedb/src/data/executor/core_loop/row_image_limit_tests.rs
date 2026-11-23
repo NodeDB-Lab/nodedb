@@ -110,6 +110,7 @@ fn insert(value: Vec<u8>) -> DocumentOp {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     }
 }
 
@@ -140,6 +141,7 @@ fn update(field: &str, value: String) -> DocumentOp {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     }
 }
 
@@ -154,6 +156,8 @@ fn upsert(value: Vec<u8>) -> DocumentOp {
         returning: None,
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
+        valid_time: None,
+        on_conflict_valid_time: Default::default(),
     }
 }
 

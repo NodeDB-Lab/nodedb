@@ -10,7 +10,7 @@
 //! primary key injected from the surrogate and the bitemporal slot layout when
 //! configured).
 
-use nodedb_physical::physical_plan::{StorageMode, UpdateValue};
+use nodedb_physical::physical_plan::{StorageMode, UpdateValue, ValidTimeBounds};
 use nodedb_types::columnar::StrictSchema;
 use nodedb_types::{RowIdentity, StorageKey, Surrogate};
 
@@ -44,11 +44,26 @@ pub(in crate::data::executor) fn stored_row_identity(
     }
 }
 
+/// Inputs of [`CoreLoop::stage_apply_update`]: one row's update patch.
+pub(in crate::data::executor) struct StagedUpdateInput<'a> {
+    pub database_id: u64,
+    pub tid: u64,
+    pub collection: &'a str,
+    /// The overlay-or-base current body the patch applies to.
+    pub current_bytes: &'a [u8],
+    pub updates: &'a [(String, UpdateValue)],
+    /// The declared `PRIMARY KEY` column of a schemaless collection.
+    pub declared_primary_key: Option<&'a str>,
+    /// The row's valid interval, encoded into a bitemporal strict tuple.
+    pub valid: ValidTimeBounds,
+}
+
 impl CoreLoop {
     /// Encode a PointPut / PointInsert body into its stored form, mirroring
     /// `apply_point_put`'s encoding pipeline (generated columns, `_rowid`
     /// injection, schemaless canonicalization, strict Binary Tuple, bitemporal
-    /// slots).
+    /// slots). A bitemporal strict tuple carries `valid` in its valid-time
+    /// slots, so an in-transaction read of the staged row sees it.
     pub(in crate::data::executor) fn stage_encode_put_body(
         &self,
         database_id: u64,
@@ -56,6 +71,7 @@ impl CoreLoop {
         collection: &str,
         surrogate: Surrogate,
         value: &[u8],
+        valid: ValidTimeBounds,
     ) -> crate::Result<Vec<u8>> {
         let config_key = (
             crate::types::DatabaseId::new(database_id),
@@ -123,6 +139,17 @@ impl CoreLoop {
         if let Some(config) = install
             && let StorageMode::Strict { ref schema } = config.storage_mode
         {
+            // A body that does not decode is refused by the encode below.
+            if let Ok(nodedb_types::Value::Object(fields)) =
+                doc_format::decode_document_value(&value)
+            {
+                strict_format::refuse_reserved_strict_field(
+                    &config.storage_mode,
+                    collection,
+                    GuardScope::Document,
+                    fields.keys(),
+                )?;
+            }
             // Inject the auto-generated `_rowid` primary key from the surrogate
             // when the schema declares one and the client payload omits it.
             let encoded_input: Vec<u8> = if schema
@@ -147,8 +174,8 @@ impl CoreLoop {
                     &encoded_input,
                     schema,
                     sys_from,
-                    i64::MIN,
-                    i64::MAX,
+                    valid.from_ms,
+                    valid.until_ms,
                     collection,
                 )
             } else {
@@ -165,16 +192,21 @@ impl CoreLoop {
     ///
     /// `current_bytes` is the overlay-or-base current body; expressions in the
     /// patch are evaluated against it, so a same-transaction prior update is
-    /// observed by a later `col = col + 1`.
+    /// observed by a later `col = col + 1`. A bitemporal strict tuple carries
+    /// `valid` in its valid-time slots.
     pub(in crate::data::executor) fn stage_apply_update(
         &self,
-        database_id: u64,
-        tid: u64,
-        collection: &str,
-        current_bytes: &[u8],
-        updates: &[(String, UpdateValue)],
-        declared_primary_key: Option<&str>,
+        input: StagedUpdateInput<'_>,
     ) -> crate::Result<Vec<u8>> {
+        let StagedUpdateInput {
+            database_id,
+            tid,
+            collection,
+            current_bytes,
+            updates,
+            declared_primary_key,
+            valid,
+        } = input;
         let config_key = (
             crate::types::DatabaseId::new(database_id),
             TenantId::new(tid),
@@ -252,6 +284,16 @@ impl CoreLoop {
         }
         identity.check_unchanged(collection, &doc)?;
 
+        if let Some(config) = self.install_doc_config(&config_key)? {
+            let assigned = write_body::assigned_names(updates);
+            strict_format::refuse_reserved_strict_field(
+                &config.storage_mode,
+                collection,
+                GuardScope::Assigned(&assigned),
+                std::iter::empty(),
+            )?;
+        }
+
         // Apply typeguards to the patched row, judging the assigned and
         // injected fields, then recompute generated columns.
         if let Some(config) = self.install_doc_config(&config_key)?
@@ -293,8 +335,8 @@ impl CoreLoop {
                 &ndb_val,
                 schema,
                 sys_from,
-                i64::MIN,
-                i64::MAX,
+                valid.from_ms,
+                valid.until_ms,
                 collection,
             )
         } else {

@@ -129,6 +129,7 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
         | crate::Error::UnknownStrictField { .. }
+        | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero
         | crate::Error::DataException { .. }
         | crate::Error::MixedSrid { .. }

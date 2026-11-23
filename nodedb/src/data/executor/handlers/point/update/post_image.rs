@@ -13,7 +13,7 @@ use crate::data::executor::handlers::identity_guard::IdentitySnapshot;
 use crate::data::executor::handlers::transaction::redo_apply::{assigns, rewrite_keeps_field};
 use crate::data::executor::strict_format;
 use crate::types::{DatabaseId, TenantId};
-use nodedb_physical::physical_plan::UpdateValue;
+use nodedb_physical::physical_plan::{UpdateValue, ValidTimeBounds};
 
 /// The post-update row, before it is committed to a storage encoding. Its
 /// own type because the stored body and the resolved-write MessagePack body
@@ -36,6 +36,9 @@ pub(in crate::data::executor) struct PointUpdateImage<'a> {
     pub(in crate::data::executor) bitemporal: bool,
     /// System time stamped into a bitemporal strict tuple; `0` otherwise.
     pub(in crate::data::executor) sys_from: i64,
+    /// The valid interval stamped into a bitemporal strict tuple: the
+    /// replaced version's, changed by the bounds the SET clause names.
+    pub(in crate::data::executor) valid: ValidTimeBounds,
     /// Declared `PRIMARY KEY` column of a schemaless collection, `None`
     /// otherwise. `Some` makes the post-image guard below run.
     pub(in crate::data::executor) declared_primary_key: Option<&'a str>,
@@ -67,6 +70,7 @@ impl CoreLoop {
             is_strict,
             bitemporal,
             sys_from,
+            valid,
             ..
         } = params;
         let PointUpdateBody::Msgpack(bytes) = body;
@@ -98,8 +102,8 @@ impl CoreLoop {
                 &ndb_val,
                 schema,
                 sys_from,
-                i64::MIN,
-                i64::MAX,
+                valid.from_ms,
+                valid.until_ms,
                 collection,
             )
         } else {
@@ -121,6 +125,7 @@ impl CoreLoop {
             is_strict,
             bitemporal: _,
             sys_from: _,
+            valid: _,
             declared_primary_key,
         } = params;
 

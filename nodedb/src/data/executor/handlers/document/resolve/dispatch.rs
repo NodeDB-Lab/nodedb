@@ -6,7 +6,7 @@
 //! resolution is a mutation list rather than a classification: `PointUpdate`,
 //! `PointDelete`, `Upsert`, `BatchUpsert`, `BulkUpdate`, `BulkDelete`.
 
-use nodedb_physical::physical_plan::{DocumentOp, DocumentResolveOutcome};
+use nodedb_physical::physical_plan::{DocumentOp, DocumentResolveOutcome, UpsertValidTime};
 
 use super::bulk::{ResolveBulkDelete, ResolveBulkUpdate};
 use super::point::{ResolvePointDelete, ResolvePointUpdate};
@@ -39,6 +39,7 @@ impl CoreLoop {
                 declared_primary_key,
                 // Decode re-derives this from `document_id.as_bytes()`.
                 pk_bytes: _,
+                valid_time,
             } => self.resolve_point_update(
                 task,
                 ResolvePointUpdate {
@@ -52,6 +53,7 @@ impl CoreLoop {
                     rls_write_check,
                     resolved_sum_targets,
                     declared_primary_key: declared_primary_key.as_deref(),
+                    valid_time: *valid_time,
                 },
             ),
             DocumentOp::PointDelete {
@@ -86,6 +88,8 @@ impl CoreLoop {
                 returning,
                 rls_filters,
                 resolved_sum_targets,
+                valid_time,
+                on_conflict_valid_time,
             } => self.resolve_upsert(
                 task,
                 ResolveUpsert {
@@ -99,6 +103,10 @@ impl CoreLoop {
                     rls_filters,
                     rls_write_check,
                     resolved_sum_targets,
+                    valid_time: UpsertValidTime {
+                        row: *valid_time,
+                        on_conflict: *on_conflict_valid_time,
+                    },
                 },
             ),
             DocumentOp::BatchUpsert {
@@ -110,6 +118,8 @@ impl CoreLoop {
                 returning,
                 rls_filters,
                 resolved_sum_targets,
+                valid_times,
+                on_conflict_valid_time,
             } => self.resolve_upsert_batch(
                 task,
                 ResolveUpsertBatch {
@@ -122,6 +132,8 @@ impl CoreLoop {
                     rls_filters,
                     rls_write_check,
                     resolved_sum_targets,
+                    valid_times,
+                    on_conflict_valid_time: *on_conflict_valid_time,
                 },
             ),
             // OLLP prediction ignored: resolving uses a per-row content
@@ -138,6 +150,7 @@ impl CoreLoop {
                 ollp_predicted_surrogates: _,
                 ollp_predicted_edges: _,
                 system_time,
+                valid_time,
             } => self.resolve_bulk_update(
                 task,
                 ResolveBulkUpdate {
@@ -151,6 +164,7 @@ impl CoreLoop {
                     resolved_sum_targets,
                     declared_primary_key: declared_primary_key.as_deref(),
                     system_time,
+                    valid_time: *valid_time,
                 },
             ),
             DocumentOp::BulkDelete {

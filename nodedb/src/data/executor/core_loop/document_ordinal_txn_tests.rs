@@ -44,6 +44,7 @@ fn params(bytes: &[u8]) -> PointPutParams<'_> {
         wal_lsn: None,
         resolved_targets: &[],
         guards: GuardScope::Document,
+        valid_time: Default::default(),
     }
 }
 fn delete() -> PointDeleteParams<'static> {

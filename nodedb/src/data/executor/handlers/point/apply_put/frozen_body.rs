@@ -174,6 +174,17 @@ pub(in crate::data::executor) fn materialize_native_write_body(
     scope: GuardScope<'_>,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<(), crate::bridge::envelope::ErrorCode> {
+    // The submitted fields are judged before a default or a generated
+    // column adds a field of its own.
+    if let Value::Object(fields) = &*doc {
+        strict_format::refuse_reserved_strict_field(
+            &config.storage_mode,
+            &config.name,
+            scope,
+            fields.keys(),
+        )
+        .map_err(crate::bridge::envelope::ErrorCode::from)?;
+    }
     if !config.crdt_enabled
         && !config.type_guards.is_empty()
         && let Value::Object(fields) = doc

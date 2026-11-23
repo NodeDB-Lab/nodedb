@@ -12,6 +12,7 @@ use super::row_source::RowSource;
 use super::sum_target::ResolvedSumTarget;
 use super::timeseries_schema::TimeseriesSchema;
 use super::types::{EnforcementOptions, RegisteredIndex, ReturningSpec, StorageMode, UpdateValue};
+use super::valid_time::{ValidTimeBounds, ValidTimeChange};
 
 /// Document engine physical operations (schemaless + strict + DML).
 #[derive(
@@ -117,6 +118,10 @@ pub enum DocumentOp {
         /// or the collection has no binding.
         #[serde(default)]
         deferred_sum_targets: Vec<String>,
+        /// The valid interval the inserted version takes. All time unless
+        /// the statement names `_ts_valid_from` / `_ts_valid_until`.
+        #[serde(default)]
+        valid_time: ValidTimeBounds,
     },
 
     /// Point delete: remove a document.
@@ -177,6 +182,10 @@ pub enum DocumentOp {
         /// value at this field is absent or JSON null.
         #[serde(default)]
         declared_primary_key: Option<String>,
+        /// The valid-time change of the SET clause. The new version keeps
+        /// the replaced version's interval except for the bounds it names.
+        #[serde(default)]
+        valid_time: ValidTimeChange,
     },
 
     /// Full collection scan with filtering, sorting, and pagination.
@@ -242,6 +251,9 @@ pub enum DocumentOp {
         /// See `PointInsert::deferred_sum_targets`.
         #[serde(default)]
         deferred_sum_targets: Vec<String>,
+        /// The valid interval of each row, parallel to `documents`. A page
+        /// whose intervals do not cover every row is refused.
+        valid_times: Vec<ValidTimeBounds>,
     },
 
     /// Range scan on a sparse/metadata index.
@@ -463,6 +475,17 @@ pub enum DocumentOp {
         /// See `PointPut::resolved_sum_targets`.
         #[serde(default)]
         resolved_sum_targets: Vec<ResolvedSumTarget>,
+        /// The valid interval the row names. An absent key stores it, or
+        /// all time when `None`. A plain-merge conflict replaces the stored
+        /// interval with it, or keeps the stored interval when `None`.
+        #[serde(default)]
+        valid_time: Option<ValidTimeBounds>,
+        /// The valid-time change of `DO UPDATE SET`. A conflict that runs
+        /// assignments applies it to the stored interval. A change that sets
+        /// a bound makes the conflict run assignments, even with none in
+        /// `on_conflict_updates`.
+        #[serde(default)]
+        on_conflict_valid_time: ValidTimeChange,
     },
 
     /// Multi-row `UPSERT` / `INSERT ... ON CONFLICT DO UPDATE`: every row of
@@ -496,6 +519,12 @@ pub enum DocumentOp {
         /// across `documents`.
         #[serde(default)]
         resolved_sum_targets: Vec<ResolvedSumTarget>,
+        /// See `Upsert::valid_time`, one per row, parallel to `documents`.
+        /// A page whose intervals do not cover every row is refused.
+        valid_times: Vec<Option<ValidTimeBounds>>,
+        /// See `Upsert::on_conflict_valid_time`. One change for every row.
+        #[serde(default)]
+        on_conflict_valid_time: ValidTimeChange,
     },
 
     /// Update target rows matched by a join with a source relation: build a
@@ -582,6 +611,10 @@ pub enum DocumentOp {
         /// stages or applies as for a current match.
         #[serde(default)]
         system_time: SystemTimeScope,
+        /// See `PointUpdate::valid_time`. Each matched row keeps its own
+        /// interval except for the bounds the change names.
+        #[serde(default)]
+        valid_time: ValidTimeChange,
     },
 
     /// Bulk delete: scan + delete all matches.

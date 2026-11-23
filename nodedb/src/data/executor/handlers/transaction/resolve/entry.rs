@@ -283,6 +283,7 @@ impl CoreLoop {
                         strict_schema: strict_schema.as_ref(),
                     },
                     &mut |surrogate| ordinals.for_staged_row(surrogate),
+                    &mut |surrogate| ordinals.valid_for_staged_row(surrogate),
                     ops,
                 )?;
             }
@@ -900,6 +901,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         });
 
         let resp = core.execute_stage_write(&task, TID, &plan);
@@ -962,6 +964,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         });
 
         let resp = core.execute_stage_write(&task, TID, &plan);
@@ -1092,6 +1095,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         });
 
         let resp = src.execute_resolve_txn(&task, TID, txn, &[plan]);
@@ -1212,11 +1216,13 @@ mod tests {
                 surrogates: &surrogates,
                 if_absent: false,
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_times: &[nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME; 2],
             },
         );
         assert_eq!(staged.status, Status::Ok, "{:?}", staged.error_code);
         let plan = PhysicalPlan::Document(DocumentOp::BatchInsert {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "notes"),
+            valid_times: vec![Default::default(); documents.len()],
             documents,
             if_absent: false,
             surrogates,

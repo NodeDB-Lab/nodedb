@@ -7,10 +7,6 @@ use super::error::ValidTimeWriteError;
 use crate::error::Result;
 use crate::types::{ValidInterval, ValidIntervalAssign};
 
-/// The write kind a document collection refusal names. A document write
-/// plan carries no interval, and its store keeps the default interval.
-pub(crate) const DOCUMENT_WRITE: &str = "a write to a document collection";
-
 /// The write kind a key-value collection refusal names.
 pub(crate) const KV_WRITE: &str = "a write to a key-value collection";
 

@@ -30,6 +30,7 @@ mod error_from_data_plane;
 mod error_from_eval;
 mod error_from_graph;
 mod error_from_spatial;
+mod error_from_valid_time;
 pub mod event;
 // The fail-point framework lives in `nodedb-types` so crates below this one
 // (`nodedb-wal` in particular) inject into the same process-wide registry.

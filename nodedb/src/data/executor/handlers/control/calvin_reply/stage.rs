@@ -329,6 +329,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_times: vec![Default::default(); 2],
         });
         let response = commit(&[plan], |_| {});
         assert_eq!(returned(&response), vec![text("one"), text("two")]);

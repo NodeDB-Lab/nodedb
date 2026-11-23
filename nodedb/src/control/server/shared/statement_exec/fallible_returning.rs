@@ -244,6 +244,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         assert!(calvin_sequences(&[task(insert.clone())]));
         let PhysicalPlan::Document(op) = insert else {
@@ -278,6 +279,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         assert!(!expands_in_a_transaction(&insert));
     }

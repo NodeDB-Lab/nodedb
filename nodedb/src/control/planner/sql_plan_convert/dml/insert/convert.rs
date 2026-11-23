@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-use nodedb_sql::types::{SqlValue, WriteRoute};
+use nodedb_physical::physical_plan::{ValidTimeBounds, row_valid_time};
+use nodedb_sql::types::{SqlValue, ValidInterval, WriteRoute};
 use nodedb_types::Surrogate;
 
 use crate::bridge::envelope::PhysicalPlan;
@@ -25,6 +26,10 @@ pub(in super::super::super) struct ConvertInsertArgs<'a> {
     /// Rows with every declared DEFAULT already materialized and every
     /// literal coerced to its declared column type by the planner.
     pub rows: &'a [Vec<(String, SqlValue)>],
+    /// The valid interval of each row, one entry per row. A document row
+    /// carries it on its op. A columnar-family row already holds it as
+    /// cells, so this route reads none of it.
+    pub valid_time: &'a [Option<ValidInterval>],
     pub column_schema: &'a [(String, String)],
     pub if_absent: bool,
     pub primary_key: &'a str,
@@ -39,6 +44,7 @@ pub(in super::super::super) fn convert_insert(
         collection,
         route,
         rows,
+        valid_time,
         column_schema,
         if_absent,
         primary_key,
@@ -65,6 +71,16 @@ pub(in super::super::super) fn convert_insert(
     // it on every write.
     super::super::write_checks::refuse_generated_cells(user_collection, &gates.generated, rows)?;
     let is_crdt = gates.crdt;
+    let row_valid_times = match route {
+        WriteRoute::Document => {
+            super::super::valid_time::document_row_bounds(user_collection, rows.len(), valid_time)?
+        }
+        WriteRoute::ColumnarFamily => Vec::new(),
+    };
+    super::super::valid_time::refuse_crdt_valid_time(
+        user_collection,
+        is_crdt && valid_time.iter().any(Option::is_some),
+    )?;
     if is_crdt && if_absent {
         return Err(crate::Error::BadRequest {
             detail: format!(
@@ -102,6 +118,7 @@ pub(in super::super::super) fn convert_insert(
     // as one `BatchInsert` task after it.
     let mut page_documents: Vec<(String, Vec<u8>)> = Vec::new();
     let mut page_surrogates: Vec<Surrogate> = Vec::new();
+    let mut page_valid_times: Vec<ValidTimeBounds> = Vec::new();
 
     // One catalog read for the whole statement. `_rowid` carries no
     // declaration, so it skips the read.
@@ -111,12 +128,13 @@ pub(in super::super::super) fn convert_insert(
         declared_primary_key_name(ctx, key)?
     };
 
-    for row in rows {
+    for (index, row) in rows.iter().enumerate() {
         match route {
             WriteRoute::ColumnarFamily => {
                 columnar_rows.push(row);
             }
             WriteRoute::Document => {
+                let bounds = row_valid_time(&row_valid_times, index)?;
                 let value_bytes =
                     document_row_body(row, declared_pk.as_deref().unwrap_or(primary_key))?;
                 let (doc_id, surrogate) = resolve_doc_identity_with_declared(
@@ -132,6 +150,7 @@ pub(in super::super::super) fn convert_insert(
                 if paged {
                     page_documents.push((doc_id, value_bytes));
                     page_surrogates.push(surrogate);
+                    page_valid_times.push(bounds);
                     continue;
                 }
                 let plan = if is_crdt {
@@ -163,6 +182,7 @@ pub(in super::super::super) fn convert_insert(
                         resolved_sum_targets: Vec::new(),
                         deferred_sum_targets: Vec::new(),
                         rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+                        valid_time: bounds,
                     })
                 };
                 tasks.push(PhysicalTask {
@@ -188,6 +208,7 @@ pub(in super::super::super) fn convert_insert(
                 documents: page_documents,
                 surrogates: page_surrogates,
                 if_absent,
+                valid_times: page_valid_times,
             },
             ctx.database_id,
         ));
@@ -322,6 +343,7 @@ mod tests {
             collection: "crdt_coll",
             route: WriteRoute::Document,
             rows: &rows,
+            valid_time: &[None],
             column_schema: &[],
             if_absent: false,
             primary_key: "id",
@@ -358,6 +380,10 @@ mod tests {
             collection: "plain",
             route: WriteRoute::Document,
             rows: &rows,
+            valid_time: &[Some(ValidInterval {
+                from_ms: 10,
+                until_ms: Some(20),
+            })],
             column_schema: &[],
             if_absent: false,
             primary_key: "id",
@@ -366,12 +392,56 @@ mod tests {
         })
         .expect("convert_insert");
         assert_eq!(tasks.len(), 1);
+        match &tasks[0].plan {
+            PhysicalPlan::Document(DocumentOp::PointInsert {
+                value, valid_time, ..
+            }) => {
+                assert_eq!(
+                    *valid_time,
+                    ValidTimeBounds {
+                        from_ms: 10,
+                        until_ms: 20
+                    },
+                    "the op carries the row's interval"
+                );
+                let body = nodedb_types::value_from_msgpack(value).expect("msgpack body");
+                let nodedb_types::Value::Object(fields) = body else {
+                    panic!("the body is an object");
+                };
+                assert!(
+                    !fields.contains_key("_ts_valid_from")
+                        && !fields.contains_key("_ts_valid_until"),
+                    "the body never holds the valid-time columns"
+                );
+            }
+            other => panic!("non-crdt INSERT must remain a PointInsert, got {other:?}"),
+        }
+    }
+
+    /// A CRDT document stores no valid interval, so a row that names one is
+    /// refused rather than dropped.
+    #[test]
+    fn a_crdt_insert_with_valid_time_is_refused() {
+        let (ctx, _dir) = ctx_with_catalog();
+        let rows = vec![crdt_row("k1")];
+        let err = convert_insert(ConvertInsertArgs {
+            collection: "crdt_coll",
+            route: WriteRoute::Document,
+            rows: &rows,
+            valid_time: &[Some(ValidInterval {
+                from_ms: 10,
+                until_ms: None,
+            })],
+            column_schema: &[],
+            if_absent: false,
+            primary_key: "id",
+            tenant_id: TenantId::new(0),
+            ctx: &ctx,
+        })
+        .expect_err("refused");
         assert!(
-            matches!(
-                &tasks[0].plan,
-                PhysicalPlan::Document(DocumentOp::PointInsert { .. })
-            ),
-            "non-crdt INSERT must remain a PointInsert"
+            matches!(err, crate::Error::FeatureNotSupported { .. }),
+            "{err:?}"
         );
     }
 
@@ -381,11 +451,20 @@ mod tests {
     fn a_multi_row_insert_lowers_to_one_page() {
         let (ctx, _dir) = ctx_with_catalog();
         let rows = vec![crdt_row("k1"), crdt_row("k2"), crdt_row("k3")];
+        let valid_time = [
+            None,
+            Some(ValidInterval {
+                from_ms: 5,
+                until_ms: None,
+            }),
+            None,
+        ];
         for if_absent in [false, true] {
             let tasks = convert_insert(ConvertInsertArgs {
                 collection: "plain",
                 route: WriteRoute::Document,
                 rows: &rows,
+                valid_time: &valid_time,
                 column_schema: &[],
                 if_absent,
                 primary_key: "id",
@@ -399,11 +478,24 @@ mod tests {
                     documents,
                     surrogates,
                     if_absent: page_if_absent,
+                    valid_times,
                     ..
                 }) => {
                     assert_eq!(documents.len(), 3);
                     assert_eq!(surrogates.len(), 3);
                     assert_eq!(*page_if_absent, if_absent);
+                    assert_eq!(
+                        valid_times,
+                        &vec![
+                            ValidTimeBounds::ALL_TIME,
+                            ValidTimeBounds {
+                                from_ms: 5,
+                                until_ms: i64::MAX
+                            },
+                            ValidTimeBounds::ALL_TIME,
+                        ],
+                        "each row keeps its own interval"
+                    );
                 }
                 other => panic!("expected one BatchInsert page, got {other:?}"),
             }
@@ -413,6 +505,7 @@ mod tests {
             collection: "crdt_coll",
             route: WriteRoute::Document,
             rows: &rows,
+            valid_time: &[None, None, None],
             column_schema: &[],
             if_absent: false,
             primary_key: "id",
@@ -436,6 +529,7 @@ mod tests {
             collection: "plain",
             route: WriteRoute::Document,
             rows: &rows,
+            valid_time: &[None, None],
             column_schema: &[],
             if_absent: false,
             primary_key: "id",

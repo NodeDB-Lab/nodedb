@@ -49,11 +49,12 @@ mod stage_timeseries_ilp;
 mod stage_timeseries_now;
 mod stage_truncate;
 mod stage_upsert;
+mod stage_valid;
 mod stage_vector;
 mod stage_vector_targets;
 mod staged_ts_body;
 
-pub(in crate::data::executor) use body::stored_row_identity;
+pub(in crate::data::executor) use body::{StagedUpdateInput, stored_row_identity};
 pub(in crate::data::executor) use constraint::StagedStatement;
 pub(in crate::data::executor) use context::StageCtx;
 pub(in crate::data::executor) use stage_bulk_delete::StageBulkDeleteParams;

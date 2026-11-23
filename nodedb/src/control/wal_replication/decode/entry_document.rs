@@ -52,6 +52,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             returning,
             rls_filters,
             rls_write_check,
+            valid_time,
         } => document::point_insert(
             database_id,
             collection,
@@ -71,6 +72,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                     },
                     rls_write_check,
                 },
+                valid_time: *valid_time,
             },
         ),
         ReplicatedWrite::PointDelete {
@@ -100,6 +102,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             returning,
             rls_filters,
             declared_primary_key,
+            valid_time,
         } => document::point_update(
             database_id,
             collection,
@@ -113,6 +116,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                     rls_filters,
                 },
                 declared_primary_key: declared_primary_key.clone(),
+                valid_time: *valid_time,
             },
         ),
         ReplicatedWrite::DocUpsert {
@@ -124,19 +128,25 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             resolved_sum_targets,
             returning,
             rls_filters,
+            valid_time,
+            on_conflict_valid_time,
         } => document::doc_upsert(
             database_id,
             collection,
-            document_id,
-            value,
+            document::UpsertRow {
+                document_id,
+                value,
+                surrogate: *surrogate,
+                valid_time: *valid_time,
+            },
             on_conflict_updates,
-            *surrogate,
             UpsertExtras {
                 resolved_sum_targets,
                 returning: ReturningFields {
                     returning: decode_returning(returning)?,
                     rls_filters,
                 },
+                on_conflict_valid_time: *on_conflict_valid_time,
             },
         ),
         ReplicatedWrite::DocBatchUpsert {
@@ -147,11 +157,16 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             resolved_sum_targets,
             returning,
             rls_filters,
+            valid_times,
+            on_conflict_valid_time,
         } => document::batch_upsert(
             database_id,
             collection,
-            documents,
-            surrogates,
+            document::BatchUpsertRows {
+                documents,
+                surrogates,
+                valid_times,
+            },
             on_conflict_updates,
             UpsertExtras {
                 resolved_sum_targets,
@@ -159,6 +174,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                     returning: decode_returning(returning)?,
                     rls_filters,
                 },
+                on_conflict_valid_time: *on_conflict_valid_time,
             },
         ),
         ReplicatedWrite::DocBatchInsert {
@@ -171,15 +187,17 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             returning,
             rls_filters,
             rls_write_check,
+            valid_times,
         } => document::batch_insert(
             database_id,
             collection,
             documents,
             surrogates,
             *if_absent,
-            document::BatchSumTargets {
+            document::BatchInsertExtras {
                 resolved: resolved_sum_targets,
                 deferred: deferred_sum_targets,
+                valid_times,
             },
             PutFields {
                 returning: ReturningFields {
@@ -210,6 +228,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             returning,
             rls_filters,
             declared_primary_key,
+            valid_time,
         } => document::bulk_dml(
             database_id,
             collection,
@@ -223,6 +242,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                     rls_filters,
                 },
                 declared_primary_key: declared_primary_key.clone(),
+                valid_time: *valid_time,
             },
         ),
         ReplicatedWrite::ApplyBalanceDelta {
@@ -250,7 +270,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
         ReplicatedWrite::DocumentResolvedWrite {
             mutations,
             response_payload,
-        } => document::resolved_write(database_id, mutations, response_payload),
+        } => super::document_resolved::resolved_write(database_id, mutations, response_payload),
         ReplicatedWrite::MergeApply {
             target_collection,
             source,

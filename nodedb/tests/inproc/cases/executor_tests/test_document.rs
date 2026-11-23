@@ -327,6 +327,7 @@ fn batch_insert_docs(
                 nodedb_types::DatabaseId::DEFAULT,
                 collection,
             ),
+            valid_times: vec![Default::default(); documents.len()],
             documents,
             if_absent: false,
             surrogates,

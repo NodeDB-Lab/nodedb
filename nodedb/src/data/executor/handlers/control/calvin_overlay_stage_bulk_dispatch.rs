@@ -63,6 +63,7 @@ impl CoreLoop {
                 resolved_sum_targets,
                 declared_primary_key,
                 system_time,
+                valid_time,
                 ..
             } => self.stage_calvin_bulk_update(CalvinBulkUpdateStage {
                 task,
@@ -78,6 +79,7 @@ impl CoreLoop {
                 },
                 rls_write_check,
                 declared_primary_key: declared_primary_key.as_deref(),
+                valid_time: *valid_time,
             }),
             DocumentOp::PointGet { .. }
             | DocumentOp::PointPut { .. }

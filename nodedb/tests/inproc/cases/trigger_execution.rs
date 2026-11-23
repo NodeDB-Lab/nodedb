@@ -190,6 +190,7 @@ fn classify_point_update() {
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     });
     let info = classify_dml_write(&plan).unwrap();
     assert_eq!(info.collection, "users");

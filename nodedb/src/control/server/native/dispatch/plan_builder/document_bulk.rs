@@ -52,6 +52,9 @@ pub(crate) async fn build_bulk_update(
         // See `build_update`: reads the declared PRIMARY KEY from the catalog.
         declared_primary_key: declared_primary_key(ctx, collection)?,
         system_time: nodedb_types::SystemTimeScope::Current,
+        // The native text protocol carries no valid time: each row keeps
+        // its interval.
+        valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
     }))
 }
 

@@ -136,6 +136,49 @@ impl SparseEngine {
             body: decoded.body.to_vec(),
         }))
     }
+
+    /// The valid interval `(valid_from_ms, valid_until_ms)` of the current
+    /// version of `doc_id`, read inside `txn` so it sees the versions `txn`
+    /// staged. `None` when the row has no live current version.
+    pub fn versioned_current_validity_in_txn(
+        &self,
+        txn: &redb::WriteTransaction,
+        database_id: u64,
+        tenant: u64,
+        coll: &str,
+        doc_id: &StorageKey,
+    ) -> crate::Result<Option<(i64, i64)>> {
+        let t = txn
+            .open_table(DOCUMENTS_VERSIONED)
+            .map_err(|e| redb_err("open table", e))?;
+        let row = RowRef {
+            database_id,
+            tenant,
+            coll,
+            doc_id,
+        };
+        let Some((_, guard)) = visible_version(&t, row, None)? else {
+            return Ok(None);
+        };
+        let decoded = decode_value(guard.value())?;
+        Ok(decoded
+            .is_live()
+            .then_some((decoded.valid_from_ms, decoded.valid_until_ms)))
+    }
+
+    /// [`Self::versioned_current_validity_in_txn`] read outside any write
+    /// transaction.
+    pub fn versioned_current_validity(
+        &self,
+        database_id: u64,
+        tenant: u64,
+        coll: &str,
+        doc_id: &StorageKey,
+    ) -> crate::Result<Option<(i64, i64)>> {
+        Ok(self
+            .versioned_get_stamped(database_id, tenant, coll, doc_id, None)?
+            .map(|version| (version.valid_from_ms, version.valid_until_ms)))
+    }
 }
 
 #[cfg(test)]

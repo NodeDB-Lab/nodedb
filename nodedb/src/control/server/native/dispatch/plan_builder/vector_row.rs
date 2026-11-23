@@ -176,6 +176,9 @@ pub(super) async fn build_row_insert(
                 returning: None,
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                // A vector row write carries no valid time.
+                valid_time: None,
+                on_conflict_valid_time: Default::default(),
             }))
         }
     }
@@ -241,6 +244,9 @@ pub(super) async fn build_row_batch(
             }
             Ok(PhysicalPlan::Document(DocumentOp::BatchUpsert {
                 collection: qualified,
+                // A vector row write carries no valid time.
+                valid_times: vec![None; documents.len()],
+                on_conflict_valid_time: Default::default(),
                 documents,
                 surrogates,
                 on_conflict_updates: Vec::new(),

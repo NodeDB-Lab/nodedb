@@ -6,7 +6,9 @@
 //! target-surrogate resolution, copied onto the record so no applier re-derives it.
 
 use super::super::types::{BalanceDeltaFields, ReplicatedSumTarget, ReplicatedWrite};
-use nodedb_physical::physical_plan::{DocumentResolvedMutation, ResolvedSumTarget, UpdateValue};
+use nodedb_physical::physical_plan::{
+    DocumentResolvedMutation, ResolvedSumTarget, UpdateValue, ValidTimeBounds, ValidTimeChange,
+};
 use nodedb_types::Surrogate;
 
 /// `resolved_sum_targets` + `deferred_sum_targets` bundled for `point_insert`
@@ -64,11 +66,18 @@ pub(super) fn point_put(
     }
 }
 
+/// How an inserted row meets a present key, and the valid interval its
+/// version takes. Bundled for the same arity reason as `SumFields`.
+pub(super) struct InsertIntent {
+    pub if_absent: bool,
+    pub valid_time: ValidTimeBounds,
+}
+
 pub(super) fn point_insert(
     collection: &str,
     document_id: &str,
     value: &[u8],
-    if_absent: bool,
+    intent: InsertIntent,
     surrogate: u32,
     sums: SumFields<'_>,
     fields: WirePut<'_>,
@@ -77,13 +86,14 @@ pub(super) fn point_insert(
         collection: collection.to_owned(),
         document_id: document_id.to_owned(),
         value: value.to_vec(),
-        if_absent,
+        if_absent: intent.if_absent,
         surrogate,
         resolved_sum_targets: wire_target_bindings(sums.resolved),
         deferred_sum_targets: sums.deferred.to_vec(),
         returning: fields.returning.returning,
         rls_filters: fields.returning.rls_filters.to_vec(),
         rls_write_check: fields.rls_write_check.clone(),
+        valid_time: intent.valid_time,
     }
 }
 
@@ -105,10 +115,17 @@ pub(super) fn point_delete(
     }
 }
 
+/// The SET clause of an update record: field assignments and the
+/// valid-time change apart from them.
+pub(super) struct UpdateFields<'a> {
+    pub updates: &'a [(String, UpdateValue)],
+    pub valid_time: ValidTimeChange,
+}
+
 pub(super) fn point_update(
     collection: &str,
     document_id: &str,
-    updates: &[(String, UpdateValue)],
+    set: UpdateFields<'_>,
     surrogate: Option<u32>,
     resolved_sum_targets: &[ResolvedSumTarget],
     returning: WireReturning<'_>,
@@ -117,20 +134,29 @@ pub(super) fn point_update(
     ReplicatedWrite::PointUpdate {
         collection: collection.to_owned(),
         document_id: document_id.to_owned(),
-        updates: updates.to_vec(),
+        updates: set.updates.to_vec(),
         surrogate,
         resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
         returning: returning.returning,
         rls_filters: returning.rls_filters.to_vec(),
         declared_primary_key: declared_primary_key.map(str::to_owned),
+        valid_time: set.valid_time,
     }
+}
+
+/// What an upsert record does on a present key, and the valid time of each
+/// branch.
+pub(super) struct UpsertConflict<'a> {
+    pub on_conflict_updates: &'a [(String, UpdateValue)],
+    pub valid_time: Option<ValidTimeBounds>,
+    pub on_conflict_valid_time: ValidTimeChange,
 }
 
 pub(super) fn upsert(
     collection: &str,
     document_id: &str,
     value: &[u8],
-    on_conflict_updates: &[(String, UpdateValue)],
+    conflict: UpsertConflict<'_>,
     surrogate: u32,
     resolved_sum_targets: &[ResolvedSumTarget],
     returning: WireReturning<'_>,
@@ -139,25 +165,29 @@ pub(super) fn upsert(
         collection: collection.to_owned(),
         document_id: document_id.to_owned(),
         value: value.to_vec(),
-        on_conflict_updates: on_conflict_updates.to_vec(),
+        on_conflict_updates: conflict.on_conflict_updates.to_vec(),
         surrogate,
         resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
         returning: returning.returning,
         rls_filters: returning.rls_filters.to_vec(),
+        valid_time: conflict.valid_time,
+        on_conflict_valid_time: conflict.on_conflict_valid_time,
     }
 }
 
-/// The rows of a page record: `(document_id, value)` pairs and one surrogate
-/// per row.
+/// The rows of a page record: `(document_id, value)` pairs, one surrogate
+/// per row, and the valid interval each row names.
 pub(super) struct PageRows<'a> {
     pub documents: &'a [(String, Vec<u8>)],
     pub surrogates: &'a [Surrogate],
+    pub valid_times: &'a [Option<ValidTimeBounds>],
 }
 
 pub(super) fn batch_upsert(
     collection: &str,
     rows: PageRows<'_>,
     on_conflict_updates: &[(String, UpdateValue)],
+    on_conflict_valid_time: ValidTimeChange,
     resolved_sum_targets: &[ResolvedSumTarget],
     returning: WireReturning<'_>,
 ) -> ReplicatedWrite {
@@ -169,14 +199,18 @@ pub(super) fn batch_upsert(
         resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
         returning: returning.returning,
         rls_filters: returning.rls_filters.to_vec(),
+        valid_times: rows.valid_times.to_vec(),
+        on_conflict_valid_time,
     }
 }
 
-/// The rows of a batch insert record and how a present key is judged.
+/// The rows of a batch insert record, how a present key is judged, and the
+/// valid interval of each row.
 pub(super) struct BatchRows<'a> {
     pub documents: &'a [(String, Vec<u8>)],
     pub surrogates: &'a [Surrogate],
     pub if_absent: bool,
+    pub valid_times: &'a [ValidTimeBounds],
 }
 
 pub(super) fn batch_insert(
@@ -190,6 +224,7 @@ pub(super) fn batch_insert(
         documents,
         surrogates,
         if_absent,
+        valid_times,
     } = rows;
     ReplicatedWrite::DocBatchInsert {
         collection: collection.to_owned(),
@@ -201,6 +236,7 @@ pub(super) fn batch_insert(
         returning: fields.returning.returning,
         rls_filters: fields.returning.rls_filters.to_vec(),
         rls_write_check: fields.rls_write_check.clone(),
+        valid_times: valid_times.to_vec(),
     }
 }
 
@@ -241,13 +277,14 @@ pub(super) fn bulk_delete(
         returning,
         rls_filters: rls_filters.to_vec(),
         declared_primary_key: declared_primary_key.map(str::to_owned),
+        valid_time: ValidTimeChange::default(),
     }
 }
 
 pub(super) fn bulk_update(
     collection: &str,
     filters: &[u8],
-    updates: &[(String, UpdateValue)],
+    set: UpdateFields<'_>,
     resolved_sum_targets: &[ResolvedSumTarget],
     returning: Option<Vec<u8>>,
     rls_filters: &[u8],
@@ -257,11 +294,12 @@ pub(super) fn bulk_update(
         collection: collection.to_owned(),
         filters: filters.to_vec(),
         is_update: true,
-        updates: updates.to_vec(),
+        updates: set.updates.to_vec(),
         resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
         returning,
         rls_filters: rls_filters.to_vec(),
         declared_primary_key: declared_primary_key.map(str::to_owned),
+        valid_time: set.valid_time,
     }
 }
 
@@ -287,6 +325,7 @@ pub(super) fn resolved_write(
                     value,
                     precondition,
                     resolved_sum_targets,
+                    valid_time,
                 } => W::Put {
                     collection: collection.as_str().to_owned(),
                     document_id: document_id.clone(),
@@ -294,6 +333,7 @@ pub(super) fn resolved_write(
                     value: value.clone(),
                     precondition: precondition.clone(),
                     resolved_sum_targets: wire_target_bindings(resolved_sum_targets),
+                    valid_time: *valid_time,
                 },
                 DocumentResolvedMutation::Delete {
                     collection,

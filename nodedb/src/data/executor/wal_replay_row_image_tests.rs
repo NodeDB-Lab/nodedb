@@ -205,6 +205,7 @@ fn insert(id: &str, surrogate: u32, value: Vec<u8>, if_absent: bool) -> Physical
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -225,6 +226,7 @@ fn update(
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     })
 }
 
@@ -262,6 +264,7 @@ fn bulk_update(owner: &str, note: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        valid_time: Default::default(),
     })
 }
 

@@ -73,7 +73,7 @@ pub(super) fn doc_scan_mode(
         DocScanMode::AsOf {
             system_as_of: system_time.as_of_ordinal(),
             valid_at_ms,
-            merge_overlay: merges_overlay(system_time, valid_at_ms),
+            merge_overlay: merges_overlay(system_time),
         }
     } else {
         DocScanMode::Current
@@ -82,10 +82,10 @@ pub(super) fn doc_scan_mode(
 
 /// True when a read at `system_time` folds the reading transaction's
 /// staged writes on top of the versions it selects: a current read or a
-/// transaction snapshot read, with no valid-time point. Staged bodies carry
-/// no valid-time history, so a valid-time read never merges them.
-pub(super) fn merges_overlay(system_time: &SystemTimeScope, valid_at_ms: Option<i64>) -> bool {
-    system_time.merges_txn_overlay() && valid_at_ms.is_none()
+/// transaction snapshot read. A valid-time read merges each staged row by
+/// its staged interval.
+pub(super) fn merges_overlay(system_time: &SystemTimeScope) -> bool {
+    system_time.merges_txn_overlay()
 }
 
 /// The error a single-cut read answers `AS OF SYSTEM TIME NULL` with.
@@ -161,10 +161,11 @@ mod tests {
         };
         assert!(!doc_scan_mode(&pinned, None).merges_txn_overlay());
         assert!(doc_scan_mode(&SystemTimeScope::Current, None).merges_txn_overlay());
-        assert!(!doc_scan_mode(&snapshot, Some(5)).merges_txn_overlay());
+        assert!(doc_scan_mode(&snapshot, Some(5)).merges_txn_overlay());
+        assert!(doc_scan_mode(&SystemTimeScope::Current, Some(5)).merges_txn_overlay());
         assert_eq!(point_cut(&snapshot), Some(Some(42_000_000_009)));
-        assert!(merges_overlay(&snapshot, None));
-        assert!(!merges_overlay(&pinned, None));
+        assert!(merges_overlay(&snapshot));
+        assert!(!merges_overlay(&pinned));
     }
 
     #[test]

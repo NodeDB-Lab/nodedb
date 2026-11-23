@@ -139,6 +139,7 @@ fn bulk_update_returns_affected_count() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         }),
     );
 
@@ -194,6 +195,7 @@ fn conditional_decrement_stops_at_zero() {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: Default::default(),
             }),
         );
 
@@ -251,6 +253,7 @@ fn bulk_update_zero_match_returns_zero_affected() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         }),
     );
 
@@ -295,6 +298,7 @@ fn bulk_update_returning_returns_updated_documents() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         }),
     );
 
@@ -338,6 +342,7 @@ fn bulk_update_returning_zero_match_returns_affected_zero() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         }),
     );
 
@@ -374,6 +379,7 @@ fn point_update_returns_affected_count() {
             pk_bytes: b"pu1".to_vec(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         }),
     );
 
@@ -411,6 +417,7 @@ fn point_update_returning_returns_updated_document() {
             pk_bytes: b"pu2".to_vec(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         }),
     );
 
@@ -466,6 +473,7 @@ fn a_transaction_does_not_abort_on_zero_row_update() {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BulkUpdate {
                 collection: nodedb_types::QualifiedCollection::new(
@@ -487,6 +495,7 @@ fn a_transaction_does_not_abort_on_zero_row_update() {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: Default::default(),
             }),
         ],
         10,

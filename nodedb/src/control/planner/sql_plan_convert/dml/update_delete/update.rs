@@ -2,7 +2,7 @@
 
 //! `SqlPlan::Update` → `PhysicalTask` lowering.
 
-use nodedb_sql::types::{EngineType, Filter, SqlExpr, SqlValue};
+use nodedb_sql::types::{EngineType, Filter, SqlExpr, SqlValue, ValidIntervalAssign};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -26,6 +26,8 @@ pub(in crate::control::planner::sql_plan_convert) struct UpdateParams<'a> {
     pub collection: &'a str,
     pub engine: &'a EngineType,
     pub assignments: &'a [(String, SqlExpr)],
+    /// The valid-time change of the SET clause, apart from `assignments`.
+    pub valid_time: ValidIntervalAssign,
     pub filters: &'a [Filter],
     pub target_keys: &'a [SqlValue],
     pub returning: bool,
@@ -40,6 +42,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         collection,
         engine,
         assignments,
+        valid_time,
         filters,
         target_keys,
         returning: _returning,
@@ -171,6 +174,10 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         // An expression assignment evaluates per matched row on the Data Plane.
         // PK-targeted WHERE: convert target_keys to an Eq filter on the PK column.
         let effective_filter = pk_effective_filter(filter_bytes, target_keys)?;
+        // The columnar update reads valid time from its assignments.
+        let updates = assignments_to_update_values(
+            &nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time),
+        )?;
         return Ok(vec![PhysicalTask {
             tenant_id,
             vshard_id: vshard,
@@ -190,6 +197,13 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
 
     // CRDT UPDATE never falls through to `DocumentOp`, which will bypass convergence.
     let is_crdt = super::super::crdt_gate::document_collection_is_crdt(ctx, collection_key)?;
+    super::super::valid_time::refuse_crdt_valid_time(
+        collection,
+        is_crdt && !valid_time.is_unchanged(),
+    )?;
+    // A document version keeps the replaced version's interval except for
+    // the bounds this change names.
+    let valid_change = super::super::valid_time::document_change(&valid_time);
     if is_crdt && target_keys.is_empty() {
         return Err(crate::Error::BadRequest {
             detail: format!(
@@ -271,6 +285,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: valid_change,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
@@ -313,6 +328,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                     rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
                     resolved_sum_targets: Vec::new(),
                     declared_primary_key: declared_primary_key.clone(),
+                    valid_time: valid_change,
                 })
             };
             tasks.push(PhysicalTask {
@@ -358,6 +374,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: valid_change,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
@@ -434,6 +451,7 @@ mod tests {
             collection,
             engine: &EngineType::DocumentSchemaless,
             assignments,
+            valid_time: ValidIntervalAssign::default(),
             filters: &[],
             target_keys,
             returning,

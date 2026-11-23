@@ -500,6 +500,8 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_time: None,
+                on_conflict_valid_time: Default::default(),
             }),
             Some(LockKey::Surrogate {
                 collection: Arc::from("docs"),

@@ -166,6 +166,12 @@ async fn run_insert_select(
                 database_id,
                 target_collection.to_string(),
             )?,
+            // `INSERT ... SELECT` names no valid-time column: the planner
+            // refuses one, so each copied row is valid for all time.
+            valid_times: vec![
+                nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME;
+                documents.len()
+            ],
             documents,
             // A copied row whose key the target already holds is refused,
             // as a VALUES row is.

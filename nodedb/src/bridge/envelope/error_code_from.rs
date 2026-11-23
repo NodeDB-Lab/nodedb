@@ -214,6 +214,7 @@ impl From<crate::Error> for ErrorCode {
             crate::Error::DataPlane(code) => code,
             // Class `22`, the class the Control Plane gives both.
             e @ (crate::Error::OffsetRegression { .. }
+            | crate::Error::ReservedStrictField { .. }
             | crate::Error::BackupTenantMismatch { .. }
             | crate::Error::InvalidLimitValue { .. }
             | crate::Error::MixedSrid { .. }

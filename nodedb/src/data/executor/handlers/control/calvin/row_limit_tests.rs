@@ -50,6 +50,7 @@ fn large_insert(len: usize) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 

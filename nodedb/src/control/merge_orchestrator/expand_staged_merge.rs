@@ -307,6 +307,9 @@ async fn emit_arms(
                     rls_write_check: rls_write_check.clone(),
                     resolved_sum_targets: Vec::new(),
                     deferred_sum_targets: Vec::new(),
+                    // The planner refuses a MERGE that names a valid-time
+                    // column, so an inserted row is valid for all time.
+                    valid_time: nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME,
                 }),
             ),
         ));

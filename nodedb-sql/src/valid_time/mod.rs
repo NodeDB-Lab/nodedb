@@ -20,7 +20,6 @@ pub(crate) use assign::extract_valid_assign;
 pub(crate) use clause::{refuse_temporal_clause, refuse_temporal_clause_on};
 pub(crate) use columns::{check_write_column, refuse_valid_column};
 pub(crate) use refuse::{
-    DOCUMENT_WRITE, KV_WRITE, SPATIAL_WRITE, VECTOR_PRIMARY_WRITE, refuse_assign,
-    refuse_row_intervals,
+    KV_WRITE, SPATIAL_WRITE, VECTOR_PRIMARY_WRITE, refuse_assign, refuse_row_intervals,
 };
 pub(crate) use rows::extract_valid_rows;

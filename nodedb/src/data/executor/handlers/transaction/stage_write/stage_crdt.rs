@@ -221,12 +221,14 @@ impl CoreLoop {
     fn stage_crdt_encode_row(&self, ctx: &StageCtx<'_>, row: ValueMap) -> crate::Result<Vec<u8>> {
         let loro = nodedb_crdt::loro_value::value_to_loro(&Value::Object(row))?;
         let raw = crdt_row_body(&loro)?;
+        // A CRDT document stores no valid time: its row is valid for all time.
         self.stage_encode_put_body(
             ctx.database_id,
             ctx.tid,
             ctx.collection,
             ctx.surrogate,
             &raw,
+            nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME,
         )
     }
 }

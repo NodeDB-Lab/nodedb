@@ -149,6 +149,7 @@ fn a_replica_decides_from_the_values_the_leader_bound() {
         rls_write_check: RlsWriteCheck::from_injected(compiled.clone()),
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
+        valid_time: Default::default(),
     });
     let write = ReplicableWrite::decide_for_replication(&plan).expect("record carries policy");
     let entry = to_replicated_entry(

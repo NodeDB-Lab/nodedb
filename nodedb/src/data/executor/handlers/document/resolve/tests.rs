@@ -56,6 +56,7 @@ fn put(
         } else {
             Vec::new()
         },
+        valid_time: Default::default(),
     }
 }
 

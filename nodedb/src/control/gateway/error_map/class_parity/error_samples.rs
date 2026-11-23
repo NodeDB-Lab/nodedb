@@ -221,6 +221,10 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             collection: collection(),
             column: "x".into(),
         },
+        E::ReservedStrictField {
+            collection: collection(),
+            column: "__valid_from_ms".into(),
+        },
         E::DivisionByZero,
         E::DataException { detail: text() },
         E::InvalidArgumentForLogarithm { detail: text() },

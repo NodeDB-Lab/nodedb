@@ -53,6 +53,7 @@ impl CoreLoop {
                     resolved_sum_targets,
                     document_id,
                     pk_bytes: _,
+                    valid_time,
                 } => self.apply_resolved_document_put(
                     task,
                     &txn,
@@ -66,6 +67,7 @@ impl CoreLoop {
                         precondition: precondition.as_deref(),
                         resolved_sum_targets,
                         rls_write_check,
+                        valid_time: *valid_time,
                     },
                 ),
                 DocumentResolvedMutation::Delete {

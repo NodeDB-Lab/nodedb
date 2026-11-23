@@ -28,6 +28,7 @@ impl TxnOverlay {
                 o.by_surrogate.run_heap_bytes()
                     + o.doc_id_to_surrogate.run_heap_bytes()
                     + o.ttl_by_surrogate.run_heap_bytes()
+                    + o.valid_by_surrogate.run_heap_bytes()
                     + o.base_pk_by_surrogate.run_heap_bytes()
             })
             .sum::<usize>()

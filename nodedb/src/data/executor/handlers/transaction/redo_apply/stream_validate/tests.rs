@@ -543,6 +543,7 @@ fn every_unique_handover_record_validates_alike() {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     ];
     let content = plan_content(&mut held.core, &plans, false);

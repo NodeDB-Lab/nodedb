@@ -227,6 +227,8 @@ pub enum DocumentResolvedMutationWire {
         /// `(target collection, join value)` -> target surrogate, resolved by
         /// the proposing node; no applying node can resolve it locally.
         resolved_sum_targets: Vec<ReplicatedSumTarget>,
+        /// The valid interval the stored version takes, decided at resolve.
+        valid_time: nodedb_physical::physical_plan::ValidTimeBounds,
     },
     Delete {
         collection: String,

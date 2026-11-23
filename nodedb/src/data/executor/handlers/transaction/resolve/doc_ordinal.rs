@@ -95,6 +95,25 @@ impl<'a> DocOrdinals<'a> {
     pub(super) fn for_staged_row(&self, surrogate: u32) -> crate::Result<i64> {
         self.for_row(&StorageKey::for_surrogate(Surrogate::new(surrogate)))
     }
+
+    /// The valid interval of a staged put that recorded none: the stored
+    /// current version's, else all time.
+    ///
+    /// Every staged document put records its interval in the overlay, and
+    /// the resolve reads that first. This is the fallback for a put staged
+    /// without one: it keeps its row's interval, as an autocommit PUT keeps
+    /// it.
+    pub(super) fn valid_for_staged_row(&self, surrogate: u32) -> crate::Result<(i64, i64)> {
+        Ok(self
+            .sparse
+            .versioned_current_validity(
+                self.database_id,
+                self.tenant,
+                self.collection,
+                &StorageKey::for_surrogate(Surrogate::new(surrogate)),
+            )?
+            .unwrap_or((i64::MIN, i64::MAX)))
+    }
 }
 
 #[cfg(test)]

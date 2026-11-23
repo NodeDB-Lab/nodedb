@@ -147,6 +147,7 @@ fn doc_insert(id: &str, surrogate: u32) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 

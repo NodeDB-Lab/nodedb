@@ -630,6 +630,7 @@ mod tests {
                     wal_lsn: None,
                     resolved_targets: &[],
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                    valid_time: Default::default(),
                 },
             )
             .unwrap();

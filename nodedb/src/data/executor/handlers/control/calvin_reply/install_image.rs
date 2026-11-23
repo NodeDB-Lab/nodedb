@@ -110,7 +110,9 @@ impl CoreLoop {
             at.collection.to_string(),
         );
         // A read never shows the version stamp, so the stage's ordinal
-        // stands in for the one the install pins.
+        // stands in for the one the install pins. The image is a RETURNING
+        // row only. Its decode drops the reserved tuple slots, so the valid
+        // interval stays all time here and never reaches storage.
         let body = self
             .build_stored_body(StoredBodyInput {
                 config_key: &config_key,
@@ -195,6 +197,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 

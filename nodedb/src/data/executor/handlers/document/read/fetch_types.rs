@@ -24,6 +24,7 @@ pub(in crate::data::executor) enum DocScanMode {
     },
     /// Every system-time version of every document (`AS OF SYSTEM TIME NULL`
     /// audit log), each row carrying the synthetic `_ts_*` temporal columns.
+    /// Inside a transaction its staged puts follow as the newest versions.
     AllVersions { valid_at_ms: Option<i64> },
 }
 
@@ -31,6 +32,16 @@ impl DocScanMode {
     /// True for a current-time read.
     pub(in crate::data::executor) fn is_current(&self) -> bool {
         matches!(self, DocScanMode::Current)
+    }
+
+    /// The valid-time instant the read selects, `None` for no instant.
+    pub(in crate::data::executor) fn valid_at_ms(&self) -> Option<i64> {
+        match self {
+            DocScanMode::Current => None,
+            DocScanMode::AsOf { valid_at_ms, .. } | DocScanMode::AllVersions { valid_at_ms } => {
+                *valid_at_ms
+            }
+        }
     }
 
     /// True when the read folds this transaction's staging overlay onto the

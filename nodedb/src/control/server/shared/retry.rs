@@ -166,6 +166,7 @@ impl RetryableSchemaChange for Error {
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
             | Error::UnknownStrictField { .. }
+            | Error::ReservedStrictField { .. }
             | Error::DivisionByZero
             | Error::DataException { .. }
             | Error::MixedSrid { .. }

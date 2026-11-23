@@ -196,6 +196,9 @@ impl CoreLoop {
                 // A derived write carries no user intent: guards inject, and
                 // nothing the user wrote is judged.
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::InjectOnly,
+                // The balance moves on the target row's current version: the
+                // new version keeps that version's valid interval.
+                valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
             },
         );
         self.set_row_layout(outer_layout);

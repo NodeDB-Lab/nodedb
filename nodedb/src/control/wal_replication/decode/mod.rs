@@ -26,6 +26,7 @@ mod ctx;
 mod document;
 mod document_index;
 mod document_join;
+mod document_resolved;
 mod entry;
 mod entry_array;
 mod entry_columnar_family;

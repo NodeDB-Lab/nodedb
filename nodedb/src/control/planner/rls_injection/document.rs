@@ -311,6 +311,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            valid_time: Default::default(),
         })
     }
 
@@ -329,6 +330,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         })
     }
 
@@ -402,6 +404,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
+            valid_times: vec![Default::default(); 2],
         });
         inject(&mut plan, &store).expect("compile authenticated policy");
         assert!(write_check(&plan).has_predicate());
@@ -519,6 +522,8 @@ mod tests {
             returning: None,
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
+            valid_time: None,
+            on_conflict_valid_time: Default::default(),
         });
         assert!(inject(&mut plan, &store).is_ok());
         assert!(write_check(&plan).has_predicate());
@@ -719,6 +724,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         });
         assert!(inject(&mut plan, &store).is_ok());
         match &plan {

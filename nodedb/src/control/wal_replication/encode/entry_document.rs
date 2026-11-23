@@ -58,11 +58,15 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // See `PointPut`.
             resolved_sum_targets,
             deferred_sum_targets,
+            valid_time,
         } => document::point_insert(
             collection.as_str(),
             document_id,
             value,
-            *if_absent,
+            document::InsertIntent {
+                if_absent: *if_absent,
+                valid_time: *valid_time,
+            },
             surrogate.as_u32(),
             SumFields {
                 resolved: resolved_sum_targets,
@@ -112,10 +116,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // Carried on the record so an applier can enforce NOT NULL on the
             // computed post-image — see `decode/document.rs`.
             declared_primary_key,
+            valid_time,
         } => document::point_update(
             collection.as_str(),
             document_id,
-            updates,
+            document::UpdateFields {
+                updates,
+                valid_time: *valid_time,
+            },
             surrogate.map(|s| s.as_u32()),
             resolved_sum_targets,
             WireReturning {
@@ -136,11 +144,17 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             rls_filters,
             // See `PointPut`.
             resolved_sum_targets,
+            valid_time,
+            on_conflict_valid_time,
         } => document::upsert(
             collection.as_str(),
             document_id,
             value,
-            on_conflict_updates,
+            document::UpsertConflict {
+                on_conflict_updates,
+                valid_time: *valid_time,
+                on_conflict_valid_time: *on_conflict_valid_time,
+            },
             surrogate.as_u32(),
             resolved_sum_targets,
             WireReturning {
@@ -159,13 +173,17 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             rls_filters,
             // See `PointPut`.
             resolved_sum_targets,
+            valid_times,
+            on_conflict_valid_time,
         } => document::batch_upsert(
             collection.as_str(),
             document::PageRows {
                 documents,
                 surrogates,
+                valid_times,
             },
             on_conflict_updates,
+            *on_conflict_valid_time,
             resolved_sum_targets,
             WireReturning {
                 returning: encode_returning(returning),
@@ -214,10 +232,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             declared_primary_key,
             // See `BulkDelete`.
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time,
         } => document::bulk_update(
             collection.as_str(),
             filters,
-            updates,
+            document::UpdateFields {
+                updates,
+                valid_time: *valid_time,
+            },
             resolved_sum_targets,
             encode_returning(returning),
             rls_filters,
@@ -234,12 +256,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // See `PointPut`.
             resolved_sum_targets,
             deferred_sum_targets,
+            valid_times,
         } => document::batch_insert(
             collection.as_str(),
             document::BatchRows {
                 documents,
                 surrogates,
                 if_absent: *if_absent,
+                valid_times,
             },
             resolved_sum_targets,
             deferred_sum_targets,

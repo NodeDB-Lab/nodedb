@@ -46,7 +46,7 @@ impl CoreLoop {
                         rls_filters,
                         system_as_of,
                         valid_at_ms: *valid_at_ms,
-                        merge_overlay: merges_overlay(system_time, *valid_at_ms),
+                        merge_overlay: merges_overlay(system_time),
                     },
                 )
             }
@@ -87,6 +87,7 @@ impl CoreLoop {
                 rls_write_check,
                 resolved_sum_targets,
                 deferred_sum_targets,
+                valid_time,
             } => self.execute_point_insert(point::insert::PointInsertParams {
                 task,
                 tid,
@@ -100,6 +101,7 @@ impl CoreLoop {
                 rls_write_check,
                 resolved_sum_targets,
                 deferred_sum_targets,
+                valid_time: *valid_time,
             }),
 
             DocumentOp::PointDelete {
@@ -136,6 +138,7 @@ impl CoreLoop {
                 rls_write_check,
                 resolved_sum_targets,
                 declared_primary_key,
+                valid_time,
             } => self.execute_point_update(
                 task,
                 point::update::PointUpdateParams {
@@ -149,6 +152,7 @@ impl CoreLoop {
                     rls_write_check,
                     resolved_sum_targets,
                     declared_primary_key: declared_primary_key.as_deref(),
+                    valid_time: *valid_time,
                 },
             ),
 

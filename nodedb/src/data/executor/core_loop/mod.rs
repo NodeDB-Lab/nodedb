@@ -64,6 +64,7 @@ mod tick;
 mod ts_declared_schema;
 pub(in crate::data::executor) mod ts_replay_state;
 pub(in crate::data::executor) mod txn_validate;
+pub(in crate::data::executor) mod valid_time;
 pub(in crate::data::executor) mod vector_build_queue;
 mod vector_index_rebuild;
 mod vector_index_seed;

@@ -62,6 +62,7 @@ pub(super) fn doc_insert(
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -210,6 +211,7 @@ pub(super) fn doc_update(id: &str, surrogate: u32, a: &str) -> PhysicalPlan {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     })
 }
 

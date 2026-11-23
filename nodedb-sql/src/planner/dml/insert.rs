@@ -713,18 +713,43 @@ mod valid_time_tests {
         assert!(matches!(fault, Fault::BadTimeString { .. }), "{fault}");
     }
 
-    /// A document write plan has no place for an interval, so the write is
-    /// refused rather than dropping it.
+    /// A bitemporal document insert carries each row's interval on its plan,
+    /// and the row body holds no valid-time column.
     #[test]
-    fn a_document_write_with_valid_time_is_refused() {
+    fn a_bitemporal_document_insert_carries_the_interval() {
         for engine in [EngineType::DocumentSchemaless, EngineType::DocumentStrict] {
             let catalog = one(engine, true);
+            let (rows, valid_time) = insert_parts(
+                plan(
+                    "INSERT INTO t (id, v, _ts_valid_from, _ts_valid_until) \
+                     VALUES (1, 1, 5, 9)",
+                    &catalog,
+                )
+                .expect("plans"),
+            );
+            assert_eq!(
+                valid_time,
+                [Some(ValidInterval {
+                    from_ms: 5,
+                    until_ms: Some(9)
+                })],
+                "{engine:?}"
+            );
+            assert!(!holds_valid_column(&rows[0]), "{engine:?}: {rows:?}");
+        }
+    }
+
+    /// A document collection that is not bitemporal refuses the columns.
+    #[test]
+    fn a_document_write_without_valid_time_refuses_the_columns() {
+        for engine in [EngineType::DocumentSchemaless, EngineType::DocumentStrict] {
+            let catalog = one(engine, false);
             let fault = refusal(
                 "INSERT INTO t (id, v, _ts_valid_from) VALUES (1, 1, 5)",
                 &catalog,
             );
             assert!(
-                matches!(fault, Fault::UnsupportedTarget { ref collection, .. } if collection == "t"),
+                matches!(fault, Fault::NotBitemporal { ref column, .. } if column == "_ts_valid_from"),
                 "{engine:?}: {fault}"
             );
         }

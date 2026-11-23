@@ -129,6 +129,7 @@ fn batch(amount: i64, if_absent: bool) -> DocumentOp {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_times: vec![Default::default()],
     }
 }
 
@@ -143,6 +144,8 @@ fn upsert(amount: i64) -> DocumentOp {
         returning: None,
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
+        valid_time: None,
+        on_conflict_valid_time: Default::default(),
     }
 }
 
@@ -156,6 +159,8 @@ fn batch_upsert(amount: i64) -> DocumentOp {
         returning: None,
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
+        valid_times: vec![None],
+        on_conflict_valid_time: Default::default(),
     }
 }
 

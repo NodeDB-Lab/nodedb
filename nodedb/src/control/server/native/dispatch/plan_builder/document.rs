@@ -301,6 +301,12 @@ pub(crate) async fn build_batch_insert(
     }
     Ok(PhysicalPlan::Document(DocumentOp::BatchInsert {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
+        // The native text protocol carries no valid time: each row is
+        // valid for all time.
+        valid_times: vec![
+            nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME;
+            documents.len()
+        ],
         documents,
         // A batch insert inserts: a key already stored is refused.
         if_absent: false,
@@ -349,6 +355,9 @@ pub(crate) async fn build_update(
         // Read from the catalog so a declared PRIMARY KEY refuses a
         // NULL/omitted value the same way under this protocol as under SQL.
         declared_primary_key: declared_primary_key(ctx, collection)?,
+        // The native text protocol carries no valid time: the row keeps its
+        // interval.
+        valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
     }))
 }
 
@@ -420,5 +429,9 @@ pub(crate) async fn build_upsert(
         returning: None,
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
+        // No valid time: an absent key stores all time, a stored key keeps
+        // its interval.
+        valid_time: None,
+        on_conflict_valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
     }))
 }

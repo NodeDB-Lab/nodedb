@@ -36,6 +36,8 @@ pub(super) struct OverwriteCtx<'a> {
     /// The row's current stored bytes, already read by the probe in
     /// `execute_upsert` — this branch never re-reads it.
     pub current_bytes: Vec<u8>,
+    /// The interval the row names and the change `DO UPDATE SET` makes.
+    pub valid_time: nodedb_physical::physical_plan::UpsertValidTime,
 }
 
 impl CoreLoop {
@@ -61,7 +63,9 @@ impl CoreLoop {
             hook_ctx,
             strict_schema,
             current_bytes,
+            valid_time,
         } = ctx;
+        let assigns = valid_time.conflict_assigns(!on_conflict_updates.is_empty());
 
         let storage_key = StorageKey::for_surrogate(surrogate);
         // The plan's `document_id` is the row's client identity: the write
@@ -74,7 +78,13 @@ impl CoreLoop {
         // typeguards judge.
         let mut merged =
             match decode_stored_row(&current_bytes, strict_schema).and_then(|existing| {
-                merge_upsert_body(existing, value, on_conflict_updates, &self.crs_context())
+                merge_upsert_body(
+                    existing,
+                    value,
+                    on_conflict_updates,
+                    assigns,
+                    &self.crs_context(),
+                )
             }) {
                 Ok(merged) => merged,
                 Err(e) => return self.response_error(task, e),
@@ -139,6 +149,7 @@ impl CoreLoop {
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Assigned(
                         &assigned,
                     ),
+                    valid_time: valid_time.on_conflict(assigns),
                 },
             )
             .and_then(|prepared| {

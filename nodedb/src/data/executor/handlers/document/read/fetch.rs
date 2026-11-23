@@ -197,6 +197,37 @@ impl CoreLoop {
                     )?;
                     rows.push((row.doc_id, with_ts));
                 }
+                // Inside a transaction its staged puts follow as the newest
+                // versions, with their staged intervals.
+                if let (Some(txn_id), StoredBody::Document(schema)) = (task.request.txn_id, stored)
+                {
+                    let coll_key = (
+                        task.request.database_id,
+                        crate::types::TenantId::new(tid),
+                        collection.to_string(),
+                    );
+                    let staged_held = HeldEvalError::default();
+                    let matches = |doc_id: &StorageKey, body: &[u8]| {
+                        staged_held.check(|| {
+                            stored.matches(filter_predicates, doc_id, body, &identity_column, &crs)
+                        })
+                    };
+                    let render = |body: &[u8]| match schema {
+                        Some(schema) => strict_audit_body(body, schema),
+                        None => Ok(body.to_vec()),
+                    };
+                    self.append_staged_audit_versions(
+                        super::audit_staged::StagedAuditRead {
+                            txn_id,
+                            coll_key: &coll_key,
+                            valid_at_ms: *valid_at_ms,
+                            matches: &matches,
+                            render: &render,
+                        },
+                        &mut rows,
+                    )?;
+                    staged_held.finish::<_, crate::Error>(())?;
+                }
                 Ok(FetchedRows {
                     rows,
                     effective_schema: None,

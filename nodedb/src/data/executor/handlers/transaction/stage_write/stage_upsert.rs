@@ -12,8 +12,17 @@
 //! and that the result lands in the per-transaction overlay instead of
 //! durable storage.
 
-use nodedb_physical::physical_plan::{StorageMode, UpdateValue};
+use nodedb_physical::physical_plan::{StorageMode, UpdateValue, UpsertValidTime, ValidTimeBounds};
 use nodedb_types::columnar::StrictSchema;
+
+/// The conflict branch of one staged upsert.
+struct StagedConflict<'a> {
+    on_conflict_updates: &'a [(String, UpdateValue)],
+    /// True when the conflict runs `DO UPDATE SET`, field or valid time.
+    assigns: bool,
+    /// The merged row's valid interval, encoded into a strict tuple.
+    valid: ValidTimeBounds,
+}
 
 use super::context::StageCtx;
 use crate::bridge::envelope::Response;
@@ -34,6 +43,7 @@ impl CoreLoop {
         value: &[u8],
         on_conflict_updates: &[(String, UpdateValue)],
         rls_write_check: &nodedb_types::RlsWriteCheck,
+        valid_time: UpsertValidTime,
     ) -> Response {
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document",
@@ -46,6 +56,16 @@ impl CoreLoop {
             Ok(b) => b,
             Err(e) => return self.response_error(ctx.task, e),
         };
+        // A conflict that sets only valid time is an update of the row.
+        let assigns = valid_time.conflict_assigns(!on_conflict_updates.is_empty());
+        let change = match existing_bytes {
+            None => valid_time.on_insert(),
+            Some(_) => valid_time.on_conflict(assigns),
+        };
+        let valid = match self.stage_resolve_valid(ctx, change) {
+            Ok(valid) => valid,
+            Err(e) => return self.response_error(ctx.task, e),
+        };
 
         let (stored_bytes, op) = match existing_bytes {
             None => {
@@ -55,6 +75,7 @@ impl CoreLoop {
                     ctx.collection,
                     ctx.surrogate,
                     value,
+                    valid,
                 ) {
                     Ok(b) => b,
                     Err(e) => return self.response_error(ctx.task, e),
@@ -62,7 +83,16 @@ impl CoreLoop {
                 (body, "insert")
             }
             Some(current_bytes) => {
-                match self.stage_merge_upsert(ctx, &current_bytes, value, on_conflict_updates) {
+                match self.stage_merge_upsert(
+                    ctx,
+                    &current_bytes,
+                    value,
+                    StagedConflict {
+                        on_conflict_updates,
+                        assigns,
+                        valid,
+                    },
+                ) {
                     Ok(b) => (b, "update"),
                     Err(e) => return self.response_error(ctx.task, e),
                 }
@@ -86,7 +116,7 @@ impl CoreLoop {
             return self.response_error(ctx.task, e);
         }
 
-        if let Err(e) = self.stage_put(ctx, stored_bytes) {
+        if let Err(e) = self.stage_put_valid(ctx, stored_bytes, valid) {
             return self.response_error(ctx.task, e);
         }
 
@@ -101,8 +131,13 @@ impl CoreLoop {
         ctx: &StageCtx<'_>,
         current_bytes: &[u8],
         value: &[u8],
-        on_conflict_updates: &[(String, UpdateValue)],
+        conflict: StagedConflict<'_>,
     ) -> crate::Result<Vec<u8>> {
+        let StagedConflict {
+            on_conflict_updates,
+            assigns,
+            valid,
+        } = conflict;
         let config_key = (
             crate::types::DatabaseId::new(ctx.database_id),
             TenantId::new(ctx.tid),
@@ -125,23 +160,32 @@ impl CoreLoop {
         let new_val = doc_format::decode_document_value(value)?;
 
         // The fields this merge writes: the `ON CONFLICT DO UPDATE SET`
-        // targets, else every field of the incoming body.
-        let assigned: Vec<String> = if on_conflict_updates.is_empty() {
+        // targets, else every field of the incoming body. A conflict that
+        // sets only valid time assigns no field.
+        let assigned: Vec<String> = if assigns {
+            write_body::assigned_names(on_conflict_updates)
+        } else {
             match &new_val {
                 nodedb_types::Value::Object(fields) => fields.keys().cloned().collect(),
                 _ => Vec::new(),
             }
-        } else {
-            write_body::assigned_names(on_conflict_updates)
         };
+        if let Some(config) = self.install_doc_config(&config_key)? {
+            strict_format::refuse_reserved_strict_field(
+                &config.storage_mode,
+                ctx.collection,
+                GuardScope::Assigned(&assigned),
+                std::iter::empty(),
+            )?;
+        }
 
         // The merged row is a row body: it derives under the install config
         // and its CRS set. A pinned stage's are its proposer's.
         let crs = self.install_crs_context();
-        let merged = if on_conflict_updates.is_empty() {
-            merge_values(existing_val, new_val)
-        } else {
+        let merged = if assigns {
             apply_on_conflict_updates(existing_val, &new_val, on_conflict_updates, &crs)?
+        } else {
+            merge_values(existing_val, new_val)
         };
 
         // Apply typeguards and generated columns to the merged row, as the
@@ -185,8 +229,8 @@ impl CoreLoop {
                     &merged,
                     schema,
                     sys_from,
-                    i64::MIN,
-                    i64::MAX,
+                    valid.from_ms,
+                    valid.until_ms,
                     ctx.collection,
                 )
             } else {

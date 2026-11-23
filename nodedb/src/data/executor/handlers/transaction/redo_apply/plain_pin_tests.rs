@@ -72,6 +72,7 @@ fn batch_insert(status: &str) -> DocumentOp {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
+        valid_times: vec![Default::default()],
     }
 }
 
@@ -86,6 +87,8 @@ fn upsert(status: &str) -> DocumentOp {
         returning: None,
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
+        valid_time: None,
+        on_conflict_valid_time: Default::default(),
     }
 }
 
@@ -108,6 +111,7 @@ pub(super) fn point_update(status: &str) -> DocumentOp {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     }
 }
 
@@ -176,6 +180,7 @@ pub(super) fn bulk_update(status: &str) -> DocumentOp {
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
         system_time: SystemTimeScope::Current,
+        valid_time: Default::default(),
     }
 }
 
@@ -252,6 +257,8 @@ pub(super) fn upsert_on_conflict(status: &str) -> DocumentOp {
         returning: None,
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
+        valid_time: None,
+        on_conflict_valid_time: Default::default(),
     }
 }
 
@@ -266,6 +273,8 @@ pub(super) fn batch_upsert_on_conflict(status: &str) -> DocumentOp {
         returning: None,
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
+        valid_times: vec![None],
+        on_conflict_valid_time: Default::default(),
     }
 }
 

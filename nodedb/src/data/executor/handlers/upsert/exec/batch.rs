@@ -43,6 +43,10 @@ pub(in crate::data::executor) struct UpsertBatchParams<'a> {
     pub returning: Option<&'a ReturningSpec>,
     pub rls_filters: &'a [u8],
     pub resolved_sum_targets: &'a [ResolvedSumTarget],
+    /// The interval each row names, parallel to `documents`.
+    pub valid_times: &'a [Option<nodedb_physical::physical_plan::ValidTimeBounds>],
+    /// The valid-time change of `DO UPDATE SET`, one for every row.
+    pub on_conflict_valid_time: nodedb_physical::physical_plan::ValidTimeChange,
 }
 
 impl CoreLoop {
@@ -62,6 +66,8 @@ impl CoreLoop {
             returning,
             rls_filters,
             resolved_sum_targets,
+            valid_times,
+            on_conflict_valid_time,
         } = op
         else {
             return self.response_error(
@@ -83,6 +89,8 @@ impl CoreLoop {
                 returning: returning.as_ref(),
                 rls_filters,
                 resolved_sum_targets,
+                valid_times,
+                on_conflict_valid_time: *on_conflict_valid_time,
             },
         )
     }
@@ -103,6 +111,8 @@ impl CoreLoop {
             returning,
             rls_filters,
             resolved_sum_targets,
+            valid_times,
+            on_conflict_valid_time,
         } = params;
         debug!(
             core = self.core_id,
@@ -151,6 +161,8 @@ impl CoreLoop {
             documents,
             surrogates,
             on_conflict_updates,
+            valid_times,
+            on_conflict_valid_time,
         };
         let keys = match self.plan_upsert_page(&scope, rows) {
             Ok(keys) => keys,
@@ -227,6 +239,7 @@ impl CoreLoop {
                         wal_lsn: task.wal_lsn(),
                         resolved_targets: resolved_sum_targets,
                         guards,
+                        valid_time: key.valid,
                     },
                 )
                 .and_then(|prepared| {

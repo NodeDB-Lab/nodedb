@@ -10,6 +10,7 @@ mod declared;
 mod decode;
 mod encode;
 mod render;
+mod reserved;
 
 pub(crate) use coerce::{coerce_value, float_to_i64};
 pub(crate) use declared::{
@@ -24,3 +25,4 @@ pub(super) use encode::{
     value_to_binary_tuple_bitemporal,
 };
 pub(crate) use render::strict_row_to_msgpack;
+pub(crate) use reserved::refuse_reserved_strict_field;

@@ -148,6 +148,7 @@ fn point_and_upsert_policies_read_defaults_generated_and_coerced_stored_values()
                     rls_write_check: policy(8),
                     resolved_sum_targets: Vec::new(),
                     deferred_sum_targets: Vec::new(),
+                    valid_time: Default::default(),
                 },
                 _ => DocumentOp::Upsert {
                     collection: QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION),
@@ -159,6 +160,8 @@ fn point_and_upsert_policies_read_defaults_generated_and_coerced_stored_values()
                     rls_filters: Vec::new(),
                     rls_write_check: policy(8),
                     resolved_sum_targets: Vec::new(),
+                    valid_time: None,
+                    on_conflict_valid_time: Default::default(),
                 },
             };
             let response = execute(&mut core, op);
@@ -215,6 +218,8 @@ fn upsert_overwrite_policy_rejects_the_actual_generated_postimage() {
             rls_filters: Vec::new(),
             rls_write_check: policy(8),
             resolved_sum_targets: Vec::new(),
+            valid_time: None,
+            on_conflict_valid_time: Default::default(),
         },
     );
     assert_eq!(response.status, Status::Error, "{response:?}");
@@ -524,6 +529,8 @@ fn single_source_overwrite_allows_final_unique_handover_between_sum_targets() {
                 rls_filters: Vec::new(),
                 rls_write_check: RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: resolved,
+                valid_time: None,
+                on_conflict_valid_time: Default::default(),
             }
         } else {
             let mut op = put(

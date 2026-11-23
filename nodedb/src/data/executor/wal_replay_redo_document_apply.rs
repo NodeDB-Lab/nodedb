@@ -119,6 +119,8 @@ impl CoreLoop {
                 // A redo carries the submitted body: the guards inject
                 // again, and the commit already judged them.
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::InjectOnly,
+                // The redo's stamp carries the interval and overrides this.
+                valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
             },
         );
         // The image check runs here as well as in the apply, so its typed

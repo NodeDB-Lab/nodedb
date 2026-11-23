@@ -377,6 +377,15 @@ pub enum Error {
     #[error("column \"{column}\" of collection \"{collection}\" does not exist")]
     UnknownStrictField { collection: String, column: String },
 
+    /// A write body named a strict tuple's reserved valid-time slot. The
+    /// interval comes from `_ts_valid_from` and `_ts_valid_until`, never
+    /// from a body field.
+    #[error(
+        "column \"{column}\" of collection \"{collection}\" is reserved: set the valid \
+         interval through _ts_valid_from and _ts_valid_until"
+    )]
+    ReservedStrictField { collection: String, column: String },
+
     /// Expression evaluation divided or took a modulus by zero. Rendered as
     /// SQLSTATE `22012` (division_by_zero) at the pgwire layer.
     #[error("division by zero")]

@@ -336,6 +336,7 @@ mod tests {
                     wal_lsn: None,
                     resolved_targets: &[],
                     guards: GuardScope::InjectOnly,
+                    valid_time: Default::default(),
                 },
             )
             .unwrap();
@@ -514,6 +515,7 @@ mod tests {
                     wal_lsn: None,
                     resolved_targets: &[],
                     guards: GuardScope::InjectOnly,
+                    valid_time: Default::default(),
                 },
             )
             .unwrap();

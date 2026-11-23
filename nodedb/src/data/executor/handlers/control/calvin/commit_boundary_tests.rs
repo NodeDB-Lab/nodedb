@@ -100,6 +100,7 @@ fn insert(
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -490,6 +491,7 @@ fn charge() -> PhysicalPlan {
         )],
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -598,6 +600,7 @@ fn encoder_sizes(core: &CoreLoop, doc: &serde_json::Value) -> (usize, usize) {
             TARGET,
             Surrogate::new(4242),
             &submitted,
+            nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME,
         )
         .expect("stage encoder");
     let config_key = (DatabaseId::DEFAULT, TenantId::new(TID), TARGET.to_string());

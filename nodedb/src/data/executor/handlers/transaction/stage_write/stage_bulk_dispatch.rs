@@ -46,6 +46,7 @@ impl CoreLoop {
                 resolved_sum_targets: _,
                 declared_primary_key,
                 system_time,
+                valid_time,
             } => {
                 let system_as_of = match write_match_cut(system_time, "a predicate UPDATE") {
                     Ok(cut) => cut,
@@ -63,6 +64,7 @@ impl CoreLoop {
                     returning: StageReturning::of(returning, rls_filters),
                     prediction: TxnPrediction::of(ollp_predicted_surrogates, ollp_predicted_edges),
                     system_as_of,
+                    valid_time: *valid_time,
                 })
             }
             // Staged like a point delete. A RETURNING spec projects the

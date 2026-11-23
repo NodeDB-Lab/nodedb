@@ -197,6 +197,7 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
             NodeDbError::from_wire(nodedb_types::error::ErrorCode::BAD_REQUEST, e.to_string())
         }
         Error::UnknownStrictField { column, .. } => NodeDbError::undefined_column(column.clone()),
+        e @ Error::ReservedStrictField { .. } => NodeDbError::data_exception(e.to_string()),
         Error::DivisionByZero => NodeDbError::division_by_zero(),
         Error::DataException { detail } => NodeDbError::data_exception(detail.clone()),
         e @ (Error::MixedSrid { .. } | Error::UnknownSrid { .. }) => {

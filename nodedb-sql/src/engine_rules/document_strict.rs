@@ -5,13 +5,13 @@
 use crate::engine_rules::*;
 use crate::error::Result;
 use crate::types::*;
-use crate::valid_time::{DOCUMENT_WRITE, refuse_assign, refuse_row_intervals};
 
 pub struct StrictRules;
 
+/// See `SchemalessRules`: a strict document write plan carries valid time
+/// the same way.
 impl EngineRules for StrictRules {
     fn plan_insert(&self, p: InsertParams) -> Result<Vec<SqlPlan>> {
-        refuse_row_intervals(&p.collection, DOCUMENT_WRITE, &p.valid_time)?;
         Ok(vec![SqlPlan::Insert(InsertPlan {
             returning: None,
             collection: p.collection,
@@ -37,8 +37,6 @@ impl EngineRules for StrictRules {
     }
 
     fn plan_upsert(&self, p: UpsertParams) -> Result<Vec<SqlPlan>> {
-        refuse_row_intervals(&p.collection, DOCUMENT_WRITE, &p.valid_time)?;
-        refuse_assign(&p.collection, DOCUMENT_WRITE, &p.on_conflict_valid_time)?;
         Ok(vec![SqlPlan::Upsert(UpsertPlan {
             returning: None,
             collection: p.collection,
@@ -88,7 +86,6 @@ impl EngineRules for StrictRules {
     }
 
     fn plan_update(&self, p: UpdateParams) -> Result<Vec<SqlPlan>> {
-        refuse_assign(&p.collection, DOCUMENT_WRITE, &p.valid_time)?;
         Ok(vec![SqlPlan::Update {
             collection: p.collection,
             engine: EngineType::DocumentStrict,

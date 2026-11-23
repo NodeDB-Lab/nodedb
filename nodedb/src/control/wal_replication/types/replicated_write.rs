@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use nodedb_physical::physical_plan::{
     ColumnarInsertIntent, CrdtWriteVerb, DeclaredColumn, KvBatchIntent, KvCounterShape, RowSource,
-    UpdateValue, VectorDirectWriteIntent, VectorResolvedMutation,
+    UpdateValue, ValidTimeBounds, ValidTimeChange, VectorDirectWriteIntent, VectorResolvedMutation,
 };
 use nodedb_types::{PayloadIndexKind, Surrogate, VectorQuantization, VectorStorageDtype};
 
@@ -61,6 +61,9 @@ pub enum ReplicatedWrite {
         rls_filters: Vec<u8>,
         /// See `PointPut::rls_write_check`.
         rls_write_check: nodedb_types::RlsWriteCheck,
+        /// See `DocumentOp::PointInsert::valid_time`: every replica stores the
+        /// version with this interval.
+        valid_time: ValidTimeBounds,
     },
     PointDelete {
         collection: String,
@@ -89,6 +92,8 @@ pub enum ReplicatedWrite {
         /// The collection's declared `PRIMARY KEY` column, so every applier
         /// enforces NOT NULL on the computed post-image, not only the proposer.
         declared_primary_key: Option<String>,
+        /// See `DocumentOp::PointUpdate::valid_time`.
+        valid_time: ValidTimeChange,
     },
     DocUpsert {
         collection: String,
@@ -102,6 +107,10 @@ pub enum ReplicatedWrite {
         returning: Option<Vec<u8>>,
         /// See `PointPut::rls_filters`.
         rls_filters: Vec<u8>,
+        /// See `DocumentOp::Upsert::valid_time`.
+        valid_time: Option<ValidTimeBounds>,
+        /// See `DocumentOp::Upsert::on_conflict_valid_time`.
+        on_conflict_valid_time: ValidTimeChange,
     },
     /// See `DocumentOp::BatchUpsert`: every replica judges the page alike.
     DocBatchUpsert {
@@ -115,6 +124,10 @@ pub enum ReplicatedWrite {
         returning: Option<Vec<u8>>,
         /// See `PointPut::rls_filters`.
         rls_filters: Vec<u8>,
+        /// See `DocumentOp::BatchUpsert::valid_times`.
+        valid_times: Vec<Option<ValidTimeBounds>>,
+        /// See `DocumentOp::Upsert::on_conflict_valid_time`.
+        on_conflict_valid_time: ValidTimeChange,
     },
     DocBatchInsert {
         collection: String,
@@ -132,6 +145,8 @@ pub enum ReplicatedWrite {
         rls_filters: Vec<u8>,
         /// See `PointPut::rls_write_check`.
         rls_write_check: nodedb_types::RlsWriteCheck,
+        /// See `DocumentOp::BatchInsert::valid_times`.
+        valid_times: Vec<ValidTimeBounds>,
     },
     VectorInsert {
         collection: String,
@@ -576,6 +591,9 @@ pub enum ReplicatedWrite {
         /// See `PointUpdate::declared_primary_key`. `None` on the delete arm
         /// (`is_update = false`), which has no post-image to check.
         declared_primary_key: Option<String>,
+        /// See `DocumentOp::BulkUpdate::valid_time`. Unchanged on the delete
+        /// arm.
+        valid_time: ValidTimeChange,
     },
     ColumnarBulkDml {
         collection: String,

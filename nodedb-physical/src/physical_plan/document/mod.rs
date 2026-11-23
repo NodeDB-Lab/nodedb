@@ -16,6 +16,7 @@ pub mod text_field_set;
 pub mod timeseries_schema;
 pub mod types;
 pub mod update_value;
+pub mod valid_time;
 
 pub use declared_column::DeclaredColumn;
 pub use enforcement_types::{
@@ -37,3 +38,7 @@ pub use types::{
     StorageConversion, StorageMode,
 };
 pub use update_value::UpdateValue;
+pub use valid_time::{
+    EmptyValidTime, UpsertValidTime, ValidTimeBounds, ValidTimeChange, ValidTimeRowMissing,
+    row_valid_time,
+};

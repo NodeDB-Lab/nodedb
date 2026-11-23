@@ -104,6 +104,10 @@ mod tests {
                 collection: "c".into(),
                 column: "x".into(),
             },
+            Error::ReservedStrictField {
+                collection: "c".into(),
+                column: "__valid_from_ms".into(),
+            },
             Error::DivisionByZero,
             Error::DataException {
                 detail: "vector_distance(): vector dimension mismatch: expected 3, got 2".into(),

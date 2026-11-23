@@ -460,6 +460,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         });
         assert!(is_point_write(&point_update));
         assert!(is_stageable_write(&point_update));
@@ -500,6 +501,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         });
         assert!(is_stageable_write(&bulk_update));
         assert_eq!(

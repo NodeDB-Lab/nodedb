@@ -424,6 +424,9 @@ impl CoreLoop {
                 // A merged CRDT row is never rewritten. Its guards were judged
                 // before the merge or on the merged row.
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::InjectOnly,
+                // A CRDT document stores no valid time: the row keeps its
+                // interval.
+                valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
             },
         ) {
             Ok(outcome) => outcome,

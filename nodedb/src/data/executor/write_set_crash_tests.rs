@@ -244,6 +244,7 @@ fn update(note: &str) -> PhysicalPlan {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     })
 }
 

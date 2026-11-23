@@ -173,6 +173,7 @@ fn update(join: bool, replace_embedding: bool) -> DocumentOp {
             resolved_sum_targets: targets(),
             declared_primary_key: None,
             system_time: SystemTimeScope::Current,
+            valid_time: Default::default(),
         }
     }
 }

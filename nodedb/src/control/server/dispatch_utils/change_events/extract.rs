@@ -723,6 +723,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         let meta = extract_write_metadata(&plan, TenantId::new(1));
         assert_eq!(

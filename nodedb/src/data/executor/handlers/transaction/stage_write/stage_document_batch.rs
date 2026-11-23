@@ -20,6 +20,7 @@
 
 use std::str::FromStr;
 
+use nodedb_physical::physical_plan::{ValidTimeBounds, ValidTimeChange, ValidTimeRowMissing};
 use nodedb_types::{RowIdentity, StorageKey, Surrogate};
 use rust_decimal::Decimal;
 
@@ -47,6 +48,8 @@ pub(in crate::data::executor) struct StageBatchInsertParams<'a> {
     pub if_absent: bool,
     /// The collection's write policy, decided on each staged row.
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
+    /// The valid interval of each row, parallel to `documents`.
+    pub valid_times: &'a [ValidTimeBounds],
 }
 
 /// The row count a staged point write answered with.
@@ -101,6 +104,7 @@ impl CoreLoop {
             surrogates,
             if_absent,
             rls_write_check,
+            valid_times,
         } = params;
         // Every overlay slot and every index is keyed by surrogate, so a row
         // without one cannot be staged.
@@ -127,8 +131,20 @@ impl CoreLoop {
                 return self.response_error(task, refusal);
             }
         }
+        // A page whose valid intervals do not cover every row is malformed.
+        if valid_times.len() != documents.len() {
+            return self.response_error(
+                task,
+                crate::Error::from(ValidTimeRowMissing {
+                    index: valid_times.len().min(documents.len()),
+                    carried: valid_times.len(),
+                }),
+            );
+        }
         let mut affected = 0usize;
-        for ((document_id, value), surrogate) in documents.iter().zip(surrogates) {
+        for (((document_id, value), surrogate), valid) in
+            documents.iter().zip(surrogates).zip(valid_times)
+        {
             let ctx = StageCtx::new(
                 task,
                 tid,
@@ -139,7 +155,7 @@ impl CoreLoop {
             );
             // An earlier row of this page is staged by now, so a key the page
             // names twice is present for the later row.
-            let staged = self.stage_point_insert(&ctx, value, if_absent, rls_write_check);
+            let staged = self.stage_point_insert(&ctx, value, if_absent, rls_write_check, *valid);
             if staged.status == Status::Error {
                 return staged;
             }
@@ -159,7 +175,7 @@ impl CoreLoop {
     ) -> Response {
         let task = params.task;
         match self.staged_balance_row(&params) {
-            Ok((identity, body)) => {
+            Ok((identity, body, valid)) => {
                 let ctx = StageCtx::new(
                     task,
                     params.tid,
@@ -171,7 +187,7 @@ impl CoreLoop {
                 if let Err(e) = self.stage_check_ctx_row_image(&ctx, &body) {
                     return self.response_error(task, e);
                 }
-                if let Err(e) = self.stage_put(&ctx, body) {
+                if let Err(e) = self.stage_put_valid(&ctx, body, valid) {
                     return self.response_error(task, e);
                 }
                 self.stage_count_response(task, 1)
@@ -180,11 +196,13 @@ impl CoreLoop {
         }
     }
 
-    /// The target row's identity and stored body after the balance move.
+    /// The target row's identity, stored body and valid interval after the
+    /// balance move. The move names no valid time, so the row keeps its
+    /// interval.
     fn staged_balance_row(
         &self,
         params: &StageBalanceDeltaParams<'_>,
-    ) -> Result<(RowIdentity, Vec<u8>), ErrorCode> {
+    ) -> Result<(RowIdentity, Vec<u8>, ValidTimeBounds), ErrorCode> {
         // A delta that does not parse is a malformed plan. Applying zero
         // would report a balance move that never happened.
         let delta = Decimal::from_str(params.delta).map_err(|e| ErrorCode::Internal {
@@ -253,14 +271,16 @@ impl CoreLoop {
         let submitted = doc_format::encode_to_msgpack(&target_doc);
         let identity =
             RowIdentity::of_stored_row(&submitted, params.declared_primary_key, storage_key);
+        let valid = self.stage_resolve_valid(&read_ctx, ValidTimeChange::default())?;
         let body = self.stage_encode_put_body(
             database_id.as_u64(),
             params.tid,
             params.collection,
             params.surrogate,
             &submitted,
+            valid,
         )?;
-        Ok((identity, body))
+        Ok((identity, body, valid))
     }
 }
 
@@ -412,6 +432,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_times: vec![Default::default(); 2],
         });
 
         let response = commit(&mut core, &[plan]);
@@ -443,6 +464,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_times: vec![Default::default()],
         });
 
         let response = commit(&mut core, &[plan]);
@@ -465,6 +487,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_times: vec![Default::default(); rows.len()],
         })
     }
 

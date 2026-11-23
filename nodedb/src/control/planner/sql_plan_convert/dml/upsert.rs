@@ -6,7 +6,7 @@
 //! identity helper there (`resolve_doc_identity_with_declared`) so a row's
 //! surrogate is derived identically whichever statement wrote it.
 
-use nodedb_sql::types::{SqlExpr, SqlValue, WriteRoute};
+use nodedb_sql::types::{SqlExpr, SqlValue, ValidInterval, ValidIntervalAssign, WriteRoute};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -30,8 +30,14 @@ pub(in super::super) struct ConvertUpsertArgs<'a> {
     /// Rows with every declared DEFAULT already materialized and every
     /// literal coerced to its declared column type by the planner.
     pub rows: &'a [Vec<(String, SqlValue)>],
+    /// The valid interval each row names, one entry per row. A document row
+    /// carries it on its op. A columnar-family row already holds it as cells.
+    pub valid_time: &'a [Option<ValidInterval>],
     pub column_schema: &'a [(String, String)],
     pub on_conflict_updates: &'a [(String, SqlExpr)],
+    /// The valid-time change of `DO UPDATE SET`. A document op carries it.
+    /// A columnar-family route already holds it in `on_conflict_updates`.
+    pub on_conflict_valid_time: ValidIntervalAssign,
     pub primary_key: &'a str,
     pub tenant_id: TenantId,
     pub ctx: &'a ConvertContext,
@@ -44,8 +50,10 @@ pub(in super::super) fn convert_upsert(
         collection,
         route,
         rows,
+        valid_time,
         column_schema,
         on_conflict_updates,
+        on_conflict_valid_time,
         primary_key,
         tenant_id,
         ctx,
@@ -74,6 +82,18 @@ pub(in super::super) fn convert_upsert(
         on_conflict_updates.iter().map(|(name, _)| name.as_str()),
     )?;
     let is_crdt = gates.crdt;
+    let row_valid_times = match route {
+        WriteRoute::Document => {
+            super::valid_time::document_row_intervals(user_collection, rows.len(), valid_time)?
+        }
+        WriteRoute::ColumnarFamily => Vec::new(),
+    };
+    let on_conflict_change = super::valid_time::document_change(&on_conflict_valid_time);
+    super::valid_time::refuse_crdt_valid_time(
+        user_collection,
+        is_crdt
+            && (valid_time.iter().any(Option::is_some) || !on_conflict_valid_time.is_unchanged()),
+    )?;
     if is_crdt && !on_conflict_updates.is_empty() {
         return Err(crate::Error::BadRequest {
             detail: format!(
@@ -106,10 +126,17 @@ pub(in super::super) fn convert_upsert(
     let paged = !is_crdt && rows.len() > 1 && matches!(route, WriteRoute::Document);
     let mut page_documents: Vec<(String, Vec<u8>)> = Vec::new();
     let mut page_surrogates: Vec<nodedb_types::Surrogate> = Vec::new();
+    let mut page_valid_times: Vec<Option<ValidTimeBounds>> = Vec::new();
 
-    for row in rows {
+    for (index, row) in rows.iter().enumerate() {
         match route {
             WriteRoute::Document => {
+                let bounds = row_valid_times.get(index).copied().ok_or_else(|| {
+                    crate::Error::from(ValidTimeRowMissing {
+                        index,
+                        carried: row_valid_times.len(),
+                    })
+                })?;
                 let value_bytes =
                     document_row_body(row, declared_pk.as_deref().unwrap_or(primary_key))?;
                 let (doc_id, surrogate) = resolve_doc_identity_with_declared(
@@ -129,6 +156,7 @@ pub(in super::super) fn convert_upsert(
                 if paged {
                     page_documents.push((doc_id, value_bytes));
                     page_surrogates.push(surrogate);
+                    page_valid_times.push(bounds);
                     continue;
                 }
                 let plan = if is_crdt {
@@ -157,6 +185,8 @@ pub(in super::super) fn convert_upsert(
                         returning: None,
                         // Filled by the materialized-sum resolution pass.
                         resolved_sum_targets: Vec::new(),
+                        valid_time: bounds,
+                        on_conflict_valid_time: on_conflict_change,
                     })
                 };
                 tasks.push(PhysicalTask {
@@ -192,6 +222,8 @@ pub(in super::super) fn convert_upsert(
                 returning: None,
                 // Filled by the materialized-sum resolution pass.
                 resolved_sum_targets: Vec::new(),
+                valid_times: page_valid_times,
+                on_conflict_valid_time: on_conflict_change,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,

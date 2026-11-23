@@ -88,6 +88,8 @@ pub(super) struct ResolvedPut<'a> {
     /// Raw stored bytes read at resolve time, `None` for an absent row.
     pub precondition: Option<Vec<u8>>,
     pub resolved_sum_targets: &'a [ResolvedSumTarget],
+    /// The valid interval the stored version takes.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeBounds,
 }
 
 /// One decided row write.
@@ -106,6 +108,7 @@ pub(super) fn put_mutation(
         value: put.value,
         precondition: put.precondition,
         resolved_sum_targets: put.resolved_sum_targets.to_vec(),
+        valid_time: put.valid_time,
     })
 }
 

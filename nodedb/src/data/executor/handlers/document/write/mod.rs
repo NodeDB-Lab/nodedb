@@ -6,6 +6,7 @@
 
 pub mod batch_insert;
 pub mod batch_insert_judge;
+pub mod batch_insert_params;
 pub mod config_wire;
 pub mod register;
 

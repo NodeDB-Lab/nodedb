@@ -171,6 +171,9 @@ pub(super) fn wal_append_document_op(
             // See `PointPut`.
             resolved_sum_targets: _,
             deferred_sum_targets: _,
+            // The stamped image the apply journals carries the interval.
+            // Replay skips this unstamped forward record.
+            valid_time: _,
         } => {
             // An `if_absent` insert that finds the row writes nothing: its
             // write set cancels this record, as it does for a versioned row.

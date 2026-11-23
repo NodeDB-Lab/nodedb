@@ -124,6 +124,9 @@ impl CoreLoop {
                         wal_lsn: task.wal_lsn(),
                         resolved_targets: resolved_sum_targets.as_slice(),
                         guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                        // A `PointPut` names no valid time: a stored row keeps
+                        // its interval, a new row is valid for all time.
+                        valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
                     },
                 )
             };

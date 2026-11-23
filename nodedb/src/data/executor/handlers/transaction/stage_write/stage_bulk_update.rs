@@ -13,11 +13,12 @@
 //! overlay as a `Put` — never written durably here. COMMIT's buffered plan
 //! replay remains the sole durable apply.
 
-use nodedb_physical::physical_plan::UpdateValue;
+use nodedb_physical::physical_plan::{UpdateValue, ValidTimeBounds, ValidTimeChange};
 use nodedb_types::RowIdentity;
 
 use super::body::stored_row_identity;
 use super::constraint::StagedStatement;
+use super::context::StageCtx;
 use super::stage_returning::{StageReturning, StagedRowsOf};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
@@ -49,6 +50,8 @@ pub(in crate::data::executor) struct StageBulkUpdateParams<'a> {
     /// The cut BASE is matched at: `None` for each row's current version,
     /// `Some` for the block's snapshot ordinal.
     pub system_as_of: Option<i64>,
+    /// The valid-time change each matched row resolves over its interval.
+    pub valid_time: ValidTimeChange,
 }
 
 impl CoreLoop {
@@ -72,6 +75,7 @@ impl CoreLoop {
             returning,
             prediction,
             system_as_of,
+            valid_time,
         } = params;
         let database_id = task.request.database_id;
         let coll_key: (DatabaseId, TenantId, String) =
@@ -106,17 +110,33 @@ impl CoreLoop {
         }
 
         let strict_schema = self.resolve_strict_schema(database_id.as_u64(), tid, collection);
-        let mut post_images: Vec<(u32, RowIdentity, Vec<u8>)> = Vec::with_capacity(rows.len());
+        let mut post_images: Vec<(u32, RowIdentity, Vec<u8>, ValidTimeBounds)> =
+            Vec::with_capacity(rows.len());
         for (row_key, current_body) in &rows {
             let surrogate = row_key.surrogate().as_u32();
-            let new_body = match self.stage_apply_update(
-                database_id.as_u64(),
+            // Each row resolves the change over the interval this
+            // transaction sees for it.
+            let row_ctx = StageCtx::new(
+                task,
+                tid,
+                txn_id,
+                collection,
+                row_key.to_identity(),
+                row_key.surrogate(),
+            );
+            let valid = match self.stage_resolve_valid(&row_ctx, valid_time) {
+                Ok(valid) => valid,
+                Err(e) => return self.response_error(task, e),
+            };
+            let new_body = match self.stage_apply_update(super::body::StagedUpdateInput {
+                database_id: database_id.as_u64(),
                 tid,
                 collection,
-                current_body,
+                current_bytes: current_body,
                 updates,
                 declared_primary_key,
-            ) {
+                valid,
+            }) {
                 Ok(b) => b,
                 Err(e) => return self.response_error(task, e),
             };
@@ -149,7 +169,7 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
-            post_images.push((surrogate, identity, new_body));
+            post_images.push((surrogate, identity, new_body, valid));
         }
 
         // UNIQUE holds at the end of the statement: the matched rows are
@@ -157,7 +177,7 @@ impl CoreLoop {
         // another.
         let judged: Vec<(u32, &[u8])> = post_images
             .iter()
-            .map(|(surrogate, _, body)| (*surrogate, body.as_slice()))
+            .map(|(surrogate, _, body, _)| (*surrogate, body.as_slice()))
             .collect();
         if let Err(e) = self.stage_stored_unique_check(
             &StagedStatement {
@@ -173,11 +193,17 @@ impl CoreLoop {
 
         let mut affected = 0u64;
         let mut staged: Vec<(RowIdentity, Vec<u8>)> = Vec::new();
-        for (surrogate, identity, new_body) in post_images {
+        for (surrogate, identity, new_body, valid) in post_images {
             if returning.is_some() {
                 staged.push((identity.clone(), new_body.clone()));
             }
-            if let Err(e) = self.stage_bulk_put(txn_id, &coll_key, surrogate, &identity, new_body) {
+            if let Err(e) = self.txn_overlay_mut(txn_id).insert_put_valid(
+                coll_key.clone(),
+                surrogate,
+                &identity,
+                new_body,
+                valid,
+            ) {
                 return self.response_error(task, e);
             }
             affected += 1;

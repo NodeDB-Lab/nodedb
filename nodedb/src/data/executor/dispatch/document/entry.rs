@@ -86,6 +86,7 @@ impl CoreLoop {
                 rls_write_check,
                 resolved_sum_targets,
                 deferred_sum_targets,
+                valid_times,
             } => self.execute_document_batch_insert(
                 task,
                 document::write::DocumentBatchInsertParams {
@@ -99,6 +100,7 @@ impl CoreLoop {
                     rls_write_check,
                     resolved_sum_targets,
                     deferred_sum_targets,
+                    valid_times,
                 },
             ),
 
@@ -118,6 +120,7 @@ impl CoreLoop {
                 resolved_sum_targets,
                 declared_primary_key,
                 system_time,
+                valid_time,
             } => {
                 if let Err(e) = autocommit_match_cut(system_time, "a predicate UPDATE") {
                     return self.response_error(task, e);
@@ -136,6 +139,7 @@ impl CoreLoop {
                         rls_write_check,
                         resolved_sum_targets,
                         declared_primary_key: declared_primary_key.as_deref(),
+                        valid_time: *valid_time,
                     },
                 )
             }
@@ -184,6 +188,8 @@ impl CoreLoop {
                 returning,
                 rls_filters,
                 resolved_sum_targets,
+                valid_time,
+                on_conflict_valid_time,
             } => self.execute_upsert(
                 task,
                 upsert::UpsertParams {
@@ -197,6 +203,10 @@ impl CoreLoop {
                     returning: returning.as_ref(),
                     rls_filters,
                     resolved_sum_targets,
+                    valid_time: nodedb_physical::physical_plan::UpsertValidTime {
+                        row: *valid_time,
+                        on_conflict: *on_conflict_valid_time,
+                    },
                 },
             ),
 

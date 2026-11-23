@@ -94,6 +94,7 @@ impl GatewayErrorMap {
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
             | Error::UnknownStrictField { .. }
+            | Error::ReservedStrictField { .. }
             | Error::DivisionByZero
             | Error::DataException { .. }
             | Error::MixedSrid { .. }

@@ -120,6 +120,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::PointPut {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -142,6 +143,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_times: Vec::new(),
             }),
             PhysicalPlan::Document(DocumentOp::Upsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -153,6 +155,8 @@ mod tests {
                 returning: spec(),
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_time: None,
+                on_conflict_valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BatchUpsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -163,6 +167,8 @@ mod tests {
                 returning: spec(),
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_times: Vec::new(),
+                on_conflict_valid_time: Default::default(),
             }),
         ];
         for plan in &plans {

@@ -214,8 +214,14 @@ impl CoreLoop {
             // dependency changed. A column the engine cannot recompute fails
             // the statement.
             if let Some(config) = install {
+                let assigned = super::write_body::assigned_names(updates);
+                crate::data::executor::strict_format::refuse_reserved_strict_field(
+                    &config.storage_mode,
+                    &config.name,
+                    crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
+                    std::iter::empty(),
+                )?;
                 if !config.crdt_enabled && !config.type_guards.is_empty() {
-                    let assigned = super::write_body::assigned_names(updates);
                     crate::data::executor::enforcement::typeguard::enforce_type_guards(
                         &config.type_guards,
                         &mut target_doc,

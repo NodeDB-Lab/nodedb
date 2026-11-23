@@ -27,11 +27,18 @@ impl CoreLoop {
     /// the predicate the snapshot scan applied, evaluated on a normalized
     /// body. No-op when the transaction has no overlay. A staged body that
     /// does not normalize is an error.
+    ///
+    /// `valid_at_ms` is the read's valid-time instant. A scan judges each
+    /// row's newest version, and a staged put is the newest version of its
+    /// row. A staged put whose interval holds the instant shows its row. One
+    /// whose interval excludes it hides the row, as the scan does after
+    /// COMMIT. A staged delete hides the row at every instant.
     pub(in crate::data::executor) fn merge_overlay_into_snapshot_scan(
         &self,
         txn_id: TxnId,
         coll_key: &(DatabaseId, TenantId, String),
         strict_schema: Option<&StrictSchema>,
+        valid_at_ms: Option<i64>,
         rows: &mut Vec<(StorageKey, Vec<u8>)>,
         matches: &dyn Fn(&StorageKey, &[u8]) -> bool,
     ) -> crate::Result<()> {
@@ -40,7 +47,16 @@ impl CoreLoop {
         let Some(overlay) = self.txn_overlays.get(&txn_id) else {
             return Ok(());
         };
-        merge_snapshot_rows(overlay, coll_key, strict_schema, rows, matches)
+        let Some(at_ms) = valid_at_ms else {
+            return merge_snapshot_rows(overlay, coll_key, strict_schema, rows, matches);
+        };
+        // The base row of an excluded put is superseded and the staged body
+        // fails the match, so the merge drops the row and adds nothing.
+        let excluded = overlay.staged_puts_excluding(coll_key, at_ms)?;
+        let staged_matches = |key: &StorageKey, body: &[u8]| {
+            !excluded.contains(&key.surrogate().as_u32()) && matches(key, body)
+        };
+        merge_snapshot_rows(overlay, coll_key, strict_schema, rows, &staged_matches)
     }
 }
 

@@ -25,17 +25,25 @@ macro_rules! impl_dml_arms_for_convert_visitor {
                      primary key"
                 ),
             })?;
-            // The columnar ingest reads valid time from the row. Only a
-            // columnar plan carries an interval: `nodedb-sql` refuses one on
-            // every other insert target.
-            let rows = nodedb_sql::valid_time::rows_with_valid_time(collection, rows, valid_time)
-                .map_err(|e| {
-                    crate::control::planner::plan_error_map::map_plan_error(e, self.tenant_id)
-                })?;
+            // The columnar ingest reads valid time from the row's own cells.
+            // A document row carries it on its op instead.
+            let rows = match route {
+                nodedb_sql::types::WriteRoute::ColumnarFamily => {
+                    nodedb_sql::valid_time::rows_with_valid_time(collection, rows, valid_time)
+                        .map_err(|e| {
+                            crate::control::planner::plan_error_map::map_plan_error(
+                                e,
+                                self.tenant_id,
+                            )
+                        })?
+                }
+                nodedb_sql::types::WriteRoute::Document => std::borrow::Cow::Borrowed(rows),
+            };
             super::super::dml::convert_insert(super::super::dml::ConvertInsertArgs {
                 collection,
                 route,
                 rows: &rows,
+                valid_time,
                 column_schema,
                 if_absent,
                 primary_key,
@@ -67,21 +75,35 @@ macro_rules! impl_dml_arms_for_convert_visitor {
                 ),
             })?;
             // The columnar ingest reads valid time from the row and from the
-            // conflict assignments, as for `insert`.
-            let rows = nodedb_sql::valid_time::rows_with_valid_time(collection, rows, valid_time)
-                .map_err(|e| {
-                    crate::control::planner::plan_error_map::map_plan_error(e, self.tenant_id)
-                })?;
-            let on_conflict_updates = nodedb_sql::valid_time::assignments_with_valid_time(
-                on_conflict_updates,
-                &on_conflict_valid_time,
-            );
+            // conflict assignments, as for `insert`. A document op carries
+            // both apart from the row.
+            let (rows, on_conflict_updates) = match route {
+                nodedb_sql::types::WriteRoute::ColumnarFamily => (
+                    nodedb_sql::valid_time::rows_with_valid_time(collection, rows, valid_time)
+                        .map_err(|e| {
+                            crate::control::planner::plan_error_map::map_plan_error(
+                                e,
+                                self.tenant_id,
+                            )
+                        })?,
+                    nodedb_sql::valid_time::assignments_with_valid_time(
+                        on_conflict_updates,
+                        &on_conflict_valid_time,
+                    ),
+                ),
+                nodedb_sql::types::WriteRoute::Document => (
+                    std::borrow::Cow::Borrowed(rows),
+                    std::borrow::Cow::Borrowed(on_conflict_updates),
+                ),
+            };
             super::super::dml::convert_upsert(super::super::dml::ConvertUpsertArgs {
                 collection,
                 route,
                 rows: &rows,
+                valid_time,
                 column_schema,
                 on_conflict_updates: &on_conflict_updates,
+                on_conflict_valid_time,
                 primary_key,
                 tenant_id: self.tenant_id,
                 ctx: self.ctx,
@@ -124,15 +146,13 @@ macro_rules! impl_dml_arms_for_convert_visitor {
                 target_keys,
                 returning,
             } = args;
-            // The columnar update reads valid time from its assignments. Only
-            // a columnar plan carries a change: `nodedb-sql` refuses one on
-            // every other update target.
-            let assignments =
-                nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time);
+            // `convert_update` writes the change back into a columnar update's
+            // assignments, and carries it on a document op.
             super::super::dml::convert_update(super::super::dml::UpdateParams {
                 collection,
                 engine: &engine,
-                assignments: &assignments,
+                assignments,
+                valid_time,
                 filters,
                 target_keys,
                 returning: returning.is_some(),

@@ -478,6 +478,7 @@ mod tests {
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &[],
                 declared_primary_key: None,
+                valid_time: Default::default(),
             },
         );
 

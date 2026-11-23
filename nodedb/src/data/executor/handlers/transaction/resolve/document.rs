@@ -64,7 +64,7 @@ use nodedb_types::columnar::StrictSchema;
 use nodedb_types::sync::wire::SyncProvenance;
 use nodedb_wal::record::RecordType;
 
-use crate::data::executor::handlers::transaction::overlay::{Staged, TxnOverlay};
+use crate::data::executor::handlers::transaction::overlay::{Staged, StagedValidity, TxnOverlay};
 use crate::data::executor::strict_format;
 use crate::types::{DatabaseId, TenantId};
 use crate::wal::RedoSubRecord;
@@ -83,13 +83,15 @@ pub(super) struct StagedDocuments<'a> {
 
 /// Append the redo sub-records for every document post-image staged in
 /// `docs` to `ops`, in the overlay's identity order. Each row's version
-/// takes the stamp `sys_from_of(surrogate)` gives.
+/// takes the stamp `sys_from_of(surrogate)` gives. A put takes the valid
+/// interval `valid_of(surrogate)` gives.
 ///
 /// A strict `Put` body is decoded back to MessagePack before emission so
 /// replay's `bytes_to_binary_tuple` can re-encode it (see module docs).
 pub(super) fn serialize_document_collection(
     docs: StagedDocuments<'_>,
     sys_from_of: &mut dyn FnMut(u32) -> crate::Result<i64>,
+    valid_of: &mut dyn FnMut(u32) -> crate::Result<(i64, i64)>,
     ops: &mut dyn OpSink,
 ) -> crate::Result<()> {
     let collection = docs.coll_key.2.as_str();
@@ -99,6 +101,15 @@ pub(super) fn serialize_document_collection(
         match row.value {
             Some(value) => {
                 let prov: Option<SyncProvenance> = None;
+                // The interval the put staged wins. A put that staged none
+                // takes the interval `valid_of` gives.
+                let (valid_from_ms, valid_until_ms) = match docs
+                    .overlay
+                    .staged_validity(docs.coll_key, row.surrogate)?
+                {
+                    StagedValidity::Interval(valid) => (valid.from_ms, valid.until_ms),
+                    StagedValidity::Deleted | StagedValidity::Unstaged => valid_of(row.surrogate)?,
+                };
                 let payload = zerompk::to_msgpack_vec(&(
                     collection,
                     row.doc_id.as_str(),
@@ -106,8 +117,8 @@ pub(super) fn serialize_document_collection(
                     prov,
                     row.surrogate,
                     sys_from,
-                    i64::MIN,
-                    i64::MAX,
+                    valid_from_ms,
+                    valid_until_ms,
                 ))
                 .map_err(|e| crate::Error::Serialization {
                     format: "msgpack".into(),
@@ -275,6 +286,7 @@ mod tests {
                         detail: format!("row {surrogate} of '{coll}' has no stamp"),
                     })
             },
+            &mut |_| Ok((i64::MIN, i64::MAX)),
             ops,
         )
     }
