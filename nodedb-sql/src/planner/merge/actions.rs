@@ -109,7 +109,8 @@ pub(super) fn convert_merge_action(
                                 .into(),
                         }),
                     }?;
-                    target_scope.check_name(None, &col)?;
+                    target_scope.check_write_name(&col)?;
+                    crate::valid_time::refuse_valid_column(&target.name, "MERGE", &col)?;
                     let val = convert_expr(&a.value, &ColumnScope::Relations(scope))?;
                     Ok((col, val))
                 })
@@ -134,7 +135,8 @@ pub(super) fn convert_merge_action(
                 .iter()
                 .map(|c| {
                     let col = normalize_object_name_checked(c)?;
-                    target_scope.check_name(None, &col)?;
+                    target_scope.check_write_name(&col)?;
+                    crate::valid_time::refuse_valid_column(&target.name, "MERGE", &col)?;
                     Ok(col)
                 })
                 .collect::<Result<Vec<_>>>()?;

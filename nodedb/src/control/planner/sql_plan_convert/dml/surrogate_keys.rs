@@ -353,6 +353,7 @@ mod tests {
             collection: collection.to_string(),
             engine: EngineType::DocumentSchemaless,
             route: WriteRoute::Document,
+            valid_time: vec![None; rows.len()],
             rows,
             volatile_defaults: false,
             if_absent: false,
@@ -406,6 +407,7 @@ mod tests {
                 collection: "cache".to_string(),
                 engine: EngineType::KeyValue,
                 assignments: Vec::new(),
+                valid_time: Default::default(),
                 filters: Vec::new(),
                 target_keys: vec![SqlValue::String("k".to_string())],
                 returning: None,
@@ -476,6 +478,7 @@ mod tests {
             returning: None,
             collection: "metrics".to_string(),
             rows: vec![Vec::new(), Vec::new(), Vec::new()],
+            valid_time: vec![None; 3],
             volatile_defaults: false,
         })];
         let batches = plan_key_batches(&plans, &ctx);

@@ -173,6 +173,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         | SqlError::ConflictingEngineClause { .. }
         | SqlError::FeatureNotSupported { .. } => sqlstate::FEATURE_NOT_SUPPORTED,
         SqlError::RetryableSchemaChanged { .. } => sqlstate::SERIALIZATION_FAILURE,
+        SqlError::ValidTimeWrite(fault) => valid_time_write_sqlstate(fault),
         SqlError::RecursionDepthExceeded { .. } => sqlstate::PROGRAM_LIMIT_EXCEEDED,
         SqlError::Parse { .. }
         | SqlError::Arity { .. }
@@ -195,6 +196,24 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         sqlstate,
         format!("{clause} for '{owner}' is invalid: {error}"),
     )
+}
+
+/// The SQLSTATE of a refused valid-time write, the class the planner path
+/// gives the same refusal.
+fn valid_time_write_sqlstate(fault: &nodedb_sql::valid_time::ValidTimeWriteError) -> &'static str {
+    use nodedb_sql::valid_time::ValidTimeWriteError as Fault;
+    match fault {
+        Fault::NotATime { .. } => sqlstate::DATATYPE_MISMATCH,
+        Fault::BadTimeString { .. } => sqlstate::INVALID_DATETIME_FORMAT,
+        Fault::EmptyInterval { .. } => sqlstate::DATA_EXCEPTION,
+        Fault::UnsupportedTarget { .. } | Fault::TemporalClause { .. } => {
+            sqlstate::FEATURE_NOT_SUPPORTED
+        }
+        Fault::SystemColumn { .. }
+        | Fault::NotBitemporal { .. }
+        | Fault::UntilWithoutFrom { .. }
+        | Fault::IntervalCountMismatch { .. } => sqlstate::SYNTAX_ERROR,
+    }
 }
 
 #[cfg(test)]

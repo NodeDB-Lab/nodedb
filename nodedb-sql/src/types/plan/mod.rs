@@ -9,6 +9,7 @@ mod returning;
 mod row_types;
 mod search_cells;
 mod search_temporal;
+mod valid_interval;
 mod variant_name;
 mod variants;
 mod vector_opts;
@@ -22,6 +23,7 @@ pub use expr_scan::{
 pub use merge_types::{MergeClauseKind, MergePlanAction, MergePlanClause};
 pub use returning::ResolvedReturning;
 pub use row_types::{KvInsertIntent, VectorPrimaryInsertIntent, VectorPrimaryRow, WriteRoute};
+pub use valid_interval::{ValidInterval, ValidIntervalAssign};
 /// Per-family payloads of the larger `SqlPlan` variants.
 pub use variants::{
     AlterArrayPlan, ArrayAggPlan, ArrayElementwisePlan, ArraySlicePlan, CreateArrayPlan,

@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Valid time on writes to bitemporal collections.
+
+mod assign;
+mod clause;
+mod coerce;
+mod columns;
+mod error;
+mod lower;
+mod refuse;
+mod rows;
+#[cfg(test)]
+pub(crate) mod test_catalog;
+
+pub use error::ValidTimeWriteError;
+pub use lower::{assignments_with_valid_time, rows_with_valid_time};
+
+pub(crate) use assign::extract_valid_assign;
+pub(crate) use clause::{refuse_temporal_clause, refuse_temporal_clause_on};
+pub(crate) use columns::{check_write_column, refuse_valid_column};
+pub(crate) use refuse::{
+    DOCUMENT_WRITE, KV_WRITE, SPATIAL_WRITE, VECTOR_PRIMARY_WRITE, refuse_assign,
+    refuse_row_intervals,
+};
+pub(crate) use rows::extract_valid_rows;

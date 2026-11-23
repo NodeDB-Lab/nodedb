@@ -123,7 +123,10 @@ pub enum SqlPlan {
     Update {
         collection: String,
         engine: EngineType,
+        /// No entry names a valid-time column.
         assignments: Vec<(String, SqlExpr)>,
+        /// The valid-time change of the SET clause.
+        valid_time: super::super::valid_interval::ValidIntervalAssign,
         filters: Vec<Filter>,
         target_keys: Vec<SqlValue>,
         returning: Option<crate::types::ResolvedReturning>,

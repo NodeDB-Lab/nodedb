@@ -382,6 +382,10 @@ pub enum SqlError {
         retention_expires_at_ns: u64,
         undrop_hint: String,
     },
+
+    /// A write sets valid time or system time the wrong way.
+    #[error(transparent)]
+    ValidTimeWrite(#[from] crate::valid_time::ValidTimeWriteError),
 }
 
 impl From<crate::catalog::SqlCatalogError> for SqlError {

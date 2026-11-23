@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Removal of the valid-time pair from inserted rows.
+
+use super::coerce::value_to_ms;
+use super::columns::ValidColumn;
+use super::error::ValidTimeWriteError;
+use crate::error::Result;
+use crate::types::ValidInterval;
+use crate::types_expr::SqlValue;
+
+/// Remove `_ts_valid_from` / `_ts_valid_until` from every row of an insert
+/// into `collection`, and return one interval per row, in row order.
+///
+/// A row with neither column gets `None`. A row with `_ts_valid_from` alone
+/// is open-ended. A row with `_ts_valid_until` alone is refused, and so is a
+/// row whose bounds leave the interval empty.
+pub(crate) fn extract_valid_rows(
+    collection: &str,
+    rows: &mut [Vec<(String, SqlValue)>],
+) -> Result<Vec<Option<ValidInterval>>> {
+    rows.iter_mut()
+        .map(|row| extract_valid_row(collection, row))
+        .collect()
+}
+
+fn extract_valid_row(
+    collection: &str,
+    row: &mut Vec<(String, SqlValue)>,
+) -> Result<Option<ValidInterval>> {
+    let mut from_ms = None;
+    let mut until_ms = None;
+    let mut kept = Vec::with_capacity(row.len());
+    for (name, value) in row.drain(..) {
+        match ValidColumn::of(&name) {
+            Some(column @ ValidColumn::From) => {
+                from_ms = Some(value_to_ms(collection, column, &value)?)
+            }
+            Some(column @ ValidColumn::Until) => {
+                until_ms = Some(value_to_ms(collection, column, &value)?)
+            }
+            None => kept.push((name, value)),
+        }
+    }
+    *row = kept;
+    match (from_ms, until_ms) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(ValidTimeWriteError::UntilWithoutFrom {
+            collection: collection.to_string(),
+        }
+        .into()),
+        (Some(from_ms), until_ms) => {
+            check_ordered(collection, from_ms, until_ms)?;
+            Ok(Some(ValidInterval { from_ms, until_ms }))
+        }
+    }
+}
+
+/// Refuse bounds that leave no instant inside `[from_ms, until_ms)`.
+pub(crate) fn check_ordered(collection: &str, from_ms: i64, until_ms: Option<i64>) -> Result<()> {
+    match until_ms {
+        Some(until_ms) if from_ms >= until_ms => Err(ValidTimeWriteError::EmptyInterval {
+            collection: collection.to_string(),
+            from_ms,
+            until_ms,
+        }
+        .into()),
+        Some(_) | None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::SqlError;
+
+    fn row(cells: &[(&str, SqlValue)]) -> Vec<(String, SqlValue)> {
+        cells
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn each_row_gets_its_own_interval_and_loses_the_pair() {
+        let mut rows = vec![
+            row(&[
+                ("id", SqlValue::Int(1)),
+                ("_ts_valid_from", SqlValue::Int(10)),
+                ("_ts_valid_until", SqlValue::Int(20)),
+            ]),
+            row(&[("id", SqlValue::Int(2))]),
+            row(&[
+                ("id", SqlValue::Int(3)),
+                ("_ts_valid_from", SqlValue::Int(30)),
+            ]),
+        ];
+        let intervals = extract_valid_rows("c", &mut rows).expect("extracts");
+        assert_eq!(
+            intervals,
+            vec![
+                Some(ValidInterval {
+                    from_ms: 10,
+                    until_ms: Some(20)
+                }),
+                None,
+                Some(ValidInterval {
+                    from_ms: 30,
+                    until_ms: None
+                }),
+            ]
+        );
+        for row in &rows {
+            assert_eq!(row.len(), 1, "only `id` stays in the row: {row:?}");
+        }
+    }
+
+    #[test]
+    fn until_without_from_is_refused() {
+        let mut rows = vec![row(&[("_ts_valid_until", SqlValue::Int(5))])];
+        let err = extract_valid_rows("c", &mut rows).expect_err("refused");
+        assert!(
+            matches!(
+                err,
+                SqlError::ValidTimeWrite(ValidTimeWriteError::UntilWithoutFrom { .. })
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_empty_interval_is_refused() {
+        for (from, until) in [(5, 5), (6, 5)] {
+            let mut rows = vec![row(&[
+                ("_ts_valid_from", SqlValue::Int(from)),
+                ("_ts_valid_until", SqlValue::Int(until)),
+            ])];
+            let err = extract_valid_rows("c", &mut rows).expect_err("refused");
+            assert!(
+                matches!(
+                    err,
+                    SqlError::ValidTimeWrite(ValidTimeWriteError::EmptyInterval { .. })
+                ),
+                "{err}"
+            );
+        }
+    }
+}

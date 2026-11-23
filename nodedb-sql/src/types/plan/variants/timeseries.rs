@@ -102,6 +102,8 @@ pub struct TimeseriesIngestPlan {
     /// default here when one exists; only a row with no time value at
     /// all takes the ingest clock.
     pub rows: Vec<Vec<(String, SqlValue)>>,
+    /// Mirrors `Insert::valid_time`.
+    pub valid_time: Vec<Option<super::super::valid_interval::ValidInterval>>,
     /// Mirrors `Insert::volatile_defaults`.
     pub volatile_defaults: bool,
 }

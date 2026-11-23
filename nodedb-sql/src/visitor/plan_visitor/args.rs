@@ -11,7 +11,8 @@ use crate::types::SqlPlan;
 use crate::types::filter::Filter;
 use crate::types::plan::{
     ArrayPrefilter, IndexPrefilter, IndexProbe, MergePlanClause, TextScoreColumn, TextSearchShape,
-    TimeseriesAggOutput, VectorAnnOptions, VectorPrimaryInsertIntent, VectorPrimaryRow, WriteRoute,
+    TimeseriesAggOutput, ValidInterval, ValidIntervalAssign, VectorAnnOptions,
+    VectorPrimaryInsertIntent, VectorPrimaryRow, WriteRoute,
 };
 use crate::types::query::{
     AggregateExpr, EngineType, JoinType, Projection, SortKey, SpatialPredicate, WindowSpec,
@@ -77,6 +78,8 @@ pub struct InsertVisitArgs<'a> {
     /// The lowering these rows take, decided by the engine's `EngineRules`.
     pub route: WriteRoute,
     pub rows: &'a [Vec<(String, SqlValue)>],
+    /// The valid-time interval of each row, one entry per row in row order.
+    pub valid_time: &'a [Option<ValidInterval>],
     pub if_absent: bool,
     pub column_schema: &'a [(String, String)],
     pub primary_key: Option<&'a str>,
@@ -90,9 +93,25 @@ pub struct UpsertVisitArgs<'a> {
     /// The lowering these rows take, decided by the engine's `EngineRules`.
     pub route: WriteRoute,
     pub rows: &'a [Vec<(String, SqlValue)>],
+    /// The valid-time interval of each row, one entry per row in row order.
+    pub valid_time: &'a [Option<ValidInterval>],
     pub on_conflict_updates: &'a [(String, SqlExpr)],
+    /// The valid-time change `DO UPDATE SET` makes to the existing row.
+    pub on_conflict_valid_time: ValidIntervalAssign,
     pub column_schema: &'a [(String, String)],
     pub primary_key: Option<&'a str>,
+}
+
+/// Parameters for [`super::trait_def::PlanVisitor::update`].
+pub struct UpdateVisitArgs<'a> {
+    pub collection: &'a str,
+    pub engine: EngineType,
+    pub assignments: &'a [(String, SqlExpr)],
+    /// The valid-time change of the SET clause, apart from `assignments`.
+    pub valid_time: ValidIntervalAssign,
+    pub filters: &'a [Filter],
+    pub target_keys: &'a [SqlValue],
+    pub returning: Option<&'a crate::types::ResolvedReturning>,
 }
 
 /// Parameters for [`super::trait_def::PlanVisitor::update_from`].

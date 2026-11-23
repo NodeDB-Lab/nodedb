@@ -71,6 +71,10 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
     })?;
 
     let mut assigns = convert_assignments(&update.assignments, &target_scope, &target_scope)?;
+    // The valid-time pair leaves the assignments before the declared-type
+    // pass reads them, the same order the INSERT path keeps.
+    let valid_time =
+        crate::valid_time::extract_valid_assign(&table_name, &mut assigns, &catalog.crs_context())?;
     // Re-type each literal assignment to its declared column type before the
     // range check reads it — the same order, and for the same reason, as the
     // INSERT path's `coerce_and_check_rows`. Engines with a typed write path
@@ -94,6 +98,11 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
     if is_vector_primary(&info)
         && let Some(ref vpc) = info.vector_primary
     {
+        crate::valid_time::refuse_assign(
+            &table_name,
+            crate::valid_time::VECTOR_PRIMARY_WRITE,
+            &valid_time,
+        )?;
         return build_vector_primary_update_plan(VectorPrimaryUpdateParams {
             collection: &table_name,
             info: &info,
@@ -109,6 +118,7 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
     rules.plan_update(UpdateParams {
         collection: table_name,
         assignments: assigns,
+        valid_time,
         filters,
         target_keys,
         returning: None,
@@ -142,7 +152,7 @@ pub(super) fn convert_assignments(
                     .join(","),
             };
             for name in col.split(',') {
-                target_scope.check_name(None, name)?;
+                target_scope.check_write_name(name)?;
             }
             let val = convert_expr(&a.value, &ColumnScope::Relations(value_scope))?;
             Ok((col, val))
@@ -293,4 +303,93 @@ pub fn plan_truncate_stmt(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Re
         })?);
     }
     Ok(plans)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::types::*;
+    use crate::valid_time::ValidTimeWriteError as Fault;
+    use crate::valid_time::test_catalog::{one, plan, refusal};
+
+    fn update_parts(plan: SqlPlan) -> (Vec<(String, SqlExpr)>, ValidIntervalAssign) {
+        match plan {
+            SqlPlan::Update {
+                assignments,
+                valid_time,
+                ..
+            } => (assignments, valid_time),
+            other => panic!("expected SqlPlan::Update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn setting_one_bound_is_a_partial_change() {
+        let catalog = one(EngineType::Columnar, true);
+        for (set, expected) in [
+            (
+                "_ts_valid_until = 50",
+                ValidIntervalAssign {
+                    from_ms: None,
+                    until_ms: Some(50),
+                },
+            ),
+            (
+                "_ts_valid_from = '2024-01-15T00:00:00Z'",
+                ValidIntervalAssign {
+                    from_ms: Some(1_705_276_800_000),
+                    until_ms: None,
+                },
+            ),
+        ] {
+            let (assignments, valid_time) = update_parts(
+                plan(&format!("UPDATE t SET v = 2, {set} WHERE id = 1"), &catalog).expect("plans"),
+            );
+            assert_eq!(valid_time, expected, "{set}");
+            let names: Vec<&str> = assignments.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ["v"], "{set}");
+        }
+    }
+
+    /// An UPDATE that names neither column changes no valid time, which
+    /// differs from setting the default interval.
+    #[test]
+    fn an_update_without_the_columns_changes_no_valid_time() {
+        let catalog = one(EngineType::Columnar, true);
+        let (_, valid_time) =
+            update_parts(plan("UPDATE t SET v = 2 WHERE id = 1", &catalog).expect("plans"));
+        assert!(valid_time.is_unchanged());
+    }
+
+    #[test]
+    fn an_update_refuses_the_system_column_and_a_value_that_reads_the_row() {
+        let catalog = one(EngineType::Columnar, true);
+        let fault = refusal("UPDATE t SET _ts_system = 5 WHERE id = 1", &catalog);
+        assert!(matches!(fault, Fault::SystemColumn { .. }), "{fault}");
+        let fault = refusal("UPDATE t SET _ts_valid_from = v WHERE id = 1", &catalog);
+        assert!(matches!(fault, Fault::NotATime { .. }), "{fault}");
+    }
+
+    #[test]
+    fn a_temporal_clause_on_update_or_delete_is_refused() {
+        let catalog = one(EngineType::Columnar, true);
+        let fault = refusal(
+            "UPDATE t SET v = 2 WHERE id = 1 FOR VALID_TIME CONTAINS 5",
+            &catalog,
+        );
+        assert!(
+            matches!(fault, Fault::TemporalClause { statement: "UPDATE", ref target } if target == "t"),
+            "{fault}"
+        );
+        let fault = refusal("DELETE FROM t WHERE id = 1 AS OF SYSTEM TIME 5", &catalog);
+        assert!(
+            matches!(
+                fault,
+                Fault::TemporalClause {
+                    statement: "DELETE",
+                    ..
+                }
+            ),
+            "{fault}"
+        );
+    }
 }

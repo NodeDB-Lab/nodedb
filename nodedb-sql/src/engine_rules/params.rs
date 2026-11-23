@@ -12,6 +12,9 @@ pub struct InsertParams {
     /// coerced to its declared column type. An engine stores these as they
     /// are; none re-reads the catalog's DEFAULT text.
     pub rows: Vec<Vec<(String, SqlValue)>>,
+    /// The valid-time interval of each row, one entry per row in row order.
+    /// The rows no longer hold `_ts_valid_from` / `_ts_valid_until`.
+    pub valid_time: Vec<Option<ValidInterval>>,
     /// Whether a DEFAULT materialized into `rows` was volatile. A plan that
     /// carries one is never admitted to the plan cache.
     pub volatile_defaults: bool,
@@ -75,6 +78,8 @@ pub struct PointGetParams {
 pub struct UpdateParams {
     pub collection: String,
     pub assignments: Vec<(String, SqlExpr)>,
+    /// The valid-time change of the SET clause, apart from `assignments`.
+    pub valid_time: ValidIntervalAssign,
     pub filters: Vec<Filter>,
     pub target_keys: Vec<SqlValue>,
     pub returning: Option<crate::types::ResolvedReturning>,
@@ -144,12 +149,17 @@ pub struct UpsertParams {
     /// Defaults materialized and literals coerced, as in
     /// `InsertParams::rows`.
     pub rows: Vec<Vec<(String, SqlValue)>>,
+    /// Mirrors `InsertParams::valid_time`.
+    pub valid_time: Vec<Option<ValidInterval>>,
     /// Mirrors `InsertParams::volatile_defaults`.
     pub volatile_defaults: bool,
     /// `ON CONFLICT (...) DO UPDATE SET` assignments. Empty for plain
     /// `UPSERT INTO ...`; populated when the caller is
     /// `INSERT ... ON CONFLICT ... DO UPDATE SET`.
     pub on_conflict_updates: Vec<(String, SqlExpr)>,
+    /// The valid-time change of the `DO UPDATE SET` clause, apart from
+    /// `on_conflict_updates`.
+    pub on_conflict_valid_time: ValidIntervalAssign,
     /// Raw column type strings from the catalog: `(column_name, type_str)`.
     /// Mirrors `InsertParams::column_schema` — see that field for rationale.
     pub column_schema: Vec<(String, String)>,

@@ -20,6 +20,7 @@ impl EngineRules for TimeseriesRules {
             returning: None,
             collection: p.collection,
             rows: p.rows,
+            valid_time: p.valid_time,
             volatile_defaults: p.volatile_defaults,
         })])
     }

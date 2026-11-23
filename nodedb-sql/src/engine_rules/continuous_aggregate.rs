@@ -145,6 +145,7 @@ mod tests {
                 collection: "cpu_1m".into(),
                 columns: vec![],
                 rows: vec![],
+                valid_time: vec![],
                 volatile_defaults: false,
                 if_absent: false,
                 column_schema: vec![],

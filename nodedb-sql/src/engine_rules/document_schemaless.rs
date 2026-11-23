@@ -5,17 +5,20 @@
 use crate::engine_rules::*;
 use crate::error::Result;
 use crate::types::*;
+use crate::valid_time::{DOCUMENT_WRITE, refuse_assign, refuse_row_intervals};
 
 pub struct SchemalessRules;
 
 impl EngineRules for SchemalessRules {
     fn plan_insert(&self, p: InsertParams) -> Result<Vec<SqlPlan>> {
+        refuse_row_intervals(&p.collection, DOCUMENT_WRITE, &p.valid_time)?;
         Ok(vec![SqlPlan::Insert(InsertPlan {
             returning: None,
             collection: p.collection,
             engine: EngineType::DocumentSchemaless,
             route: WriteRoute::Document,
             rows: p.rows,
+            valid_time: p.valid_time,
             volatile_defaults: p.volatile_defaults,
             if_absent: p.if_absent,
             column_schema: vec![],
@@ -34,14 +37,18 @@ impl EngineRules for SchemalessRules {
     }
 
     fn plan_upsert(&self, p: UpsertParams) -> Result<Vec<SqlPlan>> {
+        refuse_row_intervals(&p.collection, DOCUMENT_WRITE, &p.valid_time)?;
+        refuse_assign(&p.collection, DOCUMENT_WRITE, &p.on_conflict_valid_time)?;
         Ok(vec![SqlPlan::Upsert(UpsertPlan {
             returning: None,
             collection: p.collection,
             engine: EngineType::DocumentSchemaless,
             route: WriteRoute::Document,
             rows: p.rows,
+            valid_time: p.valid_time,
             volatile_defaults: p.volatile_defaults,
             on_conflict_updates: p.on_conflict_updates,
+            on_conflict_valid_time: p.on_conflict_valid_time,
             column_schema: vec![],
             primary_key: p.primary_key,
         })])
@@ -81,10 +88,12 @@ impl EngineRules for SchemalessRules {
     }
 
     fn plan_update(&self, p: UpdateParams) -> Result<Vec<SqlPlan>> {
+        refuse_assign(&p.collection, DOCUMENT_WRITE, &p.valid_time)?;
         Ok(vec![SqlPlan::Update {
             collection: p.collection,
             engine: EngineType::DocumentSchemaless,
             assignments: p.assignments,
+            valid_time: p.valid_time,
             filters: p.filters,
             target_keys: p.target_keys,
             returning: p.returning,

@@ -64,6 +64,16 @@ fn plan_upsert_rows(
     // per-row assignments carried through. Positional column binding
     // (below) does not apply here — see `plan_insert`.
     if info.engine == EngineType::KeyValue {
+        for column in columns
+            .iter()
+            .chain(on_conflict_updates.iter().map(|(name, _)| name))
+        {
+            crate::valid_time::refuse_valid_column(
+                &table_name,
+                crate::valid_time::KV_WRITE,
+                column,
+            )?;
+        }
         return build_kv_insert_plan(KvInsertParams {
             collection: table_name,
             columns: &columns,
@@ -81,6 +91,12 @@ fn plan_upsert_rows(
     let columns = resolve_insert_columns(columns, &info, rows_ast)?;
 
     let typed = typed_rows(&info, &columns, rows_ast, catalog)?;
+    // `DO UPDATE SET` sets valid time the way `UPDATE ... SET` does.
+    let on_conflict_valid_time = crate::valid_time::extract_valid_assign(
+        &table_name,
+        &mut on_conflict_updates,
+        &catalog.crs_context(),
+    )?;
     // `DO UPDATE SET col = <literal>` writes through the same path as the
     // inserted row, so its literals carry the same declared-type contract.
     coerce_assignments_to_declared_types(
@@ -97,6 +113,9 @@ fn plan_upsert_rows(
     if is_vector_primary(&info)
         && let Some(ref vpc) = info.vector_primary
     {
+        let write = crate::valid_time::VECTOR_PRIMARY_WRITE;
+        crate::valid_time::refuse_row_intervals(&table_name, write, &typed.valid_time)?;
+        crate::valid_time::refuse_assign(&table_name, write, &on_conflict_valid_time)?;
         return build_vector_primary_insert_plan(VectorPrimaryInsertParams {
             collection: &table_name,
             vpc,
@@ -114,9 +133,129 @@ fn plan_upsert_rows(
         collection: table_name,
         columns,
         rows: typed.rows,
+        valid_time: typed.valid_time,
         volatile_defaults: typed.volatile_defaults,
         on_conflict_updates,
+        on_conflict_valid_time,
         column_schema,
         primary_key: info.primary_key.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::types::*;
+    use crate::valid_time::ValidTimeWriteError as Fault;
+    use crate::valid_time::test_catalog::{one, plan, refusal};
+
+    fn upsert_parts(plan: SqlPlan) -> (Vec<Option<ValidInterval>>, ValidIntervalAssign) {
+        match plan {
+            SqlPlan::Upsert(UpsertPlan {
+                valid_time,
+                on_conflict_valid_time,
+                ..
+            }) => (valid_time, on_conflict_valid_time),
+            other => panic!("expected SqlPlan::Upsert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_upsert_carries_each_row_interval() {
+        let catalog = one(EngineType::Columnar, true);
+        let (valid_time, on_conflict) = upsert_parts(
+            plan(
+                "UPSERT INTO t (id, v, _ts_valid_from, _ts_valid_until) VALUES (1, 1, 10, 20)",
+                &catalog,
+            )
+            .expect("plans"),
+        );
+        assert_eq!(
+            valid_time,
+            [Some(ValidInterval {
+                from_ms: 10,
+                until_ms: Some(20)
+            })]
+        );
+        assert!(on_conflict.is_unchanged());
+    }
+
+    /// `DO UPDATE SET` sets one bound alone, as `UPDATE ... SET` does, and
+    /// its assignments keep only the ordinary columns.
+    #[test]
+    fn on_conflict_do_update_carries_a_partial_change() {
+        let catalog = one(EngineType::Columnar, true);
+        let plan = plan(
+            "INSERT INTO t (id, v) VALUES (1, 1) \
+             ON CONFLICT (id) DO UPDATE SET v = 2, _ts_valid_until = 50",
+            &catalog,
+        )
+        .expect("plans");
+        let SqlPlan::Upsert(UpsertPlan {
+            valid_time,
+            on_conflict_updates,
+            on_conflict_valid_time,
+            ..
+        }) = plan
+        else {
+            panic!("expected SqlPlan::Upsert, got {plan:?}");
+        };
+        assert_eq!(valid_time, [None]);
+        assert_eq!(
+            on_conflict_valid_time,
+            ValidIntervalAssign {
+                from_ms: None,
+                until_ms: Some(50)
+            }
+        );
+        let names: Vec<&str> = on_conflict_updates
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["v"]);
+    }
+
+    #[test]
+    fn on_conflict_do_update_refuses_an_empty_interval() {
+        let catalog = one(EngineType::Columnar, true);
+        let fault = refusal(
+            "INSERT INTO t (id, v) VALUES (1, 1) \
+             ON CONFLICT (id) DO UPDATE SET _ts_valid_from = 9, _ts_valid_until = 3",
+            &catalog,
+        );
+        assert!(matches!(fault, Fault::EmptyInterval { .. }), "{fault}");
+    }
+
+    #[test]
+    fn a_temporal_clause_on_upsert_is_refused() {
+        let catalog = one(EngineType::Columnar, true);
+        let fault = refusal(
+            "UPSERT INTO t (id, v) VALUES (1, 1) FOR SYSTEM_TIME AS OF 5",
+            &catalog,
+        );
+        assert!(
+            matches!(
+                fault,
+                Fault::TemporalClause {
+                    statement: "UPSERT",
+                    ..
+                }
+            ),
+            "{fault}"
+        );
+        let fault = refusal(
+            "INSERT INTO t (id, v) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = 2 \
+             AS OF VALID TIME 5",
+            &catalog,
+        );
+        assert!(
+            matches!(
+                fault,
+                Fault::TemporalClause {
+                    statement: "INSERT",
+                    ..
+                }
+            ),
+            "{fault}"
+        );
+    }
 }

@@ -129,6 +129,7 @@ pub(crate) fn map_plan_error(
             cte_name,
             max_depth,
         }),
+        nodedb_sql::SqlError::ValidTimeWrite(fault) => map_valid_time_write(fault),
         // Statement errors the client must fix: the syntax class `42601`.
         other @ (nodedb_sql::SqlError::Parse { .. }
         | nodedb_sql::SqlError::TypeMismatch { .. }
@@ -148,6 +149,30 @@ pub(crate) fn map_plan_error(
         | nodedb_sql::SqlError::DuplicateRecursiveColumn { .. }) => crate::Error::PlanError {
             detail: other.to_string(),
         },
+    }
+}
+
+/// Map a refused valid-time write onto its Control-Plane equivalent.
+fn map_valid_time_write(fault: nodedb_sql::valid_time::ValidTimeWriteError) -> crate::Error {
+    use nodedb_sql::valid_time::ValidTimeWriteError as Fault;
+    let detail = fault.to_string();
+    match fault {
+        // A value of a kind that is not a time: `42804`.
+        Fault::NotATime { .. } => crate::Error::DatatypeMismatch { detail },
+        // A string that spells no instant: `22007`.
+        Fault::BadTimeString { .. } => crate::Error::InvalidDatetimeFormat { detail },
+        // Bounds that leave no instant inside the interval: `22000`.
+        Fault::EmptyInterval { .. } => crate::Error::DataException { detail },
+        // A target or statement form that writes no valid time: `0A000`.
+        Fault::UnsupportedTarget { .. } | Fault::TemporalClause { .. } => {
+            crate::Error::FeatureNotSupported { detail }
+        }
+        // A column the statement must not name, or a bound it must pair.
+        Fault::SystemColumn { .. }
+        | Fault::NotBitemporal { .. }
+        | Fault::UntilWithoutFrom { .. } => crate::Error::BadRequest { detail },
+        // A plan whose intervals do not line up with its rows.
+        Fault::IntervalCountMismatch { .. } => crate::Error::PlanError { detail },
     }
 }
 

@@ -50,11 +50,17 @@ macro_rules! impl_scan_search_arms_for_convert_visitor {
             &mut self,
             collection: &str,
             rows: &[Vec<(String, nodedb_sql::types_expr::SqlValue)>],
+            valid_time: &[Option<nodedb_sql::types::ValidInterval>],
             _returning: Option<&nodedb_sql::types::ResolvedReturning>,
         ) -> crate::Result<Vec<nodedb_physical::physical_task::PhysicalTask>> {
+            // The timeseries ingest reads valid time from the row.
+            let rows = nodedb_sql::valid_time::rows_with_valid_time(collection, rows, valid_time)
+                .map_err(|e| {
+                crate::control::planner::plan_error_map::map_plan_error(e, self.tenant_id)
+            })?;
             super::super::scan::convert_timeseries_ingest(
                 collection,
-                rows,
+                &rows,
                 self.tenant_id,
                 self.ctx,
             )

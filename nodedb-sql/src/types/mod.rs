@@ -25,7 +25,8 @@ pub use plan::{
 pub use plan::{
     ArrayPrefilter, DistanceMetric, IndexPrefilter, KvInsertIntent, MergeClauseKind,
     MergePlanAction, MergePlanClause, PlanCacheEligibility, SqlPlan, TIMESERIES_BUCKET_KEY,
-    VectorAnnOptions, VectorPrimaryInsertIntent, VectorPrimaryRow, VectorQuantization, WriteRoute,
+    ValidInterval, ValidIntervalAssign, VectorAnnOptions, VectorPrimaryInsertIntent,
+    VectorPrimaryRow, VectorQuantization, WriteRoute,
 };
 pub use query::{
     AggOutputSlot, AggregateExpr, EngineType, JoinType, Projection, SortKey, SpatialPredicate,

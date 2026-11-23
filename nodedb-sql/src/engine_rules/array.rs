@@ -126,6 +126,7 @@ mod tests {
             collection: "g".into(),
             columns: vec![],
             rows: vec![],
+            valid_time: vec![],
             volatile_defaults: false,
             if_absent: false,
             column_schema: vec![],
@@ -177,8 +178,10 @@ mod tests {
                 collection: "g".into(),
                 columns: vec![],
                 rows: vec![],
+                valid_time: vec![],
                 volatile_defaults: false,
                 on_conflict_updates: vec![],
+                on_conflict_valid_time: ValidIntervalAssign::default(),
                 column_schema: vec![],
                 primary_key: None,
             })

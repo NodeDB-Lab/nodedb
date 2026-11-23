@@ -96,7 +96,7 @@ pub(super) fn insert_columns(
         .iter()
         .map(|c| {
             let col = normalize_insert_column(c)?;
-            scope.check_name(None, &col)?;
+            scope.check_write_name(&col)?;
             Ok(col)
         })
         .collect()
@@ -133,7 +133,7 @@ pub(super) fn classify_on_conflict(ins: &ast::Insert, scope: &TableScope) -> Res
                         });
                     }
                 };
-                scope.check_name(None, &name)?;
+                scope.check_write_name(&name)?;
                 let expr = convert_expr(&a.value, &ColumnScope::Relations(scope))?;
                 pairs.push((name, expr));
             }
@@ -149,10 +149,19 @@ pub(super) struct TypedRows {
     /// Whether a materialized DEFAULT was volatile. A plan carrying one is
     /// never admitted to the plan cache.
     pub volatile_defaults: bool,
+    /// The valid-time interval of each row, in row order. The rows no
+    /// longer hold `_ts_valid_from` / `_ts_valid_until`.
+    pub valid_time: Vec<Option<ValidInterval>>,
 }
 
-/// Resolve `VALUES` literals, fill in declared DEFAULTs, then coerce and
-/// range-check every cell against its declared column type.
+/// Resolve `VALUES` literals, remove the valid-time pair, fill in declared
+/// DEFAULTs, then coerce and range-check every cell against its declared
+/// column type.
+///
+/// The valid-time pair leaves the row before defaults and coercion, so a
+/// declared valid-time column never takes a DEFAULT or a column coercion.
+/// A positional row binds its columns here, so each bound name passes the
+/// same write-column check a named column list does.
 ///
 /// This is the one row-typing pass for every engine. Defaults are
 /// materialized BEFORE coercion so a defaulted value is checked exactly like
@@ -167,11 +176,16 @@ pub(super) fn typed_rows(
     catalog: &dyn SqlCatalog,
 ) -> Result<TypedRows> {
     let mut rows = convert_value_rows(columns, rows_ast, &catalog.crs_context())?;
+    for (column, _) in rows.iter().flatten() {
+        crate::valid_time::check_write_column(&info.name, info.bitemporal, column)?;
+    }
+    let valid_time = crate::valid_time::extract_valid_rows(&info.name, &mut rows)?;
     let volatile_defaults = materialize_defaults_in_rows(&info.columns, &mut rows, catalog)?;
     coerce_and_check_rows(info, &mut rows)?;
     Ok(TypedRows {
         rows,
         volatile_defaults,
+        valid_time,
     })
 }
 

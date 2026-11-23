@@ -38,6 +38,7 @@ pub mod temporal;
 pub mod types;
 pub mod types_array;
 pub mod types_expr;
+pub mod valid_time;
 pub mod visitor;
 
 pub use temporal::{TemporalScope, ValidTime};
@@ -163,6 +164,7 @@ fn plan_statements(
             }
             StatementKind::Insert(ins) => {
                 let mut dml_plans = if is_upsert {
+                    valid_time::refuse_temporal_clause("UPSERT", &ins.table.to_string(), temporal)?;
                     planner::dml::plan_upsert(ins, catalog)?
                 } else {
                     planner::dml::plan_insert(ins, catalog, &functions, temporal)?
@@ -170,10 +172,12 @@ fn plan_statements(
                 plans.append(&mut dml_plans);
             }
             StatementKind::Update(stmt) => {
+                valid_time::refuse_temporal_clause_on(stmt, temporal)?;
                 let mut update_plans = planner::dml::plan_update(stmt, catalog)?;
                 plans.append(&mut update_plans);
             }
             StatementKind::Delete(stmt) => {
+                valid_time::refuse_temporal_clause_on(stmt, temporal)?;
                 let mut delete_plans = planner::dml::plan_delete(stmt, catalog)?;
                 plans.append(&mut delete_plans);
             }
@@ -182,6 +186,7 @@ fn plan_statements(
                 plans.append(&mut trunc_plans);
             }
             StatementKind::Merge(stmt) => {
+                valid_time::refuse_temporal_clause_on(stmt, temporal)?;
                 let mut merge_plans = planner::merge::plan_merge(stmt, catalog)?;
                 plans.append(&mut merge_plans);
             }

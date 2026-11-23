@@ -220,6 +220,7 @@ mod tests {
             collection: "docs".into(),
             engine,
             assignments: Vec::new(),
+            valid_time: Default::default(),
             filters: Vec::new(),
             target_keys,
             returning: None,

@@ -134,6 +134,11 @@ pub(super) fn plan_update_from(
         .clone()
         .with_column_naming(ColumnNaming::JoinWriteRow);
     let assigns = convert_assignments(&update.assignments, &target_scope, &value_scope)?;
+    // Each value reads the joined source row at run time, which the plan
+    // cannot carry as a typed interval.
+    for column in assigns.iter().flat_map(|(target, _)| target.split(',')) {
+        crate::valid_time::refuse_valid_column(&target_name, "UPDATE ... FROM", column)?;
+    }
 
     // Split the WHERE clause into the one equi-join predicate linking target
     // and source (required), the conjuncts over the source only, and the

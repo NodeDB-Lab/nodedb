@@ -73,10 +73,16 @@ impl EngineRules for KvRules {
     }
 
     fn plan_update(&self, p: UpdateParams) -> Result<Vec<SqlPlan>> {
+        crate::valid_time::refuse_assign(
+            &p.collection,
+            crate::valid_time::KV_WRITE,
+            &p.valid_time,
+        )?;
         Ok(vec![SqlPlan::Update {
             collection: p.collection,
             engine: EngineType::KeyValue,
             assignments: p.assignments,
+            valid_time: p.valid_time,
             filters: p.filters,
             target_keys: p.target_keys,
             returning: p.returning,
