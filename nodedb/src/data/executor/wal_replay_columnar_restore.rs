@@ -26,6 +26,7 @@ use super::wal_replay_columnar_truncate::TruncateFloors;
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan};
 use crate::data::executor::handlers::columnar_write::restore_ingest::schema_row_values;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
+use crate::data::executor::ingest_valid_time::{IngestTemporal, RowOrigin};
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{DatabaseId, Lsn, TenantId};
 use crate::wal::ColumnarRestoreRedo;
@@ -39,7 +40,17 @@ pub(in crate::data::executor) fn restored_row_values(
     collection: &str,
 ) -> crate::Result<Vec<Value>> {
     let fields = restored_row_fields(row, collection)?;
-    schema_row_values(schema, schema.is_bitemporal(), &fields)
+    schema_row_values(schema, &restored_temporal(schema, collection), &fields)
+}
+
+/// The temporal rule of a restored version of `collection`: its
+/// `_ts_system` and its interval stand as stored.
+fn restored_temporal<'a>(schema: &ColumnarSchema, collection: &'a str) -> IngestTemporal<'a> {
+    IngestTemporal {
+        collection,
+        bitemporal: schema.is_bitemporal(),
+        origin: RowOrigin::Stored,
+    }
 }
 
 /// The restored row `row` as its field map.
@@ -199,10 +210,11 @@ impl CoreLoop {
             }
         };
         let bitemporal = schema.is_bitemporal();
+        let temporal = restored_temporal(&schema, collection);
         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(objects.len());
         for (fields, version) in objects.iter().zip(&redo.versions) {
             let mut values =
-                schema_row_values(&schema, bitemporal, fields).map_err(ErrorCode::from)?;
+                schema_row_values(&schema, &temporal, fields).map_err(ErrorCode::from)?;
             if bitemporal
                 && let Some(slot) = schema.ts_system_idx().and_then(|idx| values.get_mut(idx))
             {

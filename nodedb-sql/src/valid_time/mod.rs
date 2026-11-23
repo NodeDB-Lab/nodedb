@@ -15,6 +15,7 @@ pub(crate) mod test_catalog;
 
 pub use error::ValidTimeWriteError;
 pub use lower::{assignments_with_valid_time, rows_with_valid_time};
+pub use rows::row_interval;
 
 pub(crate) use assign::extract_valid_assign;
 pub(crate) use clause::{refuse_temporal_clause, refuse_temporal_clause_on};

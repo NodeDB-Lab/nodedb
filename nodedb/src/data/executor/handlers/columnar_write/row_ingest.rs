@@ -14,6 +14,7 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::bitemporal_time::KeyStamps;
 use crate::data::executor::handlers::upsert::apply_on_conflict_updates;
+use crate::data::executor::ingest_valid_time::{IngestTemporal, RowOrigin, check_merged_interval};
 use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::ColumnarInsertIntent;
 use nodedb_physical::physical_plan::document::UpdateValue;
@@ -218,6 +219,11 @@ impl CoreLoop {
         let mut batch_rows: std::collections::HashMap<Vec<u8>, Vec<Value>> =
             std::collections::HashMap::new();
         let mut batch_stamps = KeyStamps::default();
+        let temporal = IngestTemporal {
+            collection: &engine_key.2,
+            bitemporal,
+            origin: RowOrigin::Write,
+        };
 
         for (row_idx, row) in ndb_rows.iter().enumerate() {
             // A row that is not an object has no fields to write. Skipping it
@@ -240,10 +246,10 @@ impl CoreLoop {
                 return Err(response);
             };
 
-            // Build Value slice in schema order. A bitemporal row's
-            // `_ts_system` is stamped below with a system-time ordinal:
-            // clients cannot forge system time.
-            let mut values: Vec<Value> = match schema_row_values(schema, bitemporal, obj) {
+            // Build Value slice in schema order. A row naming `_ts_system`
+            // is refused, and a bitemporal row's `_ts_system` is stamped
+            // below with a system-time ordinal.
+            let mut values: Vec<Value> = match schema_row_values(schema, &temporal, obj) {
                 Ok(v) => v,
                 Err(e) => return Err(self.response_error(task, ErrorCode::from(e))),
             };
@@ -324,6 +330,8 @@ impl CoreLoop {
                             // The merged row is a new version: it carries this
                             // insert's stamp, never the prior row's.
                             keep_fresh_system_stamp(schema, &values, &mut merged);
+                            check_merged_interval(&engine_key.2, schema, &merged)
+                                .map_err(|e| self.response_error(task, crate::Error::from(e)))?;
                             merged
                         }
                     }

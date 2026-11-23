@@ -17,9 +17,16 @@ use super::stage_timeseries::CanonicalIlpStage;
 use super::stage_timeseries_ilp::PreviewTarget;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::timeseries::ParsedTsBatch;
 
 impl CoreLoop {
-    pub(super) fn stage_canonical_ilp_rows(&mut self, args: CanonicalIlpStage<'_>) -> Response {
+    /// Stage a canonical line list. `batch` is the admitted parse of the
+    /// statement's payload, and the preview stamps from it.
+    pub(super) fn stage_canonical_ilp_rows(
+        &mut self,
+        args: CanonicalIlpStage<'_>,
+        batch: &ParsedTsBatch<'_>,
+    ) -> Response {
         let CanonicalIlpStage {
             task,
             tid,
@@ -142,7 +149,7 @@ impl CoreLoop {
             txn_id,
             collection,
         };
-        let preview = match self.stage_preview(&target, payload, "ilp-msgpack", now_ms) {
+        let preview = match self.stage_preview(&target, batch, now_ms) {
             Ok(preview) => preview,
             Err(error) => return self.response_error(task, error),
         };
@@ -295,6 +302,19 @@ mod tests {
         (core, dir)
     }
 
+    /// The canonical `payload` of `metrics`, normalized as a staged
+    /// statement normalizes it before it stages.
+    fn canonical_text(core: &CoreLoop, payload: &[u8]) -> String {
+        core.normalized_ts_payload(
+            DatabaseId::DEFAULT,
+            TenantId::new(1),
+            "metrics",
+            payload,
+            "ilp-msgpack",
+        )
+        .expect("normalize canonical ILP")
+    }
+
     fn coll_key(collection: &str) -> (DatabaseId, TenantId, String) {
         (DatabaseId::DEFAULT, TenantId::new(1), collection.to_owned())
     }
@@ -352,16 +372,21 @@ mod tests {
             zerompk::to_msgpack_vec(&vec!["metrics value=1i 1700000000000000001".to_string()])
                 .expect("canonical ILP payload");
         let txn_id = TxnId::new(80);
+        let text = canonical_text(&core, &payload);
+        let batch = ParsedTsBatch::parse(&text).expect("parse canonical ILP");
 
-        let response = core.stage_canonical_ilp_rows(super::CanonicalIlpStage {
-            task: &task,
-            tid: 1,
-            txn_id,
-            collection: "metrics",
-            payload: &payload,
-            surrogates: &[Surrogate::new(700)],
-            rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
-        });
+        let response = core.stage_canonical_ilp_rows(
+            super::CanonicalIlpStage {
+                task: &task,
+                tid: 1,
+                txn_id,
+                collection: "metrics",
+                payload: &payload,
+                surrogates: &[Surrogate::new(700)],
+                rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            },
+            &batch,
+        );
         assert_ne!(response.status, crate::bridge::envelope::Status::Error);
         let body = core
             .staged_row(txn_id, &coll_key("metrics"), 700)
@@ -393,16 +418,21 @@ mod tests {
             "metrics,host=b value=2i".to_string(),
         ])
         .expect("canonical ILP payload");
+        let text = canonical_text(&core, &payload);
+        let batch = ParsedTsBatch::parse(&text).expect("parse canonical ILP");
 
-        let response = core.stage_canonical_ilp_rows(super::CanonicalIlpStage {
-            task: &task,
-            tid: 1,
-            txn_id,
-            collection: "metrics",
-            payload: &payload,
-            surrogates: &[Surrogate::new(701), Surrogate::new(702)],
-            rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
-        });
+        let response = core.stage_canonical_ilp_rows(
+            super::CanonicalIlpStage {
+                task: &task,
+                tid: 1,
+                txn_id,
+                collection: "metrics",
+                payload: &payload,
+                surrogates: &[Surrogate::new(701), Surrogate::new(702)],
+                rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            },
+            &batch,
+        );
 
         assert_eq!(response.status, crate::bridge::envelope::Status::Error);
         assert!(!core.txn_overlays.contains_key(&txn_id));

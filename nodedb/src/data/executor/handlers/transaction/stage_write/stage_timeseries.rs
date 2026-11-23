@@ -51,6 +51,7 @@ use super::context::StageCtx;
 use super::stage_timeseries_ilp::preview_target;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::timeseries::ParsedTsBatch;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TxnId;
 
@@ -114,27 +115,51 @@ impl CoreLoop {
         if format == crate::engine::timeseries::resolved_ingest::RESOLVED_INGEST_FORMAT {
             return self.stage_resolved_timeseries(stage);
         }
-        // A value a declared DECIMAL, UUID or BOOLEAN column does not take
-        // refuses the statement before anything is staged.
-        if let Err(error) = self.admit_declared_ts_payload(
+        // The payload is normalized and parsed once. The gates, the preview
+        // and the stamp all read this one parse.
+        let text = match self.normalized_ts_payload(
             task.request.database_id,
             crate::types::TenantId::new(tid),
             collection,
             payload,
             format,
         ) {
+            Ok(text) => text,
+            Err(error) => return self.response_error(task, crate::Error::DataPlane(error)),
+        };
+        let batch = match ParsedTsBatch::parse(&text) {
+            Ok(batch) => batch,
+            Err(error) => {
+                return self.response_error(
+                    task,
+                    crate::Error::DataPlane(ErrorCode::RejectedPrevalidation {
+                        reason: format!("timeseries ingest: unparsable line protocol: {error}"),
+                    }),
+                );
+            }
+        };
+        // A temporal column set the wrong way, or a value a declared DECIMAL,
+        // UUID or BOOLEAN column does not take, refuses the statement before
+        // anything is staged.
+        if let Err(error) = self.admit_ts_ingest_lines(
+            task.request.database_id,
+            crate::types::TenantId::new(tid),
+            collection,
+            batch.lines(),
+            format,
+        ) {
             return self.response_error(task, error);
         }
         // The canonical line list always travels with one token per line.
         if format == "ilp-msgpack" {
-            return self.stage_canonical_ilp_rows(stage);
+            return self.stage_canonical_ilp_rows(stage, &batch);
         }
         // An ingest with no surrogates has no overlay key for its rows.
         if surrogates.is_empty() {
-            return self.stage_unkeyed_timeseries(stage, format);
+            return self.stage_unkeyed_timeseries(stage, &batch);
         }
         if format == "ilp" {
-            return self.stage_raw_ilp_rows(stage);
+            return self.stage_raw_ilp_rows(stage, &batch);
         }
 
         let rows: Vec<Value> = match nodedb_types::value_from_msgpack(payload) {
@@ -210,7 +235,7 @@ impl CoreLoop {
         }
         // A row the preview rejects is not staged: the statement reports it.
         let target = preview_target(&stage);
-        let preview = match self.stage_preview(&target, payload, format, now_ms) {
+        let preview = match self.stage_preview(&target, &batch, now_ms) {
             Ok(preview) => preview,
             Err(error) => return self.response_error(task, error),
         };

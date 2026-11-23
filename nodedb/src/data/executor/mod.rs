@@ -20,6 +20,7 @@ mod graph_label_apply;
 mod graph_label_checkpoint;
 pub mod handlers;
 mod identity_column;
+pub(crate) mod ingest_valid_time;
 pub(crate) mod kv_checkpoint;
 pub(super) mod msgpack_utils;
 #[cfg(test)]

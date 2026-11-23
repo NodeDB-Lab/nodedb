@@ -43,12 +43,26 @@ fn extract_valid_row(
         }
     }
     *row = kept;
+    Ok(row_interval(collection, from_ms, until_ms)?)
+}
+
+/// The interval one row inserted into `collection` takes from its
+/// `_ts_valid_from` / `_ts_valid_until` bounds, in milliseconds.
+///
+/// A row with neither bound gets `None`. `_ts_valid_from` alone is
+/// open-ended. `_ts_valid_until` alone is refused, and so are bounds that
+/// leave the interval empty. The planner and every ingest that skips it
+/// apply this one rule.
+pub fn row_interval(
+    collection: &str,
+    from_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> std::result::Result<Option<ValidInterval>, ValidTimeWriteError> {
     match (from_ms, until_ms) {
         (None, None) => Ok(None),
         (None, Some(_)) => Err(ValidTimeWriteError::UntilWithoutFrom {
             collection: collection.to_string(),
-        }
-        .into()),
+        }),
         (Some(from_ms), until_ms) => {
             check_ordered(collection, from_ms, until_ms)?;
             Ok(Some(ValidInterval { from_ms, until_ms }))
@@ -57,14 +71,17 @@ fn extract_valid_row(
 }
 
 /// Refuse bounds that leave no instant inside `[from_ms, until_ms)`.
-pub(crate) fn check_ordered(collection: &str, from_ms: i64, until_ms: Option<i64>) -> Result<()> {
+pub(crate) fn check_ordered(
+    collection: &str,
+    from_ms: i64,
+    until_ms: Option<i64>,
+) -> std::result::Result<(), ValidTimeWriteError> {
     match until_ms {
         Some(until_ms) if from_ms >= until_ms => Err(ValidTimeWriteError::EmptyInterval {
             collection: collection.to_string(),
             from_ms,
             until_ms,
-        }
-        .into()),
+        }),
         Some(_) | None => Ok(()),
     }
 }

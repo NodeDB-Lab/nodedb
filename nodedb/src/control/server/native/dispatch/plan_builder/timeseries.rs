@@ -7,6 +7,9 @@ use nodedb_types::protocol::TextFields;
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::server::native::dispatch::DispatchCtx;
+use crate::engine::timeseries::resolved_ingest::{
+    CLONE_COPY_INGEST_FORMAT, RESOLVED_INGEST_FORMAT,
+};
 use nodedb_physical::physical_plan::TimeseriesOp;
 
 pub(crate) async fn build_scan(
@@ -68,6 +71,16 @@ pub(crate) async fn build_ingest(
         })?
         .clone();
     let format = fields.format.as_deref().unwrap_or("ilp").to_string();
+    // A resolved batch and a clone copy carry server-stamped rows, so a
+    // client cannot name either format.
+    if format == RESOLVED_INGEST_FORMAT || format == CLONE_COPY_INGEST_FORMAT {
+        return Err(crate::Error::BadRequest {
+            detail: format!(
+                "timeseries ingest into '{collection}' takes format 'ilp', 'msgpack' or \
+                 'json', got the server format '{format}'"
+            ),
+        });
+    }
 
     Ok(PhysicalPlan::Timeseries(TimeseriesOp::Ingest {
         collection: QualifiedCollection::new(ctx.database_id(), collection),

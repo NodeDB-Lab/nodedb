@@ -17,6 +17,7 @@ pub mod gorilla;
 pub mod grouped_filter;
 pub mod grouped_scan;
 pub mod ilp;
+pub mod ilp_fields;
 pub mod ilp_ingest;
 pub mod ilp_schema;
 pub mod install_counts;

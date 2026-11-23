@@ -14,6 +14,7 @@
 
 use crate::bridge::envelope::{ErrorCode, Payload, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::ingest_valid_time::RowOrigin;
 use crate::data::executor::response_codec;
 use crate::engine::timeseries::columnar_memtable::{ColumnarMemtable, ColumnarMemtableConfig};
 use crate::engine::timeseries::ilp;
@@ -183,6 +184,18 @@ impl CoreLoop {
         if let Err(error) =
             self.admit_declared_ts_values(task.request.database_id, tid, collection, &lines)
         {
+            return self.response_error(task, error);
+        }
+        // A line that sets a temporal column the wrong way refuses the batch
+        // here too. Only a clone copy carries stored stamps, and it never
+        // reaches this handler.
+        if let Err(error) = self.admit_ts_temporal_lines(
+            task.request.database_id,
+            tid,
+            collection,
+            &lines,
+            RowOrigin::Write,
+        ) {
             return self.response_error(task, error);
         }
 

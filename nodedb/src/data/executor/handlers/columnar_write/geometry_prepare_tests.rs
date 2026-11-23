@@ -371,7 +371,12 @@ fn repeated_key_rollback(existing: bool) {
             let Value::Object(object) = row else {
                 panic!("row object")
             };
-            super::restore_ingest::schema_row_values(&schema, false, object).expect("row cells")
+            let temporal = crate::data::executor::ingest_valid_time::IngestTemporal {
+                collection: "places",
+                bitemporal: false,
+                origin: crate::data::executor::ingest_valid_time::RowOrigin::Write,
+            };
+            super::restore_ingest::schema_row_values(&schema, &temporal, object).expect("row cells")
         })
         .collect();
     let (inserted_pks, displaced) =

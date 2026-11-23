@@ -36,24 +36,23 @@
 //! this gate bites for the ON CONFLICT shape. It decides the same merged image
 //! that is staged, so the gate and the overlay can never disagree.
 //!
-//! Field coercion mirrors `execute_columnar_insert` exactly (same
-//! `ndb_field_to_value` / bitemporal column population) via the shared
-//! `columnar_write::schema` helpers, so a staged row holds the values an
-//! autocommit insert of the same row stores.
+//! Field coercion is `execute_columnar_insert`'s own (`schema_row_values`),
+//! temporal checks included, so a staged row holds the values an autocommit
+//! insert of the same row stores.
 
 use std::collections::HashSet;
 
 use nodedb_physical::physical_plan::{ColumnarInsertIntent, UpdateValue};
 use nodedb_types::Surrogate;
-use nodedb_types::columnar::schema::{TS_SYSTEM, TS_VALID_FROM, TS_VALID_UNTIL};
 use nodedb_types::value::Value;
 
 use super::context::StageCtx;
 use super::stage_columnar_dml::columnar_row_identity;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::columnar_write::ndb_field_to_value;
+use crate::data::executor::handlers::columnar_write::restore_ingest::schema_row_values;
 use crate::data::executor::handlers::transaction::overlay::Staged;
+use crate::data::executor::ingest_valid_time::{IngestTemporal, RowOrigin};
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 
@@ -186,6 +185,11 @@ impl CoreLoop {
         // Rows earlier in this statement, by surrogate. A primary key maps to
         // one surrogate, so a repeated key within the statement is caught here.
         let mut written: HashSet<Surrogate> = HashSet::with_capacity(ndb_rows.len());
+        let temporal = IngestTemporal {
+            collection,
+            bitemporal,
+            origin: RowOrigin::Write,
+        };
 
         for (row_idx, row) in ndb_rows.iter().enumerate() {
             let obj = match row {
@@ -198,26 +202,15 @@ impl CoreLoop {
                 0
             };
 
-            let values: Vec<Value> = match schema
-                .columns
-                .iter()
-                .map(|col| match col.name.as_str() {
-                    TS_SYSTEM if bitemporal => Ok(Value::Integer(sys_now)),
-                    TS_VALID_FROM if bitemporal => Ok(match obj.get(TS_VALID_FROM) {
-                        Some(Value::Integer(i)) => Value::Integer(*i),
-                        _ => Value::Integer(i64::MIN),
-                    }),
-                    TS_VALID_UNTIL if bitemporal => Ok(match obj.get(TS_VALID_UNTIL) {
-                        Some(Value::Integer(i)) => Value::Integer(*i),
-                        _ => Value::Integer(i64::MAX),
-                    }),
-                    _ => ndb_field_to_value(obj.get(&col.name), col),
-                })
-                .collect::<Result<Vec<Value>, crate::Error>>()
-            {
+            let mut values: Vec<Value> = match schema_row_values(&schema, &temporal, obj) {
                 Ok(v) => v,
                 Err(e) => return self.response_error(task, ErrorCode::from(e)),
             };
+            if bitemporal
+                && let Some(slot) = schema.ts_system_idx().and_then(|idx| values.get_mut(idx))
+            {
+                *slot = Value::Integer(sys_now);
+            }
 
             let surrogate = match surrogates.get(row_idx).copied() {
                 Some(s) => s,

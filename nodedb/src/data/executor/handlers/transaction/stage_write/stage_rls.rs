@@ -149,6 +149,12 @@ impl CoreLoop {
             &values,
             &mut merged,
         );
+        crate::data::executor::ingest_valid_time::check_merged_interval(
+            &engine_key.2,
+            schema,
+            &merged,
+        )
+        .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
         Ok(merged)
     }
 }
