@@ -10,8 +10,9 @@
 //!    destination path, and check every cold-tier segment the manifest names
 //!    exists. Nothing is written.
 //! 2. Write: fetch every image again, write each file to its original path,
-//!    then seed the WAL so the next LSN minted lies above every LSN the
-//!    snapshot holds. On any error the directory is emptied again.
+//!    seed each core's Event Plane watermark, then seed the WAL so the next
+//!    LSN minted lies above every LSN the snapshot holds. On any error the
+//!    directory is emptied again.
 //!
 //! The server then boots normally over the directory: each engine loads its
 //! captured files, and redb repairs the allocator state of each captured
@@ -25,8 +26,9 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use tracing::info;
 
-use crate::data::executor::snapshot::layout::check_restore_path;
+use crate::data::executor::snapshot::layout::{EVENT_PLANE_DIR, check_restore_path};
 use crate::data::snapshot::{CoreSnapshot, NodeSnapshot, SnapshotDir, SnapshotFile};
+use crate::event::watermark::WatermarkStore;
 use crate::storage::snapshot_files::{RestoreWriter, clear_dir_contents, require_empty_dir};
 use crate::storage::snapshot_writer::{
     SnapshotManifest, load_core_snapshot, load_manifest, load_node_snapshot,
@@ -58,6 +60,9 @@ pub struct RestoreSource<'a> {
     /// The cold-tier store. Required when the manifest names cold segments.
     pub cold_store: Option<&'a Arc<dyn ObjectStore>>,
     pub encryption_key: &'a nodedb_wal::crypto::WalEncryptionKey,
+    /// First LSN of the archived WAL the caller writes after the base.
+    /// `None` when the base stands alone and the WAL seed is the whole log.
+    pub wal_first_lsn: Option<u64>,
 }
 
 /// Restore the base snapshot `source` names into `data_dir`.
@@ -147,7 +152,33 @@ async fn validate(
             ),
         });
     }
+    check_wal_reaches_floor(source, manifest)?;
     check_cold_segments(source, manifest).await
+}
+
+/// The WAL written after the base must hold every record above the lowest
+/// core floor. A later start leaves records no restored file and no WAL holds.
+fn check_wal_reaches_floor(
+    source: &RestoreSource<'_>,
+    manifest: &SnapshotManifest,
+) -> crate::Result<()> {
+    let Some(first) = source.wal_first_lsn else {
+        return Ok(());
+    };
+    let begin = manifest.meta.begin_lsn.as_u64();
+    if first <= begin.saturating_add(1) {
+        return Ok(());
+    }
+    Err(crate::Error::Storage {
+        engine: "snapshot".into(),
+        detail: format!(
+            "snapshot {}: replay needs WAL from lsn {} but the restored WAL starts at \
+             lsn {first}; restore from a base whose floor lies at or above lsn {}",
+            source.prefix,
+            begin.saturating_add(1),
+            first.saturating_sub(1)
+        ),
+    })
 }
 
 /// Every cold-tier segment the snapshot relies on must still exist.
@@ -208,8 +239,15 @@ async fn write_all(
     manifest: &SnapshotManifest,
     node: &NodeSnapshot,
 ) -> crate::Result<(u64, u64)> {
+    let applied_high = manifest.meta.applied_high_lsn.as_u64();
+    let wal_start = match source.wal_first_lsn {
+        Some(first) => first,
+        None => seed_first_lsn(applied_high)?,
+    };
     let mut writer = RestoreWriter::new(data_dir);
     write_checked(&mut writer, None, &node.files)?;
+    let watermarks = WatermarkStore::open(data_dir)?;
+    writer.create_dir(Path::new(EVENT_PLANE_DIR))?;
     for core_id in 0..manifest.num_cores {
         // Fetched and checked again: pass 1 kept no core image, so memory
         // stays bounded by one image.
@@ -222,15 +260,29 @@ async fn write_all(
         )
         .await?;
         write_core(&mut writer, core_id, &snapshot)?;
+        let watermark = restored_watermark(snapshot.replay_floor(), wal_start);
+        watermarks.save(core_id, Lsn::new(watermark))?;
         info!(
             core_id,
             files = snapshot.files.len(),
             applied_high_lsn = snapshot.applied_high_lsn(),
+            watermark_lsn = watermark,
             "core state restored"
         );
     }
-    seed_wal(&mut writer, manifest.meta.applied_high_lsn.as_u64())?;
+    seed_wal(&mut writer, applied_high)?;
     writer.finish()
+}
+
+/// The Event Plane watermark a restored core starts from.
+///
+/// Records at or below the core's floor are in the base, and their events
+/// belong to the source node life. Records above it are in the restored WAL,
+/// so the consumer replays them. A WAL that starts above the floor holds
+/// nothing below its first LSN, so the watermark rises to just below it.
+/// [`check_wal_reaches_floor`] keeps that rise to a base that stands alone.
+fn restored_watermark(replay_floor: u64, wal_start: u64) -> u64 {
+    replay_floor.max(wal_start.saturating_sub(1))
 }
 
 /// Write one core's files, then create each directory it names. A directory
@@ -461,6 +513,103 @@ mod tests {
             snapshot_store: store,
             cold_store: cold,
             encryption_key: key,
+            wal_first_lsn: None,
+        }
+    }
+
+    /// The `(from, upto)` range the restored core's consumer asks the WAL
+    /// for at boot, as the consumer computes it. `None` when it replays
+    /// nothing.
+    fn consumer_start(watermark: Lsn, recovered_through: Lsn) -> Option<(Lsn, Lsn)> {
+        crate::event::consumer::recovery::Recovery::new(watermark, recovered_through)
+            .next_range(Lsn::new(u64::MAX))
+    }
+
+    #[tokio::test]
+    async fn restore_seeds_each_core_watermark_at_its_floor() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (_, prefix) = write_snapshot(
+            &store,
+            vec![core_snapshot(0, 40), core_snapshot(1, 55)],
+            &[],
+        )
+        .await;
+        let k = key();
+        for wal_first in [41, 30, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut src = source(&prefix, &store, None, &k);
+            src.wal_first_lsn = Some(wal_first);
+            execute_restore(dir.path(), &src).await.unwrap();
+
+            let watermarks = WatermarkStore::open(dir.path()).unwrap();
+            let manifest = load_manifest(&store, &prefix, &k).await.unwrap();
+            for core_id in 0..manifest.num_cores {
+                let core = load_core_snapshot(&store, &prefix, &manifest, core_id, &k)
+                    .await
+                    .unwrap();
+                let watermark = watermarks.load(core_id).unwrap();
+                assert_eq!(watermark, Lsn::new(core.replay_floor()), "core {core_id}");
+                assert!(
+                    watermark.as_u64() + 1 >= wal_first,
+                    "core {core_id} resumes inside the restored WAL"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wal_starting_above_the_floor_writes_nothing() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (_, prefix) = write_snapshot(
+            &store,
+            vec![core_snapshot(0, 40), core_snapshot(1, 55)],
+            &[],
+        )
+        .await;
+        let k = key();
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = source(&prefix, &store, None, &k);
+        src.wal_first_lsn = Some(42);
+
+        assert!(execute_restore(dir.path(), &src).await.is_err());
+        assert!(is_empty(dir.path()));
+    }
+
+    /// A base that stands alone leaves only the seed segment at
+    /// `applied_high + 1`. Every core's consumer starts at or above it,
+    /// including core 0, whose floor lies below the seed.
+    #[tokio::test]
+    async fn a_base_only_restore_lets_every_consumer_start() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (_, prefix) = write_snapshot(
+            &store,
+            vec![core_snapshot(0, 40), core_snapshot(1, 55)],
+            &[],
+        )
+        .await;
+        let k = key();
+        let dir = tempfile::tempdir().unwrap();
+        let result = execute_restore(dir.path(), &source(&prefix, &store, None, &k))
+            .await
+            .unwrap();
+        let applied_high = result.applied_high_lsn.as_u64();
+        assert!(applied_high > 0);
+
+        let segments = nodedb_wal::segment::discover_segments(&dir.path().join("wal")).unwrap();
+        let seed_first = segments[0].first_lsn;
+        assert_eq!(seed_first, applied_high + 1);
+        // The WAL resumes at the seed, so boot recovers through the LSN below.
+        let recovered_through = Lsn::new(seed_first - 1);
+        let watermarks = WatermarkStore::open(dir.path()).unwrap();
+        for core_id in 0..result.cores_restored {
+            let watermark = watermarks.load(core_id).unwrap();
+            assert!(watermark.as_u64() + 1 >= seed_first, "core {core_id}");
+            for through in [recovered_through, Lsn::new(seed_first + 10)] {
+                if let Some((from, _)) = consumer_start(watermark, through) {
+                    nodedb_wal::segment::check_retained_floor(&segments, from.as_u64())
+                        .unwrap_or_else(|e| panic!("core {core_id} start refused: {e}"));
+                }
+            }
         }
     }
 

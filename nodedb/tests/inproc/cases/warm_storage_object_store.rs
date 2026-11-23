@@ -255,6 +255,7 @@ async fn snapshot_bytes_roundtrip_write_and_restore() {
         snapshot_store: &store,
         cold_store: None,
         encryption_key: &encryption_key,
+        wal_first_lsn: None,
     };
     let result = execute_restore(&data_dir, &source).await.unwrap();
     assert_eq!(result.snapshot_id, meta.snapshot_id);

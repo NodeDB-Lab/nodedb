@@ -45,6 +45,7 @@ pub async fn execute_plan(
         snapshot_store: &life.store,
         cold_store: Some(&cold_store),
         encryption_key: &env.key,
+        wal_first_lsn: plan.segments.first().map(|seg| seg.first_lsn),
     };
     let base = execute_restore(&env.data_dir, &source).await?;
     let written = match write_wal(env, archive, plan, base.applied_high_lsn.as_u64()).await {

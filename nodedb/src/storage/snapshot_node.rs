@@ -12,8 +12,9 @@
 //!
 //! Not captured:
 //! - `event_plane/watermarks.redb`, the per-core LSNs the Event Plane has
-//!   processed. Restore seeds the WAL above every LSN the snapshot holds, so
-//!   an absent watermark replays exactly the WAL a captured one replays.
+//!   processed. Restore writes a new one instead. It seeds each core's
+//!   watermark from that core's base floor, so the consumer replays only the
+//!   restored WAL above it.
 //! - `node_incarnation`. A restored directory is a new node life, so its
 //!   archive and bases never overwrite those of the life it came from.
 
