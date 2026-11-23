@@ -88,6 +88,7 @@ mod columnar_segment_madvise;
 mod continuous_aggregate_relation;
 mod core_loop;
 mod corruption_quarantine;
+mod crdt_sync_delete;
 mod cross_engine_bitmap_currency;
 mod cross_engine_three_way_fts_vector_doc;
 mod ddl_audit_protocols;

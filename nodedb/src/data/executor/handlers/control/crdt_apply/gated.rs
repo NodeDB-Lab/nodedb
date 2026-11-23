@@ -28,50 +28,8 @@ use crate::data::executor::sync_gate::SyncAdmit;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::crdt::tenant_state::{DeltaSigningAdmission, ValidatedApplyOutcome};
 
+use super::disposition::{GateDisposition, GateOutcome, ack_status_for};
 use super::params::CrdtApplyParams;
-
-/// What the gate decided about one peer delta.
-enum GateDisposition {
-    /// The delta is authoritative state now.
-    Applied,
-    /// Every operation the delta carried was already in this document, so the
-    /// applied state did not move. The sender may retire the write — the
-    /// operations are present — but calling it `Applied` would claim this
-    /// delta put them there, which is the one thing that makes a peer-id
-    /// collision indistinguishable from an idempotent replay.
-    Deduplicated,
-    /// Nothing was applied and the identical delta at the same seq is expected
-    /// to succeed later. The high-water-mark is held back so the re-push is
-    /// admitted rather than deduplicated.
-    Retryable,
-    /// Nothing was applied and nothing on this node records the delta. The
-    /// refusal is an error, so the frame's record is cancelled, and the mark
-    /// is held so the re-push at the same seq is admitted.
-    NotApplied,
-    /// The delta will never apply. The sender must compensate, and the
-    /// high-water-mark advances so it cannot wedge the stream.
-    Terminal(ViolationType),
-}
-
-/// Whether the constraint fence let the delta through to validation.
-enum GateOutcome {
-    Pending { installed: u64 },
-    Applied(ValidatedApplyOutcome),
-}
-
-/// The ack status an admission decision reports directly, or `None` when the
-/// decision is [`SyncAdmit::Apply`] and the real status depends on what the
-/// apply produces.
-fn ack_status_for(admit: &SyncAdmit) -> Option<AckStatus> {
-    match admit {
-        SyncAdmit::Apply => None,
-        SyncAdmit::Duplicate => Some(AckStatus::Duplicate),
-        SyncAdmit::Fenced => Some(AckStatus::Fenced),
-        SyncAdmit::Gap { expected } => Some(AckStatus::Gap {
-            expected: *expected,
-        }),
-    }
-}
 
 impl CoreLoop {
     pub(super) fn apply_crdt_sync_gated(
@@ -228,7 +186,7 @@ impl CoreLoop {
                     }
                 );
                 let mat = if advanced {
-                    Self::encode_crdt_row(engine, collection, document_id)
+                    Self::encode_merged_row(engine, collection, document_id).map(Some)
                 } else {
                     Ok(None)
                 };
@@ -421,25 +379,26 @@ impl CoreLoop {
 
         // Materialize the merged document into the sparse store so
         // DocumentScan / ShapeSnapshot see the synced write. `materialized` is
-        // Some only on a Clean apply with an assigned surrogate, and a refused
-        // delta must not surface a partial row. A row that does not encode or
-        // a projection that does not land undoes the staged install: the CRDT
-        // state goes back to what it was, nothing is applied, and the sender
-        // keeps the delta for its re-push.
+        // Some only on a Clean apply that imported operations, and a refused
+        // delta must not surface a partial row. A row the import deleted
+        // projects as a delete. A row that does not encode or a projection
+        // that does not land undoes the staged install: the CRDT state goes
+        // back to what it was, nothing is applied, and the sender keeps the
+        // delta for its re-push.
         let projected = materialized.and_then(|materialized| {
             match (
                 matches!(disposition, GateDisposition::Applied),
                 materialized,
             ) {
-                (true, Some(bytes)) => self.materialize_synced_document(
+                (true, Some(merged)) => self.project_merged_row(
                     task,
                     tenant_id.as_u64(),
                     collection,
                     document_id,
                     surrogate,
-                    &bytes,
+                    &merged,
                 ),
-                _ => Ok(()),
+                (true, None) | (false, _) => Ok(()),
             }
         });
         if let Err(error) = projected {

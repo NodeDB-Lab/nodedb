@@ -18,8 +18,6 @@ use nodedb_types::Surrogate;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::enforcement::chain_guard::{AbandonedWrite, abandon_write};
-use crate::data::executor::handlers::point::apply_delete::PointDeleteParams;
 use crate::data::executor::handlers::returning_doc;
 use crate::data::executor::handlers::returning_rows;
 use crate::data::executor::handlers::transaction::undo::document_outcome::{
@@ -323,52 +321,11 @@ impl CoreLoop {
 
         let tid = tenant_id.as_u64();
         let storage_key = StorageKey::for_surrogate(surrogate);
-        // The sparse-store removal and its index cascades run in one write txn
-        // this handler owns: on any failure it is dropped un-committed and none
-        // of them land.
-        let txn = match self.sparse.begin_write() {
-            Ok(txn) => txn,
-            Err(e) => {
-                return self.response_error(task, ErrorCode::from(e));
-            }
-        };
-        let outcome = match self.apply_point_delete(
-            &txn,
-            PointDeleteParams {
-                database_id: task.request.database_id.as_u64(),
-                tid,
-                collection,
-                document_id,
-                surrogate,
-                user_roles: &task.request.user_roles,
-                enforce: false,
-                resolved_targets: &[],
-            },
-        ) {
+        let outcome = match self.delete_projected_row(task, tid, collection, document_id, surrogate)
+        {
             Ok(outcome) => outcome,
-            Err(e) => {
-                return self.response_error(task, ErrorCode::from(e));
-            }
+            Err(e) => return self.response_error(task, ErrorCode::from(e)),
         };
-        if let Err(e) = txn.commit() {
-            // The dropped txn reverses the durable writes only. The
-            // in-memory cascades are reversed here.
-            let e = abandon_write(
-                self,
-                AbandonedWrite::row(
-                    task.request.database_id.as_u64(),
-                    tid,
-                    collection,
-                    &storage_key,
-                )
-                .undo(outcome.memory_undo),
-                crate::Error::DataPlane(ErrorCode::Internal {
-                    detail: format!("commit: {e}"),
-                }),
-            );
-            return self.response_error(task, e);
-        }
-        self.checkpoint_coordinator.mark_dirty("sparse", 1);
         let row = DocumentRow {
             collection,
             storage_key,

@@ -131,7 +131,8 @@ impl CoreLoop {
                 } => Ok(None),
                 ValidatedApplyOutcome::Clean { .. } => {
                     imported_authoritative = true;
-                    Self::encode_crdt_row(engine, collection, document_id)
+                    Self::encode_merged_row(engine, collection, document_id)
+                        .map(Some)
                         .map_err(|error| LocalRefusal::Unprojected { error })
                 }
                 ValidatedApplyOutcome::UndecodableValue { error } => {
@@ -173,20 +174,21 @@ impl CoreLoop {
             };
             (materialized, staged)
         };
-        // Engine borrow dropped here. Project the merged row. A row that does
+        // Engine borrow dropped here. Project the merged row: a present row
+        // as a put, a row the import deleted as a delete. A row that does
         // not encode or a projection that does not land undoes the staged
         // install, so nothing was applied.
         let materialized = match materialized {
-            Ok(Some(bytes)) => self
-                .materialize_synced_document(
+            Ok(Some(merged)) => self
+                .project_merged_row(
                     task,
                     tenant_id.as_u64(),
                     collection,
                     document_id,
                     surrogate,
-                    &bytes,
+                    &merged,
                 )
-                .map(|()| Some(bytes))
+                .map(|()| Some(merged))
                 .map_err(|error| LocalRefusal::Unprojected { error }),
             other => other,
         };
@@ -214,13 +216,7 @@ impl CoreLoop {
                     return self.response_error(task, e);
                 }
             }
-            Ok(None) if imported_authoritative => {
-                // A headless import has no sparse projection, but still
-                // changed authoritative Loro state.
-                if let Err(e) = self.note_collection_write(task, collection) {
-                    return self.response_error(task, e);
-                }
-            }
+            // A re-delivered delta imported nothing and projected nothing.
             Ok(None) => {}
             Err(refusal) => {
                 let code = match refusal {
@@ -407,6 +403,75 @@ pub(in crate::data::executor::handlers::control::crdt_apply) mod tests {
             row_versions(&core, &task, "one"),
             1,
             "a re-delivered delta must not add history"
+        );
+    }
+
+    /// A delta that deletes its row closes the projected row. The row gains
+    /// a tombstone version and reads as absent.
+    #[test]
+    fn a_delta_that_deletes_its_row_writes_a_tombstone_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _request_tx, _response_rx) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let source = nodedb_crdt::CrdtState::new(42).expect("source state");
+        source
+            .upsert("docs", "one", &[("value", LoroValue::String("one".into()))])
+            .expect("source write");
+        let upsert = source.export_snapshot().expect("source snapshot");
+        let applied = core.apply_crdt_local(&task, params("one", &upsert));
+        assert_eq!(applied.status, Status::Ok, "got {:?}", applied.error_code);
+        assert_eq!(row_versions(&core, &task, "one"), 1);
+
+        let before_delete = source.oplog_version_vector();
+        source.delete("docs", "one").expect("source delete");
+        let delete = source
+            .export_updates_since(&before_delete)
+            .expect("delete delta");
+        let deleted = core.apply_crdt_local(&task, params("one", &delete));
+        assert_eq!(deleted.status, Status::Ok, "got {:?}", deleted.error_code);
+
+        assert_eq!(
+            row_versions(&core, &task, "one"),
+            2,
+            "the delete appends a tombstone version"
+        );
+        let key =
+            crate::engine::document::store::StorageKey::for_surrogate(document_surrogate("one"));
+        assert!(
+            core.sparse
+                .get(
+                    task.request.database_id.as_u64(),
+                    task.request.tenant_id.as_u64(),
+                    "docs",
+                    &key,
+                )
+                .expect("sparse read")
+                .is_none(),
+            "the deleted row reads as absent"
+        );
+    }
+
+    /// A delta that deletes a row the projection never held projects
+    /// nothing and is no error.
+    #[test]
+    fn a_delta_deleting_an_unprojected_row_projects_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _request_tx, _response_rx) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let source = nodedb_crdt::CrdtState::new(42).expect("source state");
+        source
+            .upsert("docs", "one", &[("value", LoroValue::String("one".into()))])
+            .expect("source write");
+        source.delete("docs", "one").expect("source delete");
+        let delta = source.export_snapshot().expect("source snapshot");
+
+        let response = core.apply_crdt_local(&task, params("one", &delta));
+
+        assert_eq!(response.status, Status::Ok, "got {:?}", response.error_code);
+        assert_eq!(
+            row_versions(&core, &task, "one"),
+            0,
+            "a row the projection never held gains no version"
         );
     }
 

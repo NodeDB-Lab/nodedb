@@ -25,8 +25,8 @@ use nodedb_test_support::sync_client::{DeltaOutcome, SyncTestClient};
 use nodedb_types::sync::violation::ViolationType;
 
 const USERS: &str = "users";
-const BITEMPORAL: &str = "bt_users";
-const PLAIN: &str = "plain_users";
+pub(super) const BITEMPORAL: &str = "bt_users";
+pub(super) const PLAIN: &str = "plain_users";
 const RESERVED: [&str; 3] = ["_ts_system", "_ts_valid_from", "_ts_valid_until"];
 
 /// A tenant with a strict UNIQUE email constraint on `USERS`.
@@ -121,7 +121,7 @@ fn two_rows_with_one_unique_value_collide() {
 }
 
 /// A server with a bitemporal and a plain CRDT collection.
-async fn crdt_server() -> TestServer {
+pub(super) async fn crdt_server() -> TestServer {
     let server = TestServer::start().await;
     for name in [BITEMPORAL, PLAIN] {
         let bitemporal = if name == BITEMPORAL {
@@ -141,7 +141,7 @@ async fn crdt_server() -> TestServer {
 }
 
 /// [`crdt_server`] and a sync client connected to it.
-async fn sync_fixture() -> (TestServer, SyncTestClient) {
+pub(super) async fn sync_fixture() -> (TestServer, SyncTestClient) {
     let server = crdt_server().await;
     let config = SyncListenerConfig {
         listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -163,21 +163,46 @@ async fn sync_fixture() -> (TestServer, SyncTestClient) {
 }
 
 /// One client document. Each write exports the updates since the last one.
-struct PeerDoc {
+pub(super) struct PeerDoc {
     doc: loro::LoroDoc,
     sent: loro::VersionVector,
 }
 
 impl PeerDoc {
-    fn new(peer: u64) -> Self {
+    pub(super) fn new(peer: u64) -> Self {
         let doc = loro::LoroDoc::new();
         doc.set_peer_id(peer).expect("peer id");
         let sent = doc.oplog_vv();
         Self { doc, sent }
     }
 
+    /// The delta that deletes row `row` of `collection`.
+    pub(super) fn delete(&mut self, collection: &str, row: &str) -> Vec<u8> {
+        self.doc
+            .get_map(collection)
+            .delete(row)
+            .expect("row delete");
+        self.export_unsent()
+    }
+
+    /// The updates since the last export.
+    fn export_unsent(&mut self) -> Vec<u8> {
+        self.doc.commit();
+        let delta = self
+            .doc
+            .export(loro::ExportMode::updates(&self.sent))
+            .expect("export updates");
+        self.sent = self.doc.oplog_vv();
+        delta
+    }
+
     /// The delta that sets `fields` on row `row` of `collection`.
-    fn write(&mut self, collection: &str, row: &str, fields: &[(&str, LoroValue)]) -> Vec<u8> {
+    pub(super) fn write(
+        &mut self,
+        collection: &str,
+        row: &str,
+        fields: &[(&str, LoroValue)],
+    ) -> Vec<u8> {
         let coll = self.doc.get_map(collection);
         let map = match coll.get(row) {
             Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => map,
@@ -189,17 +214,11 @@ impl PeerDoc {
         for (name, value) in fields {
             map.insert(name, value.clone()).expect("field");
         }
-        self.doc.commit();
-        let delta = self
-            .doc
-            .export(loro::ExportMode::updates(&self.sent))
-            .expect("export updates");
-        self.sent = self.doc.oplog_vv();
-        delta
+        self.export_unsent()
     }
 }
 
-fn email(value: &str) -> (&'static str, LoroValue) {
+pub(super) fn email(value: &str) -> (&'static str, LoroValue) {
     ("email", LoroValue::String(value.into()))
 }
 
@@ -259,7 +278,7 @@ async fn sync_applies_to_one_row_leave_one_sparse_version_each() {
     assert_eq!(at_first, vec![bodies[0].to_string()]);
 }
 
-async fn row_ids(server: &TestServer, collection: &str) -> Vec<String> {
+pub(super) async fn row_ids(server: &TestServer, collection: &str) -> Vec<String> {
     server
         .query_text(&format!("SELECT id FROM {collection}"))
         .await
