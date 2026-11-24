@@ -28,7 +28,9 @@ use nodedb_physical::physical_task::PhysicalTask;
 use super::merge::{
     filter_kv_tombstoned_rows, merge_msgpack_arrays, unwrap_single_row, wrap_single_map_as_array,
 };
-use super::shadow::{drop_shadowed_rows, plain_row_scan, row_keys};
+use super::shadow::{
+    drop_shadowed_rows, is_kv_envelope_scan, kv_key_field, plain_row_scan, row_keys,
+};
 use crate::control::clone::resolver::filter_tombstoned_rows;
 
 /// Inputs for [`dispatch_augmented`] — one struct because the augmented
@@ -138,20 +140,30 @@ pub(super) async fn dispatch_augmented(
 
         // Post-normalization the input is always a valid array, so `None`
         // signals upstream corruption — log and pass through unchanged.
-        let source_payload = match filter_tombstoned_rows(&normalized_payload, &tombstoned) {
-            Some(p) => p,
-            None => {
-                tracing::warn!(
-                    payload_len = normalized_payload.len(),
-                    "clone read: filter_tombstoned_rows received non-array msgpack payload after normalization — passing through unfiltered"
-                );
-                normalized_payload
+        // A sync envelope's `id` is a KV key, never a document surrogate, so
+        // the surrogate tombstones never apply to it.
+        let source_payload = if is_kv_envelope_scan(&source_task.plan) {
+            normalized_payload
+        } else {
+            match filter_tombstoned_rows(&normalized_payload, &tombstoned) {
+                Some(p) => p,
+                None => {
+                    tracing::warn!(
+                        payload_len = normalized_payload.len(),
+                        "clone read: filter_tombstoned_rows received non-array msgpack payload after normalization — passing through unfiltered"
+                    );
+                    normalized_payload
+                }
             }
         };
         let source_payload = if kv_tombstoned.is_empty() {
             source_payload
         } else {
-            match filter_kv_tombstoned_rows(&source_payload, &kv_tombstoned) {
+            match filter_kv_tombstoned_rows(
+                &source_payload,
+                &kv_tombstoned,
+                kv_key_field(&source_task.plan),
+            ) {
                 Some(p) => p,
                 None => {
                     tracing::warn!(

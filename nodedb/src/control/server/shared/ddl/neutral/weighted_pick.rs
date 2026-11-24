@@ -286,6 +286,7 @@ async fn scan_all_entries(
         sort_keys: Vec::new(),
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        sync_envelopes: false,
     });
     gate.inject_rls(&mut plan)?;
 

@@ -10,6 +10,7 @@ use super::super::dml_helpers::{
     build_vector_primary_truncate_plan, build_vector_primary_update_plan,
     check_declared_float_ranges_in_assignments, check_declared_int_ranges_in_assignments,
     extract_point_keys, extract_table_name_from_table_with_joins, is_vector_primary,
+    refuse_implicit_key_column,
 };
 use crate::engine_rules::{self, DeleteParams, TruncateParams, UpdateParams};
 use crate::error::{Result, SqlError};
@@ -71,6 +72,15 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
     })?;
 
     let mut assigns = convert_assignments(&update.assignments, &target_scope, &target_scope)?;
+    // A KV `SET key = ...` writes the implicit key as a body cell, the same
+    // ambiguity the KV INSERT path refuses.
+    if info.engine == EngineType::KeyValue {
+        refuse_implicit_key_column(
+            &table_name,
+            info.primary_key.as_deref(),
+            assigns.iter().map(|(name, _)| name.as_str()),
+        )?;
+    }
     // The valid-time pair leaves the assignments before the declared-type
     // pass reads them, the same order the INSERT path keeps.
     let valid_time =

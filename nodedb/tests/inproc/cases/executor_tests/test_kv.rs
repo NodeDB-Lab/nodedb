@@ -259,6 +259,7 @@ fn kv_scan_returns_entries() {
             sort_keys: Vec::new(),
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            sync_envelopes: false,
         }),
     );
 
@@ -315,6 +316,7 @@ fn kv_scan_with_match_pattern() {
             sort_keys: Vec::new(),
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            sync_envelopes: false,
         }),
     );
 

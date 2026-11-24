@@ -280,6 +280,21 @@ pub enum SqlError {
     )]
     PositionalKvInsertUnsupported { collection: String },
 
+    /// A write into a Key-Value collection names the implicit `key` column,
+    /// but the collection keys its rows by another primary-key column. The
+    /// stored body then holds a `key` cell that differs from the row's real
+    /// key, and every reader that names the row by that cell names it wrong.
+    #[error(
+        "KV collection '{collection}' keys its rows by primary-key column \
+         '{primary_key}', so column '{column}' is ambiguous: write the key \
+         through '{primary_key}', or rename the column"
+    )]
+    KvImplicitKeyColumn {
+        collection: String,
+        column: String,
+        primary_key: String,
+    },
+
     /// A descriptor the planner depends on is being drained by
     /// an in-flight DDL. Callers (pgwire handlers) should retry
     /// the whole statement after a short backoff. Propagated

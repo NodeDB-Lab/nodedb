@@ -70,6 +70,7 @@ impl CoreLoop {
                 match_pattern: None,
                 surrogate_ceiling: None,
                 system_time,
+                sync_envelopes: false,
             }));
         }
         let columnar_key = (

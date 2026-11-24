@@ -141,6 +141,7 @@ pub(super) fn rewrite_kv(
             // the resolver overrides it for source delegation below.
             surrogate_ceiling: _,
             system_time,
+            sync_envelopes,
         } if ctx.is_target(collection) => Ok(SourceRewrite::task(PhysicalPlan::Kv(KvOp::Scan {
             collection: ctx.source_qualified.clone(),
             cursor: cursor.clone(),
@@ -152,6 +153,7 @@ pub(super) fn rewrite_kv(
             sort_keys: sort_keys.clone(),
             surrogate_ceiling: ctx.kv_surrogate_ceiling,
             system_time: *system_time,
+            sync_envelopes: *sync_envelopes,
         }))),
 
         KvOp::Get {

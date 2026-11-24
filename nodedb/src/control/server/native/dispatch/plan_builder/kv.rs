@@ -30,6 +30,7 @@ pub(crate) async fn build_scan(
         sort_keys: Vec::new(),
         surrogate_ceiling: None,
         system_time: SystemTimeScope::Current,
+        sync_envelopes: false,
     }))
 }
 

@@ -141,6 +141,7 @@ pub(crate) fn map_plan_error(
         | nodedb_sql::SqlError::MissingField { .. }
         | nodedb_sql::SqlError::InsertColumnArityMismatch { .. }
         | nodedb_sql::SqlError::PositionalKvInsertUnsupported { .. }
+        | nodedb_sql::SqlError::KvImplicitKeyColumn { .. }
         | nodedb_sql::SqlError::InvalidIdentifier { .. }
         | nodedb_sql::SqlError::ReservedIdentifier { .. }
         | nodedb_sql::SqlError::InvalidRecursiveSetOp { .. }

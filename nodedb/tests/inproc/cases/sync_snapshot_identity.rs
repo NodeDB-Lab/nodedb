@@ -169,8 +169,12 @@ async fn a_kv_snapshot_row_matches_its_later_push() {
 /// Put document `id` into `collection` over the native protocol. The body
 /// holds no identity column.
 async fn native_put(h: &Harness, collection: &str, id: &str) {
+    native_put_body(h, collection, id, serde_json::json!({ "v": "a" })).await;
+}
+
+/// Put document `id` with `body` into `collection` over the native protocol.
+async fn native_put_body(h: &Harness, collection: &str, id: &str, body: serde_json::Value) {
     let mut stream = open_trust_session(h.server.native_port, "nodedb").await;
-    let body = serde_json::json!({ "v": "a" });
     let response = send_request(
         &mut stream,
         2,
@@ -224,4 +228,86 @@ async fn a_native_strict_put_is_named_by_its_document_id() {
     .await;
     assert_eq!(snapshot_id, "n1");
     assert_eq!(pushed_id, snapshot_id);
+}
+
+/// A KV collection keyed by `k`, so a body cell named `key` is a decoy.
+const DECOY_KV: &str = "CREATE COLLECTION {name} (k TEXT PRIMARY KEY, v TEXT) WITH (engine='kv')";
+
+/// A native KV put stores its body raw. A body cell `key: "decoy"` never
+/// names the row: the snapshot id is the put's key, and so is the push's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_kv_put_with_a_decoy_key_cell_is_named_by_its_key() {
+    let h = Harness::start().await;
+    h.exec(&DECOY_KV.replace("{name}", "si_kv_decoy")).await;
+    native_put_body(
+        &h,
+        "si_kv_decoy",
+        "real",
+        serde_json::json!({ "key": "decoy", "v": "a" }),
+    )
+    .await;
+
+    let mut ws = h.session("si_kv_decoy_reader", &["readwrite"]).await;
+    let snapshot = subscribe(&mut ws, "decoy", "si_kv_decoy", Vec::new())
+        .await
+        .expect("the subscriber receives a snapshot");
+    let rows = scan_stamped_rows(&snapshot.data).expect("snapshot rows split");
+    assert_eq!(rows.len(), 1, "the snapshot holds the one row: {rows:?}");
+    assert_eq!(rows[0].id, "real");
+
+    native_put_body(
+        &h,
+        "si_kv_decoy",
+        "real",
+        serde_json::json!({ "key": "decoy", "v": "b" }),
+    )
+    .await;
+    let feed = collect(&mut ws, |f| f.pushed_collection("si_kv_decoy")).await;
+    let push = feed
+        .rows
+        .iter()
+        .find(|r| r.collection == "si_kv_decoy" && r.op == RowOp::Upsert)
+        .expect("the subscriber receives the second put");
+    assert_eq!(push.document_id, rows[0].id);
+}
+
+/// SQL that names `key` on a KV collection keyed by `k` is refused. INSERT,
+/// UPSERT, ON CONFLICT DO UPDATE and UPDATE SET all take the same rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sql_naming_the_implicit_key_on_a_kv_collection_keyed_by_another_column_is_refused() {
+    let h = Harness::start().await;
+    h.exec(&DECOY_KV.replace("{name}", "si_kv_refuse")).await;
+    h.exec("INSERT INTO si_kv_refuse (k, v) VALUES ('real', 'a')")
+        .await;
+    let refusal = "is ambiguous: write the key through 'k', or rename the column";
+    for sql in [
+        "INSERT INTO si_kv_refuse (k, key, v) VALUES ('r2', 'decoy', 'a')",
+        "UPSERT INTO si_kv_refuse (k, key, v) VALUES ('real', 'decoy', 'a')",
+        "INSERT INTO si_kv_refuse (k, v) VALUES ('real', 'b') \
+         ON CONFLICT (k) DO UPDATE SET key = 'decoy'",
+        "UPDATE si_kv_refuse SET key = 'decoy' WHERE k = 'real'",
+    ] {
+        h.server.expect_error(sql, refusal).await;
+    }
+    // The refused writes left the one row as it was.
+    assert_eq!(
+        snapshot_ids(&h, "si_kv_refuse_reader", "si_kv_refuse").await,
+        vec!["real"]
+    );
+}
+
+/// A KV collection keyed by `key` writes it as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sql_naming_key_on_a_kv_collection_keyed_by_key_is_accepted() {
+    let h = Harness::start().await;
+    h.exec("CREATE COLLECTION si_kv_keyed (key TEXT PRIMARY KEY, v TEXT) WITH (engine='kv')")
+        .await;
+    h.exec("UPSERT INTO si_kv_keyed (key, v) VALUES ('k1', 'a')")
+        .await;
+    h.exec("UPDATE si_kv_keyed SET v = 'b' WHERE key = 'k1'")
+        .await;
+    assert_eq!(
+        snapshot_ids(&h, "si_kv_keyed_reader", "si_kv_keyed").await,
+        vec!["k1"]
+    );
 }

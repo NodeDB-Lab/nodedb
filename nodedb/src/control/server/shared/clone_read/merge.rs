@@ -88,13 +88,13 @@ pub(super) fn merge_msgpack_arrays(a: &[u8], b: &[u8]) -> crate::Result<Vec<u8>>
     Ok(buf)
 }
 
-/// Filter a msgpack array of KV rows, removing any whose `"key"` field is in
-/// `tombstoned`.
+/// Filter a msgpack array of KV rows, removing any whose `key_field` value is
+/// in `tombstoned`.
 ///
-/// KV scan responses are msgpack arrays of maps.  Each row map may have a `"key"`
-/// field (injected by `apply_kv_wrap` for point-get responses, or
-/// already present for typed KV scans).  Rows whose `"key"` value is in the
-/// tombstoned set are excluded from the result.
+/// KV scan responses are msgpack arrays of maps. A bare row names its key in
+/// `"key"`, which `apply_kv_wrap` injects for point-get responses. A sync
+/// envelope names it in `"id"`. Rows whose key is in the tombstoned set are
+/// excluded from the result.
 ///
 /// Returns `None` when the input is not a well-formed msgpack array (caller
 /// falls back to the original slice unchanged).  Returns `Some(bytes)` — which
@@ -102,6 +102,7 @@ pub(super) fn merge_msgpack_arrays(a: &[u8], b: &[u8]) -> crate::Result<Vec<u8>>
 pub(super) fn filter_kv_tombstoned_rows(
     payload: &[u8],
     tombstoned: &std::collections::HashSet<String>,
+    key_field: &str,
 ) -> Option<Vec<u8>> {
     use nodedb_query::msgpack_scan;
 
@@ -126,20 +127,21 @@ pub(super) fn filter_kv_tombstoned_rows(
         pos = msgpack_scan::skip_value(payload, pos)?;
         let row_bytes = &payload[row_start..pos];
 
-        // Extract the "key" field from this row map. A KV row without a
-        // "key" field is a protocol contract violation (every KV scan/point-get
+        // Extract the key field from this row map. A KV row without it is
+        // a protocol contract violation (every KV scan/point-get
         // response is expected to carry a key after `apply_kv_wrap`
         // normalization). Log a warn and treat as not-tombstoned so we err on
         // the side of returning the row to the user — silent drop would be
         // worse than silent include.
-        let extracted_key = msgpack_scan::extract_field(row_bytes, 0, "key")
+        let extracted_key = msgpack_scan::extract_field(row_bytes, 0, key_field)
             .and_then(|(start, _)| msgpack_scan::read_str(row_bytes, start));
         let is_tombstoned = match extracted_key {
             Some(k) => tombstoned.contains(k),
             None => {
                 tracing::warn!(
                     row_len = row_bytes.len(),
-                    "clone read: KV row in source response has no `key` field; including unfiltered (protocol contract violation upstream)"
+                    key_field,
+                    "clone read: KV row in source response has no text key field; including unfiltered (protocol contract violation upstream)"
                 );
                 false
             }

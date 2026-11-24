@@ -196,6 +196,13 @@ pub enum KvOp {
         /// every row, oldest first per key.
         #[serde(default)]
         system_time: SystemTimeScope,
+        /// Answer stamped sync envelopes `{id, data, valid_from_ms,
+        /// valid_until_ms}` in place of bare rows. `id` is the entry's own
+        /// key, never a body field. A KV row keeps no valid interval, so each
+        /// envelope names all time. Such a scan carries no projection,
+        /// computed column or sort key.
+        #[serde(default)]
+        sync_envelopes: bool,
     },
 
     /// Set or update TTL on an existing key.

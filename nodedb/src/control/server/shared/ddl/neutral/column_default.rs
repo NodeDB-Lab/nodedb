@@ -185,6 +185,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         | SqlError::MissingField { .. }
         | SqlError::InsertColumnArityMismatch { .. }
         | SqlError::PositionalKvInsertUnsupported { .. }
+        | SqlError::KvImplicitKeyColumn { .. }
         | SqlError::InvalidIdentifier { .. }
         | SqlError::ReservedIdentifier { .. }
         | SqlError::InvalidRecursiveSetOp { .. }

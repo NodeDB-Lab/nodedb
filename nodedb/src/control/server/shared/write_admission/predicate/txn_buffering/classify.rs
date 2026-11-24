@@ -1420,6 +1420,7 @@ mod tests {
                 sort_keys: Vec::new(),
                 surrogate_ceiling: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                sync_envelopes: false,
             }),
             PhysicalPlan::Kv(KvOp::Expire {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

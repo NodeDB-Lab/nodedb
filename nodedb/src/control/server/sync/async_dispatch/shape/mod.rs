@@ -2,7 +2,6 @@
 
 mod authorize;
 mod collection_resync;
-mod kv_rows;
 mod limits;
 mod payload;
 mod snapshot;

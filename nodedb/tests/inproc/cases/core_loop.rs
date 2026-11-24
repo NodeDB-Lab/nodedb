@@ -54,6 +54,8 @@ mod test_kv_advanced;
 mod test_kv_batch_intent;
 #[path = "executor_tests/test_kv_scan_budget.rs"]
 mod test_kv_scan_budget;
+#[path = "executor_tests/test_kv_sync_envelopes.rs"]
+mod test_kv_sync_envelopes;
 #[path = "executor_tests/test_kv_ttl_overlay.rs"]
 mod test_kv_ttl_overlay;
 #[path = "executor_tests/test_ollp_verification.rs"]

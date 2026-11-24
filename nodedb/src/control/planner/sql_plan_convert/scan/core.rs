@@ -158,6 +158,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
             // the clone resolver overrides it when delegating to source.
             surrogate_ceiling: None,
             system_time: temporal.system_time,
+            sync_envelopes: false,
         }),
         EngineType::DocumentSchemaless | EngineType::DocumentStrict => {
             PhysicalPlan::Document(DocumentOp::Scan {

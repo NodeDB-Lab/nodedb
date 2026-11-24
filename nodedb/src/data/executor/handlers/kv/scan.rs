@@ -27,6 +27,8 @@ pub(in crate::data::executor) struct KvScanHandlerParams<'a> {
     pub surrogate_ceiling: Option<u32>,
     /// The system-time cut the base rows are read at.
     pub system_time: nodedb_types::SystemTimeScope,
+    /// Answer stamped sync envelopes keyed by each entry's own key.
+    pub sync_envelopes: bool,
 }
 
 impl CoreLoop {
@@ -49,9 +51,29 @@ impl CoreLoop {
             sort_keys,
             surrogate_ceiling,
             system_time,
+            sync_envelopes,
         } = params;
 
         debug!(core = self.core_id, %collection, count, "kv scan");
+
+        // An envelope carries the stored row whole, paired with its key in
+        // scan order. A projection or computed column reshapes the row. A
+        // sort reorders it away from its key.
+        if sync_envelopes
+            && (!projection.is_empty()
+                || !computed_columns_bytes.is_empty()
+                || !sort_keys.is_empty())
+        {
+            return self.response_error(
+                task,
+                ErrorCode::Unsupported {
+                    detail: format!(
+                        "kv scan of '{collection}': a sync envelope scan carries no projection, \
+                         computed column or sort key"
+                    ),
+                },
+            );
+        }
 
         // Scan-quiesce gate: refuse new scans against a draining
         // collection so the purge handler can unlink on-disk files
@@ -159,13 +181,16 @@ impl CoreLoop {
 
         // Build results as raw msgpack — no serde_json::Value intermediary.
         let mut result_entries: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+        // Each kept entry's key text, in step with `result_entries`. Only an
+        // envelope scan reads it.
+        let mut result_keys: Vec<String> = Vec::new();
         for (row, (k, v)) in entries.iter().enumerate() {
             // The two storage shapes (msgpack map vs raw bytes) are resolved by
             // the one shared shaper, so this scan, the streaming/materializing
             // scans, and a write's `RETURNING` projection cannot disagree about
             // what a KV row looks like. A private copy of that logic in this
             // loop risks diverging from the others on the raw-bytes case.
-            let (_key_str, mut entry_mp) =
+            let (key_str, mut entry_mp) =
                 match crate::data::executor::scan_normalize::kv_row_to_doc(k, v) {
                     Ok(doc) => doc,
                     Err(e) => return self.response_error(task, e),
@@ -194,7 +219,14 @@ impl CoreLoop {
                 }
             }
 
+            if sync_envelopes {
+                result_keys.push(key_str);
+            }
             result_entries.push(entry_mp);
+        }
+
+        if sync_envelopes {
+            return self.kv_sync_envelope_response(task, result_keys, result_entries);
         }
 
         result_entries = match self.apply_kv_projection_and_computed(
@@ -226,6 +258,35 @@ impl CoreLoop {
             m.record_kv_scan();
         }
         self.response_with_payload(task, payload)
+    }
+
+    /// Answer a sync envelope scan: one stamped envelope per kept entry.
+    ///
+    /// `id` is the entry's key text, the same lossy text a KV row push
+    /// names. A body field named `key` never stands in for it. A KV row keeps
+    /// no valid interval, so each envelope names all time.
+    fn kv_sync_envelope_response(
+        &self,
+        task: &ExecutionTask,
+        keys: Vec<String>,
+        rows: Vec<Vec<u8>>,
+    ) -> Response {
+        use crate::data::executor::response_codec::{StampedRow, encode_stamped_document_rows};
+
+        let stamped: Vec<StampedRow> = keys
+            .into_iter()
+            .zip(rows)
+            .map(|(id, data)| StampedRow {
+                id,
+                data,
+                valid_from_ms: i64::MIN,
+                valid_until_ms: i64::MAX,
+            })
+            .collect();
+        if let Some(ref m) = self.metrics {
+            m.record_kv_scan();
+        }
+        self.response_with_payload(task, encode_stamped_document_rows(&stamped))
     }
 
     /// Apply projection and computed columns to a kv scan's raw msgpack rows.

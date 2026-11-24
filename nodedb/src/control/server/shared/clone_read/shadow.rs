@@ -33,6 +33,32 @@ pub(super) enum RowScan {
     Document,
     /// Rows carrying their KV `key`.
     Kv,
+    /// Stamped sync envelopes `{id, data, ...}`: `id` is the entry's KV key.
+    KvEnvelope,
+}
+
+/// Whether `plan` is a KV scan that answers stamped sync envelopes.
+pub(super) fn is_kv_envelope_scan(plan: &PhysicalPlan) -> bool {
+    if let PhysicalPlan::Query(QueryOp::Exchange(op)) = plan {
+        return is_kv_envelope_scan(&op.child);
+    }
+    matches!(
+        plan,
+        PhysicalPlan::Kv(KvOp::Scan {
+            sync_envelopes: true,
+            ..
+        })
+    )
+}
+
+/// The field a KV source row of `plan` names its key in. A sync envelope
+/// scan names it in `id`. Every other KV read names it in `key`.
+pub(super) fn kv_key_field(plan: &PhysicalPlan) -> &'static str {
+    if is_kv_envelope_scan(plan) {
+        "id"
+    } else {
+        "key"
+    }
 }
 
 /// The row shape of `plan` when it returns whole rows, else `None`.
@@ -66,11 +92,18 @@ pub(super) fn plain_row_scan(plan: &PhysicalPlan) -> Option<RowScan> {
             Some(RowScan::Document)
         }
         PhysicalPlan::Kv(KvOp::Get { .. } | KvOp::BatchGet { .. }) => Some(RowScan::Kv),
+        // An envelope scan answers `{id, data, ...}` envelopes, never the
+        // bare `{key, ...}` rows, so its rows take their own shape.
         PhysicalPlan::Kv(KvOp::Scan {
             projection,
             computed_columns,
+            sync_envelopes,
             ..
-        }) if projection.is_empty() && computed_columns.is_empty() => Some(RowScan::Kv),
+        }) if projection.is_empty() && computed_columns.is_empty() => Some(if *sync_envelopes {
+            RowScan::KvEnvelope
+        } else {
+            RowScan::Kv
+        }),
         _ => None,
     }
 }
@@ -151,6 +184,9 @@ fn for_each_row<'a>(payload: &'a [u8], mut visit: impl FnMut(&'a [u8])) -> usize
 fn row_key(shape: RowScan, row: &[u8], declared_primary_key: Option<&str>) -> Option<String> {
     match shape {
         RowScan::Kv => msgpack_scan::extract_field(row, 0, "key")
+            .and_then(|(start, _)| msgpack_scan::read_str(row, start))
+            .map(str::to_string),
+        RowScan::KvEnvelope => msgpack_scan::extract_field(row, 0, "id")
             .and_then(|(start, _)| msgpack_scan::read_str(row, start))
             .map(str::to_string),
         RowScan::Document => {

@@ -87,6 +87,7 @@ fn multi_core_broadcast_inner_join() {
             match_pattern: None,
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            sync_envelopes: false,
         }),
     );
 
@@ -251,6 +252,7 @@ fn multi_core_broadcast_left_join() {
             match_pattern: None,
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            sync_envelopes: false,
         }),
     );
 
@@ -432,6 +434,7 @@ fn multi_core_broadcast_merge_simulation() {
         match_pattern: None,
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        sync_envelopes: false,
     });
     let payload0 = send_ok(
         &mut core0.core,
