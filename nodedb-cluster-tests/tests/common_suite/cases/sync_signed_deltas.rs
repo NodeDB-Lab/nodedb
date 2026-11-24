@@ -25,12 +25,13 @@ use nodedb::control::security::jwks::registry::JwksRegistry;
 use nodedb::control::server::sync::listener::{SyncListenerConfig, start_sync_listener};
 use nodedb::control::shutdown::{ShutdownBus, ShutdownWatch};
 use nodedb_test_support::jwks_fixture::{JwksFixture, loopback_egress, now_secs};
-use nodedb_test_support::sync_client::{DeltaOutcome, SyncTestClient};
+use nodedb_test_support::sync_client::{DeltaOutcome, SignedValidTime, SyncTestClient};
 use nodedb_types::sync::compensation::CompensationHint;
 
 const COLL: &str = "signed_docs";
 const UNSIGNED_DOC: &str = "unsigned-doc";
 const SIGNED_DOC: &str = "signed-doc";
+const TAMPERED_DOC: &str = "tampered-doc";
 /// The tenant the harness superuser creates the collection in.
 const TENANT: u64 = 1;
 const ISSUER: &str = "https://sync-signed-deltas.example/";
@@ -194,6 +195,33 @@ async fn signed_deltas_refuse_unsigned_and_accept_signed_on_every_replica() {
         "a correctly signed delta must be acked, got {outcome:?}"
     );
 
+    // The signature covers the envelope interval. An interval changed after
+    // signing fails verification and is refused before any proposal.
+    let outcome = signer
+        .push_signed_delta_with_valid_time(
+            SIGNER_USER_ID,
+            COLL,
+            TAMPERED_DOC,
+            (8, 2),
+            row_delta(TAMPERED_DOC, "mallory"),
+            SignedValidTime {
+                signed: (Some(100), Some(200)),
+                sent: (None, None),
+            },
+        )
+        .await
+        .expect("push tampered delta");
+    match outcome {
+        DeltaOutcome::Reject(reject) => assert!(
+            matches!(
+                reject.compensation,
+                Some(CompensationHint::PermissionDenied)
+            ),
+            "a changed interval must fail the signature check, got {reject:?}"
+        ),
+        DeltaOutcome::Ack(ack) => panic!("a delta with a changed interval was acked: {ack:?}"),
+    }
+
     cluster
         .wait_for_full_apply_convergence(Duration::from_secs(15))
         .await;
@@ -210,6 +238,12 @@ async fn signed_deltas_refuse_unsigned_and_accept_signed_on_every_replica() {
         assert!(
             unsigned_state.is_empty(),
             "node {} holds the refused unsigned row",
+            node.node_id
+        );
+        let tampered_state = crdt_state(&node.client, TAMPERED_DOC, Duration::from_secs(20)).await;
+        assert!(
+            tampered_state.is_empty(),
+            "node {} holds the refused tampered row",
             node.node_id
         );
     }

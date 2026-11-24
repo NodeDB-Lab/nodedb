@@ -4,7 +4,7 @@
 
 use nodedb_types::{QualifiedCollection, Surrogate};
 
-use crate::physical_plan::document::ReturningSpec;
+use crate::physical_plan::document::{ReturningSpec, ValidTimeChange};
 
 use super::write_verb::CrdtWriteVerb;
 
@@ -54,6 +54,10 @@ pub enum CrdtOp {
         constraint_version_required: u64,
         /// Optional preview fence. `None` applies without a fence.
         expected_frontier_digest: Option<[u8; 32]>,
+        /// The valid-time change the row version this delta writes takes.
+        /// The default keeps the stored interval, and a fresh row gets all
+        /// time. A CRDT row body never carries valid time, so it rides here.
+        valid_time: ValidTimeChange,
     },
 
     /// External sync delta carrying server-derived identity and catalog-owned
@@ -74,6 +78,9 @@ pub enum CrdtOp {
         auth_seq_no: u64,
         delta_signature: [u8; 32],
         signing_required: bool,
+        /// The valid-time change from the delta's envelope interval. See
+        /// `Apply::valid_time`.
+        valid_time: ValidTimeChange,
     },
 
     /// Import a per-collection Loro snapshot into the tenant CRDT engine.

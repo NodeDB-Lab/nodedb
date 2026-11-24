@@ -246,6 +246,7 @@ fn a_crdt_apply_waits_when_its_foreign_key_references_the_installs_collection() 
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         }))
     };
     let with_fk = |ring: &mut Ring| {

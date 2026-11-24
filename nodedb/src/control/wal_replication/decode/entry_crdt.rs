@@ -25,6 +25,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             provenance,
             constraint_version_required,
             surrogate,
+            valid_time,
         } => crdt::apply(
             database_id,
             crdt::ApplyArgs {
@@ -42,6 +43,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                 signing_required: false,
                 authenticated: false,
                 carried_surrogate: *surrogate,
+                valid_time: *valid_time,
             },
         ),
         ReplicatedWrite::CrdtApplyFenced {
@@ -53,6 +55,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             constraint_version_required,
             expected_frontier_digest,
             surrogate,
+            valid_time,
         } => crdt::apply(
             database_id,
             crdt::ApplyArgs {
@@ -70,6 +73,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                 signing_required: false,
                 authenticated: false,
                 carried_surrogate: *surrogate,
+                valid_time: *valid_time,
             },
         ),
         ReplicatedWrite::CrdtApplyAuthenticated {
@@ -86,6 +90,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             delta_signature,
             signing_required,
             surrogate,
+            valid_time,
         } => crdt::apply(
             database_id,
             crdt::ApplyArgs {
@@ -103,6 +108,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                 signing_required: *signing_required,
                 authenticated: true,
                 carried_surrogate: *surrogate,
+                valid_time: *valid_time,
             },
         ),
         ReplicatedWrite::CrdtImportCollection {

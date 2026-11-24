@@ -89,6 +89,8 @@ async fn restore_locked(
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            // A restore forward-mutates the row and keeps its stored interval.
+            valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
         });
         let preview = preview(workflow, document_id, &delta).await?;
         workflow.policy.evaluate(&preview)?;

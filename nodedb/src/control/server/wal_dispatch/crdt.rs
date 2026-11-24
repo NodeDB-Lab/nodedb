@@ -81,11 +81,13 @@ pub(crate) fn encode_crdt_op_record(
             provenance,
             expected_frontier_digest,
             peer_id,
+            valid_time,
             ..
         } => {
-            // The versioned payload keeps the admission fence and the row's
-            // bound surrogate, so crash replay rebuilds the row's projection.
-            // An apply carrying `Surrogate::ZERO` is refused here.
+            // The versioned payload keeps the admission fence, the row's
+            // bound surrogate and its valid time, so crash replay rebuilds
+            // the row's projection. An apply carrying `Surrogate::ZERO` is
+            // refused here.
             let payload = crate::wal::CrdtDeltaWalPayload::new(
                 delta.clone(),
                 collection.to_string(),
@@ -93,7 +95,8 @@ pub(crate) fn encode_crdt_op_record(
                 *expected_frontier_digest,
                 crate::wal::CrdtDeltaTarget::document(document_id.clone(), *surrogate)?,
             )
-            .with_peer_id(*peer_id);
+            .with_peer_id(*peer_id)
+            .with_valid_time(*valid_time);
             let crdt_payload = payload.encode()?;
             Some((CrdtRecordKind::Delta, crdt_payload))
         }
@@ -110,6 +113,7 @@ pub(crate) fn encode_crdt_op_record(
             delta_signature,
             signing_required,
             peer_id,
+            valid_time,
             ..
         } => {
             let payload = crate::wal::CrdtDeltaWalPayload::new(
@@ -126,7 +130,8 @@ pub(crate) fn encode_crdt_op_record(
                 delta_signature: *delta_signature,
                 required: *signing_required,
             })
-            .with_peer_id(*peer_id);
+            .with_peer_id(*peer_id)
+            .with_valid_time(*valid_time);
             let crdt_payload = payload.encode()?;
             Some((CrdtRecordKind::Delta, crdt_payload))
         }
@@ -345,6 +350,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         });
 
         let outcome = super::super::wal_append_if_write(
@@ -378,6 +384,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         });
 
         let outcome = super::super::wal_append_if_write(

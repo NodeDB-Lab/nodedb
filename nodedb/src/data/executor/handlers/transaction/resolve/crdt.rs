@@ -87,6 +87,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         };
         let mut ops: Vec<crate::wal::RedoSubRecord> = Vec::new();
         assert!(serialize_crdt_op(&op, &mut ops).is_err());

@@ -43,6 +43,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             provenance,
             constraint_version_required,
             expected_frontier_digest,
+            valid_time,
         } => apply(ApplyFields {
             collection: collection.as_str(),
             document_id,
@@ -52,6 +53,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             constraint_version_required: *constraint_version_required,
             expected_frontier_digest: *expected_frontier_digest,
             surrogate: surrogate.as_u32(),
+            valid_time: *valid_time,
         }),
         CrdtOp::ApplyAuthenticated {
             collection,
@@ -69,6 +71,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             auth_seq_no,
             delta_signature,
             signing_required,
+            valid_time,
         } => ReplicatedWrite::CrdtApplyAuthenticated {
             collection: collection.to_string(),
             document_id: document_id.clone(),
@@ -83,6 +86,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             delta_signature: *delta_signature,
             signing_required: *signing_required,
             surrogate: surrogate.as_u32(),
+            valid_time: *valid_time,
         },
         CrdtOp::ImportSnapshot {
             tenant_id,
@@ -225,6 +229,7 @@ pub(super) struct ApplyFields<'a> {
     pub constraint_version_required: u64,
     pub expected_frontier_digest: Option<[u8; 32]>,
     pub surrogate: u32,
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
 }
 
 pub(super) fn apply(fields: ApplyFields<'_>) -> ReplicatedWrite {
@@ -237,6 +242,7 @@ pub(super) fn apply(fields: ApplyFields<'_>) -> ReplicatedWrite {
         constraint_version_required,
         expected_frontier_digest,
         surrogate,
+        valid_time,
     } = fields;
     match expected_frontier_digest {
         Some(expected_frontier_digest) => ReplicatedWrite::CrdtApplyFenced {
@@ -248,6 +254,7 @@ pub(super) fn apply(fields: ApplyFields<'_>) -> ReplicatedWrite {
             constraint_version_required,
             expected_frontier_digest,
             surrogate,
+            valid_time,
         },
         None => ReplicatedWrite::CrdtApply {
             collection: collection.to_owned(),
@@ -257,6 +264,7 @@ pub(super) fn apply(fields: ApplyFields<'_>) -> ReplicatedWrite {
             provenance,
             constraint_version_required,
             surrogate,
+            valid_time,
         },
     }
 }

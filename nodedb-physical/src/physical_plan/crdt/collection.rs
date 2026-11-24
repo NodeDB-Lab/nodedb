@@ -87,6 +87,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: None,
+                valid_time: Default::default(),
             },
             CrdtOp::ApplyAuthenticated {
                 collection: coll("apply_authenticated"),
@@ -103,6 +104,7 @@ mod tests {
                 auth_seq_no: 1,
                 delta_signature: [0u8; 32],
                 signing_required: false,
+                valid_time: Default::default(),
             },
             CrdtOp::ImportSnapshot {
                 tenant_id: 1,

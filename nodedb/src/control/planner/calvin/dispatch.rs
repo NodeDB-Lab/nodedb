@@ -232,6 +232,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: None,
+                valid_time: Default::default(),
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,

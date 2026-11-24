@@ -195,3 +195,83 @@ async fn crdt_apply_replicates_and_survives_leader_loss() {
         node.shutdown().await;
     }
 }
+
+/// A sync delta's envelope interval rides the replicated apply. Every node
+/// reads the row valid at 150 and not at 250.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_envelope_interval_reads_the_same_on_every_replica() {
+    use nodedb::control::server::sync::listener::{SyncListenerConfig, start_sync_listener};
+    use nodedb::control::shutdown::{ShutdownBus, ShutdownWatch};
+    use nodedb_test_support::sync_client::{DeltaOutcome, SyncTestClient};
+
+    const VT_COLL: &str = "crdt_vt_repl";
+    let cluster = TestCluster::spawn_three()
+        .await
+        .expect("spawn 3-node cluster");
+    cluster
+        .exec_ddl_on_any_leader(&format!(
+            "CREATE COLLECTION {VT_COLL} (id TEXT PRIMARY KEY, email TEXT) \
+             WITH (crdt='true', bitemporal=true)"
+        ))
+        .await
+        .expect("CREATE COLLECTION");
+
+    let (shutdown_bus, _shutdown_handle) =
+        ShutdownBus::new(std::sync::Arc::new(ShutdownWatch::new()));
+    let listener = start_sync_listener(
+        SyncListenerConfig {
+            listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            ..Default::default()
+        },
+        Some(std::sync::Arc::clone(&cluster.nodes[0].shared)),
+        shutdown_bus,
+    )
+    .await
+    .expect("start sync listener");
+    let mut client = SyncTestClient::connect(listener.config.listen_addr)
+        .await
+        .expect("sync handshake with node 0");
+
+    let doc = loro::LoroDoc::new();
+    doc.set_peer_id(9).expect("peer id");
+    let row = doc
+        .get_map(VT_COLL)
+        .insert_container(DOC, loro::LoroMap::new())
+        .expect("row container");
+    row.insert("id", DOC).expect("id field");
+    row.insert("email", "vt@x.io").expect("email field");
+    doc.commit();
+    let delta = doc
+        .export(loro::ExportMode::Snapshot)
+        .expect("export loro snapshot");
+    let outcome = client
+        .push_delta_with_valid_time(VT_COLL, DOC, (9, 1), delta, (Some(100), Some(200)))
+        .await
+        .expect("push delta");
+    assert!(matches!(outcome, DeltaOutcome::Ack(_)), "{outcome:?}");
+
+    cluster
+        .wait_for_full_apply_convergence(Duration::from_secs(15))
+        .await;
+
+    for node in &cluster.nodes {
+        for (at, expected) in [(150, vec![DOC.to_string()]), (250, Vec::new())] {
+            let mut ids = Vec::new();
+            for msg in node
+                .client
+                .simple_query(&format!("SELECT id FROM {VT_COLL} AS OF VALID TIME {at}"))
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("node {}: read at {at}: {}", node.node_id, pg_detail(&e))
+                })
+            {
+                if let tokio_postgres::SimpleQueryMessage::Row(row) = msg {
+                    ids.push(row.get(0).unwrap_or("").to_string());
+                }
+            }
+            assert_eq!(ids, expected, "node {} at {at}", node.node_id);
+        }
+    }
+
+    cluster.shutdown().await;
+}

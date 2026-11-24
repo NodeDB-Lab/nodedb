@@ -390,6 +390,7 @@ mod tests {
                 auth_seq_no: 0,
                 delta_signature: [0; 32],
                 signing_required: false,
+                valid_time: Default::default(),
             },
         );
 
@@ -438,6 +439,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: Some(preview.frontier_digest),
+                valid_time: Default::default(),
             },
         );
 
@@ -457,6 +459,7 @@ mod tests {
                 auth_seq_no: 0,
                 delta_signature: [0; 32],
                 signing_required: false,
+                valid_time: Default::default(),
             },
         );
         assert_eq!(applied.status, Status::Ok);
@@ -498,6 +501,7 @@ mod tests {
                 auth_seq_no: 0,
                 delta_signature: [0; 32],
                 signing_required: false,
+                valid_time: Default::default(),
             },
         );
         assert_eq!(stale.status, Status::Error);
@@ -533,6 +537,7 @@ mod tests {
                 auth_seq_no: 0,
                 delta_signature: [0; 32],
                 signing_required: false,
+                valid_time: Default::default(),
             },
         );
         assert_eq!(

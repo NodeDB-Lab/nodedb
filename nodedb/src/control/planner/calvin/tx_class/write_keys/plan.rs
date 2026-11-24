@@ -561,6 +561,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: None,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Timeseries(TimeseriesOp::RefreshAggregate {
                 collection: qualified("metrics"),

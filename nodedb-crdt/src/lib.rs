@@ -49,7 +49,7 @@ pub use policy::{
     CollectionPolicy, ConflictPolicy, PolicyRegistry, PolicyResolution, ResolvedAction,
 };
 pub use row_lookup::RowLookup;
-pub use signing::{DeltaSigner, DeviceRegistry};
+pub use signing::{DeltaSigner, DeviceRegistry, SignedSyncDelta};
 pub use state::{
     CrdtDeltaPreview, CrdtDeltaPreviewLimits, CrdtState, ImportAdmission, TrackedImport,
     WriteSetImport,

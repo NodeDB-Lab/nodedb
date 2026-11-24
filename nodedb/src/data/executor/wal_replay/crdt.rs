@@ -431,12 +431,17 @@ impl CoreLoop {
                 // store. Replay records the fault and stops instead. A row
                 // the delta deleted re-derives the tombstone its live apply
                 // wrote. A row already closed projects nothing again.
+                // The record carries the valid time its live apply stamped,
+                // so the rebuilt version holds the same interval.
                 if let Err(error) = self.project_merged_row(
                     &task,
-                    tid.as_u64(),
-                    collection,
-                    document_id,
-                    surrogate,
+                    &crate::data::executor::handlers::control::crdt_materialize::MergedProjection {
+                        tid: tid.as_u64(),
+                        collection,
+                        document_id,
+                        surrogate,
+                        valid_time: payload.valid_time,
+                    },
                     &merged,
                 ) {
                     self.replay_record_unapplied(
@@ -919,6 +924,7 @@ mod crdt_replay_tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         };
         let (_, payload) = crate::control::server::wal_dispatch::encode_crdt_op_record(&plan)
             .expect("encode")
@@ -969,6 +975,7 @@ mod crdt_replay_tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         };
         let (_, payload) = crate::control::server::wal_dispatch::encode_crdt_op_record(&plan)
             .expect("encode")

@@ -19,9 +19,8 @@
 //! a separate `FtsIndexDoc` frame, so `index_text` is `false` here to avoid
 //! double-indexing the same surrogate.
 //!
-//! A delta that deletes its target row projects through `apply_point_delete`,
-//! the helper SQL DELETE on a CRDT collection uses. The tombstone version,
-//! its index tombstones, the cascades and the delete event match that path.
+//! A delta that deletes its target row projects as a delete: see
+//! `crdt_materialize_delete`.
 //!
 //! Write-path enforcement is deliberately NOT run here either. Materialization
 //! calls `apply_point_put` directly, one level BELOW the enforcement funnel, so
@@ -34,16 +33,14 @@
 use tracing::warn;
 
 use crate::data::executor::handlers::transaction::undo::document_outcome::{
-    DocumentRow, push_delete_undo, push_put_undo,
+    DocumentRow, push_put_undo,
 };
 
 use nodedb_types::{RowIdentity, Surrogate};
 
-use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::fail_stop::FailStopCause;
 use crate::data::executor::enforcement::chain_guard::{AbandonedWrite, abandon_write};
-use crate::data::executor::handlers::point::apply_delete::{PointDeleteOutcome, PointDeleteParams};
 use crate::data::executor::handlers::point::apply_put::PointPutParams;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::crdt::tenant_state::TenantCrdtEngine;
@@ -51,6 +48,7 @@ use crate::engine::document::store::StorageKey;
 use crate::types::TenantId;
 use loro::LoroValue;
 use nodedb_crdt::state::RowWrite;
+use nodedb_physical::physical_plan::ValidTimeChange;
 
 /// The target row as a clean CRDT import leaves it.
 pub(crate) enum MergedRow {
@@ -58,6 +56,18 @@ pub(crate) enum MergedRow {
     Present(Vec<u8>),
     /// The merged document holds no such row: the import deleted it.
     Absent,
+}
+
+/// The row a clean CRDT import projects into the sparse store.
+pub(crate) struct MergedProjection<'a> {
+    pub tid: u64,
+    pub collection: &'a str,
+    /// The Loro row id the client addresses the row by.
+    pub document_id: &'a str,
+    pub surrogate: Surrogate,
+    /// The valid-time change the projected version takes. The delta that
+    /// carried it names it apart from the row body.
+    pub valid_time: ValidTimeChange,
 }
 
 /// The row a one-row CRDT write projects into the sparse store.
@@ -82,6 +92,8 @@ pub(super) struct CrdtMaterializeWrite<'a> {
     /// separate `FtsIndex` frame delivers text), `true` for user SQL DML on a
     /// `crdt='true'` collection.
     pub index_text: bool,
+    /// The valid-time change the stored version takes.
+    pub valid_time: ValidTimeChange,
 }
 
 impl CoreLoop {
@@ -129,143 +141,24 @@ impl CoreLoop {
     /// store. A present row lands as a put. An absent row lands as a delete.
     ///
     /// The live apply paths and WAL replay all project through here. A
-    /// restart re-derives the version each live import wrote.
+    /// restart re-derives the version each live import wrote, its valid
+    /// time included.
     pub(crate) fn project_merged_row(
         &mut self,
         task: &ExecutionTask,
-        tid: u64,
-        collection: &str,
-        document_id: &str,
-        surrogate: Surrogate,
+        row: &MergedProjection<'_>,
         merged: &MergedRow,
     ) -> crate::Result<()> {
         match merged {
-            MergedRow::Present(body) => self.materialize_synced_document(
+            MergedRow::Present(body) => self.materialize_synced_document(task, row, body),
+            MergedRow::Absent => self.materialize_synced_delete(
                 task,
-                tid,
-                collection,
-                document_id,
-                surrogate,
-                body,
+                row.tid,
+                row.collection,
+                row.document_id,
+                row.surrogate,
             ),
-            MergedRow::Absent => {
-                self.materialize_synced_delete(task, tid, collection, document_id, surrogate)
-            }
         }
-    }
-
-    /// Close the stored row an import deleted, with the side effects a SQL
-    /// DELETE on the collection produces. A row the projection never held
-    /// projects nothing: no version, no cascade, no event.
-    ///
-    /// The tombstone version is stored history, so the tenant's charge takes
-    /// it. The delete event carries the task's `CrdtSync` source, as the
-    /// synced put event does.
-    fn materialize_synced_delete(
-        &mut self,
-        task: &ExecutionTask,
-        tid: u64,
-        collection: &str,
-        document_id: &str,
-        surrogate: Surrogate,
-    ) -> crate::Result<()> {
-        let storage_key = StorageKey::for_surrogate(surrogate);
-        if self
-            .sparse
-            .get(
-                task.request.database_id.as_u64(),
-                tid,
-                collection,
-                &storage_key,
-            )?
-            .is_none()
-        {
-            return Ok(());
-        }
-        let outcome = self.delete_projected_row(task, tid, collection, document_id, surrogate)?;
-        if let Err(e) = self.recharge_document_history(task.request.database_id, TenantId::new(tid))
-        {
-            crate::diag::history_charge_stale(&e, "crdt materialize delete");
-            warn!(
-                core = self.core_id,
-                %collection,
-                error = %e,
-                "document history recharge after a crdt delete failed; the prior charge stays"
-            );
-        }
-        if let Some(prior) = outcome.prior_value.as_deref() {
-            self.emit_document_delete_event(
-                task,
-                tid,
-                collection,
-                RowIdentity::from_user_key(document_id),
-                Some(prior),
-            );
-        }
-        if self.recording_redo_undo() {
-            let mut undo = Vec::new();
-            push_delete_undo(
-                &mut undo,
-                DocumentRow {
-                    collection,
-                    storage_key,
-                },
-                outcome,
-            );
-            self.record_redo_undo(undo);
-        }
-        Ok(())
-    }
-
-    /// Delete the projected row `surrogate` names from the sparse store in
-    /// one committed write transaction. The tombstone version, its index
-    /// tombstones and every cascade come from `apply_point_delete`.
-    ///
-    /// Enforcement does not run: the write was admitted on its origin. SQL
-    /// DELETE and the synced delete both remove rows through here.
-    ///
-    /// A failure leaves no partial write and no in-memory change. Events,
-    /// RETURNING and the undo log stay with the caller.
-    pub(super) fn delete_projected_row(
-        &mut self,
-        task: &ExecutionTask,
-        tid: u64,
-        collection: &str,
-        document_id: &str,
-        surrogate: Surrogate,
-    ) -> crate::Result<PointDeleteOutcome> {
-        let database_id = task.request.database_id.as_u64();
-        let storage_key = StorageKey::for_surrogate(surrogate);
-        // The removal and its index cascades share this txn. An `Err` drops
-        // it uncommitted, so none of them land.
-        let txn = self.sparse.begin_write()?;
-        let outcome = self.apply_point_delete(
-            &txn,
-            PointDeleteParams {
-                database_id,
-                tid,
-                collection,
-                document_id,
-                surrogate,
-                user_roles: &task.request.user_roles,
-                enforce: false,
-                resolved_targets: &[],
-            },
-        )?;
-        if let Err(e) = txn.commit() {
-            // The dropped txn reverses the durable writes only. The
-            // in-memory cascades are reversed here.
-            return Err(abandon_write(
-                self,
-                AbandonedWrite::row(database_id, tid, collection, &storage_key)
-                    .undo(outcome.memory_undo),
-                crate::Error::DataPlane(ErrorCode::Internal {
-                    detail: format!("commit: {e}"),
-                }),
-            ));
-        }
-        self.checkpoint_coordinator.mark_dirty("sparse", 1);
-        Ok(outcome)
     }
 
     /// Write the merged CRDT document into the sparse document store — with the
@@ -291,21 +184,19 @@ impl CoreLoop {
     pub(crate) fn materialize_synced_document(
         &mut self,
         task: &ExecutionTask,
-        tid: u64,
-        collection: &str,
-        document_id: &str,
-        surrogate: Surrogate,
+        row: &MergedProjection<'_>,
         value: &[u8],
     ) -> crate::Result<()> {
         self.materialize_document_write(
             task,
             CrdtMaterializeWrite {
-                tid,
-                collection,
-                document_id,
-                surrogate,
+                tid: row.tid,
+                collection: row.collection,
+                document_id: row.document_id,
+                surrogate: row.surrogate,
                 value,
                 index_text: false,
+                valid_time: row.valid_time,
             },
         )
     }
@@ -351,6 +242,9 @@ impl CoreLoop {
                 surrogate: row.surrogate,
                 value: body,
                 index_text: row.index_text,
+                // A SQL row write names no valid time: the row keeps its
+                // interval.
+                valid_time: ValidTimeChange::default(),
             },
         )?;
         let landed = self
@@ -396,6 +290,7 @@ impl CoreLoop {
             surrogate,
             value,
             index_text,
+            valid_time,
         } = write;
         let database_id = task.request.database_id.as_u64();
         let storage_key = StorageKey::for_surrogate(surrogate);
@@ -424,9 +319,9 @@ impl CoreLoop {
                 // A merged CRDT row is never rewritten. Its guards were judged
                 // before the merge or on the merged row.
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::InjectOnly,
-                // A CRDT document stores no valid time: the row keeps its
-                // interval.
-                valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
+                // The CRDT row body carries no valid time. The write that
+                // produced it names the change apart from the row.
+                valid_time,
             },
         ) {
             Ok(outcome) => outcome,

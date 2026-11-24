@@ -41,6 +41,7 @@ pub(crate) async fn build_apply(
         crate::util::fnv1a_hash(&combined)
     });
 
+    let valid_time = apply_valid_time(ctx, collection, fields)?;
     let surrogate =
         super::helpers::assign_surrogate(ctx, collection, document_id.as_bytes()).await?;
 
@@ -57,7 +58,37 @@ pub(crate) async fn build_apply(
         // tracked follow-up (parity with the sync admission path).
         constraint_version_required: 0,
         expected_frontier_digest: None,
+        valid_time,
     }))
+}
+
+/// The valid-time change a native delta apply into `collection` makes.
+///
+/// The delta names its interval in the request bounds, never in its rows.
+/// The bounds pass the rule a sync delta's envelope passes.
+fn apply_valid_time(
+    ctx: &DispatchCtx<'_>,
+    collection: &str,
+    fields: &TextFields,
+) -> crate::Result<nodedb_physical::physical_plan::ValidTimeChange> {
+    let names_bound = fields.valid_from_ms.is_some() || fields.valid_until_ms.is_some();
+    let bitemporal = names_bound
+        && ctx
+            .state
+            .credentials
+            .catalog()
+            .get_collection(
+                ctx.database_id(),
+                ctx.identity.tenant_id.as_u64(),
+                collection,
+            )?
+            .is_some_and(|stored| stored.bitemporal);
+    Ok(crate::control::crdt_admission::delta_valid_time(
+        collection,
+        bitemporal,
+        fields.valid_from_ms,
+        fields.valid_until_ms,
+    )?)
 }
 
 fn bounded_delta(fields: &TextFields) -> crate::Result<Vec<u8>> {

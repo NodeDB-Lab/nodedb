@@ -20,6 +20,7 @@ pub mod crdt_constraints;
 pub mod crdt_doc;
 pub mod crdt_list;
 pub mod crdt_materialize;
+mod crdt_materialize_delete;
 pub mod crdt_preview;
 mod range_scan_versioned;
 pub mod reindex;

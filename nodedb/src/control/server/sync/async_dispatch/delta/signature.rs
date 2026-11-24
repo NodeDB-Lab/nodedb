@@ -26,15 +26,25 @@ pub(super) fn delta_signature_valid(
             .verify_sync_delta(
                 user_id,
                 session_producer_id,
-                session_epoch,
                 delta_msg.seq,
-                &delta_msg.collection,
-                &delta_msg.document_id,
-                &delta_msg.delta,
+                &signed_input(delta_msg, session_epoch),
                 &delta_msg.delta_signature,
             )
             .is_ok()
     })
+}
+
+/// The parts of `delta_msg` its signature covers, the envelope interval
+/// included, under the session epoch `epoch`.
+fn signed_input(delta_msg: &DeltaPushMsg, epoch: u64) -> nodedb_crdt::SignedSyncDelta<'_> {
+    nodedb_crdt::SignedSyncDelta {
+        epoch,
+        collection: &delta_msg.collection,
+        document_id: &delta_msg.document_id,
+        delta_bytes: &delta_msg.delta,
+        valid_from_ms: delta_msg.valid_from_ms,
+        valid_until_ms: delta_msg.valid_until_ms,
+    }
 }
 
 #[cfg(test)]
@@ -52,7 +62,9 @@ mod tests {
             delta_signature: [0; 32],
             collection_incarnation: nodedb_types::Hlc::new(1_000, 0),
             checksum: 0,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -81,22 +93,24 @@ mod tests {
         msg.delta = b"exact delta".to_vec();
         msg.device_id = 9;
         msg.seq = 11;
+        msg.valid_from_ms = Some(100);
+        msg.valid_until_ms = Some(200);
         msg.delta_signature = signer
-            .sign_sync_delta(
-                7,
-                msg.device_id,
-                3,
-                msg.seq,
-                &msg.collection,
-                &msg.document_id,
-                &msg.delta,
-            )
+            .sign_sync_delta(7, msg.device_id, msg.seq, &signed_input(&msg, 3))
             .expect("sign");
         assert!(delta_signature_valid(&msg, 7, Some(&key), 9, 3, true));
 
         let mut tampered = msg.clone();
         tampered.delta.push(0);
         assert!(!delta_signature_valid(&tampered, 7, Some(&key), 9, 3, true));
+        // The interval is signed: a bound changed in transit fails.
+        let mut moved = msg.clone();
+        moved.valid_until_ms = Some(300);
+        assert!(!delta_signature_valid(&moved, 7, Some(&key), 9, 3, true));
+        let mut dropped = msg.clone();
+        dropped.valid_from_ms = None;
+        dropped.valid_until_ms = None;
+        assert!(!delta_signature_valid(&dropped, 7, Some(&key), 9, 3, true));
         assert!(!delta_signature_valid(&msg, 8, Some(&key), 9, 3, true));
         assert!(!delta_signature_valid(&msg, 7, Some(&key), 10, 3, true));
         assert!(!delta_signature_valid(&msg, 7, Some(&key), 9, 4, true));

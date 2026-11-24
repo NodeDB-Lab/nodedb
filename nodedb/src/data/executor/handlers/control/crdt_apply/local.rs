@@ -12,6 +12,7 @@ use tracing::warn;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::crdt_rejection;
+use crate::data::executor::handlers::control::crdt_materialize::MergedProjection;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::crdt::tenant_state::ValidatedApplyOutcome;
 use nodedb_types::sync::violation::ViolationType;
@@ -55,6 +56,7 @@ impl CoreLoop {
             surrogate,
             peer_id,
             expected_frontier_digest,
+            valid_time,
             ..
         } = params;
         let tenant_id = task.request.tenant_id;
@@ -182,10 +184,13 @@ impl CoreLoop {
             Ok(Some(merged)) => self
                 .project_merged_row(
                     task,
-                    tenant_id.as_u64(),
-                    collection,
-                    document_id,
-                    surrogate,
+                    &MergedProjection {
+                        tid: tenant_id.as_u64(),
+                        collection,
+                        document_id,
+                        surrogate,
+                        valid_time,
+                    },
                     &merged,
                 )
                 .map(|()| Some(merged))
@@ -344,6 +349,7 @@ pub(in crate::data::executor::handlers::control::crdt_apply) mod tests {
             auth_seq_no: 0,
             delta_signature: [0; 32],
             signing_required: false,
+            valid_time: Default::default(),
         }
     }
 

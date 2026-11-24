@@ -173,6 +173,8 @@ async fn persist_restore_delta(
         provenance: None,
         constraint_version_required: 0,
         expected_frontier_digest: None,
+        // A restore forward-mutates the row and keeps its stored interval.
+        valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
     });
 
     let outcome = crate::control::crdt_admission::apply::dispatch_crdt_apply_admitted_outcome(

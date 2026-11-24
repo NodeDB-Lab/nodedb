@@ -506,6 +506,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         });
         let (held, upsert_sequenced) = keys_of(&upsert);
         let (requested, delta_sequenced) = keys_of(&delta);

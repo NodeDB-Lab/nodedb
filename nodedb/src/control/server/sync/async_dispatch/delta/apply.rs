@@ -194,7 +194,7 @@ pub(crate) async fn apply_delta_and_finalize(
         )
         .with_type_guards_from(shared, database_id);
 
-    let (constraint_version_required, signing_required) = match shared
+    let (constraint_version_required, signing_required, bitemporal) = match shared
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id.as_u64(), &delta_msg.collection)
@@ -232,6 +232,7 @@ pub(crate) async fn apply_delta_and_finalize(
         Ok(Some(collection)) => (
             collection.constraint_version,
             collection.crdt_signing_required,
+            collection.bitemporal,
         ),
         Ok(None) => {
             return terminal_reject(
@@ -273,6 +274,14 @@ pub(crate) async fn apply_delta_and_finalize(
             CompensationHint::PermissionDenied,
         );
     }
+
+    // The signature covers the envelope interval, so the interval is judged
+    // only once the signature holds. It stamps every row version the delta
+    // writes and rides the replicated op, so replicas and replay agree.
+    let valid_time = match super::valid_time::admit_valid_time(delta_msg, bitemporal) {
+        Ok(valid_time) => valid_time,
+        Err(refused) => return refused,
+    };
 
     // Quota enforcement — reject before dispatch.
     if let Err(e) = shared.check_tenant_quota(tenant_id) {
@@ -381,6 +390,7 @@ pub(crate) async fn apply_delta_and_finalize(
         auth_seq_no: delta_msg.seq,
         delta_signature: delta_msg.delta_signature,
         signing_required,
+        valid_time,
     });
 
     // Extracted before `plan` is moved into `authorize_sync_task` below, and
@@ -544,7 +554,9 @@ mod tests {
             peer_id: 1,
             mutation_id: 42,
             checksum: 0,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            device_sent_ms: 0,
             producer_id: 1,
             epoch: 1,
             seq: 1,

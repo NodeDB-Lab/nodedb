@@ -32,4 +32,6 @@ pub(in crate::data::executor) struct CrdtApplyParams<'a> {
     pub auth_seq_no: u64,
     pub delta_signature: [u8; 32],
     pub signing_required: bool,
+    /// The valid-time change the projected row version takes.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
 }

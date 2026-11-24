@@ -238,38 +238,31 @@ impl DeltaSigner {
         }
     }
 
-    /// Sign a sync delta while binding its session epoch and logical target.
-    /// Length-prefixing prevents ambiguous concatenations and the domain tag
-    /// keeps this protocol separate from generic [`Self::sign`] callers.
-    #[allow(clippy::too_many_arguments)]
+    /// Sign a sync delta while binding its session epoch, logical target and
+    /// valid interval. Length-prefixing and fixed-width bounds prevent
+    /// ambiguous concatenations. The domain tag keeps this protocol separate
+    /// from generic [`Self::sign`] callers.
     pub fn sign_sync_delta(
         &self,
         user_id: u64,
         device_id: u64,
-        epoch: u64,
         seq_no: u64,
-        collection: &str,
-        document_id: &str,
-        delta_bytes: &[u8],
+        delta: &SignedSyncDelta<'_>,
     ) -> Result<[u8; SIGNATURE_SIZE]> {
-        let message = sync_delta_message(epoch, collection, document_id, delta_bytes)?;
+        let message = sync_delta_message(delta)?;
         self.sign(user_id, device_id, seq_no, &message)
     }
 
-    /// Verify the target- and epoch-bound sync-delta signature.
-    #[allow(clippy::too_many_arguments)]
+    /// Verify the target-, epoch- and interval-bound sync-delta signature.
     pub fn verify_sync_delta(
         &self,
         user_id: u64,
         device_id: u64,
-        epoch: u64,
         seq_no: u64,
-        collection: &str,
-        document_id: &str,
-        delta_bytes: &[u8],
+        delta: &SignedSyncDelta<'_>,
         signature: &[u8; SIGNATURE_SIZE],
     ) -> Result<()> {
-        let message = sync_delta_message(epoch, collection, document_id, delta_bytes)?;
+        let message = sync_delta_message(delta)?;
         self.verify(user_id, device_id, seq_no, &message, signature)
     }
 
@@ -285,31 +278,70 @@ impl Default for DeltaSigner {
     }
 }
 
-fn sync_delta_message(
-    epoch: u64,
-    collection: &str,
-    document_id: &str,
-    delta_bytes: &[u8],
-) -> Result<Vec<u8>> {
-    let collection_len = u32::try_from(collection.len()).map_err(|_| {
+/// The parts of one sync delta its signature binds.
+#[derive(Debug, Clone, Copy)]
+pub struct SignedSyncDelta<'a> {
+    /// The session epoch the delta is pushed under.
+    pub epoch: u64,
+    pub collection: &'a str,
+    pub document_id: &'a str,
+    /// The exact Loro delta bytes.
+    pub delta_bytes: &'a [u8],
+    /// The envelope's first valid instant, `None` when it names none.
+    pub valid_from_ms: Option<i64>,
+    /// The envelope's end of validity, `None` when it names none.
+    pub valid_until_ms: Option<i64>,
+}
+
+/// Byte length of the domain tag, epoch, both length prefixes and both
+/// fixed-width bounds of a signed sync-delta message.
+const SYNC_DELTA_FIXED_BYTES: usize = 20 + 8 + 4 + 4 + 2 * 9;
+
+/// The canonical bytes a sync-delta signature covers:
+///
+/// `"nodedb-sync-delta-v1" || epoch(8 LE) || collection_len(4 LE) ||
+/// collection || document_len(4 LE) || document_id || valid_from ||
+/// valid_until || delta_bytes`
+///
+/// Each bound is 9 bytes: tag `0` and eight zero bytes for `None`, or tag
+/// `1` and the value as i64 LE. The delta bytes come last, so no field
+/// boundary is ambiguous.
+fn sync_delta_message(delta: &SignedSyncDelta<'_>) -> Result<Vec<u8>> {
+    let collection_len = u32::try_from(delta.collection.len()).map_err(|_| {
         CrdtError::DeltaApplyFailed("collection name too long for signed delta".into())
     })?;
-    let document_len = u32::try_from(document_id.len())
+    let document_len = u32::try_from(delta.document_id.len())
         .map_err(|_| CrdtError::DeltaApplyFailed("document id too long for signed delta".into()))?;
-    let capacity = 36usize
-        .checked_add(collection.len())
-        .and_then(|size| size.checked_add(document_id.len()))
-        .and_then(|size| size.checked_add(delta_bytes.len()))
+    let capacity = SYNC_DELTA_FIXED_BYTES
+        .checked_add(delta.collection.len())
+        .and_then(|size| size.checked_add(delta.document_id.len()))
+        .and_then(|size| size.checked_add(delta.delta_bytes.len()))
         .ok_or_else(|| CrdtError::DeltaApplyFailed("signed delta message too large".into()))?;
     let mut message = Vec::with_capacity(capacity);
     message.extend_from_slice(b"nodedb-sync-delta-v1");
-    message.extend_from_slice(&epoch.to_le_bytes());
+    message.extend_from_slice(&delta.epoch.to_le_bytes());
     message.extend_from_slice(&collection_len.to_le_bytes());
-    message.extend_from_slice(collection.as_bytes());
+    message.extend_from_slice(delta.collection.as_bytes());
     message.extend_from_slice(&document_len.to_le_bytes());
-    message.extend_from_slice(document_id.as_bytes());
-    message.extend_from_slice(delta_bytes);
+    message.extend_from_slice(delta.document_id.as_bytes());
+    push_bound(&mut message, delta.valid_from_ms);
+    push_bound(&mut message, delta.valid_until_ms);
+    message.extend_from_slice(delta.delta_bytes);
     Ok(message)
+}
+
+/// Append `bound` as a tag byte and eight value bytes.
+fn push_bound(message: &mut Vec<u8>, bound: Option<i64>) {
+    match bound {
+        Some(value) => {
+            message.push(1);
+            message.extend_from_slice(&value.to_le_bytes());
+        }
+        None => {
+            message.push(0);
+            message.extend_from_slice(&[0u8; 8]);
+        }
+    }
 }
 
 /// Compute HMAC-SHA256 over the canonical delta-signing message.
@@ -472,5 +504,63 @@ mod tests {
         assert!(reg.check_seq(1, 1, 4).is_err());
         // seq_no=6 — ok.
         reg.check_seq(1, 1, 6).unwrap();
+    }
+
+    /// The signature binds both valid-time bounds. A bound changed, added or
+    /// dropped after signing fails verification.
+    #[test]
+    fn sync_delta_signature_binds_the_valid_interval() {
+        let signer = make_signer(1, [0x42u8; 32]);
+        let signed = SignedSyncDelta {
+            epoch: 3,
+            collection: "notes",
+            document_id: "n1",
+            delta_bytes: b"delta",
+            valid_from_ms: Some(100),
+            valid_until_ms: Some(200),
+        };
+        let sig = signer.sign_sync_delta(1, 2, 7, &signed).unwrap();
+        signer.verify_sync_delta(1, 2, 7, &signed, &sig).unwrap();
+        for tampered in [
+            SignedSyncDelta {
+                valid_from_ms: Some(50),
+                ..signed
+            },
+            SignedSyncDelta {
+                valid_until_ms: None,
+                ..signed
+            },
+            SignedSyncDelta {
+                valid_from_ms: None,
+                valid_until_ms: None,
+                ..signed
+            },
+        ] {
+            assert!(
+                signer.verify_sync_delta(1, 2, 7, &tampered, &sig).is_err(),
+                "{tampered:?}"
+            );
+        }
+    }
+
+    /// `None` and `Some(0)` encode apart, so the tag removes the ambiguity.
+    #[test]
+    fn an_absent_bound_encodes_apart_from_zero() {
+        let base = SignedSyncDelta {
+            epoch: 1,
+            collection: "c",
+            document_id: "d",
+            delta_bytes: b"",
+            valid_from_ms: None,
+            valid_until_ms: None,
+        };
+        let zero = SignedSyncDelta {
+            valid_from_ms: Some(0),
+            ..base
+        };
+        assert_ne!(
+            sync_delta_message(&base).unwrap(),
+            sync_delta_message(&zero).unwrap()
+        );
     }
 }

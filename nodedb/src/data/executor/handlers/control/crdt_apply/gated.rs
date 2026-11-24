@@ -52,6 +52,7 @@ impl CoreLoop {
             auth_seq_no,
             delta_signature,
             signing_required,
+            valid_time,
             provenance: _,
         } = params;
         let tenant_id = task.request.tenant_id;
@@ -392,10 +393,13 @@ impl CoreLoop {
             ) {
                 (true, Some(merged)) => self.project_merged_row(
                     task,
-                    tenant_id.as_u64(),
-                    collection,
-                    document_id,
-                    surrogate,
+                    &crate::data::executor::handlers::control::crdt_materialize::MergedProjection {
+                        tid: tenant_id.as_u64(),
+                        collection,
+                        document_id,
+                        surrogate,
+                        valid_time,
+                    },
                     &merged,
                 ),
                 (true, None) | (false, _) => Ok(()),

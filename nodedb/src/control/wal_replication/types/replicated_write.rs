@@ -250,6 +250,9 @@ pub enum ReplicatedWrite {
         /// replica binds the SAME identity instead of each allocating its
         /// own on apply.
         surrogate: u32,
+        /// The valid-time change the delta's row version takes, so every
+        /// replica stamps the same interval.
+        valid_time: ValidTimeChange,
     },
     ColumnarIngest {
         collection: String,
@@ -728,6 +731,8 @@ pub enum ReplicatedWrite {
         expected_frontier_digest: [u8; 32],
         /// See `ReplicatedWrite::CrdtApply::surrogate`.
         surrogate: u32,
+        /// See `ReplicatedWrite::CrdtApply::valid_time`.
+        valid_time: ValidTimeChange,
     },
     CrdtApplyAuthenticated {
         collection: String,
@@ -744,6 +749,8 @@ pub enum ReplicatedWrite {
         signing_required: bool,
         /// See `ReplicatedWrite::CrdtApply::surrogate`.
         surrogate: u32,
+        /// See `ReplicatedWrite::CrdtApply::valid_time`.
+        valid_time: ValidTimeChange,
     },
 
     /// Tear down one vector index on every replica — counterpart of
@@ -1247,6 +1254,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 surrogate: 5,
+                valid_time: ValidTimeChange::default(),
             },
             ReplicatedWrite::CrdtApplyFenced {
                 collection: "c".into(),
@@ -1257,6 +1265,10 @@ mod tests {
                 constraint_version_required: 1,
                 expected_frontier_digest: [1; 32],
                 surrogate: 6,
+                valid_time: ValidTimeChange {
+                    from_ms: Some(100),
+                    until_ms: Some(200),
+                },
             },
             ReplicatedWrite::EdgePut {
                 collection: "col".into(),

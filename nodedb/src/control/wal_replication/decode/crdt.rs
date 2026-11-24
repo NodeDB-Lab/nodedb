@@ -29,6 +29,8 @@ pub(super) struct ApplyArgs<'a> {
     pub(super) authenticated: bool,
     /// Leader-assigned surrogate carried on the wire.
     pub(super) carried_surrogate: u32,
+    /// The valid-time change the leader admitted, carried on the wire.
+    pub(super) valid_time: nodedb_physical::physical_plan::ValidTimeChange,
 }
 
 pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Result<PhysicalPlan> {
@@ -47,6 +49,7 @@ pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Resu
         signing_required,
         authenticated,
         carried_surrogate,
+        valid_time,
     } = args;
     let surrogate = nodedb_types::Surrogate::new(carried_surrogate);
     let provenance = decode_sync_engines::decode_provenance(provenance_bytes)?;
@@ -70,6 +73,7 @@ pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Resu
             auth_seq_no,
             delta_signature,
             signing_required,
+            valid_time,
         }))
     } else {
         Ok(PhysicalPlan::Crdt(CrdtOp::Apply {
@@ -82,6 +86,7 @@ pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Resu
             provenance,
             constraint_version_required,
             expected_frontier_digest,
+            valid_time,
         }))
     }
 }
@@ -271,6 +276,10 @@ mod tests {
             provenance: Some(prov.clone()),
             constraint_version_required: 42,
             expected_frontier_digest: Some([42; 32]),
+            valid_time: nodedb_physical::physical_plan::ValidTimeChange {
+                from_ms: Some(100),
+                until_ms: Some(200),
+            },
         });
         let entry = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
             .expect("encode must not error")
@@ -288,12 +297,18 @@ mod tests {
                 provenance,
                 constraint_version_required,
                 expected_frontier_digest,
+                valid_time,
                 ..
             }) => {
                 assert_eq!(
                     provenance,
                     Some(prov.clone()),
                     "CrdtApply provenance should round-trip"
+                );
+                assert_eq!(
+                    (valid_time.from_ms, valid_time.until_ms),
+                    (Some(100), Some(200)),
+                    "CrdtApply valid time should round-trip"
                 );
                 assert_eq!(
                     constraint_version_required, 42,
@@ -322,6 +337,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 surrogate: 12,
+                valid_time: Default::default(),
             },
         );
         let unfenced_bytes = unfenced.to_bytes();
@@ -705,6 +721,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         });
         let entry = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
             .expect("encode must not error")
@@ -773,6 +790,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 surrogate: 0,
+                valid_time: Default::default(),
             },
         );
         let result = decode::from_replicated_entry(&unbound.to_bytes(), &assigner);

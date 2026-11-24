@@ -376,6 +376,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         });
         assert!(is_write_plan(&plan), "CrdtOp::Apply must be a write");
     }

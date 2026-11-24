@@ -223,6 +223,7 @@ fn rollback_matrix_raw_crdt_apply_is_refused() {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: None,
+                valid_time: Default::default(),
             }),
             doc_put("docs", "modified"),
         ]),

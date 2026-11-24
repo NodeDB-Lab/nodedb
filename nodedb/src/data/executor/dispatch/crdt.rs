@@ -58,6 +58,7 @@ impl CoreLoop {
                 provenance,
                 constraint_version_required,
                 expected_frontier_digest,
+                valid_time,
             } => self.execute_crdt_apply(
                 task,
                 crate::data::executor::handlers::control::crdt_apply::CrdtApplyParams {
@@ -74,6 +75,7 @@ impl CoreLoop {
                     auth_seq_no: 0,
                     delta_signature: [0; 32],
                     signing_required: false,
+                    valid_time: *valid_time,
                 },
             ),
 
@@ -92,6 +94,7 @@ impl CoreLoop {
                 auth_seq_no,
                 delta_signature,
                 signing_required,
+                valid_time,
             } => self.execute_crdt_apply(
                 task,
                 crate::data::executor::handlers::control::crdt_apply::CrdtApplyParams {
@@ -108,6 +111,7 @@ impl CoreLoop {
                     auth_seq_no: *auth_seq_no,
                     delta_signature: *delta_signature,
                     signing_required: *signing_required,
+                    valid_time: *valid_time,
                 },
             ),
 
