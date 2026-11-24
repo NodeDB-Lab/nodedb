@@ -277,23 +277,30 @@ impl CoreLoop {
             return self.response_error(task, ErrorCode::DeadlineExceeded);
         }
 
-        // Normalize bodies to MessagePack so `sort_rows` (msgpack field
-        // extraction) and the raw row codec operate on one encoding. Strict
-        // Binary Tuples decode to msgpack via the schema; schemaless bodies
-        // are already msgpack.
-        let intervals = if with_valid_time {
-            match self.scanned_row_intervals(
+        // A stamped row names its document identity and stored interval.
+        // Both are read from the stored body and version, before the body
+        // is normalized below.
+        let stamps = if with_valid_time {
+            match self.scanned_row_stamps(
                 database_id,
                 tid,
                 collection,
-                scanned.iter().map(|(id, _)| id),
+                super::range_scan_stamps::StampRule {
+                    strict_schema: strict_schema.as_ref(),
+                    identity_column: &identity_column,
+                },
+                scanned.iter().map(|(key, body)| (key, body.as_slice())),
             ) {
-                Ok(intervals) => Some(intervals),
+                Ok(stamps) => Some(stamps),
                 Err(e) => return self.response_error(task, e),
             }
         } else {
             None
         };
+        // Normalize bodies to MessagePack so `sort_rows` (msgpack field
+        // extraction) and the raw row codec operate on one encoding. Strict
+        // Binary Tuples decode to msgpack via the schema; schemaless bodies
+        // are already msgpack.
         let mut rows: Vec<(String, Vec<u8>)> = Vec::with_capacity(scanned.len());
         for (id, body) in scanned {
             let mp = match &strict_schema {
@@ -334,8 +341,8 @@ impl CoreLoop {
         }
         rows.truncate(limit);
 
-        if let Some(intervals) = intervals {
-            return match super::range_scan_stamps::encode_stamped(collection, rows, &intervals) {
+        if let Some(stamps) = stamps {
+            return match super::range_scan_stamps::encode_stamped(collection, rows, stamps) {
                 Ok(payload) => self.response_with_payload(task, payload),
                 Err(e) => self.response_error(task, e),
             };

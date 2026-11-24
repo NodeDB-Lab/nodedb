@@ -5,8 +5,10 @@
 //! A row body holds no valid interval, so a sync snapshot row names it
 //! beside the body. The envelope is
 //! `{id, data, valid_from_ms, valid_until_ms}`, where `data` is the stored
-//! row map verbatim. The two bounds are the stored interval of the row's
-//! current version. `[i64::MIN, i64::MAX)` is all time.
+//! row map verbatim. `id` is the row's document identity, the one its row
+//! push names. It is never a storage key. The two bounds are the stored
+//! interval of the row's current version. `[i64::MIN, i64::MAX)` is all
+//! time.
 
 use nodedb_query::msgpack_scan::{array_header, extract_field, read_i64, read_str, skip_value};
 
@@ -16,6 +18,8 @@ use super::raw::msgpack_write_array_header;
 /// One sync snapshot row with its stored valid interval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StampedRow {
+    /// The row's document identity: the key of a KV row, else the identity
+    /// INSERT minted for the row.
     pub id: String,
     /// The stored row map, as MessagePack.
     pub data: Vec<u8>,

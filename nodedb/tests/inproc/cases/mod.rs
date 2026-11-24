@@ -237,6 +237,7 @@ mod sync_push_gating;
 mod sync_row_push_authorization;
 mod sync_row_push_valid_time;
 mod sync_shape_read_authorization;
+mod sync_snapshot_identity;
 mod sync_state_transition_by_role;
 mod system_task_call_sites;
 mod tenant_drop_owned_objects;
