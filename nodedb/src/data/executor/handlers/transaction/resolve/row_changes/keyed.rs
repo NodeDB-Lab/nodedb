@@ -55,7 +55,11 @@ impl CoreLoop {
                 continue;
             };
             match op {
-                CrdtOp::DocUpsert { collection, .. } | CrdtOp::DocDelete { collection, .. } => {
+                // A truncate marks the collection's overlay. Its committed rows
+                // then read as removed.
+                CrdtOp::DocUpsert { collection, .. }
+                | CrdtOp::DocDelete { collection, .. }
+                | CrdtOp::DocTruncate { collection, .. } => {
                     staged_collections.insert(collection.to_string());
                 }
                 CrdtOp::ListInsert {
@@ -80,7 +84,20 @@ impl CoreLoop {
                 }
                 // Reads, policy and constraint changes and history maintenance
                 // change no row. A raw delta is refused inside a transaction.
-                _ => {}
+                CrdtOp::Read { .. }
+                | CrdtOp::Apply { .. }
+                | CrdtOp::ApplyAuthenticated { .. }
+                | CrdtOp::SetConstraints { .. }
+                | CrdtOp::DropConstraints { .. }
+                | CrdtOp::ReadConstraints { .. }
+                | CrdtOp::SetPolicy { .. }
+                | CrdtOp::GetPolicy { .. }
+                | CrdtOp::ReadAtVersion { .. }
+                | CrdtOp::GetVersionVector { .. }
+                | CrdtOp::ExportDelta { .. }
+                | CrdtOp::RestoreToVersion { .. }
+                | CrdtOp::CompactAtVersion { .. }
+                | CrdtOp::PreviewApply { .. } => {}
             }
         }
         for collection in &staged_collections {

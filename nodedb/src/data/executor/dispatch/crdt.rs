@@ -284,6 +284,17 @@ impl CoreLoop {
                     rls_filters,
                 },
             ),
+
+            CrdtOp::DocTruncate {
+                collection,
+                // Sequences restart on the Control Plane after the commit.
+                restart_identity: _,
+                declared_primary_key,
+            } => self.execute_crdt_doc_truncate(
+                task,
+                collection.as_str(),
+                declared_primary_key.as_deref(),
+            ),
         }
     }
 }

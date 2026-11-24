@@ -68,7 +68,9 @@ pub(super) fn bind(binder: &IdentityBinder<'_>, op: &mut CrdtOp) -> crate::Resul
             surrogate,
         ),
         // Reads, snapshots, constraints, policies and previews create no row.
+        // A truncate names its rows by surrogate once applied.
         CrdtOp::Read { .. }
+        | CrdtOp::DocTruncate { .. }
         | CrdtOp::ImportSnapshot { .. }
         | CrdtOp::SetConstraints { .. }
         | CrdtOp::DropConstraints { .. }

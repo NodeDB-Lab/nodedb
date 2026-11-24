@@ -325,3 +325,79 @@ async fn a_sql_interval_reads_the_same_on_every_replica() {
 
     cluster.shutdown().await;
 }
+
+/// The text cells `statement` reads through `client`. An error reads as no
+/// cell: `crdt_state` of an absent row answers one.
+async fn cells(client: &tokio_postgres::Client, statement: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let Ok(messages) = client.simple_query(statement).await else {
+        return cells;
+    };
+    for msg in messages {
+        if let tokio_postgres::SimpleQueryMessage::Row(row) = msg {
+            cells.push(row.get(0).unwrap_or("").to_string());
+        }
+    }
+    cells.retain(|cell| !cell.is_empty() && cell != "null");
+    cells
+}
+
+/// A TRUNCATE of a CRDT collection replicates as one CRDT op. Every node
+/// then reads no row, from the projection or from the Loro document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_truncate_empties_every_replica() {
+    const TRUNC_COLL: &str = "crdt_trunc_repl";
+    let cluster = TestCluster::spawn_three()
+        .await
+        .expect("spawn 3-node cluster");
+    cluster
+        .exec_ddl_on_any_leader(&format!(
+            "CREATE COLLECTION {TRUNC_COLL} (id TEXT PRIMARY KEY, email TEXT) \
+             WITH (crdt='true')"
+        ))
+        .await
+        .expect("CREATE COLLECTION");
+
+    for statement in [
+        format!("INSERT INTO {TRUNC_COLL} (id, email) VALUES ('{DOC}', 'a@x.io')"),
+        format!("INSERT INTO {TRUNC_COLL} (id, email) VALUES ('doc2', 'b@x.io')"),
+        format!("TRUNCATE {TRUNC_COLL}"),
+    ] {
+        cluster.nodes[0]
+            .client
+            .simple_query(&statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {}", pg_detail(&e)));
+    }
+
+    cluster
+        .wait_for_full_apply_convergence(Duration::from_secs(15))
+        .await;
+
+    for node in &cluster.nodes {
+        let rows = node
+            .client
+            .simple_query(&format!("SELECT id FROM {TRUNC_COLL}"))
+            .await
+            .unwrap_or_else(|e| panic!("node {}: read: {}", node.node_id, pg_detail(&e)));
+        let ids = rows
+            .iter()
+            .filter(|msg| matches!(msg, tokio_postgres::SimpleQueryMessage::Row(_)))
+            .count();
+        assert_eq!(ids, 0, "node {}: a truncated row remains", node.node_id);
+        for id in [DOC, "doc2"] {
+            let state = cells(
+                &node.client,
+                &format!("SELECT crdt_state('{TRUNC_COLL}', '{id}')"),
+            )
+            .await;
+            assert!(
+                state.is_empty(),
+                "node {}: the Loro document holds {id}: {state:?}",
+                node.node_id
+            );
+        }
+    }
+
+    cluster.shutdown().await;
+}

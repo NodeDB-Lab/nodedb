@@ -108,6 +108,21 @@ pub(super) fn crdt_put_plan(
     }))
 }
 
+/// The CRDT truncate of a native truncate. Every row leaves the Loro
+/// document and its projection, as a SQL `TRUNCATE` removes it.
+pub(super) fn crdt_truncate_plan(
+    ctx: &DispatchCtx<'_>,
+    collection: &str,
+    declared_primary_key: Option<String>,
+) -> PhysicalPlan {
+    PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+        collection: QualifiedCollection::new(ctx.database_id(), collection),
+        // The native protocol has no RESTART IDENTITY clause.
+        restart_identity: false,
+        declared_primary_key,
+    })
+}
+
 /// The CRDT row delete of a native delete. `None` when the key is unbound:
 /// no row matches.
 pub(super) fn crdt_delete_plan(

@@ -162,7 +162,8 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
             | CrdtOp::ListDelete { .. }
             | CrdtOp::ListMove { .. }
             | CrdtOp::DocUpsert { .. }
-            | CrdtOp::DocDelete { .. },
+            | CrdtOp::DocDelete { .. }
+            | CrdtOp::DocTruncate { .. },
         ) => Permission::Write,
 
         PhysicalPlan::Vector(

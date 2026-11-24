@@ -669,6 +669,17 @@ pub enum ReplicatedWrite {
         /// See `ReplicatedWrite::PointPut::rls_filters`.
         rls_filters: Vec<u8>,
     },
+    /// `TRUNCATE` of a CRDT document collection. Every applier removes the
+    /// rows its own state holds, from the Loro document and its projection.
+    CrdtDocTruncate {
+        collection: String,
+        /// `TRUNCATE ... RESTART IDENTITY`. The applying node resets the
+        /// collection's sequences after the removal.
+        restart_identity: bool,
+        /// See `PointUpdate::declared_primary_key`. Names the column each
+        /// removed row's identity is read from on every applier.
+        declared_primary_key: Option<String>,
+    },
     /// A passive vShard's read of Calvin txn `(epoch, position)`, for the
     /// dependent-read barrier of an active vShard. `values` is the
     /// zerompk-encoded `Vec<(PassiveReadKeyId, Value)>` the read returned.

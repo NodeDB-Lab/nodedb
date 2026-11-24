@@ -33,6 +33,8 @@ enum CrdtRowWrite {
     Upsert { fields: Vec<u8>, partial: bool },
     /// Remove the row.
     Delete,
+    /// Remove every row of the collection. The write names no row.
+    Truncate,
 }
 
 impl StagedCrdtWrite {
@@ -60,6 +62,13 @@ impl StagedCrdtWrite {
                 surrogate: Some(_),
                 ..
             }) => (collection, document_id, CrdtRowWrite::Delete),
+            PhysicalPlan::Crdt(CrdtOp::DocTruncate { collection, .. }) => {
+                return Some(Self {
+                    collection: collection.as_str().to_string(),
+                    document_id: String::new(),
+                    write: CrdtRowWrite::Truncate,
+                });
+            }
             _ => return None,
         };
         Some(Self {
@@ -69,8 +78,11 @@ impl StagedCrdtWrite {
         })
     }
 
-    fn same_row(&self, other: &Self) -> bool {
-        self.collection == other.collection && self.document_id == other.document_id
+    /// Whether this earlier write changes the row `other` writes. A
+    /// truncate changes every row of its collection.
+    fn reaches(&self, other: &Self) -> bool {
+        self.collection == other.collection
+            && (self.write == CrdtRowWrite::Truncate || self.document_id == other.document_id)
     }
 }
 
@@ -87,11 +99,11 @@ pub(super) fn predicted_upsert_row(
     let mut predicted = None;
     for write in earlier
         .iter()
-        .filter(|write| write.same_row(this))
+        .filter(|write| write.reaches(this))
         .chain(std::iter::once(this))
     {
         match &write.write {
-            CrdtRowWrite::Delete => {
+            CrdtRowWrite::Delete | CrdtRowWrite::Truncate => {
                 base = None;
                 predicted = None;
             }

@@ -82,7 +82,8 @@ pub(super) fn convert_constant_result(
 
 /// Lower `SqlPlan::Truncate` to the engine that stores the rows. The match
 /// is exhaustive over `EngineType`: a document-family collection clears its
-/// document store, a KV collection clears its hash index, a columnar or
+/// document store, a `crdt = true` one through the CRDT write path so its
+/// Loro rows leave with it, a KV collection clears its hash index, a columnar or
 /// spatial collection clears its mutation engine (spatial shares the
 /// columnar DML ops, so it shares the truncate op too), and a timeseries
 /// collection clears its memtable and partitions.
@@ -99,6 +100,15 @@ pub(super) fn convert_truncate(
     let collection = coll_qualified.as_str();
     let vshard = collection_key.vshard();
     let plan = match engine {
+        EngineType::DocumentSchemaless | EngineType::DocumentStrict
+            if super::dml::document_collection_is_crdt(ctx, collection_key)? =>
+        {
+            PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+                collection: qualified_collection,
+                restart_identity,
+                declared_primary_key: super::dml::declared_primary_key_name(ctx, collection_key)?,
+            })
+        }
         EngineType::DocumentSchemaless | EngineType::DocumentStrict => {
             PhysicalPlan::Document(DocumentOp::Truncate {
                 collection: qualified_collection,
@@ -494,6 +504,43 @@ mod tests {
                 "{engine:?} must lower to DocumentOp::Truncate, got {:?}",
                 tasks[0].plan
             );
+        }
+    }
+
+    /// A `crdt = true` document collection truncates through the CRDT write
+    /// path, so its Loro rows leave with the projection.
+    #[test]
+    fn convert_truncate_routes_a_crdt_collection_to_the_crdt_op() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::control::security::credential::CredentialStore::open(
+            &dir.path().join("system.redb"),
+        )
+        .expect("open credential store");
+        let mut stored =
+            crate::control::security::catalog::StoredCollection::stamped_for_test(0, "notes", "o");
+        stored.crdt = true;
+        store
+            .catalog()
+            .put_collection(crate::types::DatabaseId::DEFAULT, &stored)
+            .expect("put crdt collection");
+        let ctx = ConvertContext {
+            credentials: Some(std::sync::Arc::new(store)),
+            ..bare_ctx()
+        };
+        for engine in [EngineType::DocumentSchemaless, EngineType::DocumentStrict] {
+            let tasks = convert_truncate("notes", engine, true, TenantId::new(0), &ctx)
+                .expect("crdt truncate converts");
+            match &tasks[0].plan {
+                PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+                    collection,
+                    restart_identity,
+                    ..
+                }) => {
+                    assert_eq!(collection.as_str(), "notes");
+                    assert!(*restart_identity);
+                }
+                other => panic!("{engine:?} must lower to CrdtOp::DocTruncate, got {other:?}"),
+            }
         }
     }
 

@@ -67,7 +67,9 @@ pub(super) fn add_keys(keys: &mut WriteKeys, op: &CrdtOp) -> crate::Result<()> {
             document_id,
             ..
         } => keys.row_id(collection.as_str(), document_id),
-        CrdtOp::ImportSnapshot { collection, .. } => keys.whole_collection(collection.as_str()),
+        CrdtOp::ImportSnapshot { collection, .. } | CrdtOp::DocTruncate { collection, .. } => {
+            keys.whole_collection(collection.as_str())
+        }
         CrdtOp::SetConstraints { collection, .. } | CrdtOp::DropConstraints { collection, .. } => {
             keys.rows(collection.as_str(), [])
         }

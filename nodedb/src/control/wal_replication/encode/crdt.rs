@@ -170,6 +170,15 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             super::entry::encode_returning(returning),
             rls_filters,
         ),
+        CrdtOp::DocTruncate {
+            collection,
+            restart_identity,
+            declared_primary_key,
+        } => ReplicatedWrite::CrdtDocTruncate {
+            collection: collection.as_str().to_owned(),
+            restart_identity: *restart_identity,
+            declared_primary_key: declared_primary_key.clone(),
+        },
         CrdtOp::SetConstraints {
             collection,
             constraint_version,

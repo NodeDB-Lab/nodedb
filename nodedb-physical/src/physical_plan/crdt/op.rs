@@ -283,4 +283,23 @@ pub enum CrdtOp {
         document_id: String,
         delta: Vec<u8>,
     },
+
+    /// Remove every row of a CRDT document collection: `TRUNCATE` on a
+    /// `crdt = true` collection.
+    ///
+    /// Each live row leaves the sparse store with its full cascade. Its row
+    /// in the collection's Loro document takes a tombstone, and a delete
+    /// event names it. The Data Plane enumerates the rows at apply time, so
+    /// every replica removes the rows its own log holds at that point.
+    ///
+    /// Appended to preserve every existing enum discriminator.
+    DocTruncate {
+        collection: QualifiedCollection,
+        /// `TRUNCATE ... RESTART IDENTITY`. The Control Plane resets the
+        /// collection's sequences after the commit.
+        restart_identity: bool,
+        /// The collection's declared `PRIMARY KEY` column, when it has one.
+        /// Names the column each removed row's identity is read from.
+        declared_primary_key: Option<String>,
+    },
 }

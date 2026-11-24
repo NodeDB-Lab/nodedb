@@ -28,6 +28,13 @@ impl TenantCrdtEngine {
             .is_some_and(|state| state.row_exists(loro_root(collection), row_id))
     }
 
+    /// The id of every row the collection's document holds.
+    pub fn row_ids(&self, collection: &str) -> Vec<String> {
+        self.collections
+            .get(collection)
+            .map_or_else(Vec::new, |state| state.row_ids(loro_root(collection)))
+    }
+
     /// Number of entries in the dead-letter queue.
     pub fn dlq_len(&self) -> usize {
         self.validator.dlq().len()
@@ -56,7 +63,7 @@ impl TenantCrdtEngine {
         let removed = self
             .collections
             .remove(collection)
-            .map_or(0, |state| state.row_ids(collection).len());
+            .map_or(0, |state| state.row_ids(loro_root(collection)).len());
         self.apply_candidates.remove(collection);
         self.validator.policies_mut().remove(collection);
         self.validator.clear_collection_constraints(collection);

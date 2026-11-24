@@ -117,6 +117,7 @@ pub(super) fn classify_write(write: &ReplicatedWrite) -> WriteClass<'_> {
         | ReplicatedWrite::CrdtListMove { .. }
         | ReplicatedWrite::CrdtDocUpsert { .. }
         | ReplicatedWrite::CrdtDocDelete { .. }
+        | ReplicatedWrite::CrdtDocTruncate { .. }
         | ReplicatedWrite::DocTruncate { .. }
         | ReplicatedWrite::KvTruncate { .. }
         | ReplicatedWrite::ConstraintChange { .. }

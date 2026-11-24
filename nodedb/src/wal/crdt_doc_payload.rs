@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Self-describing WAL payload for CRDT document-row records
-//! (`CrdtOp::DocUpsert` / `DocDelete`).
+//! (`CrdtOp::DocUpsert` / `DocDelete` / `DocTruncate`).
 //!
 //! These ops mutate a top-level `LoroMap` row and live in the Data Plane. The
 //! Data Plane never appends to the WAL, and the delta cannot be computed in the
@@ -57,6 +57,14 @@ pub(crate) enum CrdtDocOpWalRecord {
         document_id: String,
         surrogate: u32,
     },
+    /// Remove every row of the collection. Replay enumerates the rows the
+    /// replica holds at this record, as the live handler does.
+    Truncate {
+        collection: String,
+        /// The column each removed row's identity is read from, when the
+        /// collection declares a `PRIMARY KEY`.
+        declared_primary_key: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -84,6 +92,17 @@ mod tests {
                 from_ms: Some(100),
                 until_ms: None,
             },
+        };
+        let bytes = zerompk::to_msgpack_vec(&rec).expect("encode");
+        let decoded: CrdtDocOpWalRecord = zerompk::from_msgpack(&bytes).expect("decode");
+        assert_eq!(decoded, rec);
+    }
+
+    #[test]
+    fn round_trips_truncate() {
+        let rec = CrdtDocOpWalRecord::Truncate {
+            collection: "users".to_string(),
+            declared_primary_key: Some("email".to_string()),
         };
         let bytes = zerompk::to_msgpack_vec(&rec).expect("encode");
         let decoded: CrdtDocOpWalRecord = zerompk::from_msgpack(&bytes).expect("decode");

@@ -410,6 +410,9 @@ pub(super) fn extract_write_metadata(
             RowIdentity::from_user_key(document_id.clone()),
             ChangeOperation::Delete,
         )],
+        PhysicalPlan::Crdt(CrdtOp::DocTruncate { collection, .. }) => {
+            vec![(collection.to_string(), every_row(), ChangeOperation::Delete)]
+        }
         // Remaining CrdtOp variants are reads, history maintenance, or config/DDL.
         PhysicalPlan::Crdt(_) => Vec::new(),
 

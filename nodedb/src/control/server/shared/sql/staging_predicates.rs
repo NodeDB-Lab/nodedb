@@ -45,7 +45,7 @@ pub enum StagedWriteShape {
 /// stages it as, or `None` if the plan is not stageable. `None` covers: Document
 /// scans/reads, KV reads/autocommit-only resolve ops, Columnar/
 /// Timeseries/Spatial/Graph/Array reads and maintenance ops, Vector search, every
-/// `CrdtOp` other than the row writes `DocUpsert`/`DocDelete`, and every
+/// `CrdtOp` other than the row writes `DocUpsert`/`DocDelete`/`DocTruncate`, and every
 /// non-write-engine `PhysicalPlan` variant (`Text`, `Query`, `Meta`,
 /// `ClusterArray`, `ClusterEvent`). The single-node `ArrayOp::{Put, Delete}` stages
 /// here; the `ClusterArrayOp::{Put, Delete}` routing wrapper is not listed because
@@ -134,6 +134,7 @@ pub fn stageable_write_shape(plan: &PhysicalPlan) -> Option<StagedWriteShape> {
             CrdtWriteVerb::Update => StagedWriteShape::Update,
         }),
         PhysicalPlan::Crdt(CrdtOp::DocDelete { .. }) => Some(StagedWriteShape::Delete),
+        PhysicalPlan::Crdt(CrdtOp::DocTruncate { .. }) => Some(StagedWriteShape::Truncate),
         // `Apply`/`ApplyAuthenticated` are refused inside a transaction by
         // `route_in_tx_write`. The `List*` edits, snapshot import, constraint
         // and policy DDL, history ops, and reads buffer for COMMIT or run as

@@ -205,6 +205,18 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             decode_returning(returning)?,
             rls_filters,
         ),
+        ReplicatedWrite::CrdtDocTruncate {
+            collection,
+            restart_identity,
+            declared_primary_key,
+        } => Ok(PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+            collection: nodedb_types::QualifiedCollection::from_stored(
+                database_id,
+                collection.clone(),
+            )?,
+            restart_identity: *restart_identity,
+            declared_primary_key: declared_primary_key.clone(),
+        })),
         ReplicatedWrite::ConstraintChange {
             collection,
             op,

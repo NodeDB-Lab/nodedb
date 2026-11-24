@@ -41,7 +41,8 @@ impl CrdtOp {
             | CrdtOp::ListMove { collection, .. }
             | CrdtOp::DocUpsert { collection, .. }
             | CrdtOp::DocDelete { collection, .. }
-            | CrdtOp::PreviewApply { collection, .. } => collection,
+            | CrdtOp::PreviewApply { collection, .. }
+            | CrdtOp::DocTruncate { collection, .. } => collection,
         }
     }
 }
@@ -66,7 +67,7 @@ mod tests {
 
     /// Every variant reports the collection it was built with.
     ///
-    /// The point of this test is that it stops compiling when a 21st
+    /// The point of this test is that it stops compiling when a 22nd
     /// `CrdtOp` variant is added: the author must build it here and thereby
     /// decide what `collection()` returns for it, instead of the op silently
     /// losing RLS, redaction, clone and metering scoping at the Control Plane.
@@ -198,9 +199,14 @@ mod tests {
                 document_id: "d".to_string(),
                 delta: Vec::new(),
             },
+            CrdtOp::DocTruncate {
+                collection: coll("doc_truncate"),
+                restart_identity: false,
+                declared_primary_key: None,
+            },
         ];
 
-        assert_eq!(ops.len(), 20, "every CrdtOp variant must be covered here");
+        assert_eq!(ops.len(), 21, "every CrdtOp variant must be covered here");
 
         let expected = [
             "read",
@@ -223,6 +229,7 @@ mod tests {
             "doc_upsert",
             "doc_delete",
             "preview_apply",
+            "doc_truncate",
         ];
 
         for (op, name) in ops.iter().zip(expected) {

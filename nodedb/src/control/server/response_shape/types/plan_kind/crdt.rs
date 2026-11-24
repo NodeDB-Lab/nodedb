@@ -23,6 +23,9 @@ pub(super) fn describe_crdt(op: &CrdtOp) -> PlanKind {
         // as a DML count from the write's own response, not a document-shaped read.
         CrdtOp::DocDelete { .. } => PlanKind::DmlResult("DELETE"),
 
+        // The same tag a plain document truncate renders.
+        CrdtOp::DocTruncate { .. } => PlanKind::DmlResult("TRUNCATE"),
+
         // One document body, or one policy object.
         CrdtOp::Read { .. } | CrdtOp::ReadAtVersion { .. } | CrdtOp::GetPolicy { .. } => {
             PlanKind::SingleDocument

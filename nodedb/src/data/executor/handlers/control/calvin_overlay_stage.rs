@@ -386,7 +386,11 @@ impl CoreLoop {
                 }
                 affected_reply(affected).map_err(ErrorCode::from)
             }
-            PhysicalPlan::Crdt(op @ (CrdtOp::DocUpsert { .. } | CrdtOp::DocDelete { .. })) => {
+            PhysicalPlan::Crdt(
+                op @ (CrdtOp::DocUpsert { .. }
+                | CrdtOp::DocDelete { .. }
+                | CrdtOp::DocTruncate { .. }),
+            ) => {
                 let resp = self.execute_stage_crdt(task, tid, txn_id, op);
                 Self::stage_result(&resp)
             }

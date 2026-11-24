@@ -146,6 +146,7 @@ pub(super) fn entry_scope(
         | ReplicatedWrite::CrdtListMove { .. }
         | ReplicatedWrite::CrdtDocUpsert { .. }
         | ReplicatedWrite::CrdtDocDelete { .. }
+        | ReplicatedWrite::CrdtDocTruncate { .. }
         | ReplicatedWrite::DocTruncate { .. }
         | ReplicatedWrite::KvTruncate { .. }
         | ReplicatedWrite::ConstraintChange { .. }

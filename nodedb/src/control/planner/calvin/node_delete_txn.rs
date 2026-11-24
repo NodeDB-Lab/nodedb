@@ -92,7 +92,8 @@ pub async fn txn_node_delete_tasks(
         // vShard's edges at the transaction's turn. A read later in the same
         // transaction still sees the edges, so a transaction that can read
         // later refuses it.
-        PhysicalPlan::Document(DocumentOp::Truncate { collection, .. }) => {
+        PhysicalPlan::Document(DocumentOp::Truncate { collection, .. })
+        | PhysicalPlan::Crdt(CrdtOp::DocTruncate { collection, .. }) => {
             if !super::edge_truncate::collection_is_edge_bearing(
                 state,
                 tenant_id,

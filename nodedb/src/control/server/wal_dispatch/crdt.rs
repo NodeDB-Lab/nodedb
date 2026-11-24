@@ -258,6 +258,20 @@ pub(crate) fn encode_crdt_op_record(
             let bytes = encode_crdt_doc_op_payload(payload)?;
             Some((CrdtRecordKind::DocOp, bytes))
         }
+        // `restart_identity` is applied by the Control Plane after commit,
+        // so the record carries only what the row removal reads.
+        CrdtOp::DocTruncate {
+            collection,
+            restart_identity: _,
+            declared_primary_key,
+        } => {
+            let payload = crate::wal::CrdtDocOpWalRecord::Truncate {
+                collection: collection.to_string(),
+                declared_primary_key: declared_primary_key.clone(),
+            };
+            let bytes = encode_crdt_doc_op_payload(payload)?;
+            Some((CrdtRecordKind::DocOp, bytes))
+        }
         // NotAWrite — reads / query ops / DDL that produces no engine mutation here
         CrdtOp::Read { .. }
         | CrdtOp::PreviewApply { .. }
@@ -367,6 +381,36 @@ mod tests {
         assert!(has_record_of_type(
             &wal,
             nodedb_wal::record::RecordType::CrdtDelta
+        ));
+    }
+
+    /// A CRDT truncate journals a document-op record, so replay removes the
+    /// rows from the Loro document and its projection.
+    #[test]
+    fn doc_truncate_appends_crdt_doc_op_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = open_wal(dir.path());
+        let plan = PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+            restart_identity: true,
+            declared_primary_key: Some("id".to_string()),
+        });
+
+        let outcome = super::super::wal_append_if_write(
+            &wal,
+            TenantId::new(1),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &plan,
+        )
+        .expect("append");
+        assert!(
+            outcome.lsn.is_some(),
+            "DocTruncate must produce a durable LSN"
+        );
+        assert!(has_record_of_type(
+            &wal,
+            nodedb_wal::record::RecordType::CrdtDocOp
         ));
     }
 

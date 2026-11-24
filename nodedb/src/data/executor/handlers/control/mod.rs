@@ -22,6 +22,7 @@ pub mod crdt_list;
 pub mod crdt_materialize;
 mod crdt_materialize_delete;
 pub mod crdt_preview;
+mod crdt_truncate;
 mod range_scan_stamps;
 mod range_scan_versioned;
 pub mod reindex;

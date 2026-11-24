@@ -11,7 +11,7 @@ use nodedb_physical::physical_plan::{DocumentOp, DocumentPageSource, RowSource};
 
 use super::super::DispatchCtx;
 use super::declared_primary_key;
-use super::document_crdt::refuse_crdt_set_write;
+use super::document_crdt::{collection_is_crdt, crdt_truncate_plan, refuse_crdt_set_write};
 
 pub(crate) async fn build_bulk_update(
     ctx: &DispatchCtx<'_>,
@@ -93,6 +93,15 @@ pub(crate) async fn build_truncate(
     ctx: &DispatchCtx<'_>,
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
+    // A CRDT collection's rows live in its Loro document. A plain document
+    // truncate clears only their projection.
+    if collection_is_crdt(ctx, collection)? {
+        return Ok(crdt_truncate_plan(
+            ctx,
+            collection,
+            declared_primary_key(ctx, collection)?,
+        ));
+    }
     Ok(PhysicalPlan::Document(DocumentOp::Truncate {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
         restart_identity: false,

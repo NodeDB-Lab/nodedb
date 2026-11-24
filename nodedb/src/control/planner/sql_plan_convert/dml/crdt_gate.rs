@@ -30,7 +30,7 @@ use crate::control::planner::sql_plan_convert::value::sql_value_to_nodedb_value;
 /// catalog, or an absent collection row (`Ok(None)`), is treated as non-CRDT
 /// (`Ok(false)`). Mirrors `document_collection_is_edge_bearing` in
 /// `update_delete/shared.rs` exactly.
-pub(in crate::control::planner::sql_plan_convert::dml) fn document_collection_is_crdt(
+pub(in crate::control::planner::sql_plan_convert) fn document_collection_is_crdt(
     ctx: &ConvertContext,
     key: nodedb_types::CollectionKey<'_>,
 ) -> crate::Result<bool> {

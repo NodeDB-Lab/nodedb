@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Statement-time staging for CRDT row writes (`CrdtOp::DocUpsert`,
-//! `CrdtOp::DocDelete`) issued inside a `BEGIN..COMMIT` block.
+//! `CrdtOp::DocDelete`, `CrdtOp::DocTruncate`) issued inside a
+//! `BEGIN..COMMIT` block.
 //!
 //! A staged CRDT write lives only in the per-transaction overlay: the row
 //! body a same-transaction read sees (point get, scan, indexed fetch), or a
@@ -88,6 +89,11 @@ impl CoreLoop {
                     *surrogate,
                 );
                 self.stage_crdt_doc_delete(&ctx)
+            }
+            // The overlay hides every committed row from the transaction's
+            // own reads. COMMIT replays the truncate through the live handler.
+            CrdtOp::DocTruncate { collection, .. } => {
+                self.stage_collection_truncate(task, tid, txn_id, collection.as_str())
             }
             CrdtOp::Read { .. }
             | CrdtOp::Apply { .. }

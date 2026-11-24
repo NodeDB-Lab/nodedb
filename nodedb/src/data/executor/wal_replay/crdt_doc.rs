@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! CRDT document-op WAL replay: re-executes logged document-row mutation intent
-//! (`CrdtOp::DocUpsert` / `DocDelete`) after a crash.
+//! (`CrdtOp::DocUpsert` / `DocDelete` / `DocTruncate`) after a crash.
 //!
 //! `RecordType::CrdtDocOp` carries the **intent** — collection, document,
 //! surrogate, fields, and (for upsert) the partial flag — rather than a Loro
@@ -65,7 +65,8 @@ impl CoreLoop {
         let record_lsn = record.header.lsn;
         let collection = match &payload {
             CrdtDocOpWalRecord::Upsert { collection, .. }
-            | CrdtDocOpWalRecord::Delete { collection, .. } => collection,
+            | CrdtDocOpWalRecord::Delete { collection, .. }
+            | CrdtDocOpWalRecord::Truncate { collection, .. } => collection,
         };
         if tombstones.is_tombstoned(record.header.database_id, tenant_id, collection, record_lsn) {
             return Some(0);
@@ -169,6 +170,33 @@ impl CoreLoop {
                     },
                 );
                 (collection, document_id, response)
+            }
+            CrdtDocOpWalRecord::Truncate {
+                collection,
+                declared_primary_key,
+            } => {
+                let Some(qualified) =
+                    self.replay_qualified("crdt", record_lsn, database_id, collection.clone())
+                else {
+                    return Some(0);
+                };
+                let plan = PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+                    collection: qualified,
+                    // Sequences restart on the Control Plane, never on replay.
+                    restart_identity: false,
+                    declared_primary_key: declared_primary_key.clone(),
+                });
+                let task =
+                    Self::replay_task(tid, database_id, vshard, plan, Some(Lsn::new(record_lsn)));
+                // Replay never cuts the collection's edges: the WAL names
+                // every edge cut its own write stamped.
+                let response = self.execute_crdt_doc_truncate(
+                    &task,
+                    &collection,
+                    declared_primary_key.as_deref(),
+                );
+                // The record names every row of the collection.
+                (collection, RowIdentity::from_user_key("*"), response)
             }
         };
 

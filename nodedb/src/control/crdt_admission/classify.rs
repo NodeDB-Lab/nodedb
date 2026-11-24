@@ -17,6 +17,7 @@ pub fn changes_crdt_frontier(op: &CrdtOp) -> bool {
         | CrdtOp::ListMove { .. }
         | CrdtOp::DocUpsert { .. }
         | CrdtOp::DocDelete { .. }
+        | CrdtOp::DocTruncate { .. }
         | CrdtOp::RestoreToVersion { .. } => true,
         CrdtOp::Read { .. }
         | CrdtOp::PreviewApply { .. }
@@ -117,6 +118,11 @@ mod tests {
             surrogate: Some(surrogate),
             returning: None,
             rls_filters: Vec::new(),
+        });
+        assert_frontier_mutation(CrdtOp::DocTruncate {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),
+            restart_identity: false,
+            declared_primary_key: None,
         });
 
         assert_frontier_read(CrdtOp::Read {

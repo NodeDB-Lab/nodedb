@@ -221,6 +221,7 @@ impl ReplicatedWrite {
             | ReplicatedWrite::CrdtListMove { .. }
             | ReplicatedWrite::CrdtDocUpsert { .. }
             | ReplicatedWrite::CrdtDocDelete { .. }
+            | ReplicatedWrite::CrdtDocTruncate { .. }
             | ReplicatedWrite::CalvinReadResult { .. }
             | ReplicatedWrite::KvTruncate { .. }
             | ReplicatedWrite::ConstraintChange { .. }

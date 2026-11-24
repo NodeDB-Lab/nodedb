@@ -138,7 +138,10 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | CrdtOp::ListDelete { .. }
             | CrdtOp::ListMove { .. }
             | CrdtOp::DocUpsert { .. }
-            | CrdtOp::DocDelete { .. },
+            | CrdtOp::DocDelete { .. }
+            // Staged as an overlay marker, replayed through the live
+            // truncate at COMMIT, so ROLLBACK undoes it.
+            | CrdtOp::DocTruncate { .. },
         ) => true,
 
         // ---- Crdt: raw Apply is rejected in transactions; reads are not encoded ----

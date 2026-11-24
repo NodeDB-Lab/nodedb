@@ -65,7 +65,8 @@ pub(super) fn crdt_footprint(op: &CrdtOp, scope: &Scope<'_>) -> Footprint {
         | CrdtOp::ListDelete { collection, .. }
         | CrdtOp::ListMove { collection, .. }
         | CrdtOp::DocUpsert { collection, .. }
-        | CrdtOp::DocDelete { collection, .. } => write_of(collection, scope),
+        | CrdtOp::DocDelete { collection, .. }
+        | CrdtOp::DocTruncate { collection, .. } => write_of(collection, scope),
         // The compaction publishes a checkpoint of every CRDT engine.
         CrdtOp::CompactAtVersion { .. } => Footprint::Core,
     }

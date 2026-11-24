@@ -69,6 +69,13 @@ pub(super) fn inject_crdt(ctx: &RlsCtx<'_>, op: &mut CrdtOp) -> crate::Result<()
             ctx.refuse_if_write_policy(collection, MERGED_IMAGE_REASON)
         }
 
+        // Refuse: removes every row without reading one, so no image the
+        // policy can be evaluated against exists.
+        CrdtOp::DocTruncate { collection, .. } => ctx.refuse_if_write_policy(
+            collection,
+            "a truncate removes every row without reading one, so no row image is available",
+        ),
+
         // Refuse: every one of these persists a state produced by merging a
         // delta, a list edit, a snapshot, or a historical version into the
         // document's existing Loro state, so the image a write policy decides

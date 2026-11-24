@@ -60,6 +60,7 @@ impl ReplicatedWrite {
             | Self::CrdtListMove { .. }
             | Self::CrdtDocUpsert { .. }
             | Self::CrdtDocDelete { .. }
+            | Self::CrdtDocTruncate { .. }
             | Self::TimeseriesIngest { .. }
             | Self::TimeseriesTruncate { .. }
             | Self::TimeseriesAggregateRefresh { .. }
