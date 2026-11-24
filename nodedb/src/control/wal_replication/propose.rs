@@ -121,6 +121,8 @@ fn stamp_config_pins_from(
         PinnedNames {
             written: names.required.iter().map(String::as_str),
             required: &names.required,
+            // A replicated entry carries no RESTORE batch.
+            restored: &[],
             sum_targets: &names.sum_targets,
         },
     )?;

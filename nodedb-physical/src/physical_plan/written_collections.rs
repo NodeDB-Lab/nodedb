@@ -87,6 +87,25 @@ pub fn pin_required_collections(plans: &[PhysicalPlan]) -> Vec<String> {
     collections.into_iter().collect()
 }
 
+/// The collections the RESTORE batches of `plans` re-issue, sorted and
+/// deduplicated.
+///
+/// A RESTORE re-issues the rows of a soft-dropped collection too, so its pin
+/// derives from the committed row, active or not. A name another plan of
+/// `plans` writes stays out. That write keeps the active-row rule.
+pub fn restored_collections(plans: &[PhysicalPlan]) -> Vec<String> {
+    let mut restored: BTreeSet<String> = BTreeSet::new();
+    let mut written_elsewhere: BTreeSet<String> = BTreeSet::new();
+    for plan in plans {
+        if let PhysicalPlan::Meta(MetaOp::RestoreRedo(batch)) = plan {
+            restored.extend(batch.collections.iter().cloned());
+        } else {
+            collect_plan(plan, &mut written_elsewhere);
+        }
+    }
+    restored.difference(&written_elsewhere).cloned().collect()
+}
+
 /// The name an array's writes go by here. An `ArrayId` holds the bare name and
 /// its database, and every collection here is database-qualified. A write note
 /// and a lock key both resolve this form.
@@ -182,6 +201,49 @@ mod tests {
         assert_eq!(
             pin_required_collections(&[delta, edge]),
             vec!["accounts".to_string()]
+        );
+    }
+
+    /// A RESTORE batch names its collections as restored. A name another
+    /// plan also writes stays out.
+    #[test]
+    fn a_restore_batch_names_its_restored_collections() {
+        let restore = PhysicalPlan::Meta(MetaOp::RestoreRedo(Box::new(
+            crate::physical_plan::RestoredRedo {
+                vshard: 0,
+                rows_redo: Vec::new(),
+                rows: Vec::new(),
+                kv_keys: Vec::new(),
+                edges: Vec::new(),
+                node_labels: Vec::new(),
+                arrays: Vec::new(),
+                columnar_keys: Vec::new(),
+                vector_rows: Vec::new(),
+                synced_text: Vec::new(),
+                timeseries: Vec::new(),
+                collections: vec!["stale".into(), "shared".into()],
+                identities: Vec::new(),
+                restore_cut: i64::MAX,
+            },
+        )));
+        let edge = PhysicalPlan::Graph(GraphOp::EdgePut {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "shared"),
+            src_id: "alice".into(),
+            label: "follows".into(),
+            dst_id: "bob".into(),
+            properties: Vec::new(),
+            src_surrogate: nodedb_types::Surrogate::new(1),
+            dst_surrogate: nodedb_types::Surrogate::new(2),
+            valid_from_ms: None,
+            valid_until_ms: None,
+        });
+        assert_eq!(
+            restored_collections(std::slice::from_ref(&restore)),
+            vec!["shared".to_string(), "stale".to_string()]
+        );
+        assert_eq!(
+            restored_collections(&[restore, edge]),
+            vec!["stale".to_string()]
         );
     }
 }

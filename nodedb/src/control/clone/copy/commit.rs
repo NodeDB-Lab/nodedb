@@ -14,7 +14,7 @@ use nodedb_physical::physical_plan::{RedoOrigin, RedoPins};
 use nodedb_types::{CollectionKey, DatabaseId, QualifiedCollection, TenantId};
 
 use crate::control::state::SharedState;
-use crate::control::wal_replication::transaction_redo::pins::{PinScope, redo_pins};
+use crate::control::wal_replication::transaction_redo::pins::{PinScope, PinnedNames, redo_pins};
 use crate::control::wal_replication::transaction_redo::{
     RedoTarget, TransactionRedoPayload, propose_transaction_redo,
 };
@@ -91,9 +91,12 @@ async fn commit_copies<R>(
                 database_id: target.database_id,
                 tenant_id: target.tenant_id,
             },
-            [stored.as_str()],
-            &required,
-            &[],
+            PinnedNames {
+                written: [stored.as_str()],
+                required: &required,
+                restored: &[],
+                sum_targets: &[],
+            },
         )?;
         let payload = copy_payload(stored.as_str(), parts, pins);
         let deadline =

@@ -111,4 +111,6 @@ pub use vector::{
     VectorResolvedMutation, VectorWriteTargets,
 };
 pub use wire::{decode, encode};
-pub use written_collections::{pin_required_collections, written_collections};
+pub use written_collections::{
+    pin_required_collections, restored_collections, written_collections,
+};

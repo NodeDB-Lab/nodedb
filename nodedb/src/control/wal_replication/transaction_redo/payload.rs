@@ -17,11 +17,13 @@ use crate::event::EventSource;
 use crate::types::{DatabaseId, TenantId};
 use crate::wal::RedoRecord;
 
-use super::pins::{PinScope, redo_pins};
+use super::pins::{PinScope, PinnedNames, redo_pins};
 use super::sum_targets::redo_sum_targets;
 use crate::control::planner::calvin::incarnation_names::{NamedIncarnation, incarnation_names};
 use nodedb_cluster::calvin::types::IncarnationKind;
-use nodedb_physical::physical_plan::{pin_required_collections, written_collections};
+use nodedb_physical::physical_plan::{
+    pin_required_collections, restored_collections, written_collections,
+};
 
 /// Everything a replica needs to apply one committed transaction's redo.
 #[derive(Debug, Clone)]
@@ -106,7 +108,17 @@ impl TransactionRedoPayload {
             tenant_id,
         };
         let required = pin_required_collections(plans);
-        let pins = redo_pins(state, scope, pinned_names, &required, &sum_targets)?;
+        let restored = restored_collections(plans);
+        let pins = redo_pins(
+            state,
+            scope,
+            PinnedNames {
+                written: pinned_names,
+                required: &required,
+                restored: &restored,
+                sum_targets: &sum_targets,
+            },
+        )?;
         Ok(Self {
             redo,
             collections,

@@ -39,6 +39,9 @@ struct Cached {
     generation: u64,
     /// `None` for a key with no active collection, which has no config.
     configs: HashMap<ConfigPinKey, Option<Arc<ConfigPin>>>,
+    /// The pins a RESTORE re-issue takes, from the committed row, active or
+    /// not. `None` for a key with no committed row.
+    restore_configs: HashMap<ConfigPinKey, Option<Arc<ConfigPin>>>,
     /// The CRS set the pin was derived from, and the pin.
     crs: Option<(Arc<CustomCrsSet>, Arc<CrsPin>)>,
     /// The declared columns a KV write re-types under, at `generation`, by
@@ -64,22 +67,44 @@ impl ConfigPinCache {
         catalog: &SystemCatalog,
         key: &ConfigPinKey,
     ) -> crate::Result<Option<Arc<ConfigPin>>> {
+        self.pin_under(catalog, key, RowRule::Active)
+    }
+
+    /// The pin a RESTORE re-issue into `key`'s collection takes, as
+    /// `catalog` commits it. It derives from the committed row, active or
+    /// not. A soft-dropped collection keeps its rows for UNDROP, so a
+    /// RESTORE re-issues them. `None` when no committed row holds the key.
+    pub fn restore_pin(
+        &self,
+        catalog: &SystemCatalog,
+        key: &ConfigPinKey,
+    ) -> crate::Result<Option<Arc<ConfigPin>>> {
+        self.pin_under(catalog, key, RowRule::Committed)
+    }
+
+    /// The pin of `key`'s config, from the committed row `rule` admits.
+    fn pin_under(
+        &self,
+        catalog: &SystemCatalog,
+        key: &ConfigPinKey,
+        rule: RowRule,
+    ) -> crate::Result<Option<Arc<ConfigPin>>> {
         // Read before the derive: a write during it moves the generation
         // past the one kept, so the next lookup derives again.
         let generation = catalog.relations_generation();
         {
             let cached = self.cached.read().unwrap_or_else(|p| p.into_inner());
             if cached.generation == generation
-                && let Some(pin) = cached.configs.get(key)
+                && let Some(pin) = cached.pins(rule).get(key)
             {
                 return Ok(pin.clone());
             }
         }
-        let pin = derive_config_pin(catalog, key)?.map(Arc::new);
+        let pin = derive_config_pin(catalog, key, rule)?.map(Arc::new);
         let mut cached = self.cached.write().unwrap_or_else(|p| p.into_inner());
         cached.advance_to(generation);
         if cached.generation == generation {
-            cached.configs.insert(key.clone(), pin.clone());
+            cached.pins_mut(rule).insert(key.clone(), pin.clone());
         }
         Ok(pin)
     }
@@ -149,13 +174,50 @@ impl ConfigPinCache {
     }
 }
 
+/// Which committed collection row a config pin derives from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowRule {
+    /// Only an active row. A user write into a dropped collection has no
+    /// config.
+    Active,
+    /// The committed row, active or not. A RESTORE re-issue takes this rule.
+    Committed,
+}
+
+impl RowRule {
+    /// `coll` when this rule admits it.
+    fn admit(self, coll: Option<StoredCollection>) -> Option<StoredCollection> {
+        match self {
+            Self::Active => coll.filter(|coll| coll.is_active),
+            Self::Committed => coll,
+        }
+    }
+}
+
 impl Cached {
     /// Drop every entry derived below `generation`, and hold `generation`.
     fn advance_to(&mut self, generation: u64) {
         if self.generation < generation {
             self.configs.clear();
+            self.restore_configs.clear();
             self.kv_declared.clear();
             self.generation = generation;
+        }
+    }
+
+    /// The pins held under `rule`.
+    fn pins(&self, rule: RowRule) -> &HashMap<ConfigPinKey, Option<Arc<ConfigPin>>> {
+        match rule {
+            RowRule::Active => &self.configs,
+            RowRule::Committed => &self.restore_configs,
+        }
+    }
+
+    /// The pins held under `rule`, to add to.
+    fn pins_mut(&mut self, rule: RowRule) -> &mut HashMap<ConfigPinKey, Option<Arc<ConfigPin>>> {
+        match rule {
+            RowRule::Active => &mut self.configs,
+            RowRule::Committed => &mut self.restore_configs,
         }
     }
 }
@@ -177,10 +239,11 @@ fn derive_declared_columns(
         .map_or_else(Vec::new, |coll| declared_columns(&coll)))
 }
 
-/// The active committed collection `key` names, if any.
-fn active_collection(
+/// The committed collection `key` names that `rule` admits, if any.
+fn admitted_collection(
     catalog: &SystemCatalog,
     key: &ConfigPinKey,
+    rule: RowRule,
 ) -> crate::Result<Option<StoredCollection>> {
     // A name that is not qualified for its database names no collection
     // there.
@@ -189,7 +252,7 @@ fn active_collection(
     };
     let coll =
         catalog.get_committed_collection(key.database_id, key.tenant_id.as_u64(), name.name())?;
-    Ok(coll.filter(|coll| coll.is_active))
+    Ok(rule.admit(coll))
 }
 
 /// The pin of `set`: its MessagePack bytes and their XXH3-64 digest. The
@@ -206,12 +269,13 @@ pub fn crs_pin_of(set: &CustomCrsSet) -> crate::Result<CrsPin> {
     })
 }
 
-/// The pin of `key`'s config, derived from the committed catalog.
+/// The pin of `key`'s config, derived from the committed row `rule` admits.
 fn derive_config_pin(
     catalog: &SystemCatalog,
     key: &ConfigPinKey,
+    rule: RowRule,
 ) -> crate::Result<Option<ConfigPin>> {
-    let Some(coll) = active_collection(catalog, key)? else {
+    let Some(coll) = admitted_collection(catalog, key, rule)? else {
         return Ok(None);
     };
     let wire = doc_config_wire_from_stored(
@@ -389,6 +453,39 @@ mod tests {
         assert!(
             cache
                 .config_pin(&catalog, &key("gone"))
+                .expect("lookup")
+                .is_none()
+        );
+    }
+
+    /// A RESTORE pin derives from the committed row, active or not. The
+    /// active pin of a dropped row stays `None`. A missing row has neither.
+    #[test]
+    fn a_restore_pin_derives_from_a_dropped_row() {
+        let catalog = SystemCatalog::open_in_memory().expect("catalog");
+        let cache = ConfigPinCache::new();
+        let mut coll = StoredCollection::stamped_for_test(1, "gone", "owner");
+        coll.is_active = false;
+        catalog
+            .put_collection(DatabaseId::DEFAULT, &coll)
+            .expect("put");
+        assert!(
+            cache
+                .config_pin(&catalog, &key("gone"))
+                .expect("lookup")
+                .is_none()
+        );
+        let restored = cache
+            .restore_pin(&catalog, &key("gone"))
+            .expect("lookup")
+            .expect("a dropped committed row has a restore pin");
+        assert_eq!(
+            restored.digest,
+            nodedb_physical::physical_plan::pin_digest(&restored.wire)
+        );
+        assert!(
+            cache
+                .restore_pin(&catalog, &key("ghost"))
                 .expect("lookup")
                 .is_none()
         );

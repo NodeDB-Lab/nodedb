@@ -321,6 +321,7 @@ mod sql_backup_restore_staleness;
 mod sql_backup_restore_timeseries;
 mod sql_backup_restore_timeseries_history;
 mod sql_backup_restore_triggers;
+mod sql_backup_restore_undrop;
 mod sql_backup_restore_valid_time;
 mod sql_backup_restore_vector_params;
 mod sql_backup_restore_vector_primary;
