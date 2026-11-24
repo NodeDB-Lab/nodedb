@@ -26,11 +26,15 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             returning,
             rls_filters,
             rls_write_check,
+            valid_time,
         } => document::point_put(
             database_id,
             collection,
             document_id,
-            value,
+            document::PutBody {
+                value,
+                valid_time: *valid_time,
+            },
             *surrogate,
             resolved_sum_targets,
             PutFields {

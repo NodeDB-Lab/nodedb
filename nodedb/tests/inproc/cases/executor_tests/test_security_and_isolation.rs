@@ -39,6 +39,7 @@ fn security_tenant_isolation() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -207,6 +208,7 @@ fn linearizability_read_after_write() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
 
@@ -256,6 +258,7 @@ fn linearizability_delete_visibility() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 

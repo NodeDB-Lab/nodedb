@@ -42,6 +42,9 @@ pub enum ReplicatedWrite {
         rls_filters: Vec<u8>,
         /// Authenticated policy evaluated against the materialized row on apply.
         rls_write_check: nodedb_types::RlsWriteCheck,
+        /// See `DocumentOp::PointPut::valid_time`: every replica makes the
+        /// same change to the stored interval.
+        valid_time: ValidTimeChange,
     },
     PointInsert {
         collection: String,
@@ -1214,6 +1217,10 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: ValidTimeChange {
+                    from_ms: Some(100),
+                    until_ms: Some(200),
+                },
             },
             ReplicatedWrite::PointDelete {
                 collection: "c".into(),

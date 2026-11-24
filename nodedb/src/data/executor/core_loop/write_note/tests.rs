@@ -162,6 +162,7 @@ pub(crate) fn point_put(
             rls_filters: &[],
             resolved_sum_targets: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         },
     )
 }

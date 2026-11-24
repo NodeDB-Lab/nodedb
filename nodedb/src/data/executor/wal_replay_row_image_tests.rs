@@ -190,6 +190,7 @@ fn put(collection: &str, id: &str, surrogate: u32, value: Vec<u8>) -> PhysicalPl
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 

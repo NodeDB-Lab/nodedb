@@ -25,7 +25,7 @@ fn generated_columns(ctx: &DispatchCtx<'_>, collection: &str) -> crate::Result<V
 }
 
 /// Whether `body`, a MessagePack map or JSON object text, carries `field`.
-fn body_has_field(body: &[u8], field: &str) -> bool {
+pub(super) fn body_has_field(body: &[u8], field: &str) -> bool {
     if crate::data::executor::response_codec::is_native_row(body) {
         return nodedb_types::ObjectView::new(body)
             .ok()

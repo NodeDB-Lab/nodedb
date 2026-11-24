@@ -32,10 +32,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // Resolved at plan time and copied onto the record: the applier can't
             // resolve the target row's identity itself — see `document`'s module doc.
             resolved_sum_targets,
+            valid_time,
         } => document::point_put(
             collection.as_str(),
             document_id,
-            value,
+            document::PutBody {
+                value,
+                valid_time: *valid_time,
+            },
             surrogate.as_u32(),
             resolved_sum_targets,
             WirePut {

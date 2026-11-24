@@ -315,6 +315,7 @@ pub(in crate::data::executor::core_loop) fn ordinary_task(id: u64) -> ExecutionT
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
     ExecutionTask::new(request)
 }

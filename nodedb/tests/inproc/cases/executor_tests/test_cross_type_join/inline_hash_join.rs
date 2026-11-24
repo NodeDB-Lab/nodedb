@@ -31,6 +31,7 @@ fn inline_hash_join_honors_qualified_left_keys() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -57,6 +58,7 @@ fn inline_hash_join_honors_qualified_left_keys() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -83,6 +85,7 @@ fn inline_hash_join_honors_qualified_left_keys() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }

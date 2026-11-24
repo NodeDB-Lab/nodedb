@@ -50,6 +50,7 @@ fn async_trigger_not_in_raft_log() {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
 
     // to_replicated_entry converts the plan to a Raft log entry.
@@ -286,6 +287,7 @@ fn procedure_dml_is_normal_write() {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
     // This is a normal write → replicates via Raft.
     assert!(

@@ -43,6 +43,7 @@ fn aggregate_output_uses_user_alias_but_having_reads_canonical_key() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -210,6 +211,7 @@ fn aggregate_cache_separates_user_facing_output_aliases() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -266,6 +268,7 @@ fn aggregate_cache_separates_computed_group_expressions() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -318,6 +321,7 @@ fn aggregate_cache_separates_limit_and_sort_shape() {
                     rls_filters: Vec::new(),
                     resolved_sum_targets: Vec::new(),
                     rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                    valid_time: Default::default(),
                 }),
             );
             surrogate += 1;

@@ -34,6 +34,7 @@ fn sparse_cross_tenant_put_does_not_overwrite() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -56,6 +57,7 @@ fn sparse_cross_tenant_put_does_not_overwrite() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -114,6 +116,7 @@ fn sparse_cross_tenant_delete_does_not_affect_owner() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 

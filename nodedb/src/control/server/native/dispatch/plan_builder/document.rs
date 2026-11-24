@@ -12,6 +12,9 @@ use nodedb_physical::physical_plan::{DocumentOp, KvOp, TimeseriesOp};
 
 use super::super::DispatchCtx;
 use super::document_identity::{identified_body, identity_column, stores_schemaless_bodies};
+use super::document_valid_time::{
+    KV_PUT, TIMESERIES_PUT, document_put_valid_time, refuse_put_bounds,
+};
 use super::{collection_type, declared_primary_key, require_doc_id};
 
 pub(crate) async fn build_point_get(
@@ -67,6 +70,7 @@ pub(crate) async fn build_point_put(
     let schemaless = stores_schemaless_bodies(coll_type.as_ref());
     match coll_type {
         Some(CollectionType::KeyValue(_)) => {
+            refuse_put_bounds(collection, KV_PUT, fields)?;
             let key = doc_id.into_bytes();
             let surrogate = super::helpers::assign_surrogate(ctx, collection, &key).await?;
             Ok(PhysicalPlan::Kv(KvOp::Put {
@@ -83,6 +87,7 @@ pub(crate) async fn build_point_put(
             }))
         }
         Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => {
+            refuse_put_bounds(collection, TIMESERIES_PUT, fields)?;
             let json_str = String::from_utf8_lossy(&value);
             let ilp_line = format!("{collection} value={json_str}\n");
             // The line's own surrogate keys its staged row, so a read later in
@@ -114,6 +119,7 @@ pub(crate) async fn build_point_put(
         }),
         Some(CollectionType::Document(_)) | None => {
             super::generated_gate::refuse_generated_body(ctx, collection, &value)?;
+            let valid_time = document_put_valid_time(ctx, collection, fields, &value)?;
             let value = if schemaless {
                 let column = identity_column(declared_primary_key(ctx, collection)?);
                 identified_body(&value, &doc_id, &column)?
@@ -134,6 +140,7 @@ pub(crate) async fn build_point_put(
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+                valid_time,
             }))
         }
     }

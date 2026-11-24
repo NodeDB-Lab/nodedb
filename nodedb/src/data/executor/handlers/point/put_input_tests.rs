@@ -26,6 +26,7 @@ fn a_put_of_raw_bytes_is_a_bad_request_and_writes_nothing() {
             rls_filters: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: &[],
+            valid_time: Default::default(),
         },
     );
     assert_eq!(response.status, Status::Error, "{response:?}");

@@ -190,6 +190,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -240,6 +241,7 @@ mod tests {
                 rls_filters: &[],
                 resolved_sum_targets: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         );
 
@@ -275,6 +277,7 @@ mod tests {
                 rls_filters: &[],
                 resolved_sum_targets: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         );
 

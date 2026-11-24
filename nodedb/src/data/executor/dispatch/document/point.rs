@@ -61,6 +61,7 @@ impl CoreLoop {
                 rls_filters,
                 rls_write_check,
                 resolved_sum_targets,
+                valid_time,
             } => self.execute_point_put(
                 task,
                 point::put::PointPutExec {
@@ -73,6 +74,7 @@ impl CoreLoop {
                     rls_filters,
                     rls_write_check,
                     resolved_sum_targets,
+                    valid_time: *valid_time,
                 },
             ),
 

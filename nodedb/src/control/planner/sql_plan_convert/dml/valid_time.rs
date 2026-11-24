@@ -62,11 +62,8 @@ pub(in crate::control::planner::sql_plan_convert) fn document_change(
 
 /// Refuse a write to the CRDT collection `collection` that `carries` a
 /// valid time. A CRDT document converges by last-writer-wins full replace
-/// and stores no valid interval.
-pub(in crate::control::planner::sql_plan_convert) fn refuse_crdt_valid_time(
-    collection: &str,
-    carries: bool,
-) -> crate::Result<()> {
+/// and stores no valid interval. A native put refuses with the same rule.
+pub(crate) fn refuse_crdt_valid_time(collection: &str, carries: bool) -> crate::Result<()> {
     if !carries {
         return Ok(());
     }

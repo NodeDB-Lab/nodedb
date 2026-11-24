@@ -89,6 +89,7 @@ impl CoreLoop {
         ctx: &StageCtx<'_>,
         value: &[u8],
         rls_write_check: &nodedb_types::RlsWriteCheck,
+        valid_time: ValidTimeChange,
     ) -> Response {
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document",
@@ -102,8 +103,8 @@ impl CoreLoop {
         if let Err(e) = self.stage_check_unique(ctx, value) {
             return self.response_error(ctx.task, e);
         }
-        // A PUT names no valid time: an overwritten row keeps its interval.
-        self.stage_encode_and_commit(ctx, value, rls_write_check, ValidTimeChange::default())
+        // The default change keeps an overwritten row's interval.
+        self.stage_encode_and_commit(ctx, value, rls_write_check, valid_time)
     }
 
     pub(in crate::data::executor) fn stage_point_delete(

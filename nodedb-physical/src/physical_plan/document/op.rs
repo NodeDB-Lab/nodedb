@@ -81,6 +81,10 @@ pub enum DocumentOp {
         /// bindings on the same join column.
         #[serde(default)]
         resolved_sum_targets: Vec<ResolvedSumTarget>,
+        /// The valid-time change the put makes to the stored version. The
+        /// default keeps the stored interval. A new row then stores all time.
+        #[serde(default)]
+        valid_time: ValidTimeChange,
     },
 
     /// Point insert: write one document, fail on duplicate primary key

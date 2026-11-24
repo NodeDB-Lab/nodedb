@@ -417,6 +417,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }
     }
 
@@ -656,6 +657,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         };
         let scope = stored_row_scope(&op, None).expect("a put names its stored row");
         let stored = serde_json::json!({"account_id": "acc-1", "amount": 25});

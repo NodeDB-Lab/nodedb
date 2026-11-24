@@ -36,6 +36,7 @@ fn single_core_cross_type_hash_join() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -157,6 +158,7 @@ fn single_core_left_join_with_nulls() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -261,6 +263,7 @@ fn single_core_self_join_respects_aliases_in_filter_and_projection() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -360,6 +363,7 @@ fn single_core_self_join_star_keeps_both_sides() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -459,6 +463,7 @@ fn schemaless_self_join_matches_on_canonicalized_object_fields() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }

@@ -313,6 +313,7 @@ fn foreign_put(id: u64) -> Request {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
     request.database_id = OTHER_DB;
@@ -339,6 +340,7 @@ fn fenced_put(id: u64) -> Request {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
     request.vshard_id = OTHER_VSHARD;
@@ -1479,6 +1481,7 @@ fn a_write_to_a_read_set_collection_waits_after_its_chunk_was_checked() {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
     ring.push(write, None);
     ring.push(request(READ_A, scan(LEDGER)), None);

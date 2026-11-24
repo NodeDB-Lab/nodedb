@@ -178,6 +178,7 @@ impl CoreLoop {
                 returning,
                 rls_filters,
                 rls_write_check,
+                valid_time,
                 ..
             } => {
                 let ctx = StageCtx::new(
@@ -192,7 +193,7 @@ impl CoreLoop {
                     &ctx,
                     StageReturning::of(returning, rls_filters),
                     StagedImage::After,
-                    |core, ctx| core.stage_point_put(ctx, value, rls_write_check),
+                    |core, ctx| core.stage_point_put(ctx, value, rls_write_check, *valid_time),
                 )
             }
             DocumentOp::PointDelete {

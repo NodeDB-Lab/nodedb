@@ -13,7 +13,7 @@ use crate::data::executor::enforcement::write_hook::{self, HookCtx, ImageBody, W
 use crate::data::executor::handlers::point::apply_put::PointPutParams;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::document::store::{RowIdentity, StorageKey};
-use nodedb_physical::physical_plan::{ResolvedSumTarget, ReturningSpec};
+use nodedb_physical::physical_plan::{ResolvedSumTarget, ReturningSpec, ValidTimeChange};
 use nodedb_types::Surrogate;
 
 /// Dispatch-side arguments for [`CoreLoop::execute_point_put`].
@@ -33,6 +33,9 @@ pub(in crate::data::executor) struct PointPutExec<'a> {
     /// Join-key VALUE → target row surrogate for every materialized-sum target
     /// this write may touch, resolved on the Control Plane at plan time.
     pub resolved_sum_targets: &'a [ResolvedSumTarget],
+    /// The change the put makes to the stored interval. The default keeps
+    /// it, and a new row then stores all time.
+    pub valid_time: ValidTimeChange,
 }
 
 impl CoreLoop {
@@ -51,6 +54,7 @@ impl CoreLoop {
             rls_filters,
             rls_write_check,
             resolved_sum_targets,
+            valid_time,
         } = params;
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document", collection, surrogate,
@@ -122,9 +126,7 @@ impl CoreLoop {
                     wal_lsn: task.wal_lsn(),
                     resolved_targets: resolved_sum_targets,
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
-                    // A `PointPut` names no valid time: a stored row keeps its
-                    // interval, a new row is valid for all time.
-                    valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
+                    valid_time,
                 },
             )
             .and_then(|prepared| {
@@ -450,6 +452,7 @@ mod tests {
                 rls_filters: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &targets,
+                valid_time: Default::default(),
             },
         )
         .status
@@ -516,6 +519,7 @@ mod tests {
                 rls_filters: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &[],
+                valid_time: Default::default(),
             },
         );
         assert_eq!(
@@ -563,6 +567,7 @@ mod tests {
                 rls_filters: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &targets,
+                valid_time: Default::default(),
             },
         );
         assert!(matches!(

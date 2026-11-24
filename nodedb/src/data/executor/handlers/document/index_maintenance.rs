@@ -379,6 +379,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         ))));
         assert_eq!(response.status, Status::Ok, "{response:?}");

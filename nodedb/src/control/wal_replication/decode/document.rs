@@ -43,11 +43,17 @@ pub(super) fn plan_targets(wire: &[ReplicatedSumTarget]) -> Vec<ResolvedSumTarge
         .collect()
 }
 
+/// A put's body and its valid-time change, bundled for the arity lint.
+pub(super) struct PutBody<'a> {
+    pub value: &'a [u8],
+    pub valid_time: ValidTimeChange,
+}
+
 pub(super) fn point_put(
     database_id: DatabaseId,
     collection: &str,
     document_id: &str,
-    value: &[u8],
+    body: PutBody<'_>,
     surrogate: u32,
     resolved_sum_targets: &[ReplicatedSumTarget],
     fields: PutFields<'_>,
@@ -56,7 +62,8 @@ pub(super) fn point_put(
     Ok(PhysicalPlan::Document(DocumentOp::PointPut {
         collection: QualifiedCollection::from_stored(database_id, collection.to_owned())?,
         document_id: document_id.to_owned(),
-        value: value.to_vec(),
+        value: body.value.to_vec(),
+        valid_time: body.valid_time,
         surrogate: nodedb_types::Surrogate::new(surrogate),
         pk_bytes,
         // Carried on the record — a replay re-executes for the originating request.
@@ -517,6 +524,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 rls_write_check: check.clone(),
                 resolved_sum_targets: Vec::new(),
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::PointInsert {
                 collection: collection.clone(),
@@ -849,6 +857,9 @@ mod tests {
             rls_filters: b"rls-predicate".to_vec(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: ValidTimeChange::replace_with(
+                ValidTimeBounds::new(100, 200).expect("non-empty"),
+            ),
         });
         let entry = to_replicated_entry(
             TenantId::new(1),
@@ -866,8 +877,17 @@ mod tests {
             PhysicalPlan::Document(DocumentOp::PointPut {
                 returning,
                 rls_filters,
+                valid_time,
                 ..
             }) => {
+                assert_eq!(
+                    valid_time,
+                    ValidTimeChange {
+                        from_ms: Some(100),
+                        until_ms: Some(200),
+                    },
+                    "every replica stores the put's interval"
+                );
                 assert_eq!(
                     returning,
                     Some(spec),
@@ -1077,6 +1097,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         let mut entry = to_replicated_entry(
             TenantId::new(1),

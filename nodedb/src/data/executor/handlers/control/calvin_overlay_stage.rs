@@ -94,6 +94,7 @@ impl CoreLoop {
                 value,
                 surrogate,
                 rls_write_check,
+                valid_time,
                 ..
             }) => {
                 let ctx = StageCtx::new(
@@ -104,7 +105,7 @@ impl CoreLoop {
                     RowIdentity::from_user_key(document_id.as_str()),
                     *surrogate,
                 );
-                let resp = self.stage_point_put(&ctx, value, rls_write_check);
+                let resp = self.stage_point_put(&ctx, value, rls_write_check, *valid_time);
                 Self::stage_result(&resp)
             }
             PhysicalPlan::Document(DocumentOp::PointDelete {

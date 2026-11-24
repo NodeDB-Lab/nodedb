@@ -258,6 +258,10 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: nodedb_physical::physical_plan::ValidTimeChange {
+                    from_ms: Some(100),
+                    until_ms: None,
+                },
             },
         );
         let original_key = entry.idempotency_key;
@@ -281,6 +285,7 @@ mod tests {
                 returning,
                 rls_filters,
                 rls_write_check,
+                valid_time,
             } => {
                 assert_eq!(collection, "users");
                 assert_eq!(document_id, "u1");
@@ -293,6 +298,8 @@ mod tests {
                     rls_write_check,
                     nodedb_types::RlsWriteCheck::NoPolicyApplies
                 );
+                assert_eq!(valid_time.from_ms, Some(100));
+                assert_eq!(valid_time.until_ms, None);
             }
             other => panic!("expected PointPut, got {other:?}"),
         }
@@ -374,6 +381,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
 
         let entry = to_replicated_entry(tenant, database, vshard, &plan)

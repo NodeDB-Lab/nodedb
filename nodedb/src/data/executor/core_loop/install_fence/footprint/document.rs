@@ -87,6 +87,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: targets,
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }
     }
 

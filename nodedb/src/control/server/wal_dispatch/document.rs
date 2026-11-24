@@ -148,6 +148,9 @@ pub(super) fn wal_append_document_op(
             rls_write_check: _,
             // Plan-time materialized-sum resolution is not part of the applied record.
             resolved_sum_targets: _,
+            // The stamped image the apply journals carries the interval.
+            // Replay skips this unstamped forward record.
+            valid_time: _,
         } => {
             // A versioned row's stamp is decided at apply, so its write set
             // carries the stamped image and cancels this record.
@@ -326,6 +329,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
 
         let outcome = super::super::wal_append_if_write(

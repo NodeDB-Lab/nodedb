@@ -301,6 +301,12 @@ impl<'a> zerompk::FromMessagePack<'a> for TextFields {
                 FID_ALLOWED_IDS => {
                     out.allowed_ids = Some(Vec::<String>::read(reader)?);
                 }
+                FID_VALID_FROM_MS => {
+                    out.valid_from_ms = Some(reader.read_i64()?);
+                }
+                FID_VALID_UNTIL_MS => {
+                    out.valid_until_ms = Some(reader.read_i64()?);
+                }
                 // A field ID the encoder never writes is a malformed frame.
                 unknown => {
                     return Err(zerompk::Error::UnknownKey(format!(
@@ -584,6 +590,19 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(empty.allowed_ids, Some(Vec::new()));
+    }
+
+    #[test]
+    fn valid_bounds_roundtrip_each_alone_and_together() {
+        for (from, until) in [(Some(-5), Some(200)), (Some(100), None), (None, Some(7))] {
+            let decoded = roundtrip(&TextFields {
+                valid_from_ms: from,
+                valid_until_ms: until,
+                ..Default::default()
+            });
+            assert_eq!(decoded.valid_from_ms, from);
+            assert_eq!(decoded.valid_until_ms, until);
+        }
     }
 
     #[test]

@@ -107,6 +107,9 @@ pub(crate) async fn resolve_and_emit_update_from_join_ops(
                 // the stored row, so a join-column rewrite debits the target
                 // the row leaves as well as crediting the one it joins.
                 resolved_sum_targets: Vec::new(),
+                // The planner refuses an `UPDATE ... FROM` that names a
+                // valid-time column, so an updated row keeps its interval.
+                valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
             }),
             post_set_op: PostSetOp::None,
             txn_id: task.txn_id,

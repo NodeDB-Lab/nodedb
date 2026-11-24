@@ -113,6 +113,7 @@ fn put(ctx: &mut TestCtx, collection: &str, doc_id: &str, value: Vec<u8>, surrog
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
     assert_eq!(resp.status, Status::Ok, "PointPut {doc_id}");

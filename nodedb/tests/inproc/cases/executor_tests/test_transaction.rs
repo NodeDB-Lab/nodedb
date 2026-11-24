@@ -37,6 +37,7 @@ fn a_transaction_commits_atomically() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::PointPut {
                 collection: nodedb_types::QualifiedCollection::new(
@@ -51,6 +52,7 @@ fn a_transaction_commits_atomically() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         ],
         10,
@@ -121,6 +123,7 @@ fn a_transaction_batch_is_refused_on_an_origin_core() {
                     rls_filters: Vec::new(),
                     resolved_sum_targets: Vec::new(),
                     rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                    valid_time: Default::default(),
                 })],
             }),
         ),
@@ -159,6 +162,7 @@ fn a_refused_transaction_commits_nothing() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -180,6 +184,7 @@ fn a_refused_transaction_commits_nothing() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })]),
         20,
     );

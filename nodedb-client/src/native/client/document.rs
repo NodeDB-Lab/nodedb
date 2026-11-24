@@ -2,6 +2,7 @@
 
 //! Document operation implementations for `NativeClient`.
 
+use nodedb_types::columnar::schema::{TS_VALID_FROM, TS_VALID_UNTIL};
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::protocol::{NativeResponse, OpCode, TextFields};
@@ -41,7 +42,49 @@ impl NativeClient {
         collection: &str,
         doc: Document,
     ) -> NodeDbResult<()> {
-        let data = native_document_body(&doc)?;
+        self.send_point_put(collection, &doc, None, None).await
+    }
+
+    /// Replace the document's whole field set, valid over
+    /// `[valid_from_ms, valid_until_ms)`.
+    ///
+    /// The bounds travel as typed `PointPut` fields, and the server applies
+    /// the INSERT valid-time rule to them. Neither bound makes this
+    /// `document_put`. A document that names `_ts_valid_from` or
+    /// `_ts_valid_until` as a field is refused.
+    pub(super) async fn document_put_with_valid_time_impl(
+        &self,
+        collection: &str,
+        doc: Document,
+        valid_from_ms: Option<i64>,
+        valid_until_ms: Option<i64>,
+    ) -> NodeDbResult<()> {
+        if valid_from_ms.is_none() && valid_until_ms.is_none() {
+            return self.document_put_impl(collection, doc).await;
+        }
+        if let Some(column) = [TS_VALID_FROM, TS_VALID_UNTIL]
+            .into_iter()
+            .find(|column| doc.fields.contains_key(*column))
+        {
+            return Err(NodeDbError::bad_request(format!(
+                "document_put_with_valid_time '{collection}'/'{}': field '{column}' \
+                 is a valid-time column. Pass the bound as an argument and remove the field.",
+                doc.id
+            )));
+        }
+        self.send_point_put(collection, &doc, valid_from_ms, valid_until_ms)
+            .await
+    }
+
+    /// Send one `PointPut` of `doc` with the given valid bounds.
+    async fn send_point_put(
+        &self,
+        collection: &str,
+        doc: &Document,
+        valid_from_ms: Option<i64>,
+        valid_until_ms: Option<i64>,
+    ) -> NodeDbResult<()> {
+        let data = native_document_body(doc)?;
         let mut conn = self.pool.acquire().await?;
         let resp = conn
             .send(
@@ -50,6 +93,8 @@ impl NativeClient {
                     collection: Some(collection.to_string()),
                     document_id: Some(doc.id.clone()),
                     data: Some(data),
+                    valid_from_ms,
+                    valid_until_ms,
                     ..Default::default()
                 },
             )

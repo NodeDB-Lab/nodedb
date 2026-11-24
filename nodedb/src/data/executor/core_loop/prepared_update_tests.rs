@@ -100,6 +100,7 @@ fn configure_and_seed(core: &mut CoreLoop) {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: targets(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
             id,
         );

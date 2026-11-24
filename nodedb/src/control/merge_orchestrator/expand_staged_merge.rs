@@ -267,6 +267,9 @@ async fn emit_arms(
                     rls_filters: rls_filters.clone(),
                     rls_write_check: rls_write_check.clone(),
                     resolved_sum_targets: Vec::new(),
+                    // The planner refuses a MERGE that names a valid-time
+                    // column, so an updated row keeps its interval.
+                    valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
                 }),
             ),
         ));

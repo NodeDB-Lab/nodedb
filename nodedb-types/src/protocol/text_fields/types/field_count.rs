@@ -285,6 +285,12 @@ impl TextFields {
         if self.allowed_ids.is_some() {
             n += 1;
         }
+        if self.valid_from_ms.is_some() {
+            n += 1;
+        }
+        if self.valid_until_ms.is_some() {
+            n += 1;
+        }
         n
     }
 }

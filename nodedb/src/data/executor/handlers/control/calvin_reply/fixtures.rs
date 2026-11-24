@@ -193,6 +193,7 @@ pub(super) fn doc_put(id: &str, surrogate: u32, a: &str) -> PhysicalPlan {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 

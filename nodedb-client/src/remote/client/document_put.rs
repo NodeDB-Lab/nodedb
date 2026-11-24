@@ -123,7 +123,7 @@ impl NodeDbRemote {
             if doc.fields.contains_key(column) {
                 return Err(NodeDbError::bad_request(format!(
                     "document_put_with_valid_time '{collection}'/'{}': field '{column}' \
-                     is a valid-time column; pass the bound as an argument and remove the field",
+                     is a valid-time column. Pass the bound as an argument and remove the field.",
                     doc.id
                 )));
             }

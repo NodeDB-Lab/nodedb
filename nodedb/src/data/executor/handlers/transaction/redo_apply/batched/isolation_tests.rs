@@ -105,6 +105,7 @@ pub(super) fn point_put(name: &str, targets: Vec<ResolvedSumTarget>) -> Physical
         rls_filters: Vec::new(),
         resolved_sum_targets: targets,
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 

@@ -205,6 +205,7 @@ mod tests {
             returning: None,
             rls_filters: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         };
         assert_eq!(put.system_ordinal_span(), Some(1));
         let barrier = ReplicatedWrite::CutBarrier {

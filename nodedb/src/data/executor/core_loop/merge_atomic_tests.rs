@@ -71,6 +71,7 @@ fn seed(
             rls_filters: Vec::new(),
             resolved_sum_targets: sum_targets,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         },
         u64::from(id),
     );

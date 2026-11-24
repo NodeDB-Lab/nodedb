@@ -86,6 +86,7 @@ fn put(surrogate: u32, value: serde_json::Value, check: RlsWriteCheck) -> Docume
         rls_filters: Vec::new(),
         rls_write_check: check,
         resolved_sum_targets: Vec::new(),
+        valid_time: Default::default(),
     }
 }
 
@@ -484,6 +485,7 @@ fn single_source_overwrite_allows_final_unique_handover_between_sum_targets() {
                     rls_filters: Vec::new(),
                     rls_write_check: RlsWriteCheck::NoPolicyApplies,
                     resolved_sum_targets: Vec::new(),
+                    valid_time: Default::default(),
                 },
             );
             assert_eq!(response.status, Status::Ok, "{response:?}");

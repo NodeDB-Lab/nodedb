@@ -132,6 +132,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         assert!(
             to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
@@ -259,6 +260,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         assert!(
             to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &point_put)
