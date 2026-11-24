@@ -36,7 +36,7 @@ pub struct GraphEdgeSpec {
     pub label: String,
     pub properties: GraphProperties,
     /// `VALID_TIME <from>`: start of the edge's valid time, ms since
-    /// epoch. `None` takes the write's wall time.
+    /// epoch. `None` makes the edge valid from `i64::MIN`.
     pub valid_from_ms: Option<i64>,
     /// `UNTIL <until>`: exclusive end of the edge's valid time. `None`
     /// leaves it open.

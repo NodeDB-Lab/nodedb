@@ -868,6 +868,32 @@ mod tests {
         assert!(error.contains("VALID_TIME"), "{error}");
     }
 
+    /// The edge clause takes the value forms of a `_ts_valid_from` column.
+    /// These are BIGINT ms, a TIMESTAMP literal and an ISO-8601 string. A
+    /// word such as `NOW` is no time and is refused.
+    #[test]
+    fn insert_edge_valid_time_takes_the_shared_value_forms() {
+        match parsed(
+            "GRAPH INSERT EDGE IN 'e' FROM 'a' TO 'b' TYPE 'l' \
+             VALID_TIME -5 UNTIL TIMESTAMP '2024-01-01T00:00:00Z'",
+        ) {
+            NodedbStatement::Graph(GraphStmt::GraphInsertEdge { edges, .. }) => {
+                assert_eq!(edges[0].valid_from_ms, Some(-5));
+                assert_eq!(edges[0].valid_until_ms, Some(1_704_067_200_000));
+            }
+            other => panic!("expected GraphInsertEdge, got {other:?}"),
+        }
+        for value in ["NOW", "1.5", "NULL"] {
+            let error = parse_error(&format!(
+                "GRAPH INSERT EDGE IN 'e' FROM 'a' TO 'b' TYPE 'l' VALID_TIME {value}"
+            ));
+            assert!(
+                error.contains("VALID_TIME takes a time") && error.contains("on 'e'"),
+                "{value}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn insert_edge_takes_several_edges_in_one_statement() {
         match parsed(

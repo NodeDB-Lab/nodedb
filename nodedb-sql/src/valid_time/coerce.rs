@@ -11,24 +11,41 @@ use crate::types_expr::SqlValue;
 
 /// The millisecond `value` names, written to `column` of `collection`.
 ///
+/// [`time_ms`] holds the coercion rule. A refusal names the column.
+pub(crate) fn value_to_ms(collection: &str, column: ValidColumn, value: &SqlValue) -> Result<i64> {
+    time_ms(value).map_err(|fault| match fault {
+        TimeFault::NotATime(found) => not_a_time(collection, column, found),
+        TimeFault::BadString(text) => ValidTimeWriteError::BadTimeString {
+            collection: collection.to_string(),
+            column: column.name().to_string(),
+            text: text.to_string(),
+        }
+        .into(),
+    })
+}
+
+/// Why a value names no millisecond.
+pub(crate) enum TimeFault<'v> {
+    /// The value is of a kind that is not a time. The text names the kind.
+    NotATime(&'static str),
+    /// The value is a string that spells no ISO-8601 instant.
+    BadString(&'v str),
+}
+
+/// The millisecond `value` names. Every valid-time write coerces its
+/// bounds through this one rule.
+///
 /// A BIGINT is already milliseconds. A TIMESTAMP or TIMESTAMPTZ literal and
 /// an ISO-8601 string convert to the millisecond they name. Every other kind
 /// is refused, NULL included.
-pub(crate) fn value_to_ms(collection: &str, column: ValidColumn, value: &SqlValue) -> Result<i64> {
+pub(crate) fn time_ms(value: &SqlValue) -> std::result::Result<i64, TimeFault<'_>> {
     let found = match value {
         SqlValue::Int(ms) => return Ok(*ms),
         SqlValue::Timestamp(at) | SqlValue::Timestamptz(at) => return Ok(at.unix_millis()),
         SqlValue::String(text) => {
             return NdbDateTime::parse(text)
                 .map(|at| at.unix_millis())
-                .ok_or_else(|| {
-                    ValidTimeWriteError::BadTimeString {
-                        collection: collection.to_string(),
-                        column: column.name().to_string(),
-                        text: text.clone(),
-                    }
-                    .into()
-                });
+                .ok_or(TimeFault::BadString(text));
         }
         SqlValue::Null => "NULL",
         SqlValue::Float(_) => "a float",
@@ -41,7 +58,7 @@ pub(crate) fn value_to_ms(collection: &str, column: ValidColumn, value: &SqlValu
         SqlValue::Geometry(_) => "a geometry",
         SqlValue::Duration(_) => "a duration",
     };
-    Err(not_a_time(collection, column, found))
+    Err(TimeFault::NotATime(found))
 }
 
 /// The refusal of a value of kind `found` written to `column`.

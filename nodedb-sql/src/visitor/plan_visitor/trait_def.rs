@@ -16,10 +16,10 @@ use super::args::{
     VectorSearchVisitArgs,
 };
 use crate::temporal::TemporalScope;
-use crate::types::SqlPlan;
 use crate::types::filter::Filter;
 use crate::types::plan::KvInsertIntent;
 use crate::types::query::EngineType;
+use crate::types::{SqlPlan, ValidInterval};
 use crate::types_array::{ArrayBinaryOpAst, ArrayCoordLiteral, ArrayInsertRow};
 use crate::types_expr::{SqlExpr, SqlValue};
 
@@ -243,11 +243,13 @@ pub trait PlanVisitor {
     /// Handle [`SqlPlan::AlterArray`].
     fn alter_array(&mut self, args: AlterArrayVisitArgs<'_>) -> Result<Self::Output, Self::Error>;
 
-    /// Handle [`SqlPlan::InsertArray`].
+    /// Handle [`SqlPlan::InsertArray`]. `valid_time` is the interval every
+    /// cell takes. `None` gives each cell all valid time.
     fn insert_array(
         &mut self,
         name: &str,
         rows: &[ArrayInsertRow],
+        valid_time: Option<ValidInterval>,
     ) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::DeleteArray`].

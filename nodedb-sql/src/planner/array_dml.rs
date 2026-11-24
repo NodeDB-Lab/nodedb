@@ -33,6 +33,7 @@ pub fn plan_insert_array(ast: &InsertArrayAst, catalog: &dyn SqlCatalog) -> Resu
     Ok(vec![SqlPlan::InsertArray(InsertArrayPlan {
         name: ast.name.clone(),
         rows: ast.rows.clone(),
+        valid_time: ast.valid_time,
     })])
 }
 
@@ -206,6 +207,7 @@ mod tests {
         let ast = InsertArrayAst {
             name: "g".into(),
             rows: vec![],
+            valid_time: None,
         };
         assert!(plan_insert_array(&ast, &cat).is_err());
     }
@@ -221,6 +223,7 @@ mod tests {
                 coords: vec![ArrayCoordLiteral::Int64(1)],
                 attrs: vec![ArrayAttrLiteral::Float64(1.0)],
             }],
+            valid_time: None,
         };
         assert!(plan_insert_array(&ast, &cat).is_err());
     }
@@ -236,10 +239,20 @@ mod tests {
                 coords: vec![ArrayCoordLiteral::Int64(1), ArrayCoordLiteral::Int64(100)],
                 attrs: vec![ArrayAttrLiteral::Float64(99.5)],
             }],
+            valid_time: Some(crate::types::ValidInterval {
+                from_ms: 10,
+                until_ms: Some(20),
+            }),
         };
         let plans = plan_insert_array(&ast, &cat).unwrap();
         assert_eq!(plans.len(), 1);
-        assert!(matches!(plans[0], SqlPlan::InsertArray { .. }));
+        assert!(
+            matches!(
+                &plans[0],
+                SqlPlan::InsertArray(InsertArrayPlan { valid_time, .. }) if *valid_time == ast.valid_time
+            ),
+            "the plan carries the statement's interval"
+        );
     }
 
     #[test]

@@ -203,15 +203,18 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
 fn valid_time_write_sqlstate(fault: &nodedb_sql::valid_time::ValidTimeWriteError) -> &'static str {
     use nodedb_sql::valid_time::ValidTimeWriteError as Fault;
     match fault {
-        Fault::NotATime { .. } => sqlstate::DATATYPE_MISMATCH,
-        Fault::BadTimeString { .. } => sqlstate::INVALID_DATETIME_FORMAT,
-        Fault::EmptyInterval { .. } => sqlstate::DATA_EXCEPTION,
+        Fault::NotATime { .. } | Fault::ClauseNotATime { .. } => sqlstate::DATATYPE_MISMATCH,
+        Fault::BadTimeString { .. } | Fault::ClauseBadTimeString { .. } => {
+            sqlstate::INVALID_DATETIME_FORMAT
+        }
+        Fault::EmptyInterval { .. } | Fault::ClauseEmptyInterval { .. } => sqlstate::DATA_EXCEPTION,
         Fault::UnsupportedTarget { .. } | Fault::TemporalClause { .. } => {
             sqlstate::FEATURE_NOT_SUPPORTED
         }
         Fault::SystemColumn { .. }
         | Fault::NotBitemporal { .. }
         | Fault::UntilWithoutFrom { .. }
+        | Fault::ClauseUntilWithoutFrom { .. }
         | Fault::IntervalCountMismatch { .. } => sqlstate::SYNTAX_ERROR,
     }
 }

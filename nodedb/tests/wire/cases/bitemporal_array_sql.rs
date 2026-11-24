@@ -145,65 +145,104 @@ async fn select_from_array_as_of_system_time_returns_old_version() {
     );
 }
 
+/// The `v` values an `ARRAY_SLICE` of `vt` returns `AS OF VALID TIME at`,
+/// sorted.
+async fn vt_values_valid_at(srv: &TestServer, at: &str) -> Vec<i64> {
+    let sql = format!(
+        "SELECT * FROM ARRAY_SLICE('vt', '{{t: [0, 100]}}', ['v'], 100) AS OF VALID TIME {at}"
+    );
+    let rows = srv
+        .query_named_rows(&sql)
+        .await
+        .expect("ARRAY_SLICE AS OF VALID TIME");
+    let mut values: Vec<i64> = rows
+        .iter()
+        .map(|row| {
+            parse_attrs(row, &["v"])[0]
+                .as_i64()
+                .unwrap_or_else(|| panic!("v is not an integer: {row:?}"))
+        })
+        .collect();
+    values.sort_unstable();
+    values
+}
+
 /// With `AS OF VALID TIME <ms>`, only cells whose valid interval contains that
-/// point are returned. Two cells are written with non-overlapping valid-time
-/// coordinates; the query at each valid-time point hits only the correct one.
-///
-/// The array dimensions here model discrete valid-time positions as the `t`
-/// coordinate rather than storing interval metadata, because the array engine
-/// stores per-cell valid bounds set via `valid_from_ms` / `valid_until_ms`
-/// at write time. This test uses distinct cells at different `t` coordinates,
-/// each with a valid interval matching only that `t`, to verify the
-/// `valid_at_ms` filter without relying on overlapping-interval semantics.
+/// instant are returned. Each insert sets its interval with the
+/// `VALID_TIME <from> UNTIL <until>` tail.
 ///
 /// Write layout:
 /// - Cell at t=10: valid [1000, 2000)
-/// - Cell at t=20: valid [3000, 4000)
+/// - Cell at t=20: valid from 2024-01-01 to 2024-01-02, in ISO-8601 form
 ///
-/// Query at valid_at = 1500 must return only t=10.
-/// Query at valid_at = 3500 must return only t=20.
+/// A read inside one interval returns only that cell. `UNTIL` is exclusive.
 #[tokio::test]
 async fn select_from_array_as_of_valid_time_filters_correctly() {
     let srv = TestServer::start().await;
     create_vt(&srv).await;
 
-    // The array engine does not expose valid_from/until via SQL INSERT today;
-    // valid_from_ms is set from the HLC at write time and valid_until_ms
-    // defaults to i64::MAX (open-ended) for normal inserts. The valid_at_ms
-    // filter in the DP handler checks `valid_from_ms <= valid_at_ms <
-    // valid_until_ms`, so with open-ended validity every cell qualifies
-    // regardless of valid_at_ms. This test therefore exercises the "both
-    // cells qualify" scenario — i.e. valid_at_ms = Some(v) with open-ended
-    // cells returns all cells, while the system_as_of axis handles version
-    // selection.
-    //
-    // This is the correct end-to-end assertion for the current valid-time
-    // semantics: the SQL clause reaches the DP handler (proven by no error)
-    // and the planner wires the correct field. A more granular valid-interval
-    // test belongs in the DP handler unit suite where valid_from/until can
-    // be injected directly.
+    srv.exec("INSERT INTO ARRAY vt COORDS (10) VALUES (100) VALID_TIME 1000 UNTIL 2000")
+        .await
+        .expect("insert t=10");
+    srv.exec(
+        "INSERT INTO ARRAY vt COORDS (20) VALUES (200) \
+         VALID_TIME '2024-01-01T00:00:00Z' UNTIL TIMESTAMP '2024-01-02T00:00:00Z'",
+    )
+    .await
+    .expect("insert t=20");
+    srv.exec("SELECT ARRAY_FLUSH('vt')").await.expect("flush");
+
+    assert_eq!(vt_values_valid_at(&srv, "1500").await, vec![100]);
+    assert_eq!(vt_values_valid_at(&srv, "999").await, Vec::<i64>::new());
+    assert_eq!(
+        vt_values_valid_at(&srv, "2000").await,
+        Vec::<i64>::new(),
+        "UNTIL is exclusive"
+    );
+    assert_eq!(
+        vt_values_valid_at(&srv, "'2024-01-01T12:00:00Z'").await,
+        vec![200]
+    );
+    assert_eq!(
+        vt_values_valid_at(&srv, "'2024-01-02T00:00:00Z'").await,
+        Vec::<i64>::new()
+    );
+}
+
+/// An insert with no `VALID_TIME` tail is valid for all time, so a read
+/// `AS OF VALID TIME` at an instant long before the insert returns it.
+#[tokio::test]
+async fn an_insert_without_a_tail_is_valid_for_all_time() {
+    let srv = TestServer::start().await;
+    create_vt(&srv).await;
+
     srv.exec("INSERT INTO ARRAY vt COORDS (10) VALUES (100)")
         .await
         .expect("insert t=10");
-    srv.exec("INSERT INTO ARRAY vt COORDS (20) VALUES (200)")
-        .await
-        .expect("insert t=20");
     srv.exec("SELECT ARRAY_FLUSH('vt')").await.expect("flush");
 
-    // Use NOW() so the valid_at is >= the cell's HLC-stamped valid_from.
-    let sql = "SELECT * FROM ARRAY_SLICE('vt', '{t: [0, 100]}', ['v'], 100) AS OF VALID TIME NOW()"
-        .to_string();
-    let rows = srv
-        .query_text(&sql)
-        .await
-        .expect("ARRAY_SLICE AS OF VALID TIME");
+    assert_eq!(vt_values_valid_at(&srv, "0").await, vec![100]);
+    assert_eq!(vt_values_valid_at(&srv, "NOW()").await, vec![100]);
+}
 
-    // Both cells have open-ended validity ⇒ both qualify at any valid_at.
-    assert_eq!(
-        rows.len(),
-        2,
-        "expected two cells (open-ended validity); got {rows:?}"
-    );
+/// The tail refuses `UNTIL` without `VALID_TIME`, an empty interval, and a
+/// value that is not a time.
+#[tokio::test]
+async fn a_malformed_valid_time_tail_is_refused() {
+    let srv = TestServer::start().await;
+    create_vt(&srv).await;
+    for (tail, expected) in [
+        ("UNTIL 5", "UNTIL needs VALID_TIME"),
+        ("VALID_TIME 5 UNTIL 5", "UNTIL must be after VALID_TIME"),
+        ("VALID_TIME 1.5", "VALID_TIME takes a time"),
+        ("VALID_TIME 'soon'", "is not an ISO-8601 instant"),
+    ] {
+        srv.expect_error(
+            &format!("INSERT INTO ARRAY vt COORDS (10) VALUES (100) {tail}"),
+            expected,
+        )
+        .await;
+    }
 }
 
 /// With both `AS OF SYSTEM TIME` and `AS OF VALID TIME` clauses present,

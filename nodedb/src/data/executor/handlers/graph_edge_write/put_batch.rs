@@ -95,12 +95,8 @@ impl CoreLoop {
                 Err(e) => return self.refuse_edge_batch(task, landed, e.into()),
             };
             let ord = stamp.system_from;
-            let valid_from_ms = edge
-                .valid_from_ms
-                .unwrap_or_else(|| match self.epoch_system_ms {
-                    Some(ms) => ms,
-                    None => nodedb_types::ordinal_to_ms(ord),
-                });
+            // An edge that names no `VALID_TIME` is valid for all time.
+            let valid_from_ms = edge.valid_from_ms.unwrap_or(i64::MIN);
             let valid_until_ms = edge.valid_until_ms.unwrap_or(i64::MAX);
             if valid_until_ms <= valid_from_ms {
                 let code = crate::Error::BadRequest {

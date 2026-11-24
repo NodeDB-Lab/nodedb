@@ -101,14 +101,9 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
         let ord = stamp.system_from;
-        // A `VALID_TIME` the write names wins. Otherwise, under a Calvin
-        // batch, `epoch_system_ms` is the deterministic epoch timestamp.
-        // Outside Calvin it is None and the valid time is the ordinal's wall
-        // time.
-        let valid_from_ms = valid_from_ms.unwrap_or_else(|| match self.epoch_system_ms {
-            Some(ms) => ms,
-            None => nodedb_types::ordinal_to_ms(ord),
-        });
+        // A `VALID_TIME` the write names wins. An edge that names none is
+        // valid for all time, `[i64::MIN, i64::MAX)`, on every replica alike.
+        let valid_from_ms = valid_from_ms.unwrap_or(i64::MIN);
         let valid_until_ms = valid_until_ms.unwrap_or(i64::MAX);
         if valid_until_ms <= valid_from_ms {
             return self.response_error(

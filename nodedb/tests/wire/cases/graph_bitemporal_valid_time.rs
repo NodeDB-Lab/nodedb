@@ -111,6 +111,52 @@ async fn valid_time_interval_filters_as_of_valid_time_reads() {
     );
 }
 
+/// An edge inserted with no `VALID_TIME` clause is valid for all time, so a
+/// read `AS OF VALID TIME` long before the insert sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edge_without_a_clause_is_valid_for_all_time() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE COLLECTION vt_default")
+        .await
+        .expect("create");
+    server
+        .exec("GRAPH INSERT EDGE IN 'vt_default' FROM 'alice' TO 'bob' TYPE 'knows'")
+        .await
+        .expect("insert edge with no valid time");
+    server
+        .exec(
+            "GRAPH INSERT EDGE IN 'vt_default' FROM 'alice' TO 'carol' TYPE 'knows' \
+             VALID_TIME 1000",
+        )
+        .await
+        .expect("insert edge valid from 1000");
+
+    let at_zero = server
+        .query_text("GRAPH NEIGHBORS IN 'vt_default' OF 'alice' AS OF VALID TIME 0")
+        .await
+        .expect("neighbors valid at 0")
+        .join("");
+    assert!(has(&at_zero, "bob") && !has(&at_zero, "carol"), "{at_zero}");
+
+    let traverse = server
+        .query_text("GRAPH TRAVERSE FROM 'alice' IN 'vt_default' DEPTH 1 AS OF VALID TIME 0")
+        .await
+        .expect("traverse valid at 0")
+        .join("");
+    assert!(
+        has(&traverse, "bob") && !has(&traverse, "carol"),
+        "{traverse}"
+    );
+
+    let later = server
+        .query_text("GRAPH NEIGHBORS IN 'vt_default' OF 'alice' AS OF VALID TIME 1000")
+        .await
+        .expect("neighbors valid at 1000")
+        .join("");
+    assert!(has(&later, "bob") && has(&later, "carol"), "{later}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn as_of_on_a_graph_write_is_a_parse_error() {
     let server = TestServer::start().await;
@@ -146,6 +192,12 @@ async fn as_of_on_a_graph_write_is_a_parse_error() {
         .expect_error(
             "GRAPH INSERT EDGE IN 'vt_writes' FROM 'a' TO 'b' TYPE 'l' UNTIL 10",
             "UNTIL needs VALID_TIME",
+        )
+        .await;
+    server
+        .expect_error(
+            "GRAPH INSERT EDGE IN 'vt_writes' FROM 'a' TO 'b' TYPE 'l' VALID_TIME NOW()",
+            "VALID_TIME takes a time",
         )
         .await;
 }

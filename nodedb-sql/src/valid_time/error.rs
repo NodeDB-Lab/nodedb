@@ -96,4 +96,52 @@ pub enum ValidTimeWriteError {
         statement: &'static str,
         target: String,
     },
+
+    /// A statement names `UNTIL` with no `VALID_TIME`.
+    #[error(
+        "{statement} on '{target}': UNTIL needs VALID_TIME <from>; write \
+         VALID_TIME <from> UNTIL <until>"
+    )]
+    ClauseUntilWithoutFrom {
+        statement: &'static str,
+        target: String,
+    },
+
+    /// A `VALID_TIME ... UNTIL ...` clause leaves no instant inside the
+    /// interval.
+    #[error(
+        "{statement} on '{target}': VALID_TIME {from_ms} UNTIL {until_ms} is empty; UNTIL \
+         must be after VALID_TIME"
+    )]
+    ClauseEmptyInterval {
+        statement: &'static str,
+        target: String,
+        from_ms: i64,
+        until_ms: i64,
+    },
+
+    /// A `VALID_TIME` or `UNTIL` clause is given a value that is not a time.
+    #[error(
+        "{statement} on '{target}': {clause} takes a time, got {found}; write BIGINT \
+         milliseconds since the Unix epoch, a TIMESTAMP literal or an ISO-8601 string"
+    )]
+    ClauseNotATime {
+        statement: &'static str,
+        target: String,
+        clause: &'static str,
+        found: String,
+    },
+
+    /// A `VALID_TIME` or `UNTIL` clause is given a string that spells no
+    /// ISO-8601 instant.
+    #[error(
+        "{statement} on '{target}': {clause} takes a time, and '{text}' is not an \
+         ISO-8601 instant; write it like '2024-01-15T00:00:00Z' or as BIGINT milliseconds"
+    )]
+    ClauseBadTimeString {
+        statement: &'static str,
+        target: String,
+        clause: &'static str,
+        text: String,
+    },
 }

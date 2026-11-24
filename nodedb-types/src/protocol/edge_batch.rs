@@ -53,8 +53,8 @@ pub struct EdgeWrite {
 }
 
 impl EdgeWrite {
-    /// An edge `src -> dst` labelled `label`, with no properties and the
-    /// write's own valid time.
+    /// An edge `src -> dst` labelled `label`, with no properties, valid for
+    /// all time.
     pub fn new(src: NodeId, dst: NodeId, label: impl Into<String>) -> Self {
         Self {
             src,

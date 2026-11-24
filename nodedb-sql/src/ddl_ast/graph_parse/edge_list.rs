@@ -14,6 +14,7 @@ use super::{
     tokenizer::Tok,
 };
 use crate::error::SqlError;
+use crate::valid_time::{ClauseBound, ValidTimeClause};
 
 const INSERT: &str = "GRAPH INSERT EDGE";
 const DELETE: &str = "GRAPH DELETE EDGE";
@@ -24,23 +25,30 @@ const DELETE: &str = "GRAPH DELETE EDGE";
 pub(super) fn parse_insert_edge(toks: &[Tok<'_>]) -> Result<NodedbStatement, SqlError> {
     let mut c = Cursor::new(toks, INSERT, 3);
     let mut collection = None;
-    let mut edges = Vec::new();
+    let mut drafts = Vec::new();
     let mut draft = EdgeDraft::default();
     while let Some(clause) = c.next_clause()? {
         match clause.as_str() {
             "IN" => set_once(&mut collection, c.value("IN")?, "IN", INSERT)?,
             "FROM" | "TO" | "TYPE" | "PROPERTIES" | "VALID_TIME" | "UNTIL" => {
                 if draft.has(&clause) {
-                    edges.push(std::mem::take(&mut draft).finish()?);
+                    drafts.push(std::mem::take(&mut draft));
                 }
                 draft.read(&clause, &mut c)?;
             }
             _ => return Err(c.unknown_clause()),
         }
     }
-    edges.push(draft.finish()?);
+    drafts.push(draft);
+    let collection = collection.ok_or_else(|| missing_clause(INSERT, "IN <collection>"))?;
+    // A valid-time refusal names the collection, so each edge finishes
+    // once the whole statement is read.
+    let edges = drafts
+        .into_iter()
+        .map(|draft| draft.finish(&collection))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(NodedbStatement::Graph(GraphStmt::GraphInsertEdge {
-        collection: collection.ok_or_else(|| missing_clause(INSERT, "IN <collection>"))?,
+        collection,
         edges,
     }))
 }
@@ -78,40 +86,44 @@ struct EdgeDraft {
     dst: Option<String>,
     label: Option<String>,
     properties: Option<GraphProperties>,
-    valid_from_ms: Option<i64>,
-    valid_until_ms: Option<i64>,
+    valid_time: ValidTimeClause,
 }
 
 impl EdgeDraft {
     /// Whether the edge already has the clause `keyword`.
     fn has(&self, keyword: &str) -> bool {
+        if let Some(bound) = ClauseBound::of(keyword) {
+            return self.valid_time.has(bound);
+        }
         match keyword {
             "FROM" => self.src.is_some(),
             "TO" => self.dst.is_some(),
             "TYPE" => self.label.is_some(),
             "PROPERTIES" => self.properties.is_some(),
-            "VALID_TIME" => self.valid_from_ms.is_some(),
-            "UNTIL" => self.valid_until_ms.is_some(),
             _ => false,
         }
     }
 
     /// Read the value of the clause `keyword` off `c`.
     fn read(&mut self, keyword: &str, c: &mut Cursor<'_, '_>) -> Result<(), SqlError> {
+        if let Some(bound) = ClauseBound::of(keyword) {
+            let value = c.valid_time_value(bound.keyword())?;
+            self.valid_time.set(bound, value);
+            return Ok(());
+        }
         match keyword {
             "FROM" => self.src = Some(c.value("FROM")?),
             "TO" => self.dst = Some(c.value("TO")?),
             "TYPE" => self.label = Some(c.value("TYPE")?),
             "PROPERTIES" => self.properties = Some(c.properties()?),
-            "VALID_TIME" => self.valid_from_ms = Some(c.timestamp("VALID_TIME")?),
-            "UNTIL" => self.valid_until_ms = Some(c.timestamp("UNTIL")?),
             _ => return Err(c.unknown_clause()),
         }
         Ok(())
     }
 
-    fn finish(self) -> Result<GraphEdgeSpec, SqlError> {
-        check_valid_interval(self.valid_from_ms, self.valid_until_ms)?;
+    /// The edge, its valid time resolved for a write to `collection`.
+    fn finish(self, collection: &str) -> Result<GraphEdgeSpec, SqlError> {
+        let valid = self.valid_time.resolve(INSERT, collection)?;
         Ok(GraphEdgeSpec {
             src: self
                 .src
@@ -123,8 +135,8 @@ impl EdgeDraft {
                 .label
                 .ok_or_else(|| missing_clause(INSERT, "TYPE <label>"))?,
             properties: self.properties.unwrap_or(GraphProperties::None),
-            valid_from_ms: self.valid_from_ms,
-            valid_until_ms: self.valid_until_ms,
+            valid_from_ms: valid.map(|interval| interval.from_ms),
+            valid_until_ms: valid.and_then(|interval| interval.until_ms),
         })
     }
 }
@@ -171,22 +183,5 @@ impl KeyDraft {
                 .label
                 .ok_or_else(|| missing_clause(DELETE, "TYPE <label>"))?,
         })
-    }
-}
-
-/// `UNTIL` needs `VALID_TIME`, and the interval `[from, until)` must not be
-/// empty.
-fn check_valid_interval(from: Option<i64>, until: Option<i64>) -> Result<(), SqlError> {
-    match (from, until) {
-        (None, Some(_)) => Err(SqlError::Parse {
-            detail: format!("{INSERT}: UNTIL needs VALID_TIME <from>"),
-        }),
-        (Some(from), Some(until)) if until <= from => Err(SqlError::Parse {
-            detail: format!(
-                "{INSERT}: VALID_TIME {from} UNTIL {until} is empty; UNTIL must be after \
-                 VALID_TIME"
-            ),
-        }),
-        _ => Ok(()),
     }
 }

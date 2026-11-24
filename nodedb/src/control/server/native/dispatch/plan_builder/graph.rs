@@ -234,7 +234,8 @@ pub(crate) async fn build_edge_put(
         properties,
         src_surrogate,
         dst_surrogate,
-        // A native edge put takes the write's own valid time.
+        // A native edge put names no valid time, so the edge is valid for
+        // all time.
         valid_from_ms: None,
         valid_until_ms: None,
     }))

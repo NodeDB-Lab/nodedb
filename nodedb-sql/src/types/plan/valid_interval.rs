@@ -18,6 +18,17 @@ pub struct ValidInterval {
     pub until_ms: Option<i64>,
 }
 
+impl ValidInterval {
+    /// The stored `(from_ms, until_ms)` pair of `interval`. An open end is
+    /// `i64::MAX`. No interval gives all valid time, `[i64::MIN, i64::MAX)`.
+    pub fn stored_bounds(interval: Option<Self>) -> (i64, i64) {
+        match interval {
+            Some(interval) => (interval.from_ms, interval.until_ms.unwrap_or(i64::MAX)),
+            None => (i64::MIN, i64::MAX),
+        }
+    }
+}
+
 /// The valid-time change one `UPDATE ... SET` or `ON CONFLICT DO UPDATE`
 /// makes.
 ///

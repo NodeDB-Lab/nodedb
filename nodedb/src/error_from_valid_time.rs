@@ -14,18 +14,25 @@ impl From<ValidTimeWriteError> for Error {
         let detail = fault.to_string();
         match fault {
             // A value of a kind that is not a time: `42804`.
-            ValidTimeWriteError::NotATime { .. } => Self::DatatypeMismatch { detail },
+            ValidTimeWriteError::NotATime { .. } | ValidTimeWriteError::ClauseNotATime { .. } => {
+                Self::DatatypeMismatch { detail }
+            }
             // A string that spells no instant: `22007`.
-            ValidTimeWriteError::BadTimeString { .. } => Self::InvalidDatetimeFormat { detail },
+            ValidTimeWriteError::BadTimeString { .. }
+            | ValidTimeWriteError::ClauseBadTimeString { .. } => {
+                Self::InvalidDatetimeFormat { detail }
+            }
             // Bounds that leave no instant inside the interval: `22000`.
-            ValidTimeWriteError::EmptyInterval { .. } => Self::DataException { detail },
+            ValidTimeWriteError::EmptyInterval { .. }
+            | ValidTimeWriteError::ClauseEmptyInterval { .. } => Self::DataException { detail },
             // A target or statement form that writes no valid time: `0A000`.
             ValidTimeWriteError::UnsupportedTarget { .. }
             | ValidTimeWriteError::TemporalClause { .. } => Self::FeatureNotSupported { detail },
             // A column the write must not name, or a bound it must pair.
             ValidTimeWriteError::SystemColumn { .. }
             | ValidTimeWriteError::NotBitemporal { .. }
-            | ValidTimeWriteError::UntilWithoutFrom { .. } => Self::BadRequest { detail },
+            | ValidTimeWriteError::UntilWithoutFrom { .. }
+            | ValidTimeWriteError::ClauseUntilWithoutFrom { .. } => Self::BadRequest { detail },
             // A plan whose intervals do not line up with its rows.
             ValidTimeWriteError::IntervalCountMismatch { .. } => Self::PlanError { detail },
         }

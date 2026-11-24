@@ -62,8 +62,15 @@ macro_rules! impl_array_arms_for_convert_visitor {
             &mut self,
             name: &str,
             rows: &[nodedb_sql::types_array::ArrayInsertRow],
+            valid_time: Option<nodedb_sql::types::ValidInterval>,
         ) -> crate::Result<Vec<nodedb_physical::physical_task::PhysicalTask>> {
-            super::super::array_convert::convert_insert_array(name, rows, self.tenant_id, self.ctx)
+            super::super::array_convert::convert_insert_array(
+                name,
+                rows,
+                valid_time,
+                self.tenant_id,
+                self.ctx,
+            )
         }
 
         fn delete_array(

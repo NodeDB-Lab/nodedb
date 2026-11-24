@@ -242,7 +242,7 @@ fn plan_key_batch<'p>(
             fresh: rows.len(),
             array_rows: None,
         },
-        SqlPlan::InsertArray(InsertArrayPlan { name, rows }) => {
+        SqlPlan::InsertArray(InsertArrayPlan { name, rows, .. }) => {
             let keys = super::super::array_convert::insert_array_cell_keys(
                 name,
                 rows,

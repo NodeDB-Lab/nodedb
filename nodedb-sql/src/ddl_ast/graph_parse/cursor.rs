@@ -11,6 +11,8 @@
 use super::super::graph_types::{GraphDirection, GraphProperties};
 use super::tokenizer::Tok;
 use crate::error::SqlError;
+use crate::types_expr::SqlValue;
+use crate::valid_time::ClauseValue;
 
 pub(super) struct Cursor<'t, 'a> {
     toks: &'t [Tok<'a>],
@@ -136,24 +138,36 @@ impl<'t, 'a> Cursor<'t, 'a> {
             .map_err(|_| parse_error(format!("{clause} must be a number — found '{text}'")))
     }
 
-    /// A timestamp in ms since epoch, in the forms `AS OF VALID TIME`
-    /// accepts: an integer, `NOW()`, or an ISO-8601 string.
-    pub(super) fn timestamp(&mut self, clause: &str) -> Result<i64, SqlError> {
-        let expression = match self.peek() {
-            Some(Tok::Quoted(text)) => format!("'{text}'"),
-            // The tokenizer drops `(` and `)`, so `NOW()` arrives as `NOW`.
-            Some(Tok::Word(word)) if word.eq_ignore_ascii_case("NOW") => "NOW()".to_owned(),
-            Some(Tok::Word(word)) => (*word).to_owned(),
+    /// The value of a `VALID_TIME` or `UNTIL` clause: a quoted string, a
+    /// `TIMESTAMP '...'` literal, or a bare word such as an integer.
+    /// `crate::valid_time` coerces it and refuses a value that is no time.
+    pub(super) fn valid_time_value(&mut self, clause: &str) -> Result<ClauseValue, SqlError> {
+        let value = match self.peek() {
+            Some(Tok::Quoted(text)) => ClauseValue::Literal(SqlValue::String(text.to_string())),
+            Some(Tok::Word(word)) if ClauseValue::is_time_type(word) => {
+                self.advance();
+                return match self.peek() {
+                    Some(Tok::Quoted(text)) => {
+                        let value = ClauseValue::Literal(SqlValue::String(text.to_string()));
+                        self.advance();
+                        Ok(value)
+                    }
+                    other => Err(parse_error(format!(
+                        "{clause} {word} needs a quoted time — found {}",
+                        describe_opt(other)
+                    ))),
+                };
+            }
+            Some(Tok::Word(word)) => ClauseValue::of_word(word),
             other => {
                 return Err(parse_error(format!(
-                    "{clause} needs a timestamp — found {}",
+                    "{clause} needs a time — found {}",
                     describe_opt(other)
                 )));
             }
         };
         self.advance();
-        crate::parser::preprocess::temporal::parse_temporal_expr(&expression)
-            .map_err(|error| parse_error(format!("{clause}: {}", error.0)))
+        Ok(value)
     }
 
     /// One or more numbers separated by commas: `60.0, 35.0` or

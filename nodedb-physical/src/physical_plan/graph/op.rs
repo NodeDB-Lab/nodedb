@@ -36,8 +36,8 @@ pub enum GraphOp {
         properties: Vec<u8>,
         src_surrogate: Surrogate,
         dst_surrogate: Surrogate,
-        /// Start of the edge's valid time, ms since epoch. `None` takes the
-        /// write's wall time.
+        /// Start of the edge's valid time, ms since epoch. `None` makes the
+        /// edge valid from `i64::MIN`.
         valid_from_ms: Option<i64>,
         /// Exclusive end of the edge's valid time. `None` leaves it open.
         valid_until_ms: Option<i64>,

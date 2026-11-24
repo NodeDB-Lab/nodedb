@@ -86,7 +86,11 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
             georef: georef.as_ref(),
             attr_meta: attr_meta.as_ref(),
         }),
-        SqlPlan::InsertArray(InsertArrayPlan { name, rows }) => visitor.insert_array(name, rows),
+        SqlPlan::InsertArray(InsertArrayPlan {
+            name,
+            rows,
+            valid_time,
+        }) => visitor.insert_array(name, rows, *valid_time),
         SqlPlan::DeleteArray(DeleteArrayPlan { name, coords }) => {
             visitor.delete_array(name, coords)
         }

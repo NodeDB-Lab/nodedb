@@ -87,6 +87,9 @@ impl EngineRules for ArrayRules {
             InsertArrayPlan {
                 name: p.collection,
                 rows: p.cells,
+                // A loaded cell is valid for all time, as an insert with no
+                // `VALID_TIME` tail is.
+                valid_time: None,
             },
         )]))
     }
@@ -159,7 +162,8 @@ mod tests {
                 assert_eq!(plans.len(), 1);
                 assert!(matches!(
                     &plans[0],
-                    SqlPlan::InsertArray(InsertArrayPlan { name, rows }) if name == "g" && rows.len() == 2
+                    SqlPlan::InsertArray(InsertArrayPlan { name, rows, valid_time: None })
+                        if name == "g" && rows.len() == 2
                 ));
             }
             BulkLoadPlan::RowInserts => panic!("an array loads in cell chunks"),
