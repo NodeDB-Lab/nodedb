@@ -133,6 +133,17 @@ impl NodeDb for NodeDbRemote {
         self.document_put_impl(collection, doc).await
     }
 
+    async fn document_put_with_valid_time(
+        &self,
+        collection: &str,
+        doc: Document,
+        valid_from_ms: Option<i64>,
+        valid_until_ms: Option<i64>,
+    ) -> NodeDbResult<()> {
+        self.document_put_with_valid_time_impl(collection, doc, valid_from_ms, valid_until_ms)
+            .await
+    }
+
     async fn document_delete(&self, collection: &str, id: &str) -> NodeDbResult<()> {
         self.document_delete_impl(collection, id).await
     }
