@@ -9,7 +9,7 @@ mod merge;
 mod surrogate_keys;
 mod update_delete;
 mod upsert;
-pub(crate) mod valid_time;
+mod valid_time;
 mod vector_primary;
 mod write_checks;
 

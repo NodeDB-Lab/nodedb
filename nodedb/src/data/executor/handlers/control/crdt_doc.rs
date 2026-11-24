@@ -26,7 +26,7 @@ use crate::data::executor::handlers::transaction::undo::document_outcome::{
 use crate::data::executor::handlers::transaction::undo::memory::abort_error;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::document::store::{RowIdentity, StorageKey};
-use nodedb_physical::physical_plan::ReturningSpec;
+use nodedb_physical::physical_plan::{ReturningSpec, ValidTimeChange};
 
 /// Borrowed arguments for [`CoreLoop::execute_crdt_doc_upsert`], grouped so the
 /// handler stays within the argument-count limit.
@@ -38,6 +38,9 @@ pub(in crate::data::executor) struct CrdtDocUpsert<'a> {
     pub fields: &'a [u8],
     pub surrogate: Surrogate,
     pub partial: bool,
+    /// The valid-time change the stored version takes. The row body never
+    /// carries valid time.
+    pub valid_time: ValidTimeChange,
     pub returning: Option<&'a ReturningSpec>,
     /// Compiled RLS read policy gating the `RETURNING` rows. Empty = no policy.
     pub rls_filters: &'a [u8],
@@ -73,6 +76,7 @@ impl CoreLoop {
             fields,
             surrogate,
             partial,
+            valid_time,
             returning,
             rls_filters,
             judge_guards,
@@ -132,6 +136,7 @@ impl CoreLoop {
             document_id,
             surrogate,
             index_text: true,
+            valid_time,
         };
         let (predicted, bytes) = match self.predict_row_body(task, &row, &write) {
             Ok(predicted) => predicted,
@@ -449,6 +454,7 @@ mod tests {
                 fields: &fields,
                 surrogate: SURROGATE,
                 partial: false,
+                valid_time: ValidTimeChange::default(),
                 returning: None,
                 rls_filters: &[],
                 judge_guards: true,
@@ -623,6 +629,7 @@ mod tests {
                 fields: &body,
                 surrogate: SURROGATE,
                 partial: false,
+                valid_time: ValidTimeChange::default(),
                 returning: None,
                 rls_filters: &[],
                 judge_guards: true,
@@ -677,6 +684,7 @@ mod tests {
                 fields: &fields,
                 surrogate: SURROGATE,
                 partial: true,
+                valid_time: ValidTimeChange::default(),
                 returning: None,
                 rls_filters: &[],
                 judge_guards: true,

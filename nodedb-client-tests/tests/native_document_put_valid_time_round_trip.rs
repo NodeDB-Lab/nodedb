@@ -228,26 +228,60 @@ async fn a_collection_without_valid_time_refuses_a_bound() {
     server.graceful_shutdown().await;
 }
 
+/// A put into a CRDT collection is a CRDT row write. Its interval rides
+/// beside the row, and the row lives in the collection's Loro document, so
+/// a later SQL UPDATE merges into the fields the put wrote.
 #[tokio::test]
-async fn a_crdt_collection_refuses_a_bound() {
+async fn a_crdt_collection_takes_a_bound_on_its_row_write() {
     let server = TestServer::start().await;
     let client = native(&server);
     sql(
         &client,
-        "CREATE COLLECTION ncrdt_docs (id TEXT PRIMARY KEY, body TEXT) \
+        "CREATE COLLECTION ncrdt_docs (id TEXT PRIMARY KEY, body TEXT, tag TEXT) \
          WITH (crdt='true', bitemporal=true)",
     )
     .await;
 
-    expect_refused(
+    client
+        .document_put_with_valid_time("ncrdt_docs", document("d1"), Some(100), Some(200))
+        .await
+        .expect("a CRDT collection takes the bounds");
+    assert_eq!(
+        ids(&client, "ncrdt_docs", "AS OF VALID TIME 150").await,
+        ["d1"]
+    );
+    assert!(
+        ids(&client, "ncrdt_docs", "AS OF VALID TIME 250")
+            .await
+            .is_empty(),
+        "the interval ends at 200"
+    );
+
+    let mut tagged = document("d2");
+    tagged.set("tag", Value::String("kept".into()));
+    client
+        .document_put_with_valid_time("ncrdt_docs", tagged, None, None)
+        .await
+        .expect("a put without bounds");
+    sql(
         &client,
-        "ncrdt_docs",
-        document("d1"),
-        (Some(100), Some(200)),
-        ErrorCode::SQL_NOT_ENABLED,
-        "CRDT",
+        "UPDATE ncrdt_docs SET body = 'changed' WHERE id = 'd2'",
     )
     .await;
+    let result = client
+        .execute_sql("SELECT tag FROM ncrdt_docs WHERE id = 'd2'", &[])
+        .await
+        .expect("read the merged row");
+    let tags: Vec<Value> = result
+        .rows
+        .into_iter()
+        .filter_map(|row| row.into_iter().next())
+        .collect();
+    assert_eq!(
+        tags,
+        [Value::String("kept".into())],
+        "the UPDATE merges into the row the put wrote in the Loro document"
+    );
 
     server.graceful_shutdown().await;
 }

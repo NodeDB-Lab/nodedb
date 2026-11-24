@@ -198,8 +198,10 @@ async fn a_collection_without_valid_time_refuses_a_bound() {
     server.graceful_shutdown().await;
 }
 
+/// A bitemporal CRDT collection takes the bounds. Its CRDT row write
+/// carries the interval beside the row.
 #[tokio::test]
-async fn a_crdt_collection_refuses_a_bound() {
+async fn a_crdt_collection_takes_a_bound() {
     let server = TestServer::start().await;
     let remote = remote(&server).await;
     sql(
@@ -209,15 +211,20 @@ async fn a_crdt_collection_refuses_a_bound() {
     )
     .await;
 
-    expect_refused(
-        &remote,
-        "crdt_docs",
-        "d1",
-        (Some(100), Some(200)),
-        "0A000",
-        "CRDT",
-    )
-    .await;
+    remote
+        .document_put_with_valid_time("crdt_docs", document("d1"), Some(100), Some(200))
+        .await
+        .expect("a CRDT collection takes the bounds");
+    assert_eq!(
+        ids(&remote, "crdt_docs", "AS OF VALID TIME 150").await,
+        ["d1"]
+    );
+    assert!(
+        ids(&remote, "crdt_docs", "AS OF VALID TIME 250")
+            .await
+            .is_empty(),
+        "the interval ends at 200"
+    );
 
     server.graceful_shutdown().await;
 }

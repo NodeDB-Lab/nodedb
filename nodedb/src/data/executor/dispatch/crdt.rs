@@ -250,6 +250,7 @@ impl CoreLoop {
                 partial,
                 // Decides the client's command tag only; the write is the same.
                 verb: _,
+                valid_time,
                 returning,
                 rls_filters,
             } => self.execute_crdt_doc_upsert(
@@ -260,6 +261,7 @@ impl CoreLoop {
                     fields,
                     surrogate: *surrogate,
                     partial: *partial,
+                    valid_time: *valid_time,
                     returning: returning.as_ref(),
                     rls_filters,
                     judge_guards: true,

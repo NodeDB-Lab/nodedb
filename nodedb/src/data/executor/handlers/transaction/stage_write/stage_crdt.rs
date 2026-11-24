@@ -21,7 +21,7 @@
 //! dispatch loop refuses inside a transaction; the count is the whole reply.
 //! Write-policy admission for a CRDT collection is decided at planning.
 
-use nodedb_physical::physical_plan::CrdtOp;
+use nodedb_physical::physical_plan::{CrdtOp, ValidTimeBounds, ValidTimeChange};
 use nodedb_types::{RowIdentity, Surrogate, Value};
 
 use super::context::StageCtx;
@@ -52,6 +52,7 @@ impl CoreLoop {
                 partial,
                 // The verb decides the command tag on the Control Plane.
                 verb: _,
+                valid_time,
                 // A row-returning write inside a transaction is refused by the
                 // dispatch loop before staging; the count is the whole reply.
                 returning: _,
@@ -65,7 +66,7 @@ impl CoreLoop {
                     RowIdentity::from_user_key(document_id),
                     *surrogate,
                 );
-                self.stage_crdt_doc_upsert(&ctx, fields, *partial)
+                self.stage_crdt_doc_upsert(&ctx, fields, *partial, *valid_time)
             }
             CrdtOp::DocDelete {
                 collection,
@@ -116,6 +117,7 @@ impl CoreLoop {
         ctx: &StageCtx<'_>,
         fields: &[u8],
         partial: bool,
+        valid_time: ValidTimeChange,
     ) -> Response {
         if ctx.surrogate == Surrogate::ZERO {
             return self.response_error(
@@ -153,11 +155,17 @@ impl CoreLoop {
             incoming
         };
 
-        let body = match self.stage_crdt_encode_row(ctx, row) {
+        // The change resolves over the interval this transaction sees, as
+        // the COMMIT replay resolves it over the stored one.
+        let valid = match self.stage_resolve_valid(ctx, valid_time) {
+            Ok(valid) => valid,
+            Err(e) => return self.response_error(ctx.task, e),
+        };
+        let body = match self.stage_crdt_encode_row(ctx, row, valid) {
             Ok(b) => b,
             Err(e) => return self.response_error(ctx.task, e),
         };
-        if let Err(e) = self.stage_put(ctx, body) {
+        if let Err(e) = self.stage_put_valid(ctx, body, valid) {
             return self.response_error(ctx.task, e);
         }
         self.stage_count_response(ctx.task, 1)
@@ -218,17 +226,22 @@ impl CoreLoop {
 
     /// Encode `row` into the stored form the live materialization writes:
     /// Loro-normalized native object, then the document put-body pipeline.
-    fn stage_crdt_encode_row(&self, ctx: &StageCtx<'_>, row: ValueMap) -> crate::Result<Vec<u8>> {
+    /// `valid` is the interval the staged version takes.
+    fn stage_crdt_encode_row(
+        &self,
+        ctx: &StageCtx<'_>,
+        row: ValueMap,
+        valid: ValidTimeBounds,
+    ) -> crate::Result<Vec<u8>> {
         let loro = nodedb_crdt::loro_value::value_to_loro(&Value::Object(row))?;
         let raw = crdt_row_body(&loro)?;
-        // A CRDT document stores no valid time: its row is valid for all time.
         self.stage_encode_put_body(
             ctx.database_id,
             ctx.tid,
             ctx.collection,
             ctx.surrogate,
             &raw,
-            nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME,
+            valid,
         )
     }
 }

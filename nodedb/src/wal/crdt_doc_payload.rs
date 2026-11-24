@@ -6,8 +6,8 @@
 //! These ops mutate a top-level `LoroMap` row and live in the Data Plane. The
 //! Data Plane never appends to the WAL, and the delta cannot be computed in the
 //! Control Plane (it has no `LoroDoc`), so this record carries the **intent** —
-//! collection, document, surrogate, fields, and (for upsert) the partial flag —
-//! rather than a Loro delta. Replay re-executes the exact same live handler
+//! collection, document, surrogate, fields, and (for upsert) the partial flag
+//! and valid-time change — rather than a Loro delta. Replay re-executes the exact same live handler
 //! (`execute_crdt_doc_upsert` / `_delete`) that ran when the write was first
 //! accepted, exactly the "log the predicate, re-apply deterministically"
 //! contract `CrdtListOpWalRecord` uses for the block-list ops.
@@ -48,6 +48,9 @@ pub(crate) enum CrdtDocOpWalRecord {
         /// `false` = INSERT / full replace (prune absent keys); `true` =
         /// UPDATE SET partial-merge.
         partial: bool,
+        /// The valid-time change the stored version takes. Replay hands it
+        /// back to the live handler, so a restart rebuilds the same interval.
+        valid_time: nodedb_physical::physical_plan::ValidTimeChange,
     },
     Delete {
         collection: String,
@@ -77,6 +80,10 @@ mod tests {
             )
             .expect("fields body encodes"),
             partial: false,
+            valid_time: nodedb_physical::physical_plan::ValidTimeChange {
+                from_ms: Some(100),
+                until_ms: None,
+            },
         };
         let bytes = zerompk::to_msgpack_vec(&rec).expect("encode");
         let decoded: CrdtDocOpWalRecord = zerompk::from_msgpack(&bytes).expect("decode");

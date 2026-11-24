@@ -651,6 +651,9 @@ pub enum ReplicatedWrite {
         partial: bool,
         /// The statement verb, so a decoded plan matches the proposed one.
         verb: CrdtWriteVerb,
+        /// See `CrdtOp::DocUpsert::valid_time`: every replica stores the
+        /// same interval.
+        valid_time: ValidTimeChange,
         /// See `ReplicatedWrite::PointPut::returning`.
         returning: Option<Vec<u8>>,
         /// See `ReplicatedWrite::PointPut::rls_filters`.

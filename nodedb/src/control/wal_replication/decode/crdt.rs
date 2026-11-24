@@ -616,10 +616,15 @@ mod tests {
         }
     }
 
-    /// `entry_crdt::encode` must not drop `CrdtOp::DocUpsert::returning` /
-    /// `rls_filters` — a dropped field silently yields no rows on replication.
+    /// `entry_crdt::encode` must not drop `CrdtOp::DocUpsert::returning`,
+    /// `rls_filters` or `valid_time`. A dropped field silently yields no rows
+    /// on replication, or a replica that stores another interval.
     #[test]
-    fn crdt_doc_upsert_returning_and_rls_filters_roundtrip() {
+    fn crdt_doc_upsert_returning_rls_filters_and_valid_time_roundtrip() {
+        let valid_time = nodedb_physical::physical_plan::ValidTimeChange {
+            from_ms: None,
+            until_ms: Some(300),
+        };
         let tenant = TenantId::new(1);
         let vshard = VShardId::new(0);
         let spec = ReturningSpec {
@@ -634,6 +639,7 @@ mod tests {
             surrogate: Surrogate::new(4),
             partial: false,
             verb: CrdtWriteVerb::Insert,
+            valid_time,
             returning: Some(spec.clone()),
             rls_filters: b"rls-predicate".to_vec(),
         });
@@ -648,8 +654,13 @@ mod tests {
             PhysicalPlan::Crdt(CrdtOp::DocUpsert {
                 returning,
                 rls_filters,
+                valid_time: decoded_valid_time,
                 ..
             }) => {
+                assert_eq!(
+                    decoded_valid_time, valid_time,
+                    "every replica must store the interval the write named"
+                );
                 assert_eq!(
                     returning,
                     Some(spec),

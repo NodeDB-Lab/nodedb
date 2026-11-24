@@ -237,6 +237,10 @@ pub enum CrdtOp {
         partial: bool,
         /// The SQL statement that produced this write; decides the command tag.
         verb: CrdtWriteVerb,
+        /// The valid-time change the row version this write stores takes.
+        /// The default keeps the stored interval, and a fresh row gets all
+        /// time. A CRDT row body never carries valid time, so it rides here.
+        valid_time: ValidTimeChange,
         /// When `Some`, return the STORED post-image of the upserted row —
         /// projected per spec. Carried across replication so a replay
         /// re-executes this write for the originating request, not just for

@@ -89,6 +89,7 @@ impl CoreLoop {
                 surrogate,
                 fields,
                 partial,
+                valid_time,
             } => {
                 let document_id = RowIdentity::from_user_key(document_id);
                 let surrogate = Surrogate::new(surrogate);
@@ -111,6 +112,7 @@ impl CoreLoop {
                     } else {
                         CrdtWriteVerb::Insert
                     },
+                    valid_time,
                     returning: None,
                     rls_filters: Vec::new(),
                 });
@@ -124,6 +126,7 @@ impl CoreLoop {
                         fields: &fields,
                         surrogate,
                         partial,
+                        valid_time,
                         returning: None,
                         rls_filters: &[],
                         // The write's commit already judged its typeguards.
@@ -283,6 +286,7 @@ mod tests {
             } else {
                 CrdtWriteVerb::Insert
             },
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         })

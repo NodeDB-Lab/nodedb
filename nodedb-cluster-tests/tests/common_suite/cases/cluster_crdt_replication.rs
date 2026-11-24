@@ -256,19 +256,69 @@ async fn the_envelope_interval_reads_the_same_on_every_replica() {
 
     for node in &cluster.nodes {
         for (at, expected) in [(150, vec![DOC.to_string()]), (250, Vec::new())] {
-            let mut ids = Vec::new();
-            for msg in node
-                .client
-                .simple_query(&format!("SELECT id FROM {VT_COLL} AS OF VALID TIME {at}"))
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("node {}: read at {at}: {}", node.node_id, pg_detail(&e))
-                })
-            {
-                if let tokio_postgres::SimpleQueryMessage::Row(row) = msg {
-                    ids.push(row.get(0).unwrap_or("").to_string());
-                }
-            }
+            let ids = ids_valid_at(&node.client, VT_COLL, at).await;
+            assert_eq!(ids, expected, "node {} at {at}", node.node_id);
+        }
+    }
+
+    cluster.shutdown().await;
+}
+
+/// The ids `AS OF VALID TIME at` reads from `collection` through `client`.
+async fn ids_valid_at(client: &tokio_postgres::Client, collection: &str, at: i64) -> Vec<String> {
+    let mut ids = Vec::new();
+    for msg in client
+        .simple_query(&format!(
+            "SELECT id FROM {collection} AS OF VALID TIME {at}"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{collection}: read at {at}: {}", pg_detail(&e)))
+    {
+        if let tokio_postgres::SimpleQueryMessage::Row(row) = msg {
+            ids.push(row.get(0).unwrap_or("").to_string());
+        }
+    }
+    ids
+}
+
+/// A SQL INSERT and UPDATE on a bitemporal CRDT collection carry their
+/// interval on the replicated row write. Every node reads the closed
+/// interval the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sql_interval_reads_the_same_on_every_replica() {
+    const SQL_VT_COLL: &str = "crdt_sql_vt_repl";
+    let cluster = TestCluster::spawn_three()
+        .await
+        .expect("spawn 3-node cluster");
+    cluster
+        .exec_ddl_on_any_leader(&format!(
+            "CREATE COLLECTION {SQL_VT_COLL} (id TEXT PRIMARY KEY, email TEXT) \
+             WITH (crdt='true', bitemporal=true)"
+        ))
+        .await
+        .expect("CREATE COLLECTION");
+
+    for statement in [
+        format!(
+            "INSERT INTO {SQL_VT_COLL} (id, email, _ts_valid_from, _ts_valid_until) \
+             VALUES ('{DOC}', 'vt@x.io', 100, 500)"
+        ),
+        format!("UPDATE {SQL_VT_COLL} SET _ts_valid_until = 200 WHERE id = '{DOC}'"),
+    ] {
+        cluster.nodes[0]
+            .client
+            .simple_query(&statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {}", pg_detail(&e)));
+    }
+
+    cluster
+        .wait_for_full_apply_convergence(Duration::from_secs(15))
+        .await;
+
+    for node in &cluster.nodes {
+        for (at, expected) in [(150, vec![DOC.to_string()]), (250, Vec::new())] {
+            let ids = ids_valid_at(&node.client, SQL_VT_COLL, at).await;
             assert_eq!(ids, expected, "node {} at {at}", node.node_id);
         }
     }

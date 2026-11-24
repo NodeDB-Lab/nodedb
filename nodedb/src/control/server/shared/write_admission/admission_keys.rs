@@ -493,6 +493,7 @@ mod tests {
             surrogate: Surrogate::new(7),
             partial: true,
             verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         });

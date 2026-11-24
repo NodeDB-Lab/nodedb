@@ -8,7 +8,8 @@
 //! - `_ts_valid_until` alone is refused.
 //! - An empty interval is refused.
 //!
-//! Only a bitemporal, non-CRDT document collection takes bounds.
+//! Only a bitemporal document collection takes bounds. A CRDT collection
+//! carries them on its row write, never in the row body.
 
 use nodedb_physical::physical_plan::{ValidTimeBounds, ValidTimeChange};
 use nodedb_sql::types::ValidInterval;
@@ -18,7 +19,6 @@ use nodedb_types::protocol::TextFields;
 
 use super::super::DispatchCtx;
 use super::generated_gate::body_has_field;
-use crate::control::planner::sql_plan_convert::dml::valid_time::refuse_crdt_valid_time;
 
 /// The write kind a put into a key-value collection names.
 pub(super) const KV_PUT: &str = "a native put to a key-value collection";
@@ -64,9 +64,8 @@ pub(super) fn refuse_put_bounds(
 ///
 /// A put replaces the whole document, its interval included. No bound
 /// writes all time, the interval a fresh insert gets. Bounds replace both
-/// ends of the stored interval. A CRDT collection and a collection without
-/// valid time refuse bounds. So does a body that also names a valid-time
-/// column.
+/// ends of the stored interval. A collection without valid time refuses
+/// bounds. So does a body that also names a valid-time column.
 pub(super) fn document_put_valid_time(
     ctx: &DispatchCtx<'_>,
     collection: &str,
@@ -81,9 +80,7 @@ pub(super) fn document_put_valid_time(
         ctx.identity.tenant_id.as_u64(),
         collection,
     )?;
-    let (bitemporal, crdt) = stored.map_or((false, false), |c| (c.bitemporal, c.crdt));
-    refuse_crdt_valid_time(collection, crdt)?;
-    if !bitemporal {
+    if !stored.is_some_and(|c| c.bitemporal) {
         return Err(ValidTimeWriteError::NotBitemporal {
             collection: collection.to_string(),
             column: TS_VALID_FROM.to_string(),

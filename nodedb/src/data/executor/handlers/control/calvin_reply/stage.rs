@@ -406,6 +406,7 @@ mod tests {
             surrogate: Surrogate::new(71),
             partial: false,
             verb: CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: returning(&["title"]),
             rls_filters: Vec::new(),
         });

@@ -11,6 +11,7 @@ use crate::bridge::envelope::PhysicalPlan;
 use nodedb_physical::physical_plan::{DocumentOp, KvOp, TimeseriesOp};
 
 use super::super::DispatchCtx;
+use super::document_crdt::{CrdtPut, collection_is_crdt, crdt_delete_plan, crdt_put_plan};
 use super::document_identity::{identified_body, identity_column, stores_schemaless_bodies};
 use super::document_valid_time::{
     KV_PUT, TIMESERIES_PUT, document_put_valid_time, refuse_put_bounds,
@@ -120,6 +121,22 @@ pub(crate) async fn build_point_put(
         Some(CollectionType::Document(_)) | None => {
             super::generated_gate::refuse_generated_body(ctx, collection, &value)?;
             let valid_time = document_put_valid_time(ctx, collection, fields, &value)?;
+            if collection_is_crdt(ctx, collection)? {
+                let pk_bytes = doc_id.as_bytes().to_vec();
+                let surrogate =
+                    super::helpers::assign_surrogate(ctx, collection, &pk_bytes).await?;
+                return crdt_put_plan(
+                    ctx,
+                    CrdtPut {
+                        collection,
+                        document_id: doc_id,
+                        body: &value,
+                        declared_primary_key: declared_primary_key(ctx, collection)?,
+                        surrogate,
+                        valid_time,
+                    },
+                );
+            }
             let value = if schemaless {
                 let column = identity_column(declared_primary_key(ctx, collection)?);
                 identified_body(&value, &doc_id, &column)?
@@ -178,12 +195,19 @@ pub(crate) async fn build_point_delete(
         Some(CollectionType::Document(_)) | None => {
             // A row of an edge-bearing collection is also a graph node. Its
             // delete is a `BulkDelete` on its key, so the edge reconnaissance
-            // gate commits the node's edge tombstones with it.
-            if super::helpers::collection_is_edge_bearing(ctx, collection)? {
+            // gate commits the node's edge tombstones with it. A CRDT row
+            // takes the CRDT delete first, as a SQL DELETE does.
+            let crdt = collection_is_crdt(ctx, collection)?;
+            if !crdt && super::helpers::collection_is_edge_bearing(ctx, collection)? {
                 return edge_bearing_key_delete(ctx, collection, doc_id);
             }
             let pk_bytes = doc_id.as_bytes().to_vec();
             let surrogate = super::helpers::existing_surrogate(ctx, collection, &pk_bytes).await?;
+            // A CRDT row is tombstoned in its Loro document, as a SQL
+            // DELETE does.
+            if crdt {
+                return Ok(crdt_delete_plan(ctx, collection, doc_id, surrogate));
+            }
             Ok(PhysicalPlan::Document(DocumentOp::PointDelete {
                 collection: QualifiedCollection::new(ctx.database_id(), collection),
                 document_id: doc_id,

@@ -10,6 +10,7 @@ pub(crate) mod crdt;
 mod dispatch;
 pub(crate) mod document;
 pub(crate) mod document_bulk;
+mod document_crdt;
 mod document_identity;
 mod document_valid_time;
 mod generated_gate;

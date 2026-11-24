@@ -71,7 +71,7 @@ pub(in super::super) fn convert_upsert(
     // write checks. An explicit `ON CONFLICT DO UPDATE SET ...` cannot be
     // honored: CRDT conflict resolution IS the LWW full-replace `DocUpsert`
     // performs, so a caller-supplied merge clause has no place to run. Reject
-    // rather than silently ignore it.
+    // rather than silently ignore it. The rows' own intervals ride on the op.
     let gates = super::balanced_gate::document_collection_write_gates(ctx, key)?;
     // A write that supplies a generated column is refused, in its rows and
     // in its `ON CONFLICT DO UPDATE SET` targets.
@@ -89,12 +89,14 @@ pub(in super::super) fn convert_upsert(
         WriteRoute::ColumnarFamily => Vec::new(),
     };
     let on_conflict_change = super::valid_time::document_change(&on_conflict_valid_time);
-    super::valid_time::refuse_crdt_valid_time(
-        user_collection,
-        is_crdt
-            && (valid_time.iter().any(Option::is_some) || !on_conflict_valid_time.is_unchanged()),
-    )?;
-    if is_crdt && !on_conflict_updates.is_empty() {
+    // A `DO UPDATE SET` that names only valid-time columns still runs as an
+    // update, so a CRDT collection refuses it as it refuses field assignments.
+    let conflict_assigns = UpsertValidTime {
+        row: None,
+        on_conflict: on_conflict_change,
+    }
+    .conflict_assigns(!on_conflict_updates.is_empty());
+    if is_crdt && conflict_assigns {
         return Err(crate::Error::BadRequest {
             detail: format!(
                 "UPSERT with ON CONFLICT DO UPDATE on CRDT collection '{collection}' is not \
@@ -167,6 +169,14 @@ pub(in super::super) fn convert_upsert(
                         surrogate,
                         partial: false,
                         verb: CrdtWriteVerb::Upsert,
+                        // A CRDT upsert merges the row whether or not the key
+                        // exists. Its interval replaces the stored one, and
+                        // a row that names none keeps it.
+                        valid_time: UpsertValidTime {
+                            row: bounds,
+                            on_conflict: ValidTimeChange::default(),
+                        }
+                        .on_conflict(false),
                         returning: None,
                         rls_filters: Vec::new(),
                     })

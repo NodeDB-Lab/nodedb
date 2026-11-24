@@ -60,21 +60,6 @@ pub(in crate::control::planner::sql_plan_convert) fn document_change(
     }
 }
 
-/// Refuse a write to the CRDT collection `collection` that `carries` a
-/// valid time. A CRDT document converges by last-writer-wins full replace
-/// and stores no valid interval. A native put refuses with the same rule.
-pub(crate) fn refuse_crdt_valid_time(collection: &str, carries: bool) -> crate::Result<()> {
-    if !carries {
-        return Ok(());
-    }
-    Err(crate::Error::FeatureNotSupported {
-        detail: format!(
-            "a write to CRDT collection '{collection}' sets _ts_valid_from or \
-             _ts_valid_until: a CRDT document stores no valid time"
-        ),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,15 +94,5 @@ mod tests {
     fn a_count_mismatch_is_a_plan_error() {
         let err = document_row_bounds("c", 2, &[None]).expect_err("refused");
         assert!(matches!(err, crate::Error::PlanError { .. }), "{err:?}");
-    }
-
-    #[test]
-    fn a_crdt_write_with_valid_time_is_refused() {
-        refuse_crdt_valid_time("c", false).expect("no valid time passes");
-        let err = refuse_crdt_valid_time("c", true).expect_err("refused");
-        assert!(
-            matches!(err, crate::Error::FeatureNotSupported { .. }),
-            "{err:?}"
-        );
     }
 }

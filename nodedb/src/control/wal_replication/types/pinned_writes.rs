@@ -443,6 +443,7 @@ mod tests {
             fields: vec![0x80],
             partial: false,
             verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         };

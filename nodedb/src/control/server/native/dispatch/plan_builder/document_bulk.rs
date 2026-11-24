@@ -11,12 +11,14 @@ use nodedb_physical::physical_plan::{DocumentOp, DocumentPageSource, RowSource};
 
 use super::super::DispatchCtx;
 use super::declared_primary_key;
+use super::document_crdt::refuse_crdt_set_write;
 
 pub(crate) async fn build_bulk_update(
     ctx: &DispatchCtx<'_>,
     fields: &TextFields,
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
+    refuse_crdt_set_write(ctx, collection, "a native bulk update")?;
     let filters = fields
         .filters
         .as_ref()
@@ -63,6 +65,7 @@ pub(crate) async fn build_bulk_delete(
     fields: &TextFields,
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
+    refuse_crdt_set_write(ctx, collection, "a native bulk delete")?;
     let filters = fields
         .filters
         .as_ref()
@@ -118,6 +121,7 @@ pub(crate) async fn build_insert_select(
     fields: &TextFields,
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
+    refuse_crdt_set_write(ctx, collection, "a native insert_select")?;
     let source = fields
         .source_collection
         .as_ref()

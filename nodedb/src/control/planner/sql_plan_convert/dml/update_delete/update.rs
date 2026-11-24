@@ -197,12 +197,8 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
 
     // CRDT UPDATE never falls through to `DocumentOp`, which will bypass convergence.
     let is_crdt = super::super::crdt_gate::document_collection_is_crdt(ctx, collection_key)?;
-    super::super::valid_time::refuse_crdt_valid_time(
-        collection,
-        is_crdt && !valid_time.is_unchanged(),
-    )?;
     // A document version keeps the replaced version's interval except for
-    // the bounds this change names.
+    // the bounds this change names. A CRDT row carries the change on its op.
     let valid_change = super::super::valid_time::document_change(&valid_time);
     if is_crdt && target_keys.is_empty() {
         return Err(crate::Error::BadRequest {
@@ -308,6 +304,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                     surrogate,
                     partial: true,
                     verb: CrdtWriteVerb::Update,
+                    valid_time: valid_change,
                     returning: None,
                     rls_filters: Vec::new(),
                 })
@@ -489,6 +486,37 @@ mod tests {
                 assert!(
                     !fields.contains_key("id"),
                     "partial payload must carry only SET fields, got {fields:?}"
+                );
+            }
+            other => panic!("expected partial CrdtOp::DocUpsert, got {other:?}"),
+        }
+    }
+
+    /// A CRDT UPDATE carries its valid-time change on the op. The change
+    /// names only the bound the statement sets, so the other bound stays.
+    #[test]
+    fn update_of_valid_until_on_crdt_carries_a_partial_change() {
+        let (ctx, _dir) = ctx_with_catalog();
+        let keys = vec![SqlValue::String("k1".to_string())];
+        let mut params = update_params("crdt_coll", &[], &keys, false, &ctx);
+        params.valid_time = ValidIntervalAssign {
+            from_ms: None,
+            until_ms: Some(300),
+        };
+        let tasks = convert_update(params).expect("convert_update");
+        match &tasks[0].plan {
+            PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+                partial,
+                valid_time,
+                ..
+            }) => {
+                assert!(partial, "UPDATE SET must be a partial DocUpsert");
+                assert_eq!(
+                    *valid_time,
+                    ValidTimeChange {
+                        from_ms: None,
+                        until_ms: Some(300),
+                    }
                 );
             }
             other => panic!("expected partial CrdtOp::DocUpsert, got {other:?}"),

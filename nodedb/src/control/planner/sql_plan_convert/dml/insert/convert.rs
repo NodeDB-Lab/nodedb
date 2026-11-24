@@ -77,10 +77,16 @@ pub(in super::super::super) fn convert_insert(
         }
         WriteRoute::ColumnarFamily => Vec::new(),
     };
-    super::super::valid_time::refuse_crdt_valid_time(
-        user_collection,
-        is_crdt && valid_time.iter().any(Option::is_some),
-    )?;
+    // A CRDT row carries its interval beside the body. A row that names
+    // none keeps the stored interval, and a fresh row stores all time.
+    let crdt_valid_times = match (route, is_crdt) {
+        (WriteRoute::Document, true) => super::super::valid_time::document_row_intervals(
+            user_collection,
+            rows.len(),
+            valid_time,
+        )?,
+        (WriteRoute::Document, false) | (WriteRoute::ColumnarFamily, _) => Vec::new(),
+    };
     if is_crdt && if_absent {
         return Err(crate::Error::BadRequest {
             detail: format!(
@@ -154,6 +160,15 @@ pub(in super::super::super) fn convert_insert(
                     continue;
                 }
                 let plan = if is_crdt {
+                    let valid_time = crdt_valid_times
+                        .get(index)
+                        .copied()
+                        .ok_or(ValidTimeRowMissing {
+                            index,
+                            carried: crdt_valid_times.len(),
+                        })?
+                        .map(ValidTimeChange::replace_with)
+                        .unwrap_or_default();
                     PhysicalPlan::Crdt(CrdtOp::DocUpsert {
                         collection: qualified_collection.clone(),
                         document_id: doc_id,
@@ -161,6 +176,7 @@ pub(in super::super::super) fn convert_insert(
                         surrogate,
                         partial: false,
                         verb: CrdtWriteVerb::Insert,
+                        valid_time,
                         returning: None,
                         rls_filters: Vec::new(),
                     })
@@ -418,30 +434,57 @@ mod tests {
         }
     }
 
-    /// A CRDT document stores no valid interval, so a row that names one is
-    /// refused rather than dropped.
+    /// A CRDT row carries the interval it names on its op, never in its
+    /// fields. A row that names none keeps the stored interval.
     #[test]
-    fn a_crdt_insert_with_valid_time_is_refused() {
+    fn a_crdt_insert_carries_each_row_interval_on_its_op() {
         let (ctx, _dir) = ctx_with_catalog();
-        let rows = vec![crdt_row("k1")];
-        let err = convert_insert(ConvertInsertArgs {
+        let rows = vec![crdt_row("k1"), crdt_row("k2")];
+        let tasks = convert_insert(ConvertInsertArgs {
             collection: "crdt_coll",
             route: WriteRoute::Document,
             rows: &rows,
-            valid_time: &[Some(ValidInterval {
-                from_ms: 10,
-                until_ms: None,
-            })],
+            valid_time: &[
+                Some(ValidInterval {
+                    from_ms: 10,
+                    until_ms: None,
+                }),
+                None,
+            ],
             column_schema: &[],
             if_absent: false,
             primary_key: "id",
             tenant_id: TenantId::new(0),
             ctx: &ctx,
         })
-        .expect_err("refused");
-        assert!(
-            matches!(err, crate::Error::FeatureNotSupported { .. }),
-            "{err:?}"
+        .expect("convert_insert");
+        let carried: Vec<ValidTimeChange> = tasks
+            .iter()
+            .map(|task| match &task.plan {
+                PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+                    fields, valid_time, ..
+                }) => {
+                    let fields = nodedb_physical::physical_plan::decode_fields_body(fields)
+                        .expect("typed fields body");
+                    assert!(
+                        !fields.contains_key("_ts_valid_from")
+                            && !fields.contains_key("_ts_valid_until"),
+                        "the fields never hold the valid-time columns"
+                    );
+                    *valid_time
+                }
+                other => panic!("expected CrdtOp::DocUpsert, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            carried,
+            vec![
+                ValidTimeChange {
+                    from_ms: Some(10),
+                    until_ms: Some(i64::MAX),
+                },
+                ValidTimeChange::default(),
+            ]
         );
     }
 

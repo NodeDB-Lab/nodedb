@@ -158,6 +158,7 @@ mod tests {
             surrogate: Surrogate::new(41),
             partial: false,
             verb: CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         })

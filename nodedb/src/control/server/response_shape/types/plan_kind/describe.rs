@@ -337,6 +337,7 @@ mod tests {
             surrogate: nodedb_types::Surrogate::new(1),
             partial: matches!(verb, CrdtWriteVerb::Update),
             verb,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         })

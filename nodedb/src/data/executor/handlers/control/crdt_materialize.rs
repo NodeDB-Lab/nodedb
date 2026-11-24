@@ -78,6 +78,9 @@ pub(super) struct ProjectedRow<'a> {
     pub surrogate: Surrogate,
     /// See [`CrdtMaterializeWrite::index_text`].
     pub index_text: bool,
+    /// The valid-time change the projected version takes. The write names
+    /// it apart from the row body.
+    pub valid_time: ValidTimeChange,
 }
 
 /// One CRDT row write to materialize into the sparse store.
@@ -242,9 +245,7 @@ impl CoreLoop {
                 surrogate: row.surrogate,
                 value: body,
                 index_text: row.index_text,
-                // A SQL row write names no valid time: the row keeps its
-                // interval.
-                valid_time: ValidTimeChange::default(),
+                valid_time: row.valid_time,
             },
         )?;
         let landed = self

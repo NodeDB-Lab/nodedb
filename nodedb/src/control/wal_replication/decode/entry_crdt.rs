@@ -169,6 +169,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             fields,
             partial,
             verb,
+            valid_time,
             returning,
             rls_filters,
             // The row's own top-level `surrogate` is carried across the wire and
@@ -186,6 +187,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             surrogate: nodedb_types::Surrogate::new(*surrogate),
             partial: *partial,
             verb: *verb,
+            valid_time: *valid_time,
             returning: decode_returning(returning)?,
             rls_filters: rls_filters.clone(),
         })),

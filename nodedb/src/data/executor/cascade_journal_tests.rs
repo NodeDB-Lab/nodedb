@@ -162,6 +162,7 @@ fn crdt_upsert(id: &str, surrogate: u32) -> PhysicalPlan {
         surrogate: Surrogate::new(surrogate),
         partial: false,
         verb: CrdtWriteVerb::Insert,
+        valid_time: Default::default(),
         returning: None,
         rls_filters: Vec::new(),
     })

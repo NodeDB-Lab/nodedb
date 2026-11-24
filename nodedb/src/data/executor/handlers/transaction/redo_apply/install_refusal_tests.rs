@@ -216,6 +216,7 @@ pub(super) fn crdt_upsert() -> PhysicalPlan {
         surrogate: Surrogate::new(71),
         partial: false,
         verb: CrdtWriteVerb::Insert,
+        valid_time: Default::default(),
         returning: None,
         rls_filters: Vec::new(),
     })

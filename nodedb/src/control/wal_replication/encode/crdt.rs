@@ -143,6 +143,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             surrogate,
             partial,
             verb,
+            valid_time,
             returning,
             rls_filters,
         } => ReplicatedWrite::CrdtDocUpsert {
@@ -152,6 +153,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             fields: fields.clone(),
             partial: *partial,
             verb: *verb,
+            valid_time: *valid_time,
             returning: super::entry::encode_returning(returning),
             rls_filters: rls_filters.clone(),
         },

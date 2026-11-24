@@ -6,9 +6,10 @@
 //! sparse projection. Loro holds only the current merged state, one entry
 //! per row id, so UNIQUE judges every present row.
 //!
-//! `_ts_system`, `_ts_valid_from` and `_ts_valid_until` are server-owned on
-//! every CRDT collection. A sync delta, a native apply or a SQL write that
-//! names one is refused as a constraint violation.
+//! `_ts_system`, `_ts_valid_from` and `_ts_valid_until` never live in a CRDT
+//! row body. A sync delta or a native apply whose row names one is refused
+//! as a constraint violation. A SQL write lifts the valid-time columns out
+//! of the row and carries the interval on its op.
 
 use std::time::Duration;
 
@@ -331,10 +332,12 @@ async fn a_sync_delta_writing_valid_until_is_refused_on_every_crdt_collection() 
     }
 }
 
-/// A SQL write naming `_ts_valid_until` is refused on a bitemporal and on a
-/// plain CRDT collection. The row stays absent.
+/// A SQL write naming both valid-time columns lands on a bitemporal CRDT
+/// collection, its interval beside the row. A plain CRDT collection refuses
+/// it, and `_ts_valid_until` alone is refused on both. A refused row stays
+/// absent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sql_write_of_valid_until_is_refused_on_every_crdt_collection() {
+async fn a_sql_write_of_valid_time_lands_only_on_a_bitemporal_crdt_collection() {
     let server = crdt_server().await;
     for collection in [BITEMPORAL, PLAIN] {
         let err = server
@@ -343,11 +346,30 @@ async fn a_sql_write_of_valid_until_is_refused_on_every_crdt_collection() {
                  _ts_valid_until: 1000 }}"
             ))
             .await
-            .expect_err("a reserved-field SQL write must be refused");
+            .expect_err("_ts_valid_until alone must be refused");
         assert!(err.contains("_ts_valid_until"), "{collection}: {err}");
         assert!(
             row_ids(&server, collection).await.is_empty(),
             "{collection}"
         );
     }
+
+    let err = server
+        .exec(&format!(
+            "INSERT INTO {PLAIN} {{ id: 'b', email: 'b@example.com', \
+             _ts_valid_from: 100, _ts_valid_until: 1000 }}"
+        ))
+        .await
+        .expect_err("a plain CRDT collection stores no valid time");
+    assert!(err.contains("bitemporal"), "{err}");
+    assert!(row_ids(&server, PLAIN).await.is_empty());
+
+    server
+        .exec(&format!(
+            "INSERT INTO {BITEMPORAL} {{ id: 'b', email: 'b@example.com', \
+             _ts_valid_from: 100, _ts_valid_until: 1000 }}"
+        ))
+        .await
+        .expect("a bitemporal CRDT collection takes the interval");
+    assert_eq!(row_ids(&server, BITEMPORAL).await, ["b"]);
 }

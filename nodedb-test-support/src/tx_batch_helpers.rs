@@ -371,6 +371,7 @@ pub fn crdt_upsert(collection: &str, doc_id: &str, surrogate: u32) -> PhysicalPl
         surrogate: nodedb_types::Surrogate::new(surrogate),
         partial: false,
         verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+        valid_time: Default::default(),
         returning: None,
         rls_filters: Vec::new(),
     })

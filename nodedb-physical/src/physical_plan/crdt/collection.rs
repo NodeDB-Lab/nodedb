@@ -182,6 +182,7 @@ mod tests {
                 surrogate: Surrogate::new(1),
                 partial: false,
                 verb: crate::physical_plan::CrdtWriteVerb::Insert,
+                valid_time: Default::default(),
                 returning: None,
                 rls_filters: Vec::new(),
             },

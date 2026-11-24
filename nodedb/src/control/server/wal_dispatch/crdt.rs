@@ -219,6 +219,7 @@ pub(crate) fn encode_crdt_op_record(
             surrogate,
             partial,
             verb: _,
+            valid_time,
             returning: _,
             rls_filters: _,
         } => {
@@ -232,6 +233,7 @@ pub(crate) fn encode_crdt_op_record(
                 surrogate: bound_document_surrogate(collection.as_str(), document_id, *surrogate)?,
                 fields: fields.clone(),
                 partial: *partial,
+                valid_time: *valid_time,
             };
             let bytes = encode_crdt_doc_op_payload(payload)?;
             Some((CrdtRecordKind::DocOp, bytes))
@@ -477,6 +479,7 @@ mod tests {
             surrogate: Surrogate::new(3),
             partial: false,
             verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         });
