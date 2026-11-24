@@ -39,6 +39,7 @@ fn make_event(source: EventSource, op: WriteOp, collection: &str) -> WriteEvent 
         old_value: None,
         system_time_ms: None,
         valid_time_ms: None,
+        valid_interval: None,
         user_id: None,
         statement_digest: None,
         // The write committed now, so the event stays in age retention.

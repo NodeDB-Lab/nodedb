@@ -180,6 +180,14 @@ pub struct RowPushMsg {
     pub payload: Vec<u8>,
     /// Whether the row was written or removed.
     pub op: RowOp,
+    /// First valid instant of the row version the upsert reflects, in ms
+    /// since the Unix epoch. Origin sends the stored bound.
+    ///
+    /// `[i64::MIN, i64::MAX)` is all time. A delete carries all time, and
+    /// the receiver reads no interval from it.
+    pub valid_from_ms: i64,
+    /// End of validity of the row version the upsert reflects, exclusive.
+    pub valid_until_ms: i64,
     /// Origin-assigned WAL LSN for the write, when known (`0` otherwise).
     #[serde(default)]
     pub lsn: u64,
@@ -240,5 +248,26 @@ mod tests {
         assert_eq!(decoded.name, "embeddings");
         assert_eq!(decoded.purge_index, 987_654_321);
         assert_eq!(decoded.incarnation, Hlc::new(1_700_000_000_000_000_000, 2));
+    }
+
+    #[test]
+    fn row_push_carries_the_valid_interval() {
+        let msg = RowPushMsg {
+            collection: "docs".into(),
+            document_id: "d1".into(),
+            payload: vec![0x80],
+            op: RowOp::Upsert,
+            valid_from_ms: 100,
+            valid_until_ms: 200,
+            lsn: 7,
+            peer_id: 1,
+            sequence: 3,
+        };
+        let frame = SyncFrame::new_msgpack(SyncMessageType::RowPush, &msg).unwrap();
+        let decoded: RowPushMsg = SyncFrame::from_bytes(&frame.to_bytes())
+            .unwrap()
+            .decode_body()
+            .unwrap();
+        assert_eq!((decoded.valid_from_ms, decoded.valid_until_ms), (100, 200));
     }
 }

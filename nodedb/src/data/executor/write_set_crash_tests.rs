@@ -425,6 +425,7 @@ fn target_row(note: &str, sys_from: i64) -> WriteSetEntry {
         crate::types::document_event::DocumentPutEvent {
             new_value: value,
             old_value: None,
+            valid_interval: (i64::MIN, i64::MAX),
         },
     )
     .in_collection(TOTALS.to_string())

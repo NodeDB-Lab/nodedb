@@ -32,6 +32,11 @@ pub struct OutboundDelta {
     pub audience: DeltaAudience,
     /// Write operation type.
     pub op: DeltaOp,
+    /// The stored valid interval `(valid_from_ms, valid_until_ms)` of the
+    /// row version an upsert reflects. The `RowPush` frame carries it
+    /// beside the post-image. A delete carries `[i64::MIN, i64::MAX)`, and
+    /// the receiver reads no interval from it.
+    pub valid_interval: (i64, i64),
     /// WAL LSN on the source node. Used for ordering and dedup.
     pub lsn: u64,
     /// Tenant context.
@@ -177,6 +182,7 @@ mod tests {
             prior_payload: Some(vec![5, 6]),
             audience: DeltaAudience::Subscribers,
             op: DeltaOp::Upsert,
+            valid_interval: (100, 200),
             lsn: 1500,
             tenant_id: 1,
             peer_id: 42,
@@ -190,6 +196,7 @@ mod tests {
         assert_eq!(decoded.op, DeltaOp::Upsert);
         assert_eq!(decoded.prior_payload, Some(vec![5, 6]));
         assert_eq!(decoded.audience, DeltaAudience::Subscribers);
+        assert_eq!(decoded.valid_interval, (100, 200));
     }
 
     #[test]

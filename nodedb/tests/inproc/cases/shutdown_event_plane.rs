@@ -42,6 +42,7 @@ fn make_write_event(seq: u64, lsn_val: u64) -> WriteEvent {
         old_value: None,
         system_time_ms: None,
         valid_time_ms: None,
+        valid_interval: None,
         user_id: None,
         statement_digest: None,
         // The write committed now, so the event stays in age retention.

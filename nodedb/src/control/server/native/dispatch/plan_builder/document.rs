@@ -257,6 +257,7 @@ pub(crate) async fn build_range_scan(
         upper: fields.upper_bound.clone(),
         limit,
         rls_filters: Vec::new(),
+        with_valid_time: false,
     }))
 }
 

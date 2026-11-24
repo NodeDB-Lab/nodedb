@@ -217,6 +217,7 @@ mod tests {
         let event = DocumentPutEvent {
             new_value: vec![1],
             old_value: Some(vec![0u8; MAX_OLD_EVENT_IMAGE_BYTES + 1]),
+            valid_interval: (i64::MIN, i64::MAX),
         };
         check_installed_row("orders", "o1", &[1], &[1], &event).expect_err("refused");
     }
@@ -228,6 +229,7 @@ mod tests {
         let event = DocumentPutEvent {
             new_value: vec![1],
             old_value: Some(vec![0u8; MAX_ROW_IMAGE_BYTES + 1]),
+            valid_interval: (i64::MIN, i64::MAX),
         };
         check_installed_row("orders", "o1", &[1], &[1], &event).expect("within the prior limit");
     }

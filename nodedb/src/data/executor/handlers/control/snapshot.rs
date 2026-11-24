@@ -23,6 +23,8 @@ pub(in crate::data::executor) struct RangeScanArgs<'a> {
     /// returned. The index-narrowed and full-scan paths both filter, so
     /// which one the collection happens to take is not observable.
     pub rls_filters: &'a [u8],
+    /// Each envelope names its row's stored valid interval.
+    pub with_valid_time: bool,
 }
 
 impl CoreLoop {

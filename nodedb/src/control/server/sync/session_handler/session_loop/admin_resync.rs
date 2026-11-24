@@ -68,9 +68,20 @@ pub(super) fn family_resync(
     database_id: DatabaseId,
     family: DefinitionFamily,
 ) -> crate::Result<SyncFrame> {
-    let rows = family_rows(shared, tenant_id, database_id, family)?;
+    use crate::data::executor::response_codec::{StampedRow, encode_stamped_document_rows};
+
+    // A definition keeps no valid interval, so each row holds for all time.
+    let rows: Vec<StampedRow> = family_rows(shared, tenant_id, database_id, family)?
+        .into_iter()
+        .map(|(id, data)| StampedRow {
+            id,
+            data,
+            valid_from_ms: i64::MIN,
+            valid_until_ms: i64::MAX,
+        })
+        .collect();
     let doc_count = rows.len();
-    let data = crate::data::executor::response_codec::encode_raw_document_rows(&rows)?;
+    let data = encode_stamped_document_rows(&rows);
     let msg = CollectionResyncMsg {
         collection: family.collection().to_string(),
         shape_ids: Vec::new(),

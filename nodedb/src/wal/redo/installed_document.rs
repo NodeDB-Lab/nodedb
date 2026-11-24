@@ -118,6 +118,7 @@ mod tests {
             event: crate::types::document_event::DocumentPutEvent {
                 new_value: vec![0x81, 0xa1, b'x', 2],
                 old_value: Some(vec![0x80]),
+                valid_interval: (2, 8),
             },
             image: InstalledDocument {
                 canonical: vec![0x81, 0xa1, b'x', 1],

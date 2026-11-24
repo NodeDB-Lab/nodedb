@@ -274,14 +274,20 @@ impl CoreLoop {
         let tid = task.request.tenant_id.as_u64();
         let record_source = task.request.event_source;
         let id = write.identity.as_str();
-        let (new_value, old_value, image_fault, op) = match write.event {
+        let (new_value, old_value, image_fault, op, valid_interval) = match write.event {
             Some(event) => {
                 let op = if event.old_value.is_some() {
                     WriteOp::Update
                 } else {
                     WriteOp::Insert
                 };
-                (Some(event.new_value), event.old_value, None, op)
+                (
+                    Some(event.new_value),
+                    event.old_value,
+                    None,
+                    op,
+                    Some(event.valid_interval),
+                )
             }
             None => {
                 // A deleted strict row that does not decode names its image fault.
@@ -289,7 +295,13 @@ impl CoreLoop {
                     self.stored_event_image(database_id, tid, &write.collection, id, stored)
                 });
                 let image_fault = ImageFault::of(false, matches!(old_image, Some(Err(_))));
-                (None, old_image.and_then(Result::ok), image_fault, write.op)
+                (
+                    None,
+                    old_image.and_then(Result::ok),
+                    image_fault,
+                    write.op,
+                    None,
+                )
             }
         };
         let source = rows.source(
@@ -301,6 +313,7 @@ impl CoreLoop {
         Ok(DeferredWrite {
             new_value,
             old_value,
+            valid_interval,
             image_fault,
             source,
             collection: write.collection,
@@ -363,6 +376,7 @@ impl CoreLoop {
                     row_id: RowId::Batch,
                     new_value: Some(&value),
                     old_value: None,
+                    valid_interval: None,
                     image_fault: None,
                 },
             );

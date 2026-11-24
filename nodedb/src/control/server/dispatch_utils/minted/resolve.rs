@@ -226,6 +226,7 @@ mod tests {
                 crate::types::document_event::DocumentPutEvent {
                     new_value: vec![0x80],
                     old_value: None,
+                    valid_interval: (i64::MIN, i64::MAX),
                 },
             ));
         resolve_on_response(&wal, owner(), 0, &accepted, minted)

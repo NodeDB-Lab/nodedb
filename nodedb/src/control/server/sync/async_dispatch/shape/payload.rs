@@ -5,8 +5,9 @@
 //!
 //! A shape snapshot seeds an offline replica, so whatever leaves here is
 //! persisted on the device rather than merely displayed once. The Data-Plane
-//! payload arrives as a msgpack array of `{id, data}` envelopes whose `data`
-//! value is the stored row map verbatim, and it is shipped to the client as-is
+//! payload arrives as a msgpack array of `{id, data, valid_from_ms,
+//! valid_until_ms}` envelopes. `data` is the stored row map verbatim, and the
+//! two bounds are its current version's stored interval. It ships as-is
 //! — it never reaches the named-projection shaping core where a SELECT's rows
 //! are redacted. The subscriber's column-redaction rules are therefore applied
 //! to those stored bytes here, through the same
@@ -119,7 +120,7 @@ fn collect_predicate_fields(filter: &MetadataFilter, out: &mut Vec<String>) -> b
 /// Everything needed to turn a raw snapshot payload into the delivered
 /// snapshot.
 pub(super) struct SnapshotPayload<'a> {
-    /// Raw Data-Plane scan payload: a msgpack array of `{id, data}` envelopes.
+    /// Raw Data-Plane scan payload: a msgpack array of stamped envelopes.
     pub payload: Vec<u8>,
     /// One serialized `MetadataFilter` per shape the snapshot covers. A row
     /// is delivered when any of them matches it. An empty predicate matches
@@ -147,15 +148,14 @@ pub(super) fn finalize_snapshot(
     req: SnapshotPayload<'_>,
 ) -> Result<ShapeSnapshotData, SnapshotFailure> {
     use crate::control::server::sync::shape::handler::decode_document_or_empty;
-    use crate::data::executor::response_codec::{
-        RowContext, encode_raw_document_rows, scan_rows_in_context,
-    };
+    use crate::data::executor::response_codec::{encode_stamped_document_rows, scan_stamped_rows};
     use nodedb_query::metadata_filter::matches_metadata_filter;
 
-    // A shape snapshot is a document scan: `{id, data}` envelopes. A payload
-    // in no envelope shape cannot be delivered safely, so the subscriber is
-    // told its snapshot failed.
-    let docs = match scan_rows_in_context(&req.payload, RowContext::ScanEnvelope) {
+    // A shape snapshot is a stamped document scan: `{id, data,
+    // valid_from_ms, valid_until_ms}` envelopes. A payload in no such shape
+    // cannot be delivered safely, so the subscriber is told its snapshot
+    // failed.
+    let docs = match scan_stamped_rows(&req.payload) {
         Ok(docs) => docs,
         Err(err) => {
             warn!(
@@ -208,10 +208,10 @@ pub(super) fn finalize_snapshot(
     };
 
     let row_redaction = redacting.then_some(req.redaction);
-    let mut matching: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut matching = Vec::new();
 
-    for (doc_id, mut data_bytes) in docs {
-        if !redact_document_row_bytes(row_redaction, req.store, &mut data_bytes) {
+    for mut row in docs {
+        if !redact_document_row_bytes(row_redaction, req.store, &mut row.data) {
             warn!(
                 shape_id = req.shape_id,
                 "shape snapshot: a row covered by a redaction policy could not be \
@@ -224,35 +224,24 @@ pub(super) fn finalize_snapshot(
         }
         let matches = match &filters {
             Some(filters) => {
-                let row = decode_document_or_empty(&data_bytes);
+                let doc = decode_document_or_empty(&row.data);
                 filters
                     .iter()
-                    .any(|filter| matches_metadata_filter(&row, filter))
+                    .any(|filter| matches_metadata_filter(&doc, filter))
             }
             None => true,
         };
         if matches {
-            matching.push((doc_id, data_bytes));
+            matching.push(row);
         }
     }
 
+    // Each row keeps the stored interval its envelope named.
     let doc_count = matching.len();
-    match encode_raw_document_rows(&matching) {
-        Ok(data) => Ok(ShapeSnapshotData { data, doc_count }),
-        Err(err) => {
-            // Fail closed: a re-encode failure ships no rows, and an empty
-            // snapshot would assert the shape matches nothing.
-            warn!(
-                shape_id = req.shape_id,
-                error = %err,
-                "shape snapshot: failed to encode filtered rows; sending a snapshot reject"
-            );
-            Err(SnapshotFailure::new(
-                ShapeSnapshotRefusal::MalformedRows,
-                format!("the filtered rows do not encode: {err}"),
-            ))
-        }
-    }
+    Ok(ShapeSnapshotData {
+        data: encode_stamped_document_rows(&matching),
+        doc_count,
+    })
 }
 
 #[cfg(test)]
@@ -261,10 +250,13 @@ mod tests {
 
     use crate::control::security::redaction::{RedactionMode, RedactionPolicy, RedactionRule};
     use crate::data::executor::response_codec::{
-        RowContext, encode_raw_document_rows, scan_rows_in_context,
+        StampedRow, encode_raw_document_rows, encode_stamped_document_rows, scan_stamped_rows,
     };
 
     use super::*;
+
+    /// The stored interval every test row carries.
+    const VALID: (i64, i64) = (100, 200);
 
     fn store_with_mask(collection: &str, role: &str, field: &str) -> RedactionStore {
         let store = RedactionStore::new();
@@ -290,29 +282,34 @@ mod tests {
         )
     }
 
-    /// A Data-Plane document scan payload: the `{id, data}` envelope array the
-    /// snapshot path ships to the device verbatim.
+    /// A Data-Plane stamped scan payload: the envelope array the snapshot
+    /// path ships to the device verbatim.
     fn scan_payload(rows: &[(&str, serde_json::Value)]) -> Vec<u8> {
-        let encoded: Vec<(String, Vec<u8>)> = rows
+        let encoded: Vec<StampedRow> = rows
             .iter()
-            .map(|(id, body)| {
-                (
-                    (*id).to_string(),
-                    nodedb_types::json_to_msgpack(body).expect("encode stored row"),
-                )
+            .map(|(id, body)| StampedRow {
+                id: (*id).to_string(),
+                data: nodedb_types::json_to_msgpack(body).expect("encode stored row"),
+                valid_from_ms: VALID.0,
+                valid_until_ms: VALID.1,
             })
             .collect();
-        encode_raw_document_rows(&encoded).expect("encode scan payload")
+        encode_stamped_document_rows(&encoded)
     }
 
     fn rows_of(snapshot: &ShapeSnapshotData) -> Vec<(String, serde_json::Value)> {
-        scan_rows_in_context(&snapshot.data, RowContext::ScanEnvelope)
+        scan_stamped_rows(&snapshot.data)
             .expect("snapshot rows split")
             .into_iter()
-            .map(|(id, data)| {
+            .map(|row| {
+                assert_eq!(
+                    (row.valid_from_ms, row.valid_until_ms),
+                    VALID,
+                    "every delivered row keeps its stored interval"
+                );
                 (
-                    id,
-                    nodedb_types::json_from_msgpack(&data).expect("decode delivered row"),
+                    row.id,
+                    nodedb_types::json_from_msgpack(&row.data).expect("decode delivered row"),
                 )
             })
             .collect()
@@ -486,8 +483,12 @@ mod tests {
         // so the rules have nothing to match and the row cannot be cleared.
         let not_a_row =
             nodedb_types::json_to_msgpack(&serde_json::json!("not-a-row")).expect("encode");
-        let payload =
-            encode_raw_document_rows(&[("u1".to_string(), not_a_row)]).expect("encode payload");
+        let payload = encode_stamped_document_rows(&[StampedRow {
+            id: "u1".to_string(),
+            data: not_a_row,
+            valid_from_ms: VALID.0,
+            valid_until_ms: VALID.1,
+        }]);
 
         assert_eq!(
             finalize(payload, &[], &redaction_for("users", "support"), &store)
@@ -506,9 +507,23 @@ mod tests {
         use crate::control::server::sync::wire::{SyncFrame, SyncMessageType};
         use nodedb_types::sync::wire::ShapeSnapshotRejectMsg;
 
-        let flat = encode_raw_document_rows(&[]).expect("encode empty payload");
+        let empty = encode_stamped_document_rows(&[]);
         let store = RedactionStore::new();
-        assert!(finalize(flat, &[], &redaction_for("users", "support"), &store).is_ok());
+        assert!(finalize(empty, &[], &redaction_for("users", "support"), &store).is_ok());
+
+        // An envelope that names no interval is refused, never read as all
+        // time.
+        let unstamped = encode_raw_document_rows(&[(
+            "u1".to_string(),
+            nodedb_types::json_to_msgpack(&serde_json::json!({"k": 1})).expect("encode row"),
+        )])
+        .expect("encode payload");
+        assert_eq!(
+            finalize(unstamped, &[], &redaction_for("users", "support"), &store)
+                .expect_err("an unstamped envelope is refused")
+                .refusal,
+            ShapeSnapshotRefusal::MalformedRows
+        );
 
         let not_envelopes =
             nodedb_types::json_to_msgpack(&serde_json::json!([{"k": 1}])).expect("encode rows");

@@ -26,6 +26,8 @@
 //!   native object rows decode to typed values or render as JSON.
 //! - `arrow` — Arrow IPC encoder for columnar transport.
 //! - `stage_images` — the `RETURNING` images a Calvin stage answers with.
+//! - `stamped` — sync snapshot rows that carry each row's stored valid
+//!   interval.
 //! - `hits` — hit-row structs (Vector / Text / Hybrid search, GraphRag, etc.)
 //!   plus their `ToMessagePack` impls.
 
@@ -38,6 +40,7 @@ mod raw;
 mod rows;
 mod search_hits;
 mod stage_images;
+mod stamped;
 
 pub use arrow::encode_as_arrow_ipc;
 pub(in crate::data::executor) use decode::decode_response_to_docs;
@@ -69,3 +72,4 @@ pub use search_hits::{
     hybrid_hit_surrogates, vector_hit_surrogates,
 };
 pub(crate) use stage_images::{StagedImageRow, StagedPlanImages, StagedReturningImages};
+pub use stamped::{StampedRow, encode_stamped_document_rows, scan_stamped_rows};

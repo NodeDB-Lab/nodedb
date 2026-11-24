@@ -101,6 +101,7 @@ mod tests {
                 event: Some(DocumentPutEvent {
                     new_value: vec![1, 2, 3],
                     old_value: Some(vec![4]),
+                    valid_interval: (100, 200),
                 }),
                 emits_event: true,
             },

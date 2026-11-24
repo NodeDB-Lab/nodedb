@@ -466,6 +466,7 @@ mod tests {
         version: RowVersion,
     ) -> WriteSetEntry {
         let value = test_body(payload);
+        let valid_interval = (version.valid_from_ms, version.valid_until_ms);
         WriteSetEntry::installed_put(
             surrogate,
             identity,
@@ -479,6 +480,7 @@ mod tests {
             crate::types::document_event::DocumentPutEvent {
                 new_value: value,
                 old_value: None,
+                valid_interval,
             },
         )
     }
@@ -991,6 +993,7 @@ mod tests {
                     crate::types::document_event::DocumentPutEvent {
                         new_value: vec![0x80],
                         old_value: None,
+                        valid_interval: (i64::MIN, i64::MAX),
                     },
                 )
             })

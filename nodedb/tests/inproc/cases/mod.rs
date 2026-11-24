@@ -232,6 +232,7 @@ mod sync_handshake_jwt_auth;
 mod sync_purge_catch_up;
 mod sync_push_gating;
 mod sync_row_push_authorization;
+mod sync_row_push_valid_time;
 mod sync_shape_read_authorization;
 mod sync_state_transition_by_role;
 mod system_task_call_sites;

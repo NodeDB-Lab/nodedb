@@ -71,6 +71,7 @@ fn value_in_bounds(value: &str, lower: Option<&[u8]>, upper: Option<&[u8]>) -> b
 impl CoreLoop {
     /// RANGE scan: current-version rows whose `field` falls in
     /// `[lower, upper)`, sorted ascending by `field` and capped at `limit`.
+    /// An empty `field` admits every row, in storage-key order.
     pub(in crate::data::executor) fn execute_range_scan_versioned(
         &self,
         task: &ExecutionTask,
@@ -85,7 +86,11 @@ impl CoreLoop {
             upper,
             limit,
             rls_filters,
+            with_valid_time,
         } = args;
+        // A scan with an empty `field` reads every current row: a sync
+        // snapshot reads its collection this way.
+        let ranged = !field.is_empty();
 
         // Decoding the filter set once, before the predicate closure, keeps a
         // malformed filter from being silently treated as "no policy" per row.
@@ -139,10 +144,14 @@ impl CoreLoop {
                 false
             }
             Ok(doc) => {
-                let values =
-                    crate::engine::document::store::extract_index_values(&doc, field, false);
-                if !values.iter().any(|v| value_in_bounds(v, lower, upper)) {
-                    return false;
+                // An empty `field` names no column, so every row is in range.
+                // The whole body is no scalar, so a bounds test drops every row.
+                if ranged {
+                    let values =
+                        crate::engine::document::store::extract_index_values(&doc, field, false);
+                    if !values.iter().any(|v| value_in_bounds(v, lower, upper)) {
+                        return false;
+                    }
                 }
                 // Row-level security decides on the same decoded body. A filter
                 // that errors excludes the row and fails the scan through the
@@ -272,6 +281,19 @@ impl CoreLoop {
         // extraction) and the raw row codec operate on one encoding. Strict
         // Binary Tuples decode to msgpack via the schema; schemaless bodies
         // are already msgpack.
+        let intervals = if with_valid_time {
+            match self.scanned_row_intervals(
+                database_id,
+                tid,
+                collection,
+                scanned.iter().map(|(id, _)| id),
+            ) {
+                Ok(intervals) => Some(intervals),
+                Err(e) => return self.response_error(task, e),
+            }
+        } else {
+            None
+        };
         let mut rows: Vec<(String, Vec<u8>)> = Vec::with_capacity(scanned.len());
         for (id, body) in scanned {
             let mp = match &strict_schema {
@@ -300,16 +322,24 @@ impl CoreLoop {
         }
 
         // Sort ascending by `field` and cap at `limit`, whichever path read
-        // the rows.
-        let sort_keys = [nodedb_physical::physical_plan::SortKeySpec::column(
-            field, true,
-        )];
-        let decimal_keys = sort::decimal_sort_keys(&sort_keys, strict_schema.as_ref());
-        if let Err(e) = sort::sort_rows(&mut rows, &sort_keys, &decimal_keys, &crs) {
-            return self.response_error(task, ErrorCode::from(e));
+        // the rows. An empty `field` keeps the storage-key order.
+        if ranged {
+            let sort_keys = [nodedb_physical::physical_plan::SortKeySpec::column(
+                field, true,
+            )];
+            let decimal_keys = sort::decimal_sort_keys(&sort_keys, strict_schema.as_ref());
+            if let Err(e) = sort::sort_rows(&mut rows, &sort_keys, &decimal_keys, &crs) {
+                return self.response_error(task, ErrorCode::from(e));
+            }
         }
         rows.truncate(limit);
 
+        if let Some(intervals) = intervals {
+            return match super::range_scan_stamps::encode_stamped(collection, rows, &intervals) {
+                Ok(payload) => self.response_with_payload(task, payload),
+                Err(e) => self.response_error(task, e),
+            };
+        }
         match response_codec::encode_raw_document_rows(&rows) {
             Ok(payload) => self.response_with_payload(task, payload),
             Err(e) => self.response_error(task, ErrorCode::from(e)),

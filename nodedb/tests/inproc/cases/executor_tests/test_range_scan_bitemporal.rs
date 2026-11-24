@@ -163,6 +163,7 @@ fn range_scan_scores(
             upper: upper.map(|b| b.to_vec()),
             limit: 100,
             rls_filters: Vec::new(),
+            with_valid_time: false,
         }),
     );
     assert_eq!(resp.status, Status::Ok, "RangeScan status");

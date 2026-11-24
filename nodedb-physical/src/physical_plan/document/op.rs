@@ -271,6 +271,12 @@ pub enum DocumentOp {
         /// same shape `KvOp::Get` and `DocumentOp::PointGet` use.
         #[serde(default)]
         rls_filters: Vec<u8>,
+        /// Each row's envelope also names the stored valid interval of the
+        /// row's current version: `{id, data, valid_from_ms,
+        /// valid_until_ms}`. A sync snapshot sets it, because a row body
+        /// holds no interval.
+        #[serde(default)]
+        with_valid_time: bool,
     },
 
     /// Register collection with secondary indexes and storage mode (DDL).

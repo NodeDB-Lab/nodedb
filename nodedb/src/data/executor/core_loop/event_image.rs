@@ -128,6 +128,7 @@ impl CoreLoop {
         let event = crate::types::document_event::DocumentPutEvent {
             new_value,
             old_value,
+            valid_interval: (image.version.valid_from_ms, image.version.valid_until_ms),
         };
         // Every image the row's write-set entry journals is held to the row
         // limit before the caller commits, so a refusal leaves no row, no

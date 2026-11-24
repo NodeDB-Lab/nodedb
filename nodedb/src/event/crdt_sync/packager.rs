@@ -170,6 +170,7 @@ impl DeltaPackager {
             prior_payload,
             audience: DeltaAudience::Subscribers,
             op,
+            valid_interval: outbound_interval(op, event.valid_interval),
             lsn: event.lsn.as_u64(),
             tenant_id: event.tenant_id.as_u64(),
             peer_id: ORIGIN_PEER_ID.load(Ordering::Relaxed),
@@ -187,6 +188,20 @@ impl DeltaPackager {
         );
 
         true
+    }
+}
+
+/// The interval an outbound delta of `op` carries.
+///
+/// An upsert carries the stored interval the event names. A write with no
+/// interval apart from its body is a row of an engine that versions no
+/// valid time beside the body, so its version holds for all time. A delete
+/// is a tombstone and carries all time.
+fn outbound_interval(op: DeltaOp, stored: Option<(i64, i64)>) -> (i64, i64) {
+    const ALL_TIME: (i64, i64) = (i64::MIN, i64::MAX);
+    match op {
+        DeltaOp::Upsert => stored.unwrap_or(ALL_TIME),
+        DeltaOp::Delete => ALL_TIME,
     }
 }
 
@@ -229,6 +244,7 @@ mod tests {
             old_value: None,
             system_time_ms: None,
             valid_time_ms: None,
+            valid_interval: Some((100, 200)),
             user_id: None,
             statement_digest: None,
             commit_hlc: Some(crate::event::test_utils::test_commit_hlc()),
@@ -353,6 +369,25 @@ mod tests {
         assert!(packager.package_and_enqueue(&insert, None, None, &delivery));
         let delta = rx.try_recv().expect("insert delta");
         assert_eq!(delta.prior_payload, None);
+    }
+
+    /// An upsert carries the stored interval of the version it reflects. A
+    /// delete carries all time.
+    #[test]
+    fn an_upsert_carries_the_stored_interval_and_a_delete_carries_none() {
+        let packager = DeltaPackager::new();
+        let (delivery, mut rx, _crx) = subscribed_delivery();
+
+        let insert = make_event(EventSource::User, WriteOp::Insert);
+        assert!(packager.package_and_enqueue(&insert, None, None, &delivery));
+        assert_eq!(rx.try_recv().expect("insert").valid_interval, (100, 200));
+
+        let delete = make_event(EventSource::User, WriteOp::Delete);
+        assert!(packager.package_and_enqueue(&delete, None, None, &delivery));
+        assert_eq!(
+            rx.try_recv().expect("delete").valid_interval,
+            (i64::MIN, i64::MAX)
+        );
     }
 
     /// Outside the default database a write event names its collection

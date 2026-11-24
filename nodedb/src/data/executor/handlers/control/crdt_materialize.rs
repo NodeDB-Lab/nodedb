@@ -364,11 +364,17 @@ impl CoreLoop {
         // (non-User events do not cascade).
         self.emit_put_event(
             task,
-            tid,
-            collection,
-            RowIdentity::from_user_key(document_id),
-            value,
-            outcome.prior_value.as_deref(),
+            crate::data::executor::core_loop::event_emit::PutEvent {
+                tid,
+                collection,
+                identity: RowIdentity::from_user_key(document_id),
+                new_stored: value,
+                prior_stored: outcome.prior_value.as_deref(),
+                valid_interval: (
+                    outcome.installed.version.valid_from_ms,
+                    outcome.installed.version.valid_until_ms,
+                ),
+            },
         );
         if self.recording_redo_undo() {
             let mut undo = Vec::new();

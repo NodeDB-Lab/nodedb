@@ -20,6 +20,19 @@ pub(in crate::data::executor) struct GraphEdgeEvent<'a> {
     pub properties: Option<&'a [u8]>,
 }
 
+/// Bundled arguments for [`CoreLoop::emit_put_event`].
+pub(in crate::data::executor) struct PutEvent<'a> {
+    pub tid: u64,
+    pub collection: &'a str,
+    pub identity: crate::engine::document::store::RowIdentity,
+    /// The bytes the put stored.
+    pub new_stored: &'a [u8],
+    /// The bytes storage held before the put, if any.
+    pub prior_stored: Option<&'a [u8]>,
+    /// The stored valid interval of the version the put wrote.
+    pub valid_interval: (i64, i64),
+}
+
 /// Bundled arguments for [`CoreLoop::emit_event_with_row_id_as`].
 pub(in crate::data::executor) struct RowWriteEvent<'a> {
     pub collection: &'a str,
@@ -27,6 +40,9 @@ pub(in crate::data::executor) struct RowWriteEvent<'a> {
     pub row_id: crate::event::types::RowId,
     pub new_value: Option<&'a [u8]>,
     pub old_value: Option<&'a [u8]>,
+    /// The stored valid interval of the document version an insert or
+    /// update wrote. `None` for every other write.
+    pub valid_interval: Option<(i64, i64)>,
     /// The image that did not render; its slot above is `None`.
     pub image_fault: Option<ImageFault>,
 }
@@ -50,15 +66,20 @@ impl CoreLoop {
     ///
     /// A stored strict row that does not decode has no image: its slot is
     /// `None` and the event names the fault.
+    ///
     pub(in crate::data::executor) fn emit_put_event(
         &mut self,
         task: &super::super::task::ExecutionTask,
-        tid: u64,
-        collection: &str,
-        identity: crate::engine::document::store::RowIdentity,
-        new_stored: &[u8],
-        prior_stored: Option<&[u8]>,
+        put: PutEvent<'_>,
     ) {
+        let PutEvent {
+            tid,
+            collection,
+            identity,
+            new_stored,
+            prior_stored,
+            valid_interval,
+        } = put;
         let database_id = task.request.database_id.as_u64();
         let id = identity.as_str();
         let new_image = self.stored_event_image(database_id, tid, collection, id, new_stored);
@@ -82,6 +103,7 @@ impl CoreLoop {
                 row_id: crate::event::types::RowId::row(identity),
                 new_value: new_image.as_deref().ok(),
                 old_value: old_image.as_ref().and_then(|image| image.as_deref().ok()),
+                valid_interval: Some(valid_interval),
                 image_fault,
             },
         );
@@ -108,6 +130,7 @@ impl CoreLoop {
                 row_id: crate::event::types::RowId::row(identity),
                 new_value: Some(&event.new_value),
                 old_value: event.old_value.as_deref(),
+                valid_interval: Some(event.valid_interval),
                 image_fault: None,
             },
         );
@@ -145,6 +168,7 @@ impl CoreLoop {
                 row_id: crate::event::types::RowId::row(identity),
                 new_value: None,
                 old_value: old_image.as_ref().and_then(|image| image.as_deref().ok()),
+                valid_interval: None,
                 image_fault,
             },
         );
@@ -185,6 +209,7 @@ impl CoreLoop {
                 row_id,
                 new_value,
                 old_value,
+                valid_interval: None,
                 image_fault: None,
             },
         );
@@ -204,6 +229,7 @@ impl CoreLoop {
             row_id,
             new_value,
             old_value,
+            valid_interval,
             image_fault,
         } = event;
         if self.events.producer.is_none() {
@@ -232,6 +258,7 @@ impl CoreLoop {
             old_value: old_value.map(Arc::from),
             system_time_ms,
             valid_time_ms,
+            valid_interval,
             user_id: task.request.user_id.clone(),
             statement_digest: task.request.statement_digest.clone(),
             commit_hlc: task.request.commit_hlc,
@@ -315,6 +342,7 @@ impl CoreLoop {
             old_value: None,
             system_time_ms: None,
             valid_time_ms: None,
+            valid_interval: None,
             user_id: None,
             statement_digest: None,
             commit_hlc: None,

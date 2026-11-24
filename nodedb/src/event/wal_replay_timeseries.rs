@@ -96,6 +96,7 @@ pub(crate) fn replayed_timeseries_events(
             old_value: None,
             system_time_ms,
             valid_time_ms,
+            valid_interval: None,
             user_id: None,
             statement_digest: None,
             commit_hlc: scope.commit_hlc,

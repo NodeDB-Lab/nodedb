@@ -438,6 +438,7 @@ mod tests {
             prior_payload: None,
             audience: DeltaAudience::Subscribers,
             op: DeltaOp::Upsert,
+            valid_interval: (i64::MIN, i64::MAX),
             lsn,
             tenant_id: 1,
             peer_id: 42,

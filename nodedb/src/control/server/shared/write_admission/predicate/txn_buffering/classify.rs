@@ -658,6 +658,7 @@ mod tests {
                 upper: None,
                 limit: 0,
                 rls_filters: Vec::new(),
+                with_valid_time: false,
             }),
             PhysicalPlan::Document(DocumentOp::Register {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

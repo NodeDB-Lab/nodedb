@@ -224,6 +224,8 @@ pub(super) async fn document_snapshot(
             upper: None,
             limit: usize::MAX,
             rls_filters: Vec::new(),
+            // Each row carries its stored interval: the body holds none.
+            with_valid_time: true,
         })
     };
 
