@@ -391,6 +391,7 @@ pub(crate) async fn apply_delta_and_finalize(
         delta_signature: delta_msg.delta_signature,
         signing_required,
         valid_time,
+        interval_only: delta_msg.interval_only,
     });
 
     // Extracted before `plan` is moved into `authorize_sync_task` below, and
@@ -556,6 +557,7 @@ mod tests {
             checksum: 0,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 1,
             epoch: 1,

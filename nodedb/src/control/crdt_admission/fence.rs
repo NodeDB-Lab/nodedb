@@ -52,6 +52,7 @@ pub(super) fn stamp_fence(plan: PhysicalPlan, digest: [u8; 32]) -> crate::Result
             delta_signature,
             signing_required,
             valid_time,
+            interval_only,
         }) => Ok(PhysicalPlan::Crdt(CrdtOp::ApplyAuthenticated {
             collection,
             document_id,
@@ -68,6 +69,7 @@ pub(super) fn stamp_fence(plan: PhysicalPlan, digest: [u8; 32]) -> crate::Result
             delta_signature,
             signing_required,
             valid_time,
+            interval_only,
         })),
         _ => Err(crate::Error::CrdtAdmissionInvalidPlan {
             reason: "validated CRDT Apply plan was changed before fence stamping",

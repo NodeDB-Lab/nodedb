@@ -39,6 +39,12 @@ pub struct DeltaPushMsg {
     /// `None` with a `valid_from_ms` is open-ended. Origin refuses an end
     /// without a start, and an empty interval.
     pub valid_until_ms: Option<i64>,
+    /// The delta changes the row's valid interval only. `delta` is empty
+    /// and the envelope names at least one bound. Origin writes a new
+    /// version of the existing row with its current body and the interval.
+    /// Origin refuses one for a missing row or a collection without valid
+    /// time. The signature binds this flag.
+    pub interval_only: bool,
     /// Device wall clock when the delta was pushed, in ms since the Unix
     /// epoch. Origin compares it to its own clock for the skew warning.
     pub device_sent_ms: i64,
@@ -51,7 +57,7 @@ pub struct DeltaPushMsg {
     /// Authenticated device identifier used in delta-key derivation.
     pub device_id: u64,
     /// HMAC-SHA256 over the session epoch, collection, document id, both
-    /// valid-time bounds, exact delta bytes, and the authenticated
+    /// valid-time bounds, the interval-only flag, exact delta bytes, and the authenticated
     /// user/device/sequence tuple.
     /// All zeros denotes an unsigned delta.
     pub delta_signature: [u8; 32],

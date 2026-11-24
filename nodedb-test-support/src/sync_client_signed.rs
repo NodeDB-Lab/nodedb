@@ -5,26 +5,42 @@
 //! The signature covers the session epoch, the target, the delta bytes and
 //! the envelope's valid interval.
 
-use crate::sync_client::{DeltaOutcome, DeltaSignature, SyncTestClient};
+use crate::sync_client::{DeltaEnvelope, DeltaOutcome, DeltaSignature, SyncTestClient};
 
 /// The valid interval a signed push signs, and the one its envelope sends.
 ///
 /// Each interval is `(valid_from_ms, valid_until_ms)`. Two different
-/// intervals model a bound changed in transit.
+/// intervals model a bound changed in transit. The interval-only flags work
+/// the same way: two different flags model a flag flipped in transit.
 #[derive(Debug, Clone, Copy)]
 pub struct SignedValidTime {
     /// The interval the signature covers.
     pub signed: (Option<i64>, Option<i64>),
     /// The interval the envelope sends.
     pub sent: (Option<i64>, Option<i64>),
+    /// The interval-only flag the signature covers.
+    pub signed_interval_only: bool,
+    /// The interval-only flag the envelope sends.
+    pub sent_interval_only: bool,
 }
 
 impl SignedValidTime {
-    /// Sign and send the same interval.
+    /// Sign and send the same interval, beside a delta with operations.
     pub fn unchanged(interval: (Option<i64>, Option<i64>)) -> Self {
         Self {
             signed: interval,
             sent: interval,
+            signed_interval_only: false,
+            sent_interval_only: false,
+        }
+    }
+
+    /// Sign and send the same interval on an interval-only delta.
+    pub fn interval_only(interval: (Option<i64>, Option<i64>)) -> Self {
+        Self {
+            signed_interval_only: true,
+            sent_interval_only: true,
+            ..Self::unchanged(interval)
         }
     }
 }
@@ -90,6 +106,7 @@ impl SyncTestClient {
                     delta_bytes: &delta,
                     valid_from_ms: signed_from_ms,
                     valid_until_ms: signed_until_ms,
+                    interval_only: valid_time.signed_interval_only,
                 },
             )
             .map_err(|e| format!("failed to sign delta for {collection}/{document_id}: {e}"))?;
@@ -103,7 +120,10 @@ impl SyncTestClient {
             (peer_id, mutation_id, seq),
             delta,
             signature,
-            valid_time.sent,
+            DeltaEnvelope {
+                interval_only: valid_time.sent_interval_only,
+                ..DeltaEnvelope::interval(valid_time.sent)
+            },
         )
         .await
     }

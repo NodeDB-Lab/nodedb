@@ -14,6 +14,7 @@ pub mod history;
 pub(crate) mod import_admission;
 mod materialize;
 pub mod preview;
+mod preview_current;
 pub mod rekey;
 pub mod remove_fields;
 pub(crate) mod restore_containers;

@@ -133,6 +133,7 @@ mod tests {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),
             document_id: "id".into(),
             delta: Vec::new(),
+            interval_only: false,
         });
         assert_frontier_read(CrdtOp::GetVersionVector {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),

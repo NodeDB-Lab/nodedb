@@ -23,6 +23,7 @@ pub mod pgwire_auth_helpers;
 pub mod pgwire_harness;
 pub mod single_node;
 pub mod sync_client;
+mod sync_client_envelope;
 mod sync_client_signed;
 pub mod test_tracing;
 pub mod tx_batch_helpers;

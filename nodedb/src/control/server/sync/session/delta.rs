@@ -42,12 +42,33 @@ impl SyncSession {
             return SyncFrame::try_encode(SyncMessageType::DeltaReject, &reject);
         }
 
-        if msg.delta.is_empty() {
+        // An interval-only delta carries no bytes, and every other delta
+        // carries some. Either mismatch is refused before any other check.
+        if msg.delta.is_empty() && !msg.interval_only {
             self.mutations_rejected += 1;
             let reject = DeltaRejectMsg {
                 mutation_id: msg.mutation_id,
                 reason: "empty delta".into(),
                 compensation: None,
+            };
+            return SyncFrame::try_encode(SyncMessageType::DeltaReject, &reject);
+        }
+        if msg.interval_only && !msg.delta.is_empty() {
+            self.mutations_rejected += 1;
+            let detail = format!(
+                "the interval-only delta for {}/{} carries {} delta bytes; send the interval \
+                 alone or clear the flag",
+                msg.collection,
+                msg.document_id,
+                msg.delta.len()
+            );
+            let reject = DeltaRejectMsg {
+                mutation_id: msg.mutation_id,
+                reason: detail.clone(),
+                compensation: Some(CompensationHint::Custom {
+                    constraint: CompensationHint::INTERVAL_ONLY.into(),
+                    detail,
+                }),
             };
             return SyncFrame::try_encode(SyncMessageType::DeltaReject, &reject);
         }
@@ -280,6 +301,7 @@ mod tests {
             checksum: 0,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -311,6 +333,7 @@ mod tests {
             mutation_id: 42,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -369,6 +392,7 @@ mod tests {
             mutation_id: 42,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -405,6 +429,7 @@ mod tests {
             checksum: 0,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -457,6 +482,7 @@ mod tests {
             checksum,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -482,6 +508,7 @@ mod tests {
             checksum,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -518,6 +545,7 @@ mod tests {
             checksum: crc32c::crc32c(&delta),
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -560,6 +588,7 @@ mod tests {
             checksum: valid_checksum,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -581,6 +610,7 @@ mod tests {
             checksum: valid_checksum ^ 0xDEAD,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -610,6 +640,7 @@ mod tests {
             checksum: 0,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -645,6 +676,7 @@ mod tests {
             mutation_id: 42,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,

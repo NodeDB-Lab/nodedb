@@ -72,6 +72,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             delta_signature,
             signing_required,
             valid_time,
+            interval_only,
         } => ReplicatedWrite::CrdtApplyAuthenticated {
             collection: collection.to_string(),
             document_id: document_id.clone(),
@@ -87,6 +88,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             signing_required: *signing_required,
             surrogate: surrogate.as_u32(),
             valid_time: *valid_time,
+            interval_only: *interval_only,
         },
         CrdtOp::ImportSnapshot {
             tenant_id,

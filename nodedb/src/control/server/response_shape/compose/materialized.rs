@@ -299,6 +299,7 @@ mod tests {
             collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "tasks"),
             document_id: "task-1".to_string(),
             delta: vec![0x92, 0x01],
+            interval_only: false,
         })
     }
 

@@ -207,6 +207,8 @@ async fn signed_deltas_refuse_unsigned_and_accept_signed_on_every_replica() {
             SignedValidTime {
                 signed: (Some(100), Some(200)),
                 sent: (None, None),
+                signed_interval_only: false,
+                sent_interval_only: false,
             },
         )
         .await
@@ -220,6 +222,34 @@ async fn signed_deltas_refuse_unsigned_and_accept_signed_on_every_replica() {
             "a changed interval must fail the signature check, got {reject:?}"
         ),
         DeltaOutcome::Ack(ack) => panic!("a delta with a changed interval was acked: {ack:?}"),
+    }
+
+    // The signature covers the interval-only flag. A flag set after signing
+    // turns a delta into an interval change, so it fails verification.
+    let outcome = signer
+        .push_signed_delta_with_valid_time(
+            SIGNER_USER_ID,
+            COLL,
+            SIGNED_DOC,
+            (8, 3),
+            Vec::new(),
+            SignedValidTime {
+                signed_interval_only: false,
+                sent_interval_only: true,
+                ..SignedValidTime::unchanged((Some(100), Some(300)))
+            },
+        )
+        .await
+        .expect("push flipped interval-only delta");
+    match outcome {
+        DeltaOutcome::Reject(reject) => assert!(
+            matches!(
+                reject.compensation,
+                Some(CompensationHint::PermissionDenied)
+            ),
+            "a flipped interval-only flag must fail the signature check, got {reject:?}"
+        ),
+        DeltaOutcome::Ack(ack) => panic!("a delta with a flipped flag was acked: {ack:?}"),
     }
 
     cluster

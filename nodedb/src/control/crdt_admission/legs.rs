@@ -17,10 +17,13 @@ use crate::control::server::shared::ddl::sync_dispatch::{
 use super::workflow::CrdtAdmissionWorkflow;
 
 /// The post-image and frontier digest `delta` will produce on the document.
+/// An `interval_only` write imports nothing, so its post-image is the row as
+/// it is. Its preview refuses a missing row.
 pub(super) async fn preview(
     workflow: &CrdtAdmissionWorkflow<'_>,
     document_id: &str,
     delta: &[u8],
+    interval_only: bool,
 ) -> crate::Result<CrdtPreviewResult> {
     let response = dispatch_system_response_with_source(
         workflow.state,
@@ -38,6 +41,7 @@ pub(super) async fn preview(
                 )?,
                 document_id: document_id.to_owned(),
                 delta: delta.to_vec(),
+                interval_only,
             }),
         ),
         workflow.deadline,

@@ -106,6 +106,7 @@ mod tests {
                 delta_signature: [0u8; 32],
                 signing_required: false,
                 valid_time: Default::default(),
+                interval_only: false,
             },
             CrdtOp::ImportSnapshot {
                 tenant_id: 1,
@@ -198,6 +199,7 @@ mod tests {
                 collection: coll("preview_apply"),
                 document_id: "d".to_string(),
                 delta: Vec::new(),
+                interval_only: false,
             },
             CrdtOp::DocTruncate {
                 collection: coll("doc_truncate"),

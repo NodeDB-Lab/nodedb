@@ -314,6 +314,7 @@ mod tests {
             collection_incarnation: nodedb_types::Hlc::ZERO,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,

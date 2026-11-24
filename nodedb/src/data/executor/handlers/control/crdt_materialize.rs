@@ -302,7 +302,33 @@ impl CoreLoop {
         // writes. `abandon_write` reverses the cache and in-memory index
         // entries.
         let txn = self.sparse.begin_write()?;
-        let outcome = match self.apply_point_put(
+        // The version takes the exact key its WAL record names, so a replay
+        // of an applied record overwrites that key. A stamp an enclosing
+        // apply set for the row stands.
+        let stamp = if self
+            .apply_scope
+            .bitemporal_stamps
+            .contains_key(&surrogate.as_u32())
+        {
+            None
+        } else {
+            self.crdt_record_stamp(
+                &txn,
+                crate::data::executor::core_loop::valid_time::ValidTimeRow {
+                    database_id,
+                    tid,
+                    collection,
+                    key: &storage_key,
+                },
+                valid_time,
+            )?
+        };
+        if let Some(stamp) = stamp {
+            self.apply_scope
+                .bitemporal_stamps
+                .insert(surrogate.as_u32(), stamp);
+        }
+        let applied = self.apply_point_put(
             &txn,
             PointPutParams {
                 database_id,
@@ -324,7 +350,13 @@ impl CoreLoop {
                 // produced it names the change apart from the row.
                 valid_time,
             },
-        ) {
+        );
+        if stamp.is_some() {
+            self.apply_scope
+                .bitemporal_stamps
+                .remove(&surrogate.as_u32());
+        }
+        let outcome = match applied {
             Ok(outcome) => outcome,
             Err(e) => {
                 return Err(abandon_write(

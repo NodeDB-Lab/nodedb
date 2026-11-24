@@ -92,7 +92,7 @@ async fn restore_locked(
             // A restore forward-mutates the row and keeps its stored interval.
             valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
         });
-        let preview = preview(workflow, document_id, &delta).await?;
+        let preview = preview(workflow, document_id, &delta, false).await?;
         workflow.policy.evaluate(&preview)?;
         match apply_fenced(workflow, stamp_fence(plan, preview.frontier_digest)?).await {
             Err(crate::Error::DataPlane(ErrorCode::CrdtFrontierMismatch { .. })) => {}

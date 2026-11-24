@@ -119,6 +119,10 @@ impl CoreLoop {
                 });
                 let task =
                     Self::replay_task(tid, database_id, vshard, plan, Some(Lsn::new(record_lsn)));
+                // The upsert runs under the record's ordinal, so its version
+                // rewrites the key its live apply wrote.
+                let outer = self.apply_scope.replicated_ordinal;
+                self.apply_scope.replicated_ordinal = record.system_ordinal().or(outer);
                 let response = self.execute_crdt_doc_upsert(
                     &task,
                     crate::data::executor::handlers::control::crdt_doc::CrdtDocUpsert {
@@ -134,6 +138,7 @@ impl CoreLoop {
                         judge_guards: false,
                     },
                 );
+                self.apply_scope.replicated_ordinal = outer;
                 (collection, document_id, response)
             }
             CrdtDocOpWalRecord::Delete {

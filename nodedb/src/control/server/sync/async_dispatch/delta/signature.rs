@@ -34,8 +34,8 @@ pub(super) fn delta_signature_valid(
     })
 }
 
-/// The parts of `delta_msg` its signature covers, the envelope interval
-/// included, under the session epoch `epoch`.
+/// The parts of `delta_msg` its signature covers, the envelope interval and
+/// the interval-only flag included, under the session epoch `epoch`.
 fn signed_input(delta_msg: &DeltaPushMsg, epoch: u64) -> nodedb_crdt::SignedSyncDelta<'_> {
     nodedb_crdt::SignedSyncDelta {
         epoch,
@@ -44,6 +44,7 @@ fn signed_input(delta_msg: &DeltaPushMsg, epoch: u64) -> nodedb_crdt::SignedSync
         delta_bytes: &delta_msg.delta,
         valid_from_ms: delta_msg.valid_from_ms,
         valid_until_ms: delta_msg.valid_until_ms,
+        interval_only: delta_msg.interval_only,
     }
 }
 
@@ -64,6 +65,7 @@ mod tests {
             checksum: 0,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
@@ -114,5 +116,27 @@ mod tests {
         assert!(!delta_signature_valid(&msg, 8, Some(&key), 9, 3, true));
         assert!(!delta_signature_valid(&msg, 7, Some(&key), 10, 3, true));
         assert!(!delta_signature_valid(&msg, 7, Some(&key), 9, 4, true));
+    }
+
+    /// The interval-only flag is signed: a flag flipped in transit fails.
+    #[test]
+    fn signature_binds_the_interval_only_flag() {
+        let key = [0x42; 32];
+        let mut signer = nodedb_crdt::DeltaSigner::new();
+        signer.register_key(7, key);
+        let mut msg = delta();
+        msg.device_id = 9;
+        msg.seq = 12;
+        msg.valid_from_ms = Some(100);
+        msg.valid_until_ms = Some(300);
+        msg.interval_only = true;
+        msg.delta_signature = signer
+            .sign_sync_delta(7, msg.device_id, msg.seq, &signed_input(&msg, 3))
+            .expect("sign");
+        assert!(delta_signature_valid(&msg, 7, Some(&key), 9, 3, true));
+
+        let mut flipped = msg.clone();
+        flipped.interval_only = false;
+        assert!(!delta_signature_valid(&flipped, 7, Some(&key), 9, 3, true));
     }
 }

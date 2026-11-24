@@ -81,6 +81,10 @@ pub enum CrdtOp {
         /// The valid-time change from the delta's envelope interval. See
         /// `Apply::valid_time`.
         valid_time: ValidTimeChange,
+        /// The delta changes the row's valid interval only. `delta` is
+        /// empty, and the apply writes a new version of the existing row
+        /// with its current body and `valid_time`. A missing row refuses it.
+        interval_only: bool,
     },
 
     /// Import a per-collection Loro snapshot into the tenant CRDT engine.
@@ -282,6 +286,9 @@ pub enum CrdtOp {
         collection: QualifiedCollection,
         document_id: String,
         delta: Vec<u8>,
+        /// The previewed write changes the row's valid interval only. `delta`
+        /// is empty, and both images are the row as it is.
+        interval_only: bool,
     },
 
     /// Remove every row of a CRDT document collection: `TRUNCATE` on a

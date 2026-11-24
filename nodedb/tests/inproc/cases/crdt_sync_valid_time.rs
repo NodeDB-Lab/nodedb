@@ -172,6 +172,7 @@ async fn the_envelope_interval_survives_a_restart() {
     )
     .await;
     assert!(matches!(outcome, DeltaOutcome::Ack(_)), "{outcome:?}");
+    let versions = version_count(&server, BITEMPORAL, "kept").await;
 
     // The sync listener holds the server state. It stops before the restart
     // so the data directory reopens.
@@ -184,4 +185,20 @@ async fn the_envelope_interval_survives_a_restart() {
 
     assert_eq!(ids_valid_at(&server, BITEMPORAL, 150).await, ["kept"]);
     assert!(ids_valid_at(&server, BITEMPORAL, 250).await.is_empty());
+    assert_eq!(
+        version_count(&server, BITEMPORAL, "kept").await,
+        versions,
+        "a restart adds no version of the row"
+    );
+}
+
+/// How many versions of `row` the audit read of `collection` holds.
+async fn version_count(server: &TestServer, collection: &str, row: &str) -> usize {
+    server
+        .query_text(&format!(
+            "SELECT id FROM {collection} AS OF SYSTEM TIME NULL WHERE id = '{row}'"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("audit read of {collection}/{row}: {e}"))
+        .len()
 }

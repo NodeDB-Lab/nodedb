@@ -765,6 +765,8 @@ pub enum ReplicatedWrite {
         surrogate: u32,
         /// See `ReplicatedWrite::CrdtApply::valid_time`.
         valid_time: ValidTimeChange,
+        /// See `CrdtOp::ApplyAuthenticated::interval_only`.
+        interval_only: bool,
     },
 
     /// Tear down one vector index on every replica — counterpart of

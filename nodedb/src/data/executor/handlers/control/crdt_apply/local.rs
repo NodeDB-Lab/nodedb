@@ -350,6 +350,7 @@ pub(in crate::data::executor::handlers::control::crdt_apply) mod tests {
             delta_signature: [0; 32],
             signing_required: false,
             valid_time: Default::default(),
+            interval_only: false,
         }
     }
 

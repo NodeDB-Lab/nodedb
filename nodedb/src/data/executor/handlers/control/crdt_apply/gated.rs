@@ -53,6 +53,7 @@ impl CoreLoop {
             delta_signature,
             signing_required,
             valid_time,
+            interval_only,
             provenance: _,
         } = params;
         let tenant_id = task.request.tenant_id;
@@ -124,6 +125,21 @@ impl CoreLoop {
                     ),
                 },
                 prov,
+            );
+        }
+        // An interval-only delta writes no field, so no constraint fence applies.
+        if interval_only {
+            return self.apply_crdt_interval_only_gated(
+                task,
+                &crate::data::executor::handlers::control::crdt_materialize::MergedProjection {
+                    tid: tenant_id.as_u64(),
+                    collection,
+                    document_id,
+                    surrogate,
+                    valid_time,
+                },
+                prov,
+                current_hwm,
             );
         }
 

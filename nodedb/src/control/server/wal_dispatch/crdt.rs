@@ -114,8 +114,11 @@ pub(crate) fn encode_crdt_op_record(
             signing_required,
             peer_id,
             valid_time,
+            interval_only,
             ..
         } => {
+            // An interval-only delta journals its flag, so replay moves the
+            // row's interval without importing anything.
             let payload = crate::wal::CrdtDeltaWalPayload::new(
                 delta.clone(),
                 collection.to_string(),
@@ -131,7 +134,8 @@ pub(crate) fn encode_crdt_op_record(
                 required: *signing_required,
             })
             .with_peer_id(*peer_id)
-            .with_valid_time(*valid_time);
+            .with_valid_time(*valid_time)
+            .with_interval_only(*interval_only);
             let crdt_payload = payload.encode()?;
             Some((CrdtRecordKind::Delta, crdt_payload))
         }

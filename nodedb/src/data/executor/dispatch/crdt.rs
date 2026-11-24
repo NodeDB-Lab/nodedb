@@ -46,7 +46,14 @@ impl CoreLoop {
                 collection,
                 document_id,
                 delta,
-            } => self.execute_crdt_preview_apply(task, collection.as_str(), document_id, delta),
+                interval_only,
+            } => self.execute_crdt_preview_apply(
+                task,
+                collection.as_str(),
+                document_id,
+                delta,
+                *interval_only,
+            ),
 
             CrdtOp::Apply {
                 collection,
@@ -76,6 +83,7 @@ impl CoreLoop {
                     delta_signature: [0; 32],
                     signing_required: false,
                     valid_time: *valid_time,
+                    interval_only: false,
                 },
             ),
 
@@ -95,6 +103,7 @@ impl CoreLoop {
                 delta_signature,
                 signing_required,
                 valid_time,
+                interval_only,
             } => self.execute_crdt_apply(
                 task,
                 crate::data::executor::handlers::control::crdt_apply::CrdtApplyParams {
@@ -112,6 +121,7 @@ impl CoreLoop {
                     delta_signature: *delta_signature,
                     signing_required: *signing_required,
                     valid_time: *valid_time,
+                    interval_only: *interval_only,
                 },
             ),
 

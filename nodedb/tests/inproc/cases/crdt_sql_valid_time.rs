@@ -239,6 +239,7 @@ async fn the_interval_survives_a_restart() {
         &format!("UPDATE {BITEMPORAL} SET _ts_valid_until = 200 WHERE id = 'r1'"),
     )
     .await;
+    let before = versions(&server, "r1").await;
 
     let (server, dir) = server.take_dir();
     server.graceful_shutdown().await;
@@ -246,4 +247,10 @@ async fn the_interval_survives_a_restart() {
 
     assert_eq!(ids_valid_at(&server, 150).await, ["r1"]);
     assert!(ids_valid_at(&server, 250).await.is_empty());
+    // Replay rewrites each version at the key its live write stored.
+    assert_eq!(
+        versions(&server, "r1").await,
+        before,
+        "a restart adds no version of the row and moves none"
+    );
 }

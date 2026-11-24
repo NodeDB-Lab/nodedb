@@ -164,6 +164,21 @@ impl CoreLoop {
                 crate::wal::CrdtDeltaTarget::Document {
                     document_id,
                     surrogate,
+                } if payload.interval_only => {
+                    match self.replay_interval_only_row(
+                        &payload,
+                        record.header.lsn,
+                        database_id,
+                        tid,
+                        document_id,
+                    ) {
+                        Some(merged) => Some((document_id.as_str(), *surrogate, merged)),
+                        None => continue,
+                    }
+                }
+                crate::wal::CrdtDeltaTarget::Document {
+                    document_id,
+                    surrogate,
                 } => {
                     let surrogate = *surrogate;
                     let applied = match self.get_crdt_engine(database_id, tid) {
@@ -404,54 +419,22 @@ impl CoreLoop {
                 }
             };
 
-            if let Some((document_id, surrogate, merged)) = projection {
-                let Some(qualified) = self.replay_qualified(
-                    "crdt",
-                    record.header.lsn,
+            // The projection runs under the record's ordinal, so it rewrites
+            // the version key its live apply wrote.
+            if let Some((document_id, surrogate, merged)) = projection
+                && !self.replay_crdt_projection(
+                    record,
+                    &payload,
                     database_id,
-                    collection.to_owned(),
-                ) else {
-                    continue;
-                };
-                let task = Self::replay_task(
                     tid,
-                    database_id,
-                    crate::types::VShardId::new(record.header.vshard_id),
-                    nodedb_physical::physical_plan::PhysicalPlan::Crdt(
-                        nodedb_physical::physical_plan::CrdtOp::ImportSnapshot {
-                            tenant_id: tid.as_u64(),
-                            collection: qualified,
-                            bytes: Vec::new(),
-                        },
-                    ),
-                    Some(crate::types::Lsn::new(record.header.lsn)),
-                );
-                // The delta is durable and installed, so a projection that
-                // does not land would leave the CRDT state ahead of the sparse
-                // store. Replay records the fault and stops instead. A row
-                // the delta deleted re-derives the tombstone its live apply
-                // wrote. A row already closed projects nothing again.
-                // The record carries the valid time its live apply stamped,
-                // so the rebuilt version holds the same interval.
-                if let Err(error) = self.project_merged_row(
-                    &task,
-                    &crate::data::executor::handlers::control::crdt_materialize::MergedProjection {
-                        tid: tid.as_u64(),
-                        collection,
+                    super::crdt_project::ReplayedRow {
                         document_id,
                         surrogate,
-                        valid_time: payload.valid_time,
+                        merged,
                     },
-                    &merged,
-                ) {
-                    self.replay_record_unapplied(
-                        "crdt",
-                        "projection",
-                        record.header.lsn,
-                        &error.to_string(),
-                    );
-                    continue;
-                }
+                )
+            {
+                continue;
             }
             if let Some(provenance) = payload.provenance.as_ref() {
                 self.sync_commit(provenance);

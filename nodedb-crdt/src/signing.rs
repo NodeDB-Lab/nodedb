@@ -291,21 +291,25 @@ pub struct SignedSyncDelta<'a> {
     pub valid_from_ms: Option<i64>,
     /// The envelope's end of validity, `None` when it names none.
     pub valid_until_ms: Option<i64>,
+    /// The delta changes the row's valid interval only. A flag flipped in
+    /// transit turns a no-op delta into an interval change, so it is signed.
+    pub interval_only: bool,
 }
 
-/// Byte length of the domain tag, epoch, both length prefixes and both
-/// fixed-width bounds of a signed sync-delta message.
-const SYNC_DELTA_FIXED_BYTES: usize = 20 + 8 + 4 + 4 + 2 * 9;
+/// Byte length of the domain tag, epoch, both length prefixes, both
+/// fixed-width bounds and the interval-only byte of a signed sync-delta
+/// message.
+const SYNC_DELTA_FIXED_BYTES: usize = 20 + 8 + 4 + 4 + 2 * 9 + 1;
 
 /// The canonical bytes a sync-delta signature covers:
 ///
 /// `"nodedb-sync-delta-v1" || epoch(8 LE) || collection_len(4 LE) ||
 /// collection || document_len(4 LE) || document_id || valid_from ||
-/// valid_until || delta_bytes`
+/// valid_until || interval_only(1) || delta_bytes`
 ///
 /// Each bound is 9 bytes: tag `0` and eight zero bytes for `None`, or tag
-/// `1` and the value as i64 LE. The delta bytes come last, so no field
-/// boundary is ambiguous.
+/// `1` and the value as i64 LE. `interval_only` is `1` when set, else `0`.
+/// The delta bytes come last, so no field boundary is ambiguous.
 fn sync_delta_message(delta: &SignedSyncDelta<'_>) -> Result<Vec<u8>> {
     let collection_len = u32::try_from(delta.collection.len()).map_err(|_| {
         CrdtError::DeltaApplyFailed("collection name too long for signed delta".into())
@@ -326,6 +330,7 @@ fn sync_delta_message(delta: &SignedSyncDelta<'_>) -> Result<Vec<u8>> {
     message.extend_from_slice(delta.document_id.as_bytes());
     push_bound(&mut message, delta.valid_from_ms);
     push_bound(&mut message, delta.valid_until_ms);
+    message.push(u8::from(delta.interval_only));
     message.extend_from_slice(delta.delta_bytes);
     Ok(message)
 }
@@ -518,6 +523,7 @@ mod tests {
             delta_bytes: b"delta",
             valid_from_ms: Some(100),
             valid_until_ms: Some(200),
+            interval_only: false,
         };
         let sig = signer.sign_sync_delta(1, 2, 7, &signed).unwrap();
         signer.verify_sync_delta(1, 2, 7, &signed, &sig).unwrap();
@@ -553,6 +559,7 @@ mod tests {
             delta_bytes: b"",
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
         };
         let zero = SignedSyncDelta {
             valid_from_ms: Some(0),
@@ -562,5 +569,28 @@ mod tests {
             sync_delta_message(&base).unwrap(),
             sync_delta_message(&zero).unwrap()
         );
+    }
+
+    /// The signature binds the interval-only flag. A flag flipped after
+    /// signing fails verification.
+    #[test]
+    fn sync_delta_signature_binds_the_interval_only_flag() {
+        let signer = make_signer(1, [0x42u8; 32]);
+        let signed = SignedSyncDelta {
+            epoch: 3,
+            collection: "notes",
+            document_id: "n1",
+            delta_bytes: b"",
+            valid_from_ms: Some(100),
+            valid_until_ms: Some(300),
+            interval_only: true,
+        };
+        let sig = signer.sign_sync_delta(1, 2, 7, &signed).unwrap();
+        signer.verify_sync_delta(1, 2, 7, &signed, &sig).unwrap();
+        let flipped = SignedSyncDelta {
+            interval_only: false,
+            ..signed
+        };
+        assert!(signer.verify_sync_delta(1, 2, 7, &flipped, &sig).is_err());
     }
 }

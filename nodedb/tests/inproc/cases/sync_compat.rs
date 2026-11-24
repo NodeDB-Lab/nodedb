@@ -53,6 +53,7 @@ fn lite_delta_push_frame_roundtrips() {
         checksum: 0,
         valid_from_ms: None,
         valid_until_ms: None,
+        interval_only: false,
         device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,

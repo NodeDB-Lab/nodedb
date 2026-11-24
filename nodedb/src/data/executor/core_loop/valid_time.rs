@@ -50,6 +50,35 @@ impl CoreLoop {
         Ok(change.apply_to(prior)?)
     }
 
+    /// [`Self::resolve_valid_time_in_txn`] for a version stamped at the
+    /// system-time ordinal `sys_from`. The prior interval is the newest
+    /// version strictly below `sys_from`, so every apply of one record
+    /// resolves the same interval, whether or not its own version exists.
+    pub(in crate::data::executor) fn resolve_valid_time_below_in_txn(
+        &self,
+        txn: &redb::WriteTransaction,
+        row: ValidTimeRow<'_>,
+        bitemporal: bool,
+        change: ValidTimeChange,
+        sys_from: i64,
+    ) -> crate::Result<ValidTimeBounds> {
+        let prior = if names_both(&change) || !bitemporal {
+            ValidTimeBounds::ALL_TIME
+        } else {
+            self.sparse
+                .versioned_validity_below_in_txn(
+                    txn,
+                    row.database_id,
+                    row.tid,
+                    row.collection,
+                    row.key,
+                    sys_from,
+                )?
+                .map_or(ValidTimeBounds::ALL_TIME, ValidTimeBounds::from)
+        };
+        Ok(change.apply_to(prior)?)
+    }
+
     /// [`Self::resolve_valid_time_in_txn`] read outside any write
     /// transaction.
     pub(in crate::data::executor) fn resolve_valid_time(

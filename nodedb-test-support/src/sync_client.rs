@@ -65,6 +65,8 @@ pub(crate) struct DeltaSignature {
     pub(crate) signature: [u8; 32],
 }
 
+pub(crate) use crate::sync_client_envelope::DeltaEnvelope;
+
 impl SyncTestClient {
     /// Connect to `addr` and perform the Trust-mode handshake as a non-Lite
     /// client: no `lite_id`, so the server assigns no durable producer id.
@@ -182,7 +184,7 @@ impl SyncTestClient {
             (peer_id, mutation_id, seq),
             delta,
             unsigned,
-            valid_time,
+            DeltaEnvelope::interval(valid_time),
         )
         .await
     }
@@ -231,14 +233,14 @@ impl SyncTestClient {
             (peer_id, mutation_id, seq),
             delta,
             unsigned,
-            (None, None),
+            DeltaEnvelope::default(),
         )
         .await
     }
 
     /// Send one delta with `signature` and wait for its ack or reject.
-    /// `ids` is `(peer_id, mutation_id, seq)`. `valid_time` is the envelope
-    /// interval `(valid_from_ms, valid_until_ms)`.
+    /// `ids` is `(peer_id, mutation_id, seq)`. `envelope` holds the interval
+    /// and the interval-only flag the push sends.
     pub(crate) async fn send_delta(
         &mut self,
         collection: &str,
@@ -246,10 +248,14 @@ impl SyncTestClient {
         ids: (u64, u64, u64),
         delta: Vec<u8>,
         signature: DeltaSignature,
-        valid_time: (Option<i64>, Option<i64>),
+        envelope: DeltaEnvelope,
     ) -> Result<DeltaOutcome, String> {
         let (peer_id, mutation_id, seq) = ids;
-        let (valid_from_ms, valid_until_ms) = valid_time;
+        let DeltaEnvelope {
+            valid_from_ms,
+            valid_until_ms,
+            interval_only,
+        } = envelope;
         let collection_incarnation = self.incarnation(collection).await?;
         let device_sent_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -264,6 +270,7 @@ impl SyncTestClient {
             mutation_id,
             valid_from_ms,
             valid_until_ms,
+            interval_only,
             device_sent_ms,
             producer_id: self.producer_id,
             epoch: self.epoch,

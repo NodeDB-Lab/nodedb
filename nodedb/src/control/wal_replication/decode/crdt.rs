@@ -31,6 +31,9 @@ pub(super) struct ApplyArgs<'a> {
     pub(super) carried_surrogate: u32,
     /// The valid-time change the leader admitted, carried on the wire.
     pub(super) valid_time: nodedb_physical::physical_plan::ValidTimeChange,
+    /// See `CrdtOp::ApplyAuthenticated::interval_only`. Only an
+    /// authenticated apply carries it.
+    pub(super) interval_only: bool,
 }
 
 pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Result<PhysicalPlan> {
@@ -50,6 +53,7 @@ pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Resu
         authenticated,
         carried_surrogate,
         valid_time,
+        interval_only,
     } = args;
     let surrogate = nodedb_types::Surrogate::new(carried_surrogate);
     let provenance = decode_sync_engines::decode_provenance(provenance_bytes)?;
@@ -74,6 +78,7 @@ pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Resu
             delta_signature,
             signing_required,
             valid_time,
+            interval_only,
         }))
     } else {
         Ok(PhysicalPlan::Crdt(CrdtOp::Apply {

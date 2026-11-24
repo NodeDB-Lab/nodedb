@@ -135,6 +135,9 @@ pub(crate) struct CrdtDeltaWalPayload {
     /// The valid-time change the row version takes. Replay stamps the
     /// projected version with it, as the live apply did.
     pub valid_time: ValidTimeChange,
+    /// The record moves the row's valid interval only. `bytes` is empty, and
+    /// replay re-projects the row's current body with `valid_time`.
+    pub interval_only: bool,
 }
 
 #[derive(zerompk::ToMessagePack, zerompk::FromMessagePack)]
@@ -154,6 +157,7 @@ struct CrdtDeltaWalPayloadSigned {
     auth_seq_no: u64,
     delta_signature: [u8; 32],
     signing_required: bool,
+    interval_only: bool,
 }
 
 #[derive(zerompk::ToMessagePack, zerompk::FromMessagePack)]
@@ -168,6 +172,7 @@ struct CrdtDeltaWalPayloadUnsigned {
     surrogate: Option<u32>,
     peer_id: u64,
     valid_time: ValidTimeChange,
+    interval_only: bool,
 }
 
 impl CrdtDeltaWalPayload {
@@ -187,7 +192,13 @@ impl CrdtDeltaWalPayload {
             signing: None,
             peer_id: 0,
             valid_time: ValidTimeChange::default(),
+            interval_only: false,
         }
+    }
+
+    pub(crate) fn with_interval_only(mut self, interval_only: bool) -> Self {
+        self.interval_only = interval_only;
+        self
     }
 
     pub(crate) fn with_signing(mut self, signing: CrdtDeltaSigning) -> Self {
@@ -225,6 +236,7 @@ impl CrdtDeltaWalPayload {
                 auth_seq_no: signing.auth_seq_no,
                 delta_signature: signing.delta_signature,
                 signing_required: signing.required,
+                interval_only: self.interval_only,
             }),
             None => zerompk::to_msgpack_vec(&CrdtDeltaWalPayloadUnsigned {
                 version: CRDT_DELTA_WAL_FORMAT_VERSION,
@@ -237,6 +249,7 @@ impl CrdtDeltaWalPayload {
                 surrogate,
                 peer_id: self.peer_id,
                 valid_time: self.valid_time,
+                interval_only: self.interval_only,
             }),
         };
         encoded.map_err(|source| CrdtDeltaWalError::Encode { source })
@@ -265,7 +278,8 @@ impl CrdtDeltaWalPayload {
                 required: signed.signing_required,
             })
             .with_peer_id(signed.peer_id)
-            .with_valid_time(signed.valid_time));
+            .with_valid_time(signed.valid_time)
+            .with_interval_only(signed.interval_only));
         }
         if let Ok(unsigned) = zerompk::from_msgpack::<CrdtDeltaWalPayloadUnsigned>(bytes)
             && unsigned.version == CRDT_DELTA_WAL_FORMAT_VERSION
@@ -279,7 +293,8 @@ impl CrdtDeltaWalPayload {
                 CrdtDeltaTarget::from_wire(unsigned.document_id, unsigned.surrogate)?,
             )
             .with_peer_id(unsigned.peer_id)
-            .with_valid_time(unsigned.valid_time));
+            .with_valid_time(unsigned.valid_time)
+            .with_interval_only(unsigned.interval_only));
         }
         Err(CrdtDeltaWalError::UnknownShape)
     }
@@ -312,6 +327,33 @@ mod tests {
         });
         let decoded =
             CrdtDeltaWalPayload::decode(&payload.encode().expect("encode")).expect("decode signed");
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn signed_shape_round_trips_an_interval_only_record() {
+        let payload = CrdtDeltaWalPayload::new(
+            Vec::new(),
+            "docs".into(),
+            None,
+            Some([0x33; 32]),
+            document("doc-3", 44),
+        )
+        .with_signing(CrdtDeltaSigning {
+            auth_user_id: 7,
+            auth_device_id: 9,
+            auth_seq_no: 12,
+            delta_signature: [0; 32],
+            required: false,
+        })
+        .with_valid_time(ValidTimeChange {
+            from_ms: Some(100),
+            until_ms: Some(300),
+        })
+        .with_interval_only(true);
+        let decoded =
+            CrdtDeltaWalPayload::decode(&payload.encode().expect("encode")).expect("decode");
+        assert!(decoded.interval_only);
         assert_eq!(decoded, payload);
     }
 
@@ -415,6 +457,7 @@ mod tests {
                 surrogate,
                 peer_id: 0,
                 valid_time: ValidTimeChange::default(),
+                interval_only: false,
             })
             .expect("encode")
         };
@@ -446,6 +489,7 @@ mod tests {
             surrogate: Some(7),
             peer_id: 0,
             valid_time: ValidTimeChange::default(),
+            interval_only: false,
         })
         .expect("encode");
         assert!(matches!(
@@ -468,6 +512,7 @@ mod tests {
             surrogate: Some(7),
             peer_id: 0,
             valid_time: ValidTimeChange::default(),
+            interval_only: false,
         })
         .expect("encode");
         assert!(matches!(

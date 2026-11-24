@@ -15,10 +15,31 @@ use super::refusal::terminal_reject;
 /// `bitemporal` is the target collection's catalog flag. An interval that
 /// breaks the INSERT rule, or one sent to a collection without valid time,
 /// is refused terminally. The reject names the envelope bound at fault.
+///
+/// An interval-only delta changes nothing but the interval, so one that
+/// names no bound is refused terminally too.
 pub(super) fn admit_valid_time(
     delta_msg: &DeltaPushMsg,
     bitemporal: bool,
 ) -> Result<ValidTimeChange, DeltaDispatchOutcome> {
+    if delta_msg.interval_only
+        && delta_msg.valid_from_ms.is_none()
+        && delta_msg.valid_until_ms.is_none()
+    {
+        let reason = format!(
+            "the interval-only delta for {}/{} names no valid-time bound; name \
+             {TS_VALID_FROM} or {TS_VALID_UNTIL}",
+            delta_msg.collection, delta_msg.document_id
+        );
+        return Err(terminal_reject(
+            delta_msg,
+            reason.clone(),
+            CompensationHint::Custom {
+                constraint: CompensationHint::INTERVAL_ONLY.into(),
+                detail: reason,
+            },
+        ));
+    }
     crate::control::crdt_admission::delta_valid_time(
         &delta_msg.collection,
         bitemporal,
@@ -74,6 +95,7 @@ mod tests {
             checksum: 0,
             valid_from_ms,
             valid_until_ms,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 1,
             epoch: 1,
@@ -114,6 +136,44 @@ mod tests {
         assert_eq!(rejected_field(until_alone), TS_VALID_UNTIL);
         let Err(plain) = admit_valid_time(&delta(Some(100), Some(200)), false) else {
             panic!("a collection without valid time refuses an interval");
+        };
+        assert_eq!(rejected_field(plain), TS_VALID_FROM);
+    }
+
+    fn interval_only(valid_from_ms: Option<i64>, valid_until_ms: Option<i64>) -> DeltaPushMsg {
+        DeltaPushMsg {
+            interval_only: true,
+            ..delta(valid_from_ms, valid_until_ms)
+        }
+    }
+
+    #[test]
+    fn an_interval_only_delta_lands_on_a_bitemporal_collection() {
+        let change = admit_valid_time(&interval_only(Some(100), Some(300)), true)
+            .unwrap_or_else(|_| panic!("an interval-only delta with bounds is admitted"));
+        assert_eq!(change.from_ms, Some(100));
+        assert_eq!(change.until_ms, Some(300));
+    }
+
+    #[test]
+    fn an_interval_only_delta_with_no_bound_is_a_typed_reject() {
+        let Err(outcome) = admit_valid_time(&interval_only(None, None), true) else {
+            panic!("an interval-only delta naming no bound is refused");
+        };
+        let frame = outcome.frame.expect("a refusal answers with a frame");
+        assert_eq!(frame.msg_type, SyncMessageType::DeltaReject);
+        let reject: DeltaRejectMsg = frame.decode_body().expect("decode the reject");
+        assert!(matches!(
+            reject.compensation,
+            Some(CompensationHint::Custom { ref constraint, .. })
+                if constraint == CompensationHint::INTERVAL_ONLY
+        ));
+    }
+
+    #[test]
+    fn an_interval_only_delta_on_a_plain_collection_is_a_typed_reject() {
+        let Err(plain) = admit_valid_time(&interval_only(Some(100), Some(300)), false) else {
+            panic!("a collection without valid time refuses an interval-only delta");
         };
         assert_eq!(rejected_field(plain), TS_VALID_FROM);
     }

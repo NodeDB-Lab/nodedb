@@ -100,23 +100,24 @@ pub(crate) async fn dispatch_crdt_apply_admitted_outcome(
         &plan,
     )
     .await?;
-    let (document_id, delta) = match &plan {
-        PhysicalPlan::Crdt(
-            CrdtOp::Apply {
-                collection: plan_collection,
-                document_id,
-                delta,
-                expected_frontier_digest: None,
-                ..
-            }
-            | CrdtOp::ApplyAuthenticated {
-                collection: plan_collection,
-                document_id,
-                delta,
-                expected_frontier_digest: None,
-                ..
-            },
-        ) if plan_collection.as_str() == collection => (document_id.clone(), delta.clone()),
+    let (document_id, delta, interval_only) = match &plan {
+        PhysicalPlan::Crdt(CrdtOp::Apply {
+            collection: plan_collection,
+            document_id,
+            delta,
+            expected_frontier_digest: None,
+            ..
+        }) if plan_collection.as_str() == collection => (document_id.clone(), delta.clone(), false),
+        PhysicalPlan::Crdt(CrdtOp::ApplyAuthenticated {
+            collection: plan_collection,
+            document_id,
+            delta,
+            expected_frontier_digest: None,
+            interval_only,
+            ..
+        }) if plan_collection.as_str() == collection => {
+            (document_id.clone(), delta.clone(), *interval_only)
+        }
         PhysicalPlan::Crdt(
             CrdtOp::Apply {
                 expected_frontier_digest: Some(_),
@@ -143,7 +144,7 @@ pub(crate) async fn dispatch_crdt_apply_admitted_outcome(
         policy,
     )?;
     workflow
-        .run(|| admit_apply_locked(&workflow, plan, &document_id, &delta))
+        .run(|| admit_apply_locked(&workflow, plan, &document_id, &delta, interval_only))
         .await
 }
 
@@ -152,9 +153,10 @@ async fn admit_apply_locked(
     plan: PhysicalPlan,
     document_id: &str,
     delta: &[u8],
+    interval_only: bool,
 ) -> crate::Result<CrdtAdmissionOutcome> {
     for _attempt in 0..FRONTIER_RETRY_LIMIT {
-        let preview = preview(workflow, document_id, delta).await?;
+        let preview = preview(workflow, document_id, delta, interval_only).await?;
         workflow.policy.evaluate(&preview)?;
         let fenced = stamp_fence(plan.clone(), preview.frontier_digest)?;
         match apply_fenced(workflow, fenced).await {
@@ -228,6 +230,7 @@ mod tests {
                         collection,
                         document_id,
                         delta,
+                        interval_only: false,
                     }) => {
                         fields
                             .lock()
