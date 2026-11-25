@@ -23,12 +23,6 @@ impl SparseEngine {
     where
         F: FnMut(&StorageKey, &[u8]) -> crate::Result<ControlFlow<()>>,
     {
-        self.for_each_current_document(
-            database_id,
-            tenant_id,
-            collection,
-            &super::scan_stop::never_stop,
-            f,
-        )
+        self.for_each_current_document(database_id, tenant_id, collection, f)
     }
 }

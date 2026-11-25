@@ -21,14 +21,12 @@ use super::btree_versioned::visible::{ScanRange, for_each_visible};
 
 impl SparseEngine {
     /// Visit the current version of every document of `collection`, in
-    /// doc-id order, until `visit` breaks or `stop` trips. `stop` is
-    /// consulted once per stored version.
+    /// doc-id order, until `visit` breaks.
     pub(in crate::engine::sparse) fn for_each_current_document(
         &self,
         database_id: u64,
         tenant_id: u64,
         collection: &str,
-        stop: &dyn Fn() -> bool,
         mut visit: impl FnMut(&StorageKey, &[u8]) -> crate::Result<ControlFlow<()>>,
     ) -> crate::Result<()> {
         let lo = coll_prefix(database_id, tenant_id, collection);
@@ -46,7 +44,7 @@ impl SparseEngine {
                 end: &hi,
             },
             None,
-            stop,
+            &super::scan_stop::never_stop,
             |row| visit(&row.doc_id, row.value.body),
         )
     }
@@ -64,20 +62,14 @@ impl SparseEngine {
         if limit == 0 {
             return Ok(results);
         }
-        self.for_each_current_document(
-            database_id,
-            tenant_id,
-            collection,
-            &super::scan_stop::never_stop,
-            |doc_id, body| {
-                results.push((*doc_id, body.to_vec()));
-                Ok(if results.len() >= limit {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                })
-            },
-        )?;
+        self.for_each_current_document(database_id, tenant_id, collection, |doc_id, body| {
+            results.push((*doc_id, body.to_vec()));
+            Ok(if results.len() >= limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
         debug!(collection, count = results.len(), "document scan");
         Ok(results)
     }
@@ -101,21 +93,15 @@ impl SparseEngine {
         if limit == 0 {
             return Ok(());
         }
-        self.for_each_current_document(
-            database_id,
-            tenant_id,
-            collection,
-            &super::scan_stop::never_stop,
-            |doc_id, body| {
-                f(doc_id, body)?;
-                count += 1;
-                Ok(if count >= limit {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                })
-            },
-        )?;
+        self.for_each_current_document(database_id, tenant_id, collection, |doc_id, body| {
+            f(doc_id, body)?;
+            count += 1;
+            Ok(if count >= limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
         debug!(collection, count, "streaming document scan");
         Ok(())
     }
@@ -211,51 +197,6 @@ impl SparseEngine {
                 Ok(ControlFlow::Continue(()))
             },
         )
-    }
-
-    /// Scan the current version of every document, evaluating `predicate`
-    /// during the scan. A row that does not match is never copied.
-    ///
-    /// `predicate` receives the row's doc-id key and body, and returns true
-    /// to keep the row. The key carries a schemaless row's identity when its
-    /// body has no `id` field, so a predicate that checks `id` needs it.
-    ///
-    /// `stop` is consulted once per stored version. It ends the scan where it
-    /// stands, so the caller that owns the signal (a statement deadline)
-    /// decides whether the short result is an answer or an error. Pass
-    /// [`never_stop`](crate::engine::sparse::scan_stop::never_stop) when
-    /// nothing can cut the scan short.
-    pub fn scan_documents_filtered(
-        &self,
-        database_id: u64,
-        tenant_id: u64,
-        collection: &str,
-        limit: usize,
-        predicate: &dyn Fn(&StorageKey, &[u8]) -> bool,
-        stop: &dyn Fn() -> bool,
-    ) -> crate::Result<Vec<(StorageKey, Vec<u8>)>> {
-        let mut results = Vec::with_capacity(limit.min(256));
-        if limit == 0 {
-            return Ok(results);
-        }
-        self.for_each_current_document(
-            database_id,
-            tenant_id,
-            collection,
-            stop,
-            |doc_id, body| {
-                if predicate(doc_id, body) {
-                    results.push((*doc_id, body.to_vec()));
-                }
-                Ok(if results.len() >= limit {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                })
-            },
-        )?;
-        debug!(collection, count = results.len(), "filtered document scan");
-        Ok(results)
     }
 
     /// Every row of `table_def` keyed under `(database_id, tenant_id)`, as
@@ -361,56 +302,6 @@ mod tests {
 
         assert_eq!(materialized.len(), 2);
         assert_eq!(materialized, streamed);
-    }
-
-    /// The stop signal ends the row loop where it stands. A caller that owns
-    /// the signal (a statement deadline) turns the short result into an
-    /// error rather than reporting it as the answer.
-    #[test]
-    fn filtered_scan_stops_on_the_stop_signal() {
-        let (engine, _dir) = open_temp();
-        for i in 0..8 {
-            engine.put(0, 1, "users", &key(i), b"body", 10).unwrap();
-        }
-
-        let visited = std::cell::Cell::new(0usize);
-        let rows = engine
-            .scan_documents_filtered(
-                0,
-                1,
-                "users",
-                usize::MAX,
-                &|_: &StorageKey, _: &[u8]| {
-                    visited.set(visited.get() + 1);
-                    true
-                },
-                &|| visited.get() >= 3,
-            )
-            .unwrap();
-
-        assert!(rows.len() <= 3, "the scan ends at the stop signal");
-        assert!(visited.get() <= 3, "no row past the signal is evaluated");
-    }
-
-    #[test]
-    fn filtered_scan_runs_to_completion_without_a_stop() {
-        let (engine, _dir) = open_temp();
-        for i in 0..8 {
-            engine.put(0, 1, "users", &key(i), b"body", 10).unwrap();
-        }
-
-        let rows = engine
-            .scan_documents_filtered(
-                0,
-                1,
-                "users",
-                usize::MAX,
-                &|_: &StorageKey, _: &[u8]| true,
-                &crate::engine::sparse::scan_stop::never_stop,
-            )
-            .unwrap();
-
-        assert_eq!(rows.len(), 8, "never_stop must not cut the scan short");
     }
 
     #[test]

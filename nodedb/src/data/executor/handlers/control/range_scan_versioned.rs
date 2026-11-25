@@ -125,150 +125,85 @@ impl CoreLoop {
         let identity_column =
             self.identity_column(task.request.database_id.as_u64(), tid, collection);
 
-        // Predicate: decode each current body, extract `field`, keep in-range
-        // rows. `extract_index_values(_, field, false)` yields the scalar
-        // string form for the path (0 or 1 value for a non-array field).
-        // The scan API's predicate is `Fn(&StorageKey, &[u8]) -> bool`, so an
-        // undecodable body is captured through this `Cell` side-channel and
-        // checked once the scan finishes. Returning `false` and moving on
-        // would drop the row from the answer with nothing anywhere saying a
-        // row was dropped, which reads to the client as a smaller — but
-        // correct-looking — result set.
-        let decode_err: std::cell::Cell<Option<crate::Error>> = std::cell::Cell::new(None);
-        let predicate = |doc_id: &nodedb_types::StorageKey, body: &[u8]| match decode_body(
-            body,
-            strict_schema.as_ref(),
-        ) {
-            Err(e) => {
-                decode_err.set(Some(e));
-                false
-            }
-            Ok(doc) => {
-                // An empty `field` names no column, so every row is in range.
-                // The whole body is no scalar, so a bounds test drops every row.
-                if ranged {
-                    let values =
-                        crate::engine::document::store::extract_index_values(&doc, field, false);
-                    if !values.iter().any(|v| value_in_bounds(v, lower, upper)) {
-                        return false;
-                    }
-                }
-                // Row-level security decides on the same decoded body. A filter
-                // that errors excludes the row and fails the scan through the
-                // same side-channel: admitting the row would leak it, and
-                // dropping it quietly would shrink the answer.
-                match &rls {
-                    None => true,
-                    // The filters evaluate against the normalized msgpack form,
-                    // the same encoding every other RLS site filters on — a
-                    // strict body is a Binary Tuple until it is decoded here.
-                    // A row that lacks its identity column carries its
-                    // identity only in its storage key, so the identity is
-                    // injected under that column before the RLS check, the
-                    // image a reader of the same row sees.
-                    Some(filters) => match nodedb_types::json_msgpack::json_to_msgpack(&doc) {
-                        Ok(mp) => {
-                            let mp = crate::data::executor::row_shape::inject_row_identity(
-                                &mp,
-                                doc_id,
-                                &identity_column,
-                            );
-                            match crate::bridge::scan_filter::ScanFilter::all_match_binary(
-                                filters, &mp, &crs,
-                            ) {
-                                Ok(admitted) => admitted,
-                                Err(e) => {
-                                    decode_err.set(Some(e.into()));
-                                    false
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            decode_err.set(Some(crate::Error::Serialization {
-                                format: "msgpack".into(),
-                                detail: format!("range scan row for RLS: {e}"),
-                            }));
-                            false
-                        }
-                    },
+        // Predicate: decode each stored or staged body, extract `field`, keep
+        // in-range rows. `extract_index_values(_, field, false)` yields the
+        // scalar string form for the path (0 or 1 value for a non-array
+        // field). An undecodable body fails the scan. A dropped row shrinks
+        // the answer with nothing saying a row is missing.
+        let matches = |doc_id: &nodedb_types::StorageKey, body: &[u8]| -> crate::Result<bool> {
+            let doc = decode_body(body, strict_schema.as_ref())?;
+            // An empty `field` names no column, so every row is in range.
+            // The whole body is no scalar, so a bounds test drops every row.
+            if ranged {
+                let values =
+                    crate::engine::document::store::extract_index_values(&doc, field, false);
+                if !values.iter().any(|v| value_in_bounds(v, lower, upper)) {
+                    return Ok(false);
                 }
             }
+            // Row-level security decides on the same decoded body. A filter
+            // that errors fails the scan. An admitted row leaks, and a
+            // dropped row shrinks the answer.
+            let Some(filters) = &rls else {
+                return Ok(true);
+            };
+            // The filters evaluate against the normalized msgpack form, the
+            // encoding every other RLS site filters on. A strict body is a
+            // Binary Tuple until it is decoded here. A row that lacks its
+            // identity column carries its identity only in its storage key.
+            // The identity is injected under that column before the check.
+            let mp = nodedb_types::json_msgpack::json_to_msgpack(&doc).map_err(|e| {
+                crate::Error::Serialization {
+                    format: "msgpack".into(),
+                    detail: format!("range scan row for RLS: {e}"),
+                }
+            })?;
+            let mp = crate::data::executor::row_shape::inject_row_identity(
+                &mp,
+                doc_id,
+                &identity_column,
+            );
+            crate::bridge::scan_filter::ScanFilter::all_match_binary(filters, &mp, &crs)
+                .map_err(Into::into)
         };
 
-        // The rows come back in storage-key order and are sorted by `field`
-        // below, so the scan must return every matching row: a read cut at a
-        // row count would sort a prefix and return the wrong top-`limit`. The
-        // read is bounded by the scan byte budget alone, checked after it.
+        // A ranged scan sorts its rows by `field` below, so it reads every
+        // matching row. A cut at `limit` sorts a prefix and returns the
+        // wrong top-`limit`. A scan with no `field` keeps storage-key order,
+        // so it stops at `limit` kept rows. The byte budget bounds the kept
+        // rows as they are read and fails the scan past it.
         let budget = self.query_tuning.max_scan_result_bytes;
-        let scan_limit = super::super::scan_budget::fetch_limit_for(usize::MAX, 0, budget);
-        // Safe point: the versioned scan consults this once per scanned
-        // version. A statement that goes over its deadline mid-scan stops here
-        // and the check below turns the short result into an error.
+        // Safe point: the read consults this once per scanned row. A
+        // statement that goes over its deadline mid-scan stops here, and the
+        // check below turns the short result into an error.
         let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
         let database_id = task.request.database_id.as_u64();
-        let scanned = match self.range_index_candidates(&config_key, field, lower, upper) {
-            // The index names the candidates. Each one's current body runs
-            // the same predicate the full scan runs.
-            Some(index_range) => index_range.and_then(|keys| {
-                let mut rows = Vec::new();
-                for key in keys {
-                    if deadline.expired() {
-                        break;
-                    }
-                    if let Some(body) = self.sparse.get(database_id, tid, collection, &key)?
-                        && predicate(&key, &body)
-                    {
-                        rows.push((key, body));
-                    }
-                }
-                Ok(rows)
-            }),
-            None => self.sparse.versioned_scan_as_of(
-                crate::engine::sparse::btree_versioned::VersionedScanParams {
-                    database_id,
-                    tenant: tid,
-                    coll: collection,
-                    sys_cutoff: None,
-                    valid_at_ms: None,
-                    limit: scan_limit,
-                },
-                &predicate,
-                &|| deadline.expired(),
-            ),
+        let candidates = match self.range_index_candidates(&config_key, field, lower, upper) {
+            None => None,
+            Some(Ok(keys)) => Some(keys),
+            Some(Err(e)) => {
+                warn!(core = self.core_id, error = %e, "range scan index lookup failed");
+                return self.response_error(task, ErrorCode::from(e));
+            }
         };
-        let mut scanned = match scanned {
+        let scanned = self.range_scan_read(
+            super::range_scan_read::RangeScanRead {
+                config_key: &config_key,
+                candidates,
+                keep: if ranged { usize::MAX } else { limit },
+                budget_bytes: budget,
+                overlay_txn: task.request.txn_id,
+            },
+            &matches,
+            &|| deadline.expired(),
+        );
+        let scanned = match scanned {
             Ok(rows) => rows,
             Err(e) => {
                 warn!(core = self.core_id, error = %e, "range scan failed");
                 return self.response_error(task, ErrorCode::from(e));
             }
         };
-
-        // Read-your-own-writes: fold this transaction's staging overlay onto
-        // the current-version base result, using the SAME range predicate on
-        // the raw stored bodies (staged strict bodies are Binary Tuples, like
-        // base — the msgpack normalization below happens after the merge). This
-        // range scan is always current-version (no sys/valid cutoff), so the
-        // merge is safe.
-        if let Some(txn_id) = task.request.txn_id {
-            let coll_key = (
-                task.request.database_id,
-                crate::types::TenantId::new(tid),
-                collection.to_string(),
-            );
-            if let Err(e) =
-                self.merge_overlay_into_scan(txn_id, &coll_key, &mut scanned, &predicate)
-            {
-                return self.response_error(task, e);
-            }
-        }
-
-        // Both passes above run the same predicate; check the side-channel once,
-        // after the last of them, so one unreadable row fails the scan rather
-        // than quietly shrinking its answer.
-        if let Some(e) = decode_err.take() {
-            return self.response_error(task, e);
-        }
 
         // A scan the deadline cut short holds an arbitrary prefix of the
         // answer. Returning it would look like a complete result, so the

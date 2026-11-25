@@ -270,7 +270,8 @@ impl CoreLoop {
                 // budget bounds the rows it keeps after the cut.
                 if keep == usize::MAX {
                     let kept_bytes = rows.iter().fold(0usize, |acc, (_, body)| {
-                        acc.saturating_add(body.len()).saturating_add(KEY_BYTES)
+                        acc.saturating_add(body.len())
+                            .saturating_add(scan_budget::KEY_BYTES)
                     });
                     if scan_budget::budget_exceeded(kept_bytes, budget_bytes) {
                         return Err(crate::Error::DataPlane(ErrorCode::ResourcesExhausted));
@@ -308,10 +309,6 @@ impl CoreLoop {
         }
     }
 }
-
-/// The bytes a kept row's id adds to the budget. A `StorageKey` renders to
-/// exactly 8 hex characters downstream.
-pub(super) const KEY_BYTES: usize = 8;
 
 /// How the fetch stage reads one stored body.
 #[derive(Clone, Copy)]

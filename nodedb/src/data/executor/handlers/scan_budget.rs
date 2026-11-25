@@ -29,6 +29,10 @@
 /// post-materialization byte check in [`budget_exceeded`].
 pub(in crate::data::executor::handlers) const MIN_ROW_BYTES: usize = 16;
 
+/// The bytes a kept document row's id adds to the budget. A `StorageKey`
+/// renders to exactly 8 hex characters downstream.
+pub(in crate::data::executor::handlers) const KEY_BYTES: usize = 8;
+
 /// Translate the byte budget into a storage `fetch_limit` row ceiling for an
 /// otherwise-unbounded scan.
 ///

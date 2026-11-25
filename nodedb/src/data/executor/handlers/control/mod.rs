@@ -25,6 +25,7 @@ mod crdt_materialize_stamp;
 pub mod crdt_preview;
 mod crdt_preview_interval;
 mod crdt_truncate;
+mod range_scan_read;
 mod range_scan_stamps;
 mod range_scan_versioned;
 pub mod reindex;

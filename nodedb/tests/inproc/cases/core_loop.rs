@@ -62,6 +62,8 @@ mod test_kv_ttl_overlay;
 mod test_ollp_verification;
 #[path = "executor_tests/test_range_scan_bitemporal.rs"]
 mod test_range_scan_bitemporal;
+#[path = "executor_tests/test_range_scan_overlay_budget.rs"]
+mod test_range_scan_overlay_budget;
 #[path = "executor_tests/test_replay_and_engine_isolation.rs"]
 mod test_replay_and_engine_isolation;
 #[path = "executor_tests/test_rrf_fusion.rs"]

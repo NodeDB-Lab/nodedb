@@ -18,7 +18,7 @@
 use nodedb_crs::CrsContext;
 use nodedb_types::{StorageKey, SurrogateBitmap};
 
-use super::fetch::{KEY_BYTES, StoredBody};
+use super::fetch::StoredBody;
 use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
@@ -152,7 +152,7 @@ impl RowSink<'_> {
         self.kept_bytes = self
             .kept_bytes
             .saturating_add(row.len())
-            .saturating_add(KEY_BYTES);
+            .saturating_add(scan_budget::KEY_BYTES);
         if scan_budget::budget_exceeded(self.kept_bytes, self.budget_bytes) {
             return Err(crate::Error::DataPlane(ErrorCode::ResourcesExhausted));
         }
