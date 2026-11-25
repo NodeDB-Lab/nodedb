@@ -25,10 +25,9 @@ use crate::control::server::response_shape::schema::{
 };
 use crate::control::server::response_shape::types::DdlColType;
 
-use super::super::columns::{
-    column_types_for, declared_key_for, ordered_columns_for, schema_from_projection,
-};
+use super::super::columns::{StarSide, column_types_for, declared_key_for, schema_from_star_sides};
 use super::super::cte_types::{CatalogRef, CteTypesCatalog};
+use super::super::lateral_star::{LateralInner, lateral_star_sides};
 use super::super::returning::build_returning_schema;
 use super::aggregate::{AggregateShape, aggregate_schema, timeseries_group_schema};
 use super::constant::constant_schema;
@@ -131,11 +130,12 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             projection,
             ..
         }) => {
+            // A star over a closed relation expands into its storage order.
             let types = column_types_for(catalog, database_id, collection)?;
-            let ordered_cols = ordered_columns_for(catalog, database_id, collection)?;
+            let side = StarSide::for_collection(catalog, database_id, collection)?;
             OutputSchema {
                 declared_key: declared_key_for(catalog, database_id, collection)?,
-                ..schema_from_projection(projection, &types, &ordered_cols)
+                ..schema_from_star_sides(projection, &types, std::slice::from_ref(&side))
             }
         }
         SqlPlan::Join {
@@ -147,12 +147,16 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             // Each projected column resolves against the catalog of the side
             // it came from, keyed on the qualified name the join executor
             // emits (`orders.ts`). A bare name two sides declare differently
-            // cannot be attributed and stays `Text`. A star here has no
-            // single catalog to expand against, so no ordered columns are
-            // supplied.
+            // cannot be attributed and stays `Text`. A star expands side by
+            // side, left first, when every side is closed. Otherwise its
+            // columns come from the rows, and a qualified star reads only the
+            // keys its qualifier prefixes.
             let types =
                 super::super::join_types::join_column_types(left, right, catalog, database_id)?;
-            schema_from_projection(projection, &types, &[])
+            let sides =
+                super::super::join_types::join_star_sides(left, right, catalog, database_id)?
+                    .unwrap_or_default();
+            schema_from_star_sides(projection, &types, &sides)
         }
         SqlPlan::ConstantResult {
             columns,
@@ -202,6 +206,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                 })
                 .collect(),
             is_star: false,
+            star: Default::default(),
             cp_computed: Vec::new(),
             declared_key: None,
         },
@@ -247,17 +252,59 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                         .or_insert(column.ty);
                     types.entry(column.lookup_key.clone()).or_insert(column.ty);
                 }
-                schema_from_projection(projection, &types, &body.columns)
+                // A star over the body takes the body's column order. That
+                // order is complete unless the body announces no column or
+                // its own star reads them from the rows.
+                let closed = !body.columns.is_empty() && (!body.is_star || body.star.expanded);
+                let side = StarSide::single(body.columns, closed);
+                schema_from_star_sides(projection, &types, std::slice::from_ref(&side))
             }
         }
-        SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })
-        | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. }) => {
-            // No single source collection spans both outer and inner rows;
-            // default every projected field to `Text` rather than picking
-            // one side's catalog arbitrarily. A star has no single catalog to
-            // expand against, so no ordered columns are supplied.
-            let types = HashMap::new();
-            schema_from_projection(projection, &types, &[])
+        // No single source collection spans both outer and inner rows, so
+        // every named field stays `Text`. A star expands side by side, outer
+        // first, when both sides are closed. Otherwise its columns come from
+        // the rows, and a qualified star reads only its qualifier's keys.
+        SqlPlan::LateralTopK(LateralTopKPlan {
+            outer,
+            outer_alias,
+            inner_collection,
+            inner_projection,
+            lateral_alias,
+            projection,
+            ..
+        }) => {
+            let sides = lateral_star_sides(
+                outer,
+                outer_alias.as_deref(),
+                Some(LateralInner {
+                    collection: inner_collection,
+                    projection: inner_projection,
+                }),
+                lateral_alias,
+                catalog,
+                database_id,
+            )?
+            .unwrap_or_default();
+            schema_from_star_sides(projection, &HashMap::new(), &sides)
+        }
+        SqlPlan::LateralLoop(LateralLoopPlan {
+            outer,
+            outer_alias,
+            inner,
+            lateral_alias,
+            projection,
+            ..
+        }) => {
+            let sides = lateral_star_sides(
+                outer,
+                outer_alias.as_deref(),
+                LateralInner::of_loop(inner),
+                lateral_alias,
+                catalog,
+                database_id,
+            )?
+            .unwrap_or_default();
+            schema_from_star_sides(projection, &HashMap::new(), &sides)
         }
         // A cell read announces the columns its rows carry: every dim, then
         // the requested attrs, each typed from the array schema.
@@ -354,6 +401,7 @@ fn array_columns_schema(columns: &[nodedb_sql::types::ColumnInfo]) -> OutputSche
             })
             .collect(),
         is_star: false,
+        star: Default::default(),
         cp_computed: Vec::new(),
         declared_key: None,
     }

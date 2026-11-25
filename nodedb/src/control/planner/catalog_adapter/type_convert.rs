@@ -119,42 +119,34 @@ pub(crate) fn convert_collection_type(
             // favor of a String surrogate (which would make every insert fail a
             // type check). With no declared `id`, synthesize a UUID_V7 String
             // surrogate primary key.
+            //
+            // The column list is the storage order `build_columnar_schema`
+            // lays out. The declared fields keep DDL order, a declared `id`
+            // included. A synthesized `id` comes first.
+            // A second field that differs from `id` only in case adds no
+            // column: the collection carries one key.
+            //
+            // Storage keys the rows by the declared PRIMARY KEY when the DDL
+            // names one. A declared `sku` key stores no `id` column, so none
+            // is synthesized here.
+            let keyed = !profile.is_timeseries();
+            let identity = stored.declared_primary_key.as_deref().unwrap_or(pk_name);
             let declared_pk = stored
                 .fields
                 .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(pk_name));
-            let mut columns = Vec::new();
-            if !profile.is_timeseries() {
-                let (pk_type, pk_default, pk_raw) = match declared_pk {
-                    // A declared `id` keeps whatever DEFAULT the DDL gave it.
-                    // Dropping it here would accept the declaration and then
-                    // ignore it on every insert — the column would read back
-                    // empty with nothing to point at as the cause.
-                    Some((_, type_str)) => (
-                        parse_type_str(type_str),
-                        declared_default(type_str),
-                        Some(type_str.clone()),
-                    ),
-                    None => (SqlDataType::String, Some("UUID_V7".into()), None),
-                };
-                let pk_int_width = pk_raw.as_deref().and_then(IntWidth::from_declared_type);
-                let pk_float_width = pk_raw.as_deref().and_then(FloatWidth::from_declared_type);
-                columns.push(ColumnInfo {
-                    name: pk_name.into(),
-                    data_type: pk_type,
-                    nullable: false,
-                    is_primary_key: true,
-                    default: pk_default,
-                    raw_type: pk_raw,
-                    int_width: pk_int_width,
-                    float_width: pk_float_width,
-                });
+                .any(|(name, _)| name.eq_ignore_ascii_case(identity));
+            let mut columns = Vec::with_capacity(stored.fields.len() + 1);
+            if keyed && !declared_pk {
+                columns.push(columnar_key_column(pk_name, None));
             }
+            let mut key_placed = false;
             for (name, type_str) in &stored.fields {
-                if !profile.is_timeseries() && name.eq_ignore_ascii_case(pk_name) {
-                    continue;
+                if !keyed || !name.eq_ignore_ascii_case(pk_name) {
+                    columns.push(declared_column_info(name, type_str));
+                } else if !key_placed {
+                    columns.push(columnar_key_column(pk_name, Some(type_str.as_str())));
+                    key_placed = true;
                 }
-                columns.push(declared_column_info(name, type_str));
             }
             let pk = if profile.is_timeseries() {
                 None
@@ -186,6 +178,28 @@ pub(crate) fn declared_column_info(name: &str, type_str: &str) -> ColumnInfo {
         raw_type: Some(type_str.to_string()),
         int_width: IntWidth::from_declared_type(type_str),
         float_width: FloatWidth::from_declared_type(type_str),
+    }
+}
+
+/// The key column of a non-timeseries columnar collection.
+///
+/// `declared` is the DDL text of a declared `id` column. That column keeps its
+/// declared type and DEFAULT, so an `id INT PRIMARY KEY` stays INT. With no
+/// declared `id`, the key is a String surrogate that defaults to `UUID_V7`.
+fn columnar_key_column(name: &str, declared: Option<&str>) -> ColumnInfo {
+    let (data_type, default) = match declared {
+        Some(type_str) => (parse_type_str(type_str), declared_default(type_str)),
+        None => (SqlDataType::String, Some("UUID_V7".into())),
+    };
+    ColumnInfo {
+        name: name.to_string(),
+        data_type,
+        nullable: false,
+        is_primary_key: true,
+        default,
+        raw_type: declared.map(str::to_string),
+        int_width: declared.and_then(IntWidth::from_declared_type),
+        float_width: declared.and_then(FloatWidth::from_declared_type),
     }
 }
 
@@ -496,6 +510,43 @@ mod tests {
             "a client-supplied typed id pk must not carry the UUID_V7 surrogate default"
         );
         assert_eq!(pk.as_deref(), Some("id"));
+    }
+
+    /// A columnar collection keyed by a declared `sku` stores no `id`
+    /// column, so the catalog lists none. The fields keep DDL order.
+    #[test]
+    fn declared_non_id_key_lists_no_synthetic_id() {
+        let mut stored = StoredCollection::new(1, "coll", "owner");
+        stored.collection_type = CollectionType::columnar();
+        stored.declared_primary_key = Some("sku".to_string());
+        stored.fields = vec![
+            ("qty".to_string(), "INT".to_string()),
+            ("sku".to_string(), "TEXT PRIMARY KEY".to_string()),
+        ];
+
+        let (_, columns, _) = convert_collection_type(&stored);
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["qty", "sku"]);
+    }
+
+    /// A declared `id` keeps its declared place. A collection with no
+    /// declared key gets its synthesized `id` first.
+    #[test]
+    fn columnar_columns_follow_storage_order() {
+        let mut stored = StoredCollection::new(1, "coll", "owner");
+        stored.collection_type = CollectionType::columnar();
+        stored.fields = vec![
+            ("v".to_string(), "INT".to_string()),
+            ("id".to_string(), "TEXT".to_string()),
+        ];
+        let (_, columns, _) = convert_collection_type(&stored);
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["v", "id"]);
+
+        stored.fields = vec![("v".to_string(), "INT".to_string())];
+        let (_, columns, _) = convert_collection_type(&stored);
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "v"]);
     }
 
     /// A strict or KV structured column is `Json`, so it advertises `json`

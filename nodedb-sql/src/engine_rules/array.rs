@@ -112,6 +112,16 @@ impl EngineRules for ArrayRules {
     fn accepts_undeclared_columns(&self) -> bool {
         false
     }
+
+    /// An array keeps its versions per tile, outside the cell row.
+    fn stores_bitemporal_columns(&self) -> bool {
+        false
+    }
+
+    /// A cell row carries its dims under their own names.
+    fn row_key_field(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 fn unsupported(op: &str, hint: &str) -> SqlError {

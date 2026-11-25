@@ -42,6 +42,9 @@ macro_rules! impl_aggregate_lateral_arms_for_convert_visitor {
                 outer,
                 outer_alias,
                 inner_collection,
+                // The join reads every stored inner field. The statement walk
+                // points each outer reference at the inner column it names.
+                inner_projection: _,
                 inner_filters,
                 inner_order_by,
                 inner_limit,

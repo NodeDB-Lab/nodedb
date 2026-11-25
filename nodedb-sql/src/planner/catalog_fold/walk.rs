@@ -250,6 +250,7 @@ fn walk_plan(
             outer,
             outer_alias,
             inner_collection,
+            mut inner_projection,
             mut inner_filters,
             mut inner_order_by,
             inner_limit,
@@ -263,11 +264,13 @@ fn walk_plan(
                 fold_filter(filter, catalog, database_id, tenant_id);
             }
             fold_sort_keys(&mut inner_order_by, catalog, database_id, tenant_id);
+            fold_projection(&mut inner_projection, catalog, database_id, tenant_id);
             fold_projection(&mut projection, catalog, database_id, tenant_id);
             SqlPlan::LateralTopK(LateralTopKPlan {
                 outer: Box::new(walk_plan(*outer, catalog, database_id, tenant_id)),
                 outer_alias,
                 inner_collection,
+                inner_projection,
                 inner_filters,
                 inner_order_by,
                 inner_limit,

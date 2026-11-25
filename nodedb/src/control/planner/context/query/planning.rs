@@ -120,6 +120,7 @@ impl QueryContext {
         // Fold catalog-dependent cast expressions (::regclass, ::regtype) to
         // constant OID literals at plan time, before crossing the bridge.
         // The data-plane evaluator is pure and has no catalog access.
+        // Each computed entry beside a star then writes under its own key.
         let plans: Vec<_> = plans
             .into_iter()
             .map(|p| {
@@ -129,6 +130,7 @@ impl QueryContext {
                     database_id,
                     tenant_id.as_u64(),
                 )
+                .map(crate::control::planner::computed_row_key::rekey_statement_output)
             })
             .collect::<nodedb_sql::Result<_>>()
             .map_err(|error| map_plan_error(error, tenant_id))?;
@@ -311,6 +313,7 @@ impl QueryContext {
         );
         let raw_plans = nodedb_sql::plan_sql_with_params(sql, params, catalog.as_ref())
             .map_err(|error| map_plan_error(error, tenant_id))?;
+        // Each computed entry beside a star then writes under its own key.
         let plans: Vec<_> = raw_plans
             .into_iter()
             .map(|p| {
@@ -320,6 +323,7 @@ impl QueryContext {
                     database_id,
                     tenant_id.as_u64(),
                 )
+                .map(crate::control::planner::computed_row_key::rekey_statement_output)
             })
             .collect::<nodedb_sql::Result<_>>()
             .map_err(|error| map_plan_error(error, tenant_id))?;

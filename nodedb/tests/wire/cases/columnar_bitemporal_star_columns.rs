@@ -4,10 +4,11 @@
 //! columnar collection and a `bitemporal=true` timeseries collection.
 //!
 //! The reserved `_ts_system`, `_ts_valid_from`, `_ts_valid_until` columns are
-//! stored columns. A `SELECT *` returns them beside the declared columns. A
-//! named projection returns only the named columns.
+//! stored columns at positions 0 to 2. A `SELECT *` returns them in that
+//! place, then the declared columns in declaration order. A named projection
+//! returns only the named columns, in SELECT-list order.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use crate::harness::TestServer;
 
@@ -16,12 +17,11 @@ type Row = HashMap<String, String>;
 const UNBOUNDED_FROM: &str = "-9223372036854775808";
 const UNBOUNDED_UNTIL: &str = "9223372036854775807";
 
-fn names(row: &Row) -> BTreeSet<&str> {
-    row.keys().map(String::as_str).collect()
-}
-
-fn set(of: &[&'static str]) -> BTreeSet<&'static str> {
-    of.iter().copied().collect()
+/// The wire column names of `sql`, in order.
+async fn columns_of(srv: &TestServer, sql: &str) -> Vec<String> {
+    srv.query_column_names(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
 /// The row whose `key` column holds `value`.
@@ -37,12 +37,15 @@ async fn rows_of(srv: &TestServer, sql: &str) -> Vec<Row> {
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
-/// Every row of a `SELECT *` carries the same column set.
-fn assert_column_set(rows: &[Row], expected: &BTreeSet<&str>, context: &str) {
-    assert_eq!(rows.len(), 2, "{context}: expected two rows, got {rows:?}");
-    for row in rows {
-        assert_eq!(&names(row), expected, "{context}: column set of {row:?}");
-    }
+/// `sql` returns exactly `expected`, in order, over two rows.
+async fn assert_columns(srv: &TestServer, sql: &str, expected: &[&str]) {
+    assert_eq!(
+        columns_of(srv, sql).await,
+        expected,
+        "column order of {sql}"
+    );
+    let rows = rows_of(srv, sql).await;
+    assert_eq!(rows.len(), 2, "{sql}: expected two rows, got {rows:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -58,13 +61,12 @@ async fn columnar_bitemporal_select_star_returns_the_reserved_columns() {
         srv.exec(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
-    // Rests on `row_to_projected_value` (an empty projection keeps every
-    // stored column), `derive_columns` (hides only the `__*_ms` strict
-    // names, not `_ts_*`) and `prepend_bitemporal_columns` (the triple).
-    let expected = set(&["id", "v", "_ts_system", "_ts_valid_from", "_ts_valid_until"]);
+    // Rests on `prepend_bitemporal_columns`, which stores the triple at
+    // positions 0 to 2, and `storage_columns_for`, which announces it there.
+    let expected = ["_ts_system", "_ts_valid_from", "_ts_valid_until", "id", "v"];
+    assert_columns(&srv, "SELECT * FROM bt_col", &expected).await;
 
     let rows = rows_of(&srv, "SELECT * FROM bt_col").await;
-    assert_column_set(&rows, &expected, "SELECT *");
 
     let open = row_with(&rows, "id", "open");
     assert_eq!(open.get("v").map(String::as_str), Some("1"));
@@ -104,20 +106,20 @@ async fn columnar_bitemporal_select_star_returns_the_reserved_columns() {
         "{bounded:?}"
     );
 
-    // Unsure: the audit read keeps the same set. It rests on the
+    // Unsure: the audit read keeps the same columns. It rests on the
     // `all_versions` arm of `row_to_projected_value`, which forces
     // `_ts_system` and still keeps every column for an empty projection.
     // Each row has one version, so two rows return.
-    let audit = rows_of(&srv, "SELECT * FROM bt_col AS OF SYSTEM TIME NULL").await;
-    assert_column_set(&audit, &expected, "SELECT * AS OF SYSTEM TIME NULL");
+    assert_columns(
+        &srv,
+        "SELECT * FROM bt_col AS OF SYSTEM TIME NULL",
+        &expected,
+    )
+    .await;
 
     // A named projection is not a star, so the shaper emits the named
-    // columns only (`shape_decoded_rows`, the `!s.is_star` arm).
-    let named = rows_of(&srv, "SELECT id, v FROM bt_col").await;
-    assert_eq!(named.len(), 2, "named projection rows: {named:?}");
-    for row in &named {
-        assert_eq!(names(row), set(&["id", "v"]), "named projection: {row:?}");
-    }
+    // columns only, in SELECT-list order.
+    assert_columns(&srv, "SELECT v, id FROM bt_col", &["v", "id"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -137,17 +139,17 @@ async fn timeseries_bitemporal_select_star_returns_the_reserved_columns() {
     // carries `_ts_valid_from` keeps `_ts_system` as milliseconds and drops
     // only `_ts_series`. Unsure whether the star scan sends an empty
     // projection to the raw scan.
-    let expected = set(&[
-        "ts",
-        "host",
-        "value",
+    let expected = [
         "_ts_system",
         "_ts_valid_from",
         "_ts_valid_until",
-    ]);
+        "ts",
+        "host",
+        "value",
+    ];
+    assert_columns(&srv, "SELECT * FROM bt_ts", &expected).await;
 
     let rows = rows_of(&srv, "SELECT * FROM bt_ts").await;
-    assert_column_set(&rows, &expected, "timeseries SELECT *");
 
     let open = row_with(&rows, "host", "open");
     // Unsure: the default bounds of a timeseries row with no valid-time

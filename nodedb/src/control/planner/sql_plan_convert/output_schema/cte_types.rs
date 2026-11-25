@@ -12,7 +12,7 @@
 use nodedb_sql::SqlError;
 use nodedb_sql::catalog::{ArrayCatalogView, SqlCatalog, SqlCatalogError};
 use nodedb_sql::types::query::EngineType;
-use nodedb_sql::types::{CollectionInfo, ColumnInfo, SqlPlan};
+use nodedb_sql::types::{CollectionInfo, ColumnInfo, Projection, SqlPlan};
 use nodedb_sql::types_expr::SqlDataType;
 use nodedb_types::columnar::{FloatWidth, IntWidth};
 
@@ -104,6 +104,26 @@ impl<'a> CteTypesCatalog<'a> {
     /// Each column that names a body column by display name reads that body
     /// column's lookup key. Any other plan returns `schema` unchanged.
     pub(super) fn read_through(&self, plan: &SqlPlan, mut schema: OutputSchema) -> OutputSchema {
+        // A star-only read of a definition returns the body's rows, so it
+        // returns the body's columns in the body's order and keys. A body
+        // column and a computed one can share a name, which the definition's
+        // relation keeps only once.
+        if let SqlPlan::Scan {
+            collection,
+            projection,
+            ..
+        } = plan
+            && !projection.is_empty()
+            && projection
+                .iter()
+                .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+            && let Some((_, body)) = self.bodies.iter().find(|(name, _)| name == collection)
+        {
+            return OutputSchema {
+                declared_key: schema.declared_key,
+                ..body.clone()
+            };
+        }
         let Some((_, body)) = self
             .bodies
             .iter()

@@ -470,6 +470,8 @@ impl FromRequestParts<AppState> for ResolvedAuth {
 impl From<crate::Error> for ApiError {
     fn from(e: crate::Error) -> Self {
         let (status, message) = crate::control::gateway::GatewayErrorMap::to_http(&e);
+        // A computed entry's internal row key shows as its alias.
+        let message = crate::control::planner::computed_row_key::decode_text(&message);
         if let crate::Error::RateExceeded { retry_after_ms, .. } = &e {
             return Self::RateLimited {
                 message,

@@ -53,8 +53,14 @@ impl EngineRules for SchemalessRules {
         })])
     }
 
-    fn plan_scan(&self, p: ScanParams) -> Result<SqlPlan> {
+    fn plan_scan(&self, mut p: ScanParams) -> Result<SqlPlan> {
         p.temporal.require_bitemporal(&p.collection, p.bitemporal)?;
+        // A document scan that evaluates an entry emits only the evaluated
+        // columns, so a star beside one moves it to the Control Plane.
+        p.projection = crate::planner::cp_projection::star_beside_computed(
+            std::mem::take(&mut p.projection),
+            &p.window_functions,
+        );
         if let Some(plan) =
             crate::engine_rules::try_document_index_lookup(&p, EngineType::DocumentSchemaless)
         {
@@ -179,5 +185,15 @@ impl EngineRules for SchemalessRules {
     /// undeclared name is a valid read.
     fn accepts_undeclared_columns(&self) -> bool {
         true
+    }
+
+    /// A document version keeps its time coordinates outside the body.
+    fn stores_bitemporal_columns(&self) -> bool {
+        false
+    }
+
+    /// A scan row renders its identity under the declared key column.
+    fn row_key_field(&self) -> Option<&'static str> {
+        None
     }
 }

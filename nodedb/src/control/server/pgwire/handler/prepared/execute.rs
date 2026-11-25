@@ -163,6 +163,7 @@ impl NodeDbPgHandler {
                     })
                     .collect(),
                 is_star: false,
+                star: Default::default(),
                 // The Describe-phase fields carry no expressions; the
                 // execute path merges the statement's own computed list in.
                 cp_computed: Vec::new(),

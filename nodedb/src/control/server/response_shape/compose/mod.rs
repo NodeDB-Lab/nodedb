@@ -7,6 +7,7 @@ pub mod array_slice;
 pub mod graph_rag;
 pub mod kernel;
 pub mod materialized;
+mod star;
 
 pub use graph_rag::shape_graph_rag;
 pub use kernel::shape_decoded_rows;

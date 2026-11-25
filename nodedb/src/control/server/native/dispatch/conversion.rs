@@ -101,7 +101,8 @@ pub(crate) fn native_error_fields(e: &crate::Error) -> NativeErrorFields {
     };
     NativeErrorFields {
         sqlstate,
-        message,
+        // A computed entry's internal row key shows as its alias.
+        message: crate::control::planner::computed_row_key::decode_text(&message),
         code: crate::error_classify::classify(e).code(),
     }
 }

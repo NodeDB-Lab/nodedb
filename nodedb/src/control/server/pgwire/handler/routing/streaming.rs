@@ -127,7 +127,8 @@ impl NodeDbPgHandler {
 
         // Shape the streamed rows to match the SELECT projection:
         //   - named columns  -> lazy per-batch shaping + projection
-        //   - `SELECT *`      -> materialize, then id-first column union
+        //   - `SELECT *`      -> materialize, then storage order or the
+        //                        identity-first column union
         //   - anything else   -> raw single-column envelope passthrough
         //
         // Column-level redaction is resolved ONCE here, from the scan plan the

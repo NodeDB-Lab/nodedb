@@ -9,6 +9,7 @@
 use sqlparser::ast;
 
 use super::aliases::{resolve_order_by_target, select_output_aliases};
+use super::computed_alias::sort_by_computed_expressions;
 use super::triggers::{SortSearch, try_extract_sort_search};
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
@@ -196,7 +197,7 @@ pub(in crate::planner::select) fn apply_order_by(
             engine: *engine,
             filters: filters.clone(),
             projection: projection.clone(),
-            sort_keys,
+            sort_keys: sort_by_computed_expressions(sort_keys, projection, window_functions)?,
             limit: *limit,
             offset: *offset,
             distinct: *distinct,
@@ -208,7 +209,11 @@ pub(in crate::planner::select) fn apply_order_by(
         // that sorts and cuts a second time.
         SqlPlan::DocumentIndexLookup(lookup) => {
             Ok(SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
-                sort_keys,
+                sort_keys: sort_by_computed_expressions(
+                    sort_keys,
+                    &lookup.projection,
+                    &lookup.window_functions,
+                )?,
                 ..lookup.clone()
             }))
         }
@@ -259,23 +264,32 @@ pub(in crate::planner::select) fn apply_order_by(
             output,
             group_keys,
             ..
-        }) => Ok(SqlPlan::TimeseriesScan(TimeseriesScanPlan {
-            collection: collection.clone(),
-            time_range: *time_range,
-            bucket_interval_ms: *bucket_interval_ms,
-            group_by: group_by.clone(),
-            aggregates: aggregates.clone(),
-            filters: filters.clone(),
-            having: having.clone(),
-            projection: projection.clone(),
-            gap_fill: gap_fill.clone(),
-            limit: *limit,
-            sort_keys,
-            tiered: *tiered,
-            temporal: *temporal,
-            output: output.clone(),
-            group_keys: group_keys.clone(),
-        })),
+        }) => {
+            // A raw scan sorts before it evaluates the SELECT list. A grouped
+            // scan sorts its finished groups, which carry each alias.
+            let sort_keys = if aggregates.is_empty() && *bucket_interval_ms == 0 {
+                sort_by_computed_expressions(sort_keys, projection, &[])?
+            } else {
+                sort_keys
+            };
+            Ok(SqlPlan::TimeseriesScan(TimeseriesScanPlan {
+                collection: collection.clone(),
+                time_range: *time_range,
+                bucket_interval_ms: *bucket_interval_ms,
+                group_by: group_by.clone(),
+                aggregates: aggregates.clone(),
+                filters: filters.clone(),
+                having: having.clone(),
+                projection: projection.clone(),
+                gap_fill: gap_fill.clone(),
+                limit: *limit,
+                sort_keys,
+                tiered: *tiered,
+                temporal: *temporal,
+                output: output.clone(),
+                group_keys: group_keys.clone(),
+            }))
+        }
         // Cte wraps an inner outer plan; push ORDER BY into that outer
         // so derived-table queries (`SELECT … FROM (…) AS t ORDER BY …`)
         // honour the sort. inline_cte downstream merges the outer Scan

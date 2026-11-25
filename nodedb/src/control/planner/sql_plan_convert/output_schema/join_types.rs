@@ -14,13 +14,14 @@ use std::collections::HashMap;
 use nodedb_sql::SqlError;
 use nodedb_sql::catalog::SqlCatalog;
 use nodedb_sql::types::{
-    CtePlan, DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, RangeScanPlan,
-    RecursiveScanPlan, SqlPlan, TextSearchPlan, TimeseriesScanPlan,
+    CtePlan, DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, Projection,
+    RangeScanPlan, RecursiveScanPlan, SqlPlan, TextSearchPlan, TimeseriesScanPlan,
 };
 
+use crate::control::server::response_shape::schema::OutputColumn;
 use crate::control::server::response_shape::types::DdlColType;
 
-use super::columns::column_types_for;
+use super::columns::{StarSide, column_types_for, storage_columns_for};
 use super::cte_types::{CatalogRef, CteTypesCatalog};
 
 /// One join side: the relation it reads, the alias qualifying its columns
@@ -84,6 +85,171 @@ pub(super) fn join_column_types<C: SqlCatalog + ?Sized>(
         qualified.entry(column).or_insert(ty);
     }
     Ok(qualified)
+}
+
+/// The relations a `*` over a join expands into, left first, or `None` when a
+/// side is not a stored relation that accepts no undeclared column.
+///
+/// Each side lists its storage columns under the key the merged row carries:
+/// `<alias>.<column>`, else `<collection>.<column>`. Each column displays its
+/// bare name. A qualified star reaches a side by its alias or its collection
+/// name. A catalog lookup error is returned.
+pub(super) fn join_star_sides<C: SqlCatalog + ?Sized>(
+    left: &SqlPlan,
+    right: &SqlPlan,
+    catalog: &C,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<Option<Vec<StarSide>>, SqlError> {
+    let stored = CatalogRef(catalog);
+    let mut sides = Vec::new();
+    for plan in [left, right] {
+        if !collect_star_sides(plan, &stored, database_id, &mut sides)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(sides))
+}
+
+/// Push the closed stored leaves of one join side onto `out`. Returns false
+/// when the side holds any other leaf.
+pub(super) fn collect_star_sides(
+    plan: &SqlPlan,
+    catalog: &dyn SqlCatalog,
+    database_id: nodedb_types::DatabaseId,
+    out: &mut Vec<StarSide>,
+) -> Result<bool, SqlError> {
+    let (collection, alias, projection): (&String, Option<&str>, &[Projection]) = match plan {
+        SqlPlan::Join { left, right, .. } => {
+            return Ok(collect_star_sides(left, catalog, database_id, out)?
+                && collect_star_sides(right, catalog, database_id, out)?);
+        }
+        SqlPlan::Scan {
+            collection,
+            alias,
+            projection,
+            ..
+        }
+        | SqlPlan::PointGet {
+            collection,
+            alias,
+            projection,
+            ..
+        }
+        | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+            collection,
+            alias,
+            projection,
+            ..
+        }) => (collection, alias.as_deref(), projection),
+        SqlPlan::RangeScan(RangeScanPlan { collection, .. })
+        | SqlPlan::TimeseriesScan(TimeseriesScanPlan { collection, .. })
+        | SqlPlan::SpatialScan { collection, .. }
+        | SqlPlan::VectorSearch { collection, .. }
+        | SqlPlan::MultiVectorSearch { collection, .. }
+        | SqlPlan::SparseSearch { collection, .. }
+        | SqlPlan::TextSearch(TextSearchPlan { collection, .. })
+        | SqlPlan::HybridSearch(HybridSearchPlan { collection, .. })
+        | SqlPlan::HybridSearchTriple(HybridSearchTriplePlan { collection, .. })
+        | SqlPlan::RecursiveScan(RecursiveScanPlan { collection, .. }) => (collection, None, &[]),
+        // A derived table's rows carry the keys its body emits, which need
+        // not be the names the body announces. Every other plan reads no
+        // single stored relation.
+        SqlPlan::Cte(_)
+        | SqlPlan::ConstantResult { .. }
+        | SqlPlan::Insert { .. }
+        | SqlPlan::KvInsert { .. }
+        | SqlPlan::Upsert { .. }
+        | SqlPlan::InsertSelect { .. }
+        | SqlPlan::Update { .. }
+        | SqlPlan::UpdateFrom { .. }
+        | SqlPlan::Delete { .. }
+        | SqlPlan::Truncate { .. }
+        | SqlPlan::VectorPrimaryTruncate { .. }
+        | SqlPlan::Aggregate { .. }
+        | SqlPlan::TimeseriesIngest { .. }
+        | SqlPlan::Union { .. }
+        | SqlPlan::Intersect { .. }
+        | SqlPlan::Except { .. }
+        | SqlPlan::RecursiveValue { .. }
+        | SqlPlan::Subquery { .. }
+        | SqlPlan::CreateArray { .. }
+        | SqlPlan::DropArray { .. }
+        | SqlPlan::AlterArray { .. }
+        | SqlPlan::InsertArray { .. }
+        | SqlPlan::DeleteArray { .. }
+        | SqlPlan::ArraySlice { .. }
+        | SqlPlan::ArrayAgg { .. }
+        | SqlPlan::ArrayElementwise { .. }
+        | SqlPlan::ArrayFlush { .. }
+        | SqlPlan::ArrayCompact { .. }
+        | SqlPlan::Merge { .. }
+        | SqlPlan::LateralTopK { .. }
+        | SqlPlan::LateralLoop { .. }
+        | SqlPlan::VectorPrimaryInsert { .. }
+        | SqlPlan::VectorPrimaryDelete { .. }
+        | SqlPlan::VectorPrimaryUpdate { .. }
+        | SqlPlan::CreateIndex { .. }
+        | SqlPlan::DropIndex { .. } => return Ok(false),
+    };
+    // A side that narrows its columns, as the inner side of a LATERAL join
+    // rewritten to a join does, lists only those columns.
+    let side = if projection.is_empty() {
+        stored_side(catalog, database_id, collection, alias)?
+    } else {
+        super::lateral_star::projected_side(
+            &super::lateral_star::LateralInner {
+                collection,
+                projection,
+            },
+            alias.unwrap_or(collection),
+            catalog,
+            database_id,
+        )?
+    };
+    match side {
+        Some(side) => {
+            out.push(side);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// The star side of the stored relation `collection`, read under `alias`,
+/// or `None` when the relation accepts undeclared columns.
+///
+/// Each storage column reads the key a merged row carries it under:
+/// `<alias>.<column>`, else `<collection>.<column>`. It displays its bare
+/// name. A qualified star reaches the side by its alias or its collection
+/// name. A catalog lookup error is returned.
+pub(super) fn stored_side(
+    catalog: &dyn SqlCatalog,
+    database_id: nodedb_types::DatabaseId,
+    collection: &str,
+    alias: Option<&str>,
+) -> Result<Option<StarSide>, SqlError> {
+    let Some(columns) = storage_columns_for(catalog, database_id, collection)? else {
+        return Ok(None);
+    };
+    let qualifier = alias.unwrap_or(collection);
+    let columns = columns
+        .into_iter()
+        .map(|column| OutputColumn {
+            lookup_key: format!("{qualifier}.{}", column.lookup_key),
+            ..column
+        })
+        .collect();
+    let mut names = vec![collection.to_string()];
+    if let Some(alias) = alias {
+        names.push(alias.to_string());
+    }
+    Ok(Some(StarSide {
+        names,
+        qualifier: Some(qualifier.to_string()),
+        unlisted_keys: true,
+        columns,
+        closed: true,
+    }))
 }
 
 /// Collect the scan-like leaves of one join side, each typed from `catalog`.

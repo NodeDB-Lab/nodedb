@@ -359,6 +359,8 @@ pub struct LateralTopKVisitArgs<'a> {
     pub outer: &'a SqlPlan,
     pub outer_alias: Option<&'a str>,
     pub inner_collection: &'a str,
+    /// The inner SELECT list, the columns `lateral_alias.*` exposes.
+    pub inner_projection: &'a [Projection],
     pub inner_filters: &'a [Filter],
     pub inner_order_by: &'a [SortKey],
     pub inner_limit: usize,

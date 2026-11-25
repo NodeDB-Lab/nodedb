@@ -17,6 +17,12 @@ pub struct LateralTopKPlan {
     pub outer_alias: Option<String>,
     /// Inner collection to scan.
     pub inner_collection: String,
+    /// The inner SELECT list, the columns `lateral_alias.*` exposes. A column
+    /// of the inner relation is unqualified. A column of the outer relation
+    /// keeps its qualifier. A star keeps every stored column. A renamed
+    /// column names its source column. The list holds no evaluated entry,
+    /// because the join evaluates none.
+    pub inner_projection: Vec<Projection>,
     /// Pre-filter applied to inner rows (non-correlated filters).
     pub inner_filters: Vec<Filter>,
     /// Sort keys for the inner per-outer-row result.

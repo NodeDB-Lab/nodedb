@@ -235,8 +235,20 @@ fn sort_keys_to_spec(keys: &[SortKey]) -> Vec<SortKeySpec> {
     super::expr::convert_sort_keys(keys)
 }
 
-/// Convert `Projection` list to `JoinProjection` list.
+/// Convert `Projection` list to `JoinProjection` list. An empty list keeps
+/// every key of the merged row.
+///
+/// A star (`*` or `t.*`) needs whole sides, so a projection with one keeps
+/// every key. The response shaper then picks the star's columns and the
+/// named entries from the full merged row. A renamed column passes through
+/// under its source key, which the shaper reads it by.
 fn projection_to_join_projections(projection: &[Projection]) -> Vec<JoinProjection> {
+    if projection
+        .iter()
+        .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+    {
+        return Vec::new();
+    }
     let pass_through = |name: &str| JoinProjection {
         source: name.to_string(),
         output: name.to_string(),
@@ -245,6 +257,13 @@ fn projection_to_join_projections(projection: &[Projection]) -> Vec<JoinProjecti
     for p in projection {
         match p {
             Projection::Column(name) => specs.push(pass_through(name)),
+            Projection::Computed {
+                expr: nodedb_sql::types::SqlExpr::Column { table, name },
+                ..
+            } => specs.push(pass_through(&nodedb_sql::planner::qualified_name(
+                table.as_deref(),
+                name,
+            ))),
             Projection::Computed { alias, .. } => specs.push(pass_through(alias)),
             // The Control Plane evaluates the entry over the lateral row, so
             // every base column it reads passes through under its own name.

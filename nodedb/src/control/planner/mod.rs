@@ -3,6 +3,7 @@
 pub(crate) mod auto_tier;
 pub mod calvin;
 pub mod catalog_adapter;
+pub mod computed_row_key;
 pub mod context;
 pub mod descriptor_set;
 pub mod implicit_edges;

@@ -19,7 +19,7 @@ use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;
 use crate::types::plan::contains_sequence_accessor;
-use crate::types::{Projection, SqlExpr};
+use crate::types::{Projection, SqlExpr, WindowSpec};
 
 /// A copy of `scope` that resolves sequence accessors, when `scope` iterates
 /// rows and backs the statement's output SELECT. A FROM-less SELECT gets
@@ -123,6 +123,39 @@ pub fn to_cp_computed(projection: Projection) -> Projection {
     }
 }
 
+/// The projection a scan that emits only its evaluated columns runs beside a
+/// star.
+///
+/// A document or timeseries scan that evaluates a computed entry emits that
+/// entry alone and drops the stored columns. A star needs those columns. So
+/// beside a star, every evaluated entry becomes [`Projection::CpComputed`],
+/// and the scan emits the whole stored row. A renamed column stays
+/// `Computed`: it reads the stored column and evaluates nothing. A window
+/// alias stays too, because its window function fills it. Without a star the
+/// projection returns unchanged.
+pub fn star_beside_computed(
+    projection: Vec<Projection>,
+    window_functions: &[WindowSpec],
+) -> Vec<Projection> {
+    let has_star = projection
+        .iter()
+        .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
+    if !has_star {
+        return projection;
+    }
+    projection
+        .into_iter()
+        .map(|p| {
+            let window_alias = matches!(
+                &p,
+                Projection::Computed { alias, .. }
+                    if window_functions.iter().any(|spec| &spec.alias == alias)
+            );
+            if window_alias { p } else { to_cp_computed(p) }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +226,59 @@ mod tests {
             }
             other => panic!("expected CpComputed, got {other:?}"),
         }
+    }
+
+    fn column(name: &str) -> SqlExpr {
+        SqlExpr::Column {
+            table: None,
+            name: name.into(),
+        }
+    }
+
+    /// Beside a star, an evaluated entry moves to the Control Plane. A
+    /// renamed column and a window alias stay where they are.
+    #[test]
+    fn a_star_moves_evaluated_entries_to_the_control_plane() {
+        let upper = SqlExpr::Function {
+            name: "upper".into(),
+            args: vec![column("a")],
+            distinct: false,
+        };
+        let window = WindowSpec {
+            function: "row_number".into(),
+            args: Vec::new(),
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+            alias: "rn".into(),
+            frame: Default::default(),
+        };
+        let projection = vec![
+            Projection::Computed {
+                expr: column("a"),
+                alias: "x".into(),
+            },
+            Projection::Computed {
+                expr: upper.clone(),
+                alias: "u".into(),
+            },
+            Projection::Computed {
+                expr: SqlExpr::Function {
+                    name: "row_number".into(),
+                    args: Vec::new(),
+                    distinct: false,
+                },
+                alias: "rn".into(),
+            },
+            Projection::Star,
+        ];
+        let moved = star_beside_computed(projection.clone(), std::slice::from_ref(&window));
+        assert!(matches!(&moved[0], Projection::Computed { alias, .. } if alias == "x"));
+        assert!(matches!(&moved[1], Projection::CpComputed { alias, .. } if alias == "u"));
+        assert!(matches!(&moved[2], Projection::Computed { alias, .. } if alias == "rn"));
+        assert!(matches!(moved[3], Projection::Star));
+
+        let named = star_beside_computed(projection[..2].to_vec(), &[]);
+        assert!(matches!(&named[1], Projection::Computed { alias, .. } if alias == "u"));
     }
 
     #[test]

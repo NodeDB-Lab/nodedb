@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: BUSL-1.1
+
+//! Where each `*` of a projection sits in the output columns, and which row
+//! keys it reaches.
+
+use std::ops::Range;
+
+/// The `*` entries of one projection, in SELECT-list order.
+#[derive(Clone, Debug, Default)]
+pub struct StarLayout {
+    /// True when every `*` expands into relations that accept no undeclared
+    /// column. The schema's `columns` then list each star's columns in
+    /// storage order.
+    ///
+    /// False for a star over a schemaless relation. Its rows carry fields no
+    /// catalog declares, so the shaper derives that star's columns from them.
+    pub expanded: bool,
+    /// One span per `*`, in SELECT-list order.
+    pub spans: Vec<StarSpan>,
+    /// The row keys the projection's own computed entries write. A star
+    /// derived from the rows never lists them.
+    pub computed_keys: Vec<String>,
+}
+
+/// One `*` of a projection.
+#[derive(Clone, Debug)]
+pub struct StarSpan {
+    /// The schema columns the `*` announces.
+    pub columns: Range<usize>,
+    /// The row keys the `*` reaches.
+    pub reach: StarReach,
+}
+
+/// The row keys one `*` reaches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StarReach {
+    /// Every key of the row. A star over one relation reaches its whole row.
+    WholeRow,
+    /// The keys `<qualifier>.<column>` of the join sides these qualifiers
+    /// name.
+    Sides(Vec<String>),
+}
+
+impl StarReach {
+    /// True when the star reaches the row key `key`.
+    pub fn reaches(&self, key: &str) -> bool {
+        match self {
+            Self::WholeRow => true,
+            Self::Sides(qualifiers) => key
+                .split_once('.')
+                .is_some_and(|(qualifier, _)| qualifiers.iter().any(|q| q == qualifier)),
+        }
+    }
+
+    /// The column name the star shows the row key `key` under. A join side's
+    /// key shows its bare column name.
+    pub fn display_name<'a>(&self, key: &'a str) -> &'a str {
+        match self {
+            Self::WholeRow => key,
+            Self::Sides(_) => key.split_once('.').map_or(key, |(_, column)| column),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_side_reach_keeps_only_its_qualifiers() {
+        let reach = StarReach::Sides(vec!["r".into()]);
+        assert!(reach.reaches("r.k"));
+        assert!(!reach.reaches("l.id"));
+        assert!(!reach.reaches("k"));
+        assert_eq!(reach.display_name("r.k"), "k");
+        assert!(StarReach::WholeRow.reaches("l.id"));
+        assert_eq!(StarReach::WholeRow.display_name("l.id"), "l.id");
+    }
+}

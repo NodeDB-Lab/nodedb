@@ -153,6 +153,17 @@ fn an_equality_with_no_index_on_any_column_plans_a_scan() {
 fn a_computed_item_with_an_order_by_plans_a_scan() {
     let plan =
         plan_one("SELECT id, created_at AS ts FROM turns WHERE session_id = 's1' ORDER BY ts DESC");
+    let SqlPlan::Scan { sort_keys, .. } = &plan else {
+        panic!("expected a scan, got {plan:?}");
+    };
+    // The scan sorts its stored rows, so the alias sorts by its source.
+    assert!(
+        matches!(
+            &sort_keys[0].expr,
+            nodedb_sql::types::SqlExpr::Column { name, .. } if name == "created_at"
+        ),
+        "{sort_keys:?}"
+    );
     assert!(
         lookup_of(plan).is_none(),
         "a sort key can name a value only the computed tail holds"

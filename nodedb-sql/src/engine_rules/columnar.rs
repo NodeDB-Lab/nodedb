@@ -170,4 +170,14 @@ impl EngineRules for ColumnarRules {
     fn accepts_undeclared_columns(&self) -> bool {
         false
     }
+
+    /// A bitemporal columnar schema holds the triple at positions 0 to 2.
+    fn stores_bitemporal_columns(&self) -> bool {
+        true
+    }
+
+    /// A columnar row carries its key column under its own name.
+    fn row_key_field(&self) -> Option<&'static str> {
+        None
+    }
 }

@@ -319,6 +319,12 @@ impl NodeDbQueryParser {
                 }
             }
         };
+        // Describe announces the keys Execute writes: a computed entry beside
+        // a star writes under its own key.
+        let plans: Vec<_> = plans
+            .into_iter()
+            .map(crate::control::planner::computed_row_key::rekey_statement_output)
+            .collect();
 
         // The RETURNING clause resolves against the planned target exactly as
         // it does at execute time, so Describe announces the same columns —

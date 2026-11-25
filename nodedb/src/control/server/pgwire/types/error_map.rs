@@ -56,8 +56,19 @@ pub fn shape_error_to_pg(e: &nodedb_types::NodeDbError) -> PgWireError {
     sqlstate_error(numeric_code_to_sqlstate(e.code()), e.message())
 }
 
-/// Map a NodeDB `Error` to a PostgreSQL SQLSTATE code + message.
+/// Map a NodeDB `Error` to a PostgreSQL SQLSTATE code + message. A computed
+/// entry's internal row key in the message shows as its alias.
 pub fn error_to_sqlstate(err: &crate::Error) -> (&'static str, &'static str, String) {
+    let (severity, code, message) = sqlstate_of(err);
+    (
+        severity,
+        code,
+        crate::control::planner::computed_row_key::decode_text(&message),
+    )
+}
+
+/// The SQLSTATE and message of `err`, as the error carries the message.
+fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, String) {
     match err {
         crate::Error::BadRequest { detail } => ("ERROR", sqlstate::SYNTAX_ERROR, detail.clone()),
         crate::Error::BackupTenantMismatch { .. } => {

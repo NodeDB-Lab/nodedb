@@ -10,6 +10,7 @@
 //! - `projection` — `try_hybrid_from_projection` fallback: when no ORDER BY
 //!   drives the conversion, scan the SELECT list for a hybrid-search trigger.
 //! - `aliases` — alias resolution between ORDER BY and SELECT projection.
+//! - `computed_alias` — a sort key on a computed alias sorts by its expression.
 //! - `triggers` — generic `SearchTrigger` → `SqlPlan` detection.
 //! - `hybrid` — `rrf_score(...)` → `SqlPlan::HybridSearch` construction.
 //! - `graph_score` — the `graph_score(...)` leg of a three-source `rrf_score`.
@@ -19,6 +20,7 @@
 
 mod aliases;
 mod apply;
+mod computed_alias;
 mod graph_score;
 mod hybrid;
 mod projection;

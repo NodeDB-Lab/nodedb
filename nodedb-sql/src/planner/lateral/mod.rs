@@ -7,6 +7,7 @@
 //! `SqlPlan::LateralTopK` or `SqlPlan::LateralLoop` variant.
 
 pub mod correlation;
+mod inner_projection;
 pub mod plan;
 pub mod subquery;
 

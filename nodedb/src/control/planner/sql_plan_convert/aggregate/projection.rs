@@ -9,13 +9,19 @@ use nodedb_physical::physical_plan::JoinProjection;
 
 use super::super::expr::{sql_expr_to_bridge_expr, sql_expr_to_bridge_expr_qualified};
 
-/// The row keys a projection keeps. A Control-Plane-computed entry keeps the
-/// base columns its expression reads: the Control Plane evaluates it after
-/// the rows return, then drops those columns.
+/// The row keys a projection keeps. An empty list keeps every key.
+///
+/// A star (`*` or `t.*`) keeps every stored column, so a projection with one
+/// keeps every key. A Control-Plane-computed entry keeps the base columns its
+/// expression reads: the Control Plane evaluates it after the rows return,
+/// then drops those columns.
 pub(in crate::control::planner::sql_plan_convert) fn extract_projection_names(
     proj: &[Projection],
     window_functions: &[WindowSpec],
 ) -> Vec<String> {
+    if has_star(proj) {
+        return Vec::new();
+    }
     let mut names = Vec::with_capacity(proj.len());
     for p in proj {
         match p {
@@ -38,6 +44,12 @@ pub(in crate::control::planner::sql_plan_convert) fn extract_projection_names(
     names
 }
 
+/// Whether `proj` holds a star (`*` or `t.*`).
+fn has_star(proj: &[Projection]) -> bool {
+    proj.iter()
+        .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+}
+
 /// A pass-through join projection for one row key.
 fn pass_through(name: &str) -> JoinProjection {
     JoinProjection {
@@ -46,9 +58,17 @@ fn pass_through(name: &str) -> JoinProjection {
     }
 }
 
+/// The merged-row keys a join keeps. An empty list keeps every key.
+///
+/// A star (`*` or `t.*`) needs whole sides, so a projection with one keeps
+/// every key. The response shaper then picks the star's columns and the named
+/// entries from the full merged row.
 pub(in crate::control::planner::sql_plan_convert) fn extract_join_projection_specs(
     proj: &[Projection],
 ) -> Vec<JoinProjection> {
+    if has_star(proj) {
+        return Vec::new();
+    }
     let mut specs = Vec::with_capacity(proj.len());
     for p in proj {
         match p {
@@ -184,15 +204,26 @@ fn bridge_expr_converter(qualified: bool) -> fn(&SqlExpr) -> crate::bridge::expr
 /// `qualified` selects the column-key convention of the rows the columns are
 /// evaluated over: `true` for a join / lateral merged document, `false` for a
 /// single-collection row.
+///
+/// Beside a star, a renamed column (`a AS x`) is not serialized. The star
+/// keeps the stored row, and the response shaper reads the value under the
+/// source column's own key. A Data Plane evaluation writes the alias into
+/// the row, over any stored column of that name. A document or timeseries
+/// scan that evaluates an entry also drops every stored column.
 pub(in crate::control::planner::sql_plan_convert) fn extract_computed_columns(
     proj: &[Projection],
     window_functions: &[WindowSpec],
     qualified: bool,
 ) -> crate::Result<Vec<u8>> {
     let convert = bridge_expr_converter(qualified);
+    let star = has_star(proj);
     let computed: Vec<crate::bridge::expr_eval::ComputedColumn> = proj
         .iter()
         .filter_map(|p| match p {
+            Projection::Computed {
+                expr: SqlExpr::Column { .. },
+                ..
+            } if star => None,
             Projection::Computed { expr, alias }
                 if !window_functions.iter().any(|spec| spec.alias == *alias) =>
             {
@@ -266,5 +297,51 @@ mod tests {
             serialize_join_computed_projection(&projection),
             Err(crate::Error::BadRequest { .. })
         ));
+    }
+
+    fn renamed(column: &str, alias: &str) -> Projection {
+        Projection::Computed {
+            expr: SqlExpr::Column {
+                table: None,
+                name: column.into(),
+            },
+            alias: alias.into(),
+        }
+    }
+
+    /// `SELECT *, a FROM t` keeps every stored column, not `a` alone.
+    #[test]
+    fn a_star_keeps_every_stored_column() {
+        let projection = vec![Projection::Star, Projection::Column("a".into())];
+        assert!(extract_projection_names(&projection, &[]).is_empty());
+        let named = vec![Projection::Column("a".into())];
+        assert_eq!(extract_projection_names(&named, &[]), ["a"]);
+    }
+
+    /// Beside a star, a renamed column is read from the stored row. An
+    /// evaluated entry is still serialized.
+    #[test]
+    fn a_renamed_column_beside_a_star_is_not_evaluated() {
+        let projection = vec![renamed("a", "x"), Projection::Star];
+        let bytes = extract_computed_columns(&projection, &[], false).expect("serialize");
+        assert!(bytes.is_empty());
+
+        let projection = vec![
+            renamed("a", "x"),
+            Projection::Computed {
+                expr: SqlExpr::Literal(SqlValue::Int(1)),
+                alias: "one".into(),
+            },
+            Projection::Star,
+        ];
+        let bytes = extract_computed_columns(&projection, &[], false).expect("serialize");
+        let computed: Vec<crate::bridge::expr_eval::ComputedColumn> =
+            zerompk::from_msgpack(&bytes).expect("decode");
+        assert_eq!(computed.len(), 1);
+        assert_eq!(computed[0].alias, "one");
+
+        let named = vec![renamed("a", "x")];
+        let bytes = extract_computed_columns(&named, &[], false).expect("serialize");
+        assert!(!bytes.is_empty());
     }
 }

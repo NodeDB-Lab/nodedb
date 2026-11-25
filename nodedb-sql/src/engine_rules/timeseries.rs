@@ -81,6 +81,10 @@ impl EngineRules for TimeseriesRules {
         }
         // Timeseries scans use TimeseriesScan for time-range-aware execution.
         let time_range = default_time_range();
+        // A raw scan that evaluates an entry emits only the evaluated
+        // columns, so a star beside one moves it to the Control Plane.
+        let projection =
+            crate::planner::cp_projection::star_beside_computed(p.projection, &p.window_functions);
         Ok(SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection: p.collection,
             time_range,
@@ -89,7 +93,7 @@ impl EngineRules for TimeseriesRules {
             aggregates: Vec::new(),
             filters: p.filters,
             having: Vec::new(),
-            projection: p.projection,
+            projection,
             gap_fill: String::new(),
             // No LIMIT reads every row. The Data Plane bounds that read by
             // the per-query byte budget and fails it loudly past the budget.
@@ -228,6 +232,16 @@ impl EngineRules for TimeseriesRules {
     /// Every column is declared at creation and encoded per column.
     fn accepts_undeclared_columns(&self) -> bool {
         false
+    }
+
+    /// Timeseries rows share the columnar schema, triple included.
+    fn stores_bitemporal_columns(&self) -> bool {
+        true
+    }
+
+    /// A timeseries row has no key column.
+    fn row_key_field(&self) -> Option<&'static str> {
+        None
     }
 }
 

@@ -67,12 +67,13 @@ pub(super) fn timeseries_group_schema<C: SqlCatalog + ?Sized>(
     Ok(OutputSchema {
         columns,
         is_star: false,
+        star: Default::default(),
         cp_computed: Vec::new(),
         declared_key: None,
     })
 }
 
-/// The type of aggregate `agg` of `scan`, typed `ty`, when its buckets are
+///The type of aggregate `agg` of `scan`, typed `ty`, when its buckets are
 /// gap-filled.
 ///
 /// A `prev`, `linear` or literal fill writes the neighbouring buckets' AVG,
@@ -221,6 +222,7 @@ pub(super) fn aggregate_schema<C: SqlCatalog + ?Sized>(
     Ok(OutputSchema {
         columns,
         is_star: false,
+        star: Default::default(),
         cp_computed: Vec::new(),
         declared_key: None,
     })

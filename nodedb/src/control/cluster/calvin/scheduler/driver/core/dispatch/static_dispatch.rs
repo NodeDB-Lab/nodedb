@@ -92,8 +92,11 @@ impl Scheduler {
                         detail: format!(
                             "calvin txn {epoch}/{position} for vshard {} carries a \
                              control-plane-only plan that must never reach the Data \
-                             Plane: {plan:?}",
-                            self.vshard_id
+                             Plane: {}",
+                            self.vshard_id,
+                            crate::control::planner::computed_row_key::decode_debug_text(&format!(
+                                "{plan:?}"
+                            ))
                         ),
                     });
                 }
@@ -101,8 +104,11 @@ impl Scheduler {
                     return Err(crate::Error::Internal {
                         detail: format!(
                             "calvin txn {epoch}/{position} for vshard {} contains an \
-                             unroutable plan ({reason}): {plan:?}",
-                            self.vshard_id
+                             unroutable plan ({reason}): {}",
+                            self.vshard_id,
+                            crate::control::planner::computed_row_key::decode_debug_text(&format!(
+                                "{plan:?}"
+                            ))
                         ),
                     });
                 }
@@ -111,8 +117,11 @@ impl Scheduler {
                         detail: format!(
                             "calvin txn {epoch}/{position} for vshard {} contains a \
                              non-write (read/DDL) plan inside a Calvin write \
-                             transaction: {plan:?}",
-                            self.vshard_id
+                             transaction: {}",
+                            self.vshard_id,
+                            crate::control::planner::computed_row_key::decode_debug_text(&format!(
+                                "{plan:?}"
+                            ))
                         ),
                     });
                 }

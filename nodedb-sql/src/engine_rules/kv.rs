@@ -165,6 +165,16 @@ impl EngineRules for KvRules {
         false
     }
 
+    /// A KV entry holds only its key, value and TTL.
+    fn stores_bitemporal_columns(&self) -> bool {
+        false
+    }
+
+    /// A read row carries the stored key bytes under `key`, beside the body.
+    fn row_key_field(&self) -> Option<&'static str> {
+        Some("key")
+    }
+
     /// The key/value/ttl triple is the engine's fixed shape, so a collection
     /// carries all three even when the DDL names only the key.
     fn implicit_columns(&self) -> &'static [&'static str] {

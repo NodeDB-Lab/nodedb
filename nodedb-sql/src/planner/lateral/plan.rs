@@ -6,6 +6,7 @@
 use sqlparser::ast;
 
 use super::correlation::analyse_lateral_where;
+use super::inner_projection::inner_projection;
 use super::subquery::{
     extract_inner_alias, extract_inner_collection, inner_non_correlated_filters, limit_from_query,
     reject_lateral_offset,
@@ -291,9 +292,12 @@ fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<SqlPlan> {
     temporal.require_bitemporal(&inner_collection, inner_info.bitemporal)?;
     // A correlated residual predicate names the outer relation, so the inner
     // scope nests inside it.
+    let names: Vec<&str> = std::iter::once(inner_collection.as_str())
+        .chain(inner_alias.as_deref())
+        .collect();
     let inner_scope = TableScope::single(ResolvedTable {
         name: inner_collection.clone(),
-        alias: inner_alias,
+        alias: inner_alias.clone(),
         info: inner_info.clone(),
     })?
     .nested_in(outer_scope.clone());
@@ -301,6 +305,10 @@ fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<SqlPlan> {
         Some(expr) => crate::planner::select::convert_where_to_filters(expr, &inner_scope)?,
         None => Vec::new(),
     };
+    // The inner SELECT list names the columns `x.*` lists. A join or loop
+    // scans the inner collection by name, so it reads every stored field
+    // and the list narrows only the lateral relation's columns.
+    let projection = inner_projection(select, &inner_scope, &names)?;
     // The lateral subquery's output relation is named by the LATERAL alias, and
     // the inner table alias is private to the subquery. Downstream the scan
     // alias qualifies the inner columns on a merged join row, so it carries the
@@ -311,7 +319,7 @@ fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<SqlPlan> {
         alias: Some(lateral_alias.to_string()),
         engine: inner_info.engine,
         filters,
-        projection: Vec::new(),
+        projection,
         sort_keys: Vec::new(),
         limit: None,
         offset: 0,
@@ -366,9 +374,12 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<SqlPlan> {
         })?;
     // The Top-K plan does not retain the inner alias, but it must still reject
     // malformed aliases before expressions referencing them are lowered.
-    let _inner_alias = extract_inner_alias(select)?;
+    let inner_alias = extract_inner_alias(select)?;
     let inner_scope = TableScope::resolve_from(catalog, functions, temporal, &select.from)?
         .nested_in(outer_scope.clone());
+    let mut names: Vec<&str> = vec![inner_collection.as_str()];
+    names.extend(inner_alias.as_deref());
+    let inner_projection = inner_projection(select, &inner_scope, &names)?;
     let inner_filters =
         inner_non_correlated_filters(select, outer_alias.as_deref().unwrap_or(""), &inner_scope)?;
 
@@ -403,6 +414,7 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<SqlPlan> {
         outer: Box::new(outer_plan),
         outer_alias,
         inner_collection,
+        inner_projection,
         inner_filters,
         inner_order_by,
         inner_limit,

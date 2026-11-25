@@ -188,4 +188,14 @@ impl EngineRules for SpatialRules {
     fn accepts_undeclared_columns(&self) -> bool {
         false
     }
+
+    /// Spatial rows share the columnar schema, triple included.
+    fn stores_bitemporal_columns(&self) -> bool {
+        true
+    }
+
+    /// A spatial row carries its key column under its own name.
+    fn row_key_field(&self) -> Option<&'static str> {
+        None
+    }
 }

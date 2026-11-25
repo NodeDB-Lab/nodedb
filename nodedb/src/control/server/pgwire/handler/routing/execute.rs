@@ -188,6 +188,7 @@ impl NodeDbPgHandler {
                 Some(described) => crate::control::server::response_shape::schema::OutputSchema {
                     columns: keyed_by_position(&described.columns, &output_schema),
                     is_star: described.is_star,
+                    star: described.star.clone(),
                     cp_computed: output_schema.cp_computed,
                     declared_key: output_schema.declared_key,
                 },

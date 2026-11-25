@@ -926,6 +926,7 @@ mod tests {
             outer: Box::new(scan_on_cte(Vec::new(), None)),
             outer_alias: Some("knn".to_string()),
             inner_collection: "events".to_string(),
+            inner_projection: Vec::new(),
             inner_filters: Vec::new(),
             inner_order_by: Vec::new(),
             inner_limit: 1,

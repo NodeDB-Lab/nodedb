@@ -6,11 +6,12 @@ use crate::control::security::redaction::RedactionStore;
 use crate::types::TenantId;
 
 /// The error every redaction refusal raises: `42501`, with `detail` naming
-/// the redacted column or collection and the clause that reads it.
+/// the redacted column or collection and the clause that reads it. A
+/// computed entry's internal row key in `detail` shows as its alias.
 pub(super) fn redaction_refusal(tenant_id: u64, detail: String) -> crate::Error {
     crate::Error::RejectedAuthz {
         tenant_id: TenantId::new(tenant_id),
-        resource: detail,
+        resource: crate::control::planner::computed_row_key::decode_text(&detail),
     }
 }
 
