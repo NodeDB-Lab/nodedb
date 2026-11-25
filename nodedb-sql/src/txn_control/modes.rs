@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BUSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 
 //! Transaction modes on `BEGIN` and `START TRANSACTION`, and the policy that
 //! accepts or refuses them.

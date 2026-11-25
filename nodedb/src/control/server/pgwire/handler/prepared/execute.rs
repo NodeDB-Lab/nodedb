@@ -22,7 +22,7 @@ use super::super::core::NodeDbPgHandler;
 use super::super::routing::result_shaping::ResultShaping;
 use super::param_bind::convert_portal_params;
 use super::statement::ParsedStatement;
-use crate::control::server::shared::txn_control::classify as classify_txn_control;
+use nodedb_sql::txn_control::classify as classify_txn_control;
 
 impl NodeDbPgHandler {
     /// Execute a prepared statement from a portal.

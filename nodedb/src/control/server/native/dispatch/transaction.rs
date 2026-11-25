@@ -22,9 +22,9 @@ use crate::control::server::shared::ddl::sqlstate::error_code_to_sqlstate;
 use crate::control::server::shared::session::{
     AbortReason, CommitOutcome, TxnDataPlane, commit, lifecycle,
 };
-use crate::control::server::shared::txn_control::TxnModes;
 use crate::control::state::SharedState;
 use nodedb_physical::physical_task::PhysicalTask;
+use nodedb_sql::txn_control::TxnModes;
 
 use super::super::super::dispatch_utils;
 use super::DispatchCtx;

@@ -35,6 +35,7 @@ pub mod query_expr;
 pub mod reserved;
 pub mod resolver;
 pub mod temporal;
+pub mod txn_control;
 pub mod types;
 pub mod types_array;
 pub mod types_expr;
@@ -51,6 +52,7 @@ pub use error::{Result, SqlError};
 pub use params::ParamValue;
 pub use placeholder_types::{InferredParamType, infer_placeholder_types};
 pub use planner::returning::resolve_returning_items;
+pub use txn_control::{TxnControl, TxnModes, classify};
 pub use types::*;
 
 /// Parse a standalone SQL expression string into an `SqlExpr`.
@@ -87,7 +89,7 @@ pub fn parse_expr_string(expr_text: &str) -> Result<SqlExpr> {
 use functions::registry::FunctionRegistry;
 use parser::array_stmt::{ArrayStatement, try_parse_array_statement};
 use parser::preprocess;
-use parser::statement::{StatementKind, classify, parse_sql};
+use parser::statement::{StatementKind, classify as classify_statement, parse_sql};
 
 /// Plan one or more SQL statements against the given catalog.
 ///
@@ -155,7 +157,7 @@ fn plan_statements(
     let mut plans = Vec::new();
 
     for stmt in statements {
-        match classify(stmt) {
+        match classify_statement(stmt) {
             StatementKind::Select(query) => {
                 let plan =
                     planner::select::plan_statement_query(query, catalog, &functions, temporal)?;

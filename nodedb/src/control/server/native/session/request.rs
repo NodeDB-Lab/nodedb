@@ -11,7 +11,7 @@ use super::dispatch::{self, DispatchCtx};
 use crate::config::auth::AuthMode;
 use crate::control::server::native::sqlstate_code::sqlstate_error;
 use crate::control::server::shared::session::TransactionState;
-use crate::control::server::shared::txn_control::TxnModes;
+use nodedb_sql::txn_control::TxnModes;
 
 impl NativeSession {
     /// Route a decoded request to the appropriate handler.

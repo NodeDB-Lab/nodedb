@@ -99,7 +99,7 @@ pub(super) fn is_dsl_statement(sql: &str) -> bool {
 /// The transaction-command arms of `execute_sql` classify with the same
 /// function, so Parse and execution agree on every spelling.
 pub(super) fn is_transaction_control_sql(sql: &str) -> bool {
-    crate::control::server::shared::txn_control::classify(sql).is_some()
+    nodedb_sql::txn_control::classify(sql).is_some()
 }
 
 /// Replace each `$N` placeholder in `sql` with the literal `NULL`.

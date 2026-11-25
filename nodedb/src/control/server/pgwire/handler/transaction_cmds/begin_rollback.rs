@@ -15,7 +15,7 @@ use crate::control::server::shared::session::{SessionId, TransactionState, lifec
 use super::super::super::types::sqlstate_error;
 use super::super::core::NodeDbPgHandler;
 use super::commit::PgwireTxnDp;
-use crate::control::server::shared::txn_control::TxnModes;
+use nodedb_sql::txn_control::TxnModes;
 
 impl NodeDbPgHandler {
     /// Handle BEGIN / START TRANSACTION. A refused isolation level or

@@ -15,7 +15,7 @@ use super::NodeDbPgHandler;
 use crate::control::server::pgwire::handler::in_flight::InFlightGuard;
 use crate::control::server::pgwire::types::wire_type::TEXT_RESULTS;
 use crate::control::server::shared::session::TransactionState;
-use crate::control::server::shared::txn_control::{TxnControl, classify as classify_txn_control};
+use nodedb_sql::txn_control::{TxnControl, classify as classify_txn_control};
 
 // ── SimpleQueryHandler ──────────────────────────────────────────────
 

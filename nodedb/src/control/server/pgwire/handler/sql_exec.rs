@@ -24,7 +24,7 @@ use super::core::NodeDbPgHandler;
 use super::sql_split::split_sql_statements;
 use crate::control::server::shared::session::audit_context::AuditScope;
 use crate::control::server::shared::session::{SessionId, TransactionState};
-use crate::control::server::shared::txn_control::{TxnControl, classify as classify_txn_control};
+use nodedb_sql::txn_control::{TxnControl, classify as classify_txn_control};
 
 impl NodeDbPgHandler {
     /// Execute a SQL query: session state → identity → DDL check → quota → plan → perms → dispatch.

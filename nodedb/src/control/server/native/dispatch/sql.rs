@@ -12,7 +12,7 @@ use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::server::native::sqlstate_code::sqlstate_error;
 use crate::control::server::shared::authorization::authorize_database;
 use crate::control::server::shared::session::TransactionState;
-use crate::control::server::shared::txn_control::{TxnControl, classify as classify_txn_control};
+use nodedb_sql::txn_control::{TxnControl, classify as classify_txn_control};
 
 use super::sql_admin::{handle_explain, handle_set_sql, handle_show_sql, is_session_show};
 use super::sql_planned::execute_planned;

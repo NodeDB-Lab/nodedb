@@ -1,14 +1,11 @@
-// SPDX-License-Identifier: BUSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 
-//! The one classifier for transaction-control statements on pgwire and the
-//! native protocol.
+//! The one classifier for transaction-control statements.
 //!
-//! The pgwire Parse gate, DSL passthrough check, Execute gate and
-//! simple-query execution arms call [`classify`]. The native SQL dispatch
-//! calls it too. Every path agrees on which statements end or change a
-//! transaction block. Keywords match in
-//! any letter case. `WORK` and `TRANSACTION` are optional noise words, and
-//! `SAVEPOINT` is optional after `RELEASE` and `ROLLBACK TO`.
+//! Origin (pgwire and native protocol) and Lite call [`classify`]. Every
+//! caller agrees on which statements end or change a transaction block.
+//! Keywords match in any letter case. `WORK` and `TRANSACTION` are optional
+//! noise words. `SAVEPOINT` is optional after `RELEASE` and `ROLLBACK TO`.
 
 use super::modes::{TxnModes, parse_modes};
 use super::tokens::{Token, tokenize};
