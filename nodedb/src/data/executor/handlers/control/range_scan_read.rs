@@ -17,9 +17,8 @@
 
 use nodedb_types::StorageKey;
 
-use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::scan_budget;
+use crate::data::executor::handlers::scan_budget::{KEY_BYTES, RowBudget};
 use crate::data::executor::handlers::transaction::overlay::{DocBaseRow, DocOverlayView};
 use crate::engine::sparse::btree_versioned::VersionedScanParams;
 use crate::types::{DatabaseId, TenantId, TxnId};
@@ -46,8 +45,7 @@ pub(super) struct RangeScanRead<'a> {
 struct RangeRowSink<'a, 'm> {
     matches: &'a RangeMatch<'m>,
     keep: usize,
-    budget_bytes: usize,
-    kept_bytes: usize,
+    budget: RowBudget,
     rows: Vec<(StorageKey, Vec<u8>)>,
 }
 
@@ -58,13 +56,9 @@ impl RangeRowSink<'_, '_> {
         if !(self.matches)(key, body)? {
             return Ok(false);
         }
-        self.kept_bytes = self
-            .kept_bytes
-            .saturating_add(body.len())
-            .saturating_add(scan_budget::KEY_BYTES);
-        if scan_budget::budget_exceeded(self.kept_bytes, self.budget_bytes) {
-            return Err(crate::Error::DataPlane(ErrorCode::ResourcesExhausted));
-        }
+        self.budget
+            .charge(body.len().saturating_add(KEY_BYTES))
+            .map_err(crate::Error::DataPlane)?;
         self.rows.push((*key, body.to_vec()));
         Ok(true)
     }
@@ -118,8 +112,7 @@ impl CoreLoop {
         let mut sink = RangeRowSink {
             matches,
             keep,
-            budget_bytes,
-            kept_bytes: 0,
+            budget: RowBudget::new(budget_bytes),
             rows: Vec::new(),
         };
         // A range scan always reads the current version, so the overlay

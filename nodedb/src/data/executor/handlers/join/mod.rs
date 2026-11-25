@@ -8,6 +8,7 @@ mod grace_null_aware;
 pub(super) mod grace_partitioner;
 mod grace_probe;
 mod grace_repartition;
+mod grace_side;
 mod grace_spill;
 pub mod hash;
 mod hash_handlers;

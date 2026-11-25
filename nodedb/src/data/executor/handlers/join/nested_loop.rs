@@ -6,6 +6,7 @@ use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::scan_budget::RowBudget;
 
 use super::NestedLoopJoinParams;
 use super::merge_join_docs_binary;
@@ -45,14 +46,9 @@ impl CoreLoop {
             "nested loop join"
         );
 
-        // Derive a finite fetch-ceiling from the per-query byte budget so
-        // the underlying KV scan never calls Vec::with_capacity(usize::MAX).
-        // For an unbounded join this evaluates to budget_bytes / 16 + 1
-        // (floored at 1000). The post-materialisation byte-budget guards below
-        // are the authoritative overflow check; this ceiling is a pre-fetch hint.
+        // Each side reads every row under the per-query byte budget. A side
+        // past it fails with `ResourcesExhausted` before the next side reads.
         let budget = self.query_tuning.max_scan_result_bytes;
-        let scan_limit =
-            crate::data::executor::handlers::scan_budget::fetch_limit_for(usize::MAX, 0, budget);
 
         let left_docs = match self.join_side_rows(
             task,
@@ -63,19 +59,11 @@ impl CoreLoop {
                 rls_filters: left_rls_filters,
                 system_time,
             },
-            scan_limit,
+            budget,
         ) {
             Ok(d) => d,
             Err(resp) => return *resp,
         };
-
-        // Memory-budget guard on the probe side (left). Checked immediately
-        // after materialisation so an over-budget left input surfaces the error
-        // before the right side is scanned. A budget of 0 disables the check
-        // (treated as unlimited), matching the scan-budget convention.
-        if let Some(err) = self.join_side_over_budget(task, &left_docs, budget) {
-            return err;
-        }
 
         let right_docs = match self.join_side_rows(
             task,
@@ -86,17 +74,11 @@ impl CoreLoop {
                 rls_filters: right_rls_filters,
                 system_time,
             },
-            scan_limit,
+            budget,
         ) {
             Ok(d) => d,
             Err(resp) => return *resp,
         };
-
-        // Memory-budget guard on the inner side (right). Same convention as the
-        // left-side guard above. A budget of 0 disables the check.
-        if let Some(err) = self.join_side_over_budget(task, &right_docs, budget) {
-            return err;
-        }
 
         // Parse join condition predicates.
         let predicates: Vec<crate::bridge::scan_filter::ScanFilter> = if condition.is_empty() {
@@ -119,26 +101,11 @@ impl CoreLoop {
         let is_left = join_type == "left" || join_type == "full";
         let is_right = join_type == "right" || join_type == "full";
 
-        // Bound the emitted output. An explicit user `LIMIT n`
-        // (`limit != usize::MAX`) is honored exactly. A no-LIMIT join
-        // (`usize::MAX`) must NOT silently truncate at a default cap: bound its
-        // output by the per-query byte budget instead, deriving a budget
-        // row-ceiling (`+1` to detect overflow) and surfacing a deterministic
-        // `ResourcesExhausted` if it is filled. A budget of 0 = unlimited.
-        let (probe_limit, enforce_output_budget) = if limit != usize::MAX {
-            (limit, false)
-        } else if budget == 0 {
-            (usize::MAX, false)
-        } else {
-            (
-                crate::data::executor::handlers::scan_budget::fetch_limit_for(
-                    usize::MAX,
-                    0,
-                    budget,
-                ),
-                true,
-            )
-        };
+        // Bound the emitted output. A user `LIMIT n` caps the rows at `n`. A
+        // no-LIMIT join charges each emitted row to the byte budget and fails
+        // with `ResourcesExhausted` past it. A budget of 0 is unlimited.
+        let probe_limit = limit;
+        let mut output_budget = RowBudget::new(if limit == usize::MAX { budget } else { 0 });
 
         // Each side's columns are qualified with its bare collection name,
         // the name SQL qualifies them with.
@@ -190,29 +157,34 @@ impl CoreLoop {
                 if passes {
                     left_matched = true;
                     right_matched[ri] = true;
-                    results.push(
-                        match merge_join_docs_binary(
-                            left_bytes,
-                            Some(right_bytes),
-                            left_qualifier,
-                            right_qualifier,
-                        ) {
-                            Ok(row) => row,
-                            Err(error) => return self.response_error(task, ErrorCode::from(error)),
-                        },
-                    );
+                    let row = match merge_join_docs_binary(
+                        left_bytes,
+                        Some(right_bytes),
+                        left_qualifier,
+                        right_qualifier,
+                    ) {
+                        Ok(row) => row,
+                        Err(error) => return self.response_error(task, ErrorCode::from(error)),
+                    };
+                    if let Err(code) = output_budget.charge(row.len()) {
+                        return self.response_error(task, code);
+                    }
+                    results.push(row);
                 }
             }
 
-            // LEFT/FULL: emit unmatched left rows.
-            if !left_matched && is_left {
-                results.push(
+            // LEFT/FULL: emit unmatched left rows, within the row limit.
+            if !left_matched && is_left && results.len() < probe_limit {
+                let row =
                     match merge_join_docs_binary(left_bytes, None, left_qualifier, right_qualifier)
                     {
                         Ok(row) => row,
                         Err(error) => return self.response_error(task, ErrorCode::from(error)),
-                    },
-                );
+                    };
+                if let Err(code) = output_budget.charge(row.len()) {
+                    return self.response_error(task, code);
+                }
+                results.push(row);
             }
         }
 
@@ -223,21 +195,17 @@ impl CoreLoop {
                     break;
                 }
                 if !right_matched[ri] {
-                    results.push(
+                    let row =
                         match merge_join_docs_binary(&[], Some(right_bytes), "", right_qualifier) {
                             Ok(row) => row,
                             Err(error) => return self.response_error(task, ErrorCode::from(error)),
-                        },
-                    );
+                        };
+                    if let Err(code) = output_budget.charge(row.len()) {
+                        return self.response_error(task, code);
+                    }
+                    results.push(row);
                 }
             }
-        }
-
-        // No-LIMIT join whose output filled the budget-derived ceiling: the
-        // result exceeds the byte budget, so surface a deterministic error
-        // rather than silently dropping the excess rows.
-        if enforce_output_budget && results.len() >= probe_limit {
-            return self.response_error(task, ErrorCode::ResourcesExhausted);
         }
 
         let payload = super::super::super::response_codec::encode_binary_rows(&results);

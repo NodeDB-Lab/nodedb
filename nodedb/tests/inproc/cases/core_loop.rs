@@ -46,6 +46,8 @@ mod test_graph_txn_overlay_no_partition;
 mod test_graph_txn_overlay_reads;
 #[path = "executor_tests/test_group_by_alias.rs"]
 mod test_group_by_alias;
+#[path = "executor_tests/test_join_recursive_budget.rs"]
+mod test_join_recursive_budget;
 #[path = "executor_tests/test_kv.rs"]
 mod test_kv;
 #[path = "executor_tests/test_kv_advanced.rs"]

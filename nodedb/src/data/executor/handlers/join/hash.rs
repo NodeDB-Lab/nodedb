@@ -2,8 +2,11 @@
 
 //! Hash join probe: emit join rows by probing a [`HashIndex`].
 
+use std::cell::Cell;
+
 pub(super) use super::hash_index::HashIndex;
 use super::{binary_row_matches_filters, merge_join_docs_binary};
+use crate::data::executor::handlers::scan_budget::RowBudget;
 
 /// The physical join type of a null-aware anti join: SQL `NOT IN
 /// (subquery)`. A NULL in the non-empty subquery rejects every outer row,
@@ -51,6 +54,33 @@ pub(super) struct ProbeParams<'a> {
     /// unmatched right-side rows. Other cores set this to `false` to avoid
     /// N× duplication of unmatched rows across cores.
     pub(super) emit_unmatched_right: bool,
+    /// The byte budget of a no-LIMIT join's output, shared across batches
+    /// and partitions. Each emitted row is charged to it. Once it is past
+    /// the limit no row is emitted, and the caller fails the join with
+    /// `ResourcesExhausted`. `None` charges nothing.
+    pub(super) output_budget: Option<&'a Cell<RowBudget>>,
+}
+
+impl ProbeParams<'_> {
+    /// Whether another row fits: under the row limit, with the output budget
+    /// not passed.
+    fn has_room(&self, results: &[Vec<u8>]) -> bool {
+        results.len() < self.limit && !self.output_budget.is_some_and(|b| b.get().exceeded())
+    }
+
+    /// Charge `row` to the output budget and keep it. A row that takes the
+    /// budget past its limit is not kept. The budget records the excess.
+    fn emit(&self, results: &mut Vec<Vec<u8>>, row: Vec<u8>) {
+        if let Some(cell) = self.output_budget {
+            let mut budget = cell.get();
+            let fits = budget.charge(row.len()).is_ok();
+            cell.set(budget);
+            if !fits {
+                return;
+            }
+        }
+        results.push(row);
+    }
 }
 
 /// Probe a hash index with probe-side documents and produce join results.
@@ -80,7 +110,7 @@ pub(super) fn probe_hash_index(
         let mut results = Vec::new();
         for (_, left_val) in p.probe_docs {
             for (_, right_val) in p.index_docs {
-                if results.len() >= p.limit {
+                if !p.has_room(&results) {
                     return Ok(results);
                 }
                 let merged = merge_join_docs_binary(
@@ -93,7 +123,7 @@ pub(super) fn probe_hash_index(
                 // predicate PROPAGATES here (SQLSTATE 22012) rather than
                 // folding to "no match".
                 if residual_admits(p.join_filters.as_ref(), &merged)? {
-                    results.push(merged);
+                    p.emit(&mut results, merged);
                 }
             }
         }
@@ -160,7 +190,7 @@ pub(super) fn probe_rows_into(
     for (_, value) in p.probe_docs {
         // For RIGHT/FULL joins, we must complete the full probe to populate
         // index_matched, even after we have enough result rows.
-        if !is_right && results.len() >= p.limit {
+        if !is_right && !p.has_room(results) {
             break;
         }
         // A composite `NOT IN` compares row-wise: the row is dropped when
@@ -169,9 +199,12 @@ pub(super) fn probe_rows_into(
             if !p
                 .index
                 .composite_not_in_rejects(value, p.probe_keys, p.index_docs)?
-                && results.len() < p.limit
+                && p.has_room(results)
             {
-                results.push(merge_join_docs_binary(value, None, p.probe_collection, "")?);
+                p.emit(
+                    results,
+                    merge_join_docs_binary(value, None, p.probe_collection, "")?,
+                );
             }
             continue;
         }
@@ -203,8 +236,11 @@ pub(super) fn probe_rows_into(
 
         if !matched_indices.is_empty() {
             if is_semi {
-                if results.len() < p.limit {
-                    results.push(merge_join_docs_binary(value, None, p.probe_collection, "")?);
+                if p.has_room(results) {
+                    p.emit(
+                        results,
+                        merge_join_docs_binary(value, None, p.probe_collection, "")?,
+                    );
                 }
             } else if is_anti {
                 // Skip — has match.
@@ -213,25 +249,29 @@ pub(super) fn probe_rows_into(
                     if is_right {
                         index_matched[mi] = true;
                     }
-                    if results.len() < p.limit {
-                        results.push(merge_join_docs_binary(
-                            value,
-                            Some(&p.index_docs[mi].1),
-                            p.probe_collection,
-                            p.index_collection,
-                        )?);
+                    if p.has_room(results) {
+                        p.emit(
+                            results,
+                            merge_join_docs_binary(
+                                value,
+                                Some(&p.index_docs[mi].1),
+                                p.probe_collection,
+                                p.index_collection,
+                            )?,
+                        );
                     }
                 }
             }
-        } else if is_anti && results.len() < p.limit {
-            results.push(merge_join_docs_binary(value, None, p.probe_collection, "")?);
-        } else if is_left && results.len() < p.limit {
-            results.push(merge_join_docs_binary(
-                value,
-                None,
-                p.probe_collection,
-                p.index_collection,
-            )?);
+        } else if is_anti && p.has_room(results) {
+            p.emit(
+                results,
+                merge_join_docs_binary(value, None, p.probe_collection, "")?,
+            );
+        } else if is_left && p.has_room(results) {
+            p.emit(
+                results,
+                merge_join_docs_binary(value, None, p.probe_collection, p.index_collection)?,
+            );
         }
     }
     Ok(())
@@ -250,16 +290,14 @@ pub(super) fn emit_unmatched_right_into(
     index_matched: &[bool],
 ) -> Result<(), nodedb_query::EvalError> {
     for (i, (_, bytes)) in p.index_docs.iter().enumerate() {
-        if results.len() >= p.limit {
+        if !p.has_room(results) {
             break;
         }
         if !index_matched[i] {
-            results.push(merge_join_docs_binary(
-                &[],
-                Some(bytes),
-                "",
-                p.index_collection,
-            )?);
+            p.emit(
+                results,
+                merge_join_docs_binary(&[], Some(bytes), "", p.index_collection)?,
+            );
         }
     }
     Ok(())
@@ -306,9 +344,48 @@ mod tests {
             index_collection: "r",
             join_filters: None,
             emit_unmatched_right: true,
+            output_budget: None,
         })
         .expect("probe")
         .len()
+    }
+
+    /// The output budget keeps every row that fits and records the row
+    /// that passes it. A budget that holds every row keeps them all.
+    #[test]
+    fn output_budget_stops_emission_and_records_the_excess() {
+        let docs: Vec<(String, Vec<u8>)> = (0..50)
+            .map(|i| (String::new(), native(&[("k", Value::Integer(i))])))
+            .collect();
+        let index = HashIndex::build(&docs, &["k"]).expect("build");
+        let probe = |budget: &Cell<RowBudget>| {
+            probe_hash_index(&ProbeParams {
+                probe_docs: &docs,
+                index: &index,
+                index_docs: &docs,
+                probe_keys: &["k"],
+                join_type: "inner",
+                limit: usize::MAX,
+                probe_collection: "l",
+                index_collection: "r",
+                join_filters: None,
+                emit_unmatched_right: true,
+                output_budget: Some(budget),
+            })
+            .expect("probe")
+        };
+        let unlimited = Cell::new(RowBudget::new(0));
+        let all = probe(&unlimited);
+        assert_eq!(all.len(), 50);
+        let total: usize = all.iter().map(Vec::len).sum();
+
+        let exact = Cell::new(RowBudget::new(total));
+        assert_eq!(probe(&exact).len(), 50, "a budget at the total keeps all");
+        assert!(!exact.get().exceeded());
+
+        let short = Cell::new(RowBudget::new(total - 1));
+        assert!(probe(&short).len() < 50);
+        assert!(short.get().exceeded(), "the budget records the excess");
     }
 
     /// NULL and missing keys match nothing: inner and semi drop them, anti
@@ -394,6 +471,7 @@ mod tests {
                 index_collection: "r",
                 join_filters: None,
                 emit_unmatched_right: true,
+                output_budget: None,
             })
             .expect("probe")
             .len()

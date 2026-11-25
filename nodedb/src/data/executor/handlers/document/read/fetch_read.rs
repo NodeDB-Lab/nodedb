@@ -19,10 +19,9 @@ use nodedb_crs::CrsContext;
 use nodedb_types::{StorageKey, SurrogateBitmap};
 
 use super::fetch::StoredBody;
-use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::scan_budget;
+use crate::data::executor::handlers::scan_budget::{KEY_BYTES, RowBudget};
 use crate::data::executor::handlers::transaction::overlay::{
     DocBaseRow, DocOverlayView, SidecarRowShape, staged_vector_scan_body, staged_vector_sidecar,
 };
@@ -119,9 +118,8 @@ struct RowSink<'a> {
     prefilter: Option<&'a SurrogateBitmap>,
     crs: &'a CrsContext<'static>,
     keep: usize,
-    /// The kept-byte bound. `0` means none.
-    budget_bytes: usize,
-    kept_bytes: usize,
+    /// The kept-byte bound. A limit of `0` means none.
+    budget: RowBudget,
     rows: Vec<(StorageKey, Vec<u8>)>,
 }
 
@@ -149,13 +147,9 @@ impl RowSink<'_> {
             return Ok(false);
         }
         let row = shape()?;
-        self.kept_bytes = self
-            .kept_bytes
-            .saturating_add(row.len())
-            .saturating_add(scan_budget::KEY_BYTES);
-        if scan_budget::budget_exceeded(self.kept_bytes, self.budget_bytes) {
-            return Err(crate::Error::DataPlane(ErrorCode::ResourcesExhausted));
-        }
+        self.budget
+            .charge(row.len().saturating_add(KEY_BYTES))
+            .map_err(crate::Error::DataPlane)?;
         self.rows.push((*key, row));
         Ok(true)
     }
@@ -253,8 +247,7 @@ impl CoreLoop {
             prefilter,
             crs: &crs,
             keep,
-            budget_bytes: if keep == usize::MAX { budget_bytes } else { 0 },
-            kept_bytes: 0,
+            budget: RowBudget::new(if keep == usize::MAX { budget_bytes } else { 0 }),
             rows: Vec::new(),
         };
         let coll_key = (

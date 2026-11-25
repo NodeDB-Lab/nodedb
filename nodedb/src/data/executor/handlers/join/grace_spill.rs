@@ -45,15 +45,19 @@
 //! [`SpillPartitionWriter`] writes through io_uring when a ring opens, else
 //! through a buffered file. A partition past its budget always spills, so
 //! the join keeps its memory bound on every platform and under ring limits.
+//!
+//! [`SpillPartitionWriter`]: super::spill::SpillPartitionWriter
 
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use super::grace_null_aware::NullAwareFacts;
 use super::grace_partitioner::{GraceSpec, partition_hash};
-use super::grace_repartition::{FrameStreamReader, PartitionSource, repartition_side};
+use super::grace_repartition::{PartitionSource, repartition_side};
+use super::grace_side::{SideState, for_each_source_row, push_row, side_source};
 use super::hash::{HashIndex, NULL_AWARE_ANTI, ProbeParams, probe_hash_index};
 use super::merge_join_docs_binary;
-use super::spill::SpillPartitionWriter;
+use crate::data::executor::handlers::scan_budget::RowBudget;
 
 /// Maximum recursive re-partition depth before a skewed partition is declared
 /// unsplittable.
@@ -74,37 +78,12 @@ const MAX_DEPTH: u32 = 4;
 /// spill writers).
 const SUB_P: usize = 16;
 
-/// One join side's streaming partition state: P in-memory buffers, their running
-/// byte totals, and a lazily-created spill writer per partition.
-///
-/// A partition is "in-memory" while its `spiller` is `None` and "spilled" once
-/// the writer is `Some` — after which `buffers[p]` is empty and all further rows
-/// for that partition append straight to disk.
-struct SideState {
-    /// Per-partition in-memory rows: `(empty id, value bytes)`.
-    buffers: Vec<Vec<(String, Vec<u8>)>>,
-    /// Per-partition running in-memory byte total (value bytes only).
-    bytes: Vec<usize>,
-    /// Per-partition spill writer — `None` until the partition starts spilling.
-    spillers: Vec<Option<SpillPartitionWriter>>,
-}
-
-impl SideState {
-    fn new(partitions: usize) -> Self {
-        Self {
-            buffers: vec![vec![]; partitions],
-            bytes: vec![0; partitions],
-            // `SpillPartitionWriter` is not `Clone`, so `vec![None; n]` won't
-            // compile here — build the Vec with an iterator instead.
-            spillers: (0..partitions).map(|_| None).collect(),
-        }
-    }
-}
-
 /// Streaming grace-hash partition spiller.
 ///
 /// `!Send` — holds [`SpillPartitionWriter`]s, which wrap `!Send` / TPC-owned
 /// io_uring writers. Lives entirely inside one Data-Plane core.
+///
+/// [`SpillPartitionWriter`]: super::spill::SpillPartitionWriter
 // Consumed by `drive_grace_build` (build-side stream + over-budget spill).
 pub(super) struct PartitionedSpiller {
     /// Number of partitions (P ≥ 1; forced to 1 for cross / keyless joins).
@@ -259,7 +238,15 @@ impl PartitionedSpiller {
     /// if a build row is unmatched within its terminal sub-partition it is
     /// globally unmatched, and the existing per-partition
     /// `probe_hash_index(emit_unmatched_right=..)` emits exactly the right set.
-    pub(super) fn finish_and_probe(self) -> crate::Result<Vec<Vec<u8>>> {
+    ///
+    /// Each emitted row is charged to `output_budget` when one is given. Once
+    /// it is past its limit no partition is probed further, and the caller
+    /// fails the join.
+    pub(super) fn finish_and_probe(
+        self,
+        output_budget: Option<&Cell<RowBudget>>,
+    ) -> crate::Result<Vec<Vec<u8>>> {
+        let budget_passed = || output_budget.is_some_and(|b| b.get().exceeded());
         // `x NOT IN (s)` with a NULL in a non-empty `s` is never true.
         if self
             .null_aware
@@ -333,7 +320,16 @@ impl PartitionedSpiller {
         let mut results: Vec<Vec<u8>> = Vec::new();
         if let Some(facts) = null_aware {
             for row in facts.surviving_probes() {
-                results.push(merge_join_docs_binary(&row, None, &probe_collection, "")?);
+                let merged = merge_join_docs_binary(&row, None, &probe_collection, "")?;
+                if let Some(cell) = output_budget {
+                    let mut budget = cell.get();
+                    let fits = budget.charge(merged.len()).is_ok();
+                    cell.set(budget);
+                    if !fits {
+                        return Ok(results);
+                    }
+                }
+                results.push(merged);
             }
         }
         // `next_repartition_id` names the per-level sub-directory so re-partition
@@ -343,6 +339,9 @@ impl PartitionedSpiller {
         let mut next_repartition_id: u64 = 0;
 
         while let Some(item) = queue.pop() {
+            if budget_passed() {
+                break;
+            }
             // Only a SPILLED build side is a re-partition candidate: its rows
             // stream back frame by frame rather than held whole. An IN-MEMORY
             // source is at or below its budget by construction, since a
@@ -375,6 +374,7 @@ impl PartitionedSpiller {
                     index_collection: &index_collection,
                     join_filters: None,
                     emit_unmatched_right,
+                    output_budget,
                 })?;
                 results.append(&mut part);
                 continue;
@@ -433,28 +433,6 @@ impl PartitionedSpiller {
     }
 }
 
-/// Call `f` on every row of `source` without consuming it: an in-memory
-/// source by reference, a spilled one streamed frame by frame.
-fn for_each_source_row(
-    source: &PartitionSource,
-    mut f: impl FnMut(&[u8]) -> crate::Result<()>,
-) -> crate::Result<()> {
-    match source {
-        PartitionSource::InMemory(rows) => {
-            for (_, row) in rows {
-                f(row)?;
-            }
-        }
-        PartitionSource::Spilled(path) => {
-            let mut reader = FrameStreamReader::open(path)?;
-            while let Some(row) = reader.next_row()? {
-                f(&row)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// One unit of join work: a build + probe (sub-)partition pair sharing a hash
 /// seed, plus the recursion depth that produced it.
 struct WorkItem {
@@ -471,59 +449,6 @@ fn new_seed_for(depth: u32) -> u64 {
     // `+1` so the first re-partition (depth 0 → 1) never reuses the top-level
     // seed 0. Odd multiplier spreads the per-depth seeds apart.
     (depth as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-}
-
-/// Convert a top-level partition's `(spiller, in_mem)` pair into a
-/// [`PartitionSource`].
-///
-/// A spilled partition is `finish()`ed to its on-disk path (a spilled source);
-/// a non-spilled partition's already-resident rows become an in-memory source
-/// (≤budget by construction, since it never crossed the spill threshold).
-fn side_source(
-    spiller: Option<SpillPartitionWriter>,
-    in_mem: Vec<(String, Vec<u8>)>,
-) -> crate::Result<PartitionSource> {
-    match spiller {
-        Some(writer) => Ok(PartitionSource::Spilled(writer.finish()?)),
-        None => Ok(PartitionSource::InMemory(in_mem)),
-    }
-}
-
-/// Push one row into `side` partition `p`, spilling the partition if it grows
-/// past `budget` (and a writer can be created).
-fn push_row(
-    side: &mut SideState,
-    p: usize,
-    value: &[u8],
-    budget: usize,
-    spill_dir: &std::path::Path,
-    side_tag: &str,
-) -> crate::Result<()> {
-    // Already spilling → append straight to disk, no RAM growth.
-    if let Some(w) = side.spillers[p].as_mut() {
-        w.append_row(value)?;
-        return Ok(());
-    }
-
-    // In-memory path.
-    side.buffers[p].push((String::new(), value.to_vec()));
-    side.bytes[p] += value.len();
-
-    // Budget == 0 means "never spill" (pure in-memory).
-    if budget == 0 || side.bytes[p] <= budget {
-        return Ok(());
-    }
-
-    // Over budget: spill this partition. Drain everything buffered into the
-    // writer, then free the RAM.
-    let path = spill_dir.join(format!("p{p}.{side_tag}.spill"));
-    let mut w = SpillPartitionWriter::create(&path)?;
-    for (_, row) in side.buffers[p].drain(..) {
-        w.append_row(&row)?;
-    }
-    side.bytes[p] = 0;
-    side.spillers[p] = Some(w);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -632,7 +557,7 @@ mod tests {
         for (_, v) in probe {
             spiller.push_probe(v).unwrap();
         }
-        spiller.finish_and_probe().unwrap()
+        spiller.finish_and_probe(None).unwrap()
     }
 
     /// Like [`run_spiller`] but returns the raw `Result` so tests can assert the
@@ -659,7 +584,7 @@ mod tests {
         for (_, v) in probe {
             spiller.push_probe(v)?;
         }
-        spiller.finish_and_probe()
+        spiller.finish_and_probe(None)
     }
 
     // Round-trip and spill tests, run on Linux where the io_uring backend

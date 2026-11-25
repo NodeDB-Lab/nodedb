@@ -160,6 +160,27 @@ fn make_dummy_task() -> ExecutionTask {
 }
 
 impl JoinParams<'_> {
+    /// The row limit the probe stops at.
+    ///
+    /// A user `LIMIT` caps the probe only with no post-join WHERE filter.
+    /// `filter_and_project` runs after the probe, so a capped probe followed
+    /// by the filter answers too few rows. With a filter the probe is
+    /// unbounded, and [`Self::apply_deferred_limit`] cuts after filtering.
+    pub(super) fn probe_limit(&self) -> usize {
+        if self.post_filter_bytes.is_empty() {
+            self.limit
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Cut `results` to the user `LIMIT` the probe did not apply.
+    pub(super) fn apply_deferred_limit(&self, results: &mut Vec<Vec<u8>>) {
+        if !self.post_filter_bytes.is_empty() {
+            results.truncate(self.limit);
+        }
+    }
+
     /// Apply post-join WHERE filters and projection to result rows.
     ///
     /// Shared tail logic for hash joins and lateral joins:

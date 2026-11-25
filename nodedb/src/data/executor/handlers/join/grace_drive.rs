@@ -52,6 +52,8 @@
 //! aggregate in-memory residency across all partitions stays bounded by the same
 //! `max_scan_result_bytes` budget the materializing path enforces.
 
+use std::cell::Cell;
+
 use super::grace_partitioner::GraceSpec;
 use super::grace_spill::PartitionedSpiller;
 use super::params::JoinParams;
@@ -59,7 +61,7 @@ use super::row_source::RowSource;
 use super::support::row_qualifier;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::scan_budget::budget_exceeded;
+use crate::data::executor::handlers::scan_budget::{RowBudget, budget_exceeded};
 
 /// Fixed partition count for the grace-hash spill path. See module docs.
 const GRACE_PARTITIONS: usize = 64;
@@ -198,29 +200,11 @@ impl CoreLoop {
             },
         };
 
-        // Identical output-bound derivation to the in-memory path: an explicit
-        // user LIMIT is honored exactly (no budget check); a no-LIMIT join is
-        // bounded by the per-query byte budget (or truly unbounded when 0).
-        let (probe_limit, enforce_output_budget) = if join.limit != usize::MAX {
-            (join.limit, false)
-        } else if budget == 0 {
-            (usize::MAX, false)
-        } else {
-            (
-                crate::data::executor::handlers::scan_budget::fetch_limit_for(
-                    usize::MAX,
-                    0,
-                    budget,
-                ),
-                true,
-            )
-        };
-
         let spec = GraceSpec {
             build_keys: &build_keys,
             probe_keys: &probe_keys,
             join_type: join.join_type,
-            limit: probe_limit,
+            limit: join.probe_limit(),
             probe_collection,
             index_collection,
             // Matches the in-memory call: local-scan joins always emit unmatched
@@ -229,26 +213,22 @@ impl CoreLoop {
         };
 
         let unique_join_id = join.task.request_id().as_u64();
-        Some(self.finish_grace_join(
-            join,
-            sources,
-            &spec,
-            budget,
-            unique_join_id,
-            enforce_output_budget,
-        ))
+        Some(self.finish_grace_join(join, sources, &spec, budget, unique_join_id))
     }
 
     /// Shared completion tail for every grace-hash join, regardless of input
     /// origin (local-collection scans or staged shuffle files).
     ///
     /// Drives the build + probe via [`Self::drive_grace_build`] over `sources`,
-    /// then applies the EXACT same output-budget guard, `filter_and_project`,
-    /// and `encode_binary_rows` the local path always applied — so the response
-    /// shape is byte-identical whether the rows came from local scans or a
-    /// cross-node shuffle. Errors are mapped deterministically:
-    /// [`crate::Error::MemoryExhausted`] (over-budget skew) →
-    /// `ResourcesExhausted`; any other driver error → `Internal`.
+    /// then applies `filter_and_project` and `encode_binary_rows`. The
+    /// response shape is the same whether the rows came from local scans or a
+    /// cross-node shuffle.
+    ///
+    /// A probe with no row limit charges each emitted row to `budget`. An
+    /// output past it is `ResourcesExhausted`, never a prefix. Errors map
+    /// deterministically: [`crate::Error::MemoryExhausted`] (over-budget
+    /// skew) is `ResourcesExhausted`, and any other driver error keeps its
+    /// own code.
     pub(super) fn finish_grace_join(
         &self,
         join: &JoinParams<'_>,
@@ -256,9 +236,15 @@ impl CoreLoop {
         spec: &GraceSpec<'_>,
         budget: usize,
         unique_join_id: u64,
-        enforce_output_budget: bool,
     ) -> Response {
-        let mut results = match self.drive_grace_build(sources, spec, budget, unique_join_id) {
+        let output_budget = Cell::new(RowBudget::new(if spec.limit == usize::MAX {
+            budget
+        } else {
+            0
+        }));
+        let driven =
+            self.drive_grace_build(sources, spec, budget, unique_join_id, Some(&output_budget));
+        let mut results = match driven {
             Ok(rows) => rows,
             // A depth-cap skew error is "over budget" semantics — identical to
             // what the in-memory path surfaces — so it must map to
@@ -274,16 +260,16 @@ impl CoreLoop {
             }
         };
 
-        // Same output-budget enforcement as the in-memory path: a no-LIMIT join
-        // whose output fills the budget ceiling surfaces a deterministic error
-        // rather than dropping rows.
-        if enforce_output_budget && results.len() >= spec.limit {
+        // The probe stops emitting at the row that passes the output budget.
+        // The rows it kept are a prefix, so the join fails.
+        if output_budget.get().exceeded() {
             return self.response_error(join.task, ErrorCode::ResourcesExhausted);
         }
 
         if let Err(e) = join.filter_and_project(&mut results, &self.crs_context()) {
             return self.response_error(join.task, ErrorCode::from(e));
         }
+        join.apply_deferred_limit(&mut results);
 
         let payload = crate::data::executor::response_codec::encode_binary_rows(&results);
         self.response_with_payload(join.task, payload)
@@ -309,12 +295,17 @@ impl CoreLoop {
     ///   RIGHT/FULL unmatched build rows. The probe is never fully materialized.
     /// - **Crossed**: switch to a [`PartitionedSpiller`], stream the probe into
     ///   it, complete the join, and remove the per-join spill directory.
+    ///
+    /// Each emitted row is charged to `output_budget` when one is given. The
+    /// emission stops at the row that passes it, and the caller fails the
+    /// join.
     pub(super) fn drive_grace_build(
         &self,
         sources: GraceSources,
         spec: &GraceSpec<'_>,
         budget: usize,
         unique_join_id: u64,
+        output_budget: Option<&Cell<RowBudget>>,
     ) -> crate::Result<Vec<Vec<u8>>> {
         let spill_dir = self
             .data_dir
@@ -415,7 +406,7 @@ impl CoreLoop {
                 // in-memory path: same build row set/order, same `probe_rows_into`
                 // emission, same global limit / index_matched accumulation; only
                 // WHEN each probe row is processed differs, never the order.
-                self.stream_probe_against_index(&probe_source, &docs, spec, budget)
+                self.stream_probe_against_index(&probe_source, &docs, spec, budget, output_budget)
             }
             BuildState::Spilling(mut spiller) => {
                 // Stream the PROBE (left) side directly into the spiller — never
@@ -424,7 +415,7 @@ impl CoreLoop {
                 // shared cleanup tail.
                 let probe_result = (|| -> crate::Result<Vec<Vec<u8>>> {
                     probe_source.for_each(self, |_id, bytes| spiller.push_probe(bytes))?;
-                    spiller.finish_and_probe()
+                    spiller.finish_and_probe(output_budget)
                 })();
 
                 // Remove the per-join spill directory regardless of outcome.

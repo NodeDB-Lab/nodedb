@@ -12,11 +12,13 @@
 //! probe rows come from a local-collection scan (local join) or a staged shuffle
 //! file (cross-node shuffle-join consumer) — only the source variant differs.
 
+use std::cell::Cell;
+
 use super::grace_partitioner::GraceSpec;
 use super::hash::{HashIndex, ProbeParams, emit_unmatched_right_into, probe_rows_into};
 use super::row_source::RowSource;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::scan_budget::budget_exceeded;
+use crate::data::executor::handlers::scan_budget::{RowBudget, budget_exceeded};
 
 impl CoreLoop {
     /// Stream the probe (left) side against an in-memory `HashIndex` built over
@@ -41,6 +43,7 @@ impl CoreLoop {
         build_docs: &[(String, Vec<u8>)],
         spec: &GraceSpec<'_>,
         budget: usize,
+        output_budget: Option<&Cell<RowBudget>>,
     ) -> crate::Result<Vec<Vec<u8>>> {
         let index = HashIndex::build(build_docs, spec.build_keys)?;
 
@@ -81,6 +84,7 @@ impl CoreLoop {
                     index_collection: spec.index_collection,
                     join_filters: None,
                     emit_unmatched_right: spec.emit_unmatched_right,
+                    output_budget,
                 },
                 results,
                 index_matched,
@@ -133,6 +137,7 @@ impl CoreLoop {
                     index_collection: spec.index_collection,
                     join_filters: None,
                     emit_unmatched_right: spec.emit_unmatched_right,
+                    output_budget,
                 },
                 &mut results,
                 &index_matched,

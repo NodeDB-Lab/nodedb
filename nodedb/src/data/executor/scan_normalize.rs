@@ -17,30 +17,6 @@ use crate::data::executor::handlers::columnar_read::flushed_segment::SegmentBloc
 use crate::engine::kv::KvScanParams;
 
 impl CoreLoop {
-    /// [`Self::scan_collection`] with row-level-security filters applied.
-    ///
-    /// `rls_filters` is the MessagePack `Vec<ScanFilter>` the planner injected
-    /// for this collection; empty means no policy applies and the scan is
-    /// returned unchanged. Callers that scan a collection directly — rather
-    /// than through a plan variant with its own filter slot — use this, so a
-    /// locally-scanned side of a join is filtered exactly as the same rows
-    /// would be if they arrived through a `Scan` plan.
-    ///
-    /// A filter that fails to deserialize is an error, never an empty filter
-    /// set: silently dropping security filters would return the unfiltered
-    /// rows.
-    pub fn scan_collection_with_rls(
-        &self,
-        did: u64,
-        tid: u64,
-        collection: &str,
-        limit: usize,
-        rls_filters: &[u8],
-    ) -> crate::Result<Vec<(String, Vec<u8>)>> {
-        let docs = self.scan_collection(did, tid, collection, limit)?;
-        self.retain_rows_matching(docs, rls_filters, "RLS filter (join side)")
-    }
-
     /// Keep the rows matching a MessagePack `Vec<ScanFilter>`.
     ///
     /// Empty `filter_bytes` keeps every row. A set that fails to deserialize is

@@ -2,6 +2,8 @@
 
 //! The columnar base scan entry point.
 
+use std::cell::Cell;
+
 use nodedb_types::value::Value;
 
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -13,7 +15,10 @@ use crate::data::executor::handlers::columnar_read::convert::row_to_projected_va
 use crate::data::executor::handlers::columnar_read::filter::{
     decode_rls_filters, row_matches_filters_and_policy,
 };
-use crate::data::executor::handlers::columnar_read::scan_flushed::FlushedScanCtx;
+use crate::data::executor::handlers::columnar_read::scan_flushed::{
+    FlushedScanCtx, charge_columnar_row,
+};
+use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::transaction::overlay::{
     ColumnarMatchedRow, ColumnarOverlayMergeParams,
 };
@@ -97,20 +102,13 @@ impl CoreLoop {
         // A no-LIMIT SQL `SELECT * FROM <columnar>` or `<spatial>` arrives as
         // `limit == usize::MAX`, and the budget bound applies to it. `LIMIT 0`
         // arrives as `0` and returns no rows.
+        //
+        // Such a scan charges each matched row's encoded projection to the
+        // byte budget. A scan past it is `ResourcesExhausted`, never a prefix.
         let scan_budget_bytes = self.query_tuning.max_scan_result_bytes;
         let unbounded = limit == usize::MAX;
-        let limit = if unbounded {
-            // Bound the materialized row count to a ceiling derived from the
-            // memory budget (+1 row to detect "more exist") so the scan does
-            // not pull the whole memtable into the `matched` Vec.
-            crate::data::executor::handlers::scan_budget::fetch_limit_for(
-                limit,
-                0,
-                scan_budget_bytes,
-            )
-        } else {
-            limit
-        };
+        let budget_cell = Cell::new(RowBudget::new(scan_budget_bytes));
+        let budget = (unbounded && scan_budget_bytes != 0).then_some(&budget_cell);
 
         // Scan-quiesce gate.
         let _scan_guard =
@@ -208,6 +206,7 @@ impl CoreLoop {
                 ts_valid_from_idx,
                 ts_valid_until_idx,
                 cut,
+                budget,
             },
             &mut matched,
         ) {
@@ -294,6 +293,9 @@ impl CoreLoop {
                         return self.response_error(task, e);
                     }
                 };
+                if let Err(e) = charge_columnar_row(budget, &obj) {
+                    return self.response_error(task, e);
+                }
                 matched.push((row_surrogate, row, obj));
                 if sort_keys.is_empty() && matched.len() >= limit {
                     break;

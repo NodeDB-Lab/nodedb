@@ -163,6 +163,7 @@ pub(super) fn grace_join_in_memory(
             index_collection,
             join_filters: None,
             emit_unmatched_right,
+            output_budget: None,
         });
     }
 
@@ -196,6 +197,7 @@ pub(super) fn grace_join_in_memory(
             index_collection,
             join_filters: None,
             emit_unmatched_right,
+            output_budget: None,
         })?;
         results.append(&mut part_results);
     }
@@ -248,6 +250,7 @@ mod tests {
             index_collection: spec.index_collection,
             join_filters: None,
             emit_unmatched_right: spec.emit_unmatched_right,
+            output_budget: None,
         })
         .unwrap()
     }

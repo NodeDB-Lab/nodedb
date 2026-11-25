@@ -52,13 +52,22 @@ fn ingest(ctx: &mut TestCtx, collection: &str, payload: &str) {
 
 /// A raw timeseries scan (no aggregation) with the given row `limit`.
 fn ts_raw_scan(collection: &str, limit: usize) -> PhysicalPlan {
+    ts_raw_scan_sorted(collection, limit, Vec::new())
+}
+
+/// A raw timeseries scan with the given row `limit` and `ORDER BY` keys.
+fn ts_raw_scan_sorted(
+    collection: &str,
+    limit: usize,
+    sort_keys: Vec<nodedb_physical::physical_plan::SortKeySpec>,
+) -> PhysicalPlan {
     PhysicalPlan::Timeseries(TimeseriesOp::Scan {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, collection),
         time_range: (0, i64::MAX),
         projection: Vec::new(),
         limit,
         filters: Vec::new(),
-        sort_keys: Vec::new(),
+        sort_keys,
         bucket_interval_ms: 0,
         group_by: Vec::new(),
         aggregates: Vec::new(),
@@ -135,6 +144,83 @@ fn ts_unbounded_scan_over_budget_surfaces_error() {
         resp.error_code.as_deref(),
         Some(&ErrorCode::ResourcesExhausted),
         "must surface the deterministic resource-exhausted error"
+    );
+}
+
+fn set_budget(ctx: &mut TestCtx, bytes: usize) {
+    ctx.core
+        .set_query_tuning(nodedb_types::config::tuning::QueryTuning {
+            max_scan_result_bytes: bytes,
+            ..nodedb_types::config::tuning::QueryTuning::default()
+        });
+}
+
+/// The rows a scan sends, and the bytes they charge: the payload less its
+/// array header. 3000 rows take a 3-byte `array16` header.
+fn measure(ctx: &mut TestCtx, collection: &str) -> (usize, usize) {
+    let payload = send_ok(
+        &mut ctx.core,
+        &mut ctx.tx,
+        &mut ctx.rx,
+        ts_raw_scan(collection, usize::MAX),
+    );
+    (scan_rows(&payload).len(), payload.len() - 3)
+}
+
+/// A no-LIMIT scan charges each kept row. At the budget every row comes back.
+/// One byte under the rows' total, it fails with the typed error.
+#[test]
+fn ts_unbounded_scan_keeps_every_row_or_fails_at_the_charged_bytes() {
+    let mut ctx = make_ctx();
+    let count = 3_000;
+    ingest(&mut ctx, "charged_ts", &ilp_lines("charged_ts", count, 0));
+    let (rows, charged) = measure(&mut ctx, "charged_ts");
+    assert_eq!(rows, count, "the default budget holds every row");
+
+    // The payload holds the rows and their array header.
+    set_budget(&mut ctx, charged + 3);
+    let (rows, _) = measure(&mut ctx, "charged_ts");
+    assert_eq!(rows, count, "a scan within the budget returns every row");
+
+    set_budget(&mut ctx, charged - 1);
+    let resp = send_raw(
+        &mut ctx.core,
+        &mut ctx.tx,
+        &mut ctx.rx,
+        ts_raw_scan("charged_ts", usize::MAX),
+    );
+    assert_eq!(resp.status, Status::Error, "an over-budget scan fails");
+    assert_eq!(
+        resp.error_code.as_deref(),
+        Some(&ErrorCode::ResourcesExhausted),
+        "an over-budget scan fails with the typed budget error"
+    );
+}
+
+/// An ordered scan with a real LIMIT sorts every row, whatever the budget.
+/// A budget-derived gather cap sorts only a prefix and answers a wrong top
+/// row.
+#[test]
+fn ts_ordered_limit_scan_sorts_every_row_under_a_small_budget() {
+    let mut ctx = make_ctx();
+    ingest(&mut ctx, "ordered_ts", &ilp_lines("ordered_ts", 3_000, 0));
+    let latest = |ctx: &mut TestCtx| {
+        let sort = vec![nodedb_physical::physical_plan::SortKeySpec::column(
+            "timestamp",
+            false,
+        )];
+        let plan = ts_raw_scan_sorted("ordered_ts", 1, sort);
+        scan_rows(&send_ok(&mut ctx.core, &mut ctx.tx, &mut ctx.rx, plan))
+    };
+    set_budget(&mut ctx, 0);
+    let unbounded = latest(&mut ctx);
+    assert_eq!(unbounded.len(), 1);
+    // 1600 bytes derive a 1000-row cap, a third of the rows.
+    set_budget(&mut ctx, 1600);
+    assert_eq!(
+        latest(&mut ctx),
+        unbounded,
+        "the top row comes from every row, never a prefix"
     );
 }
 

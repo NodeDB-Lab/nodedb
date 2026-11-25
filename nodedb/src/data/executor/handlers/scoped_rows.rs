@@ -9,10 +9,13 @@
 //! `AllVersions` is refused: a whole-collection read answers one version
 //! per row.
 
+use std::ops::ControlFlow;
+
 use nodedb_types::{StorageKey, SystemTimeScope};
 
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::scan_budget::{KEY_BYTES, RowBudget};
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TenantId;
 
@@ -21,14 +24,18 @@ pub(in crate::data::executor) struct ScopedRowsRead<'a> {
     pub tid: u64,
     pub collection: &'a str,
     pub system_time: &'a SystemTimeScope,
-    /// The most rows read.
-    pub limit: usize,
+    /// `QueryTuning::max_scan_result_bytes`, charged per kept row as its
+    /// body plus `KEY_BYTES`. `0` disables the bound.
+    pub budget_bytes: usize,
 }
 
 impl CoreLoop {
-    /// The first `read.limit` rows of `read.collection` in key order, each
-    /// at the version `read.system_time` selects, with the task's staged
-    /// writes on top when the scope merges them.
+    /// Every row of `read.collection` in key order, each at the version
+    /// `read.system_time` selects, with the task's staged writes on top when
+    /// the scope merges them.
+    ///
+    /// Each kept row is charged to the byte budget. A total past it is
+    /// `ResourcesExhausted`, so the read returns every row or fails.
     pub(in crate::data::executor) fn scoped_collection_rows(
         &self,
         task: &ExecutionTask,
@@ -38,8 +45,9 @@ impl CoreLoop {
             tid,
             collection,
             system_time,
-            limit,
+            budget_bytes,
         } = read;
+        let mut budget = RowBudget::new(budget_bytes);
         let database_id = task.request.database_id.as_u64();
         let system_as_of = match system_time {
             SystemTimeScope::Current => None,
@@ -61,16 +69,24 @@ impl CoreLoop {
             .filter(|_| system_time.merges_txn_overlay());
         let Some(txn_id) = overlay_txn else {
             if system_as_of.is_none() {
-                return self.current_rows(database_id, tid, collection, limit);
+                // One stored row in memory at a time, so the read stops at
+                // the row that passes the budget.
+                let mut rows = Vec::new();
+                self.for_each_current_row(database_id, tid, collection, |key, body| {
+                    charge_row(&mut budget, body)?;
+                    rows.push((*key, body.to_vec()));
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                return Ok(rows);
             }
-            let mut rows = self.rows_where_at(
+            let rows = self.rows_where_at(
                 database_id,
                 tid,
                 collection,
                 system_as_of,
                 &|_: &StorageKey, _: &[u8]| true,
             )?;
-            rows.truncate(limit);
+            charge_rows(&mut budget, &rows)?;
             return Ok(rows);
         };
         let coll_key = (
@@ -90,9 +106,22 @@ impl CoreLoop {
         })?;
         // A staged row the base lacks joins at the end: restore key order.
         rows.sort_unstable_by_key(|(key, _)| *key);
-        rows.truncate(limit);
+        charge_rows(&mut budget, &rows)?;
         Ok(rows)
     }
+}
+
+/// Charge one kept stored row: its body plus its rendered key.
+fn charge_row(budget: &mut RowBudget, body: &[u8]) -> crate::Result<()> {
+    budget
+        .charge(body.len().saturating_add(KEY_BYTES))
+        .map_err(crate::Error::DataPlane)
+}
+
+/// Charge each kept stored row of `rows`, in order.
+fn charge_rows(budget: &mut RowBudget, rows: &[(StorageKey, Vec<u8>)]) -> crate::Result<()> {
+    rows.iter()
+        .try_for_each(|(_, body)| charge_row(budget, body))
 }
 
 #[cfg(test)]
@@ -175,7 +204,7 @@ mod tests {
                     tid: TID,
                     collection: COLL,
                     system_time: &snapshot,
-                    limit: usize::MAX,
+                    budget_bytes: 0,
                 },
             )
             .expect("snapshot read");
@@ -192,10 +221,50 @@ mod tests {
                     tid: TID,
                     collection: COLL,
                     system_time: &pinned,
-                    limit: usize::MAX,
+                    budget_bytes: 0,
                 },
             )
             .expect("pinned read");
         assert_eq!(names(&rows), vec!["root"], "a pinned read merges nothing");
+    }
+
+    /// Many rows far under 16 bytes each: the read keeps them all within the
+    /// budget and fails one byte under it, never answering a prefix.
+    #[test]
+    fn a_read_of_tiny_rows_keeps_all_or_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (core, _req, _resp) = make_core_with_dir(dir.path());
+        let rows = 3000u32;
+        for surrogate in 1..=rows {
+            put(&core, surrogate, "", 100);
+        }
+        let task = make_default_task();
+        let read = |budget_bytes: usize| {
+            core.scoped_collection_rows(
+                &task,
+                ScopedRowsRead {
+                    tid: TID,
+                    collection: COLL,
+                    system_time: &SystemTimeScope::Current,
+                    budget_bytes,
+                },
+            )
+        };
+        let all = read(0).expect("unbounded read");
+        assert_eq!(all.len(), rows as usize);
+        let charged: usize = all.iter().map(|(_, body)| body.len() + KEY_BYTES).sum();
+        assert!(charged / all.len() < 16, "rows average under 16 bytes");
+
+        let within = read(charged).expect("a read at the budget");
+        assert_eq!(within.len(), rows as usize, "every row comes back");
+
+        let over = read(charged - 1);
+        assert!(
+            matches!(
+                over,
+                Err(crate::Error::DataPlane(ErrorCode::ResourcesExhausted))
+            ),
+            "a read past the budget fails"
+        );
     }
 }

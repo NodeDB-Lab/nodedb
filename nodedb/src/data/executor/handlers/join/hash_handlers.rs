@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 
+use std::cell::Cell;
+
 use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::scan_budget::RowBudget;
+use crate::data::executor::handlers::scan_budget_rows::{BudgetedScan, FilterSet};
 use nodedb_query::msgpack_scan;
 
 use super::hash::{HashIndex, JoinResidual, ProbeParams, probe_hash_index};
@@ -16,7 +20,9 @@ pub(super) struct JoinSideScan<'a> {
     pub(super) database_id: u64,
     pub(super) tenant_id: u64,
     pub(super) collection: &'a str,
-    pub(super) limit: usize,
+    /// `QueryTuning::max_scan_result_bytes`, charged per kept row. `0`
+    /// disables the bound.
+    pub(super) budget_bytes: usize,
     /// Row-level-security filters the planner injected for this side.
     pub(super) rls_filters: &'a [u8],
     /// This side's own `WHERE` predicates.
@@ -30,15 +36,26 @@ impl CoreLoop {
     /// Both apply per side before the join: an excluded row must neither match
     /// a partner nor produce a null-extended outer row, and a post-join filter
     /// can do neither.
+    ///
+    /// Each kept row is charged to the byte budget. A side past it is
+    /// `ResourcesExhausted`, never a prefix.
     fn scan_join_side(&self, side: JoinSideScan<'_>) -> crate::Result<Vec<(String, Vec<u8>)>> {
-        let docs = self.scan_collection_with_rls(
-            side.database_id,
-            side.tenant_id,
-            side.collection,
-            side.limit,
-            side.rls_filters,
-        )?;
-        self.retain_rows_matching(docs, side.scan_filters, "join side predicate")
+        self.scan_collection_within_budget(BudgetedScan {
+            database_id: side.database_id,
+            tenant_id: side.tenant_id,
+            collection: side.collection,
+            filters: &[
+                FilterSet {
+                    bytes: side.rls_filters,
+                    context: "RLS filter (join side)",
+                },
+                FilterSet {
+                    bytes: side.scan_filters,
+                    context: "join side predicate",
+                },
+            ],
+            budget_bytes: side.budget_bytes,
+        })
     }
 
     /// Apply a join side's policy filters and its own `WHERE` predicates to
@@ -88,13 +105,8 @@ impl CoreLoop {
             "hash join"
         );
 
-        // Derive a finite fetch-ceiling from the per-query byte budget so
-        // the underlying KV scan never calls Vec::with_capacity(usize::MAX).
-        // For an unbounded join (no SQL LIMIT) this evaluates to
-        // budget_bytes / 16 + 1 (floored at 1000), which is tight enough to
-        // prevent OOM but large enough not to silently truncate any real
-        // workload. The post-materialisation byte-budget guards below are the
-        // authoritative overflow check; this ceiling is only a pre-fetch hint.
+        // Each locally scanned side reads every row under the per-query byte
+        // budget, and a side past it fails with `ResourcesExhausted`.
         let budget = self.query_tuning.max_scan_result_bytes;
         let join_filters: Vec<crate::bridge::scan_filter::ScanFilter> =
             if join.join_filter_bytes.is_empty() {
@@ -112,9 +124,6 @@ impl CoreLoop {
                     }
                 }
             };
-        let scan_limit =
-            crate::data::executor::handlers::scan_budget::fetch_limit_for(usize::MAX, 0, budget);
-
         // A timeseries side reads its flushed partitions through a registry
         // that loads lazily.
         for collection in [left_collection, right_collection] {
@@ -240,7 +249,6 @@ impl CoreLoop {
                 match crate::data::executor::dispatch::bitmap::hashjoin_inline::prefiltered_scan_plan(
                     join.task.request.database_id,
                     left_collection,
-                    scan_limit,
                     bm,
                 ) {
                     Ok(plan) => plan,
@@ -269,7 +277,7 @@ impl CoreLoop {
                 database_id: join.task.request.database_id.as_u64(),
                 tenant_id: tid,
                 collection: left_collection,
-                limit: scan_limit,
+                budget_bytes: budget,
                 rls_filters: left_rls_filters,
                 scan_filters: left_scan_filters,
             }) {
@@ -306,7 +314,6 @@ impl CoreLoop {
                 match crate::data::executor::dispatch::bitmap::hashjoin_inline::prefiltered_scan_plan(
                     join.task.request.database_id,
                     right_collection,
-                    scan_limit,
                     bm,
                 ) {
                     Ok(plan) => plan,
@@ -333,7 +340,7 @@ impl CoreLoop {
                 database_id: join.task.request.database_id.as_u64(),
                 tenant_id: tid,
                 collection: right_collection,
-                limit: scan_limit,
+                budget_bytes: budget,
                 rls_filters: right_rls_filters,
                 scan_filters: right_scan_filters,
             }) {
@@ -373,40 +380,17 @@ impl CoreLoop {
             Err(e) => return self.response_error(join.task, ErrorCode::from(e)),
         };
 
-        // Bound the emitted output.
-        //
-        // An explicit user `LIMIT n` (`join.limit != usize::MAX`) is honored
-        // exactly — emit at most `n` rows, no further budget check. A no-LIMIT
-        // join (`usize::MAX`) must NOT silently truncate at a default cap:
-        // instead we bound its output by the per-query byte budget. We derive a
-        // budget row-ceiling (`+1` so hitting it proves the output exceeds the
-        // budget) and, if the probe fills it, surface a deterministic
-        // `ResourcesExhausted` rather than dropping the excess rows. A budget
-        // of 0 means "unlimited" → truly unbounded output.
-        //
-        // A user LIMIT may only cap the probe when there are no post-join
-        // WHERE filters: `filter_and_project` runs AFTER the probe, so
-        // truncating to `n` first would emit the first `n` ON-matched rows and
-        // then discard those failing the WHERE clause — under-filling (or
-        // emptying) the result even though later probe rows match. With
-        // post-filters present the probe runs under the budget ceiling and the
-        // user LIMIT is applied after filtering, below.
-        let has_post_filters = !join.post_filter_bytes.is_empty();
-        let (probe_limit, enforce_output_budget) = if join.limit != usize::MAX && !has_post_filters
-        {
-            (join.limit, false)
-        } else if budget == 0 {
-            (usize::MAX, false)
+        // Bound the emitted output. A user `LIMIT n` caps the probe at `n`
+        // when no post-join WHERE filter runs after it. Otherwise the probe
+        // has no row limit, and each emitted row is charged to the byte
+        // budget. An output past it fails with `ResourcesExhausted`, never a
+        // prefix. A budget of 0 is unlimited.
+        let probe_limit = join.probe_limit();
+        let output_budget = Cell::new(RowBudget::new(if probe_limit == usize::MAX {
+            budget
         } else {
-            (
-                crate::data::executor::handlers::scan_budget::fetch_limit_for(
-                    usize::MAX,
-                    0,
-                    budget,
-                ),
-                true,
-            )
-        };
+            0
+        }));
 
         let crs = self.crs_context();
         let mut results = match probe_hash_index(&ProbeParams {
@@ -423,6 +407,7 @@ impl CoreLoop {
                 crs: &crs,
             }),
             emit_unmatched_right: true,
+            output_budget: Some(&output_budget),
         }) {
             Ok(r) => r,
             // An evaluation error in a residual ON predicate reaches the
@@ -430,7 +415,9 @@ impl CoreLoop {
             Err(e) => return self.response_error(join.task, ErrorCode::from(e)),
         };
 
-        if enforce_output_budget && results.len() >= probe_limit {
+        // The probe stops emitting at the row that passes the output budget.
+        // The rows it kept are a prefix, so the join fails.
+        if output_budget.get().exceeded() {
             return self.response_error(join.task, ErrorCode::ResourcesExhausted);
         }
 
@@ -438,12 +425,8 @@ impl CoreLoop {
             return self.response_error(join.task, ErrorCode::from(e));
         }
 
-        // Deferred user LIMIT: when post-join WHERE filters exist the probe
-        // ran unbounded (see above) so the LIMIT must be applied here, after
-        // the filters have retained the matching rows.
-        if has_post_filters && join.limit != usize::MAX {
-            results.truncate(join.limit);
-        }
+        // A user LIMIT the probe did not apply cuts after the WHERE filter.
+        join.apply_deferred_limit(&mut results);
 
         let payload = super::super::super::response_codec::encode_binary_rows(&results);
         self.response_with_payload(join.task, payload)

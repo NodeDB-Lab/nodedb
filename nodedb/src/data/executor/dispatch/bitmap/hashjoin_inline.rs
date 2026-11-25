@@ -65,17 +65,19 @@ pub(crate) fn run_bitmap_subplan(
 /// was provided. The scan skips rows whose surrogate is absent from `bitmap`,
 /// pushing the filter into the document engine before any msgpack decode. An
 /// empty `bitmap` scans no row.
+///
+/// The scan carries no row limit. It reads every admitted row under the scan
+/// byte budget, and a side past it fails with `ResourcesExhausted`.
 pub(crate) fn prefiltered_scan_plan(
     database_id: nodedb_types::DatabaseId,
     collection: &str,
-    limit: usize,
     bitmap: SurrogateBitmap,
 ) -> crate::Result<PhysicalPlan> {
     let collection =
         nodedb_types::QualifiedCollection::from_stored(database_id, collection.to_string())?;
     Ok(PhysicalPlan::Document(DocumentOp::Scan {
         collection,
-        limit,
+        limit: usize::MAX,
         offset: 0,
         sort_keys: Vec::new(),
         filters: Vec::new(),
@@ -197,9 +199,12 @@ mod tests {
         let task = task_for(sub_plan.clone());
         let bitmap = run_bitmap_subplan(&mut harness.core, &task, &sub_plan).expect("bitmap");
         assert!(bitmap.is_empty());
-        match prefiltered_scan_plan(DatabaseId::DEFAULT, "cells", 10, bitmap).unwrap() {
-            PhysicalPlan::Document(DocumentOp::Scan { prefilter, .. }) => {
+        match prefiltered_scan_plan(DatabaseId::DEFAULT, "cells", bitmap).unwrap() {
+            PhysicalPlan::Document(DocumentOp::Scan {
+                prefilter, limit, ..
+            }) => {
                 assert!(prefilter.is_some_and(|bm| bm.is_empty()));
+                assert_eq!(limit, usize::MAX, "the side scan carries no row limit");
             }
             other => panic!("expected a prefiltered scan, got {other:?}"),
         }

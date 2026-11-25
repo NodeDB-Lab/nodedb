@@ -73,6 +73,7 @@ pub mod rls_write_gate;
 #[cfg(test)]
 mod rls_write_gate_replication_tests;
 pub mod scan_budget;
+pub mod scan_budget_rows;
 pub mod scoped_rows;
 mod search_cut;
 pub mod snapshot;

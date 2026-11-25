@@ -39,7 +39,6 @@ use super::audit_body::{inject_temporal_columns, strict_audit_body};
 use super::fetch_read::DocScanRead;
 use super::fetch_types::FetchedRows;
 use super::{DocFetchParams, DocScanMode};
-use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::filter_match::{HeldEvalError, matches_with_resolved_schema};
@@ -269,12 +268,11 @@ impl CoreLoop {
                 // The audit read sorts every version before its cut, so the
                 // budget bounds the rows it keeps after the cut.
                 if keep == usize::MAX {
-                    let kept_bytes = rows.iter().fold(0usize, |acc, (_, body)| {
-                        acc.saturating_add(body.len())
-                            .saturating_add(scan_budget::KEY_BYTES)
-                    });
-                    if scan_budget::budget_exceeded(kept_bytes, budget_bytes) {
-                        return Err(crate::Error::DataPlane(ErrorCode::ResourcesExhausted));
+                    let mut budget = scan_budget::RowBudget::new(budget_bytes);
+                    for (_, body) in &rows {
+                        budget
+                            .charge(body.len().saturating_add(scan_budget::KEY_BYTES))
+                            .map_err(crate::Error::DataPlane)?;
                     }
                 }
                 Ok(FetchedRows {

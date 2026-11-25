@@ -23,7 +23,7 @@ use super::scan_versioned::with_ts_system;
 use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::scan_budget;
+use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::transaction::overlay::KvBaseRow;
 use crate::data::executor::row_shape::kv_row_to_doc;
 use crate::engine::kv::scan::matches_pattern_pub;
@@ -66,9 +66,8 @@ struct RowSink<'a> {
     filters: &'a [ScanFilter],
     crs: &'a CrsContext<'static>,
     keep: usize,
-    /// The kept-byte bound. `0` means none.
-    budget_bytes: usize,
-    kept_bytes: usize,
+    /// The kept-byte bound. A limit of `0` means none.
+    budget: RowBudget,
     keep_keys: bool,
     out: KeptRows,
 }
@@ -92,13 +91,7 @@ impl RowSink<'_> {
         {
             return Ok(false);
         }
-        self.kept_bytes = self
-            .kept_bytes
-            .saturating_add(key.len())
-            .saturating_add(value.len());
-        if scan_budget::budget_exceeded(self.kept_bytes, self.budget_bytes) {
-            return Err(ErrorCode::ResourcesExhausted);
-        }
+        self.budget.charge(key.len().saturating_add(value.len()))?;
         if self.keep_keys {
             self.out.keys.push(key_str);
         }
@@ -139,8 +132,7 @@ impl CoreLoop {
             filters,
             crs: &crs,
             keep,
-            budget_bytes: if keep == usize::MAX { budget_bytes } else { 0 },
-            kept_bytes: 0,
+            budget: RowBudget::new(if keep == usize::MAX { budget_bytes } else { 0 }),
             keep_keys,
             out: KeptRows {
                 rows: Vec::new(),

@@ -64,10 +64,9 @@ impl CoreLoop {
             Err(resp) => return resp,
         };
 
-        // Every row of the collection is read under the scan byte budget; a
+        // Every row of the collection is read under the scan byte budget. A
         // collection past it fails loudly, never as a prefix.
         let budget = self.query_tuning.max_scan_result_bytes;
-        let scan_limit = super::scan_budget::fetch_limit_for(usize::MAX, 0, budget);
 
         // Parse filter predicates.
         let base_preds: Vec<ScanFilter> = if base_filters.is_empty() {
@@ -119,10 +118,13 @@ impl CoreLoop {
                 tid,
                 collection,
                 system_time,
-                limit: scan_limit,
+                budget_bytes: budget,
             },
         ) {
             Ok(d) => d,
+            Err(e @ crate::Error::DataPlane(ErrorCode::ResourcesExhausted)) => {
+                return self.response_error(task, e);
+            }
             Err(e) => {
                 return self.response_error(
                     task,
@@ -159,14 +161,6 @@ impl CoreLoop {
             Ok(rows) => rows,
             Err(error) => return self.response_error(task, ErrorCode::from(error)),
         };
-        let scanned_bytes = rows.iter().fold(0usize, |total, row| {
-            total
-                .saturating_add(row.body.len())
-                .saturating_add(row.id.len())
-        });
-        if super::scan_budget::budget_exceeded(scanned_bytes, budget) {
-            return self.response_error(task, ErrorCode::ResourcesExhausted);
-        }
 
         let spec = RecursionSpec {
             base_preds: &base_preds,

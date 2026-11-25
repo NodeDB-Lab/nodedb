@@ -13,7 +13,11 @@ use crate::data::executor::task::ExecutionTask;
 use crate::engine::timeseries::columnar_agg::timestamp_range_filter;
 use crate::types::{DatabaseId, TenantId};
 
-use super::partition_scan::{PartitionScan, ScanDeadline, scan_partitions};
+use std::cell::Cell;
+
+use crate::data::executor::handlers::scan_budget::RowBudget;
+
+use super::partition_scan::{PartitionScan, ScanDeadline, charge_ts_row, scan_partitions};
 use super::row_form::TsRowForm;
 
 /// Inputs to [`CoreLoop::gather_ts_rows`].
@@ -27,8 +31,12 @@ pub(in crate::data::executor) struct TsGatherParams<'a> {
     pub filter_predicates: &'a [ScanFilter],
     /// The caller's read policy; empty admits every row.
     pub rls_predicates: &'a [ScanFilter],
-    /// Row ceiling.
+    /// Row ceiling: a real `LIMIT`, or `usize::MAX`.
     pub limit: usize,
+    /// The scan byte budget each kept row's encoded size is charged to. A
+    /// total past it is `ResourcesExhausted`, never a prefix. `0` disables
+    /// the bound.
+    pub budget_bytes: usize,
     /// The row versions the read sees. A partition a TRUNCATE ended at or
     /// below the cut is not read.
     pub cut: nodedb_columnar::VersionCut,
@@ -63,9 +71,12 @@ impl CoreLoop {
             filter_predicates,
             rls_predicates,
             limit,
+            budget_bytes,
             cut,
             task,
         } = p;
+        let budget_cell = Cell::new(RowBudget::new(budget_bytes));
+        let budget = (budget_bytes != 0).then_some(&budget_cell);
         let deadline_check = task.map(DeadlineCheck::for_task);
         let deadline = task
             .zip(deadline_check.as_ref())
@@ -146,6 +157,7 @@ impl CoreLoop {
                     continue;
                 }
                 row.render_system_time();
+                charge_ts_row(budget, &row)?;
                 results.push(row);
             }
         }
@@ -193,6 +205,7 @@ impl CoreLoop {
                             metrics: &self.io_metrics,
                         }),
                         deadline,
+                        budget,
                     },
                     &crs,
                 )?;

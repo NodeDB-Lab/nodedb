@@ -96,6 +96,8 @@ impl CoreLoop {
             filter_predicates: &cut_predicates,
             rls_predicates: &[],
             limit,
+            // The caller charges the rows it keeps.
+            budget_bytes: 0,
             cut: at.map_or(
                 nodedb_columnar::VersionCut::Current,
                 nodedb_columnar::VersionCut::At,

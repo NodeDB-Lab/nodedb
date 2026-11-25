@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use nodedb_columnar::VersionCut;
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::scan_budget::RowBudget;
+use crate::data::executor::handlers::scan_budget_rows::BudgetedScan;
 use crate::data::executor::row_shape::sparse_row_to_native_doc;
 use crate::engine::sparse::btree_versioned::VersionedScanParams;
 
@@ -32,8 +34,11 @@ pub(super) struct CandidateBodies<'a> {
 
 impl CoreLoop {
     /// The rows of `collection` a full spatial scan reads: every row at its
-    /// current version, or at its version visible at `at`. Reads at most
-    /// `limit` rows.
+    /// current version, or at its version visible at `at`.
+    ///
+    /// Each kept row charges its id bytes plus its row bytes to
+    /// `budget_bytes`. A total past it is `ResourcesExhausted`, never a
+    /// prefix. `0` disables the bound.
     ///
     /// A timeseries collection reads the rows whose `_ts_system` ordinal is
     /// at or below `at`.
@@ -42,14 +47,31 @@ impl CoreLoop {
         database_id: u64,
         tid: u64,
         collection: &str,
-        limit: usize,
+        budget_bytes: usize,
         at: Option<i64>,
     ) -> crate::Result<Vec<(String, Vec<u8>)>> {
         let Some(at) = at else {
-            return self.scan_collection(database_id, tid, collection, limit);
+            return self.scan_collection_within_budget(BudgetedScan {
+                database_id,
+                tenant_id: tid,
+                collection,
+                filters: &[],
+                budget_bytes,
+            });
         };
+        let mut budget = RowBudget::new(budget_bytes);
+        let charge_all = |budget: &mut RowBudget, rows: &[(String, Vec<u8>)]| {
+            rows.iter().try_for_each(|(id, row)| {
+                budget.charge_row(id, row).map_err(crate::Error::DataPlane)
+            })
+        };
+        // The timeseries and columnar reads at a cut materialize their rows
+        // whole, so the charge runs over the read result.
         if self.is_timeseries_collection(database_id, tid, collection) {
-            return self.scan_timeseries_docs_at(database_id, tid, collection, limit, Some(at));
+            let rows =
+                self.scan_timeseries_docs_at(database_id, tid, collection, usize::MAX, Some(at))?;
+            charge_all(&mut budget, &rows)?;
+            return Ok(rows);
         }
         let engine_key = (
             nodedb_types::DatabaseId::new(database_id),
@@ -57,27 +79,38 @@ impl CoreLoop {
             collection.to_string(),
         );
         if self.columnar_engines.contains_key(&engine_key) {
-            return self.scan_columnar(database_id, tid, collection, limit, VersionCut::At(at));
+            let rows =
+                self.scan_columnar(database_id, tid, collection, usize::MAX, VersionCut::At(at))?;
+            charge_all(&mut budget, &rows)?;
+            return Ok(rows);
         }
-        let rows = self.sparse.versioned_scan_as_of(
+        // A sparse read visits one stored row at a time, so it stops at the
+        // row that passes the budget.
+        let format = self.sparse_body_format(engine_key.0, engine_key.1, collection);
+        let identity_column = self.identity_column(database_id, tid, collection);
+        let mut rows = Vec::new();
+        self.sparse.versioned_visit_as_of(
             VersionedScanParams {
                 database_id,
                 tenant: tid,
                 coll: collection,
                 sys_cutoff: Some(at),
                 valid_at_ms: None,
-                limit,
+                limit: usize::MAX,
             },
-            &|_: &nodedb_types::StorageKey, _: &[u8]| true,
+            None,
             &|| false,
+            |key, raw| {
+                let row =
+                    sparse_row_to_native_doc(key, raw, format.as_format_ref(), &identity_column)?;
+                budget
+                    .charge_row(&row.0, &row.1)
+                    .map_err(crate::Error::DataPlane)?;
+                rows.push(row);
+                Ok(true)
+            },
         )?;
-        let format = self.sparse_body_format(engine_key.0, engine_key.1, collection);
-        let identity_column = self.identity_column(database_id, tid, collection);
-        rows.into_iter()
-            .map(|(key, raw)| {
-                sparse_row_to_native_doc(&key, &raw, format.as_format_ref(), &identity_column)
-            })
-            .collect()
+        Ok(rows)
     }
 
     /// The body of candidate `doc_id` the read of `bodies` sees, normalised

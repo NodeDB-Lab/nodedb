@@ -69,6 +69,9 @@ pub(in crate::data::executor) trait TsRowForm: Sized {
     /// The key rows of several partitions merge on: the first time-shaped
     /// field ([`extract_timestamp`]).
     fn sort_timestamp(&self) -> i64;
+
+    /// The bytes the row charges to the scan byte budget: its encoded size.
+    fn budget_bytes(&self) -> crate::Result<usize>;
 }
 
 impl TsRowForm for rmpv::Value {
@@ -105,6 +108,29 @@ impl TsRowForm for rmpv::Value {
 
     fn sort_timestamp(&self) -> i64 {
         extract_timestamp(self)
+    }
+
+    fn budget_bytes(&self) -> crate::Result<usize> {
+        let mut count = ByteCount(0);
+        rmpv::encode::write_value(&mut count, self).map_err(|e| crate::Error::Serialization {
+            format: "msgpack".into(),
+            detail: format!("timeseries row size: {e}"),
+        })?;
+        Ok(count.0)
+    }
+}
+
+/// A writer that counts the bytes written to it and keeps none.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -225,6 +251,15 @@ impl TsRowForm for TypedTsRow {
                 _ => None,
             })
             .unwrap_or(0)
+    }
+
+    fn budget_bytes(&self) -> crate::Result<usize> {
+        self.0.iter().try_fold(0usize, |total, (name, value)| {
+            let cell = zerompk::to_msgpack_vec(value).map_err(|e| crate::Error::Codec {
+                detail: format!("timeseries cell '{name}' size: {e}"),
+            })?;
+            Ok(total.saturating_add(name.len()).saturating_add(cell.len()))
+        })
     }
 }
 
