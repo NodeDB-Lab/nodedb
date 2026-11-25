@@ -97,18 +97,7 @@ pub(crate) fn handle_begin(ctx: &DispatchCtx<'_>, seq: u64, modes: &TxnModes) ->
             }
             NativeResponse::status_row(seq, "BEGIN")
         }
-        Err(e) => {
-            let message = match &e {
-                crate::Error::BadRequest { detail } => detail.clone(),
-                other => other.to_string(),
-            };
-            NativeResponse::error_with_code(
-                seq,
-                "25P02",
-                message,
-                crate::error_classify::classify(&e).code().0,
-            )
-        }
+        Err(e) => super::error_to_native(seq, &e),
     }
 }
 
@@ -132,6 +121,7 @@ pub(crate) async fn handle_commit(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResp
             let response = NativeResponse::status_row(seq, "COMMIT");
             super::sql_planned::mirror_confirmed(ctx, seq, sync_database, response).await
         }
+        CommitOutcome::RolledBack => NativeResponse::status_row(seq, "ROLLBACK"),
         CommitOutcome::Aborted { reason } => commit_abort_to_native(seq, &reason),
     }
 }
@@ -162,12 +152,6 @@ fn commit_abort_to_native(seq: u64, reason: &AbortReason) -> NativeResponse {
             "40001",
             "could not serialize access due to concurrent update".to_owned(),
             nodedb_types::error::ErrorCode::WRITE_CONFLICT.0,
-        ),
-        AbortReason::NoTransaction => (
-            "25000",
-            "current transaction is aborted, commands ignored until end of transaction block"
-                .to_owned(),
-            nodedb_types::error::ErrorCode::BAD_REQUEST.0,
         ),
         AbortReason::BatchRejected { code } => {
             let code = code.clone().unwrap_or(ErrorCode::RejectedPrevalidation {

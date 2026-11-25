@@ -30,11 +30,7 @@ impl SystemTxnScope {
         // DDL buffers into the slots `conn_scope::scoped_system_txn` installs
         // around the transaction, and COMMIT applies it with the writes.
         crate::control::server::shared::session::ddl_buffer::activate();
-        sessions
-            .begin(session_id)
-            .map_err(|detail| crate::Error::BadRequest {
-                detail: detail.to_owned(),
-            })?;
+        sessions.begin(session_id)?;
 
         Ok(Self {
             sessions,

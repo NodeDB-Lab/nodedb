@@ -18,31 +18,16 @@ use crate::control::server::shared::session::savepoint_ops::{
 };
 use crate::control::server::shared::session::{PendingOffsetCommit, SessionId, TransactionState};
 
+use super::super::types::error_to_pg;
 use super::core::NodeDbPgHandler;
 use super::transaction_cmds::PgwireTxnDp;
 
-/// Map a neutral savepoint error to its pgwire error: `25P01` outside a
-/// transaction, `25P02` in an aborted block, `3B001` for an unknown
-/// savepoint, `XX000` for a failed overlay mark or rewind.
-fn savepoint_error_to_pgerror(e: &SavepointError) -> PgWireError {
-    let (code, message) = match e {
-        SavepointError::NoActiveTransaction => (
-            "25P01",
-            "SAVEPOINT can only be used in transaction blocks".to_owned(),
-        ),
-        SavepointError::TransactionAborted => (
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block"
-                .to_owned(),
-        ),
-        SavepointError::NotFound { message } => ("3B001", message.clone()),
-        SavepointError::OverlayDispatch { message } => ("XX000", message.clone()),
-    };
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_owned(),
-        code.to_owned(),
-        message,
-    )))
+/// Map a neutral savepoint error to its pgwire error through the typed
+/// `crate::Error` it converts into: `25P01` outside a transaction, `25P02`
+/// in an aborted block, `3B001` for an unknown savepoint, `XX000` for a
+/// failed overlay mark or rewind.
+fn savepoint_error_to_pgerror(e: SavepointError) -> PgWireError {
+    error_to_pg(&crate::Error::from(e))
 }
 
 impl NodeDbPgHandler {
@@ -151,7 +136,7 @@ impl NodeDbPgHandler {
         .await
         {
             Ok(()) => Ok(vec![Response::Execution(Tag::new("SAVEPOINT"))]),
-            Err(e) => Err(savepoint_error_to_pgerror(&e)),
+            Err(e) => Err(savepoint_error_to_pgerror(e)),
         }
     }
 
@@ -163,7 +148,7 @@ impl NodeDbPgHandler {
     ) -> PgWireResult<Vec<Response>> {
         match savepoint_ops::run_release_savepoint(&self.sessions, session_id, sp_name) {
             Ok(()) => Ok(vec![Response::Execution(Tag::new("RELEASE"))]),
-            Err(e) => Err(savepoint_error_to_pgerror(&e)),
+            Err(e) => Err(savepoint_error_to_pgerror(e)),
         }
     }
 
@@ -186,7 +171,7 @@ impl NodeDbPgHandler {
         .await
         {
             Ok(()) => Ok(vec![Response::Execution(Tag::new("ROLLBACK"))]),
-            Err(e) => Err(savepoint_error_to_pgerror(&e)),
+            Err(e) => Err(savepoint_error_to_pgerror(e)),
         }
     }
 }

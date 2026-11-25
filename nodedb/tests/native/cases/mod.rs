@@ -35,3 +35,4 @@ mod native_trigger_statement_txn;
 mod native_txn_commit_visibility;
 mod native_txn_control_spellings;
 mod native_txn_overlay_teardown_reclaim;
+mod native_txn_state_codes;

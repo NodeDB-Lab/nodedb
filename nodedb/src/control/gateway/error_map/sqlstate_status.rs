@@ -42,9 +42,9 @@ fn class_status(state: &str) -> u16 {
         "0A" => 501,
         // Connection failure, insufficient resources, operator intervention.
         "08" | "53" | "57" => 503,
-        // Data exception, invalid transaction state, syntax or access rule,
-        // program limit.
-        "22" | "25" | "42" | "54" => 400,
+        // Data exception, invalid transaction state, savepoint exception,
+        // syntax or access rule, program limit.
+        "22" | "25" | "3B" | "42" | "54" => 400,
         // Constraint violation, dependent objects, transaction rollback,
         // object not in prerequisite state.
         "23" | "2B" | "40" | "55" => 409,

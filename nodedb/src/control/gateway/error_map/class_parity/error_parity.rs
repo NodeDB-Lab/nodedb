@@ -186,6 +186,22 @@ fn dedicated_codes_render_the_class_of_their_variant() {
         sqlstate::ACTIVE_SQL_TRANSACTION
     );
     assert_eq!(
+        numeric_code_to_sqlstate(Ec::IN_FAILED_SQL_TRANSACTION),
+        sqlstate::IN_FAILED_SQL_TRANSACTION
+    );
+    assert_eq!(
+        numeric_code_to_sqlstate(Ec::NO_ACTIVE_SQL_TRANSACTION),
+        sqlstate::NO_ACTIVE_SQL_TRANSACTION
+    );
+    assert_eq!(
+        numeric_code_to_sqlstate(Ec::INVALID_SAVEPOINT_SPECIFICATION),
+        sqlstate::INVALID_SAVEPOINT_SPECIFICATION
+    );
+    assert_eq!(
+        numeric_code_to_sqlstate(Ec::INVALID_TRANSACTION_STATE),
+        sqlstate::INVALID_TRANSACTION_STATE
+    );
+    assert_eq!(
         numeric_code_to_sqlstate(Ec::DEPENDENT_OBJECTS_EXIST),
         sqlstate::DEPENDENT_OBJECTS_STILL_EXIST
     );

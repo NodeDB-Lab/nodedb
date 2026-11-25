@@ -56,12 +56,9 @@ impl NodeDbPgHandler {
         if self.sessions.transaction_state(session_id) == TransactionState::Failed
             && classify_txn_control(&stmt.sql).is_none()
         {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "25P02".to_owned(),
-                "current transaction is aborted, commands ignored until end of transaction block"
-                    .to_owned(),
-            ))));
+            return Err(crate::control::server::pgwire::types::error_to_pg(
+                &nodedb_types::NodeDbError::transaction_aborted().into(),
+            ));
         }
 
         self.authorize_session_database(&identity, session_id)?;

@@ -2,6 +2,8 @@
 
 //! SAVEPOINT / RELEASE / ROLLBACK TO on an open transaction.
 
+use nodedb_types::NodeDbError;
+
 use super::super::connection::SessionId;
 use super::super::state::{SavepointEntry, TransactionState};
 use super::super::store::SessionStore;
@@ -50,30 +52,31 @@ impl SessionStore {
 
     /// Release a savepoint: destroy the named savepoint and every savepoint
     /// established after it, keeping their buffered/staged effects (PostgreSQL
-    /// semantics). Returns `Err` (SQLSTATE 3B001) if the name does not exist.
+    /// semantics). Returns `Err` (SQLSTATE 3B001) if the name does not exist,
+    /// and `Err` (SQLSTATE 25P01) if the session is gone.
     pub fn release_savepoint(&self, addr: impl Into<SessionId>, name: &str) -> crate::Result<()> {
         self.write_session(addr, |session| {
             let pos = session
                 .savepoints
                 .iter()
                 .rposition(|e| e.name == name)
-                .ok_or_else(|| crate::Error::BadRequest {
-                    detail: format!("savepoint \"{name}\" does not exist"),
-                })?;
+                .ok_or_else(|| crate::Error::from(NodeDbError::unknown_savepoint(name)))?;
             session.savepoints.truncate(pos);
             Ok(())
         })
         .unwrap_or_else(|| {
-            Err(crate::Error::BadRequest {
-                detail: "no active session".to_string(),
-            })
+            Err(
+                NodeDbError::no_active_transaction(super::super::savepoint_ops::RELEASE_SAVEPOINT)
+                    .into(),
+            )
         })
     }
 
     /// Rollback to a savepoint: truncate tx_buffer to the saved position and
     /// return what the caller must rewind (see [`SavepointRewind`]).
     ///
-    /// Returns `Err` if the savepoint does not exist (matches PostgreSQL behavior).
+    /// Returns `Err` (SQLSTATE 3B001) if the savepoint does not exist, as
+    /// PostgreSQL does, and `Err` (SQLSTATE 25P01) if the session is gone.
     pub fn rollback_to_savepoint(
         &self,
         addr: impl Into<SessionId>,
@@ -84,9 +87,7 @@ impl SessionStore {
                 .savepoints
                 .iter()
                 .rposition(|e| e.name == name)
-                .ok_or_else(|| crate::Error::BadRequest {
-                    detail: format!("savepoint \"{name}\" does not exist"),
-                })?;
+                .ok_or_else(|| crate::Error::from(NodeDbError::unknown_savepoint(name)))?;
             let buffer_len = session.savepoints[pos].buffer_len;
             let pending_offset_len = session.savepoints[pos].pending_offset_len;
             let pending_inference_len = session.savepoints[pos].pending_inference_len;
@@ -123,9 +124,10 @@ impl SessionStore {
             })
         })
         .unwrap_or_else(|| {
-            Err(crate::Error::BadRequest {
-                detail: "no active session".to_string(),
-            })
+            Err(NodeDbError::no_active_transaction(
+                super::super::savepoint_ops::ROLLBACK_TO_SAVEPOINT,
+            )
+            .into())
         })
     }
 }
@@ -230,5 +232,32 @@ mod tests {
             .rollback_to_savepoint(addr, "sp")
             .expect("rollback to savepoint");
         assert_eq!(store.transaction_state(addr), TransactionState::InBlock);
+    }
+
+    /// An unknown name is `3B001`. A missing session is `25P01`.
+    #[test]
+    fn savepoint_stack_refusals_carry_their_transaction_codes() {
+        use nodedb_types::error::ErrorCode;
+
+        let store = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:6015".parse().expect("address");
+        store.ensure_session(addr);
+        store.begin(addr).expect("begin");
+        for error in [
+            store.release_savepoint(addr, "missing").map(|_| ()),
+            store.rollback_to_savepoint(addr, "missing").map(|_| ()),
+        ] {
+            let public = crate::error_classify::classify(&error.expect_err("unknown savepoint"));
+            assert_eq!(public.code(), ErrorCode::INVALID_SAVEPOINT_SPECIFICATION);
+        }
+
+        let gone: std::net::SocketAddr = "127.0.0.1:6016".parse().expect("address");
+        for error in [
+            store.release_savepoint(gone, "sp").map(|_| ()),
+            store.rollback_to_savepoint(gone, "sp").map(|_| ()),
+        ] {
+            let public = crate::error_classify::classify(&error.expect_err("no session"));
+            assert_eq!(public.code(), ErrorCode::NO_ACTIVE_SQL_TRANSACTION);
+        }
     }
 }

@@ -36,8 +36,8 @@ impl SessionStore {
     ///
     /// The block's snapshot is taken at its first statement
     /// ([`super::super::txn_snapshot::ensure_txn_snapshot`]), so BEGIN takes
-    /// none.
-    pub fn begin(&self, addr: impl Into<SessionId>) -> Result<(), &'static str> {
+    /// none. An aborted block refuses BEGIN with SQLSTATE `25P02`.
+    pub fn begin(&self, addr: impl Into<SessionId>) -> crate::Result<()> {
         self.write_session(addr, |session| match session.tx_state {
             TransactionState::Idle => {
                 session.tx_state = TransactionState::InBlock;
@@ -53,9 +53,9 @@ impl SessionStore {
                 // PostgreSQL issues a WARNING here, not an error.
                 Ok(())
             }
-            TransactionState::Failed => Err(
-                "current transaction is aborted, commands ignored until end of transaction block",
-            ),
+            TransactionState::Failed => {
+                Err(nodedb_types::NodeDbError::transaction_aborted().into())
+            }
         })
         .unwrap_or(Ok(()))
     }
@@ -140,7 +140,8 @@ impl SessionStore {
     /// holders. The caller retains the holders until its durable batch has
     /// flushed, then releases them before any step that drains prior-version
     /// leases — a hold the committing session still owns can never drain.
-    pub fn commit(&self, addr: impl Into<SessionId>) -> Result<CommitDrain, &'static str> {
+    /// A connection with no session drains nothing.
+    pub fn commit(&self, addr: impl Into<SessionId>) -> CommitDrain {
         self.write_session(addr, |session| {
             debug_assert_eq!(session.tx_buffer.len(), session.tx_lease_scopes.len());
             let buffer = std::mem::take(&mut session.tx_buffer);
@@ -158,9 +159,9 @@ impl SessionStore {
             // are taken separately (take_pending_reservations /
             // take_pending_field_inference) so the caller can finalize them
             // against services this borrow has no access to.
-            Ok((buffer, lease_scopes))
+            (buffer, lease_scopes)
         })
-        .unwrap_or(Ok((Vec::new(), Vec::new())))
+        .unwrap_or_default()
     }
 
     /// ROLLBACK — discard the write buffer and return to idle.
@@ -236,7 +237,7 @@ mod tests {
         store.begin(addr).unwrap();
         assert_eq!(store.transaction_state(addr), TransactionState::InBlock);
 
-        store.commit(addr).unwrap();
+        store.commit(addr);
         assert_eq!(store.transaction_state(addr), TransactionState::Idle);
 
         store.begin(addr).unwrap();
@@ -258,7 +259,7 @@ mod tests {
         assert!(store.buffer_write(addr, task()));
         assert!(store.attach_tx_lease_scope_since(addr, 0, Arc::clone(&scope)));
 
-        let (tasks, holders) = store.commit(addr).expect("commit");
+        let (tasks, holders) = store.commit(addr);
         assert_eq!(tasks.len(), 1);
         assert_eq!(holders.len(), 1);
         assert!(

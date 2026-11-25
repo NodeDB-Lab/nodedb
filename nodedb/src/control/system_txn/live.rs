@@ -83,14 +83,14 @@ impl TxnSession<'_> {
 
 pub(super) fn savepoint_error(error: SavepointError) -> crate::Error {
     match error {
-        SavepointError::NoActiveTransaction => crate::Error::Internal {
+        SavepointError::NoActiveTransaction { .. } => crate::Error::Internal {
             detail: "a system transaction savepoint ran outside its block".into(),
         },
-        SavepointError::TransactionAborted => crate::Error::BadRequest {
-            detail: "a system transaction savepoint ran in an aborted block".into(),
-        },
-        SavepointError::NotFound { message } => crate::Error::BadRequest { detail: message },
-        SavepointError::OverlayDispatch { message } => crate::Error::Internal { detail: message },
+        // An aborted block is `25P02` and an unknown procedure savepoint is
+        // `3B001`, the codes the session statements give.
+        error @ (SavepointError::TransactionAborted
+        | SavepointError::Store(_)
+        | SavepointError::OverlayDispatch { .. }) => crate::Error::from(error),
     }
 }
 
@@ -342,6 +342,11 @@ impl<'s> OpenSystemTxn<'s> {
         .await
         {
             CommitOutcome::Committed => Ok(()),
+            // The caller asked for a commit, and the aborted block applied
+            // nothing, so the commit fails with `25P02`.
+            CommitOutcome::RolledBack => Err(SystemTxnError::CommitFailed {
+                source: nodedb_types::NodeDbError::transaction_aborted().into(),
+            }),
             CommitOutcome::Aborted { reason } => Err(commit_abort_error(reason)),
         }
     }

@@ -18,15 +18,11 @@ use super::store::SessionStore;
 
 /// Run the neutral BEGIN sequence: activate the DDL buffer and enter the
 /// transaction block. The block's snapshot is taken at its first statement
-/// (`txn_snapshot::ensure_txn_snapshot`). Returns the session error (mapped
-/// to the transport's `25P02`) if the connection cannot begin a transaction.
+/// (`txn_snapshot::ensure_txn_snapshot`). Returns the typed session error,
+/// `25P02` for an aborted block, if the connection cannot begin a transaction.
 pub fn run_begin(sessions: &SessionStore, session_id: SessionId) -> Result<(), crate::Error> {
     ddl_buffer::activate();
-    sessions
-        .begin(session_id)
-        .map_err(|msg| crate::Error::BadRequest {
-            detail: msg.to_owned(),
-        })
+    sessions.begin(session_id)
 }
 
 /// Run the neutral ROLLBACK sequence.
@@ -141,7 +137,7 @@ mod tests {
             super::super::state::TransactionState::InBlock
         );
         assert_eq!(store.tx_snapshot(addr), None);
-        store.commit(addr).unwrap();
+        store.commit(addr);
     }
 
     /// A `TxnDataPlane` that records every dispatched overlay meta-op (per vShard)

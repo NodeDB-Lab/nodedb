@@ -225,8 +225,7 @@ pub(super) fn commit_abort_error(reason: AbortReason) -> SystemTxnError {
         reason @ AbortReason::Serialization => SystemTxnError::Serialization {
             detail: describe(&reason),
         },
-        reason @ (AbortReason::NoTransaction
-        | AbortReason::BatchRejected { .. }
+        reason @ (AbortReason::BatchRejected { .. }
         | AbortReason::CalvinCancelled
         | AbortReason::CalvinTimeout
         | AbortReason::SchemaChanged { .. }) => SystemTxnError::Commit {
@@ -327,7 +326,7 @@ fn abort_code(reason: &AbortReason) -> Option<crate::bridge::envelope::ErrorCode
         AbortReason::CalvinCancelled | AbortReason::CalvinTimeout => {
             Some(crate::bridge::envelope::ErrorCode::DeadlineExceeded)
         }
-        AbortReason::NoTransaction | AbortReason::Dispatch(_) | AbortReason::DdlPropose(_) => None,
+        AbortReason::Dispatch(_) | AbortReason::DdlPropose(_) => None,
     }
 }
 
@@ -335,7 +334,6 @@ fn abort_code(reason: &AbortReason) -> Option<crate::bridge::envelope::ErrorCode
 fn describe(reason: &AbortReason) -> String {
     match reason {
         AbortReason::Serialization => "serialization failure against a concurrent write".to_owned(),
-        AbortReason::NoTransaction => "the transaction block was already gone".to_owned(),
         AbortReason::BatchRejected { code } => match code {
             Some(code) => format!("the data plane rejected the batch: {code:?}"),
             None => "the data plane rejected the batch".to_owned(),

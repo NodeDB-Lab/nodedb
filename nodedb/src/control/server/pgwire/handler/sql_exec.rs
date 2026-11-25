@@ -106,12 +106,9 @@ impl NodeDbPgHandler {
         // An aborted block refuses every other statement until it ends.
 
         if self.sessions.transaction_state(session_id) == TransactionState::Failed {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "25P02".to_owned(),
-                "current transaction is aborted, commands ignored until end of transaction block"
-                    .to_owned(),
-            ))));
+            return Err(super::super::types::error_to_pg(&crate::Error::from(
+                nodedb_types::NodeDbError::transaction_aborted(),
+            )));
         }
 
         if let Some(result) =

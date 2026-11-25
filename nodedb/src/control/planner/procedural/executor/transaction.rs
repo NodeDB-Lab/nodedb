@@ -119,9 +119,7 @@ impl ProcedureTransactionCtx {
     /// Drop the effects held after a savepoint, and every later savepoint.
     pub fn rollback_to(&mut self, name: &str) -> crate::Result<()> {
         let Some(idx) = self.savepoints.iter().rposition(|sp| sp.name == name) else {
-            return Err(crate::Error::BadRequest {
-                detail: format!("savepoint '{name}' does not exist"),
-            });
+            return Err(nodedb_types::NodeDbError::unknown_savepoint(name).into());
         };
         let (remote, publishes) = (self.savepoints[idx].remote, self.savepoints[idx].publishes);
         self.effects.remote.truncate(remote);
@@ -133,9 +131,7 @@ impl ProcedureTransactionCtx {
     /// Release a savepoint without rolling back.
     pub fn release_savepoint(&mut self, name: &str) -> crate::Result<()> {
         if !self.has_savepoint(name) {
-            return Err(crate::Error::BadRequest {
-                detail: format!("savepoint '{name}' does not exist"),
-            });
+            return Err(nodedb_types::NodeDbError::unknown_savepoint(name).into());
         }
         self.savepoints.retain(|sp| sp.name != name);
         Ok(())
@@ -214,8 +210,16 @@ mod tests {
     #[test]
     fn unknown_savepoint_is_refused() {
         let mut ctx = ProcedureTransactionCtx::new();
-        assert!(ctx.rollback_to("nope").is_err());
-        assert!(ctx.release_savepoint("nope").is_err());
+        for error in [
+            ctx.rollback_to("nope").expect_err("unknown savepoint"),
+            ctx.release_savepoint("nope")
+                .expect_err("unknown savepoint"),
+        ] {
+            assert_eq!(
+                crate::error_classify::classify(&error).code(),
+                nodedb_types::error::ErrorCode::INVALID_SAVEPOINT_SPECIFICATION
+            );
+        }
     }
 
     #[test]

@@ -145,7 +145,7 @@ mod tests {
             }
         );
 
-        store.commit(addr).expect("commit");
+        store.commit(addr);
         assert_eq!(store.tx_snapshot(addr), None, "COMMIT drops the snapshot");
 
         store.begin(addr).expect("begin");

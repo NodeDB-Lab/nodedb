@@ -216,10 +216,9 @@ async fn handle_txn_control(
 /// The SQLSTATE 25P02 frame an aborted transaction block answers to every
 /// statement except transaction control.
 pub(crate) fn aborted_block_error(seq: u64) -> NativeResponse {
-    sqlstate_error(
+    error_to_native(
         seq,
-        "25P02",
-        "current transaction is aborted, commands ignored until end of transaction block",
+        &nodedb_types::NodeDbError::transaction_aborted().into(),
     )
 }
 

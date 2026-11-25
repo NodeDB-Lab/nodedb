@@ -36,8 +36,8 @@ pub(super) struct CommittedTxn<'a, D: TxnDataPlane> {
 }
 
 /// Run every post-commit side effect of `txn`. Returns
-/// [`CommitOutcome::Committed`], or an abort when the session holds no
-/// transaction or a deferred index DDL effect fails.
+/// [`CommitOutcome::Committed`], or an abort when a deferred index DDL
+/// effect fails.
 pub(super) async fn finish_committed<D: TxnDataPlane>(txn: CommittedTxn<'_, D>) -> CommitOutcome {
     let CommittedTxn {
         sessions,
@@ -81,14 +81,7 @@ pub(super) async fn finish_committed<D: TxnDataPlane>(txn: CommittedTxn<'_, D>) 
     // and clears snapshot/txn state, moving the session to `Idle`. The aligned
     // descriptor-lease scope holders stay owned here until the drain-bearing
     // flushes below, which cannot wait on a hold this session still owns.
-    let (_drained_tasks, lease_scopes) = match sessions.commit(session_id) {
-        Ok(drained) => drained,
-        Err(_msg) => {
-            return CommitOutcome::Aborted {
-                reason: AbortReason::NoTransaction,
-            };
-        }
-    };
+    let (_drained_tasks, lease_scopes) = sessions.commit(session_id);
 
     // Release the per-transaction staging overlay on every vShard that hosted a
     // staged write, only after the durable batch(es) have flushed. Uses the

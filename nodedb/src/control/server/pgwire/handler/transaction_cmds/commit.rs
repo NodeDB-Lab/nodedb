@@ -74,6 +74,7 @@ impl NodeDbPgHandler {
                 }
                 Ok(vec![Response::Execution(Tag::new("COMMIT"))])
             }
+            CommitOutcome::RolledBack => Ok(vec![Response::Execution(Tag::new("ROLLBACK"))]),
             CommitOutcome::Aborted { reason } => Err(commit_abort_to_pgerror(&reason)),
         }
     }
@@ -87,12 +88,6 @@ fn commit_abort_to_pgerror(reason: &AbortReason) -> PgWireError {
             "ERROR",
             "40001",
             "could not serialize access due to concurrent update".to_owned(),
-        ),
-        AbortReason::NoTransaction => (
-            "ERROR",
-            "25000",
-            "current transaction is aborted, commands ignored until end of transaction block"
-                .to_owned(),
         ),
         AbortReason::BatchRejected { code } => {
             let code = code.clone().unwrap_or(ErrorCode::RejectedPrevalidation {

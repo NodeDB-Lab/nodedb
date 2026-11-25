@@ -25,6 +25,11 @@ pub(crate) fn numeric_code_to_sqlstate(code: nodedb_types::error::ErrorCode) -> 
         // Mirrors the `NotInTransactionBlock` / `CrdtApplyForbiddenInTransaction`
         // / `CrossShardInExplicitTransaction` arms.
         Ec::ACTIVE_SQL_TRANSACTION => sqlstate::ACTIVE_SQL_TRANSACTION,
+        // The transaction-state refusals the session state machine raises.
+        Ec::IN_FAILED_SQL_TRANSACTION => sqlstate::IN_FAILED_SQL_TRANSACTION,
+        Ec::NO_ACTIVE_SQL_TRANSACTION => sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+        Ec::INVALID_SAVEPOINT_SPECIFICATION => sqlstate::INVALID_SAVEPOINT_SPECIFICATION,
+        Ec::INVALID_TRANSACTION_STATE => sqlstate::INVALID_TRANSACTION_STATE,
         // Mirrors the `DependentObjectsExist` arm.
         Ec::DEPENDENT_OBJECTS_EXIST => sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
         // Mirrors the `DeadlineExceeded` arm.

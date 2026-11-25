@@ -8,9 +8,9 @@
 //! mark and the rewind go through every staged vShard (via the injected
 //! [`TxnDataPlane`]), and each core records and rewinds its own overlay
 //! positions under that id. The orchestrator also drives the neutral
-//! `SessionStore` savepoint stack. Transports translate the returned
-//! [`SavepointError`] into their own SQLSTATE (`25P01` / `25P02` / `3B001` /
-//! `XX000`).
+//! `SessionStore` savepoint stack. The returned [`SavepointError`] converts
+//! into a typed `crate::Error`, which every transport renders as `25P01`,
+//! `25P02`, `3B001` or `XX000`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,30 +30,56 @@ use super::store::SessionStore;
 /// savepoint always has the larger id.
 static NEXT_OVERLAY_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
 
-/// Typed savepoint failure. Adapters map each variant to its SQLSTATE.
+/// The command name SAVEPOINT reports in its errors.
+const SAVEPOINT: &str = "SAVEPOINT";
+/// The command name RELEASE SAVEPOINT reports in its errors.
+pub(crate) const RELEASE_SAVEPOINT: &str = "RELEASE SAVEPOINT";
+/// The command name ROLLBACK TO SAVEPOINT reports in its errors.
+pub(crate) const ROLLBACK_TO_SAVEPOINT: &str = "ROLLBACK TO SAVEPOINT";
+
+/// Typed savepoint failure. Each variant converts into the `crate::Error`
+/// every transport renders, so pgwire and native send one SQLSTATE.
 #[derive(Debug)]
 pub enum SavepointError {
-    /// A savepoint command was issued outside a transaction block. → `25P01`.
-    NoActiveTransaction,
+    /// `statement` ran outside a transaction block. → `25P01`.
+    NoActiveTransaction { statement: &'static str },
     /// SAVEPOINT or RELEASE ran in an aborted transaction block. Only
     /// ROLLBACK or ROLLBACK TO SAVEPOINT leave that state. → `25P02`.
     TransactionAborted,
-    /// The named savepoint does not exist (or there is no active session).
-    /// `message` is the exact human message. → `3B001`.
-    NotFound { message: String },
+    /// The session store refused the savepoint stack change. An unknown
+    /// name is `3B001`. A vanished session is `25P01`.
+    Store(crate::Error),
     /// The overlay mark or rewind on a staged vShard failed. The block is
     /// aborted: its staged state no longer matches the savepoint stack.
     /// → `XX000`.
     OverlayDispatch { message: String },
 }
 
-/// Reject a savepoint command issued outside a transaction block.
+impl From<SavepointError> for crate::Error {
+    fn from(error: SavepointError) -> Self {
+        match error {
+            SavepointError::NoActiveTransaction { statement } => {
+                nodedb_types::NodeDbError::no_active_transaction(statement).into()
+            }
+            SavepointError::TransactionAborted => {
+                nodedb_types::NodeDbError::transaction_aborted().into()
+            }
+            SavepointError::Store(error) => error,
+            SavepointError::OverlayDispatch { message } => {
+                crate::Error::Internal { detail: message }
+            }
+        }
+    }
+}
+
+/// Reject `statement` issued outside a transaction block.
 fn require_active_txn(
     sessions: &SessionStore,
     session_id: SessionId,
+    statement: &'static str,
 ) -> Result<(), SavepointError> {
     if sessions.transaction_state(session_id) == TransactionState::Idle {
-        return Err(SavepointError::NoActiveTransaction);
+        return Err(SavepointError::NoActiveTransaction { statement });
     }
     Ok(())
 }
@@ -64,9 +90,10 @@ fn require_active_txn(
 fn require_usable_txn(
     sessions: &SessionStore,
     session_id: SessionId,
+    statement: &'static str,
 ) -> Result<(), SavepointError> {
     match sessions.transaction_state(session_id) {
-        TransactionState::Idle => Err(SavepointError::NoActiveTransaction),
+        TransactionState::Idle => Err(SavepointError::NoActiveTransaction { statement }),
         TransactionState::Failed => Err(SavepointError::TransactionAborted),
         TransactionState::InBlock => Ok(()),
     }
@@ -111,7 +138,7 @@ pub async fn run_savepoint(
     dp: &impl TxnDataPlane,
     name: &str,
 ) -> Result<(), SavepointError> {
-    require_usable_txn(sessions, session_id)?;
+    require_usable_txn(sessions, session_id, SAVEPOINT)?;
     let savepoint = NEXT_OVERLAY_SAVEPOINT.fetch_add(1, Ordering::Relaxed);
     let (txn_id, vshards) = sessions.txn_identity(session_id);
     if let Some(txn_id) = txn_id {
@@ -145,12 +172,10 @@ pub fn run_release_savepoint(
     session_id: SessionId,
     name: &str,
 ) -> Result<(), SavepointError> {
-    require_usable_txn(sessions, session_id)?;
+    require_usable_txn(sessions, session_id, RELEASE_SAVEPOINT)?;
     sessions
         .release_savepoint(session_id, name)
-        .map_err(|e| SavepointError::NotFound {
-            message: e.to_string(),
-        })
+        .map_err(SavepointError::Store)
 }
 
 /// Handle ROLLBACK TO SAVEPOINT `<name>`.
@@ -171,12 +196,10 @@ pub async fn run_rollback_to_savepoint(
     dp: &impl TxnDataPlane,
     name: &str,
 ) -> Result<(), SavepointError> {
-    require_active_txn(sessions, session_id)?;
+    require_active_txn(sessions, session_id, ROLLBACK_TO_SAVEPOINT)?;
     let rewind = sessions
         .rollback_to_savepoint(session_id, name)
-        .map_err(|e| SavepointError::NotFound {
-            message: e.to_string(),
-        })?;
+        .map_err(SavepointError::Store)?;
     super::ddl_buffer::truncate(rewind.ddl_buffer_len);
     let savepoint = rewind.overlay_savepoint;
     let (txn_id, vshards) = sessions.txn_identity(session_id);
@@ -491,6 +514,50 @@ mod tests {
             .expect("rollback to savepoint in an aborted block");
         assert_eq!(store.transaction_state(addr), TransactionState::InBlock);
         run_release_savepoint(&store, session, "s1").expect("release after rollback to");
+    }
+
+    /// Each savepoint refusal reaches every transport as its typed code.
+    #[tokio::test]
+    async fn savepoint_refusals_convert_to_their_transaction_codes() {
+        use nodedb_types::error::ErrorCode;
+
+        let store = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:5205".parse().unwrap();
+        store.ensure_session(addr);
+        let session = SessionId::from(&addr);
+        let tenant = TenantId::new(1);
+        let dp = RecordingDp::default();
+        let code =
+            |e: SavepointError| crate::error_classify::classify(&crate::Error::from(e)).code();
+
+        let outside = run_savepoint(&store, session, tenant, &dp, "s1").await;
+        let outside = outside.expect_err("SAVEPOINT outside a block");
+        assert!(matches!(
+            outside,
+            SavepointError::NoActiveTransaction {
+                statement: SAVEPOINT
+            }
+        ));
+        assert_eq!(code(outside), ErrorCode::NO_ACTIVE_SQL_TRANSACTION);
+        let rollback_to = run_rollback_to_savepoint(&store, session, tenant, &dp, "s1").await;
+        assert_eq!(
+            code(rollback_to.expect_err("ROLLBACK TO outside a block")),
+            ErrorCode::NO_ACTIVE_SQL_TRANSACTION
+        );
+
+        store.begin(addr).unwrap();
+        let unknown = run_rollback_to_savepoint(&store, session, tenant, &dp, "missing").await;
+        assert_eq!(
+            code(unknown.expect_err("unknown savepoint")),
+            ErrorCode::INVALID_SAVEPOINT_SPECIFICATION
+        );
+
+        store.fail_transaction(addr);
+        let aborted = run_release_savepoint(&store, session, "s1");
+        assert_eq!(
+            code(aborted.expect_err("RELEASE in an aborted block")),
+            ErrorCode::IN_FAILED_SQL_TRANSACTION
+        );
     }
 
     #[test]

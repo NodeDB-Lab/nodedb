@@ -70,6 +70,20 @@ pub enum ErrorDetails {
     /// `detail` names the statement or the refused operation.
     #[serde(rename = "active_sql_transaction")]
     ActiveSqlTransaction { detail: String },
+    /// The transaction block is aborted. Every statement except ROLLBACK
+    /// and ROLLBACK TO SAVEPOINT is refused until the block ends.
+    #[serde(rename = "in_failed_sql_transaction")]
+    InFailedSqlTransaction,
+    /// The statement needs a transaction block, and none is open.
+    #[serde(rename = "no_active_sql_transaction")]
+    NoActiveSqlTransaction,
+    /// The named savepoint does not exist in the transaction block.
+    #[serde(rename = "invalid_savepoint_specification")]
+    InvalidSavepointSpecification { savepoint: String },
+    /// A transaction-control statement ran where the block state refuses it.
+    /// `detail` names the statement or the refused state.
+    #[serde(rename = "invalid_transaction_state")]
+    InvalidTransactionState { detail: String },
 
     // Read path
     #[serde(rename = "collection_not_found")]

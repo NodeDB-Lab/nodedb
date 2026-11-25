@@ -18,7 +18,50 @@ fn control_plane_samples() -> Vec<crate::Error> {
             descriptor: "orders".into(),
         },
         crate::Error::SessionTokenExpired,
+        nodedb_types::NodeDbError::transaction_aborted().into(),
+        nodedb_types::NodeDbError::no_active_transaction("SAVEPOINT").into(),
+        nodedb_types::NodeDbError::unknown_savepoint("sp1").into(),
+        nodedb_types::NodeDbError::invalid_transaction_state("COMMIT refused").into(),
     ]
+}
+
+/// Each transaction-state refusal sends its exact SQLSTATE and message on
+/// pgwire and native, and native carries its own numeric code.
+#[test]
+fn transaction_state_errors_keep_their_exact_sqlstate() {
+    use nodedb_types::error::ErrorCode as Ec;
+    for (err, state, code) in [
+        (
+            nodedb_types::NodeDbError::transaction_aborted(),
+            sqlstate::IN_FAILED_SQL_TRANSACTION,
+            Ec::IN_FAILED_SQL_TRANSACTION,
+        ),
+        (
+            nodedb_types::NodeDbError::no_active_transaction("SAVEPOINT"),
+            sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+            Ec::NO_ACTIVE_SQL_TRANSACTION,
+        ),
+        (
+            nodedb_types::NodeDbError::unknown_savepoint("sp1"),
+            sqlstate::INVALID_SAVEPOINT_SPECIFICATION,
+            Ec::INVALID_SAVEPOINT_SPECIFICATION,
+        ),
+        (
+            nodedb_types::NodeDbError::invalid_transaction_state("COMMIT refused"),
+            sqlstate::INVALID_TRANSACTION_STATE,
+            Ec::INVALID_TRANSACTION_STATE,
+        ),
+    ] {
+        let message = err.message().to_owned();
+        let err = crate::Error::from(err);
+        let (_, pg_state, pg_message) = error_to_sqlstate(&err);
+        assert_eq!(pg_state, state, "{err:?}");
+        assert_eq!(pg_message, message, "{err:?}");
+        let native = native_error_fields(&err);
+        assert_eq!(native.sqlstate, state, "{err:?}");
+        assert_eq!(native.message, message, "{err:?}");
+        assert_eq!(native.code, code, "{err:?}");
+    }
 }
 
 /// A Control-Plane error has one class on native and pgwire, and its native

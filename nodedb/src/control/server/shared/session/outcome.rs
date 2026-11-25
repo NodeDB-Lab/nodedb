@@ -21,6 +21,9 @@ pub enum CommitOutcome {
     /// The transaction committed: every durable batch flushed, side effects
     /// (offsets, GAP_FREE finalize, DDL propose, cursor/notify flush) fired.
     Committed,
+    /// The block was aborted, so COMMIT ran the ROLLBACK sequence instead.
+    /// Each transport answers the `ROLLBACK` tag, as PostgreSQL does.
+    RolledBack,
     /// The transaction aborted before durable commit. Carries enough to let
     /// each transport reconstruct the exact wire error.
     Aborted { reason: AbortReason },
@@ -34,8 +37,6 @@ pub enum AbortReason {
     /// transaction read or writes has an ordinal above its snapshot. Every
     /// protocol answers `40001` serialization failure.
     Serialization,
-    /// `SessionStore::commit` reported no committable transaction. → `25000`.
-    NoTransaction,
     /// A durable transaction batch dispatched successfully but the Data Plane
     /// reported a logical failure (`Status::Error`). `code` is the response's
     /// `error_code`, mapped to SQLSTATE via `error_code_to_sqlstate`.

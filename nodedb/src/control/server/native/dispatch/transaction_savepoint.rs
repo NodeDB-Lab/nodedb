@@ -7,35 +7,21 @@
 //! The overlay marker capture/decode and the `SessionStore` savepoint stack
 //! live in the neutral core; native receives the name the shared classifier
 //! parsed, shares the same
-//! Data-Plane dispatch seam as COMMIT/ROLLBACK, and maps the neutral error to a
-//! native SQLSTATE frame (`25P01` / `25P02` / `3B001` / `XX000`).
+//! Data-Plane dispatch seam as COMMIT/ROLLBACK, and renders the neutral error
+//! as a typed native error frame (`25P01` / `25P02` / `3B001` / `XX000`).
 
 use nodedb_types::protocol::NativeResponse;
 
 use crate::control::server::shared::session::savepoint_ops::{self, SavepointError};
 
-use super::DispatchCtx;
 use super::transaction::NativeTxnDp;
-use crate::control::server::native::sqlstate_code::sqlstate_error;
+use super::{DispatchCtx, error_to_native};
 
-/// Map a neutral savepoint error to a native error frame.
-fn savepoint_error_to_native(seq: u64, e: &SavepointError) -> NativeResponse {
-    match e {
-        SavepointError::NoActiveTransaction => sqlstate_error(
-            seq,
-            "25P01",
-            "SAVEPOINT can only be used in transaction blocks",
-        ),
-        SavepointError::TransactionAborted => sqlstate_error(
-            seq,
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block",
-        ),
-        SavepointError::NotFound { message } => sqlstate_error(seq, "3B001", message.clone()),
-        SavepointError::OverlayDispatch { message } => {
-            sqlstate_error(seq, "XX000", message.clone())
-        }
-    }
+/// Map a neutral savepoint error to a native error frame through the typed
+/// `crate::Error` it converts into, so the frame carries the SQLSTATE and
+/// the numeric code of that error.
+fn savepoint_error_to_native(seq: u64, e: SavepointError) -> NativeResponse {
+    error_to_native(seq, &crate::Error::from(e))
 }
 
 /// Handle `SAVEPOINT name`. `sp_name` is the name the shared classifier
@@ -56,7 +42,7 @@ pub(crate) async fn handle_savepoint(
     .await
     {
         Ok(()) => NativeResponse::status_row(seq, "SAVEPOINT"),
-        Err(e) => savepoint_error_to_native(seq, &e),
+        Err(e) => savepoint_error_to_native(seq, e),
     }
 }
 
@@ -68,7 +54,7 @@ pub(crate) fn handle_release_savepoint(
 ) -> NativeResponse {
     match savepoint_ops::run_release_savepoint(ctx.sessions, ctx.peer_addr.into(), sp_name) {
         Ok(()) => NativeResponse::status_row(seq, "RELEASE"),
-        Err(e) => savepoint_error_to_native(seq, &e),
+        Err(e) => savepoint_error_to_native(seq, e),
     }
 }
 
@@ -89,6 +75,6 @@ pub(crate) async fn handle_rollback_to_savepoint(
     .await
     {
         Ok(()) => NativeResponse::status_row(seq, "ROLLBACK"),
-        Err(e) => savepoint_error_to_native(seq, &e),
+        Err(e) => savepoint_error_to_native(seq, e),
     }
 }

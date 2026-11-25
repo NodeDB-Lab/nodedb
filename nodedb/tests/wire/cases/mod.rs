@@ -247,6 +247,7 @@ mod pgwire_startup_database;
 mod pgwire_tenant_scoping;
 mod pgwire_txn_control_spellings;
 mod pgwire_txn_overlay_teardown_reclaim;
+mod pgwire_txn_state_codes;
 mod point_get_after_miss_then_insert;
 mod predicate_write_sequence_http;
 mod predicate_write_two_statements_http;

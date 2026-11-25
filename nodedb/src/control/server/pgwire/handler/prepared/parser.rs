@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use pgwire::api::results::FieldInfo;
 use pgwire::api::stmt::QueryParser;
 use pgwire::api::{ClientInfo, Type};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::PgWireResult;
 
 use crate::config::auth::AuthMode;
 use crate::control::security::audit::ArcAuditEmitter;
@@ -387,12 +387,9 @@ impl QueryParser for NodeDbQueryParser {
         if self.sessions.transaction_state(self.session_id) == TransactionState::Failed
             && !is_transaction_control_sql(sql)
         {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "25P02".to_owned(),
-                "current transaction is aborted, commands ignored until end of transaction block"
-                    .to_owned(),
-            ))));
+            return Err(error_to_pg(
+                &nodedb_types::NodeDbError::transaction_aborted().into(),
+            ));
         }
         let database_id = self
             .sessions

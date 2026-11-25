@@ -12,6 +12,7 @@ use super::super::connection::SessionId;
 use super::super::outcome::{AbortReason, CommitOutcome, TxnDataPlane};
 use super::super::read_set::read_snapshot_ordinal;
 use super::super::reservation_release;
+use super::super::state::TransactionState;
 use super::super::store::SessionStore;
 use super::buffered_dispatch::BufferedCommit;
 use super::ddl_steps::{begin_ddl, compensate_finalized_ddl};
@@ -23,7 +24,9 @@ use super::single_shard::commit_publishes;
 ///
 /// Returns [`CommitOutcome::Committed`] once every durable batch has flushed
 /// and all post-commit side effects have fired, or [`CommitOutcome::Aborted`]
-/// with the reason the transport maps to its wire error.
+/// with the reason the transport maps to its wire error. COMMIT of an
+/// aborted block runs the ROLLBACK sequence and returns
+/// [`CommitOutcome::RolledBack`], as PostgreSQL does.
 pub async fn run_commit(
     sessions: &SessionStore,
     session_id: SessionId,
@@ -31,6 +34,10 @@ pub async fn run_commit(
     state: &SharedState,
     dp: &impl TxnDataPlane,
 ) -> CommitOutcome {
+    if sessions.transaction_state(session_id) == TransactionState::Failed {
+        super::super::lifecycle::run_rollback(sessions, session_id, identity, state, dp).await;
+        return CommitOutcome::RolledBack;
+    }
     // A cross-shard read made earlier in the same request as this COMMIT is
     // still pending in the connection scope. It joins the read-set first.
     super::super::pending_shard_reads::record_pending(sessions, session_id);
@@ -273,6 +280,44 @@ mod tests {
             "a read-only block commits without validation"
         );
         assert!(!sessions.is_in_transaction_block(addr));
+    }
+
+    /// COMMIT of an aborted block runs the ROLLBACK sequence: it reports
+    /// `RolledBack`, and the buffered write never dispatches.
+    #[tokio::test]
+    async fn commit_of_an_aborted_block_rolls_it_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = std::sync::Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("test.wal")).expect("wal"),
+        );
+        let (dispatcher, _data_sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let sessions = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:5321".parse().expect("addr");
+        sessions.ensure_session(addr);
+        sessions.begin(addr).expect("begin");
+        assert!(sessions.buffer_write(
+            addr,
+            PhysicalTask {
+                tenant_id: TenantId::new(1),
+                vshard_id: VShardId::new(3),
+                database_id: DatabaseId::DEFAULT,
+                plan: crate::bridge::envelope::PhysicalPlan::Meta(
+                    nodedb_physical::physical_plan::MetaOp::WalAppend {
+                        payload: Vec::new()
+                    },
+                ),
+                post_set_op: nodedb_physical::physical_task::PostSetOp::None,
+                txn_id: None,
+            },
+        ));
+        sessions.fail_transaction(addr);
+        let id = SessionId::from(&addr);
+
+        let outcome = run_commit(&sessions, id, &identity(), &state, &UnreachedDp).await;
+        assert!(matches!(outcome, CommitOutcome::RolledBack));
+        assert_eq!(sessions.transaction_state(addr), TransactionState::Idle);
+        assert!(sessions.buffered_tasks(id).is_empty());
     }
 
     /// A homed read enlists its home vShard: a write on one vShard and a

@@ -302,6 +302,10 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         sqlstate::SERIALIZATION_FAILURE => ErrorCode::WRITE_CONFLICT,
         sqlstate::TRANSACTION_ROLLBACK => ErrorCode::TRANSACTION_ROLLBACK,
         sqlstate::ACTIVE_SQL_TRANSACTION => ErrorCode::ACTIVE_SQL_TRANSACTION,
+        sqlstate::INVALID_TRANSACTION_STATE => ErrorCode::INVALID_TRANSACTION_STATE,
+        sqlstate::NO_ACTIVE_SQL_TRANSACTION => ErrorCode::NO_ACTIVE_SQL_TRANSACTION,
+        sqlstate::IN_FAILED_SQL_TRANSACTION => ErrorCode::IN_FAILED_SQL_TRANSACTION,
+        sqlstate::INVALID_SAVEPOINT_SPECIFICATION => ErrorCode::INVALID_SAVEPOINT_SPECIFICATION,
         sqlstate::READ_ONLY_SQL_TRANSACTION => ErrorCode::MIRROR_READ_ONLY,
         sqlstate::DEPENDENT_OBJECTS_STILL_EXIST => ErrorCode::DEPENDENT_OBJECTS_EXIST,
         sqlstate::TOO_MANY_CONNECTIONS => ErrorCode::RATE_EXCEEDED,
@@ -394,6 +398,22 @@ mod tests {
         assert_eq!(
             code_for_sqlstate(sqlstate::ACTIVE_SQL_TRANSACTION),
             ErrorCode::ACTIVE_SQL_TRANSACTION
+        );
+        assert_eq!(
+            code_for_sqlstate(sqlstate::INVALID_TRANSACTION_STATE),
+            ErrorCode::INVALID_TRANSACTION_STATE
+        );
+        assert_eq!(
+            code_for_sqlstate(sqlstate::NO_ACTIVE_SQL_TRANSACTION),
+            ErrorCode::NO_ACTIVE_SQL_TRANSACTION
+        );
+        assert_eq!(
+            code_for_sqlstate(sqlstate::IN_FAILED_SQL_TRANSACTION),
+            ErrorCode::IN_FAILED_SQL_TRANSACTION
+        );
+        assert_eq!(
+            code_for_sqlstate(sqlstate::INVALID_SAVEPOINT_SPECIFICATION),
+            ErrorCode::INVALID_SAVEPOINT_SPECIFICATION
         );
         assert_eq!(
             code_for_sqlstate(sqlstate::DEPENDENT_OBJECTS_STILL_EXIST),

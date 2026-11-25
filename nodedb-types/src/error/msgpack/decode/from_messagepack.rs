@@ -103,6 +103,22 @@ impl<'a> FromMessagePack<'a> for ErrorDetails {
                 let (detail,) = read1_str(reader, field_count)?;
                 Ok(ErrorDetails::ActiveSqlTransaction { detail })
             }
+            TAG_IN_FAILED_SQL_TRANSACTION => {
+                read_no_fields(field_count)?;
+                Ok(ErrorDetails::InFailedSqlTransaction)
+            }
+            TAG_NO_ACTIVE_SQL_TRANSACTION => {
+                read_no_fields(field_count)?;
+                Ok(ErrorDetails::NoActiveSqlTransaction)
+            }
+            TAG_INVALID_SAVEPOINT_SPECIFICATION => {
+                let (savepoint,) = read1_str(reader, field_count)?;
+                Ok(ErrorDetails::InvalidSavepointSpecification { savepoint })
+            }
+            TAG_INVALID_TRANSACTION_STATE => {
+                let (detail,) = read1_str(reader, field_count)?;
+                Ok(ErrorDetails::InvalidTransactionState { detail })
+            }
             TAG_COLLECTION_NOT_FOUND => {
                 let (collection,) = read1_str(reader, field_count)?;
                 Ok(ErrorDetails::CollectionNotFound { collection })
@@ -501,6 +517,8 @@ mod tests {
             ErrorDetails::NodeUnreachable,
             ErrorDetails::Cluster,
             ErrorDetails::CannotDropDefaultDatabase,
+            ErrorDetails::InFailedSqlTransaction,
+            ErrorDetails::NoActiveSqlTransaction,
         ] {
             assert_eq!(roundtrip(&v), v, "unit variant roundtrip failed: {v:?}");
         }
@@ -653,6 +671,10 @@ mod tests {
         for e in [
             NodeDbError::transaction_rollback("participant failed"),
             NodeDbError::active_sql_transaction("VACUUM"),
+            NodeDbError::transaction_aborted(),
+            NodeDbError::no_active_transaction("SAVEPOINT"),
+            NodeDbError::unknown_savepoint("sp1"),
+            NodeDbError::invalid_transaction_state("COMMIT refused"),
             NodeDbError::dependent_objects_exist("role \"r\"", "held by users: alice"),
         ] {
             let back = roundtrip(e.details());
@@ -713,6 +735,8 @@ mod tests {
             TAG_INTERNAL,
             TAG_TENANT_VECTOR_DIM_EXCEEDED,
             TAG_BACKUP_TENANT_MISMATCH,
+            TAG_INVALID_SAVEPOINT_SPECIFICATION,
+            TAG_INVALID_TRANSACTION_STATE,
         ] {
             assert!(
                 matches!(

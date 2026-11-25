@@ -288,9 +288,7 @@ impl<'a> StatementExecutor<'a> {
         let txn = self.txn.lock().await;
         match txn.as_ref() {
             Some(open) => open.rollback_to(self.tenant_id, name).await,
-            None => Err(crate::Error::BadRequest {
-                detail: format!("savepoint '{name}' does not exist"),
-            }),
+            None => Err(nodedb_types::NodeDbError::unknown_savepoint(name).into()),
         }
     }
 
@@ -299,9 +297,7 @@ impl<'a> StatementExecutor<'a> {
         let txn = self.txn.lock().await;
         match txn.as_ref() {
             Some(open) => open.release(name),
-            None => Err(crate::Error::BadRequest {
-                detail: format!("savepoint '{name}' does not exist"),
-            }),
+            None => Err(nodedb_types::NodeDbError::unknown_savepoint(name).into()),
         }
     }
 

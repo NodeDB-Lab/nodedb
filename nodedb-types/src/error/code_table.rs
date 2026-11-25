@@ -73,6 +73,10 @@ error_code_table! {
     RATE_EXCEEDED => RateExceeded { gate: String::new() },
     TRANSACTION_ROLLBACK => TransactionRollback { detail: message.to_owned() },
     ACTIVE_SQL_TRANSACTION => ActiveSqlTransaction { detail: message.to_owned() },
+    IN_FAILED_SQL_TRANSACTION => InFailedSqlTransaction,
+    NO_ACTIVE_SQL_TRANSACTION => NoActiveSqlTransaction,
+    INVALID_SAVEPOINT_SPECIFICATION => InvalidSavepointSpecification { savepoint: String::new() },
+    INVALID_TRANSACTION_STATE => InvalidTransactionState { detail: message.to_owned() },
 
     // Read path.
     COLLECTION_NOT_FOUND => CollectionNotFound { collection: String::new() },
@@ -262,6 +266,10 @@ mod tests {
             ErrorCode::DATATYPE_MISMATCH,
             ErrorCode::TRANSACTION_ROLLBACK,
             ErrorCode::ACTIVE_SQL_TRANSACTION,
+            ErrorCode::IN_FAILED_SQL_TRANSACTION,
+            ErrorCode::NO_ACTIVE_SQL_TRANSACTION,
+            ErrorCode::INVALID_SAVEPOINT_SPECIFICATION,
+            ErrorCode::INVALID_TRANSACTION_STATE,
             ErrorCode::DEPENDENT_OBJECTS_EXIST,
             ErrorCode::AUTHENTICATION_FAILED,
             ErrorCode::QUOTA_OVERCOMMIT,

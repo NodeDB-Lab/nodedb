@@ -7,12 +7,12 @@
 //! shape the tag / error.
 
 use pgwire::api::results::{Response, Tag};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::PgWireResult;
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::session::{SessionId, TransactionState, lifecycle};
 
-use super::super::super::types::sqlstate_error;
+use super::super::super::types::{error_to_pg, sqlstate_error};
 use super::super::core::NodeDbPgHandler;
 use super::commit::PgwireTxnDp;
 use nodedb_sql::txn_control::TxnModes;
@@ -43,17 +43,7 @@ impl NodeDbPgHandler {
                 }
                 Ok(vec![Response::Execution(Tag::new("BEGIN"))])
             }
-            Err(e) => {
-                let message = match &e {
-                    crate::Error::BadRequest { detail } => detail.clone(),
-                    other => other.to_string(),
-                };
-                Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
-                    "25P02".to_owned(),
-                    message,
-                ))))
-            }
+            Err(e) => Err(error_to_pg(&e)),
         }
     }
 
