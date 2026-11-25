@@ -141,25 +141,26 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
             prefilter: None,
             computed_columns: computed_bytes.clone(),
         }),
-        EngineType::KeyValue => PhysicalPlan::Kv(KvOp::Scan {
-            collection: qualified_collection.clone(),
-            cursor: Vec::new(),
-            count: limit.unwrap_or(usize::MAX),
-            filters: filter_bytes,
-            // A kv scan emits the full row: the clone-source merge keys
-            // tombstone suppression on the row key, so the response shaper
-            // projects by output schema instead. Computed columns still
-            // evaluate per row on the Data Plane.
-            projection: Vec::new(),
-            computed_columns: computed_bytes,
-            match_pattern: None,
-            sort_keys: sort.clone(),
-            // Original SQL planner output never carries a clone ceiling;
-            // the clone resolver overrides it when delegating to source.
-            surrogate_ceiling: None,
-            system_time: temporal.system_time,
-            sync_envelopes: false,
-        }),
+        EngineType::KeyValue => {
+            return Ok(vec![super::kv::kv_scan_task(super::kv::KvScanArgs {
+                collection: qualified_collection,
+                vshard,
+                tenant_id,
+                database_id,
+                filters: filter_bytes,
+                tail_projection: super::super::set_ops::lower_subquery_projection(
+                    projection,
+                    window_functions,
+                )?,
+                computed_columns: computed_bytes,
+                window_functions: window_bytes,
+                sort_keys: sort,
+                limit: *limit,
+                offset: *offset,
+                distinct: *distinct,
+                system_time: temporal.system_time,
+            })]);
+        }
         EngineType::DocumentSchemaless | EngineType::DocumentStrict => {
             PhysicalPlan::Document(DocumentOp::Scan {
                 collection: qualified_collection,

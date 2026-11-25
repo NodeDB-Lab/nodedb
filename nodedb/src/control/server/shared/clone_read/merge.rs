@@ -97,8 +97,9 @@ pub(super) fn merge_msgpack_arrays(a: &[u8], b: &[u8]) -> crate::Result<Vec<u8>>
 ///
 /// # Errors
 ///
-/// A KV payload that is not a msgpack array. `target_collection_key` names
-/// the clone collection in the error.
+/// A payload that is not a msgpack array, on either channel. A KV row with no
+/// text key field. `target_collection_key` names the clone collection in the
+/// error.
 pub(super) fn filter_source_rows(
     rows: super::kv_read::SourceRows<'_>,
     payload: Vec<u8>,
@@ -108,35 +109,25 @@ pub(super) fn filter_source_rows(
 ) -> crate::Result<Vec<u8>> {
     use super::kv_read::SourceRows;
     let key_field = match rows {
+        // A payload the filter cannot read keeps every row it holds,
+        // tombstoned ones included. It is an error, never a pass-through.
         SourceRows::Surrogate => {
-            return Ok(
-                match crate::control::clone::resolver::filter_tombstoned_rows(&payload, tombstoned)
-                {
-                    Some(filtered) => filtered,
-                    None => {
-                        tracing::warn!(
-                            payload_len = payload.len(),
-                            "clone read: filter_tombstoned_rows received non-array msgpack payload after normalization — passing through unfiltered"
-                        );
-                        payload
-                    }
-                },
-            );
+            return crate::control::clone::resolver::filter_tombstoned_rows(&payload, tombstoned)
+                .ok_or_else(|| crate::Error::Storage {
+                    engine: "clone_merge".into(),
+                    detail: format!(
+                        "source rows of '{target_collection_key}' are not a msgpack array \
+                         (len={}), so their tombstones cannot be filtered",
+                        payload.len()
+                    ),
+                });
         }
         // The clone read skips a tombstoned point read before it reads.
         SourceRows::KvPoint(_) => return Ok(payload),
         SourceRows::KvEnvelope => "id",
         SourceRows::KvBatch => "key",
     };
-    filter_kv_tombstoned_rows(&payload, kv_tombstoned, key_field).ok_or_else(|| {
-        crate::Error::Storage {
-            engine: "clone_merge".into(),
-            detail: format!(
-                "source KV rows of '{target_collection_key}' are not a msgpack array (len={})",
-                payload.len()
-            ),
-        }
-    })
+    filter_kv_tombstoned_rows(&payload, kv_tombstoned, key_field, target_collection_key)
 }
 
 /// Filter a msgpack array of KV rows, removing any whose `key_field` value is
@@ -144,29 +135,34 @@ pub(super) fn filter_source_rows(
 ///
 /// A sync envelope names its real key in `"id"`. A batch-get row names it in
 /// `"key"`, which `apply_kv_wrap` pairs from the plan. Rows whose key is in
-/// the tombstoned set are excluded from the result.
+/// the tombstoned set are excluded from the result. Returns a shorter array,
+/// or the original bytes when nothing is filtered.
 ///
-/// Returns `None` when the input is not a well-formed msgpack array (caller
-/// falls back to the original slice unchanged).  Returns `Some(bytes)` — which
-/// may be a shorter array or the original bytes when nothing was filtered.
+/// # Errors
+///
+/// A payload that is not a well-formed msgpack array. A row with no text
+/// `key_field`: the filter cannot tell whether it is tombstoned.
+/// `target_collection_key` names the clone collection in the error.
 pub(super) fn filter_kv_tombstoned_rows(
     payload: &[u8],
     tombstoned: &std::collections::HashSet<String>,
     key_field: &str,
-) -> Option<Vec<u8>> {
+    target_collection_key: &str,
+) -> crate::Result<Vec<u8>> {
     use nodedb_query::msgpack_scan;
 
     if tombstoned.is_empty() || payload.is_empty() {
-        return Some(payload.to_vec());
+        return Ok(payload.to_vec());
     }
 
-    // Callers (clone_read dispatch) MUST pass a payload that has been
-    // through `wrap_single_map_as_array`, so the input is guaranteed to be
-    // a valid msgpack array. Non-array input here means the upstream
-    // normalization or the Data Plane response shape changed — return None
-    // so the caller logs and degrades safely instead of silently producing
-    // wrong tombstone behaviour for a single-map shape we no longer expect.
-    let (count, body_start) = msgpack_scan::array_header(payload, 0)?;
+    let not_an_array = || crate::Error::Storage {
+        engine: "clone_merge".into(),
+        detail: format!(
+            "source KV rows of '{target_collection_key}' are not a msgpack array (len={})",
+            payload.len()
+        ),
+    };
+    let (count, body_start) = msgpack_scan::array_header(payload, 0).ok_or_else(not_an_array)?;
 
     // Walk elements, collecting start/end byte offsets for rows to keep.
     let mut kept_ranges: Vec<(usize, usize)> = Vec::with_capacity(count);
@@ -174,37 +170,30 @@ pub(super) fn filter_kv_tombstoned_rows(
     for _ in 0..count {
         let row_start = pos;
         // Advance `pos` by one msgpack value (the row map).
-        pos = msgpack_scan::skip_value(payload, pos)?;
+        pos = msgpack_scan::skip_value(payload, pos).ok_or_else(not_an_array)?;
         let row_bytes = &payload[row_start..pos];
 
-        // Extract the key field from this row map. A KV row without it is
-        // a protocol contract violation (every KV scan/point-get
-        // response is expected to carry a key after `apply_kv_wrap`
-        // normalization). Log a warn and treat as not-tombstoned so we err on
-        // the side of returning the row to the user — silent drop would be
-        // worse than silent include.
-        let extracted_key = msgpack_scan::extract_field(row_bytes, 0, key_field)
-            .and_then(|(start, _)| msgpack_scan::read_str(row_bytes, start));
-        let is_tombstoned = match extracted_key {
-            Some(k) => tombstoned.contains(k),
-            None => {
-                tracing::warn!(
-                    row_len = row_bytes.len(),
-                    key_field,
-                    "clone read: KV row in source response has no text key field; including unfiltered (protocol contract violation upstream)"
-                );
-                false
-            }
-        };
+        // A row with no text key cannot be matched against the tombstones.
+        // Returning it can hand back a tombstoned row.
+        let key = msgpack_scan::extract_field(row_bytes, 0, key_field)
+            .and_then(|(start, _)| msgpack_scan::read_str(row_bytes, start))
+            .ok_or_else(|| crate::Error::Storage {
+                engine: "clone_merge".into(),
+                detail: format!(
+                    "a source KV row of '{target_collection_key}' has no text '{key_field}' \
+                     field (row_len={}), so its tombstone cannot be checked",
+                    row_bytes.len()
+                ),
+            })?;
 
-        if !is_tombstoned {
+        if !tombstoned.contains(key) {
             kept_ranges.push((row_start, pos));
         }
     }
 
     if kept_ranges.len() == count {
         // Nothing was filtered.
-        return Some(payload.to_vec());
+        return Ok(payload.to_vec());
     }
 
     let kept = kept_ranges.len();
@@ -225,7 +214,7 @@ pub(super) fn filter_kv_tombstoned_rows(
     for (start, end) in kept_ranges {
         buf.extend_from_slice(&payload[start..end]);
     }
-    Some(buf)
+    Ok(buf)
 }
 
 /// Replace a msgpack array with its first element's raw bytes (or empty).
@@ -268,5 +257,95 @@ mod tests {
             Some(1)
         );
         assert_eq!(unwrap_single_row(wrapped), native);
+    }
+
+    fn storage_detail(result: crate::Result<Vec<u8>>) -> String {
+        match result {
+            Err(crate::Error::Storage { engine, detail }) => {
+                assert_eq!(engine, "clone_merge");
+                detail
+            }
+            other => panic!("expected a clone_merge storage error, got {other:?}"),
+        }
+    }
+
+    /// A surrogate-channel source payload that is no msgpack array is an
+    /// error naming the clone. Passing it through returns tombstoned rows.
+    #[test]
+    fn a_malformed_surrogate_payload_is_an_error() {
+        let tombstoned = std::collections::HashSet::from([1u32]);
+        // A bare msgpack string: no array header.
+        let payload = vec![0xa3, b'a', b'b', b'c'];
+        let detail = storage_detail(filter_source_rows(
+            super::super::kv_read::SourceRows::Surrogate,
+            payload,
+            &tombstoned,
+            &std::collections::HashSet::new(),
+            "db1:clone_docs",
+        ));
+        assert!(detail.contains("db1:clone_docs"), "{detail}");
+        assert!(detail.contains("not a msgpack array"), "{detail}");
+    }
+
+    /// An array whose declared length runs past its bytes is malformed too.
+    #[test]
+    fn a_truncated_surrogate_array_is_an_error() {
+        let tombstoned = std::collections::HashSet::from([1u32]);
+        // fixarray(2) holding one empty map.
+        let payload = vec![0x92, 0x80];
+        let detail = storage_detail(filter_source_rows(
+            super::super::kv_read::SourceRows::Surrogate,
+            payload,
+            &tombstoned,
+            &std::collections::HashSet::new(),
+            "db1:clone_docs",
+        ));
+        assert!(detail.contains("db1:clone_docs"), "{detail}");
+    }
+
+    /// A KV source row with no text key cannot be checked against the
+    /// tombstones, so the filter refuses it.
+    #[test]
+    fn a_keyless_kv_row_is_an_error() {
+        let kv_tombstoned = std::collections::HashSet::from(["k1".to_string()]);
+        // fixarray(1) of the plain map {"value": 7}.
+        let mut payload = vec![0x91, 0x81, 0xa5];
+        payload.extend_from_slice(b"value");
+        payload.push(0x07);
+        let detail = storage_detail(filter_source_rows(
+            super::super::kv_read::SourceRows::KvBatch,
+            payload,
+            &std::collections::HashSet::new(),
+            &kv_tombstoned,
+            "db1:clone_kv",
+        ));
+        assert!(detail.contains("db1:clone_kv"), "{detail}");
+        assert!(detail.contains("'key'"), "{detail}");
+    }
+
+    /// A well-formed surrogate payload drops exactly its tombstoned rows.
+    #[test]
+    fn a_well_formed_surrogate_payload_drops_its_tombstones() {
+        // The plain map {"id": <8 hex chars>}.
+        let row = |id: &str| {
+            let mut bytes = vec![0x81, 0xa2, b'i', b'd', 0xa8];
+            bytes.extend_from_slice(id.as_bytes());
+            bytes
+        };
+        let mut payload = vec![0x92];
+        payload.extend_from_slice(&row("00000001"));
+        payload.extend_from_slice(&row("00000002"));
+        let tombstoned = std::collections::HashSet::from([1u32]);
+        let filtered = filter_source_rows(
+            super::super::kv_read::SourceRows::Surrogate,
+            payload,
+            &tombstoned,
+            &std::collections::HashSet::new(),
+            "db1:clone_docs",
+        )
+        .expect("a well-formed payload filters");
+        let mut expected = vec![0x91];
+        expected.extend_from_slice(&row("00000002"));
+        assert_eq!(filtered, expected);
     }
 }

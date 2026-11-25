@@ -85,25 +85,36 @@ impl CoreLoop {
 
         let now_ms = current_ms();
 
-        // A no-LIMIT SQL `SELECT * FROM <kv>` arrives as `count == usize::MAX`.
-        // Bound the engine fetch to a row ceiling derived from the per-query
-        // memory budget (+1 row to detect "more exist") so the materialized
-        // `Vec` cannot grow to the whole collection. The RESP cursor
-        // pagination path always carries a finite `count`, so it is unaffected.
-        let scan_budget_bytes = self.query_tuning.max_scan_result_bytes;
-        let unbounded = count == usize::MAX;
-        let fetch_count = if unbounded {
-            // KV scans have no row offset (pagination is cursor-based).
-            scan_budget::fetch_limit_for(count, 0, scan_budget_bytes)
-        } else {
-            count
-        };
-
         // A malformed filter payload is an error. Reading it as "no filter"
         // would return every row of the collection.
         let filter_predicates = match decode_scan_filters(filters, "kv scan filter") {
             Ok(predicates) => predicates,
             Err(e) => return self.response_error(task, e),
+        };
+
+        let merges_overlay = task.request.txn_id.is_some() && system_time.merges_txn_overlay();
+
+        // The engine returns rows in slot order. Its first `count` rows are
+        // the answer only when no later stage drops, adds or reorders rows.
+        // The post-scan filter, the clone ceiling and the transaction overlay
+        // change which rows survive. A sort changes their order. Any of them
+        // makes the engine read every row, and the cut runs once at the end.
+        let engine_cut_is_exact = sort_keys.is_empty()
+            && filter_predicates.is_empty()
+            && surrogate_ceiling.is_none()
+            && !merges_overlay;
+
+        // A no-LIMIT SQL `SELECT * FROM <kv>` arrives as `count == usize::MAX`.
+        // A full read bounds the engine fetch to a row ceiling derived from
+        // the per-query memory budget (+1 row to detect "more exist"). The
+        // materialized `Vec` then cannot grow to the whole collection.
+        let scan_budget_bytes = self.query_tuning.max_scan_result_bytes;
+        let full_read = count == usize::MAX || !engine_cut_is_exact;
+        let fetch_count = if full_read {
+            // KV scans have no row offset (pagination is cursor-based).
+            scan_budget::fetch_limit_for(usize::MAX, 0, scan_budget_bytes)
+        } else {
+            count
         };
 
         // A `Current` scan reads the live rows, with index pushdown for one
@@ -150,7 +161,7 @@ impl CoreLoop {
         // scan merge staged writes. A historical or all-versions scan reads
         // stored history only.
         if let Some(txn_id) = task.request.txn_id
-            && system_time.merges_txn_overlay()
+            && merges_overlay
         {
             let coll_key = (
                 crate::types::DatabaseId::new(did),
@@ -167,10 +178,10 @@ impl CoreLoop {
             }
         }
 
-        // Bound an unbounded (no-LIMIT) scan by the memory budget. Sum the raw
-        // key+value bytes and surface a deterministic error if the result would
-        // exceed the budget rather than silently truncating it.
-        if unbounded {
+        // Bound a full read by the memory budget. Sum the raw key+value bytes
+        // and surface a deterministic error if the result would exceed the
+        // budget rather than silently truncating it.
+        if full_read {
             let total = entries.iter().fold(0usize, |acc, (k, v)| {
                 acc.saturating_add(k.len()).saturating_add(v.len())
             });
@@ -225,7 +236,11 @@ impl CoreLoop {
             result_entries.push(entry_mp);
         }
 
+        // An envelope scan carries no sort, so the filtered rows are already
+        // in their final order.
         if sync_envelopes {
+            result_keys.truncate(count);
+            result_entries.truncate(count);
             return self.kv_sync_envelope_response(task, result_keys, result_entries);
         }
 
@@ -245,6 +260,9 @@ impl CoreLoop {
         {
             return self.response_error(task, e);
         }
+
+        // The one row cut, after every stage that picks or orders rows.
+        result_entries.truncate(count);
 
         // Build response as flat msgpack array — same format as document/columnar scan.
         // RESP SCAN handles cursor pagination at its own handler layer.

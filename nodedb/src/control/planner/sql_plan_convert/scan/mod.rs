@@ -7,6 +7,7 @@
 mod core;
 mod join;
 mod join_cost;
+mod kv;
 mod recursive;
 mod search;
 mod search_scope;
