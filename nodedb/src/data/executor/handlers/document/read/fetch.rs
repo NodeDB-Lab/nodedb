@@ -21,9 +21,14 @@
 //!   pipeline operates on a uniform shape.
 //!
 //! A vector-primary collection stores `zerompk` TAGGED metadata sidecars. Every
-//! mode renders them through [`CoreLoop::render_vector_sidecar_rows`] and
-//! evaluates filters on the rendered values, so a cut read returns the same
-//! row shape a current read returns.
+//! mode renders them to their values with the row's vector and evaluates
+//! filters on the rendered values, so a cut read returns the same row shape a
+//! current read returns.
+//!
+//! A current or cut read stops at `limit + offset` kept rows when nothing
+//! downstream reorders or deduplicates them. Each base row resolves against
+//! the transaction overlay inside the read, so the cut counts only rows the
+//! transaction sees (see `fetch_read`).
 
 use nodedb_crs::CrsContext;
 use nodedb_query::EvalError;
@@ -31,19 +36,24 @@ use nodedb_types::StorageKey;
 use nodedb_types::columnar::schema::StrictSchema;
 
 use super::audit_body::{inject_temporal_columns, strict_audit_body};
+use super::fetch_read::DocScanRead;
 use super::fetch_types::FetchedRows;
 use super::{DocFetchParams, DocScanMode};
+use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::filter_match::{HeldEvalError, matches_with_resolved_schema};
-use crate::data::executor::row_shape::sparse_row_to_native_doc;
-use crate::data::executor::scan_normalize::{sparse_body_to_msgpack, sparse_row_to_doc};
+use crate::data::executor::handlers::scan_budget;
+use crate::data::executor::scan_normalize::sparse_body_to_msgpack;
 use crate::data::executor::sparse_body_format::{SparseBodyFormat, SparseBodyFormatRef};
 use crate::data::executor::task::ExecutionTask;
 
 impl CoreLoop {
     /// Fetch the raw rows for a document scan according to `mode`, feeding the
     /// shared downstream shaping pipeline in [`super::scan`].
+    ///
+    /// A fetch with no row bound whose kept rows pass
+    /// `max_scan_result_bytes` is `ResourcesExhausted`.
     pub(in crate::data::executor) fn document_scan_fetch(
         &mut self,
         task: &ExecutionTask,
@@ -51,10 +61,18 @@ impl CoreLoop {
         params: DocFetchParams<'_>,
     ) -> crate::Result<FetchedRows> {
         let collection = params.collection;
-        let offset = params.offset;
         let filter_predicates = params.filter_predicates;
         let strict_schema = params.strict_schema;
-        let scan_limit = self.effective_fetch_limit(params.limit, offset, params.full_fetch);
+        let prefilter = params.prefilter;
+        // A `full_fetch` read keeps every matching row. Its rows are
+        // reordered or deduplicated downstream, so stopping at `limit` keeps
+        // the wrong ones. The memory budget bounds it instead.
+        let keep = if params.full_fetch || params.limit == usize::MAX {
+            usize::MAX
+        } else {
+            params.limit.saturating_add(params.offset)
+        };
+        let budget_bytes = self.query_tuning.max_scan_result_bytes;
 
         // Safe point: the storage scans below consult this once per scanned
         // row. A statement that goes over while the scan runs stops where it
@@ -66,66 +84,72 @@ impl CoreLoop {
         let identity_column = self.identity_column(database_id, tid, collection);
         let crs = self.crs_context();
         let stored = self.stored_body(database_id, tid, collection, strict_schema);
+        // A current read and a transaction snapshot read see the staged
+        // writes. A historical read never does.
+        let overlay_txn = task
+            .request
+            .txn_id
+            .filter(|_| params.mode.merges_txn_overlay());
 
         match params.mode {
-            DocScanMode::Current => self.fetch_current(task, tid, &params, &deadline),
+            DocScanMode::Current => {
+                let rows = self.document_scan_read(
+                    DocScanRead {
+                        database_id,
+                        tid,
+                        collection,
+                        sys_cutoff: None,
+                        valid_at_ms: None,
+                        keep,
+                        filters: filter_predicates,
+                        prefilter,
+                        stored,
+                        native: false,
+                        overlay_txn,
+                        budget_bytes,
+                    },
+                    &stop,
+                )?;
+                // Sidecar rows leave the read rendered, so the schema the
+                // downstream decodes with is the stored document schema alone.
+                let effective_schema = match stored {
+                    StoredBody::VectorSidecar => None,
+                    StoredBody::Document(schema) => schema.cloned(),
+                };
+                Ok(FetchedRows {
+                    rows,
+                    effective_schema,
+                    deadline_expired: deadline.tripped(),
+                })
+            }
             DocScanMode::AsOf {
                 system_as_of,
                 valid_at_ms,
                 merge_overlay: _,
             } => {
-                // `versioned_scan_as_of` returns each version's stored body
-                // verbatim — strict bodies are Binary Tuples, schemaless bodies
-                // can be JSON. Normalize to standard MessagePack so the
-                // shared sort/window/computed/projection pipeline (which scans
-                // msgpack) operates uniformly, then hand it downstream with no
-                // schema (bodies are already normalized).
-                // `versioned_scan_as_of` takes an infallible predicate, so a
-                // division/modulo-by-zero is held and returned once the scan
-                // ends, rather than silently folded away.
-                let held = HeldEvalError::default();
-                let predicate = |doc_id: &StorageKey, body: &[u8]| {
-                    held.check(|| {
-                        stored.matches(filter_predicates, doc_id, body, &identity_column, &crs)
-                    })
-                };
-                let raw = self.sparse.versioned_scan_as_of(
-                    crate::engine::sparse::btree_versioned::VersionedScanParams {
-                        database_id,
-                        tenant: tid,
-                        coll: collection,
-                        sys_cutoff: *system_as_of,
-                        valid_at_ms: *valid_at_ms,
-                        limit: scan_limit,
-                    },
-                    &predicate,
-                    &stop,
-                )?;
-                let raw = held.finish::<_, crate::Error>(raw)?;
-                let rows = match stored {
-                    // The row reads with the vector its node carries, as a
-                    // point read at the same cut does.
-                    StoredBody::VectorSidecar => self.render_vector_sidecar_rows(
+                // A version's stored body is a Binary Tuple for strict and can
+                // be JSON for schemaless. The read normalizes each kept row to
+                // standard MessagePack, so the shared downstream pipeline reads
+                // one shape, and hands it on with no schema. A sidecar row reads
+                // with the vector its node carries at the cut, as a point read
+                // at the same cut does.
+                let rows = self.document_scan_read(
+                    DocScanRead {
                         database_id,
                         tid,
                         collection,
-                        &identity_column,
-                        raw,
-                        *system_as_of,
-                    )?,
-                    StoredBody::Document(schema) => raw
-                        .into_iter()
-                        .map(|(doc_id, body)| {
-                            let (_, native) = sparse_row_to_native_doc(
-                                &doc_id,
-                                &body,
-                                SparseBodyFormatRef::from_schema(schema),
-                                &identity_column,
-                            )?;
-                            Ok((doc_id, native))
-                        })
-                        .collect::<crate::Result<Vec<_>>>()?,
-                };
+                        sys_cutoff: *system_as_of,
+                        valid_at_ms: *valid_at_ms,
+                        keep,
+                        filters: filter_predicates,
+                        prefilter,
+                        stored,
+                        native: true,
+                        overlay_txn,
+                        budget_bytes,
+                    },
+                    &stop,
+                )?;
                 Ok(FetchedRows {
                     rows,
                     effective_schema: None,
@@ -140,12 +164,19 @@ impl CoreLoop {
                 // project on them. A delete version repeats the cells of the
                 // version it closes, with its own `_ts_system` and an empty
                 // valid interval.
-                // See the `AsOf` arm above for the held-error rationale.
+                // `versioned_scan_all` takes an infallible predicate, so a
+                // division/modulo-by-zero is held and returned once the scan
+                // ends, rather than silently folded away. The prefilter runs
+                // in the predicate too, so `keep` counts only admitted rows.
+                let admitted = |doc_id: &StorageKey| {
+                    prefilter.is_none_or(|pf| pf.contains(doc_id.surrogate()))
+                };
                 let held = HeldEvalError::default();
                 let predicate = |doc_id: &StorageKey, body: &[u8]| {
-                    held.check(|| {
-                        stored.matches(filter_predicates, doc_id, body, &identity_column, &crs)
-                    })
+                    admitted(doc_id)
+                        && held.check(|| {
+                            stored.matches(filter_predicates, doc_id, body, &identity_column, &crs)
+                        })
                 };
                 let raw = self.sparse.versioned_scan_all(
                     crate::engine::sparse::btree_versioned::VersionedScanParams {
@@ -154,7 +185,7 @@ impl CoreLoop {
                         coll: collection,
                         sys_cutoff: None,
                         valid_at_ms: *valid_at_ms,
-                        limit: scan_limit,
+                        limit: keep,
                     },
                     &predicate,
                     &stop,
@@ -208,9 +239,16 @@ impl CoreLoop {
                     );
                     let staged_held = HeldEvalError::default();
                     let matches = |doc_id: &StorageKey, body: &[u8]| {
-                        staged_held.check(|| {
-                            stored.matches(filter_predicates, doc_id, body, &identity_column, &crs)
-                        })
+                        admitted(doc_id)
+                            && staged_held.check(|| {
+                                stored.matches(
+                                    filter_predicates,
+                                    doc_id,
+                                    body,
+                                    &identity_column,
+                                    &crs,
+                                )
+                            })
                     };
                     let render = |body: &[u8]| match schema {
                         Some(schema) => strict_audit_body(body, schema),
@@ -228,6 +266,16 @@ impl CoreLoop {
                     )?;
                     staged_held.finish::<_, crate::Error>(())?;
                 }
+                // The audit read sorts every version before its cut, so the
+                // budget bounds the rows it keeps after the cut.
+                if keep == usize::MAX {
+                    let kept_bytes = rows.iter().fold(0usize, |acc, (_, body)| {
+                        acc.saturating_add(body.len()).saturating_add(KEY_BYTES)
+                    });
+                    if scan_budget::budget_exceeded(kept_bytes, budget_bytes) {
+                        return Err(crate::Error::DataPlane(ErrorCode::ResourcesExhausted));
+                    }
+                }
                 Ok(FetchedRows {
                     rows,
                     effective_schema: None,
@@ -235,85 +283,6 @@ impl CoreLoop {
                 })
             }
         }
-    }
-
-    /// The row ceiling the storage scan is allowed to stop at.
-    ///
-    /// A `full_fetch` scan is treated as unbounded here — its rows are
-    /// reordered or deduplicated downstream, so stopping at `limit` would cut
-    /// the wrong ones — and is bounded by the memory budget instead.
-    fn effective_fetch_limit(&self, limit: usize, offset: usize, full_fetch: bool) -> usize {
-        let requested = if full_fetch { usize::MAX } else { limit };
-        crate::data::executor::handlers::scan_budget::fetch_limit_for(
-            requested,
-            offset,
-            self.query_tuning.max_scan_result_bytes,
-        )
-    }
-
-    /// Newest live version per document (current-time read).
-    fn fetch_current(
-        &mut self,
-        task: &ExecutionTask,
-        tid: u64,
-        params: &DocFetchParams<'_>,
-        deadline: &crate::data::executor::deadline::DeadlineCheck,
-    ) -> crate::Result<FetchedRows> {
-        let stop = || deadline.expired();
-        let collection = params.collection;
-        let filter_predicates = params.filter_predicates;
-        let strict_schema = params.strict_schema;
-
-        let fetch_limit =
-            self.effective_fetch_limit(params.limit, params.offset, params.full_fetch);
-        let database_id = task.request.database_id.as_u64();
-        let identity_column = self.identity_column(database_id, tid, collection);
-        let stored = self.stored_body(database_id, tid, collection, strict_schema);
-
-        // `scan_documents_filtered` takes an infallible
-        // predicate, so a division/modulo-by-zero is held and returned once
-        // every branch below returns, rather than silently folded away.
-        let held = HeldEvalError::default();
-        let crs = self.crs_context();
-        let matches = |key: &StorageKey, value: &[u8]| -> bool {
-            held.check(|| stored.matches(filter_predicates, key, value, &identity_column, &crs))
-        };
-
-        // The filtered scan takes the stop signal: the unfiltered full scan
-        // is the longest-running read shape there is.
-        let rows: Vec<(StorageKey, Vec<u8>)> = self.sparse.scan_documents_filtered(
-            database_id,
-            tid,
-            collection,
-            fetch_limit,
-            &matches,
-            &stop,
-        )?;
-
-        let rows = held.finish::<_, crate::Error>(rows)?;
-
-        // Sidecar rows leave the fetch rendered, so the schema the downstream
-        // decodes with is the stored document schema alone.
-        let (rows, effective_schema) = match stored {
-            StoredBody::VectorSidecar => (
-                self.render_vector_sidecar_rows(
-                    database_id,
-                    tid,
-                    collection,
-                    &identity_column,
-                    rows,
-                    None,
-                )?,
-                None,
-            ),
-            StoredBody::Document(schema) => (rows, schema.cloned()),
-        };
-
-        Ok(FetchedRows {
-            rows,
-            effective_schema,
-            deadline_expired: deadline.tripped(),
-        })
     }
 
     /// The encoding `collection`'s stored bodies use. It is resolved from the
@@ -338,48 +307,15 @@ impl CoreLoop {
             }
         }
     }
-
-    /// Render stored vector-primary sidecar rows to the row shape every read of
-    /// the collection returns.
-    ///
-    /// A sidecar is `zerompk` TAGGED metadata. Each row decodes to standard
-    /// MessagePack with its identity injected, so every downstream transform
-    /// (sort, window functions, computed columns, projection, DISTINCT) sees
-    /// values, not `[tag, payload]` arrays. Without this the client reads
-    /// `[4,"alice"]`. The row's vector joins it under the collection's vector
-    /// field, read from the row's HNSW node visible at system-time ordinal
-    /// `at` (the live node when `at` is `None`).
-    fn render_vector_sidecar_rows(
-        &self,
-        database_id: u64,
-        tid: u64,
-        collection: &str,
-        identity_column: &str,
-        rows: Vec<(StorageKey, Vec<u8>)>,
-        at: Option<i64>,
-    ) -> crate::Result<Vec<(StorageKey, Vec<u8>)>> {
-        let mut rows: Vec<(StorageKey, Vec<u8>)> = rows
-            .into_iter()
-            .map(|(key, body)| {
-                let (_, mp) = sparse_row_to_doc(
-                    &key,
-                    &body,
-                    SparseBodyFormatRef::VectorSidecar,
-                    identity_column,
-                )?;
-                Ok((key, mp))
-            })
-            .collect::<crate::Result<_>>()?;
-        if let Some(field) = self.vector_primary_field(database_id, tid, collection) {
-            self.attach_primary_vectors(database_id, tid, collection, &field, &mut rows, at)?;
-        }
-        Ok(rows)
-    }
 }
+
+/// The bytes a kept row's id adds to the budget. A `StorageKey` renders to
+/// exactly 8 hex characters downstream.
+pub(super) const KEY_BYTES: usize = 8;
 
 /// How the fetch stage reads one stored body.
 #[derive(Clone, Copy)]
-enum StoredBody<'s> {
+pub(super) enum StoredBody<'s> {
     /// A vector-primary `zerompk` TAGGED metadata sidecar.
     VectorSidecar,
     /// A document body: a Binary Tuple under the strict schema when one is
@@ -395,7 +331,7 @@ impl StoredBody<'_> {
     /// rendered to one before evaluation: a predicate on the stored tagged
     /// bytes matches nothing, which reads as "no rows" rather than as an
     /// error.
-    fn matches(
+    pub(super) fn matches(
         self,
         filters: &[ScanFilter],
         key: &StorageKey,
@@ -495,6 +431,7 @@ mod tests {
                 filter_predicates: filters,
                 strict_schema: None,
                 full_fetch: false,
+                prefilter: None,
             },
         )
         .expect("fetch")

@@ -2,7 +2,6 @@
 
 //! Document collection scan handler.
 
-use nodedb_types::StorageKey;
 use tracing::{debug, warn};
 
 use super::projection::apply_projection_msgpack;
@@ -12,9 +11,8 @@ use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::document::sort;
 use crate::data::executor::handlers::provider_scan_compute::apply_windows_and_computed;
-use crate::data::executor::handlers::transaction::overlay::SidecarRowShape;
 use crate::data::executor::row_shape::sparse_row_to_native_doc;
-use crate::data::executor::sparse_body_format::{SparseBodyFormat, SparseBodyFormatRef};
+use crate::data::executor::sparse_body_format::SparseBodyFormatRef;
 use crate::data::executor::task::ExecutionTask;
 
 /// Parameters for [`CoreLoop::execute_document_scan`].
@@ -102,8 +100,6 @@ impl CoreLoop {
                 }
             };
 
-        let scan_budget_bytes = self.query_tuning.max_scan_result_bytes;
-
         let filter_predicates: Vec<ScanFilter> = if filters.is_empty() {
             Vec::new()
         } else {
@@ -158,10 +154,12 @@ impl CoreLoop {
                 offset,
                 filter_predicates: &filter_predicates,
                 strict_schema: strict_schema.as_ref(),
-                // A sort reorders the rows and DISTINCT removes some, so the
-                // first `limit` rows the store returns are not the first
-                // `limit` rows of the answer — the fetch cannot stop there.
-                full_fetch: !sort_keys.is_empty() || distinct,
+                // A sort reorders the rows, DISTINCT removes some, and a
+                // window function reads its whole partition. The first
+                // `limit` rows the store returns are then not the first
+                // `limit` rows of the answer, so the fetch cannot stop there.
+                full_fetch: !sort_keys.is_empty() || distinct || !window_specs.is_empty(),
+                prefilter,
             },
         );
 
@@ -174,7 +172,10 @@ impl CoreLoop {
                 if fetched.deadline_expired {
                     return self.response_error(task, ErrorCode::DeadlineExceeded);
                 }
-                let mut filtered = fetched.rows;
+                // The fetch has already folded this transaction's staged
+                // writes in, applied the prefilter and the filters, and
+                // bounded the rows by `limit + offset` or by the memory budget.
+                let filtered = fetched.rows;
                 let effective_schema = fetched.effective_schema;
                 // The encoding the rows arrive in from the fetch stage. It is
                 // NOT the collection's stored encoding: the fetch stage has
@@ -188,115 +189,6 @@ impl CoreLoop {
 
                 if let Some(ref m) = self.metrics {
                     m.record_document_read();
-                }
-
-                // Read-your-own-writes for scans: fold this transaction's
-                // staging overlay onto the base result before any budget /
-                // sort / projection / limit stage, so staged inserts count
-                // against the budget and flow through sort+limit unchanged.
-                // A current read and a transaction snapshot read merge staged
-                // writes. A historical (`AS OF` / all-versions) read never
-                // sees them.
-                if mode.merges_txn_overlay()
-                    && let Some(txn_id) = task.request.txn_id
-                {
-                    let coll_key = (
-                        task.request.database_id,
-                        crate::types::TenantId::new(tid),
-                        collection.to_string(),
-                    );
-                    // `merge_overlay_into_scan` takes an infallible predicate,
-                    // so a division/modulo-by-zero is held and returned once
-                    // the merge ends.
-                    let held =
-                        crate::data::executor::core_loop::filter_match::HeldEvalError::default();
-                    let matches = |row_key: &StorageKey, value: &[u8]| -> bool {
-                        if filter_predicates.is_empty() {
-                            return true;
-                        }
-                        held.check(|| {
-                            crate::data::executor::core_loop::filter_match::matches_with_resolved_schema(
-                                effective_schema.as_ref(),
-                                &filter_predicates,
-                                row_key,
-                                value,
-                                &identity_column,
-                                &crs,
-                            )
-                        })
-                    };
-                    // A vector-primary row stages its vector with its sidecar;
-                    // its merge renders the sidecar the way the fetch stage
-                    // rendered every base row.
-                    let vector_primary = matches!(
-                        self.sparse_body_format(
-                            task.request.database_id,
-                            crate::types::TenantId::new(tid),
-                            collection,
-                        ),
-                        SparseBodyFormat::VectorSidecar
-                    );
-                    if vector_primary {
-                        if let Err(e) = self.merge_vector_primary_overlay_into_scan(
-                            txn_id,
-                            &coll_key,
-                            SidecarRowShape::Normalized,
-                            &mut filtered,
-                            &matches,
-                        ) {
-                            return self.response_error(task, e);
-                        }
-                    } else if mode.is_current() {
-                        if let Err(e) =
-                            self.merge_overlay_into_scan(txn_id, &coll_key, &mut filtered, &matches)
-                        {
-                            return self.response_error(task, e);
-                        }
-                    } else {
-                        // A snapshot fetch normalizes its bodies to MessagePack
-                        // and reports no schema, so the staged bodies merge in
-                        // the same shape.
-                        if let Err(e) = self.merge_overlay_into_snapshot_scan(
-                            txn_id,
-                            &coll_key,
-                            strict_schema.as_ref(),
-                            mode.valid_at_ms(),
-                            &mut filtered,
-                            &matches,
-                        ) {
-                            return self.response_error(task, e);
-                        }
-                    }
-                    if let Err(e) = held.finish::<_, ErrorCode>(()) {
-                        return self.response_error(task, e);
-                    }
-                }
-
-                // Bound an unbounded fetch by the memory budget. If the
-                // materialized result exceeds `max_scan_result_bytes`, surface
-                // a deterministic error instead of silently dropping rows. A
-                // scan with a `LIMIT n` the fetch could stop at is already
-                // row-bounded; one whose rows are reordered or deduplicated
-                // downstream had to gather the whole collection and is bounded
-                // here instead.
-                if limit == usize::MAX || !sort_keys.is_empty() || distinct {
-                    // Rendering to text happens downstream (once, per
-                    // `sparse_row_to_doc`); a `StorageKey` always renders to
-                    // exactly 8 hex characters, so the id contribution to the
-                    // budget is that fixed width rather than a render.
-                    let total_bytes = filtered.iter().fold(0usize, |acc, (_, value)| {
-                        acc.saturating_add(value.len()).saturating_add(8)
-                    });
-                    if crate::data::executor::handlers::scan_budget::budget_exceeded(
-                        total_bytes,
-                        scan_budget_bytes,
-                    ) {
-                        return self.response_error(task, ErrorCode::ResourcesExhausted);
-                    }
-                }
-
-                if let Some(pf) = prefilter {
-                    filtered.retain(|(key, _)| pf.contains(key.surrogate()));
                 }
 
                 // Decode source rows under their resolved storage format.

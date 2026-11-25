@@ -96,7 +96,7 @@ pub fn read_parquet_filtered(
     // below then turned THAT into a generic `crate::Error::ColdStorage`
     // (`XX000`), losing the typed error entirely. `Arc<Mutex<..>>` rather
     // than the plain `Cell<Option<EvalError>>` side-channel used elsewhere
-    // in this diff (e.g. `document/read/scan.rs`'s `merge_overlay_into_scan`
+    // in this diff (e.g. `bulk_dml/txn_match.rs`'s `txn_matching_rows`
     // predicate) because `ArrowPredicateFn::new` requires its closure be
     // `Send + 'static` (`parquet::arrow::arrow_reader::filter::
     // ArrowPredicateFn`), and `Cell` is neither `Send` nor `Sync`.

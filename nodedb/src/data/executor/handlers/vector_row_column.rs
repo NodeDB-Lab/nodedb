@@ -162,26 +162,6 @@ impl CoreLoop {
             .or_else(|| coll.vector_for_surrogate_at(surrogate, system_from.saturating_sub(1)))?;
         Some((field, vector))
     }
-
-    /// Add each normalized sidecar row's vector under `field`: the vector of
-    /// the row version visible at system-time ordinal `at`, the committed
-    /// current one when `at` is `None`.
-    pub(in crate::data::executor) fn attach_primary_vectors(
-        &self,
-        database_id: u64,
-        tid: u64,
-        collection: &str,
-        field: &str,
-        rows: &mut [(StorageKey, Vec<u8>)],
-        at: Option<i64>,
-    ) -> crate::Result<()> {
-        for (key, row) in rows.iter_mut() {
-            let vector =
-                self.primary_vector_at(database_id, tid, collection, field, key.surrogate(), at)?;
-            *row = with_vector_column(row, field, &vector)?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

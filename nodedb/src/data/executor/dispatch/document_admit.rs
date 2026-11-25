@@ -138,7 +138,10 @@ mod tests {
             panic!("a pinned scan reads a temporal slice");
         };
         assert_eq!(system_as_of, Some(42_000_000_007));
-        assert!(doc_scan_mode(&SystemTimeScope::Current, None).is_current());
+        assert!(matches!(
+            doc_scan_mode(&SystemTimeScope::Current, None),
+            DocScanMode::Current
+        ));
     }
 
     /// A transaction snapshot scan reads at its ordinal and merges the

@@ -68,6 +68,7 @@ fn full_scan_source_keeps_native_fields_through_sorting() {
                 filter_predicates: &[],
                 strict_schema: None,
                 full_fetch: true,
+                prefilter: None,
             },
         )
         .expect("full source scan");
@@ -202,6 +203,7 @@ fn historical_strict_sources_keep_native_fields_through_audit_and_sort() {
                     filter_predicates: &[],
                     strict_schema: Some(&schema),
                     full_fetch: true,
+                    prefilter: None,
                 },
             )
             .expect("historical source scan");

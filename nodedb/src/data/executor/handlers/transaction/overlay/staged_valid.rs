@@ -103,24 +103,6 @@ impl TxnOverlay {
         ))
     }
 
-    /// The surrogates of `coll_key` whose staged put excludes `at_ms`.
-    pub fn staged_puts_excluding(
-        &self,
-        coll_key: &CollKey,
-        at_ms: i64,
-    ) -> crate::Result<std::collections::HashSet<u32>> {
-        let mut excluded = std::collections::HashSet::new();
-        for item in self.iter_for_collection(coll_key) {
-            let (surrogate, staged) = item?;
-            if matches!(staged.as_ref(), Staged::Put(_))
-                && self.staged_put_excludes(coll_key, surrogate, at_ms)?
-            {
-                excluded.insert(surrogate);
-            }
-        }
-        Ok(excluded)
-    }
-
     /// The validity of a row the overlay stages nothing for: hidden when the
     /// transaction truncated its collection.
     fn unstaged_validity(&self, coll_key: &CollKey) -> StagedValidity {

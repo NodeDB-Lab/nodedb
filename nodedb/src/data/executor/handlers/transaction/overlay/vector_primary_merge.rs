@@ -48,7 +48,7 @@ pub(in crate::data::executor) enum SidecarRowShape {
 /// `identity_column` is the column a normalized row's identity renders under.
 /// A normalized row carries the staged vector under `vector_field`, as a
 /// committed row carries its node's vector.
-fn staged_vector_scan_body(
+pub(in crate::data::executor) fn staged_vector_scan_body(
     shape: SidecarRowShape,
     key: &StorageKey,
     body: &[u8],

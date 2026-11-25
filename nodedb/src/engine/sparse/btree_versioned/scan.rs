@@ -53,6 +53,34 @@ impl SparseEngine {
         predicate: &dyn Fn(&StorageKey, &[u8]) -> bool,
         stop: &dyn Fn() -> bool,
     ) -> crate::Result<Vec<(StorageKey, Vec<u8>)>> {
+        let mut out = Vec::new();
+        self.versioned_visit_as_of(params, after, stop, |doc_id, body| {
+            // The caller's scan filters run here, so `limit` counts
+            // matching rows.
+            if !predicate(doc_id, body) {
+                return Ok(false);
+            }
+            out.push((*doc_id, body.to_vec()));
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Visit the version of each doc visible at the cut of `params`, in
+    /// doc-id order, over the doc ids after `after` only. A version whose
+    /// valid interval excludes `params.valid_at_ms` is never visited.
+    ///
+    /// `visit(doc_id, body)` answers whether it keeps the row. A refused row
+    /// does not count toward `params.limit`, so the walk ends after
+    /// `params.limit` kept rows. An `Err` from `visit` ends the walk and
+    /// comes back unchanged. `stop` is consulted once per scanned version.
+    pub fn versioned_visit_as_of(
+        &self,
+        params: VersionedScanParams<'_>,
+        after: Option<&StorageKey>,
+        stop: &dyn Fn() -> bool,
+        mut visit: impl FnMut(&StorageKey, &[u8]) -> crate::Result<bool>,
+    ) -> crate::Result<()> {
         let VersionedScanParams {
             database_id,
             tenant,
@@ -73,10 +101,10 @@ impl SparseEngine {
         let t = txn
             .open_table(DOCUMENTS_VERSIONED)
             .map_err(|e| redb_err("open table", e))?;
-        let mut out = Vec::new();
         if limit == 0 {
-            return Ok(out);
+            return Ok(());
         }
+        let mut kept = 0usize;
         for_each_visible(
             &t,
             ScanRange {
@@ -94,20 +122,17 @@ impl SparseEngine {
                 {
                     return Ok(ControlFlow::Continue(()));
                 }
-                // The caller's scan filters run here, so `limit` counts
-                // matching rows.
-                if !predicate(&row.doc_id, value.body) {
+                if !visit(&row.doc_id, value.body)? {
                     return Ok(ControlFlow::Continue(()));
                 }
-                out.push((row.doc_id, value.body.to_vec()));
-                Ok(if out.len() >= limit {
+                kept += 1;
+                Ok(if kept >= limit {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
                 })
             },
-        )?;
-        Ok(out)
+        )
     }
 
     /// Audit-log scan: every system-time version of every doc in the
