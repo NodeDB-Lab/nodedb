@@ -7,8 +7,9 @@
 mod core;
 mod join;
 mod join_cost;
-mod kv;
 mod recursive;
+mod row_tail;
+mod scan_leaf;
 mod search;
 mod search_scope;
 mod spatial;

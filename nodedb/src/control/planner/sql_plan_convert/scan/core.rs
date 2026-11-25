@@ -18,6 +18,8 @@ use super::super::scan_params::ScanParams;
 use super::super::value::{
     sql_value_to_bytes, sql_value_to_index_text, sql_value_to_nodedb_value, sql_value_to_string,
 };
+use super::row_tail::{ScanTail, scan_task};
+use super::scan_leaf::{columnar_leaf, kv_leaf, timeseries_leaf};
 use crate::control::planner::sql_plan_convert::valid_time_point;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
@@ -82,86 +84,57 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
 
     let collection_key = nodedb_types::CollectionKey::from_bare(database_id, collection);
     let qualified_collection = nodedb_types::QualifiedCollection::new(database_id, collection);
-    let filter_bytes = serialize_filters(filters)?;
-    let proj_names = extract_projection_names(projection, window_functions);
-    let sort = convert_sort_keys(sort_keys);
     let vshard = collection_key.vshard();
+    let system_time = temporal.system_time;
+    // A KV, columnar, timeseries or spatial leaf holds no OFFSET, DISTINCT
+    // or window function. `scan_task` moves those to a tail.
+    let tail = ScanTail {
+        vshard,
+        tenant_id,
+        database_id,
+        projection: extract_projection_names(projection, window_functions),
+        tail_projection: super::super::set_ops::lower_subquery_projection(
+            projection,
+            window_functions,
+        )?,
+        computed_columns: computed_bytes,
+        window_functions: window_bytes,
+        sort_keys: convert_sort_keys(sort_keys),
+        limit: *limit,
+        offset: *offset,
+        distinct: *distinct,
+    };
 
     let physical = match engine {
         EngineType::Timeseries => {
-            // The time range is derived in the Data Plane, from the query's
-            // bounds on the collection's declared TIME_KEY column. Only the
-            // core holding the collection knows which column that is.
-            // `_ts_system` predicates compare in stored ordinals.
-            PhysicalPlan::Timeseries(TimeseriesOp::Scan {
-                collection: qualified_collection.clone(),
-                time_range: UNBOUNDED_TIME_RANGE,
-                sort_keys: sort.clone(),
-                projection: proj_names,
-                limit: limit.unwrap_or(usize::MAX),
-                filters: serialize_timeseries_filters(filters)?,
-                bucket_interval_ms: 0,
-                group_by: Vec::new(),
-                aggregates: Vec::new(),
-                gap_fill: String::new(),
-                computed_columns: computed_bytes,
-                rls_filters: Vec::new(),
-                system_time: temporal.system_time,
-                valid_at_ms: valid_time_point(temporal.valid_time, "timeseries")?,
-                having: Vec::new(),
-                tiering: None,
-                output_columns: Vec::new(),
-            })
+            let filters = serialize_timeseries_filters(filters)?;
+            let valid_at_ms = valid_time_point(temporal.valid_time, "timeseries")?;
+            return Ok(vec![scan_task(tail, |cut| {
+                timeseries_leaf(qualified_collection, filters, system_time, valid_at_ms, cut)
+            })]);
         }
-        EngineType::Columnar => PhysicalPlan::Columnar(ColumnarOp::Scan {
-            collection: qualified_collection.clone(),
-            projection: proj_names,
-            limit: limit.unwrap_or(usize::MAX),
-            filters: filter_bytes,
-            rls_filters: Vec::new(),
-            sort_keys: sort.clone(),
-            system_time: temporal.system_time,
-            valid_at_ms: valid_time_point(temporal.valid_time, "columnar")?,
-            prefilter: None,
-            computed_columns: computed_bytes.clone(),
-        }),
-        // A spatial collection stores its rows in the columnar engine, so its
-        // scan is the columnar scan: no LIMIT reads every row under the byte
-        // budget. The columnar rows keep system-time versions, so the scan
-        // reads at the statement's system time.
-        EngineType::Spatial => PhysicalPlan::Columnar(ColumnarOp::Scan {
-            collection: qualified_collection.clone(),
-            projection: proj_names,
-            limit: limit.unwrap_or(usize::MAX),
-            filters: filter_bytes,
-            rls_filters: Vec::new(),
-            sort_keys: sort.clone(),
-            system_time: temporal.system_time,
-            valid_at_ms: valid_time_point(temporal.valid_time, "spatial")?,
-            prefilter: None,
-            computed_columns: computed_bytes.clone(),
-        }),
+        EngineType::Columnar => {
+            let filters = serialize_filters(filters)?;
+            let valid_at_ms = valid_time_point(temporal.valid_time, "columnar")?;
+            return Ok(vec![scan_task(tail, |cut| {
+                columnar_leaf(qualified_collection, filters, system_time, valid_at_ms, cut)
+            })]);
+        }
+        EngineType::Spatial => {
+            let filters = serialize_filters(filters)?;
+            let valid_at_ms = valid_time_point(temporal.valid_time, "spatial")?;
+            return Ok(vec![scan_task(tail, |cut| {
+                columnar_leaf(qualified_collection, filters, system_time, valid_at_ms, cut)
+            })]);
+        }
         EngineType::KeyValue => {
-            return Ok(vec![super::kv::kv_scan_task(super::kv::KvScanArgs {
-                collection: qualified_collection,
-                vshard,
-                tenant_id,
-                database_id,
-                filters: filter_bytes,
-                tail_projection: super::super::set_ops::lower_subquery_projection(
-                    projection,
-                    window_functions,
-                )?,
-                computed_columns: computed_bytes,
-                window_functions: window_bytes,
-                sort_keys: sort,
-                limit: *limit,
-                offset: *offset,
-                distinct: *distinct,
-                system_time: temporal.system_time,
+            let filters = serialize_filters(filters)?;
+            return Ok(vec![scan_task(tail, |cut| {
+                kv_leaf(qualified_collection, filters, system_time, cut)
             })]);
         }
         EngineType::DocumentSchemaless | EngineType::DocumentStrict => {
+            // The document scan holds the whole tail itself.
             PhysicalPlan::Document(DocumentOp::Scan {
                 collection: qualified_collection,
                 // A no-LIMIT document scan is unbounded by row count; the Data
@@ -169,15 +142,15 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
                 // and surfaces a deterministic error rather than silently
                 // truncating. Every other engine's scan takes the same
                 // budget-bounded `usize::MAX` path.
-                limit: limit.unwrap_or(usize::MAX),
-                offset: *offset,
-                sort_keys: sort,
-                filters: filter_bytes,
-                distinct: *distinct,
-                projection: proj_names,
-                computed_columns: computed_bytes,
-                window_functions: window_bytes,
-                system_time: temporal.system_time,
+                limit: tail.limit.unwrap_or(usize::MAX),
+                offset: tail.offset,
+                sort_keys: tail.sort_keys,
+                filters: serialize_filters(filters)?,
+                distinct: tail.distinct,
+                projection: tail.projection,
+                computed_columns: tail.computed_columns,
+                window_functions: tail.window_functions,
+                system_time,
                 valid_at_ms: valid_time_point(temporal.valid_time, "document")?,
                 prefilter: None,
             })

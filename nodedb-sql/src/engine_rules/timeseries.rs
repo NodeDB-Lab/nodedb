@@ -43,6 +43,42 @@ impl EngineRules for TimeseriesRules {
 
     fn plan_scan(&self, p: ScanParams) -> Result<SqlPlan> {
         p.temporal.require_bitemporal(&p.collection, p.bitemporal)?;
+        // A timeseries scan has no slot for an OFFSET, DISTINCT or window
+        // function. A scan with one reads every row that passes its filters.
+        // A `Subquery` tail evaluates the windows and DISTINCT over those
+        // rows. `apply_order_by` and `apply_limit` place the sort, OFFSET
+        // and LIMIT on that tail or on a tail around it.
+        if p.offset != 0 || p.distinct || !p.window_functions.is_empty() {
+            let leaf = SqlPlan::TimeseriesScan(TimeseriesScanPlan {
+                collection: p.collection,
+                time_range: default_time_range(),
+                bucket_interval_ms: 0,
+                group_by: Vec::new(),
+                aggregates: Vec::new(),
+                filters: p.filters,
+                having: Vec::new(),
+                // The tail reads columns the SELECT list does not name:
+                // window partition and order keys, and sort keys.
+                projection: Vec::new(),
+                gap_fill: String::new(),
+                limit: usize::MAX,
+                sort_keys: Vec::new(),
+                tiered: p.has_auto_tier,
+                temporal: p.temporal,
+                output: Vec::new(),
+                group_keys: Vec::new(),
+            });
+            return Ok(SqlPlan::Subquery {
+                input: Box::new(leaf),
+                filters: Vec::new(),
+                projection: p.projection,
+                window_functions: p.window_functions,
+                sort_keys: Vec::new(),
+                offset: 0,
+                distinct: p.distinct,
+                limit: None,
+            });
+        }
         // Timeseries scans use TimeseriesScan for time-range-aware execution.
         let time_range = default_time_range();
         Ok(SqlPlan::TimeseriesScan(TimeseriesScanPlan {
@@ -209,6 +245,10 @@ mod tests {
     use super::*;
 
     fn scan(limit: Option<usize>) -> SqlPlan {
+        scan_with(limit, 0, false)
+    }
+
+    fn scan_with(limit: Option<usize>, offset: usize, distinct: bool) -> SqlPlan {
         TimeseriesRules
             .plan_scan(ScanParams {
                 collection: "metrics".into(),
@@ -217,8 +257,8 @@ mod tests {
                 projection: Vec::new(),
                 sort_keys: Vec::new(),
                 limit,
-                offset: 0,
-                distinct: false,
+                offset,
+                distinct,
                 window_functions: Vec::new(),
                 indexes: Vec::new(),
                 temporal: crate::temporal::TemporalScope::default(),
@@ -239,5 +279,30 @@ mod tests {
             panic!("expected a timeseries scan");
         };
         assert_eq!(plan.limit, 5);
+    }
+
+    /// An OFFSET or DISTINCT reads every row under a tail. A leaf cut
+    /// before the skip or the dedup returns the wrong rows.
+    #[test]
+    fn offset_and_distinct_read_every_row_under_a_tail() {
+        for (offset, distinct) in [(2, false), (0, true)] {
+            let SqlPlan::Subquery {
+                input,
+                distinct: tail_distinct,
+                limit,
+                offset: tail_offset,
+                ..
+            } = scan_with(Some(3), offset, distinct)
+            else {
+                panic!("expected a subquery tail");
+            };
+            assert_eq!(tail_distinct, distinct);
+            assert_eq!((limit, tail_offset), (None, 0));
+            let SqlPlan::TimeseriesScan(leaf) = *input else {
+                panic!("expected a timeseries scan body");
+            };
+            assert_eq!(leaf.limit, usize::MAX);
+            assert!(leaf.sort_keys.is_empty());
+        }
     }
 }
