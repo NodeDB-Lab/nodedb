@@ -45,6 +45,19 @@ impl TestServer {
         Self::connect_and_build(spawned, dir, AuthMode::Trust).await
     }
 
+    /// [`Self::start_multicores`] with `[tuning.query] max_scan_result_bytes`
+    /// lowered to `bytes`.
+    pub async fn start_multicores_with_max_scan_result_bytes(cores: usize, bytes: usize) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spawned = process::spawn(
+            dir.path(),
+            AuthMode::Trust,
+            TuningOverrides::max_scan_result_bytes(bytes),
+            cores,
+        );
+        Self::connect_and_build(spawned, dir, AuthMode::Trust).await
+    }
+
     /// A server with no `RETURNING` response limit: every limit is the
     /// largest value a config file holds.
     pub async fn start_with_unlimited_returning() -> Self {

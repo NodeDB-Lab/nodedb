@@ -70,6 +70,9 @@ pub(super) struct TuningOverrides {
     /// Overrides `[tuning.query] max_txn_overlay_bytes` so a test can pass
     /// the transaction staging budget with a few small rows.
     pub(super) max_txn_overlay_bytes: Option<usize>,
+    /// Overrides `[tuning.query] max_scan_result_bytes` so a test can pass
+    /// the per-core scan memory budget with a few hundred rows.
+    pub(super) max_scan_result_bytes: Option<usize>,
     /// Runs the version cleanup pass every 200 ms with a short history
     /// window: `txn_snapshot_max_age_secs = 2` and 5 s statement deadlines,
     /// so a superseded version leaves about 12 s after its successor.
@@ -170,6 +173,14 @@ impl TuningOverrides {
         }
     }
 
+    /// Boot with a lowered scan memory budget.
+    pub(super) fn max_scan_result_bytes(bytes: usize) -> Self {
+        Self {
+            max_scan_result_bytes: Some(bytes),
+            ..Self::default()
+        }
+    }
+
     /// Boot with a lowered vector seal threshold.
     pub(super) fn vector_seal_threshold(vectors: usize) -> Self {
         Self {
@@ -217,23 +228,32 @@ pub(super) fn write_config(dir: &Path, auth_mode: AuthMode, tuning: TuningOverri
              \n[tuning.version_cleanup]\ninterval_ms = 200\n",
         );
     }
-    if let Some(threshold) = tuning.columnar_flush_threshold {
-        toml.push_str(&format!(
-            "\n[tuning.query]\ncolumnar_flush_threshold = {threshold}\n"
-        ));
+    // TOML refuses a table header written twice, so every `[tuning.query]`
+    // key goes under one header.
+    let query_keys: Vec<String> = [
+        tuning
+            .columnar_flush_threshold
+            .map(|threshold| format!("columnar_flush_threshold = {threshold}")),
+        tuning
+            .max_txn_overlay_bytes
+            .map(|bytes| format!("max_txn_overlay_bytes = {bytes}")),
+        tuning
+            .stream_chunk_size
+            .map(|rows| format!("stream_chunk_size = {rows}")),
+        tuning
+            .max_scan_result_bytes
+            .map(|bytes| format!("max_scan_result_bytes = {bytes}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !query_keys.is_empty() {
+        toml.push_str(&format!("\n[tuning.query]\n{}\n", query_keys.join("\n")));
     }
     if let Some(min_mutations) = tuning.auto_analyze_min_mutations {
         toml.push_str(&format!(
             "\n[tuning.maintenance]\nauto_analyze_min_mutations = {min_mutations}\n"
         ));
-    }
-    if let Some(bytes) = tuning.max_txn_overlay_bytes {
-        toml.push_str(&format!(
-            "\n[tuning.query]\nmax_txn_overlay_bytes = {bytes}\n"
-        ));
-    }
-    if let Some(rows) = tuning.stream_chunk_size {
-        toml.push_str(&format!("\n[tuning.query]\nstream_chunk_size = {rows}\n"));
     }
     // Partitions do not merge under this override: a test that flushes every
     // ingest reads the partition layout of its flushes, not of a merge the

@@ -90,38 +90,34 @@ impl KvHashTable {
         (results, next_cursor)
     }
 
-    /// Streaming variant of [`scan_with_surrogate`]: invokes `f(key, value,
-    /// surrogate)` for each visited row instead of collecting into a `Vec`.
+    /// Visit the rows [`scan_with_surrogate`] reads, one at a time, with no
+    /// result `Vec`.
     ///
-    /// Walks the SAME unified slot range (primary table first, then rehash
-    /// source) in the SAME order, applies the SAME expiry + pattern filtering,
-    /// and respects the SAME `count` cutoff as `scan_with_surrogate`. The rows
-    /// passed to `f` (and their order) are therefore identical to the rows the
-    /// `Vec` variant would have produced for the same arguments.
+    /// The walk covers the same slots in the same order, with the same expiry
+    /// and pattern checks. `f(key, value, surrogate)` answers whether it keeps
+    /// the row. The walk stops once `f` keeps `count` rows, so a row `f`
+    /// refuses never counts toward `count`.
     ///
-    /// Returns the next cursor index (`0` when the scan is complete), exactly
-    /// like `scan_with_surrogate`. If `f` returns `Err`, iteration stops
-    /// immediately and the error is propagated — rows are never silently
-    /// dropped, and the callback error is never swallowed into `Ok`.
+    /// Returns the next cursor index, `0` when the walk reached the last slot.
+    /// An `Err` from `f` stops the walk and comes back unchanged.
     ///
     /// [`scan_with_surrogate`]: KvHashTable::scan_with_surrogate
-    // consumed (via `KvEngine::scan_for_each`) by `scan_collection_for_each`
-    pub fn scan_with_surrogate_for_each<F>(
+    pub fn visit_with_surrogate<E, F>(
         &self,
         cursor_idx: usize,
         count: usize,
         now_ms: u64,
         match_pattern: Option<&str>,
         mut f: F,
-    ) -> crate::Result<usize>
+    ) -> Result<usize, E>
     where
-        F: FnMut(&[u8], &[u8], Surrogate) -> crate::Result<()>,
+        F: FnMut(&[u8], &[u8], Surrogate) -> Result<bool, E>,
     {
         let total_slots = self.capacity() + self.rehash_source_len();
 
-        let mut emitted = 0usize;
+        let mut kept = 0usize;
         let mut idx = cursor_idx;
-        while emitted < count && idx < total_slots {
+        while kept < count && idx < total_slots {
             let entry = self.slot_at(idx);
 
             if let Some(e) = entry
@@ -129,8 +125,9 @@ impl KvHashTable {
                 && matches_pattern(&e.key, match_pattern)
             {
                 let value = self.read_value(e);
-                f(e.key.as_slice(), value, e.surrogate)?;
-                emitted += 1;
+                if f(e.key.as_slice(), value, e.surrogate)? {
+                    kept += 1;
+                }
             }
             idx += 1;
         }

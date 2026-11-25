@@ -21,6 +21,7 @@ pub(in crate::data::executor) mod predicate;
 pub(in crate::data::executor) mod resolve;
 pub(in crate::data::executor) mod rls;
 mod scan;
+mod scan_read;
 pub(in crate::data::executor) mod scan_versioned;
 pub(in crate::data::executor) mod sorted;
 mod sorted_at;

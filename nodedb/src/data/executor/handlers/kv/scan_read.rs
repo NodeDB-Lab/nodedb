@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: BUSL-1.1
+
+//! The row read of a KV scan. Each base row is overlay-merged, shaped and
+//! filtered while the engine reads it, and the read stops at `keep` kept rows.
+//!
+//! The memory budget bounds the bytes of the kept rows, not of the rows read.
+//! It applies only to a read with no row bound, `keep == usize::MAX`. A read
+//! with a row bound holds at most `keep` rows.
+//!
+//! An early stop stays correct with a transaction overlay. Each base row is
+//! resolved against the overlay before the filter sees it, so a staged delete
+//! or a staged put that fails the filter never counts toward `keep`. A read
+//! that stops early already holds `keep` rows of the answer, so it skips the
+//! staged additions. A read that does not stop early visited every base row,
+//! so its seen set is complete, and it runs the additions as the whole-result
+//! merge does.
+
+use nodedb_crs::CrsContext;
+use nodedb_types::SystemTimeScope;
+
+use super::scan::eq_index_probe;
+use super::scan_versioned::with_ts_system;
+use crate::bridge::envelope::ErrorCode;
+use crate::bridge::scan_filter::ScanFilter;
+use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::scan_budget;
+use crate::data::executor::handlers::transaction::overlay::KvBaseRow;
+use crate::data::executor::row_shape::kv_row_to_doc;
+use crate::engine::kv::scan::matches_pattern_pub;
+use crate::engine::kv::{KvScanParams, KvVersionedScan};
+use crate::types::{DatabaseId, TenantId, TxnId};
+
+/// Inputs of [`CoreLoop::kv_scan_read`].
+pub(super) struct KvScanRead<'a> {
+    pub did: u64,
+    pub tid: u64,
+    pub collection: &'a str,
+    pub cursor: &'a [u8],
+    /// The number of kept rows the read stops at. `usize::MAX` keeps every
+    /// matching row.
+    pub keep: usize,
+    pub now_ms: u64,
+    pub match_pattern: Option<&'a str>,
+    pub filters: &'a [ScanFilter],
+    pub surrogate_ceiling: Option<u32>,
+    pub system_time: SystemTimeScope,
+    /// The transaction whose staged writes the read folds in.
+    pub overlay_txn: Option<TxnId>,
+    /// Keep each kept row's key text too, for a sync envelope answer.
+    pub keep_keys: bool,
+    /// `QueryTuning::max_scan_result_bytes`. `0` disables the bound.
+    pub budget_bytes: usize,
+}
+
+/// The rows a KV scan read keeps, in read order.
+pub(super) struct KeptRows {
+    /// Each kept row as a MessagePack document.
+    pub rows: Vec<Vec<u8>>,
+    /// Each kept row's key text, in step with `rows`. Empty unless the read
+    /// asked for keys.
+    pub keys: Vec<String>,
+}
+
+/// The filter and the bound every row offered to the read passes through.
+struct RowSink<'a> {
+    filters: &'a [ScanFilter],
+    crs: &'a CrsContext<'static>,
+    keep: usize,
+    /// The kept-byte bound. `0` means none.
+    budget_bytes: usize,
+    kept_bytes: usize,
+    keep_keys: bool,
+    out: KeptRows,
+}
+
+impl RowSink<'_> {
+    /// Shape `(key, value)`, stamp `sys_from` when given, and keep the row
+    /// when it passes every filter. Returns whether the row is kept.
+    fn offer(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        sys_from: Option<i64>,
+    ) -> Result<bool, ErrorCode> {
+        let (key_str, mut doc) = kv_row_to_doc(key, value)?;
+        // An all-versions row carries the millisecond of the write that set
+        // it, and a filter can name that column.
+        if let Some(sys_from) = sys_from {
+            doc = with_ts_system(&doc, sys_from)?;
+        }
+        if !self.filters.is_empty() && !ScanFilter::all_match_binary(self.filters, &doc, self.crs)?
+        {
+            return Ok(false);
+        }
+        self.kept_bytes = self
+            .kept_bytes
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        if scan_budget::budget_exceeded(self.kept_bytes, self.budget_bytes) {
+            return Err(ErrorCode::ResourcesExhausted);
+        }
+        if self.keep_keys {
+            self.out.keys.push(key_str);
+        }
+        self.out.rows.push(doc);
+        Ok(true)
+    }
+
+    fn full(&self) -> bool {
+        self.out.rows.len() >= self.keep
+    }
+}
+
+impl CoreLoop {
+    /// Read the rows of a KV scan: base rows at `read.system_time`, merged
+    /// with the staged writes of `read.overlay_txn`, filtered by
+    /// `read.filters`, up to `read.keep` kept rows.
+    ///
+    /// A kept-row total over the budget on a read with no row bound is
+    /// `ResourcesExhausted`, raised the moment the total passes it.
+    pub(super) fn kv_scan_read(&self, read: KvScanRead<'_>) -> Result<KeptRows, ErrorCode> {
+        let KvScanRead {
+            did,
+            tid,
+            collection,
+            cursor,
+            keep,
+            now_ms,
+            match_pattern,
+            filters,
+            surrogate_ceiling,
+            system_time,
+            overlay_txn,
+            keep_keys,
+            budget_bytes,
+        } = read;
+        let crs = self.crs_context();
+        let mut sink = RowSink {
+            filters,
+            crs: &crs,
+            keep,
+            budget_bytes: if keep == usize::MAX { budget_bytes } else { 0 },
+            kept_bytes: 0,
+            keep_keys,
+            out: KeptRows {
+                rows: Vec::new(),
+                keys: Vec::new(),
+            },
+        };
+        let coll_key = (
+            DatabaseId::new(did),
+            TenantId::new(tid),
+            collection.to_string(),
+        );
+        let mut view = overlay_txn.and_then(|txn_id| self.kv_overlay_view(txn_id, &coll_key));
+
+        // One base row: what the transaction sees in its place, then the sink.
+        let mut offer_base =
+            |key: &[u8], value: &[u8], sys_from: Option<i64>| -> Result<bool, ErrorCode> {
+                let Some(view) = view.as_mut() else {
+                    return sink.offer(key, value, sys_from);
+                };
+                match view.resolve_base(key)? {
+                    KvBaseRow::Hidden => Ok(false),
+                    KvBaseRow::Base => sink.offer(key, value, sys_from),
+                    KvBaseRow::Staged(staged) => sink.offer(key, &staged, sys_from),
+                }
+            };
+
+        // A `Current` scan reads the live rows, with index pushdown for one
+        // equality conjunct. A past cut or an all-versions scan reads the
+        // versions there. The sink checks every predicate on every row.
+        if system_time.is_temporal() {
+            let all_versions = system_time.is_all_versions();
+            self.kv_engine.scan_at_visit(
+                KvVersionedScan {
+                    database_id: did,
+                    tenant_id: tid,
+                    collection,
+                    cursor,
+                    count: keep,
+                    now_ms,
+                    match_pattern,
+                    surrogate_ceiling,
+                    system_time,
+                },
+                |row| offer_base(row.key, row.value, all_versions.then_some(row.sys_from)),
+            )?;
+        } else {
+            let probe = eq_index_probe(filters);
+            self.kv_engine.scan_visit(
+                KvScanParams {
+                    database_id: did,
+                    tenant_id: tid,
+                    collection,
+                    cursor,
+                    count: keep,
+                    now_ms,
+                    match_pattern,
+                    filter_field: probe.as_ref().map(|(field, _)| *field),
+                    filter_value: probe.as_ref().map(|(_, key)| key.as_slice()),
+                    surrogate_ceiling,
+                },
+                |key, value| offer_base(key, value, None),
+            )?;
+        }
+
+        // Staged puts for keys the base read never visited. A full sink
+        // already holds the answer, and its seen set is partial.
+        if let Some(view) = view
+            && !sink.full()
+        {
+            view.for_each_addition(|key, value| -> Result<bool, ErrorCode> {
+                if matches_pattern_pub(&key, match_pattern) {
+                    sink.offer(&key, &value, None)?;
+                }
+                Ok(!sink.full())
+            })?;
+        }
+        Ok(sink.out)
+    }
+}

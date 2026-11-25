@@ -184,6 +184,7 @@ mod kv_bare_value_counters;
 mod kv_column_defaults;
 mod kv_counter_fresh_row;
 mod kv_predicate_dml;
+mod kv_scan_budget_limit;
 mod kv_scan_order_limit;
 mod kv_sql_select;
 mod kv_transfer_decimal;

@@ -6,6 +6,8 @@
 //! read. `AsOf` and `Pinned` read the version visible at the scope's
 //! ordinal. `AllVersions` lists every version of every row.
 
+use std::convert::Infallible;
+
 use nodedb_types::{Surrogate, SystemTimeScope, ordinal_to_ms};
 
 use super::KvEngine;
@@ -112,6 +114,28 @@ impl KvEngine {
     /// oldest first per key. `Current` answers every live row. Returns the
     /// page and the cursor of the next page, empty when the scan is done.
     pub fn scan_at(&self, params: KvVersionedScan<'_>) -> (Vec<KvVersionRow>, Vec<u8>) {
+        let mut page = Vec::new();
+        let next = self.scan_at_visit(params, |row| -> Result<bool, Infallible> {
+            page.push(KvVersionRow::from(*row));
+            Ok(true)
+        });
+        match next {
+            Ok(next_cursor) => (page, next_cursor),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Visit the rows [`Self::scan_at`] reads, one at a time, and stop once
+    /// `f` keeps `params.count` of them.
+    ///
+    /// `f(row)` answers whether it keeps the row. A refused row does not
+    /// count toward `params.count`. A row above `params.surrogate_ceiling`
+    /// never reaches `f`. Returns the cursor of the next page, empty when the
+    /// walk is done. An `Err` from `f` stops the walk and comes back unchanged.
+    pub fn scan_at_visit<E, F>(&self, params: KvVersionedScan<'_>, mut f: F) -> Result<Vec<u8>, E>
+    where
+        F: FnMut(&VersionedRow<'_>) -> Result<bool, E>,
+    {
         let KvVersionedScan {
             database_id,
             tenant_id,
@@ -125,7 +149,7 @@ impl KvEngine {
         } = params;
         let tkey = table_key(database_id, tenant_id, collection);
         let Some(table) = self.tables.get(&tkey) else {
-            return (Vec::new(), Vec::new());
+            return Ok(Vec::new());
         };
         let rows = match system_time {
             SystemTimeScope::AllVersions => table.all_versions(match_pattern),
@@ -144,23 +168,22 @@ impl KvEngine {
         let visible = |row: &VersionedRow<'_>| {
             surrogate_ceiling.is_none_or(|ceiling| row.surrogate.as_u32() <= ceiling)
         };
-        let mut page = Vec::with_capacity(count.min(rows.len() - start));
+        let mut kept = 0usize;
         let mut next = rows.len();
         for (pos, row) in rows.iter().enumerate().skip(start) {
-            if page.len() >= count {
+            if kept >= count {
                 next = pos;
                 break;
             }
-            if visible(row) {
-                page.push(KvVersionRow::from(*row));
+            if visible(row) && f(row)? {
+                kept += 1;
             }
         }
-        let next_cursor = if next < rows.len() {
+        Ok(if next < rows.len() {
             (next as u64).to_be_bytes().to_vec()
         } else {
             Vec::new()
-        };
-        (page, next_cursor)
+        })
     }
 
     /// Every `(key, value)` row of `collection` a read at ordinal `at` sees,
