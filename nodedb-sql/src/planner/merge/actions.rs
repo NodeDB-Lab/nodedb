@@ -2,21 +2,23 @@
 
 //! MERGE `WHEN ... THEN` clause conversion.
 //!
-//! Every literal an action writes to the target passes the declared-type
+//! Every constant an action writes to the target passes the declared-type
 //! coercion here, once, the same pass an ordinary `INSERT VALUES` or
-//! `UPDATE SET` literal gets. The document-schemaless engine stores the
-//! planner's value verbatim, so a literal left uncoerced would reach storage
+//! `UPDATE SET` constant gets. The document-schemaless engine stores the
+//! planner's value verbatim, so a constant left uncoerced would reach storage
 //! as whatever the author typed: a bare integer under a `TIMESTAMP` column,
 //! text under an `INT` column.
 //!
-//! Only literals are coerced. A source column reference or a function call
-//! is evaluated on the Data Plane against the source row and carries no
-//! value at plan time.
+//! A literal, a constant `ARRAY[...]`, and a negated literal fold to a value
+//! first. A source column reference or a function call is evaluated on the
+//! Data Plane against the source row and carries no value at plan time.
 
+use nodedb_crs::CrsContext;
 use sqlparser::ast::{
     self, MergeAction, MergeClauseKind as AstMergeClauseKind, MergeInsertKind, MergeUpdateKind,
 };
 
+use super::super::assignment_fold::fold_write_constant;
 use super::super::ast_helpers::strip_and_convert_filters;
 use super::super::declared_type_coerce::coerce_assignments_to_declared_types;
 use super::super::dml_helpers::{
@@ -33,18 +35,20 @@ use crate::types::*;
 /// Convert every `WHEN` clause of a MERGE statement.
 ///
 /// `scope` addresses both target and source, `target_scope` the target
-/// alone, and `target` carries the declared columns the action literals are
-/// coerced against.
+/// alone, and `target` carries the declared columns the action constants are
+/// coerced against. `crs` is the context the constant folder resolves SRIDs
+/// through.
 pub(super) fn convert_merge_clauses(
     clauses: &[ast::MergeClause],
     target_ref: &str,
     scope: &TableScope,
     target_scope: &TableScope,
     target: &CollectionInfo,
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<MergePlanClause>> {
     clauses
         .iter()
-        .map(|c| convert_one_clause(c, target_ref, scope, target_scope, target))
+        .map(|c| convert_one_clause(c, target_ref, scope, target_scope, target, crs))
         .collect()
 }
 
@@ -54,6 +58,7 @@ fn convert_one_clause(
     scope: &TableScope,
     target_scope: &TableScope,
     target: &CollectionInfo,
+    crs: &CrsContext<'_>,
 ) -> Result<MergePlanClause> {
     let kind = match clause.clause_kind {
         AstMergeClauseKind::Matched => MergeClauseKind::Matched,
@@ -68,7 +73,7 @@ fn convert_one_clause(
         None => Vec::new(),
     };
 
-    let action = convert_merge_action(&clause.action, scope, target_scope, target)?;
+    let action = convert_merge_action(&clause.action, scope, target_scope, target, crs)?;
 
     Ok(MergePlanClause {
         kind,
@@ -77,13 +82,14 @@ fn convert_one_clause(
     })
 }
 
-/// Convert one `THEN` action, coercing every literal it writes to the
+/// Convert one `THEN` action, coercing every constant it writes to the
 /// declared type of the target column it lands in.
 pub(super) fn convert_merge_action(
     action: &MergeAction,
     scope: &TableScope,
     target_scope: &TableScope,
     target: &CollectionInfo,
+    crs: &CrsContext<'_>,
 ) -> Result<MergePlanAction> {
     match action {
         MergeAction::Update(update_expr) => {
@@ -115,13 +121,14 @@ pub(super) fn convert_merge_action(
                     Ok((col, val))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            // `SET col = <literal>` rewrites the stored row through the same
+            // `SET col = <constant>` rewrites the stored row through the same
             // path as `UPDATE ... SET`, so it carries the same declared-type
             // contract, primary-key exemption included.
             coerce_assignments_to_declared_types(
                 &target.columns,
                 &mut assignments,
                 target.primary_key.as_deref(),
+                crs,
             )?;
             check_declared_int_ranges_in_assignments(&target.columns, &assignments)?;
             check_declared_float_ranges_in_assignments(&target.columns, &assignments)?;
@@ -179,7 +186,7 @@ pub(super) fn convert_merge_action(
             }
 
             let columns = bind_positional_columns(columns, values.len(), target)?;
-            coerce_insert_literals(&columns, &mut values, target)?;
+            coerce_insert_constants(&columns, &mut values, target, crs)?;
             Ok(MergePlanAction::Insert { columns, values })
         }
     }
@@ -214,22 +221,24 @@ fn bind_positional_columns(
         .collect())
 }
 
-/// Coerce every literal of an INSERT arm to the declared type of the target
+/// Coerce every constant of an INSERT arm to the declared type of the target
 /// column it is bound to, and range-check it, through the one row-typing
 /// pass every `VALUES` clause takes.
 ///
-/// Non-literal expressions are left in place: they are evaluated against the
-/// source row on the Data Plane and carry no value here.
-fn coerce_insert_literals(
+/// A constant folds through [`fold_write_constant`] first. Every other
+/// expression is left in place. It is evaluated against the source row on the
+/// Data Plane and carries no value here.
+fn coerce_insert_constants(
     columns: &[String],
     values: &mut [SqlExpr],
     target: &CollectionInfo,
+    crs: &CrsContext<'_>,
 ) -> Result<()> {
     let mut literal_row: Vec<(String, SqlValue)> = Vec::new();
     let mut literal_slots: Vec<usize> = Vec::new();
     for (slot, (column, expr)) in columns.iter().zip(values.iter()).enumerate() {
-        if let SqlExpr::Literal(value) = expr {
-            literal_row.push((column.clone(), value.clone()));
+        if let Some(value) = fold_write_constant(expr, crs)? {
+            literal_row.push((column.clone(), value));
             literal_slots.push(slot);
         }
     }
@@ -315,7 +324,13 @@ mod tests {
         let mut scope = TableScope::new();
         scope.add(relation("t"))?;
         scope.add_qualified_only(relation("s"))?;
-        convert_merge_action(&merge.clauses[0].action, &scope, &target_scope, &target)
+        convert_merge_action(
+            &merge.clauses[0].action,
+            &scope,
+            &target_scope,
+            &target,
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
     }
 
     fn literal(expr: &SqlExpr) -> SqlValue {
@@ -361,6 +376,29 @@ mod tests {
             literal(&assignments[1].1),
             SqlValue::Timestamp(NdbDateTime::from_micros(EARLY_MICROS))
         );
+    }
+
+    /// A negated constant folds and coerces on both arms. An expression that
+    /// reads a row stays for the Data Plane.
+    #[test]
+    fn negated_constants_fold_and_row_reads_stay() {
+        let planned = action("WHEN MATCHED THEN UPDATE SET n = -2.0, s = n + 1").expect("plans");
+        let MergePlanAction::Update { assignments } = planned else {
+            panic!("expected an UPDATE action, got {planned:?}");
+        };
+        assert_eq!(literal(&assignments[0].1), SqlValue::Int(-2));
+        assert!(
+            matches!(assignments[1].1, SqlExpr::BinaryOp { .. }),
+            "{:?}",
+            assignments[1].1
+        );
+
+        let planned =
+            action("WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, -3.0)").expect("plans");
+        let MergePlanAction::Insert { values, .. } = planned else {
+            panic!("expected an INSERT action, got {planned:?}");
+        };
+        assert_eq!(literal(&values[1]), SqlValue::Int(-3));
     }
 
     /// A literal the column cannot hold is refused on both arms. Text into

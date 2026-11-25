@@ -97,12 +97,13 @@ fn plan_upsert_rows(
         &mut on_conflict_updates,
         &catalog.crs_context(),
     )?;
-    // `DO UPDATE SET col = <literal>` writes through the same path as the
-    // inserted row, so its literals carry the same declared-type contract.
+    // `DO UPDATE SET col = <constant>` writes through the same path as the
+    // inserted row, so its constants carry the same declared-type contract.
     coerce_assignments_to_declared_types(
         &info.columns,
         &mut on_conflict_updates,
         info.primary_key.as_deref(),
+        &catalog.crs_context(),
     )?;
     check_declared_int_ranges_in_assignments(&info.columns, &on_conflict_updates)?;
     check_declared_float_ranges_in_assignments(&info.columns, &on_conflict_updates)?;

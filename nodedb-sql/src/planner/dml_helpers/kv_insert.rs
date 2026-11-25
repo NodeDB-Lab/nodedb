@@ -107,13 +107,14 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
     // still range-checked against its declared width.
     check_declared_int_ranges(declared_columns, &coerced_rows)?;
     check_declared_float_ranges(declared_columns, &coerced_rows)?;
-    // `ON CONFLICT DO UPDATE SET col = <literal>` writes through the same
-    // untyped KV path as the inserted row, so its literals need the same
+    // `ON CONFLICT DO UPDATE SET col = <constant>` writes through the same
+    // untyped KV path as the inserted row, so its constants need the same
     // declared-type coercion.
     coerce_assignments_to_declared_types(
         declared_columns,
         &mut on_conflict_updates,
         Some(key_col_name),
+        &crs,
     )?;
     check_declared_int_ranges_in_assignments(declared_columns, &on_conflict_updates)?;
     check_declared_float_ranges_in_assignments(declared_columns, &on_conflict_updates)?;
