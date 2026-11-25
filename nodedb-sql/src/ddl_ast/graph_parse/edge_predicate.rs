@@ -138,20 +138,17 @@ fn convert(expr: &Expr) -> Result<MetadataFilter, SqlError> {
             op: BinaryOperator::Or,
             right,
         } => Ok(MetadataFilter::Or(vec![convert(left)?, convert(right)?])),
+        // `NOT UNKNOWN` is `UNKNOWN`, and the stored filter is two-valued.
+        // A predicate that holds a NULL comparison takes its `NOT` down to
+        // the leaves, where the unknown leaf stays never-admitting.
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
         } => {
-            // SQL's `NOT UNKNOWN` is `UNKNOWN`, not `TRUE`: a `NOT` directly
-            // around a comparison against the NULL literal must still never
-            // admit, not flip to admitting every row. `never_admits()`'s
-            // shape stays self-negating here for exactly that reason — see
-            // its own doc.
-            let inner = convert(expr)?;
-            if is_never_admits(&inner) {
-                Ok(inner)
+            if compares_with_null(expr) {
+                negate(expr)
             } else {
-                Ok(MetadataFilter::Not(Box::new(inner)))
+                Ok(MetadataFilter::Not(Box::new(convert(expr)?)))
             }
         }
         Expr::BinaryOp { left, op, right } => comparison(left, op, right),
@@ -187,6 +184,65 @@ fn convert(expr: &Expr) -> Result<MetadataFilter, SqlError> {
     }
 }
 
+/// The filter for `NOT expr`, with the negation pushed through `AND`, `OR`
+/// and `NOT` by De Morgan's laws, which hold in three-valued logic.
+fn negate(expr: &Expr) -> Result<MetadataFilter, SqlError> {
+    match expr {
+        Expr::Nested(inner) => negate(inner),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => Ok(MetadataFilter::Or(vec![negate(left)?, negate(right)?])),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Or,
+            right,
+        } => {
+            let mut children = Vec::new();
+            for side in [negate(left)?, negate(right)?] {
+                match side {
+                    MetadataFilter::And(inner) => children.extend(inner),
+                    other => children.push(other),
+                }
+            }
+            Ok(MetadataFilter::And(children))
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => convert(expr),
+        leaf => {
+            let filter = convert(leaf)?;
+            if filter == never_admits() {
+                Ok(filter)
+            } else {
+                Ok(MetadataFilter::Not(Box::new(filter)))
+            }
+        }
+    }
+}
+
+/// Whether `expr` holds a comparison against the NULL literal.
+fn compares_with_null(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => compares_with_null(inner),
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => compares_with_null(expr),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And | BinaryOperator::Or,
+            right,
+        } => compares_with_null(left) || compares_with_null(right),
+        Expr::BinaryOp { left, right, .. } => [left, right]
+            .into_iter()
+            .any(|side| literal(side).is_ok_and(|value| value.is_null())),
+        _ => false,
+    }
+}
+
 fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<MetadataFilter, SqlError> {
     let (field, value, op) = match (field(left), field(right)) {
         (Ok(_), Ok(_)) => {
@@ -199,12 +255,19 @@ fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<Metadata
         (Err(e), Err(_)) => return Err(e),
     };
     Ok(match op {
-        // `field = NULL` and `field <> NULL` compare against a NULL
-        // literal. SQL three-valued logic reads that comparison as always
-        // unknown, so it never admits, whether the property is missing,
-        // holds NULL, or holds a value. `IS NULL` / `IS NOT NULL` convert
-        // through a separate branch above and keep their own behavior.
-        BinaryOperator::Eq | BinaryOperator::NotEq if value.is_null() => never_admits(),
+        // A comparison against the NULL literal is unknown, so it never
+        // admits, whether the property is missing, holds NULL, or holds a
+        // value. `IS NULL` / `IS NOT NULL` convert through their own branch.
+        BinaryOperator::Eq
+        | BinaryOperator::NotEq
+        | BinaryOperator::Gt
+        | BinaryOperator::GtEq
+        | BinaryOperator::Lt
+        | BinaryOperator::LtEq
+            if value.is_null() =>
+        {
+            never_admits()
+        }
         BinaryOperator::Eq => MetadataFilter::Eq { field, value },
         BinaryOperator::NotEq => MetadataFilter::Ne { field, value },
         BinaryOperator::Gt => MetadataFilter::Gt { field, value },
@@ -219,27 +282,14 @@ fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<Metadata
     })
 }
 
-/// A filter for a comparison SQL three-valued logic reads as always
-/// UNKNOWN (a comparison against the NULL literal): it never admits, like a
-/// bare `FALSE` term, but unlike `FALSE` it must stay non-admitting under
-/// `NOT` too — `NOT UNKNOWN` is `UNKNOWN`, not `TRUE`. Shaped differently
-/// from the plain `Or(Vec::new())` a literal `FALSE` converts to
-/// ([`convert`]'s `Expr::Value` arm) so `convert`'s `Not` arm can tell the
-/// two apart and keep this one self-negating; both shapes evaluate to
-/// "never admits" everywhere else, so nothing outside a direct `NOT`
-/// wrapper can observe the difference.
+/// A filter for a comparison that is always unknown: it never admits. Its
+/// shape differs from the `Or` of no children a literal `FALSE` converts to,
+/// so [`negate`] keeps it never-admitting instead of wrapping it in `Not`.
 ///
 /// Nested `Or`, not `And`: [`parse_edge_predicate`] flattens a top-level
-/// `And` into its own AND-ed clause list, which would strip an `And`-shaped
-/// marker exactly when the NULL comparison is the whole predicate. `Or`
-/// gets no such top-level treatment.
+/// `And` into its own clause list, which would strip an `And`-shaped marker.
 fn never_admits() -> MetadataFilter {
     MetadataFilter::Or(vec![MetadataFilter::Or(Vec::new())])
-}
-
-/// Whether `filter` is exactly the shape [`never_admits`] builds.
-fn is_never_admits(filter: &MetadataFilter) -> bool {
-    matches!(filter, MetadataFilter::Or(children) if children.as_slice() == [MetadataFilter::Or(Vec::new())])
 }
 
 /// The operator that keeps `literal OP field` true as `field OP' literal`.
@@ -445,6 +495,24 @@ mod tests {
                 MetadataFilter::Or(Vec::new())
             ))]
         );
+    }
+
+    #[test]
+    fn not_over_a_compound_keeps_the_unknown_leaf_never_admitting() {
+        let never = MetadataFilter::Or(vec![MetadataFilter::Or(Vec::new())]);
+        let not_x = MetadataFilter::Not(Box::new(MetadataFilter::Eq {
+            field: "x".into(),
+            value: Value::Integer(1),
+        }));
+        assert_eq!(
+            traverse("NOT (w = NULL AND x = 1)"),
+            vec![MetadataFilter::Or(vec![never.clone(), not_x.clone()])]
+        );
+        assert_eq!(
+            traverse("NOT (w = NULL OR x = 1)"),
+            vec![never.clone(), not_x]
+        );
+        assert_eq!(traverse("NOT (w > NULL)"), vec![never]);
     }
 
     #[test]
