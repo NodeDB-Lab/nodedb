@@ -81,6 +81,7 @@ mod clone_write_isolation;
 mod clone_write_isolation_fuzz;
 mod clone_write_suppresses_source_row;
 mod collection_name_separator;
+mod columnar_bitemporal_star_columns;
 mod columnar_family_scan_tail;
 mod columnar_predicate_dml_flushed;
 mod columnar_read_row_level_security;
