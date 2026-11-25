@@ -3,6 +3,7 @@
 mod native_array_batch_quota;
 mod native_backup_database;
 mod native_check_constraints;
+mod native_clone_kv_identity;
 mod native_clone_read_intercept;
 mod native_clone_write_intercept;
 mod native_create_then_dml;

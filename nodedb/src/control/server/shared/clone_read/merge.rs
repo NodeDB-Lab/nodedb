@@ -88,13 +88,63 @@ pub(super) fn merge_msgpack_arrays(a: &[u8], b: &[u8]) -> crate::Result<Vec<u8>>
     Ok(buf)
 }
 
+/// Drop the tombstoned rows of one source read's `payload`, a msgpack row
+/// array.
+///
+/// Rows of a non-KV engine take the surrogate tombstones. KV rows take the
+/// KV tombstones, by the channel that names their real key. A document
+/// surrogate never names a KV row, so a KV body `id` is never read as one.
+///
+/// # Errors
+///
+/// A KV payload that is not a msgpack array. `target_collection_key` names
+/// the clone collection in the error.
+pub(super) fn filter_source_rows(
+    rows: super::kv_read::SourceRows<'_>,
+    payload: Vec<u8>,
+    tombstoned: &std::collections::HashSet<u32>,
+    kv_tombstoned: &std::collections::HashSet<String>,
+    target_collection_key: &str,
+) -> crate::Result<Vec<u8>> {
+    use super::kv_read::SourceRows;
+    let key_field = match rows {
+        SourceRows::Surrogate => {
+            return Ok(
+                match crate::control::clone::resolver::filter_tombstoned_rows(&payload, tombstoned)
+                {
+                    Some(filtered) => filtered,
+                    None => {
+                        tracing::warn!(
+                            payload_len = payload.len(),
+                            "clone read: filter_tombstoned_rows received non-array msgpack payload after normalization — passing through unfiltered"
+                        );
+                        payload
+                    }
+                },
+            );
+        }
+        // The clone read skips a tombstoned point read before it reads.
+        SourceRows::KvPoint(_) => return Ok(payload),
+        SourceRows::KvEnvelope => "id",
+        SourceRows::KvBatch => "key",
+    };
+    filter_kv_tombstoned_rows(&payload, kv_tombstoned, key_field).ok_or_else(|| {
+        crate::Error::Storage {
+            engine: "clone_merge".into(),
+            detail: format!(
+                "source KV rows of '{target_collection_key}' are not a msgpack array (len={})",
+                payload.len()
+            ),
+        }
+    })
+}
+
 /// Filter a msgpack array of KV rows, removing any whose `key_field` value is
 /// in `tombstoned`.
 ///
-/// KV scan responses are msgpack arrays of maps. A bare row names its key in
-/// `"key"`, which `apply_kv_wrap` injects for point-get responses. A sync
-/// envelope names it in `"id"`. Rows whose key is in the tombstoned set are
-/// excluded from the result.
+/// A sync envelope names its real key in `"id"`. A batch-get row names it in
+/// `"key"`, which `apply_kv_wrap` pairs from the plan. Rows whose key is in
+/// the tombstoned set are excluded from the result.
 ///
 /// Returns `None` when the input is not a well-formed msgpack array (caller
 /// falls back to the original slice unchanged).  Returns `Some(bytes)` — which
