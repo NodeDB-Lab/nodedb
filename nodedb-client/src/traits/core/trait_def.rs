@@ -177,14 +177,14 @@ pub trait NodeDb: NodeDbGraph {
     ///
     /// The bounds follow the rule of an INSERT that names `_ts_valid_from`
     /// and `_ts_valid_until`:
-    /// - Neither bound makes this `document_put`. A new row is then valid
-    ///   for all time, `[i64::MIN, i64::MAX)`.
+    /// - Neither bound makes this `document_put`. The put replaces the whole
+    ///   document, so the row is valid for all time, `[i64::MIN, i64::MAX)`.
     /// - `valid_from_ms` alone is open-ended.
     /// - `valid_until_ms` alone is refused.
     /// - `valid_from_ms >= valid_until_ms` is refused as an empty interval.
     /// - A bound on a collection without `bitemporal=true` is refused.
-    /// - A bound on a CRDT collection is refused. A CRDT document stores no
-    ///   valid time.
+    /// - A CRDT collection carries the interval beside the row, never in its
+    ///   body.
     ///
     /// A refused put writes nothing. Implementations without bitemporal
     /// writes return `Err`.
