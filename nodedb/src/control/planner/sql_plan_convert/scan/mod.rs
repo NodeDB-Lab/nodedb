@@ -7,6 +7,7 @@
 mod core;
 mod join;
 mod join_cost;
+mod join_side;
 mod recursive;
 mod row_tail;
 mod scan_leaf;

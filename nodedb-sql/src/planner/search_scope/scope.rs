@@ -214,10 +214,12 @@ impl Scope<'_> {
                 inner_filters,
                 inner_order_by,
                 projection,
+                join_filters,
                 ..
             }) => {
                 self.plan(outer)?;
                 self.filters(inner_filters)?;
+                self.filters(join_filters)?;
                 self.sort_keys(inner_order_by)?;
                 if has_search_plan(outer) {
                     return Ok(());
@@ -228,10 +230,12 @@ impl Scope<'_> {
                 outer,
                 inner,
                 projection,
+                join_filters,
                 ..
             }) => {
                 self.plan(outer)?;
                 self.plan(inner)?;
+                self.filters(join_filters)?;
                 if has_search_plan(outer) || has_search_plan(inner) {
                     return Ok(());
                 }

@@ -296,9 +296,11 @@ mod tests {
             inner_filters: Vec::new(),
             inner_order_by: Vec::new(),
             inner_limit: 1,
+            inner_computed: Vec::new(),
             correlation_keys: Vec::new(),
             lateral_alias: "l".to_string(),
             projection: Vec::new(),
+            join_filters: Vec::new(),
             left_join: false,
             inner_system_time: SystemTimeScope::AsOf(1_800_000_000_000),
         });

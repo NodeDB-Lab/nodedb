@@ -257,10 +257,11 @@ fn walk_plan(
             correlation_keys,
             lateral_alias,
             mut projection,
+            mut join_filters,
             left_join,
             temporal,
         }) => {
-            for filter in &mut inner_filters {
+            for filter in inner_filters.iter_mut().chain(join_filters.iter_mut()) {
                 fold_filter(filter, catalog, database_id, tenant_id);
             }
             fold_sort_keys(&mut inner_order_by, catalog, database_id, tenant_id);
@@ -277,6 +278,7 @@ fn walk_plan(
                 correlation_keys,
                 lateral_alias,
                 projection,
+                join_filters,
                 left_join,
                 temporal,
             })
@@ -290,9 +292,13 @@ fn walk_plan(
             lateral_alias,
             mut projection,
             outer_row_cap,
+            mut join_filters,
             left_join,
         }) => {
             fold_projection(&mut projection, catalog, database_id, tenant_id);
+            for filter in &mut join_filters {
+                fold_filter(filter, catalog, database_id, tenant_id);
+            }
             SqlPlan::LateralLoop(LateralLoopPlan {
                 outer: Box::new(walk_plan(*outer, catalog, database_id, tenant_id)),
                 outer_alias,
@@ -301,6 +307,7 @@ fn walk_plan(
                 lateral_alias,
                 projection,
                 outer_row_cap,
+                join_filters,
                 left_join,
             })
         }

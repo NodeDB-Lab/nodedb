@@ -294,6 +294,7 @@ mod tests {
             lateral_alias: "x".into(),
             projection: vec![],
             outer_row_cap: 10,
+            join_filters: vec![],
             left_join: false,
         })
     }

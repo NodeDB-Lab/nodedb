@@ -244,6 +244,28 @@ pub(super) fn build_scan_plan(
     }))
 }
 
+/// The merged row of `outer` and `inner`, projected, when it passes
+/// `join_filters`. `None` when the ON predicate rejects it.
+pub(super) fn build_matching_row(
+    outer: &[u8],
+    inner: &[u8],
+    aliases: (&str, &str),
+    projection: &[JoinProjection],
+    join_filters: &[ScanFilter],
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Option<Vec<u8>>> {
+    let (outer_alias, lateral_alias) = aliases;
+    let merged = merge_join_docs_binary(outer, Some(inner), outer_alias, lateral_alias)?;
+    if !join_filters.is_empty() && !ScanFilter::all_match_binary(join_filters, &merged, crs)? {
+        return Ok(None);
+    }
+    if projection.is_empty() {
+        Ok(Some(merged))
+    } else {
+        Ok(Some(binary_row_project(&merged, projection)?))
+    }
+}
+
 /// Build and optionally project a merged row.
 pub(super) fn build_row(
     outer: &[u8],

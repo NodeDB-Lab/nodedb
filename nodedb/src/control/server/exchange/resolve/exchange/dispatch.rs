@@ -224,7 +224,21 @@ pub(super) async fn resolve_exchange(
             inputs,
             op,
             columns,
-        }) => set_op_arm::resolve_set_op(state, ctx, captures, inputs, op, columns).await,
+            computed,
+        }) => {
+            set_op_arm::resolve_set_op(
+                state,
+                ctx,
+                captures,
+                set_op_arm::SetOpInputs {
+                    inputs,
+                    op,
+                    columns,
+                    computed,
+                },
+            )
+            .await
+        }
 
         // Nested-loop and sort-merge joins: inside a transaction each
         // by-name side reads through its gathered engine scan.

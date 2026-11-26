@@ -12,6 +12,7 @@ use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::JoinProjection;
 
 use super::inner::{OuterRowJoin, encode_inner_filters};
+use super::inner_computed::decode_inner_computed;
 use super::shared::{build_scan_plan, correlation_value, outer_rows, strip_filter_qualifiers};
 
 /// Parameters for `LateralTopK` execution.
@@ -24,9 +25,13 @@ pub struct LateralTopKParams<'a> {
     pub inner_filters: &'a [u8],
     pub inner_order_by: &'a [nodedb_physical::physical_plan::SortKeySpec],
     pub inner_limit: usize,
+    /// The evaluated inner entries, as msgpack `Vec<ComputedColumn>`.
+    pub inner_computed: &'a [u8],
     pub correlation_keys: &'a [(String, String)],
     pub lateral_alias: &'a str,
     pub projection: &'a [JoinProjection],
+    /// The ON predicate over each merged row, as msgpack `ScanFilter`s.
+    pub join_filters: &'a [u8],
     pub left_join: bool,
     /// The scope every inner scan reads at.
     pub inner_system_time: nodedb_types::SystemTimeScope,
@@ -59,6 +64,15 @@ impl CoreLoop {
         let base_inner_filters = match decode_scan_filters(p.inner_filters, "LATERAL inner filter")
         {
             Ok(filters) => strip_filter_qualifiers(filters),
+            Err(e) => return self.response_error(p.task, e),
+        };
+
+        let inner_computed = match decode_inner_computed(p.inner_computed) {
+            Ok(columns) => columns,
+            Err(e) => return self.response_error(p.task, e),
+        };
+        let join_filters = match decode_scan_filters(p.join_filters, "LATERAL ON predicate") {
+            Ok(filters) => filters,
             Err(e) => return self.response_error(p.task, e),
         };
 
@@ -106,6 +120,8 @@ impl CoreLoop {
             let row = OuterRowJoin {
                 flat_outer: &outer.body,
                 inner_plan,
+                inner_computed: &inner_computed,
+                join_filters: &join_filters,
                 outer_alias: p.outer_alias,
                 lateral_alias: p.lateral_alias,
                 projection: p.projection,

@@ -4,12 +4,14 @@
 //! inner scan and append the joined rows.
 
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response, Status};
+use crate::bridge::expr_eval::ComputedColumn;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::JoinProjection;
 
-use super::shared::{MAX_RESULT_ROWS, build_row, inner_rows};
+use super::inner_computed::extend_inner_row;
+use super::shared::{MAX_RESULT_ROWS, build_matching_row, build_row, inner_rows};
 
 /// One outer row of a LATERAL join and the inner scan it correlates with.
 pub(super) struct OuterRowJoin<'a> {
@@ -18,6 +20,10 @@ pub(super) struct OuterRowJoin<'a> {
     /// The correlated inner scan. `None` when a correlation value is NULL or
     /// missing, so no inner row can match.
     pub inner_plan: Option<PhysicalPlan>,
+    /// The evaluated entries of the inner SELECT list.
+    pub inner_computed: &'a [ComputedColumn],
+    /// The ON predicate each merged row must pass.
+    pub join_filters: &'a [ScanFilter],
     pub outer_alias: &'a str,
     pub lateral_alias: &'a str,
     pub projection: &'a [JoinProjection],
@@ -32,13 +38,14 @@ pub(super) fn encode_inner_filters(filters: &[ScanFilter]) -> Result<Vec<u8>, Er
 }
 
 impl CoreLoop {
-    /// Run `row`'s inner scan and append its joined rows to `result`. A LEFT
-    /// join with no inner match appends the outer row once with no inner
-    /// fields.
+    /// Run `row`'s inner scan and append its joined rows to `result`. A merged
+    /// row the ON predicate rejects is dropped. A LEFT join with no inner row
+    /// left appends the outer row once with no inner fields.
     ///
     /// Each of these ends the join with an error response:
     /// - the inner scan responds with an error;
     /// - the inner payload does not decode;
+    /// - an inner computed column fails to evaluate;
     /// - `result` would pass `MAX_RESULT_ROWS`.
     pub(super) fn lateral_join_outer_row(
         &mut self,
@@ -57,6 +64,24 @@ impl CoreLoop {
                     .map_err(|error| self.response_error(task, ErrorCode::from(error)))?
             }
         };
+        let crs = self.crs_context();
+        let inner_docs = if row.inner_computed.is_empty() {
+            inner_docs
+        } else {
+            inner_docs
+                .iter()
+                .map(|inner| {
+                    extend_inner_row(
+                        row.flat_outer,
+                        inner,
+                        row.outer_alias,
+                        row.inner_computed,
+                        &crs,
+                    )
+                })
+                .collect::<crate::Result<Vec<_>>>()
+                .map_err(|error| self.response_error(task, ErrorCode::from(error)))?
+        };
 
         let mut push = |joined: Vec<u8>| -> Result<(), Response> {
             if result.len() >= MAX_RESULT_ROWS {
@@ -74,26 +99,27 @@ impl CoreLoop {
             Ok(())
         };
 
-        if inner_docs.is_empty() {
-            if row.left_join {
-                push(
-                    build_row(
-                        row.flat_outer,
-                        None,
-                        row.outer_alias,
-                        row.lateral_alias,
-                        row.projection,
-                    )
-                    .map_err(|error| self.response_error(task, ErrorCode::from(error)))?,
-                )?;
-            }
-            return Ok(());
-        }
+        let mut matched = false;
         for inner_body in &inner_docs {
+            let joined = build_matching_row(
+                row.flat_outer,
+                inner_body.as_slice(),
+                (row.outer_alias, row.lateral_alias),
+                row.projection,
+                row.join_filters,
+                &crs,
+            )
+            .map_err(|error| self.response_error(task, ErrorCode::from(error)))?;
+            if let Some(joined) = joined {
+                matched = true;
+                push(joined)?;
+            }
+        }
+        if !matched && row.left_join {
             push(
                 build_row(
                     row.flat_outer,
-                    Some(inner_body.as_slice()),
+                    None,
                     row.outer_alias,
                     row.lateral_alias,
                     row.projection,

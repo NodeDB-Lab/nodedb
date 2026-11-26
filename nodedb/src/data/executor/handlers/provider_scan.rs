@@ -195,6 +195,15 @@ fn distinct_row_key(row: &[u8], projection: &[String]) -> crate::Result<Vec<Stri
     crate::util::value_identity::named_row_identity(row)
 }
 
+/// Whether the projection name `name`, a qualified star `q.*`, keeps the row
+/// key `key`: a key under the qualifier `q`.
+fn qualified_star_keeps(name: &str, key: &str) -> bool {
+    name.strip_suffix(".*").is_some_and(|qualifier| {
+        key.strip_prefix(qualifier)
+            .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
 fn provider_decode_error(error: impl std::fmt::Display) -> crate::Error {
     crate::Error::Codec {
         detail: format!("ProviderScan object row: {error}"),
@@ -248,7 +257,10 @@ fn project_row_by_names(row: &[u8], projection: &[String]) -> crate::Result<Vec<
     for field in view.fields() {
         let (key, value) = field.map_err(provider_decode_error)?;
         view.decode_value(value).map_err(provider_decode_error)?;
-        if projection.iter().any(|p| p == key || p == bare_column(key)) {
+        if projection
+            .iter()
+            .any(|p| p == key || p == bare_column(key) || qualified_star_keeps(p, key))
+        {
             entries.push((key, value));
         }
     }

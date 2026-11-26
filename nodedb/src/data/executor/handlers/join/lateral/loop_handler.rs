@@ -11,6 +11,7 @@ use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::JoinProjection;
 
 use super::inner::{OuterRowJoin, encode_inner_filters};
+use super::inner_computed::decode_inner_computed;
 use super::shared::{bind_outer_values, build_scan_plan, correlation_value, outer_rows};
 use crate::bridge::scan_filter::{FilterOp, ScanFilter, decode_scan_filters};
 
@@ -22,9 +23,17 @@ pub struct LateralLoopParams<'a> {
     pub outer_alias: &'a str,
     pub inner_collection: &'a str,
     pub inner_filters: &'a [u8],
+    /// ORDER BY terms for each outer row's inner rows.
+    pub inner_order_by: &'a [nodedb_physical::physical_plan::SortKeySpec],
+    /// Maximum inner rows per outer row.
+    pub inner_limit: usize,
+    /// The evaluated inner entries, as msgpack `Vec<ComputedColumn>`.
+    pub inner_computed: &'a [u8],
     pub correlation_predicates: &'a [(String, String)],
     pub lateral_alias: &'a str,
     pub projection: &'a [JoinProjection],
+    /// The ON predicate over each merged row, as msgpack `ScanFilter`s.
+    pub join_filters: &'a [u8],
     pub left_join: bool,
     pub outer_row_cap: usize,
     /// The scope every inner scan reads at.
@@ -73,6 +82,15 @@ impl CoreLoop {
             Err(e) => return self.response_error(p.task, e),
         };
 
+        let inner_computed = match decode_inner_computed(p.inner_computed) {
+            Ok(columns) => columns,
+            Err(e) => return self.response_error(p.task, e),
+        };
+        let join_filters = match decode_scan_filters(p.join_filters, "LATERAL ON predicate") {
+            Ok(filters) => filters,
+            Err(e) => return self.response_error(p.task, e),
+        };
+
         let mut result: Vec<Vec<u8>> = Vec::new();
 
         for outer in &outer_rows {
@@ -108,8 +126,8 @@ impl CoreLoop {
                         p.task.request.database_id,
                         p.inner_collection,
                         filter_bytes,
-                        &[],
-                        usize::MAX,
+                        p.inner_order_by,
+                        p.inner_limit,
                         p.inner_system_time,
                     ) {
                         Ok(plan) => Some(plan),
@@ -124,6 +142,8 @@ impl CoreLoop {
             let row = OuterRowJoin {
                 flat_outer: &outer.body,
                 inner_plan,
+                inner_computed: &inner_computed,
+                join_filters: &join_filters,
                 outer_alias: p.outer_alias,
                 lateral_alias: p.lateral_alias,
                 projection: p.projection,

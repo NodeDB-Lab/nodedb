@@ -19,7 +19,7 @@ use super::projection::{aggregate_cp_projection, items_need_group_row_tail};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::cp_projection::ast_sequence_accessor;
-use crate::resolver::columns::TableScope;
+use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::types::{SqlExpr, SqlPlan, TimeseriesScanPlan};
 
 /// Wrap `plan` when `items` hold an item the grouped plan cannot carry. A
@@ -41,6 +41,16 @@ pub fn wrap_aggregate_cp_items(
     if !grouped || !scope.is_row_scope() {
         return Ok(plan);
     }
+    // ORDER BY over a join aggregate names the group rows' bare fields. The
+    // GROUP BY keys read the join's merged rows, keyed `qualifier.column`,
+    // so the SELECT items compare against the keys in that naming.
+    let input_scope;
+    let scope = if scope.column_naming() == ColumnNaming::OutputRow {
+        input_scope = scope.clone().with_column_naming(ColumnNaming::JoinRow);
+        &input_scope
+    } else {
+        scope
+    };
     let accessor = items.iter().find_map(item_accessor);
     if let Some(name) = &accessor
         && !scope.is_statement_output()
@@ -267,7 +277,7 @@ mod tests {
             "SELECT grp, COUNT(*) FROM t GROUP BY grp HAVING COUNT(*) > nextval('s')",
             "SELECT n FROM (SELECT id, nextval('s') AS n FROM t) d",
             "SELECT n FROM (SELECT grp, COUNT(*), nextval('s') AS n FROM t GROUP BY grp) d",
-            "SELECT id FROM t UNION ALL SELECT nextval('s') FROM t",
+            "SELECT n FROM (SELECT id FROM t UNION ALL SELECT nextval('s') AS n FROM t) d",
             "WITH c AS (SELECT nextval('s') AS n FROM t) SELECT n FROM c",
             "INSERT INTO t (id, n) SELECT id, nextval('s') FROM t",
         ] {
@@ -277,6 +287,23 @@ mod tests {
                 "{sql}: expected SequencePerRowUnsupported, got {err:?}"
             );
         }
+    }
+
+    /// A branch of the statement's own set operation produces output rows,
+    /// so its accessor item is Control-Plane computed.
+    #[test]
+    fn a_statement_union_branch_marks_the_accessor_item() {
+        let plan = plan("SELECT id FROM t UNION ALL SELECT nextval('s') FROM t");
+        let SqlPlan::Union { inputs, .. } = &plan else {
+            panic!("expected Union, got {plan:?}");
+        };
+        let SqlPlan::Scan { projection, .. } = &inputs[1] else {
+            panic!("expected a Scan branch, got {:?}", inputs[1]);
+        };
+        assert!(
+            matches!(&projection[0], Projection::CpComputed { expr, .. } if is_nextval(expr)),
+            "{projection:?}"
+        );
     }
 
     #[test]

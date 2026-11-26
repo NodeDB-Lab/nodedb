@@ -7,6 +7,9 @@ use nodedb_physical::physical_plan::{PhysicalPlan, SetOpKind};
 
 use crate::control::server::exchange::resolve::capture::DistributedReadCapture;
 use crate::control::server::payload_merge::merge_payload_rows;
+use crate::control::server::response_shape::schema::CpComputedColumn;
+use crate::control::server::response_shape::stamp::stamp_rows;
+use crate::control::server::response_shape::types::ShapedRow;
 use crate::control::server::set_op_merge::{
     SetMergeMode, dedup_union_payloads, merge_set_op_payloads,
 };
@@ -15,6 +18,16 @@ use crate::control::state::SharedState;
 use super::entry::Resolved;
 use super::post_process_arm::{ChildRows, materialize_child_rows, provider_scan_of_rows};
 use crate::control::server::exchange::read_scope::ReadScope;
+
+/// The fields of one `QueryOp::SetOp` node.
+pub(super) struct SetOpInputs {
+    pub inputs: Vec<PhysicalPlan>,
+    pub op: SetOpKind,
+    /// Each input's output column keys in SELECT-list order.
+    pub columns: Vec<Vec<String>>,
+    /// Each input's Control-Plane computed columns, msgpack-encoded.
+    pub computed: Vec<Vec<u8>>,
+}
 
 /// Resolve a `QueryOp::SetOp` node.
 ///
@@ -25,6 +38,10 @@ use crate::control::server::exchange::read_scope::ReadScope;
 /// to a root `Gathered` / `Stream` result is returned as-is, the way the
 /// post-processor returns it.
 ///
+/// Each branch's Control-Plane computed columns evaluate over that branch's
+/// rows before the merge, so a branch's rows carry its own values and a
+/// `UNION` compares them. A sequence accessor draws from the node registry.
+///
 /// The merged rows are embedded as a `ProviderScan{provider: None}` with an
 /// empty relational tail and every branch's requirements as its sources; the
 /// enclosing post-processor or input-sourced aggregate supplies its own tail
@@ -33,10 +50,14 @@ pub(super) async fn resolve_set_op(
     state: &SharedState,
     ctx: ReadScope,
     captures: &mut Vec<DistributedReadCapture>,
-    inputs: Vec<PhysicalPlan>,
-    op: SetOpKind,
-    columns: Vec<Vec<String>>,
+    set: SetOpInputs,
 ) -> crate::Result<Resolved> {
+    let SetOpInputs {
+        inputs,
+        op,
+        columns,
+        computed,
+    } = set;
     let branches = inputs.into_iter().map(|input| async move {
         let mut branch_captures = Vec::new();
         let rows = materialize_child_rows(state, ctx, &mut branch_captures, input).await?;
@@ -44,16 +65,24 @@ pub(super) async fn resolve_set_op(
     });
     let materialized = futures::future::try_join_all(branches).await?;
 
+    let sequences = crate::control::sequence::SessionSequenceAccess::for_session(
+        state,
+        None,
+        ctx.database_id,
+        ctx.tenant_id,
+    );
+    let crs = crate::control::crs_context::crs_context_for(state);
     let mut payloads = Vec::with_capacity(materialized.len());
     let mut sources = Vec::new();
-    for (rows, branch_captures) in materialized {
+    for (index, (rows, branch_captures)) in materialized.into_iter().enumerate() {
         captures.extend(branch_captures);
         match rows {
             ChildRows::Rows {
                 rows,
                 sources: branch_sources,
             } => {
-                payloads.push(rows);
+                let branch_computed = computed.get(index).map_or(&[][..], Vec::as_slice);
+                payloads.push(stamp_branch_rows(rows, branch_computed, &sequences, &crs)?);
                 sources.extend(branch_sources);
             }
             ChildRows::Passthrough(resolved) => return Ok(resolved),
@@ -65,6 +94,58 @@ pub(super) async fn resolve_set_op(
     Ok(Resolved::Plan(Box::new(provider_scan_of_rows(
         merged, sources,
     ))))
+}
+
+/// `rows`, one branch's msgpack row array, with each of `computed_bytes`'
+/// columns evaluated per row and written under its alias. A column reads
+/// the columns stamped before it, as the response shaper evaluates them.
+fn stamp_branch_rows(
+    rows: Vec<u8>,
+    computed_bytes: &[u8],
+    sequences: &dyn crate::control::sequence::SequenceAccess,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Vec<u8>> {
+    if computed_bytes.is_empty() {
+        return Ok(rows);
+    }
+    let columns: Vec<crate::bridge::expr_eval::ComputedColumn> =
+        zerompk::from_msgpack(computed_bytes).map_err(|e| crate::Error::Internal {
+            detail: format!("malformed set-operation computed columns: {e}"),
+        })?;
+    let columns: Vec<CpComputedColumn> = columns
+        .into_iter()
+        .map(|column| CpComputedColumn {
+            alias: column.alias,
+            expr: column.expr,
+        })
+        .collect();
+    let mut shaped = Vec::new();
+    for row in crate::control::server::payload_merge::payload_rows(&rows)? {
+        let value =
+            nodedb_types::object_msgpack::decode_object(&row).map_err(|e| crate::Error::Codec {
+                detail: format!("set-operation branch row: {e}"),
+            })?;
+        let nodedb_types::Value::Object(fields) = value else {
+            return Err(crate::Error::Codec {
+                detail: "set-operation branch row is not an object".into(),
+            });
+        };
+        shaped.push(fields.into_iter().collect::<ShapedRow>());
+    }
+    stamp_rows(&mut shaped, &columns, sequences, crs)?;
+    let encoded = shaped
+        .into_iter()
+        .map(|row| {
+            zerompk::to_msgpack_vec(&nodedb_types::Value::Object(row.into_iter().collect()))
+                .map_err(|e| crate::Error::Serialization {
+                    format: "msgpack".into(),
+                    detail: format!("set-operation branch row: {e}"),
+                })
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
+    Ok(crate::data::executor::response_codec::encode_binary_rows(
+        &encoded,
+    ))
 }
 
 /// Merge materialized branch payloads with `op`. Each payload is one msgpack

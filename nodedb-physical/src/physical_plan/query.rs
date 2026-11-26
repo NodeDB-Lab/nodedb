@@ -186,6 +186,11 @@ pub enum QueryOp {
         /// by these positions. An empty list marks a `SELECT *` input, whose
         /// columns have no declared order.
         columns: Vec<Vec<String>>,
+        /// Per input, in input order: the Control-Plane computed columns of
+        /// its SELECT list, as msgpack `Vec<ComputedColumn>`. Empty when the
+        /// input has none. The resolver evaluates them over that input's rows
+        /// before the merge compares any row.
+        computed: Vec<Vec<u8>>,
     },
 
     /// Aggregate: GROUP BY + aggregate functions.
@@ -561,12 +566,21 @@ pub enum QueryOp {
         inner_order_by: Vec<crate::physical_plan::SortKeySpec>,
         /// Maximum inner rows per outer row.
         inner_limit: usize,
+        /// The evaluated entries of the inner SELECT list, as msgpack
+        /// `Vec<ComputedColumn>`. Each evaluates per inner row, over the inner
+        /// fields and the outer fields under `outer_alias`, and joins the
+        /// inner row under its alias. Empty when the list has none.
+        inner_computed: Vec<u8>,
         /// Equi-join pairs `(outer_col, inner_col)`.
         correlation_keys: Vec<(String, String)>,
         /// Alias qualifying inner columns in output rows.
         lateral_alias: String,
         /// Output projection (empty = all columns).
         projection: Vec<JoinProjection>,
+        /// The ON predicate over each merged row, as msgpack `ScanFilter`s
+        /// keyed by qualified field. A merged row that fails it is dropped. A
+        /// LEFT join keeps an outer row none passes. Empty keeps every row.
+        join_filters: Vec<u8>,
         /// LEFT join semantics: preserve outer rows when inner is empty.
         left_join: bool,
         /// The system-time scope every inner scan reads `inner_collection`
@@ -592,12 +606,20 @@ pub enum QueryOp {
         inner_collection: QualifiedCollection,
         /// Base inner filters (non-correlated, msgpack bytes).
         inner_filters: Vec<u8>,
+        /// ORDER BY terms for each outer row's inner rows.
+        inner_order_by: Vec<crate::physical_plan::SortKeySpec>,
+        /// Maximum inner rows per outer row. `usize::MAX` reads every match.
+        inner_limit: usize,
+        /// See `QueryOp::LateralTopK::inner_computed`.
+        inner_computed: Vec<u8>,
         /// Correlated predicates: `(inner_field, outer_field)`.
         correlation_predicates: Vec<(String, String)>,
         /// Alias qualifying inner columns in output rows.
         lateral_alias: String,
         /// Output projection (empty = all columns).
         projection: Vec<JoinProjection>,
+        /// See `QueryOp::LateralTopK::join_filters`.
+        join_filters: Vec<u8>,
         /// LEFT join semantics.
         left_join: bool,
         /// Hard cap on outer rows. Queries that exceed this cap return a

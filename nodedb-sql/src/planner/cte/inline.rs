@@ -933,6 +933,7 @@ mod tests {
             correlation_keys: vec![("id".to_string(), "user_id".to_string())],
             lateral_alias: "best".to_string(),
             projection: Vec::new(),
+            join_filters: Vec::new(),
             left_join: false,
             temporal: crate::TemporalScope::default(),
         });
@@ -956,6 +957,7 @@ mod tests {
             lateral_alias: "recent".to_string(),
             projection: Vec::new(),
             outer_row_cap: 10,
+            join_filters: Vec::new(),
             left_join: false,
         });
         match inline_cte(&plan, "knn", &vector_search_body()) {

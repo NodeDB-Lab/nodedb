@@ -102,9 +102,18 @@ impl<'a> Sites<'a> {
                 condition: Some(condition),
                 ..Self::default()
             },
-            SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })
-            | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. }) => Self {
+            SqlPlan::LateralTopK(LateralTopKPlan {
+                projection,
+                join_filters,
+                ..
+            })
+            | SqlPlan::LateralLoop(LateralLoopPlan {
+                projection,
+                join_filters,
+                ..
+            }) => Self {
                 projection: Some(projection),
+                filters: vec![join_filters],
                 ..Self::default()
             },
             // Every other node names no input column a star beside a

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The ORDER BY of a LATERAL subquery.
+//!
+//! The inner scan sorts the stored inner rows before the join evaluates the
+//! inner SELECT list. So a key that names an evaluated inner alias sorts by
+//! that entry's expression.
+
+use sqlparser::ast;
+
+use super::inner_projection::evaluated_alias;
+use crate::error::Result;
+use crate::planner::sort::{sort_ascending, sort_nulls_first};
+use crate::resolver::ColumnScope;
+use crate::resolver::columns::TableScope;
+use crate::resolver::expr::convert_expr;
+use crate::types::{Projection, SortKey, SqlExpr};
+
+/// The sort keys of `subquery`'s ORDER BY over the inner rows.
+///
+/// `inner_projection` is the inner SELECT list. A bare key that names one of
+/// its evaluated entries sorts by the entry's expression. `ORDER BY ALL` and
+/// no ORDER BY give no key.
+pub(super) fn inner_order_by(
+    subquery: &ast::Query,
+    inner_scope: &TableScope,
+    inner_projection: &[Projection],
+) -> Result<Vec<SortKey>> {
+    let Some(order_by) = &subquery.order_by else {
+        return Ok(Vec::new());
+    };
+    let exprs = match &order_by.kind {
+        ast::OrderByKind::Expressions(exprs) => exprs,
+        ast::OrderByKind::All(_) => return Ok(Vec::new()),
+    };
+    exprs
+        .iter()
+        .map(|o| {
+            let expr = match evaluated_key(&o.expr, inner_projection) {
+                Some(expr) => expr.clone(),
+                None => convert_expr(&o.expr, &ColumnScope::Relations(inner_scope))?,
+            };
+            Ok(SortKey {
+                expr,
+                ascending: sort_ascending(&o.options)?,
+                nulls_first: sort_nulls_first(&o.options)?,
+            })
+        })
+        .collect()
+}
+
+/// The expression of the evaluated inner entry a bare ORDER BY key names.
+fn evaluated_key<'a>(key: &ast::Expr, inner_projection: &'a [Projection]) -> Option<&'a SqlExpr> {
+    let ast::Expr::Identifier(ident) = key else {
+        return None;
+    };
+    let name = crate::parser::normalize::normalize_ident(ident);
+    evaluated_alias(inner_projection, &name)
+}

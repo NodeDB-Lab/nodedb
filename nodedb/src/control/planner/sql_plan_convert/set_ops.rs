@@ -304,8 +304,13 @@ pub(super) fn convert_subquery(
         database_id: ctx.database_id,
         plan: PhysicalPlan::Query(QueryOp::PostProcess {
             input: Box::new(child),
-            filters: super::filter::serialize_filters(filters)?,
-            projection: lower_subquery_projection(projection, window_functions)?,
+            // A filter over merged rows reads each field by its qualified key.
+            filters: if merged_doc_body {
+                super::filter::serialize_join_post_filters(filters)?
+            } else {
+                super::filter::serialize_filters(filters)?
+            },
+            projection: lower_subquery_projection(projection, window_functions, merged_doc_body)?,
             computed_columns: super::aggregate::extract_computed_columns(
                 projection,
                 window_functions,
@@ -340,9 +345,12 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
             | QueryOp::LateralTopK { .. }
             | QueryOp::LateralLoop { .. },
         ) => true,
+        // A tail that keeps every field passes its input's row keys through.
+        PhysicalPlan::Query(QueryOp::PostProcess {
+            input, projection, ..
+        }) => projection.is_empty() && is_merged_doc_body(input),
         PhysicalPlan::Query(
             QueryOp::ProviderScan { .. }
-            | QueryOp::PostProcess { .. }
             | QueryOp::SetOp { .. }
             | QueryOp::Aggregate { .. }
             | QueryOp::PartialAggregate { .. }
@@ -373,6 +381,9 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
 ///
 /// A bare column keeps its unqualified name (the flattened row's column key); a
 /// star selects every column, so no column pruning is applied (empty = all).
+/// Over a join's merged rows (`merged_doc_body`) a qualified column keeps its
+/// qualifier, so it names one relation's field and DISTINCT compares only it.
+/// There a qualified star `q.*` keeps every field under the qualifier `q`.
 ///
 /// A computed item is projected under its alias: the tail evaluates the
 /// expression over the materialized rows and emits the value under that name,
@@ -389,20 +400,29 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
 pub(super) fn lower_subquery_projection(
     projection: &[Projection],
     window_functions: &[WindowSpec],
+    merged_doc_body: bool,
 ) -> crate::Result<Vec<String>> {
+    let row_key = |name: &str| {
+        if merged_doc_body {
+            name.to_string()
+        } else {
+            name.rsplit('.').next().unwrap_or(name).to_string()
+        }
+    };
     let mut names = Vec::with_capacity(projection.len() + window_functions.len());
     for p in projection {
         match p {
-            Projection::Column(qname) => {
-                names.push(qname.rsplit('.').next().unwrap_or(qname).to_string());
+            Projection::Column(qname) => names.push(row_key(qname)),
+            Projection::QualifiedStar(qualifier) if merged_doc_body => {
+                names.push(format!("{qualifier}.*"));
             }
             Projection::Star | Projection::QualifiedStar(_) => return Ok(Vec::new()),
             Projection::Computed { alias, .. } => names.push(alias.clone()),
             Projection::CpComputed { expr, .. } => {
                 for column in nodedb_sql::types::plan::referenced_columns(expr) {
-                    let bare = column.rsplit('.').next().unwrap_or(&column).to_string();
-                    if !names.contains(&bare) {
-                        names.push(bare);
+                    let key = row_key(&column);
+                    if !names.contains(&key) {
+                        names.push(key);
                     }
                 }
             }

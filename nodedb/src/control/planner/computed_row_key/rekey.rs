@@ -4,7 +4,7 @@
 
 use nodedb_sql::types::{Projection, SortKey, SqlExpr, WindowSpec};
 
-use super::key::computed_row_key;
+use super::key::{computed_display_name, computed_row_key};
 
 /// Each output name a plan's rows carry under another key, with that key.
 pub(super) type RowKeys = Vec<(String, String)>;
@@ -82,6 +82,34 @@ pub(super) fn lateral_renames(projection: &[Projection]) -> RowKeys {
         .collect()
 }
 
+/// Rekey the evaluated entries of a LATERAL inner SELECT list, and return
+/// each output name with the key its value reads.
+///
+/// The join reads every stored inner field, so an evaluated entry and a
+/// stored column can share one name. Each evaluated entry therefore writes
+/// under its own internal key, star or no star. A renamed column reads its
+/// source column. An entry already keyed keeps its key.
+pub(super) fn rekey_lateral_inner(projection: &mut [Projection]) -> RowKeys {
+    let mut keys = lateral_renames(projection);
+    for (position, item) in projection.iter_mut().enumerate() {
+        let Projection::Computed { expr, alias } = item else {
+            continue;
+        };
+        if matches!(expr, SqlExpr::Column { .. }) {
+            continue;
+        }
+        let shown = computed_display_name(alias).into_owned();
+        if shown != *alias {
+            keys.push((shown, alias.clone()));
+            continue;
+        }
+        let key = computed_row_key(position, alias);
+        let old = std::mem::replace(alias, key.clone());
+        keys.push((old, key));
+    }
+    keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +167,24 @@ mod tests {
         }];
         assert!(rekey_projection(&mut projection, &mut [], &mut []).is_empty());
         assert!(matches!(&projection[0], Projection::Computed { alias, .. } if alias == "a"));
+    }
+
+    /// An evaluated inner entry writes under its own key without a star.
+    #[test]
+    fn a_lateral_inner_entry_takes_its_own_key() {
+        let mut projection = vec![
+            Projection::Computed {
+                expr: plus_one("amount"),
+                alias: "amount".into(),
+            },
+            Projection::Column("cust_id".into()),
+        ];
+        let keys = rekey_lateral_inner(&mut projection);
+        let key = computed_row_key(0, "amount");
+        assert_eq!(keys, vec![("amount".to_string(), key.clone())]);
+        assert!(matches!(&projection[0], Projection::Computed { alias, .. } if *alias == key));
+        // A second walk keeps the key.
+        assert_eq!(rekey_lateral_inner(&mut projection), keys);
     }
 
     #[test]

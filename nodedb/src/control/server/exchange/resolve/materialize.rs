@@ -206,9 +206,11 @@ pub(super) async fn materialize_providers(
             inner_filters,
             inner_order_by,
             inner_limit,
+            inner_computed,
             correlation_keys,
             lateral_alias,
             projection,
+            join_filters,
             left_join,
             inner_system_time,
         }) => {
@@ -226,9 +228,11 @@ pub(super) async fn materialize_providers(
                 inner_filters,
                 inner_order_by,
                 inner_limit,
+                inner_computed,
                 correlation_keys,
                 lateral_alias,
                 projection,
+                join_filters,
                 left_join,
                 inner_system_time,
             }))
@@ -239,9 +243,13 @@ pub(super) async fn materialize_providers(
             outer_alias,
             inner_collection,
             inner_filters,
+            inner_order_by,
+            inner_limit,
+            inner_computed,
             correlation_predicates,
             lateral_alias,
             projection,
+            join_filters,
             left_join,
             outer_row_cap,
             inner_system_time,
@@ -258,9 +266,13 @@ pub(super) async fn materialize_providers(
                 outer_alias,
                 inner_collection,
                 inner_filters,
+                inner_order_by,
+                inner_limit,
+                inner_computed,
                 correlation_predicates,
                 lateral_alias,
                 projection,
+                join_filters,
                 left_join,
                 outer_row_cap,
                 inner_system_time,
@@ -301,6 +313,7 @@ pub(super) async fn materialize_providers(
             inputs,
             op,
             columns,
+            computed,
         }) => {
             let mut filled = Vec::with_capacity(inputs.len());
             for input in inputs {
@@ -312,6 +325,7 @@ pub(super) async fn materialize_providers(
                 inputs: filled,
                 op,
                 columns,
+                computed,
             }))
         }
 

@@ -131,16 +131,9 @@ pub(super) fn plan_select(
     }
 
     // 3. Check for JOINs (including LATERAL).
-    if let Some(plan) = try_plan_join(select, &scope, catalog, functions, temporal)? {
-        // ORDER BY sorts the rows the join plan emits. A join emits merged
-        // rows keyed `qualifier.column`. An aggregate over a join emits
-        // group rows keyed by bare column name. A LATERAL plan keeps
-        // references as written.
-        let naming = match &plan {
-            SqlPlan::Join { .. } => ColumnNaming::JoinRow,
-            SqlPlan::Aggregate { .. } => ColumnNaming::OutputRow,
-            _ => ColumnNaming::AsWritten,
-        };
+    if let Some(plan) = try_plan_join(select, &scope, catalog, functions, temporal, tail.order_by)?
+    {
+        let naming = joined_rows_naming(&plan);
         return Ok(PlannedSelect {
             plan,
             scope: scope.with_column_naming(naming),
@@ -148,8 +141,14 @@ pub(super) fn plan_select(
     }
 
     // 3b. Comma-LATERAL syntax: `FROM t, LATERAL (SELECT ...) x`.
-    if let Some(plan) = try_plan_comma_lateral(select, &scope, catalog, functions, temporal)? {
-        return Ok(PlannedSelect { plan, scope });
+    if let Some(plan) =
+        try_plan_comma_lateral(select, &scope, catalog, functions, temporal, tail.order_by)?
+    {
+        let naming = joined_rows_naming(&plan);
+        return Ok(PlannedSelect {
+            plan,
+            scope: scope.with_column_naming(naming),
+        });
     }
 
     // 4. Single-table query.
@@ -456,6 +455,19 @@ pub(crate) fn has_aggregation(select: &Select, functions: &FunctionRegistry) -> 
     false
 }
 
+/// How ORDER BY names the fields of the rows a join plan emits.
+///
+/// A join and a LATERAL join emit merged rows keyed `qualifier.column`, as
+/// does a tail over one. An aggregate over a join emits group rows keyed by
+/// bare column name.
+fn joined_rows_naming(plan: &SqlPlan) -> ColumnNaming {
+    if matches!(plan, SqlPlan::Aggregate { .. }) {
+        ColumnNaming::OutputRow
+    } else {
+        ColumnNaming::JoinRow
+    }
+}
+
 /// Dispatch to the JOIN planner if the FROM contains joins.
 fn try_plan_join(
     select: &Select,
@@ -463,6 +475,7 @@ fn try_plan_join(
     catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
     temporal: TemporalScope,
+    order_by: Option<&ast::OrderBy>,
 ) -> Result<Option<SqlPlan>> {
     if select.from.len() != 1 {
         return Ok(None);
@@ -471,5 +484,7 @@ fn try_plan_join(
     if from.joins.is_empty() {
         return Ok(None);
     }
-    crate::planner::join::plan_join_from_select(select, scope, catalog, functions, temporal)
+    crate::planner::join::plan_join_from_select(
+        select, scope, catalog, functions, temporal, order_by,
+    )
 }

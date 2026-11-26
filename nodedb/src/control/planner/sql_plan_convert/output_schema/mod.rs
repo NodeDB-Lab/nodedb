@@ -10,4 +10,6 @@ pub mod set_op_columns;
 
 pub use build::build_output_schema;
 pub use returning::build_returning_schema;
-pub use set_op_columns::{NoCollectionCatalog, check_set_op_arity, set_op_branch_columns};
+pub use set_op_columns::{
+    NoCollectionCatalog, check_set_op_arity, set_op_branch_columns, set_op_branch_computed,
+};

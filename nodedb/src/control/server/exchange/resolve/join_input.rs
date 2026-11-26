@@ -123,6 +123,20 @@ pub(super) async fn resolve_join_input(
             Ok(Some(Box::new(provider_scan_of_rows(rows, sources))))
         }
 
+        // A LATERAL join reads its outer side on the coordinator, and a tail
+        // runs over rows the coordinator gathers. Either side becomes the
+        // rows it answers.
+        side @ PhysicalPlan::Query(
+            QueryOp::LateralTopK { .. } | QueryOp::LateralLoop { .. } | QueryOp::PostProcess { .. },
+        ) => match Box::pin(materialize_child_rows(state, scope, captures, side)).await? {
+            ChildRows::Rows { rows, sources } => {
+                Ok(Some(Box::new(provider_scan_of_rows(rows, sources))))
+            }
+            ChildRows::Passthrough(_) => Err(crate::Error::Internal {
+                detail: "a materialized join input resolved to a root result".into(),
+            }),
+        },
+
         // Already resolved (ProviderScan{None, ..} or any other plan):
         // pass through.
         other => Ok(Some(Box::new(other))),
@@ -312,6 +326,7 @@ mod tests {
                     vec!["k".to_string(), "data".to_string()],
                     vec!["k".to_string(), "data".to_string()],
                 ],
+                computed: vec![Vec::new(), Vec::new()],
             })),
             mode: ExchangeMode::Gather {
                 as_aggregate: false,

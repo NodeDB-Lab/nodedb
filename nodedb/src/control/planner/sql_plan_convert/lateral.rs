@@ -14,7 +14,7 @@ use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_physical::physical_plan::{JoinProjection, QueryOp};
 
 use super::convert::ConvertContext;
-use super::filter::serialize_filters;
+use super::filter::{serialize_filters, serialize_join_post_filters};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 /// Bundled arguments for [`convert_lateral_top_k`].
@@ -22,12 +22,16 @@ pub(super) struct ConvertLateralTopKParams<'a> {
     pub outer: &'a SqlPlan,
     pub outer_alias: Option<&'a str>,
     pub inner_collection: &'a str,
+    /// The inner SELECT list. Its evaluated entries run per inner row.
+    pub inner_projection: &'a [Projection],
     pub inner_filters: &'a [Filter],
     pub inner_order_by: &'a [SortKey],
     pub inner_limit: usize,
     pub correlation_keys: &'a [(String, String)],
     pub lateral_alias: &'a str,
     pub projection: &'a [Projection],
+    /// The ON predicate over each merged row.
+    pub join_filters: &'a [Filter],
     pub left_join: bool,
     pub temporal: nodedb_sql::temporal::TemporalScope,
     pub tenant_id: TenantId,
@@ -42,12 +46,14 @@ pub(super) fn convert_lateral_top_k(
         outer,
         outer_alias,
         inner_collection,
+        inner_projection,
         inner_filters,
         inner_order_by,
         inner_limit,
         correlation_keys,
         lateral_alias,
         projection,
+        join_filters,
         left_join,
         temporal,
         tenant_id,
@@ -60,6 +66,7 @@ pub(super) fn convert_lateral_top_k(
 
     let inner_filter_bytes = serialize_filters(inner_filters)?;
     let order_by_spec = sort_keys_to_spec(inner_order_by);
+    let inner_computed = serialize_inner_computed(inner_projection)?;
     let join_projection = projection_to_join_projections(projection);
     let inner_coll_qualified =
         nodedb_types::QualifiedCollection::new(ctx.database_id, inner_collection);
@@ -75,9 +82,11 @@ pub(super) fn convert_lateral_top_k(
             inner_filters: inner_filter_bytes,
             inner_order_by: order_by_spec,
             inner_limit,
+            inner_computed,
             correlation_keys: correlation_keys.to_vec(),
             lateral_alias: lateral_alias.to_string(),
             projection: join_projection,
+            join_filters: serialize_join_post_filters(join_filters)?,
             left_join,
             inner_system_time: temporal.system_time,
         }),
@@ -95,6 +104,8 @@ pub(super) struct ConvertLateralLoopParams<'a> {
     pub lateral_alias: &'a str,
     pub projection: &'a [Projection],
     pub outer_row_cap: usize,
+    /// The ON predicate over each merged row.
+    pub join_filters: &'a [Filter],
     pub left_join: bool,
     pub tenant_id: TenantId,
     pub ctx: &'a ConvertContext,
@@ -112,6 +123,7 @@ pub(super) fn convert_lateral_loop(
         lateral_alias,
         projection,
         outer_row_cap,
+        join_filters,
         left_join,
         tenant_id,
         ctx,
@@ -132,6 +144,8 @@ pub(super) fn convert_lateral_loop(
         nodedb_types::QualifiedCollection::new(ctx.database_id, &inner_collection);
     let inner_filter_bytes = inner_filters_from_plan(inner)?;
     let inner_system_time = inner_system_time_from_plan(inner)?;
+    let inner_read = inner_read_from_plan(inner);
+    let inner_computed = serialize_inner_computed(inner_read.projection)?;
     let join_projection = projection_to_join_projections(projection);
 
     Ok(vec![PhysicalTask {
@@ -143,9 +157,13 @@ pub(super) fn convert_lateral_loop(
             outer_alias: outer_alias_str,
             inner_collection: inner_qualified_collection,
             inner_filters: inner_filter_bytes,
+            inner_order_by: sort_keys_to_spec(inner_read.sort_keys),
+            inner_limit: inner_read.limit.unwrap_or(usize::MAX),
+            inner_computed,
             correlation_predicates: correlation_predicates.to_vec(),
             lateral_alias: lateral_alias.to_string(),
             projection: join_projection,
+            join_filters: serialize_join_post_filters(join_filters)?,
             left_join,
             outer_row_cap,
             inner_system_time,
@@ -224,6 +242,84 @@ fn inner_system_time_from_plan(plan: &SqlPlan) -> crate::Result<nodedb_types::Sy
             ),
         }),
     }
+}
+
+/// What a loop's inner scan takes from its inner plan beyond its filters.
+struct InnerRead<'a> {
+    projection: &'a [Projection],
+    sort_keys: &'a [SortKey],
+    limit: Option<usize>,
+}
+
+/// The SELECT list, ORDER BY and LIMIT of a loop's inner plan. A point read
+/// or an index lookup carries no ORDER BY of its own.
+fn inner_read_from_plan(plan: &SqlPlan) -> InnerRead<'_> {
+    if let SqlPlan::Scan {
+        projection,
+        sort_keys,
+        limit,
+        ..
+    }
+    | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+        projection,
+        sort_keys,
+        limit,
+        ..
+    }) = plan
+    {
+        return InnerRead {
+            projection,
+            sort_keys,
+            limit: *limit,
+        };
+    }
+    if let SqlPlan::PointGet { projection, .. } = plan {
+        return InnerRead {
+            projection,
+            sort_keys: &[],
+            limit: None,
+        };
+    }
+    // `inner_system_time_from_plan` refuses every other inner plan first.
+    InnerRead {
+        projection: &[],
+        sort_keys: &[],
+        limit: None,
+    }
+}
+
+/// The evaluated entries of a LATERAL inner SELECT list as msgpack
+/// `Vec<ComputedColumn>`, empty when it has none.
+///
+/// An inner column is unqualified and an outer column keeps its qualifier.
+/// The executor evaluates each entry over the inner fields under their own
+/// names and the outer fields under the outer alias, so qualified naming
+/// reads both.
+fn serialize_inner_computed(projection: &[Projection]) -> crate::Result<Vec<u8>> {
+    let computed: Vec<crate::bridge::expr_eval::ComputedColumn> = projection
+        .iter()
+        .filter_map(|entry| match entry {
+            Projection::Computed { expr, alias }
+                if !matches!(expr, nodedb_sql::types::SqlExpr::Column { .. }) =>
+            {
+                Some(crate::bridge::expr_eval::ComputedColumn {
+                    alias: alias.clone(),
+                    expr: super::expr::sql_expr_to_bridge_expr_qualified(expr),
+                })
+            }
+            Projection::Computed { .. }
+            | Projection::CpComputed { .. }
+            | Projection::Column(_)
+            | Projection::Star
+            | Projection::QualifiedStar(_) => None,
+        })
+        .collect();
+    if computed.is_empty() {
+        return Ok(Vec::new());
+    }
+    zerompk::to_msgpack_vec(&computed).map_err(|e| crate::Error::Internal {
+        detail: format!("serialize LATERAL inner computed columns: {e}"),
+    })
 }
 
 /// Convert `SortKey` list to its physical form.

@@ -130,19 +130,23 @@ pub(in crate::planner::select) fn apply_order_by(
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let sort_scope = scope.with_output_names(
-            extended
-                .iter()
-                .map(|a| a.alias.clone())
-                .chain(select_output_aliases(select_items)),
-        );
+        let output_names: Vec<String> = extended
+            .iter()
+            .map(|a| a.alias.clone())
+            .chain(select_output_aliases(select_items))
+            .collect();
+        let sort_scope = scope.with_output_names(output_names.iter().cloned());
+        // The GROUP BY keys name the aggregate's input fields, so a sort key
+        // is compared with them in that naming.
+        let key_scope = input_scope.with_output_names(output_names.iter().cloned());
         let keys = exprs
             .iter()
             .zip(&bound)
             .map(|(o, expr)| {
                 let converted = convert_expr(expr, &ColumnScope::Relations(&sort_scope))?;
+                let key_form = convert_expr(expr, &ColumnScope::Relations(&key_scope))?;
                 Ok(SortKey {
-                    expr: computed_group_key_ref(converted, group_by),
+                    expr: computed_group_key_ref(converted, &key_form, group_by),
                     ascending: sort_ascending(&o.options)?,
                     nulls_first: sort_nulls_first(&o.options)?,
                 })
@@ -304,6 +308,28 @@ pub(in crate::planner::select) fn apply_order_by(
                 scope,
             )?),
         })),
+        // A tail over a join's merged rows sorts them before it projects,
+        // so it takes the keys itself. A second tail would read rows the
+        // first one already narrowed.
+        SqlPlan::Subquery {
+            input,
+            filters,
+            projection,
+            window_functions,
+            sort_keys: own_keys,
+            offset: 0,
+            distinct,
+            limit: None,
+        } if own_keys.is_empty() && reads_joined_rows(input) => Ok(SqlPlan::Subquery {
+            input: input.clone(),
+            filters: filters.clone(),
+            projection: projection.clone(),
+            window_functions: window_functions.clone(),
+            sort_keys,
+            offset: 0,
+            distinct: *distinct,
+            limit: None,
+        }),
         // The clause is non-empty here (`exprs` was checked above), so these
         // keys were asked for. A variant with no slot to hold them must not
         // pass through unchanged — that answers the query in whatever order
@@ -311,6 +337,27 @@ pub(in crate::planner::select) fn apply_order_by(
         // tail instead.
         other => post_process(other.clone(), sort_keys, None, 0),
     }
+}
+
+/// Whether `plan` emits a join's merged rows: a join, a LATERAL join, or a
+/// tail over one that passes every field through.
+fn reads_joined_rows(plan: &SqlPlan) -> bool {
+    if matches!(
+        plan,
+        SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_)
+    ) {
+        return true;
+    }
+    if let SqlPlan::Subquery {
+        input, projection, ..
+    } = plan
+    {
+        return projection
+            .iter()
+            .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+            && reads_joined_rows(input);
+    }
+    false
 }
 
 /// `expr` as a reference to the group-row column of the computed GROUP BY key
@@ -322,11 +369,15 @@ pub(in crate::planner::select) fn apply_order_by(
 /// NULL, so the sort key reads the key's column instead. `SqlExpr` has no
 /// `PartialEq`, so the match compares the `Debug` rendering. Both sides pass
 /// through `convert_expr`, so equal expressions render identically.
-fn computed_group_key_ref(expr: SqlExpr, group_by: &[SqlExpr]) -> SqlExpr {
-    if matches!(expr, SqlExpr::Column { .. }) {
+///
+/// `key_form` is the same key converted in the naming of the aggregate's
+/// input rows, the naming the GROUP BY keys carry. Over a join that naming
+/// keeps each qualifier, while `expr` names the group row's bare fields.
+fn computed_group_key_ref(expr: SqlExpr, key_form: &SqlExpr, group_by: &[SqlExpr]) -> SqlExpr {
+    if matches!(key_form, SqlExpr::Column { .. }) {
         return expr;
     }
-    let rendered = format!("{expr:?}");
+    let rendered = format!("{key_form:?}");
     match group_by
         .iter()
         .position(|key| format!("{key:?}") == rendered)

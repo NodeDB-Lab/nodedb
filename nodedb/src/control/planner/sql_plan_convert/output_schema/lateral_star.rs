@@ -99,7 +99,8 @@ pub(super) fn lateral_star_sides<C: SqlCatalog + ?Sized>(
 /// The join reads every stored field of each row. An empty list or a star
 /// keeps them all. A list of columns keeps only those, each under its output
 /// name, so the side lists them and no other field. A column of another
-/// relation reads its own qualified key.
+/// relation reads its own qualified key. An evaluated entry reads the key
+/// the join writes its value under, and shows its alias.
 pub(super) fn projected_side(
     inner: &LateralInner<'_>,
     lateral_alias: &str,
@@ -131,11 +132,22 @@ pub(super) fn projected_side(
                 expr: SqlExpr::Column { table, name },
                 alias,
             } => (table.as_deref(), name.as_str(), alias.as_str()),
-            // The planner refuses every other inner entry.
-            Projection::Computed { .. }
-            | Projection::CpComputed { .. }
-            | Projection::Star
-            | Projection::QualifiedStar(_) => return Ok(None),
+            Projection::Computed { alias, .. } => {
+                columns.push(OutputColumn {
+                    display_name: crate::control::planner::computed_row_key::computed_display_name(
+                        alias,
+                    )
+                    .into_owned(),
+                    lookup_key: format!("{lateral_alias}.{alias}"),
+                    ty: DdlColType::Text,
+                });
+                continue;
+            }
+            // A star beside other entries lists no closed set of columns,
+            // and the planner refuses a Control-Plane entry.
+            Projection::CpComputed { .. } | Projection::Star | Projection::QualifiedStar(_) => {
+                return Ok(None);
+            }
         };
         let (lookup_key, ty) = match qualifier {
             Some(qualifier) if qualifier != lateral_alias => {

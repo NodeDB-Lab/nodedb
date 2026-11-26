@@ -29,6 +29,7 @@ use nodedb_sql::types::{
 
 use super::build::build_output_schema;
 use super::cte_types::CteTypesCatalog;
+use crate::control::server::response_shape::schema::CpComputedColumn;
 
 /// A catalog that resolves no collection, for a converter that holds no
 /// catalog. Every `*` it sees is schemaless.
@@ -58,6 +59,16 @@ pub fn set_op_branch_columns(
         return Ok(Vec::new());
     }
     Ok(schema.columns.into_iter().map(|c| c.lookup_key).collect())
+}
+
+/// The Control-Plane computed columns of `branch`'s SELECT list, in
+/// SELECT-list order. A catalog lookup error is returned.
+pub fn set_op_branch_computed(
+    branch: &SqlPlan,
+    catalog: &dyn SqlCatalog,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<Vec<CpComputedColumn>, SqlError> {
+    Ok(build_output_schema(std::slice::from_ref(branch), catalog, database_id, None)?.cp_computed)
 }
 
 /// Whether the `*` of `plan` expands into a known column order. `ctes`

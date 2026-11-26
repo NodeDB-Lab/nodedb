@@ -147,13 +147,16 @@ fn plan_query_at(
             right,
             set_quantifier,
         } => crate::planner::union::plan_set_operation(
-            op,
-            left,
-            right,
-            set_quantifier,
+            crate::planner::union::SetOperation {
+                op,
+                left,
+                right,
+                quantifier: set_quantifier,
+            },
             catalog,
             functions,
             temporal,
+            statement_output,
         ),
         _ => Err(SqlError::Unsupported {
             detail: format!("query body type: {}", query.body),

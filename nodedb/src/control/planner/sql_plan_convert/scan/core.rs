@@ -57,7 +57,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
         // The provider tail evaluates computed columns before it prunes, so
         // the pruning list keeps each computed alias the output schema reads.
         let proj_names =
-            super::super::set_ops::lower_subquery_projection(projection, window_functions)?;
+            super::super::set_ops::lower_subquery_projection(projection, window_functions, false)?;
         let sort = convert_sort_keys(sort_keys);
         return Ok(vec![PhysicalTask {
             tenant_id,
@@ -96,6 +96,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
         tail_projection: super::super::set_ops::lower_subquery_projection(
             projection,
             window_functions,
+            false,
         )?,
         computed_columns: computed_bytes,
         window_functions: window_bytes,

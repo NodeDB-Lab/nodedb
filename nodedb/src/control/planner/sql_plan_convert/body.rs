@@ -10,7 +10,9 @@ use crate::types::TenantId;
 use nodedb_physical::physical_plan::{ExchangeMode, ExchangeOp, QueryOp, SetOpKind};
 
 use super::convert::{ConvertContext, convert_one};
-use super::output_schema::{NoCollectionCatalog, check_set_op_arity, set_op_branch_columns};
+use super::output_schema::{
+    NoCollectionCatalog, check_set_op_arity, set_op_branch_columns, set_op_branch_computed,
+};
 
 /// Lower a derived-table body to ONE physical relation for a post-processor
 /// or an input-sourced aggregate.
@@ -36,7 +38,7 @@ pub(super) fn convert_body_to_single_plan(
             } else {
                 SetOpKind::UnionAll
             };
-            let columns = branch_columns(inputs.iter(), tenant_id, ctx)?;
+            let BranchShapes { columns, computed } = branch_shapes(inputs.iter(), tenant_id, ctx)?;
             let inputs = inputs
                 .iter()
                 .map(|branch| convert_body_to_single_plan(branch, tenant_id, ctx))
@@ -45,6 +47,7 @@ pub(super) fn convert_body_to_single_plan(
                 inputs,
                 op,
                 columns,
+                computed,
             }))
         }
         SqlPlan::Intersect { left, right, all } => {
@@ -137,7 +140,7 @@ fn convert_binary_set_op(
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<PhysicalPlan> {
-    let columns = branch_columns([left, right], tenant_id, ctx)?;
+    let BranchShapes { columns, computed } = branch_shapes([left, right], tenant_id, ctx)?;
     let inputs = vec![
         convert_body_to_single_plan(left, tenant_id, ctx)?,
         convert_body_to_single_plan(right, tenant_id, ctx)?,
@@ -146,21 +149,36 @@ fn convert_binary_set_op(
         inputs,
         op,
         columns,
+        computed,
     }))
 }
 
-/// Each branch's column positions, in branch order. Branches whose declared
-/// column counts differ are refused with SQL's arity error.
+/// What a set operation reads from each of its branches, in branch order.
+struct BranchShapes {
+    /// Each branch's column positions.
+    columns: Vec<Vec<String>>,
+    /// Each branch's Control-Plane computed columns, as msgpack
+    /// `Vec<ComputedColumn>`. Empty for a branch with none.
+    computed: Vec<Vec<u8>>,
+}
+
+/// Each branch's column positions and Control-Plane computed columns, in
+/// branch order. Branches whose declared column counts differ are refused
+/// with SQL's arity error.
 ///
 /// A `*` expands against the stored catalog, read through the converter's
 /// credentials, so a strict, columnar or timeseries `*` compares by its
 /// declared order. A converter with no credentials reads no catalog, and a
 /// `*` it sees is schemaless.
-fn branch_columns<'a>(
+///
+/// Each branch's computed columns evaluate over that branch's rows. The
+/// statement's output schema announces only the first branch's, so the
+/// response shaper cannot evaluate them for the other branches.
+fn branch_shapes<'a>(
     branches: impl IntoIterator<Item = &'a SqlPlan>,
     tenant_id: TenantId,
     ctx: &ConvertContext,
-) -> crate::Result<Vec<Vec<String>>> {
+) -> crate::Result<BranchShapes> {
     let map = |error| crate::control::planner::plan_error_map::map_plan_error(error, tenant_id);
     let stored = ctx.credentials.as_ref().map(|credentials| {
         crate::control::planner::catalog_adapter::OriginCatalog::new(
@@ -176,12 +194,28 @@ fn branch_columns<'a>(
         Some(catalog) => catalog,
         None => &NoCollectionCatalog,
     };
-    let columns = branches
-        .into_iter()
-        .map(|branch| set_op_branch_columns(branch, catalog, ctx.database_id).map_err(map))
-        .collect::<crate::Result<Vec<_>>>()?;
+    let mut columns = Vec::new();
+    let mut computed = Vec::new();
+    for branch in branches {
+        columns.push(set_op_branch_columns(branch, catalog, ctx.database_id).map_err(map)?);
+        let branch_computed = set_op_branch_computed(branch, catalog, ctx.database_id)
+            .map_err(map)?
+            .into_iter()
+            .map(|column| crate::bridge::expr_eval::ComputedColumn {
+                alias: column.alias,
+                expr: column.expr,
+            })
+            .collect::<Vec<_>>();
+        computed.push(if branch_computed.is_empty() {
+            Vec::new()
+        } else {
+            zerompk::to_msgpack_vec(&branch_computed).map_err(|e| crate::Error::Internal {
+                detail: format!("serialize set-operation computed columns: {e}"),
+            })?
+        });
+    }
     check_set_op_arity(&columns).map_err(map)?;
-    Ok(columns)
+    Ok(BranchShapes { columns, computed })
 }
 
 /// Wrap a sharded relation in `Exchange{Gather}` so its gather runs exactly
@@ -253,6 +287,7 @@ mod tests {
                 inputs,
                 op,
                 columns,
+                ..
             }) => {
                 assert_eq!(op, SetOpKind::UnionAll);
                 assert_eq!(columns, vec![vec!["x".to_string()], vec!["x".to_string()]]);
@@ -284,6 +319,7 @@ mod tests {
             inputs,
             op,
             columns,
+            computed,
         }) = plan
         else {
             panic!("expected SetOp");
@@ -300,7 +336,8 @@ mod tests {
             !PhysicalPlan::Query(QueryOp::SetOp {
                 inputs,
                 op,
-                columns
+                columns,
+                computed,
             })
             .is_sharded_source()
         );

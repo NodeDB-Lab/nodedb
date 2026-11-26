@@ -147,7 +147,11 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
     // as `left_input` so the executor runs it first. Sharded nested
     // joins are wrapped in Exchange{Broadcast} so the coordinator
     // gathers the nested join result and embeds it.
-    let left_input = if matches!(left, SqlPlan::Join { .. }) {
+    // A LATERAL side reads its outer side on the coordinator, so it embeds
+    // whole and never broadcasts.
+    let left_input = if super::join_side::reads_lateral_rows(left) {
+        Some(super::join_side::embedded_side(left, tenant_id, ctx)?)
+    } else if matches!(left, SqlPlan::Join { .. }) {
         let inner_tasks = convert_one(left, tenant_id, ctx)?;
         inner_tasks.into_iter().next().map(|t| {
             let plan = t.plan;
@@ -166,7 +170,21 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
         // name via `left_collection`.
         super::super::aggregate::inline_join_side(left, tenant_id, ctx)?
     };
-    let right_input = super::super::aggregate::inline_join_side(right, tenant_id, ctx)?;
+    // A LATERAL inner side that evaluates entries joins through a tail that
+    // adds each entry's value to the stored row.
+    let right_tail = super::join_side::lateral_inner_tail(right);
+    let right_input = match &right_tail {
+        Some(tail) => Some(super::join_side::embedded_side(tail, tenant_id, ctx)?),
+        None if super::join_side::reads_lateral_rows(right) => {
+            Some(super::join_side::embedded_side(right, tenant_id, ctx)?)
+        }
+        None => super::super::aggregate::inline_join_side(right, tenant_id, ctx)?,
+    };
+    // An embedded side reads its rows from its input and names no routing
+    // collection, as an embedded temporal side does.
+    if right_tail.is_some() {
+        right_collection.clear();
+    }
 
     let mut left_scan_filters = side_scan_filters(left, left_input.is_some())?;
     let mut right_scan_filters = side_scan_filters(right, right_input.is_some())?;
@@ -192,6 +210,14 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
     // SqlPlan shape. After the RIGHT→LEFT swap, we swap the resulting hints too.
     let bitmap_hints = nodedb_sql::planner::bitmap_emit::hashjoin::analyze_join_sides(left, right);
     let (mut raw_left_bm, mut raw_right_bm) = (bitmap_hints.left, bitmap_hints.right);
+    // A side the coordinator materializes reads its rows from its embedded
+    // plan, so no index bitmap narrows it.
+    if super::join_side::reads_lateral_rows(left) {
+        raw_left_bm = None;
+    }
+    if right_tail.is_some() || super::join_side::reads_lateral_rows(right) {
+        raw_right_bm = None;
+    }
     if join_type.as_str() == "right" {
         std::mem::swap(&mut raw_left_bm, &mut raw_right_bm);
     }

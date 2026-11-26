@@ -25,7 +25,7 @@ use nodedb_sql::types::{
     TimeseriesScanPlan,
 };
 
-use super::rekey::{RowKeys, lateral_renames};
+use super::rekey::{RowKeys, rekey_lateral_inner};
 use super::rename::{Renamer, Source};
 use super::sites::Sites;
 
@@ -119,6 +119,7 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
         SqlPlan::Subquery {
             input, projection, ..
         } => {
+            let qualifier = lateral_alias_of(input);
             let inner = walk(input, definitions);
             let passed = if passes_rows(projection) {
                 inner.keys.clone()
@@ -126,28 +127,42 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
                 RowKeys::new()
             };
             Children {
-                inputs: vec![(None, inner.keys)],
+                inputs: vec![(qualifier, inner.keys)],
                 sources: inner.sources,
                 passed,
             }
         }
         SqlPlan::Aggregate { input, .. } => {
+            let qualifier = lateral_alias_of(input);
             let inner = walk(input, definitions);
             Children {
-                inputs: vec![(None, inner.keys)],
+                inputs: vec![(qualifier, inner.keys)],
                 sources: inner.sources,
                 passed: RowKeys::new(),
             }
         }
-        SqlPlan::Join { left, right, .. } => {
+        // A join that keeps every merged field passes its sides' keys to a
+        // tail over it.
+        SqlPlan::Join {
+            left,
+            right,
+            projection,
+            ..
+        } => {
             let mut children = Children::default();
             for side in [left, right] {
                 let side = side_of(side, definitions);
                 children.sources.extend(side.walked.sources);
+                if passes_rows(projection) {
+                    children.passed.extend(side.walked.keys.iter().cloned());
+                }
                 children.inputs.push((side.qualifier, side.walked.keys));
             }
             children
         }
+        // A LATERAL join's rows carry each inner output under the key its
+        // entry reads or writes, whatever its SELECT list keeps. A tail or
+        // an aggregate over the join reads them there too.
         SqlPlan::LateralTopK(LateralTopKPlan {
             outer,
             outer_alias,
@@ -159,10 +174,9 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
             let mut children = lateral_outer(outer, outer_alias.as_deref(), definitions);
             children.sources.push(inner_collection.clone());
             children.sources.push(lateral_alias.clone());
-            children.inputs.push((
-                Some(lateral_alias.clone()),
-                lateral_renames(inner_projection),
-            ));
+            let keys = rekey_lateral_inner(inner_projection);
+            children.passed = keys.clone();
+            children.inputs.push((Some(lateral_alias.clone()), keys));
             children
         }
         SqlPlan::LateralLoop(LateralLoopPlan {
@@ -174,10 +188,9 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
         }) => {
             let mut children = lateral_outer(outer, outer_alias.as_deref(), definitions);
             children.sources.push(lateral_alias.clone());
-            children.inputs.push((
-                Some(lateral_alias.clone()),
-                lateral_renames(read_projection(inner)),
-            ));
+            let keys = rekey_lateral_inner(read_projection_mut(inner));
+            children.passed = keys.clone();
+            children.inputs.push((Some(lateral_alias.clone()), keys));
             children
         }
         SqlPlan::Cte(CtePlan {
@@ -302,7 +315,8 @@ struct Side {
 }
 
 /// Walk one join side. A stored read qualifies its keys by its alias, else
-/// its collection name. A renamed LATERAL inner column reads its source.
+/// its collection name. A renamed LATERAL inner column reads its source, and
+/// an evaluated one writes under its own key.
 fn side_of(plan: &mut SqlPlan, definitions: &[Definition]) -> Side {
     let mut walked = walk(plan, definitions);
     let qualifier = if let SqlPlan::Scan {
@@ -312,7 +326,7 @@ fn side_of(plan: &mut SqlPlan, definitions: &[Definition]) -> Side {
         ..
     } = plan
     {
-        walked.keys.extend(lateral_renames(projection));
+        walked.keys.extend(rekey_lateral_inner(projection));
         Some(alias.clone().unwrap_or_else(|| collection.clone()))
     } else if let SqlPlan::PointGet {
         collection, alias, ..
@@ -345,13 +359,25 @@ fn lateral_outer(
 }
 
 /// The SELECT list of a stored read, empty for any other plan.
-fn read_projection(plan: &SqlPlan) -> &[Projection] {
+fn read_projection_mut(plan: &mut SqlPlan) -> &mut [Projection] {
     if let SqlPlan::Scan { projection, .. }
     | SqlPlan::PointGet { projection, .. }
     | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan { projection, .. }) = plan
     {
         projection
     } else {
-        &[]
+        &mut []
+    }
+}
+
+/// The qualifier a LATERAL join's inner fields read under, when `plan` is
+/// one. A tail or an aggregate over it reads those fields by that name.
+fn lateral_alias_of(plan: &SqlPlan) -> Option<String> {
+    if let SqlPlan::LateralTopK(LateralTopKPlan { lateral_alias, .. })
+    | SqlPlan::LateralLoop(LateralLoopPlan { lateral_alias, .. }) = plan
+    {
+        Some(lateral_alias.clone())
+    } else {
+        None
     }
 }

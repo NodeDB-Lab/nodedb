@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! LATERAL join planning: classify correlation shape and emit the appropriate
-//! `SqlPlan::LateralTopK` or `SqlPlan::LateralLoop` variant.
+//! `SqlPlan::LateralTopK`, `SqlPlan::LateralLoop` or hash join body.
 
 use sqlparser::ast;
 
 use super::correlation::analyse_lateral_where;
-use super::inner_projection::inner_projection;
+use super::inner_order::inner_order_by;
+use super::inner_projection::{evaluated_reads_outer, inner_projection};
+use super::outer_clauses::{LateralBody, LateralHashJoin};
 use super::subquery::{
     extract_inner_alias, extract_inner_collection, inner_non_correlated_filters, limit_from_query,
     reject_lateral_offset,
 };
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::sort::{sort_ascending, sort_nulls_first};
-use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
-use crate::resolver::expr::convert_expr;
 use crate::temporal::{TemporalScope, ValidTime};
 use crate::types::*;
 use nodedb_types::SystemTimeScope;
@@ -50,8 +49,9 @@ pub struct LateralJoinArgs<'a> {
 /// Plan a LATERAL subquery join.
 ///
 /// Called when the right side of a JOIN (or a comma-separated FROM item) is a
-/// `TableFactor::Derived { lateral: true, .. }`.
-pub fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<SqlPlan> {
+/// `TableFactor::Derived { lateral: true, .. }`. The outer SELECT body's own
+/// clauses apply to the returned body afterwards.
+pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody> {
     let LateralJoinArgs {
         outer_plan,
         outer_alias,
@@ -110,7 +110,22 @@ pub fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<SqlPlan> {
             functions,
             temporal,
         })
-    } else if has_equi && analysis.non_equi.is_empty() {
+    } else if has_equi
+        && analysis.non_equi.is_empty()
+        && let InnerScan {
+            plan: inner_plan,
+            reads_outer: false,
+        } = build_inner_scan(InnerScanArgs {
+            select,
+            subquery,
+            residual_where: analysis.remaining.clone(),
+            lateral_alias,
+            catalog,
+            temporal,
+            outer_scope,
+            limit: None,
+        })?
+    {
         // Equi-correlated, no LIMIT: rewrite as a regular hash join.
         //
         // The equi correlations become the join keys. The inner side is a bare
@@ -119,24 +134,20 @@ pub fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<SqlPlan> {
         // executor scans the inner collection by name, so the join key columns
         // are available on the merged rows.
         //
+        // The hash join's inner side evaluates each evaluated inner entry over
+        // its stored row. An entry that reads an outer column needs the outer
+        // row, so that shape takes the loop below.
+        //
         // Both sides carry the statement's one temporal scope. A side under a
         // qualifier lowers to its own engine scan, which reads it. The system
         // time and the valid time therefore reach both sides, and a valid-time
         // range is refused on each.
-        let inner_plan = build_inner_scan(InnerScanArgs {
-            select,
-            residual_where: analysis.remaining,
-            lateral_alias,
-            catalog,
-            temporal,
-            outer_scope,
-        })?;
         let equi_on: Vec<(String, String)> = analysis
             .equi_keys
             .into_iter()
             .map(|c| (c.outer_col, c.inner_col))
             .collect();
-        Ok(SqlPlan::Join {
+        Ok(LateralBody::Join(LateralHashJoin {
             left: Box::new(outer_plan),
             right: Box::new(inner_plan),
             on: equi_on,
@@ -146,10 +157,8 @@ pub fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<SqlPlan> {
                 JoinType::Inner
             },
             condition: None,
-            limit: None,
             projection: outer_projection,
-            filters: Vec::new(),
-        })
+        }))
     } else {
         // General correlation — LateralLoop.
         //
@@ -163,21 +172,26 @@ pub fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<SqlPlan> {
         // not duplicated here. The subquery is not routed through `plan_query`
         // because its WHERE references the outer alias, which is not resolvable
         // in the inner FROM scope.
+        // The inner scan sorts and cuts each outer row's inner rows by the
+        // subquery's ORDER BY and LIMIT.
         check_by_name_inner_side(catalog, temporal, &extract_inner_collection(select)?)?;
         let inner_plan = build_inner_scan(InnerScanArgs {
             select,
+            subquery,
             residual_where: analysis.remaining,
             lateral_alias,
             catalog,
             temporal,
             outer_scope,
-        })?;
+            limit: inner_limit,
+        })?
+        .plan;
         let correlation_predicates: Vec<(String, String)> = analysis
             .equi_keys
             .iter()
             .map(|c| (c.inner_col.clone(), c.outer_col.clone()))
             .collect();
-        Ok(SqlPlan::LateralLoop(LateralLoopPlan {
+        Ok(LateralBody::Loop(LateralLoopPlan {
             outer: Box::new(outer_plan),
             outer_alias,
             inner: Box::new(inner_plan),
@@ -185,6 +199,7 @@ pub fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<SqlPlan> {
             lateral_alias: lateral_alias.to_string(),
             projection: outer_projection,
             outer_row_cap: LATERAL_LOOP_CAP,
+            join_filters: Vec::new(),
             left_join,
         }))
     }
@@ -260,11 +275,22 @@ fn check_by_name_inner_side(
 /// Parameters for [`build_inner_scan`].
 struct InnerScanArgs<'a> {
     select: &'a sqlparser::ast::Select,
+    subquery: &'a ast::Query,
     residual_where: Option<ast::Expr>,
     lateral_alias: &'a str,
     catalog: &'a dyn SqlCatalog,
     temporal: TemporalScope,
     outer_scope: &'a TableScope,
+    /// The subquery's LIMIT. `None` reads every matching inner row, and the
+    /// scan then takes no ORDER BY either.
+    limit: Option<usize>,
+}
+
+/// The inner scan of a LATERAL join.
+struct InnerScan {
+    plan: SqlPlan,
+    /// Whether an evaluated inner entry reads an outer column.
+    reads_outer: bool,
 }
 
 /// Build the inner `SqlPlan::Scan` for a LATERAL join.
@@ -272,15 +298,18 @@ struct InnerScanArgs<'a> {
 /// The scan carries the residual WHERE as filters. Correlated non-equi
 /// predicates survive as column-vs-column comparisons and lower to
 /// runtime-bound `*Column` filters downstream; the executor binds the outer
-/// operand per outer row.
-fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<SqlPlan> {
+/// operand per outer row. With a LIMIT the scan also carries the subquery's
+/// ORDER BY.
+fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<InnerScan> {
     let InnerScanArgs {
         select,
+        subquery,
         residual_where,
         lateral_alias,
         catalog,
         temporal,
         outer_scope,
+        limit,
     } = args;
     let inner_collection = extract_inner_collection(select)?;
     let inner_alias = extract_inner_alias(select)?;
@@ -309,24 +338,30 @@ fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<SqlPlan> {
     // scans the inner collection by name, so it reads every stored field
     // and the list narrows only the lateral relation's columns.
     let projection = inner_projection(select, &inner_scope, &names)?;
+    let sort_keys = match limit {
+        Some(_) => inner_order_by(subquery, &inner_scope, &projection)?,
+        None => Vec::new(),
+    };
+    let reads_outer = evaluated_reads_outer(&projection);
     // The lateral subquery's output relation is named by the LATERAL alias, and
     // the inner table alias is private to the subquery. Downstream the scan
     // alias qualifies the inner columns on a merged join row, so it carries the
     // LATERAL alias and `x.a` resolves the way `LateralLoop` and `LateralTopK`
     // already name their inner columns.
-    Ok(SqlPlan::Scan {
+    let plan = SqlPlan::Scan {
         collection: inner_collection,
         alias: Some(lateral_alias.to_string()),
         engine: inner_info.engine,
         filters,
         projection,
-        sort_keys: Vec::new(),
-        limit: None,
+        sort_keys,
+        limit,
         offset: 0,
         distinct: false,
         window_functions: Vec::new(),
         temporal,
-    })
+    };
+    Ok(InnerScan { plan, reads_outer })
 }
 
 /// Parameters for [`plan_lateral_top_k`].
@@ -347,7 +382,7 @@ struct LateralTopKPlanArgs<'a> {
 }
 
 /// Plan the `LateralTopK` variant: equi-correlated + ORDER BY + LIMIT k.
-fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<SqlPlan> {
+fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<LateralBody> {
     let LateralTopKPlanArgs {
         outer_plan,
         outer_alias,
@@ -383,34 +418,16 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<SqlPlan> {
     let inner_filters =
         inner_non_correlated_filters(select, outer_alias.as_deref().unwrap_or(""), &inner_scope)?;
 
-    // Extract ORDER BY from the inner subquery.
-    // For LATERAL inner scans we only need simple column-expression sort keys;
-    // the full search-trigger machinery (vector/hybrid search) is not applicable
-    // here, so we convert expressions directly.
-    let inner_order_by = if let Some(order_by) = &subquery.order_by {
-        match &order_by.kind {
-            ast::OrderByKind::Expressions(exprs) => exprs
-                .iter()
-                .map(|o| {
-                    Ok(SortKey {
-                        expr: convert_expr(&o.expr, &ColumnScope::Relations(&inner_scope))?,
-                        ascending: sort_ascending(&o.options)?,
-                        nulls_first: sort_nulls_first(&o.options)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-            ast::OrderByKind::All(_) => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
+    // The inner scan sorts by the subquery's ORDER BY. A key over an
+    // evaluated inner alias sorts by the entry's expression.
+    let inner_order_by = inner_order_by(subquery, &inner_scope, &inner_projection)?;
 
     let correlation_keys: Vec<(String, String)> = equi_keys
         .into_iter()
         .map(|c| (c.outer_col, c.inner_col))
         .collect();
 
-    Ok(SqlPlan::LateralTopK(LateralTopKPlan {
+    Ok(LateralBody::TopK(LateralTopKPlan {
         outer: Box::new(outer_plan),
         outer_alias,
         inner_collection,
@@ -421,6 +438,7 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<SqlPlan> {
         correlation_keys,
         lateral_alias: lateral_alias.to_string(),
         projection: outer_projection,
+        join_filters: Vec::new(),
         left_join,
         temporal,
     }))

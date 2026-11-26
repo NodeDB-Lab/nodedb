@@ -40,7 +40,69 @@ pub(super) fn plan_derived_side(
     else {
         return Ok(None);
     };
-    let alias = alias.as_ref().ok_or_else(|| SqlError::Unsupported {
+    derived_body_side(
+        subquery,
+        alias.as_ref(),
+        scope,
+        catalog,
+        functions,
+        temporal,
+    )
+    .map(Some)
+}
+
+/// The join side a `RIGHT` or `FULL JOIN LATERAL` plans to.
+///
+/// PostgreSQL takes such a subquery only when it reads no relation before
+/// it, as a plain derived table. A subquery that reads one is refused: the
+/// combining join type must be INNER or LEFT for a LATERAL reference. `None`
+/// when `factor` is not a LATERAL derived table.
+pub(super) fn plan_right_lateral_side(
+    factor: &ast::TableFactor,
+    scope: &TableScope,
+    catalog: &dyn SqlCatalog,
+    functions: &FunctionRegistry,
+    temporal: crate::TemporalScope,
+) -> Result<Option<SqlPlan>> {
+    let ast::TableFactor::Derived {
+        lateral: true,
+        subquery,
+        alias,
+        ..
+    } = factor
+    else {
+        return Ok(None);
+    };
+    // The body plans on its own only when it reads no outer relation.
+    if let Err(error) = crate::planner::select::plan_query(subquery, catalog, functions, temporal) {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "invalid reference to a FROM-clause entry: the combining JOIN type must be \
+                 INNER or LEFT for a LATERAL reference ({error})"
+            ),
+        });
+    }
+    derived_body_side(
+        subquery,
+        alias.as_ref(),
+        scope,
+        catalog,
+        functions,
+        temporal,
+    )
+    .map(Some)
+}
+
+/// The join side the derived table `subquery`, named `alias`, plans to.
+fn derived_body_side(
+    subquery: &ast::Query,
+    alias: Option<&ast::TableAlias>,
+    scope: &TableScope,
+    catalog: &dyn SqlCatalog,
+    functions: &FunctionRegistry,
+    temporal: crate::TemporalScope,
+) -> Result<SqlPlan> {
+    let alias = alias.ok_or_else(|| SqlError::Unsupported {
         detail: "a subquery in a JOIN must have an alias: write JOIN (SELECT ...) AS name ON ..."
             .into(),
     })?;
@@ -54,7 +116,7 @@ pub(super) fn plan_derived_side(
         .table_by_ref(&name)
         .ok_or_else(|| SqlError::UnknownTable { name: name.clone() })?;
     let body = crate::planner::select::plan_query(subquery, catalog, functions, temporal)?;
-    Ok(Some(SqlPlan::Cte(CtePlan {
+    Ok(SqlPlan::Cte(CtePlan {
         definitions: vec![(name.clone(), rekey_join_output(body))],
         outer: Box::new(SqlPlan::Scan {
             collection: name.clone(),
@@ -71,5 +133,5 @@ pub(super) fn plan_derived_side(
             // only names the body.
             temporal: crate::TemporalScope::default(),
         }),
-    })))
+    }))
 }

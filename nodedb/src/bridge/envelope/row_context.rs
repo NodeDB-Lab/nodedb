@@ -161,6 +161,7 @@ mod tests {
             inputs: vec![scan(), scan()],
             op: nodedb_physical::physical_plan::SetOpKind::UnionDistinct,
             columns: vec![Vec::new(), Vec::new()],
+            computed: vec![Vec::new(), Vec::new()],
         });
         assert_eq!(describe_row_context(&plan), RowContext::Flat);
     }

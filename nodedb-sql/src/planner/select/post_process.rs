@@ -55,11 +55,19 @@ pub(in crate::planner::select) fn post_process(
 /// Returns the projection the tail must apply: empty when the body already
 /// emits every sort column (nothing was added, so nothing needs stripping),
 /// otherwise the body's projection as it stood before widening.
+///
+/// A join or a LATERAL join emits merged rows, which carry every field of
+/// every side. Under a computed sort key such a body keeps all of them, and
+/// the tail sorts by the expression and then projects the SELECT list.
 fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec<Projection>> {
     if sort_keys.is_empty() {
         return Ok(Vec::new());
     }
     let variant = input.variant_name();
+    let merged_rows = matches!(
+        input,
+        SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_)
+    );
 
     let Some(projection) = body_projection_mut(input) else {
         // No SELECT-list projection to narrow rows with — every column the
@@ -84,6 +92,12 @@ fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec
                     projection.push(Projection::Column(qualified_name(table.as_deref(), name)));
                     widened = true;
                 }
+            }
+            // Merged rows keep every field once the body drops its SELECT
+            // list, and the tail evaluates the expression over them.
+            _ if merged_rows => {
+                projection.clear();
+                return Ok(original);
             }
             // A computed sort expression's column references cannot be
             // enumerated here, so there is no way to prove they survive a

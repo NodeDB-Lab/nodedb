@@ -183,19 +183,25 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             },
         )?,
         // Set operations take their column names/types from the first
-        // (left) branch, matching standard SQL set-op semantics.
+        // (left) branch, matching standard SQL set-op semantics. The
+        // set-operation resolver evaluates each branch's Control-Plane
+        // columns over that branch's rows, so the shaper evaluates none.
         SqlPlan::Union { inputs, .. } => match inputs.first() {
-            Some(first) => {
-                build_output_schema(std::slice::from_ref(first), catalog, database_id, returning)?
-            }
+            Some(first) => OutputSchema {
+                cp_computed: Vec::new(),
+                ..build_output_schema(std::slice::from_ref(first), catalog, database_id, returning)?
+            },
             None => OutputSchema::default(),
         },
-        SqlPlan::Intersect { left, .. } | SqlPlan::Except { left, .. } => build_output_schema(
-            std::slice::from_ref(left.as_ref()),
-            catalog,
-            database_id,
-            returning,
-        )?,
+        SqlPlan::Intersect { left, .. } | SqlPlan::Except { left, .. } => OutputSchema {
+            cp_computed: Vec::new(),
+            ..build_output_schema(
+                std::slice::from_ref(left.as_ref()),
+                catalog,
+                database_id,
+                returning,
+            )?
+        },
         SqlPlan::RecursiveValue(RecursiveValuePlan { columns, .. }) => OutputSchema {
             columns: columns
                 .iter()

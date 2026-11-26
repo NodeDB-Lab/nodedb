@@ -367,6 +367,7 @@ pub struct LateralTopKVisitArgs<'a> {
     pub correlation_keys: &'a [(String, String)],
     pub lateral_alias: &'a str,
     pub projection: &'a [Projection],
+    pub join_filters: &'a [Filter],
     pub left_join: bool,
     pub temporal: crate::temporal::TemporalScope,
 }
@@ -380,6 +381,7 @@ pub struct LateralLoopVisitArgs<'a> {
     pub lateral_alias: &'a str,
     pub projection: &'a [Projection],
     pub outer_row_cap: usize,
+    pub join_filters: &'a [Filter],
     pub left_join: bool,
 }
 

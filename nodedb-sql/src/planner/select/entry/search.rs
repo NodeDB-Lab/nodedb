@@ -10,7 +10,9 @@ use crate::functions::registry::FunctionRegistry;
 use crate::planner::aggregate_cp_wrap::wrap_aggregate_cp_items;
 use crate::planner::select::array_cell_geom::rewrite_cell_read_query;
 use crate::planner::select::limit::apply_limit;
-use crate::planner::select::order_by::{apply_order_by, try_hybrid_from_projection};
+use crate::planner::select::order_by::{
+    apply_order_by, resolve_order_positions, try_hybrid_from_projection,
+};
 use crate::planner::select::query_tail::QueryTail;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
 use crate::planner::select::select_stmt::{has_aggregation, plan_select};
@@ -33,6 +35,10 @@ pub(super) fn plan_select_query(
         Some(rewrite) => (&rewrite.select, rewrite.order_by.as_ref()),
         None => (select, query.order_by.as_ref()),
     };
+    // `ORDER BY 2` names the second SELECT item. Each positional key becomes
+    // that item before any plan reads the clause.
+    let positioned = resolve_order_positions(query_order_by, &select.projection)?;
+    let query_order_by = positioned.as_deref();
     // ORDER BY / LIMIT belong to the query, not to its SELECT body,
     // but the scan planner needs them to pick an access path that can
     // honour them — so they travel down with the SELECT.

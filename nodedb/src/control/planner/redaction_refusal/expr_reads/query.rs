@@ -109,28 +109,45 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
         QueryOp::LateralTopK {
             inner_filters,
             inner_order_by,
+            inner_computed,
             correlation_keys,
             projection,
+            join_filters,
             ..
         } => {
             out.filter_bytes(inner_filters)?;
+            out.filter_bytes(join_filters)?;
             out.sort_keys(inner_order_by);
+            out.computed_bytes(inner_computed)?;
             out.join_keys(correlation_keys);
             join_renames(projection, out);
         }
         QueryOp::LateralLoop {
             inner_filters,
+            inner_order_by,
+            inner_computed,
             correlation_predicates,
             projection,
+            join_filters,
             ..
         } => {
             out.filter_bytes(inner_filters)?;
+            out.filter_bytes(join_filters)?;
+            out.sort_keys(inner_order_by);
+            out.computed_bytes(inner_computed)?;
             out.join_keys(correlation_predicates);
             join_renames(projection, out);
         }
         // A set operation compares whole rows of its inputs, each checked on
-        // its own. A gather moves rows. A value CTE reads no collection.
-        QueryOp::SetOp { .. } | QueryOp::Exchange(_) | QueryOp::RecursiveValue { .. } => {}
+        // its own. It evaluates each input's Control-Plane computed columns
+        // over that input's stored values. A gather moves rows. A value CTE
+        // reads no collection.
+        QueryOp::SetOp { computed, .. } => {
+            for columns in computed {
+                out.computed_bytes(columns)?;
+            }
+        }
+        QueryOp::Exchange(_) | QueryOp::RecursiveValue { .. } => {}
     }
     Ok(())
 }

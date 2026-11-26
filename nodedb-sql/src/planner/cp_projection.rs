@@ -25,9 +25,11 @@ use crate::types::{Projection, SqlExpr, WindowSpec};
 /// rows and backs the statement's output SELECT. A FROM-less SELECT gets
 /// `None`: the planner evaluates the accessor itself there, and the item
 /// stays an ordinary `Computed` entry. A nested SELECT (subquery, CTE
-/// body, UNION branch, derived table, INSERT or MERGE source) gets `None`
-/// too: the Control Plane evaluates the statement's output rows only, so
-/// the ordinary scope refuses the accessor there.
+/// body, derived table, INSERT or MERGE source, or a branch of a nested set
+/// operation) gets `None` too: the Control Plane evaluates the statement's
+/// output rows only, so the ordinary scope refuses the accessor there. A
+/// branch of the statement's own set operation produces output rows, and
+/// the set-operation resolver evaluates its accessors.
 pub fn cp_projection_scope(scope: &TableScope) -> Option<TableScope> {
     (scope.is_row_scope() && scope.is_statement_output())
         .then(|| scope.clone().allowing_cp_functions())
@@ -154,6 +156,81 @@ pub fn star_beside_computed(
             if window_alias { p } else { to_cp_computed(p) }
         })
         .collect()
+}
+
+/// `projection` with each Control-Plane entry naming its fields by the keys
+/// a join's merged rows carry.
+///
+/// The Control Plane evaluates an entry over the flat output row by bare
+/// field names. A merged row keys a field `qualifier.column`, so a column
+/// `q.c` of an entry reads the field named `q.c`.
+pub fn cp_entries_over_merged_rows(projection: Vec<Projection>) -> Vec<Projection> {
+    projection
+        .into_iter()
+        .map(|entry| match entry {
+            Projection::CpComputed { mut expr, alias } => {
+                name_merged_fields(&mut expr);
+                Projection::CpComputed { expr, alias }
+            }
+            Projection::Computed { .. }
+            | Projection::Column(_)
+            | Projection::Star
+            | Projection::QualifiedStar(_) => entry,
+        })
+        .collect()
+}
+
+/// Rewrite each qualified column of `expr` to the bare field `q.c`.
+fn name_merged_fields(expr: &mut SqlExpr) {
+    match expr {
+        SqlExpr::Column { table, name } => {
+            if let Some(qualifier) = table.take() {
+                *name = format!("{qualifier}.{name}");
+            }
+        }
+        SqlExpr::Literal(_) | SqlExpr::Wildcard | SqlExpr::Subquery(_) => {}
+        SqlExpr::BinaryOp { left, right, .. } => {
+            name_merged_fields(left);
+            name_merged_fields(right);
+        }
+        SqlExpr::UnaryOp { expr, .. }
+        | SqlExpr::Cast { expr, .. }
+        | SqlExpr::IsNull { expr, .. } => name_merged_fields(expr),
+        SqlExpr::Function { args, .. } | SqlExpr::ArrayLiteral(args) => {
+            args.iter_mut().for_each(name_merged_fields);
+        }
+        SqlExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(operand) = operand {
+                name_merged_fields(operand);
+            }
+            for (when, then) in when_then.iter_mut() {
+                name_merged_fields(when);
+                name_merged_fields(then);
+            }
+            if let Some(else_expr) = else_expr {
+                name_merged_fields(else_expr);
+            }
+        }
+        SqlExpr::InList { expr, list, .. } => {
+            name_merged_fields(expr);
+            list.iter_mut().for_each(name_merged_fields);
+        }
+        SqlExpr::Between {
+            expr, low, high, ..
+        } => {
+            name_merged_fields(expr);
+            name_merged_fields(low);
+            name_merged_fields(high);
+        }
+        SqlExpr::Like { expr, pattern, .. } => {
+            name_merged_fields(expr);
+            name_merged_fields(pattern);
+        }
+    }
 }
 
 #[cfg(test)]
