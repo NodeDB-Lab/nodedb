@@ -262,6 +262,9 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         // A column read outside GROUP BY and outside every aggregate: a
         // non-retriable client error.
         sqlstate::GROUPING_ERROR => ErrorCode::BAD_REQUEST,
+        // DISTINCT ON keys that do not match the leftmost ORDER BY keys: a
+        // non-retriable client error.
+        sqlstate::INVALID_COLUMN_REFERENCE => ErrorCode::BAD_REQUEST,
         sqlstate::DATA_EXCEPTION => ErrorCode::DATA_EXCEPTION,
         sqlstate::INVALID_ARGUMENT_FOR_LOGARITHM => ErrorCode::INVALID_ARGUMENT_FOR_LOGARITHM,
         sqlstate::INVALID_ARGUMENT_FOR_POWER_FUNCTION => {

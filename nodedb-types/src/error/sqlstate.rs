@@ -233,6 +233,11 @@ pub const AMBIGUOUS_COLUMN: &str = "42702";
 /// neither a GROUP BY key nor inside an aggregate.
 pub const GROUPING_ERROR: &str = "42803";
 
+/// `42P10` — `invalid_column_reference`: a clause names a column or
+/// expression it cannot take, such as `DISTINCT ON` keys that do not match
+/// the leftmost ORDER BY keys.
+pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
+
 /// `42804` — `datatype_mismatch` (a literal the declared column type cannot
 /// represent, such as a column `DEFAULT` refused at `CREATE`)
 pub const DATATYPE_MISMATCH: &str = "42804";
@@ -493,6 +498,7 @@ mod tests {
             UNDEFINED_COLUMN,
             AMBIGUOUS_COLUMN,
             GROUPING_ERROR,
+            INVALID_COLUMN_REFERENCE,
             UNDEFINED_OBJECT,
             DATATYPE_MISMATCH,
             WRONG_OBJECT_TYPE,
@@ -560,6 +566,7 @@ mod tests {
         assert_eq!(UNDEFINED_COLUMN, "42703");
         assert_eq!(AMBIGUOUS_COLUMN, "42702");
         assert_eq!(GROUPING_ERROR, "42803");
+        assert_eq!(INVALID_COLUMN_REFERENCE, "42P10");
         assert_eq!(UNDEFINED_TABLE, "42P01");
         assert_eq!(INSUFFICIENT_PRIVILEGE, "42501");
         assert_eq!(BAD_COPY_FILE_FORMAT, "22P04");

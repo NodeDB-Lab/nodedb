@@ -108,6 +108,7 @@ pub(super) fn execution_error(context: &str, error: crate::Error) -> ClusterErro
         | crate::Error::TextColumn { .. }
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
+        | crate::Error::InvalidColumnReference { .. }
         | crate::Error::UnknownStrictField { .. }
         | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero

@@ -11,7 +11,8 @@
 //! Execute binds the client's values into the parsed statement instead. So
 //! with placeholders, Parse plans a different statement than Execute does.
 //! It reports only the errors no value can change: an unknown table, column
-//! or function, an ambiguous column, and a column outside GROUP BY. Every
+//! or function, an ambiguous column, a column outside GROUP BY, and DISTINCT
+//! ON keys that do not match the leftmost ORDER BY keys. Every
 //! other error can come from the substituted `NULL`. Examples are a `LIMIT`
 //! or a function argument that must be a literal value, or a type check
 //! against the placeholder. Those errors defer to Execute, which plans with
@@ -43,6 +44,7 @@ pub(super) fn reported_at_parse(state: &str, has_placeholders: bool) -> bool {
                 | sqlstate::AMBIGUOUS_COLUMN
                 | sqlstate::UNDEFINED_FUNCTION
                 | sqlstate::GROUPING_ERROR
+                | sqlstate::INVALID_COLUMN_REFERENCE
         );
     }
     if state == sqlstate::INSUFFICIENT_PRIVILEGE {
@@ -63,6 +65,7 @@ mod tests {
             sqlstate::AMBIGUOUS_COLUMN,
             sqlstate::UNDEFINED_FUNCTION,
             sqlstate::GROUPING_ERROR,
+            sqlstate::INVALID_COLUMN_REFERENCE,
         ] {
             assert!(reported_at_parse(state, false), "{state}");
             assert!(reported_at_parse(state, true), "{state}");

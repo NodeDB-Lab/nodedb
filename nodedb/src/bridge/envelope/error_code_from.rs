@@ -329,6 +329,7 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::WrongObjectType { .. }
             | crate::Error::AmbiguousColumn { .. }
             | crate::Error::UngroupedColumn { .. }
+            | crate::Error::InvalidColumnReference { .. }
             | crate::Error::LimitExceeded { .. }
             | crate::Error::Promql(_)
             | crate::Error::SequencerUnavailable

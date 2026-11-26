@@ -370,6 +370,13 @@ pub enum Error {
     )]
     UngroupedColumn { column: String },
 
+    /// A clause named a column or expression it cannot take, such as
+    /// `DISTINCT ON` keys that do not match the leftmost ORDER BY keys.
+    /// Propagated from `SqlError::InvalidColumnReference`. The pgwire layer
+    /// renders it as SQLSTATE `42P10` (invalid_column_reference).
+    #[error("{detail}")]
+    InvalidColumnReference { detail: String },
+
     /// A write body carried a field the collection's strict schema does not
     /// declare. The same condition the planner reports as an unknown column,
     /// detected at encode time for the transports that bypass the planner:

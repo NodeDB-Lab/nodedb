@@ -95,6 +95,13 @@ pub enum SqlError {
     )]
     UngroupedColumn { column: String },
 
+    /// A clause names a column or expression it cannot take, such as
+    /// `DISTINCT ON` keys that do not match the leftmost ORDER BY keys.
+    /// PostgreSQL rejects the same input with SQLSTATE `42P10`
+    /// (`invalid_column_reference`).
+    #[error("{detail}")]
+    InvalidColumnReference { detail: String },
+
     #[error("type mismatch: {detail}")]
     TypeMismatch { detail: String },
 

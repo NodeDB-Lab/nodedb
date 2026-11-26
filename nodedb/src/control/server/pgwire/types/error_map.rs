@@ -131,6 +131,9 @@ fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, String) {
         crate::Error::UngroupedColumn { .. } => {
             ("ERROR", sqlstate::GROUPING_ERROR, err.to_string())
         }
+        crate::Error::InvalidColumnReference { detail } => {
+            ("ERROR", sqlstate::INVALID_COLUMN_REFERENCE, detail.clone())
+        }
         crate::Error::UnknownStrictField { .. } => {
             ("ERROR", sqlstate::UNDEFINED_COLUMN, err.to_string())
         }

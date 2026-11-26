@@ -214,6 +214,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::TextColumn { .. }
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
+            | Error::InvalidColumnReference { .. }
             | Error::UnknownStrictField { .. }
             | Error::ReservedStrictField { .. }
             | Error::DivisionByZero

@@ -93,6 +93,7 @@ impl GatewayErrorMap {
             | Error::TextColumn { .. }
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
+            | Error::InvalidColumnReference { .. }
             | Error::UnknownStrictField { .. }
             | Error::ReservedStrictField { .. }
             | Error::DivisionByZero
