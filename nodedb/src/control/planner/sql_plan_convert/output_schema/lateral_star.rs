@@ -17,7 +17,7 @@ use crate::control::server::response_shape::types::DdlColType;
 
 use super::columns::{StarSide, storage_columns_for};
 use super::cte_types::CatalogRef;
-use super::join_types::{collect_star_sides, stored_side};
+use super::star_sides::{collect_star_sides, stored_side};
 
 /// What a LATERAL join's inner side reads: a stored collection, through the
 /// inner SELECT list.

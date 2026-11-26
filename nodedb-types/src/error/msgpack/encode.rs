@@ -214,6 +214,9 @@ impl ToMessagePack for ErrorDetails {
             ErrorDetails::DatatypeMismatch { detail } => {
                 write1(writer, TAG_DATATYPE_MISMATCH, detail)
             }
+            ErrorDetails::CardinalityViolation { detail } => {
+                write1(writer, TAG_CARDINALITY_VIOLATION, detail)
+            }
             ErrorDetails::InvalidLimitValue { clause, value } => {
                 write2(writer, TAG_INVALID_LIMIT_VALUE, clause, value)
             }

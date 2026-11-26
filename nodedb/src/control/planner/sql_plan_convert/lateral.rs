@@ -60,8 +60,7 @@ pub(super) fn convert_lateral_top_k(
         ctx,
     } = params;
     let outer_task = single_outer_task(outer, tenant_id, ctx)?;
-    let outer_collection_name = collection_name_from_plan(outer).unwrap_or_default();
-    let outer_alias_str = outer_alias.unwrap_or(&outer_collection_name).to_string();
+    let outer_alias_str = outer_row_alias(outer, outer_alias);
     let vshard_id = inner_vshard(ctx, inner_collection);
 
     let inner_filter_bytes = serialize_filters(inner_filters)?;
@@ -129,8 +128,7 @@ pub(super) fn convert_lateral_loop(
         ctx,
     } = params;
     let outer_task = single_outer_task(outer, tenant_id, ctx)?;
-    let outer_collection_name = collection_name_from_plan(outer).unwrap_or_default();
-    let outer_alias_str = outer_alias.unwrap_or(&outer_collection_name).to_string();
+    let outer_alias_str = outer_row_alias(outer, outer_alias);
 
     let inner_collection =
         collection_name_from_plan(inner).ok_or_else(|| crate::Error::PlanError {
@@ -171,6 +169,21 @@ pub(super) fn convert_lateral_loop(
         post_set_op: PostSetOp::None,
         txn_id: None,
     }])
+}
+
+/// The qualifier the executor gives the outer row's fields in each merged
+/// row, and strips from an outer column reference.
+///
+/// A single relation's rows key their fields bare, so the merged row
+/// qualifies them by its alias or collection name. A merged outer side, such
+/// as a join or another LATERAL join, keys each field `qualifier.column`
+/// already. It names no alias and no collection, so the qualifier is empty
+/// and every outer key stays as the outer row holds it.
+fn outer_row_alias(outer: &SqlPlan, outer_alias: Option<&str>) -> String {
+    match outer_alias {
+        Some(alias) => alias.to_string(),
+        None => collection_name_from_plan(outer).unwrap_or_default(),
+    }
 }
 
 /// The vShard a LATERAL task runs on: the one that owns its inner

@@ -164,6 +164,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         SqlError::AmbiguousColumn { .. } => sqlstate::AMBIGUOUS_COLUMN,
         SqlError::UngroupedColumn { .. } => sqlstate::GROUPING_ERROR,
         SqlError::InvalidColumnReference { .. } => sqlstate::INVALID_COLUMN_REFERENCE,
+        SqlError::InvalidFromReference { .. } => sqlstate::UNDEFINED_TABLE,
         SqlError::TextColumn { fault, .. } => fault.sqlstate(),
         SqlError::UndefinedObject { .. } => sqlstate::UNDEFINED_OBJECT,
         SqlError::ObjectNotInPrerequisiteState { .. } => sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,

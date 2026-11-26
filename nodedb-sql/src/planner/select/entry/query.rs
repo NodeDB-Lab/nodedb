@@ -250,6 +250,87 @@ mod tests {
         );
     }
 
+    /// A WHERE scalar subquery plans a scalar cross join. A FROM `CROSS JOIN`
+    /// keeps the plain cross join. Both lower to the same physical name.
+    #[test]
+    fn scalar_subquery_plans_a_scalar_cross_join() {
+        let plan = plan_select_sql(
+            "SELECT user_id FROM orders WHERE amount > (SELECT AVG(amount) FROM orders)",
+        );
+        let SqlPlan::Join { join_type, on, .. } = plan else {
+            panic!("expected join plan");
+        };
+        assert_eq!(join_type, JoinType::ScalarCross);
+        assert_eq!(join_type.as_str(), "cross");
+        assert!(on.is_empty());
+
+        let plan = plan_select_sql("SELECT o.amount FROM orders o CROSS JOIN users u");
+        let SqlPlan::Join { join_type, .. } = plan else {
+            panic!("expected join plan");
+        };
+        assert_eq!(join_type, JoinType::Cross);
+    }
+
+    /// The comparison reads the scalar's value under the subquery's working
+    /// qualifier, which no strict column declares and no user column can
+    /// name.
+    #[test]
+    fn scalar_value_resolves_over_a_strict_relation() {
+        for sql in [
+            "SELECT * FROM articles WHERE views > (SELECT max(a.views) FROM articles a)",
+            "SELECT * FROM articles a JOIN articles b ON a.id = b.id \
+             WHERE a.views > (SELECT min(c.views) FROM articles c)",
+        ] {
+            let SqlPlan::Join {
+                join_type, filters, ..
+            } = plan_select_sql(sql)
+            else {
+                panic!("expected join plan: {sql}");
+            };
+            assert_eq!(join_type, JoinType::ScalarCross, "{sql}");
+            let rendered = format!("{filters:?}");
+            assert!(
+                rendered.contains("table: Some(\"\\0\\0scalar_0_"),
+                "{sql}: {rendered}"
+            );
+            assert!(
+                rendered.contains("name: \"\\0\\0scalar_value\""),
+                "{sql}: {rendered}"
+            );
+        }
+    }
+
+    /// Under an aggregate the scalar cross join sits below the aggregate and
+    /// holds the comparison, so WHERE drops rows before they are counted.
+    #[test]
+    fn aggregate_scalar_subquery_compares_before_aggregation() {
+        let plan = plan_select_sql(
+            "SELECT count(*) AS n FROM orders WHERE amount > (SELECT AVG(amount) FROM orders)",
+        );
+        let SqlPlan::Aggregate { input, .. } = plan else {
+            panic!("expected aggregate plan");
+        };
+        let SqlPlan::Join {
+            left,
+            join_type,
+            filters,
+            ..
+        } = *input
+        else {
+            panic!("expected scalar cross join below aggregate");
+        };
+        assert_eq!(join_type, JoinType::ScalarCross);
+        assert!(!filters.is_empty(), "comparison must run on joined rows");
+        let SqlPlan::Scan {
+            filters: scan_filters,
+            ..
+        } = *left
+        else {
+            panic!("expected scan on join left");
+        };
+        assert!(scan_filters.is_empty(), "comparison left in the scan");
+    }
+
     #[test]
     fn chained_join_preserves_qualified_on_keys() {
         let plan = plan_select_sql(

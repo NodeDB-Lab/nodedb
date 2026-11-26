@@ -133,7 +133,7 @@ impl PartitionedSpiller {
     /// Create a spiller for one join.
     ///
     /// `partitions` is clamped to 1 when the join is a cartesian product
-    /// (`spec.join_type == "cross"`) or keyless (either key list empty): hash-
+    /// (`is_cross_product(spec.join_type)`) or keyless (either key list empty): hash-
     /// partitioning by key would break the cross product, so everything must
     /// share one partition.
     pub(super) fn new(
@@ -146,7 +146,7 @@ impl PartitionedSpiller {
         let build_keys: Vec<String> = spec.build_keys.iter().map(|s| s.to_string()).collect();
         let probe_keys: Vec<String> = spec.probe_keys.iter().map(|s| s.to_string()).collect();
 
-        let partitions = if spec.join_type == "cross"
+        let partitions = if super::hash::is_cross_product(spec.join_type)
             || build_keys.is_empty()
             || probe_keys.is_empty()
             || partitions == 0

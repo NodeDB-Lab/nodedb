@@ -93,7 +93,7 @@ impl CoreLoop {
         // hash-partitioning a cartesian product (which would be wrong).
         // `NOT IN` needs whole-build-side facts no partition holds, so the
         // planner never shuffles it: reaching here is a routing bug too.
-        if join.join_type == "cross"
+        if super::hash::is_cross_product(join.join_type)
             || join.join_type == super::hash::NULL_AWARE_ANTI
             || build_keys.is_empty()
             || probe_keys.is_empty()

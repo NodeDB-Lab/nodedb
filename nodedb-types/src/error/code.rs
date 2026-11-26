@@ -117,6 +117,8 @@ error_codes! {
     DATETIME_FIELD_OVERFLOW = 1214;
     /// A value whose type the target type cannot hold.
     DATATYPE_MISMATCH = 1215;
+    /// A scalar subquery used as an expression returned more than one row.
+    CARDINALITY_VIOLATION = 1216;
 
     // Engine ops (1300–1399)
     ARRAY = 1300;

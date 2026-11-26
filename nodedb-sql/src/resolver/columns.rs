@@ -354,6 +354,15 @@ impl TableScope {
         self.tables.get(&ref_name.to_lowercase())
     }
 
+    /// Whether the relation registered under `table_ref` resolves the bare
+    /// `column`: it declares the column or accepts it by name.
+    pub fn relation_resolves(&self, table_ref: &str, column: &str) -> bool {
+        let col = column.to_lowercase();
+        self.table_by_ref(table_ref).is_some_and(|table| {
+            table.info.columns.iter().any(|c| c.name == col) || self.column_exists(table, &col)
+        })
+    }
+
     /// The declared column a reference names, when the relation declares it.
     pub fn declared_column(&self, table_ref: Option<&str>, column: &str) -> Option<&ColumnInfo> {
         let col = column.to_lowercase();

@@ -47,6 +47,12 @@ pub const FEATURE_NOT_SUPPORTED: &str = "0A000";
 /// [`AmbiguousSqlstate`].
 pub const CANNOT_DROP_DEFAULT_DATABASE: AmbiguousSqlstate = AmbiguousSqlstate("0A000");
 
+// ── Class 21 — Cardinality Violation ─────────────────────────────────────────
+
+/// `21000` — `cardinality_violation` (a scalar subquery used as an
+/// expression returned more than one row)
+pub const CARDINALITY_VIOLATION: &str = "21000";
+
 // ── Class 22 — Data Exception ────────────────────────────────────────────────
 
 /// `22000` — `data_exception` (a function received a value it cannot compute
@@ -458,6 +464,7 @@ mod tests {
             WARNING,
             NO_DATA,
             FEATURE_NOT_SUPPORTED,
+            CARDINALITY_VIOLATION,
             DATA_EXCEPTION,
             NUMERIC_VALUE_OUT_OF_RANGE,
             INVALID_DATETIME_FORMAT,

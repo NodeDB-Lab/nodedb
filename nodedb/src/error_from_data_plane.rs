@@ -179,6 +179,7 @@ pub(crate) fn data_plane_code_to_public(code: ErrorCode) -> NodeDbError {
         ErrorCode::InvalidDatetimeFormat { detail } => NodeDbError::invalid_datetime_format(detail),
         ErrorCode::DatetimeFieldOverflow { detail } => NodeDbError::datetime_field_overflow(detail),
         ErrorCode::DatatypeMismatch { detail } => NodeDbError::datatype_mismatch(detail),
+        ErrorCode::CardinalityViolation { detail } => NodeDbError::cardinality_violation(detail),
         ErrorCode::TransactionRollback { detail } => NodeDbError::transaction_rollback(detail),
         // A first-committer-wins refusal: the retriable class the SQL
         // surfaces send as `40001`.

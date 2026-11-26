@@ -67,6 +67,8 @@ pub(crate) fn numeric_code_to_sqlstate(code: nodedb_types::error::ErrorCode) -> 
         Ec::DATETIME_FIELD_OVERFLOW => sqlstate::DATETIME_FIELD_OVERFLOW,
         // Mirrors the `DatatypeMismatch` arm.
         Ec::DATATYPE_MISMATCH => sqlstate::DATATYPE_MISMATCH,
+        // Mirrors the `CardinalityViolation` arm.
+        Ec::CARDINALITY_VIOLATION => sqlstate::CARDINALITY_VIOLATION,
         // Mirrors the `RejectedAuthz` arm.
         Ec::AUTHORIZATION_DENIED => sqlstate::INSUFFICIENT_PRIVILEGE,
         // Mirrors the `SessionTokenExpired` arm.

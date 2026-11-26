@@ -67,6 +67,9 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         crate::Error::DatatypeMismatch { detail } => TypedClusterError::DataPlane {
             code: DataPlaneErrorCode::DatatypeMismatch { detail },
         },
+        crate::Error::CardinalityViolation { detail } => TypedClusterError::DataPlane {
+            code: DataPlaneErrorCode::CardinalityViolation { detail },
+        },
         crate::Error::InvalidDatetimeFormat { detail } => TypedClusterError::DataPlane {
             code: DataPlaneErrorCode::InvalidDatetimeFormat { detail },
         },
@@ -129,6 +132,7 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
         | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
         | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero

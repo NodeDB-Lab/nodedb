@@ -237,6 +237,8 @@ impl From<crate::Error> for ErrorCode {
             crate::Error::DatetimeFieldOverflow { detail } => {
                 Self::DatetimeFieldOverflow { detail }
             }
+            // `21000`, as the Control Plane gives it.
+            crate::Error::CardinalityViolation { detail } => Self::CardinalityViolation { detail },
             // `40000`, as the Control Plane gives it.
             e @ crate::Error::CalvinParticipantError => Self::TransactionRollback {
                 detail: e.to_string(),
@@ -330,6 +332,7 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::AmbiguousColumn { .. }
             | crate::Error::UngroupedColumn { .. }
             | crate::Error::InvalidColumnReference { .. }
+            | crate::Error::InvalidFromReference { .. }
             | crate::Error::LimitExceeded { .. }
             | crate::Error::Promql(_)
             | crate::Error::SequencerUnavailable

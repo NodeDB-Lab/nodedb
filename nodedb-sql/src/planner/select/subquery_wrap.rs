@@ -3,40 +3,31 @@
 //! WHERE subqueries joined around a single-table read.
 //!
 //! An `IN` or `EXISTS` subquery becomes a semi or anti join, and a scalar
-//! subquery becomes a cross join. Each wraps the base read in turn.
+//! subquery becomes a scalar cross join. Each wraps the base read in turn.
 
 use crate::planner::subquery::SubqueryJoin;
 use crate::types::*;
 
 /// `plan` wrapped in each of `joins`, innermost first.
 ///
-/// A cross join (a scalar subquery) takes the base scan's column-vs-column
-/// filters as its own. Such a filter compares a scanned field with the
-/// subquery's result, so it evaluates only after the join merges both sides.
+/// The outermost scalar cross join takes the base scan's column-vs-column
+/// filters as its own. Such a filter compares a scanned field with a
+/// subquery's result. It evaluates only after every scalar join attaches
+/// its value.
 pub(super) fn wrap_subquery_joins(mut plan: SqlPlan, joins: Vec<SubqueryJoin>) -> SqlPlan {
-    for sq in joins {
-        let join_filters = if sq.join_type == JoinType::Cross {
-            if let SqlPlan::Scan {
-                ref mut filters, ..
-            } = plan
-            {
-                let mut moved = Vec::new();
-                filters.retain(|f| {
-                    if has_column_ref_filter(&f.expr) {
-                        moved.push(f.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                moved
-            } else {
-                Vec::new()
-            }
+    let outermost_scalar = joins
+        .iter()
+        .rposition(|sq| sq.join_type == JoinType::ScalarCross);
+    let mut moved = match outermost_scalar {
+        Some(_) => take_column_ref_filters(&mut plan),
+        None => Vec::new(),
+    };
+    for (position, sq) in joins.into_iter().enumerate() {
+        let join_filters = if Some(position) == outermost_scalar {
+            std::mem::take(&mut moved)
         } else {
             Vec::new()
         };
-
         plan = SqlPlan::Join {
             left: Box::new(plan),
             right: Box::new(sq.inner_plan),
@@ -49,6 +40,27 @@ pub(super) fn wrap_subquery_joins(mut plan: SqlPlan, joins: Vec<SubqueryJoin>) -
         };
     }
     plan
+}
+
+/// Remove and return the column-vs-column filters of a base read. A plan
+/// that is no single-relation read yields none.
+fn take_column_ref_filters(plan: &mut SqlPlan) -> Vec<Filter> {
+    let (SqlPlan::Scan { filters, .. }
+    | SqlPlan::TimeseriesScan(TimeseriesScanPlan { filters, .. })
+    | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan { filters, .. })) = plan
+    else {
+        return Vec::new();
+    };
+    let mut moved = Vec::new();
+    filters.retain(|f| {
+        if has_column_ref_filter(&f.expr) {
+            moved.push(f.clone());
+            false
+        } else {
+            true
+        }
+    });
+    moved
 }
 
 /// Check if a filter expression contains a column-vs-column comparison

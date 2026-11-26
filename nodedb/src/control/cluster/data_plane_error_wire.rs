@@ -169,6 +169,7 @@ impl From<ErrorCode> for DataPlaneErrorCode {
             ErrorCode::DatatypeMismatch { detail } => Self::DatatypeMismatch { detail },
             ErrorCode::InvalidDatetimeFormat { detail } => Self::InvalidDatetimeFormat { detail },
             ErrorCode::DatetimeFieldOverflow { detail } => Self::DatetimeFieldOverflow { detail },
+            ErrorCode::CardinalityViolation { detail } => Self::CardinalityViolation { detail },
             ErrorCode::UndefinedObject { object } => Self::UndefinedObject { object },
             ErrorCode::ObjectNotInPrerequisiteState { object, detail } => {
                 Self::ObjectNotInPrerequisiteState { object, detail }
@@ -349,6 +350,9 @@ impl From<DataPlaneErrorCode> for ErrorCode {
             DataPlaneErrorCode::DatetimeFieldOverflow { detail } => {
                 Self::DatetimeFieldOverflow { detail }
             }
+            DataPlaneErrorCode::CardinalityViolation { detail } => {
+                Self::CardinalityViolation { detail }
+            }
             DataPlaneErrorCode::InvalidArgumentForLogarithm { detail } => {
                 Self::InvalidArgumentForLogarithm { detail }
             }
@@ -458,6 +462,9 @@ mod tests {
                 detail: detail.clone(),
             },
             ErrorCode::DatetimeFieldOverflow {
+                detail: detail.clone(),
+            },
+            ErrorCode::CardinalityViolation {
                 detail: detail.clone(),
             },
             ErrorCode::InvalidArgumentForLogarithm {

@@ -174,7 +174,10 @@ impl CoreLoop {
         // build an index. Declared deferral — fall through to the unchanged
         // in-memory path (which handles cross). (Streaming the cross-join probe is
         // a separate unit.)
-        if join.join_type == "cross" || build_keys.is_empty() || probe_keys.is_empty() {
+        if super::hash::is_cross_product(join.join_type)
+            || build_keys.is_empty()
+            || probe_keys.is_empty()
+        {
             return None;
         }
 

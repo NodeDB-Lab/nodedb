@@ -112,6 +112,7 @@ impl NodeDbError {
                 | ErrorDetails::InvalidDatetimeFormat { .. }
                 | ErrorDetails::DatetimeFieldOverflow { .. }
                 | ErrorDetails::DatatypeMismatch { .. }
+                | ErrorDetails::CardinalityViolation { .. }
                 | ErrorDetails::ActiveSqlTransaction { .. }
                 | ErrorDetails::InFailedSqlTransaction
                 | ErrorDetails::NoActiveSqlTransaction

@@ -201,6 +201,9 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
         std::mem::swap(&mut left_scan_filters, &mut right_scan_filters);
         on_keys = on_keys.into_iter().map(|(l, r)| (r, l)).collect();
         "left".to_string()
+    } else if *join_type == nodedb_sql::types::JoinType::ScalarCross {
+        // The executor checks the scalar side holds at most one row.
+        SCALAR_CROSS_JOIN.to_string()
     } else {
         join_type.as_str().to_string()
     };

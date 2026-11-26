@@ -200,6 +200,11 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         Error::InvalidColumnReference { detail, .. } => {
             NodeDbError::from_wire(nodedb_types::error::ErrorCode::BAD_REQUEST, detail.clone())
         }
+        // The public class `code_for_sqlstate` gives `42P01`.
+        e @ Error::InvalidFromReference { .. } => NodeDbError::from_wire(
+            nodedb_types::error::ErrorCode::COLLECTION_NOT_FOUND,
+            e.to_string(),
+        ),
         Error::UnknownStrictField { column, .. } => NodeDbError::undefined_column(column.clone()),
         e @ Error::ReservedStrictField { .. } => NodeDbError::data_exception(e.to_string()),
         Error::DivisionByZero => NodeDbError::division_by_zero(),
@@ -226,6 +231,9 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
             NodeDbError::datetime_field_overflow(detail.clone())
         }
         Error::DatatypeMismatch { detail } => NodeDbError::datatype_mismatch(detail.clone()),
+        Error::CardinalityViolation { detail } => {
+            NodeDbError::cardinality_violation(detail.clone())
+        }
         Error::InvalidLimitValue { clause, value } => {
             NodeDbError::invalid_limit_value(*clause, value.clone())
         }

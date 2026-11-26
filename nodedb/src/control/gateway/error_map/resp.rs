@@ -94,6 +94,7 @@ impl GatewayErrorMap {
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
             | Error::InvalidColumnReference { .. }
+            | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }
             | Error::ReservedStrictField { .. }
             | Error::DivisionByZero
@@ -103,6 +104,7 @@ impl GatewayErrorMap {
             | Error::NumericValueOutOfRange { .. }
             | Error::InvalidTextRepresentation { .. }
             | Error::DatatypeMismatch { .. }
+            | Error::CardinalityViolation { .. }
             | Error::InvalidDatetimeFormat { .. }
             | Error::InvalidArgumentForLogarithm { .. }
             | Error::InvalidArgumentForPowerFunction { .. }

@@ -126,6 +126,9 @@ fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, String) {
         crate::Error::InvalidColumnReference { detail, .. } => {
             ("ERROR", sqlstate::INVALID_COLUMN_REFERENCE, detail.clone())
         }
+        crate::Error::InvalidFromReference { .. } => {
+            ("ERROR", sqlstate::UNDEFINED_TABLE, err.to_string())
+        }
         crate::Error::UnknownStrictField { .. } => {
             ("ERROR", sqlstate::UNDEFINED_COLUMN, err.to_string())
         }
@@ -166,6 +169,9 @@ fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, String) {
         }
         crate::Error::DatetimeFieldOverflow { detail } => {
             ("ERROR", sqlstate::DATETIME_FIELD_OVERFLOW, detail.clone())
+        }
+        crate::Error::CardinalityViolation { detail } => {
+            ("ERROR", sqlstate::CARDINALITY_VIOLATION, detail.clone())
         }
         crate::Error::InvalidLimitValue { .. } => {
             ("ERROR", sqlstate::INVALID_LIMIT_VALUE, err.to_string())

@@ -116,6 +116,7 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
         | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
         | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero
@@ -125,6 +126,7 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::NumericValueOutOfRange { .. }
         | crate::Error::InvalidTextRepresentation { .. }
         | crate::Error::DatatypeMismatch { .. }
+        | crate::Error::CardinalityViolation { .. }
         | crate::Error::InvalidDatetimeFormat { .. }
         | crate::Error::InvalidArgumentForLogarithm { .. }
         | crate::Error::InvalidArgumentForPowerFunction { .. }
@@ -240,6 +242,7 @@ fn compensation_hint_for_code(code: &ErrorCode) -> CompensationHint {
         | ErrorCode::NumericValueOutOfRange { .. }
         | ErrorCode::InvalidTextRepresentation { .. }
         | ErrorCode::DatatypeMismatch { .. }
+        | ErrorCode::CardinalityViolation { .. }
         | ErrorCode::InvalidDatetimeFormat { .. }
         | ErrorCode::InvalidArgumentForLogarithm { .. }
         | ErrorCode::InvalidArgumentForPowerFunction { .. }

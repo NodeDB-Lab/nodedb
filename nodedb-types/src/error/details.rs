@@ -178,6 +178,10 @@ pub enum ErrorDetails {
     /// message.
     #[serde(rename = "datatype_mismatch")]
     DatatypeMismatch { detail: String },
+    /// A scalar subquery used as an expression returned more than one row.
+    /// `detail` is the full message.
+    #[serde(rename = "cardinality_violation")]
+    CardinalityViolation { detail: String },
     /// A LIMIT/OFFSET/FETCH bound resolved outside `[0, usize::MAX]`.
     #[serde(rename = "invalid_limit_value")]
     InvalidLimitValue { clause: String, value: String },

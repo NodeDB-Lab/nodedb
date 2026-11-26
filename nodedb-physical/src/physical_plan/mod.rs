@@ -21,6 +21,7 @@ pub mod document_pin_needs;
 pub mod exchange;
 pub mod gathered_source;
 pub mod graph;
+pub mod join_type;
 pub mod kv;
 pub mod meta;
 pub mod meta_calvin;
@@ -78,6 +79,7 @@ pub use graph::{
     GraphOp, GraphReadScope, GraphSystemCut, RagBindingRow, RagLegs, RagStage, RagTextHit,
     RagVectorHit, WccSuperstepPlan, WccSuperstepResult,
 };
+pub use join_type::SCALAR_CROSS_JOIN;
 pub use kv::{
     KvBatchIntent, KvColumnsPending, KvCounterShape, KvDeclaredColumns, KvOp, KvResolveOutcome,
     KvResolvedMutation, SortedIndexRead, SortedIndexSpec, TransferAmount,

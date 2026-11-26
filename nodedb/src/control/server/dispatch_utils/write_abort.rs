@@ -100,6 +100,7 @@ fn is_transient_verdict(code: &ErrorCode) -> bool {
         | ErrorCode::NumericValueOutOfRange { .. }
         | ErrorCode::InvalidTextRepresentation { .. }
         | ErrorCode::DatatypeMismatch { .. }
+        | ErrorCode::CardinalityViolation { .. }
         | ErrorCode::InvalidDatetimeFormat { .. }
         | ErrorCode::InvalidArgumentForLogarithm { .. }
         | ErrorCode::InvalidArgumentForPowerFunction { .. }
@@ -186,6 +187,7 @@ pub(crate) fn write_definitely_not_applied(code: &ErrorCode) -> bool {
         // The column type refused the value before the row encoded.
         | ErrorCode::InvalidTextRepresentation { .. }
         | ErrorCode::DatatypeMismatch { .. }
+        | ErrorCode::CardinalityViolation { .. }
         | ErrorCode::InvalidDatetimeFormat { .. }
         | ErrorCode::InvalidArgumentForLogarithm { .. }
         | ErrorCode::InvalidArgumentForPowerFunction { .. }

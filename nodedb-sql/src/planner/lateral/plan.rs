@@ -5,30 +5,67 @@
 
 use sqlparser::ast;
 
-use super::correlation::analyse_lateral_where;
+use super::body::{LateralBody, LateralHashJoin};
+use super::correlation::{CorrelationEq, analyse_lateral_where};
 use super::inner_order::inner_order_by;
-use super::inner_projection::{evaluated_reads_outer, inner_projection};
-use super::outer_clauses::{LateralBody, LateralHashJoin};
+use super::inner_projection::inner_projection;
+use super::inner_scan::{InnerScan, InnerScanArgs, build_inner_scan, check_by_name_inner_side};
 use super::subquery::{
     extract_inner_alias, extract_inner_collection, inner_non_correlated_filters, limit_from_query,
     reject_lateral_offset,
 };
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
-use crate::resolver::columns::{ResolvedTable, TableScope};
-use crate::temporal::{TemporalScope, ValidTime};
+use crate::resolver::columns::TableScope;
+use crate::temporal::TemporalScope;
 use crate::types::*;
-use nodedb_types::SystemTimeScope;
 
 /// The maximum outer-row count allowed for `LateralLoop` queries.
 pub const LATERAL_LOOP_CAP: usize = 100_000;
+
+/// The relations the outer side of a LATERAL join reads.
+pub enum LateralOuter {
+    /// One relation, by alias or name. Its rows key each field bare. `None`
+    /// names no relation, so no outer reference correlates.
+    Relation(Option<String>),
+    /// Every relation joined before the LATERAL, by alias or name. Their
+    /// merged rows key each field `qualifier.column`.
+    Merged(Vec<String>),
+}
+
+impl LateralOuter {
+    /// The names an outer reference in the subquery qualifies its column by.
+    fn names(&self) -> Vec<&str> {
+        match self {
+            Self::Relation(alias) => alias.as_deref().into_iter().collect(),
+            Self::Merged(names) => names.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// Whether the outer rows are merged rows.
+    fn merged(&self) -> bool {
+        match self {
+            Self::Relation(_) => false,
+            Self::Merged(_) => true,
+        }
+    }
+
+    /// The alias the plan names its outer side by. A merged outer row keys
+    /// its fields by their own qualifiers, so it takes none.
+    fn plan_alias(self) -> Option<String> {
+        match self {
+            Self::Relation(alias) => alias,
+            Self::Merged(_) => None,
+        }
+    }
+}
 
 /// Parameters for [`plan_lateral_join`].
 pub struct LateralJoinArgs<'a> {
     /// Plan for the driving (outer) side.
     pub outer_plan: SqlPlan,
-    /// Alias or name of the outer table for correlation detection.
-    pub outer_alias: Option<String>,
+    /// The relations of the outer side, for correlation detection.
+    pub outer: LateralOuter,
     /// The LATERAL inner subquery.
     pub subquery: &'a ast::Query,
     /// Alias given to the LATERAL in the SQL (e.g. `x` in `LATERAL (...) x`).
@@ -48,13 +85,14 @@ pub struct LateralJoinArgs<'a> {
 
 /// Plan a LATERAL subquery join.
 ///
-/// Called when the right side of a JOIN (or a comma-separated FROM item) is a
-/// `TableFactor::Derived { lateral: true, .. }`. The outer SELECT body's own
-/// clauses apply to the returned body afterwards.
+/// Called when the right side of a JOIN is a
+/// `TableFactor::Derived { lateral: true, .. }`. A comma LATERAL folds into
+/// such a join first. The outer SELECT body's own clauses apply to the
+/// returned body afterwards.
 pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody> {
     let LateralJoinArgs {
         outer_plan,
-        outer_alias,
+        outer,
         subquery,
         lateral_alias,
         left_join,
@@ -73,19 +111,24 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         }
     };
 
-    let outer_alias_str = outer_alias.as_deref().unwrap_or("").to_string();
-
-    let analysis = analyse_lateral_where(subquery, &outer_alias_str);
+    let outer_names = outer.names();
+    let analysis = analyse_lateral_where(subquery, &outer_names);
 
     // The outer operand of a correlation predicate is stripped from the inner
-    // WHERE before conversion, so it is checked here or nowhere.
-    let outer_qualifier = outer_alias.as_deref();
+    // WHERE before conversion, so it is checked here or nowhere. Each one is
+    // checked against the relation it is qualified by.
     for key in &analysis.equi_keys {
-        outer_scope.check_name(outer_qualifier, &key.outer_col)?;
+        outer_scope.check_name(Some(key.outer.table.as_str()), &key.outer.column)?;
     }
-    for (_, outer_col) in &analysis.non_equi {
-        outer_scope.check_name(outer_qualifier, outer_col)?;
+    for correlation in &analysis.non_equi {
+        outer_scope.check_name(
+            Some(correlation.outer.table.as_str()),
+            &correlation.outer.column,
+        )?;
     }
+    let merged = outer.merged();
+    let outer_name_list: Vec<String> = outer_names.iter().map(|n| n.to_string()).collect();
+    let outer_alias = outer.plan_alias();
 
     // Determine if this is the equi-correlated + TopK shape:
     //   - At least one equi-key correlation.
@@ -98,6 +141,8 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         plan_lateral_top_k(LateralTopKPlanArgs {
             outer_plan,
             outer_alias,
+            outer_names: &outer_name_list,
+            merged,
             select,
             subquery,
             equi_keys: analysis.equi_keys,
@@ -130,9 +175,10 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         //
         // The equi correlations become the join keys. The inner side is a bare
         // scan of the inner collection carrying only the residual (equi-stripped)
-        // WHERE; the outer alias never leaks into inner name resolution. The join
+        // WHERE. The outer alias never leaks into inner name resolution. The join
         // executor scans the inner collection by name, so the join key columns
-        // are available on the merged rows.
+        // are available on the merged rows. A merged outer row keys its fields
+        // by qualifier, so its join key is the qualified name.
         //
         // The hash join's inner side evaluates each evaluated inner entry over
         // its stored row. An entry that reads an outer column needs the outer
@@ -145,7 +191,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         let equi_on: Vec<(String, String)> = analysis
             .equi_keys
             .into_iter()
-            .map(|c| (c.outer_col, c.inner_col))
+            .map(|c| (c.outer.row_key(merged), c.inner_col))
             .collect();
         Ok(LateralBody::Join(LateralHashJoin {
             left: Box::new(outer_plan),
@@ -189,7 +235,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         let correlation_predicates: Vec<(String, String)> = analysis
             .equi_keys
             .iter()
-            .map(|c| (c.inner_col.clone(), c.outer_col.clone()))
+            .map(|c| (c.inner_col.clone(), c.outer.row_key(merged)))
             .collect();
         Ok(LateralBody::Loop(LateralLoopPlan {
             outer: Box::new(outer_plan),
@@ -205,172 +251,17 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
     }
 }
 
-/// Refuse a top-k or loop inner side the join cannot read at the statement's
-/// cut.
-///
-/// The Data Plane runs a document scan of that side by collection name, once
-/// per outer row, at the statement's system time and at no valid time.
-///
-/// - No collection holds a CTE's or a derived table's rows.
-/// - A document scan finds no row of a collection on another engine.
-/// - `AS OF VALID TIME` would apply to the outer side only.
-/// - `AS OF SYSTEM TIME NULL` reads every version, which is no one cut.
-fn check_by_name_inner_side(
-    catalog: &dyn SqlCatalog,
-    temporal: TemporalScope,
-    inner_collection: &str,
-) -> Result<()> {
-    if catalog.is_statement_relation(inner_collection) {
-        return Err(SqlError::Unsupported {
-            detail: format!(
-                "LATERAL reads its inner relation by collection name, and '{inner_collection}' \
-                 is a CTE or derived table; name a stored collection inside LATERAL"
-            ),
-        });
-    }
-    if let Some(info) =
-        catalog.resolve_relation(nodedb_types::DatabaseId::DEFAULT, inner_collection)?
-    {
-        match info.engine {
-            EngineType::DocumentSchemaless | EngineType::DocumentStrict => {}
-            EngineType::KeyValue
-            | EngineType::Columnar
-            | EngineType::Timeseries
-            | EngineType::Spatial
-            | EngineType::Array
-            | EngineType::ContinuousAggregate => {
-                return Err(SqlError::Unsupported {
-                    detail: format!(
-                        "LATERAL with LIMIT or a non-equality correlation scans its inner \
-                         relation as documents, and '{inner_collection}' is on the {:?} engine; \
-                         name a document collection inside LATERAL",
-                        info.engine
-                    ),
-                });
-            }
-        }
-    }
-    if !matches!(temporal.valid_time, ValidTime::Any) {
-        return Err(SqlError::Unsupported {
-            detail: format!(
-                "LATERAL on '{inner_collection}' cannot read FOR VALID_TIME / AS OF VALID TIME: \
-                 the inner scan reads no valid time; filter the valid-time columns in WHERE"
-            ),
-        });
-    }
-    match temporal.system_time {
-        SystemTimeScope::Current
-        | SystemTimeScope::AsOf(_)
-        | SystemTimeScope::Pinned { .. }
-        | SystemTimeScope::TxnSnapshot { .. } => Ok(()),
-        SystemTimeScope::AllVersions => Err(SqlError::Unsupported {
-            detail: format!(
-                "LATERAL on '{inner_collection}' cannot read AS OF SYSTEM TIME NULL: the join \
-                 reads one state of each side; name a system time"
-            ),
-        }),
-    }
-}
-
-/// Parameters for [`build_inner_scan`].
-struct InnerScanArgs<'a> {
-    select: &'a sqlparser::ast::Select,
-    subquery: &'a ast::Query,
-    residual_where: Option<ast::Expr>,
-    lateral_alias: &'a str,
-    catalog: &'a dyn SqlCatalog,
-    temporal: TemporalScope,
-    outer_scope: &'a TableScope,
-    /// The subquery's LIMIT. `None` reads every matching inner row, and the
-    /// scan then takes no ORDER BY either.
-    limit: Option<usize>,
-}
-
-/// The inner scan of a LATERAL join.
-struct InnerScan {
-    plan: SqlPlan,
-    /// Whether an evaluated inner entry reads an outer column.
-    reads_outer: bool,
-}
-
-/// Build the inner `SqlPlan::Scan` for a LATERAL join.
-///
-/// The scan carries the residual WHERE as filters. Correlated non-equi
-/// predicates survive as column-vs-column comparisons and lower to
-/// runtime-bound `*Column` filters downstream; the executor binds the outer
-/// operand per outer row. With a LIMIT the scan also carries the subquery's
-/// ORDER BY.
-fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<InnerScan> {
-    let InnerScanArgs {
-        select,
-        subquery,
-        residual_where,
-        lateral_alias,
-        catalog,
-        temporal,
-        outer_scope,
-        limit,
-    } = args;
-    let inner_collection = extract_inner_collection(select)?;
-    let inner_alias = extract_inner_alias(select)?;
-    let inner_info = catalog
-        .resolve_relation(nodedb_types::DatabaseId::DEFAULT, &inner_collection)?
-        .ok_or_else(|| SqlError::UnknownTable {
-            name: inner_collection.clone(),
-        })?;
-    temporal.require_bitemporal(&inner_collection, inner_info.bitemporal)?;
-    // A correlated residual predicate names the outer relation, so the inner
-    // scope nests inside it.
-    let names: Vec<&str> = std::iter::once(inner_collection.as_str())
-        .chain(inner_alias.as_deref())
-        .collect();
-    let inner_scope = TableScope::single(ResolvedTable {
-        name: inner_collection.clone(),
-        alias: inner_alias.clone(),
-        info: inner_info.clone(),
-    })?
-    .nested_in(outer_scope.clone());
-    let filters = match &residual_where {
-        Some(expr) => crate::planner::select::convert_where_to_filters(expr, &inner_scope)?,
-        None => Vec::new(),
-    };
-    // The inner SELECT list names the columns `x.*` lists. A join or loop
-    // scans the inner collection by name, so it reads every stored field
-    // and the list narrows only the lateral relation's columns.
-    let projection = inner_projection(select, &inner_scope, &names)?;
-    let sort_keys = match limit {
-        Some(_) => inner_order_by(subquery, &inner_scope, &projection, &names)?,
-        None => Vec::new(),
-    };
-    let reads_outer = evaluated_reads_outer(&projection);
-    // The lateral subquery's output relation is named by the LATERAL alias, and
-    // the inner table alias is private to the subquery. Downstream the scan
-    // alias qualifies the inner columns on a merged join row, so it carries the
-    // LATERAL alias and `x.a` resolves the way `LateralLoop` and `LateralTopK`
-    // already name their inner columns.
-    let plan = SqlPlan::Scan {
-        collection: inner_collection,
-        alias: Some(lateral_alias.to_string()),
-        engine: inner_info.engine,
-        filters,
-        projection,
-        sort_keys,
-        limit,
-        offset: 0,
-        distinct: false,
-        window_functions: Vec::new(),
-        temporal,
-    };
-    Ok(InnerScan { plan, reads_outer })
-}
-
 /// Parameters for [`plan_lateral_top_k`].
 struct LateralTopKPlanArgs<'a> {
     outer_plan: SqlPlan,
     outer_alias: Option<String>,
+    /// The names of the outer relations.
+    outer_names: &'a [String],
+    /// Whether the outer rows are merged rows.
+    merged: bool,
     select: &'a sqlparser::ast::Select,
     subquery: &'a ast::Query,
-    equi_keys: Vec<super::correlation::CorrelationEq>,
+    equi_keys: Vec<CorrelationEq>,
     inner_limit: usize,
     lateral_alias: &'a str,
     left_join: bool,
@@ -386,6 +277,8 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<LateralBody> {
     let LateralTopKPlanArgs {
         outer_plan,
         outer_alias,
+        outer_names,
+        merged,
         select,
         subquery,
         equi_keys,
@@ -415,8 +308,8 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<LateralBody> {
     let mut names: Vec<&str> = vec![inner_collection.as_str()];
     names.extend(inner_alias.as_deref());
     let inner_projection = inner_projection(select, &inner_scope, &names)?;
-    let inner_filters =
-        inner_non_correlated_filters(select, outer_alias.as_deref().unwrap_or(""), &inner_scope)?;
+    let outer_names: Vec<&str> = outer_names.iter().map(String::as_str).collect();
+    let inner_filters = inner_non_correlated_filters(select, &outer_names, &inner_scope)?;
 
     // The inner scan sorts by the subquery's ORDER BY. A key over an
     // evaluated inner alias sorts by the entry's expression.
@@ -424,7 +317,7 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<LateralBody> {
 
     let correlation_keys: Vec<(String, String)> = equi_keys
         .into_iter()
-        .map(|c| (c.outer_col, c.inner_col))
+        .map(|c| (c.outer.row_key(merged), c.inner_col))
         .collect();
 
     Ok(LateralBody::TopK(LateralTopKPlan {

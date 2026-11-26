@@ -250,6 +250,9 @@ pub enum ErrorCode {
     /// An instant outside the range a `TIMESTAMP` or `TIMESTAMPTZ` holds.
     /// SQLSTATE `22008` (datetime_field_overflow).
     DatetimeFieldOverflow { detail: String },
+    /// A scalar subquery used as an expression returned more than one row.
+    /// SQLSTATE `21000` (cardinality_violation).
+    CardinalityViolation { detail: String },
     /// The request names an object that does not exist, such as a document
     /// at a version where it had no state. `object` describes it, and the
     /// message reads "`object` does not exist". SQLSTATE `42704`

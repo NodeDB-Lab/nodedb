@@ -268,6 +268,11 @@ pub enum DataPlaneErrorCode {
     InvalidArgumentForPowerFunction {
         detail: String,
     },
+    /// A scalar subquery used as an expression returned more than one row
+    /// (SQLSTATE `21000`).
+    CardinalityViolation {
+        detail: String,
+    },
 }
 
 /// Wire mirror of `nodedb_types::text_search::TextColumnFault`.

@@ -115,6 +115,12 @@ impl NodeDbError {
         datatype_mismatch, DATATYPE_MISMATCH, DatatypeMismatch
     }
 
+    detail_ctor! {
+        /// A scalar subquery used as an expression returned more than one
+        /// row. SQLSTATE `21000`. `detail` is the full message.
+        cardinality_violation, CARDINALITY_VIOLATION, CardinalityViolation
+    }
+
     /// A LIMIT/OFFSET/FETCH bound did not resolve to `[0, usize::MAX]`.
     /// Distinct from `plan_error` so clients match the code, SQLSTATE
     /// `2201W`, instead of parsing the message.

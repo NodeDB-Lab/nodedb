@@ -38,6 +38,10 @@ pub enum JoinType {
     /// rejected unless the subquery is empty.
     AntiNullAware,
     Cross,
+    /// A cross join that attaches a scalar subquery's single value to each
+    /// outer row. Its output lists the outer side only. The right side
+    /// yields at most one row, and zero rows attach NULL.
+    ScalarCross,
 }
 
 impl JoinType {
@@ -50,7 +54,7 @@ impl JoinType {
             Self::Semi => "semi",
             Self::Anti => "anti",
             Self::AntiNullAware => "anti_null_aware",
-            Self::Cross => "cross",
+            Self::Cross | Self::ScalarCross => "cross",
         }
     }
 }

@@ -41,20 +41,25 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         temporal,
         order_by,
     } = joined;
-    let (subquery_joins, effective_where) = match &select.selection {
+    // The rest of WHERE resolves a scalar subquery's value by its name.
+    let (subquery_joins, effective_where, where_scope) = match &select.selection {
         Some(expr) => {
             let extraction = crate::planner::subquery::extract_subqueries(
                 expr, scope, catalog, functions, temporal,
             )?;
-            (extraction.joins, extraction.remaining_where)
+            (
+                extraction.joins,
+                extraction.remaining_where,
+                extraction.where_scope,
+            )
         }
-        None => (Vec::new(), None),
+        None => (Vec::new(), None, scope.clone()),
     };
     let projection = crate::planner::cp_projection::cp_entries_over_merged_rows(
         crate::planner::select::convert_projection(&select.projection, scope)?,
     );
     let filters = match &effective_where {
-        Some(expr) => crate::planner::select::convert_where_to_filters(expr, scope)?,
+        Some(expr) => crate::planner::select::convert_where_to_filters(expr, &where_scope)?,
         None => Vec::new(),
     };
     for sq in subquery_joins {

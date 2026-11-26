@@ -276,6 +276,9 @@ pub fn error_code_to_sqlstate(code: &ErrorCode) -> (&'static str, &'static str, 
         ErrorCode::DatetimeFieldOverflow { detail } => {
             ("ERROR", sqlstate::DATETIME_FIELD_OVERFLOW, detail.clone())
         }
+        ErrorCode::CardinalityViolation { detail } => {
+            ("ERROR", sqlstate::CARDINALITY_VIOLATION, detail.clone())
+        }
         ErrorCode::UndefinedObject { object } => (
             "ERROR",
             sqlstate::UNDEFINED_OBJECT,

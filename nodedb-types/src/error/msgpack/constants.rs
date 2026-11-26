@@ -101,6 +101,7 @@
 // |  96 | NoActiveSqlTransaction |
 // |  97 | InvalidSavepointSpecification |
 // |  98 | InvalidTransactionState |
+// |  99 | CardinalityViolation |
 
 pub(super) const TAG_CONSTRAINT_VIOLATION: u16 = 1;
 pub(super) const TAG_WRITE_CONFLICT: u16 = 2;
@@ -198,3 +199,4 @@ pub(super) const TAG_IN_FAILED_SQL_TRANSACTION: u16 = 95;
 pub(super) const TAG_NO_ACTIVE_SQL_TRANSACTION: u16 = 96;
 pub(super) const TAG_INVALID_SAVEPOINT_SPECIFICATION: u16 = 97;
 pub(super) const TAG_INVALID_TRANSACTION_STATE: u16 = 98;
+pub(super) const TAG_CARDINALITY_VIOLATION: u16 = 99;

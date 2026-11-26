@@ -144,6 +144,11 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             Error::DatatypeMismatch { detail } => TypedClusterError::DataPlane {
                 code: nodedb_cluster::rpc_codec::DataPlaneErrorCode::DatatypeMismatch { detail },
             },
+            Error::CardinalityViolation { detail } => TypedClusterError::DataPlane {
+                code: nodedb_cluster::rpc_codec::DataPlaneErrorCode::CardinalityViolation {
+                    detail,
+                },
+            },
             Error::InvalidDatetimeFormat { detail } => TypedClusterError::DataPlane {
                 code: nodedb_cluster::rpc_codec::DataPlaneErrorCode::InvalidDatetimeFormat {
                     detail,
@@ -215,6 +220,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
             | Error::InvalidColumnReference { .. }
+            | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }
             | Error::ReservedStrictField { .. }
             | Error::DivisionByZero

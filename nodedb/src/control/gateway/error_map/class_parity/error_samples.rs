@@ -221,6 +221,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             detail: text(),
             secondary: None,
         },
+        E::InvalidFromReference { table: "u".into() },
         E::UnknownStrictField {
             collection: collection(),
             column: "x".into(),
@@ -247,6 +248,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
         E::DatatypeMismatch { detail: text() },
         E::InvalidDatetimeFormat { detail: text() },
         E::DatetimeFieldOverflow { detail: text() },
+        E::CardinalityViolation { detail: text() },
         E::InvalidLimitValue {
             clause: "LIMIT",
             value: "-1".into(),

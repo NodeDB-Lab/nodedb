@@ -106,6 +106,13 @@ pub enum SqlError {
         secondary: Option<String>,
     },
 
+    /// A clause names a FROM-clause entry that is outside its scope, such as
+    /// an ON clause inside one comma item that names a relation of another.
+    /// PostgreSQL rejects the same input with SQLSTATE `42P01`
+    /// (`undefined_table`).
+    #[error("invalid reference to FROM-clause entry for table \"{table}\"")]
+    InvalidFromReference { table: String },
+
     #[error("type mismatch: {detail}")]
     TypeMismatch { detail: String },
 

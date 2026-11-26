@@ -5,7 +5,6 @@
 use sqlparser::ast::{self, Select};
 
 use super::array_from::try_plan_array_from;
-use super::comma_lateral::try_plan_comma_lateral;
 use super::derived_from::try_plan_derived_from;
 use super::helpers::{convert_projection, convert_where_to_filters};
 use super::query_tail::QueryTail;
@@ -132,19 +131,8 @@ pub(super) fn plan_select(
         });
     }
 
-    // 3. Check for JOINs (including LATERAL).
+    // 3. Check for JOINs, including LATERAL and a comma LATERAL.
     if let Some(plan) = try_plan_join(select, &scope, catalog, functions, temporal, tail.order_by)?
-    {
-        let naming = joined_rows_naming(&plan);
-        return Ok(PlannedSelect {
-            plan,
-            scope: scope.with_column_naming(naming),
-        });
-    }
-
-    // 3b. Comma-LATERAL syntax: `FROM t, LATERAL (SELECT ...) x`.
-    if let Some(plan) =
-        try_plan_comma_lateral(select, &scope, catalog, functions, temporal, tail.order_by)?
     {
         let naming = joined_rows_naming(&plan);
         return Ok(PlannedSelect {
@@ -176,14 +164,19 @@ pub(super) fn plan_select(
     let normalized_select = strip_single_table_qualifiers(select, &valid_qualifiers)?;
     let select = &normalized_select;
 
-    // 4. Extract subqueries from WHERE and rewrite as semi/anti joins.
-    let (subquery_joins, effective_where) = if let Some(expr) = &select.selection {
+    // 4. Extract subqueries from WHERE and rewrite them as joins. The rest
+    // of WHERE resolves a scalar subquery's value by its name.
+    let (subquery_joins, effective_where, where_scope) = if let Some(expr) = &select.selection {
         let extraction = crate::planner::subquery::extract_subqueries(
             expr, &scope, catalog, functions, temporal,
         )?;
-        (extraction.joins, extraction.remaining_where)
+        (
+            extraction.joins,
+            extraction.remaining_where,
+            extraction.where_scope,
+        )
     } else {
-        (Vec::new(), None)
+        (Vec::new(), None, scope.clone())
     };
 
     // 5. Convert remaining WHERE filters. When a WHERE clause is present the
@@ -224,20 +217,25 @@ pub(super) fn plan_select(
                 return Ok(PlannedSelect { plan, scope });
             }
             cached_projection = Some(where_projection);
-            convert_where_to_filters(expr, &scope)?
+            convert_where_to_filters(expr, &where_scope)?
         }
         None => Vec::new(),
     };
 
     // 6. Check for GROUP BY / aggregation.
     if has_aggregation(select, functions) {
-        let input_joins = subquery_joins
-            .iter()
-            .any(|sq| sq.join_type != JoinType::Cross);
+        let input_joins = !subquery_joins.is_empty();
         let time_key = if matches!(table.info.engine, EngineType::Timeseries) {
             catalog.timeseries_time_key(nodedb_types::DatabaseId::DEFAULT, &table.name)?
         } else {
             None
+        };
+        // A subquery join below the aggregate emits merged rows keyed
+        // `qualifier.column`. The keys and arguments then read those keys.
+        let input_scope = if input_joins {
+            scope.clone().with_column_naming(ColumnNaming::JoinRow)
+        } else {
+            scope.clone()
         };
         let mut plan = crate::planner::aggregate::plan_aggregate(
             crate::planner::aggregate::AggregateQuery {
@@ -245,7 +243,7 @@ pub(super) fn plan_select(
                 order_by: tail.order_by,
                 table,
                 filters: &filters,
-                scope: &scope,
+                scope: &input_scope,
                 temporal: &temporal,
                 input_joins,
                 time_key,
@@ -253,12 +251,11 @@ pub(super) fn plan_select(
             functions,
         )?;
 
-        // Semi/anti subquery joins belong below the aggregate so they filter
-        // the input rows before grouping. Scalar subqueries remain above the
-        // aggregate because their column-vs-column comparison is evaluated
-        // after the cross join materializes the scalar result row.
+        // Every WHERE subquery join belongs below the aggregate, so WHERE
+        // drops rows before grouping. A scalar cross join attaches its value
+        // there, and the comparison against it runs on the joined rows.
         if let SqlPlan::Aggregate { input, .. } = &mut plan {
-            let mut base_input = std::mem::replace(
+            let base_input = std::mem::replace(
                 input,
                 Box::new(SqlPlan::ConstantResult {
                     columns: Vec::new(),
@@ -267,38 +264,7 @@ pub(super) fn plan_select(
                     volatile: false,
                 }),
             );
-            for sq in subquery_joins
-                .iter()
-                .filter(|sq| sq.join_type != JoinType::Cross)
-            {
-                base_input = Box::new(SqlPlan::Join {
-                    left: base_input,
-                    right: Box::new(sq.inner_plan.clone()),
-                    on: sq.on.clone(),
-                    join_type: sq.join_type,
-                    condition: None,
-                    limit: None,
-                    projection: Vec::new(),
-                    filters: Vec::new(),
-                });
-            }
-            *input = base_input;
-        }
-
-        for sq in subquery_joins
-            .into_iter()
-            .filter(|sq| sq.join_type == JoinType::Cross)
-        {
-            plan = SqlPlan::Join {
-                left: Box::new(plan),
-                right: Box::new(sq.inner_plan),
-                on: sq.on,
-                join_type: sq.join_type,
-                condition: None,
-                limit: None,
-                projection: Vec::new(),
-                filters: Vec::new(),
-            };
+            **input = wrap_subquery_joins(*base_input, subquery_joins);
         }
         return Ok(PlannedSelect { plan, scope });
     }
@@ -461,6 +427,9 @@ fn try_plan_join(
     temporal: TemporalScope,
     order_by: Option<&ast::OrderBy>,
 ) -> Result<Option<SqlPlan>> {
+    // A comma LATERAL folds the FROM items into one join chain first.
+    let folded = super::lateral_from::normalise_lateral_from(select, scope)?;
+    let select = folded.as_ref().unwrap_or(select);
     if select.from.len() != 1 {
         return Ok(None);
     }

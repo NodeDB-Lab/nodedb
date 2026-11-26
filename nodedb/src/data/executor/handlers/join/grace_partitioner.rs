@@ -145,7 +145,7 @@ pub(super) fn grace_join_in_memory(
     // by hash would break the cartesian product (every left row must see every
     // right row), so run the whole thing through one `HashIndex` / probe.
     // `NOT IN` needs whole-build-side facts, so it runs as one partition.
-    if join_type == "cross"
+    if super::hash::is_cross_product(join_type)
         || join_type == super::hash::NULL_AWARE_ANTI
         || build_keys.is_empty()
         || probe_keys.is_empty()

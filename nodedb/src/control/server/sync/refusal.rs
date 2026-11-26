@@ -68,6 +68,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
             | ErrorCode::NumericValueOutOfRange { .. }
             | ErrorCode::InvalidTextRepresentation { .. }
             | ErrorCode::DatatypeMismatch { .. }
+            | ErrorCode::CardinalityViolation { .. }
             | ErrorCode::InvalidDatetimeFormat { .. }
             | ErrorCode::InvalidArgumentForLogarithm { .. }
             | ErrorCode::InvalidArgumentForPowerFunction { .. }
@@ -137,6 +138,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
         | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
         | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero
@@ -146,6 +148,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::NumericValueOutOfRange { .. }
         | crate::Error::InvalidTextRepresentation { .. }
         | crate::Error::DatatypeMismatch { .. }
+        | crate::Error::CardinalityViolation { .. }
         | crate::Error::InvalidDatetimeFormat { .. }
         | crate::Error::InvalidArgumentForLogarithm { .. }
         | crate::Error::InvalidArgumentForPowerFunction { .. }
@@ -311,6 +314,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
         | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
         | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero
@@ -320,6 +324,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::NumericValueOutOfRange { .. }
         | crate::Error::InvalidTextRepresentation { .. }
         | crate::Error::DatatypeMismatch { .. }
+        | crate::Error::CardinalityViolation { .. }
         | crate::Error::InvalidDatetimeFormat { .. }
         | crate::Error::InvalidArgumentForLogarithm { .. }
         | crate::Error::InvalidArgumentForPowerFunction { .. }
@@ -425,6 +430,7 @@ fn is_indeterminate_code(code: &ErrorCode) -> bool {
         | ErrorCode::NumericValueOutOfRange { .. }
         | ErrorCode::InvalidTextRepresentation { .. }
         | ErrorCode::DatatypeMismatch { .. }
+        | ErrorCode::CardinalityViolation { .. }
         | ErrorCode::InvalidDatetimeFormat { .. }
         | ErrorCode::InvalidArgumentForLogarithm { .. }
         | ErrorCode::InvalidArgumentForPowerFunction { .. }

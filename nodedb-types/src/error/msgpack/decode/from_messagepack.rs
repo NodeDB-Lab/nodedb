@@ -203,6 +203,10 @@ impl<'a> FromMessagePack<'a> for ErrorDetails {
                 let (detail,) = read1_str(reader, field_count)?;
                 Ok(ErrorDetails::DatatypeMismatch { detail })
             }
+            TAG_CARDINALITY_VIOLATION => {
+                let (detail,) = read1_str(reader, field_count)?;
+                Ok(ErrorDetails::CardinalityViolation { detail })
+            }
             TAG_INVALID_LIMIT_VALUE => {
                 let (clause, value) = read2_str(reader, field_count)?;
                 Ok(ErrorDetails::InvalidLimitValue { clause, value })
@@ -633,6 +637,9 @@ mod tests {
             },
             ErrorDetails::DatatypeMismatch {
                 detail: "column \"n\" is of type integer".into(),
+            },
+            ErrorDetails::CardinalityViolation {
+                detail: "more than one row returned by a subquery used as an expression".into(),
             },
         ] {
             assert_eq!(roundtrip(&v), v);

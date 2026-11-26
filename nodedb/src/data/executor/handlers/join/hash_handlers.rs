@@ -375,6 +375,20 @@ impl CoreLoop {
             return err;
         }
 
+        // A scalar subquery used as an expression yields at most one row.
+        // Each core holds the whole gathered scalar side, so every core
+        // gives the same verdict.
+        if join.join_type == nodedb_physical::physical_plan::SCALAR_CROSS_JOIN
+            && right_docs.len() > 1
+        {
+            return self.response_error(
+                join.task,
+                ErrorCode::CardinalityViolation {
+                    detail: "more than one row returned by a subquery used as an expression".into(),
+                },
+            );
+        }
+
         let right_index = match HashIndex::build(&right_docs, &right_keys) {
             Ok(index) => index,
             Err(e) => return self.response_error(join.task, ErrorCode::from(e)),

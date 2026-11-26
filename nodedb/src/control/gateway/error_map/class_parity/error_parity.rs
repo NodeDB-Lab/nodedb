@@ -125,8 +125,10 @@ fn classified_sqlstates() -> Vec<(usize, &'static str)> {
         (118, sqlstate::DATATYPE_MISMATCH),
         (119, sqlstate::INVALID_DATETIME_FORMAT),
         (120, sqlstate::DATETIME_FIELD_OVERFLOW),
+        (132, sqlstate::CARDINALITY_VIOLATION),
         (125, sqlstate::GROUPING_ERROR),
         (131, sqlstate::INVALID_COLUMN_REFERENCE),
+        (133, sqlstate::UNDEFINED_TABLE),
         (84, sqlstate::INVALID_ARGUMENT_FOR_LOGARITHM),
         (1, sqlstate::INVALID_ARGUMENT_FOR_POWER_FUNCTION),
     ]

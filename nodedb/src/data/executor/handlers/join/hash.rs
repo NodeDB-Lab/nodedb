@@ -14,6 +14,12 @@ use crate::data::executor::handlers::scan_budget::RowBudget;
 /// `"anti"` is `NOT EXISTS`, where NULL keys only fail to match.
 pub(super) const NULL_AWARE_ANTI: &str = "anti_null_aware";
 
+/// Whether a physical join type pairs every left row with every right row
+/// and so carries no key: a cross join or a scalar cross join.
+pub(super) fn is_cross_product(join_type: &str) -> bool {
+    join_type == "cross" || join_type == nodedb_physical::physical_plan::SCALAR_CROSS_JOIN
+}
+
 /// The residual ON predicates of a join and the CRS context they evaluate in.
 #[derive(Clone, Copy)]
 pub(super) struct JoinResidual<'a> {
@@ -103,7 +109,24 @@ pub(super) fn probe_hash_index(
     p: &ProbeParams<'_>,
 ) -> Result<Vec<Vec<u8>>, nodedb_query::EvalError> {
     let is_right = p.join_type == "right" || p.join_type == "full";
-    let is_cross = p.join_type == "cross";
+    let is_cross = is_cross_product(p.join_type);
+
+    // A scalar cross join over an empty scalar side attaches NULL: each left
+    // row passes with no right field. The caller refuses a side of more than
+    // one row before the probe.
+    if p.join_type == nodedb_physical::physical_plan::SCALAR_CROSS_JOIN && p.index_docs.is_empty() {
+        let mut results = Vec::new();
+        for (_, left_val) in p.probe_docs {
+            if !p.has_room(&results) {
+                return Ok(results);
+            }
+            let merged = merge_join_docs_binary(left_val, None, p.probe_collection, "")?;
+            if residual_admits(p.join_filters.as_ref(), &merged)? {
+                p.emit(&mut results, merged);
+            }
+        }
+        return Ok(results);
+    }
 
     // Cross join: cartesian product (no hash lookup needed).
     if is_cross {

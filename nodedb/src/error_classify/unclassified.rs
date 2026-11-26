@@ -91,6 +91,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::AmbiguousColumn { .. }
         | Error::UngroupedColumn { .. }
         | Error::InvalidColumnReference { .. }
+        | Error::InvalidFromReference { .. }
         | Error::UnknownStrictField { .. }
         | Error::ReservedStrictField { .. }
         | Error::DivisionByZero
@@ -100,6 +101,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::NumericValueOutOfRange { .. }
         | Error::InvalidTextRepresentation { .. }
         | Error::DatatypeMismatch { .. }
+        | Error::CardinalityViolation { .. }
         | Error::InvalidDatetimeFormat { .. }
         | Error::InvalidArgumentForLogarithm { .. }
         | Error::InvalidArgumentForPowerFunction { .. }

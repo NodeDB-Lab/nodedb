@@ -381,6 +381,12 @@ pub enum Error {
         secondary: Option<String>,
     },
 
+    /// A clause named a FROM-clause entry outside its scope. Propagated from
+    /// `SqlError::InvalidFromReference`. The pgwire layer renders it as
+    /// SQLSTATE `42P01` (undefined_table).
+    #[error("invalid reference to FROM-clause entry for table \"{table}\"")]
+    InvalidFromReference { table: String },
+
     /// A write body carried a field the collection's strict schema does not
     /// declare. The same condition the planner reports as an unknown column,
     /// detected at encode time for the transports that bypass the planner:
@@ -473,6 +479,12 @@ pub enum Error {
     /// SQLSTATE `22008` (datetime_field_overflow) at the pgwire layer.
     #[error("{detail}")]
     DatetimeFieldOverflow { detail: String },
+
+    /// A scalar subquery used as an expression returned more than one row.
+    /// Rendered as SQLSTATE `21000` (cardinality_violation) at the pgwire
+    /// layer.
+    #[error("{detail}")]
+    CardinalityViolation { detail: String },
 
     /// A LIMIT/OFFSET/FETCH bound did not resolve to `[0, usize::MAX]`.
     /// The pgwire layer renders it as SQLSTATE `2201W`.

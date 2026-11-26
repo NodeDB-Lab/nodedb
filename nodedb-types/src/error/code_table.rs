@@ -109,6 +109,7 @@ error_code_table! {
     INVALID_DATETIME_FORMAT => InvalidDatetimeFormat { detail: message.to_owned() },
     DATETIME_FIELD_OVERFLOW => DatetimeFieldOverflow { detail: message.to_owned() },
     DATATYPE_MISMATCH => DatatypeMismatch { detail: message.to_owned() },
+    CARDINALITY_VIOLATION => CardinalityViolation { detail: message.to_owned() },
     INVALID_LIMIT_VALUE => InvalidLimitValue { clause: "remote".into(), value: message.to_owned() },
 
     // Auth / tenant quota.
@@ -264,6 +265,7 @@ mod tests {
             ErrorCode::INVALID_DATETIME_FORMAT,
             ErrorCode::DATETIME_FIELD_OVERFLOW,
             ErrorCode::DATATYPE_MISMATCH,
+            ErrorCode::CARDINALITY_VIOLATION,
             ErrorCode::TRANSACTION_ROLLBACK,
             ErrorCode::ACTIVE_SQL_TRANSACTION,
             ErrorCode::IN_FAILED_SQL_TRANSACTION,

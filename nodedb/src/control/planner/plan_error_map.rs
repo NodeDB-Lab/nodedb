@@ -93,6 +93,9 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::InvalidColumnReference { detail, secondary } => {
             crate::Error::InvalidColumnReference { detail, secondary }
         }
+        nodedb_sql::SqlError::InvalidFromReference { table } => {
+            crate::Error::InvalidFromReference { table }
+        }
         nodedb_sql::SqlError::TextColumn {
             collection,
             column,

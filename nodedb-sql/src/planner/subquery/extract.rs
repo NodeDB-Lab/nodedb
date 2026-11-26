@@ -16,15 +16,25 @@ use sqlparser::ast::{self, Expr};
 
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
-use crate::resolver::columns::TableScope;
+use crate::resolver::columns::{ResolvedTable, TableScope};
 use crate::types::*;
 
 /// Result of extracting subqueries from a WHERE clause.
 pub struct SubqueryExtraction {
-    /// Semi/anti joins to wrap around the base scan.
+    /// Semi, anti and scalar cross joins to wrap around the base read.
     pub joins: Vec<SubqueryJoin>,
     /// Remaining WHERE expression with subqueries removed (None if nothing remains).
     pub remaining_where: Option<Expr>,
+    /// The scope `remaining_where` resolves against: the outer scope, with
+    /// each scalar subquery's working qualifier added.
+    pub where_scope: TableScope,
+}
+
+/// What the WHERE walk pulls out.
+struct Extracted {
+    joins: Vec<SubqueryJoin>,
+    /// The working qualifier of each scalar subquery, in WHERE order.
+    scalar_values: Vec<String>,
 }
 
 /// A subquery that was rewritten as a join.
@@ -54,12 +64,32 @@ pub fn extract_subqueries(
     functions: &FunctionRegistry,
     temporal: crate::TemporalScope,
 ) -> Result<SubqueryExtraction> {
-    let mut joins = Vec::new();
-    let remaining = extract_recursive(expr, &mut joins, outer, catalog, functions, temporal)?;
+    let mut extracted = Extracted {
+        joins: Vec::new(),
+        scalar_values: Vec::new(),
+    };
+    let remaining = extract_recursive(expr, &mut extracted, outer, catalog, functions, temporal)?;
+    let where_scope = scalar_value_scope(outer, extracted.scalar_values)?;
     Ok(SubqueryExtraction {
-        joins,
+        joins: extracted.joins,
         remaining_where: remaining,
+        where_scope,
     })
+}
+
+/// `outer` with each scalar subquery's working qualifier added as a
+/// relation only a qualified reference reaches. The comparison reads the
+/// value as `<qualifier>.<column>`, and any column name resolves there.
+fn scalar_value_scope(outer: &TableScope, qualifiers: Vec<String>) -> Result<TableScope> {
+    let mut scope = outer.clone();
+    for qualifier in qualifiers {
+        scope.add_qualified_only(ResolvedTable {
+            info: crate::resolver::derived::open_subquery_relation(&qualifier),
+            name: qualifier,
+            alias: None,
+        })?;
+    }
+    Ok(scope)
 }
 
 /// Recursively walk the WHERE expression, extracting subquery predicates.
@@ -68,7 +98,7 @@ pub fn extract_subqueries(
 /// or `Some(expr)` with the remaining non-subquery predicates.
 fn extract_recursive(
     expr: &Expr,
-    joins: &mut Vec<SubqueryJoin>,
+    out: &mut Extracted,
     outer: &TableScope,
     catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
@@ -81,10 +111,9 @@ fn extract_recursive(
             op: ast::BinaryOperator::And,
             right,
         } => {
-            let left_remaining =
-                extract_recursive(left, joins, outer, catalog, functions, temporal)?;
+            let left_remaining = extract_recursive(left, out, outer, catalog, functions, temporal)?;
             let right_remaining =
-                extract_recursive(right, joins, outer, catalog, functions, temporal)?;
+                extract_recursive(right, out, outer, catalog, functions, temporal)?;
             match (left_remaining, right_remaining) {
                 (None, None) => Ok(None),
                 (Some(l), None) => Ok(Some(l)),
@@ -106,7 +135,7 @@ fn extract_recursive(
             if let Some(join) = super::in_list::try_plan_in_subquery(
                 outer_expr, subquery, *negated, outer, catalog, functions, temporal,
             )? {
-                joins.push(join);
+                out.joins.push(join);
                 Ok(None) // This predicate is consumed.
             } else {
                 // Cannot plan as join — return original expression.
@@ -117,10 +146,12 @@ fn extract_recursive(
         // Scalar subquery comparison: `col > (SELECT AGG(...) FROM ...)`
         Expr::BinaryOp { left, op, right } if is_comparison_op(op) => {
             if let Expr::Subquery(subquery) = right.as_ref() {
-                if let Some(scalar) =
-                    super::scalar::try_plan_scalar_subquery(subquery, catalog, functions, temporal)?
-                {
-                    joins.push(scalar.join);
+                let index = out.scalar_values.len();
+                if let Some(scalar) = super::scalar::try_plan_scalar_subquery(
+                    subquery, index, catalog, functions, temporal,
+                )? {
+                    out.joins.push(scalar.join);
+                    out.scalar_values.push(scalar.qualifier);
                     Ok(Some(Expr::BinaryOp {
                         left: left.clone(),
                         op: op.clone(),
@@ -141,14 +172,14 @@ fn extract_recursive(
         // shape. Leaving the node in the residual WHERE would instead surface
         // it as an unsupported *expression*, which says nothing actionable.
         Expr::Exists { subquery, negated } => {
-            joins.push(super::exists::plan_exists_subquery(
+            out.joins.push(super::exists::plan_exists_subquery(
                 subquery, *negated, outer, catalog, functions, temporal,
             )?);
             Ok(None)
         }
 
         // Nested parentheses.
-        Expr::Nested(inner) => extract_recursive(inner, joins, outer, catalog, functions, temporal),
+        Expr::Nested(inner) => extract_recursive(inner, out, outer, catalog, functions, temporal),
 
         // Not a subquery pattern — return as-is.
         _ => Ok(Some(expr.clone())),

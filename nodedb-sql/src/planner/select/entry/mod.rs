@@ -18,6 +18,8 @@ mod lateral_clauses;
 #[cfg(test)]
 mod lateral_cte;
 #[cfg(test)]
+mod lateral_mixed_from;
+#[cfg(test)]
 mod lateral_temporal;
 mod payload;
 mod pk_prefilter;

@@ -273,6 +273,7 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         sqlstate::INVALID_TEXT_REPRESENTATION => ErrorCode::INVALID_TEXT_REPRESENTATION,
         sqlstate::INVALID_DATETIME_FORMAT => ErrorCode::INVALID_DATETIME_FORMAT,
         sqlstate::DATETIME_FIELD_OVERFLOW => ErrorCode::DATETIME_FIELD_OVERFLOW,
+        sqlstate::CARDINALITY_VIOLATION => ErrorCode::CARDINALITY_VIOLATION,
         // A bad parameter value or COPY file format is a data exception:
         // class `22`, the class the code renders back.
         "22023" | sqlstate::BAD_COPY_FILE_FORMAT => ErrorCode::DATA_EXCEPTION,

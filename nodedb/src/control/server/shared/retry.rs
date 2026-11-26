@@ -166,6 +166,7 @@ impl RetryableSchemaChange for Error {
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
             | Error::InvalidColumnReference { .. }
+            | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }
             | Error::ReservedStrictField { .. }
             | Error::DivisionByZero
@@ -175,6 +176,7 @@ impl RetryableSchemaChange for Error {
             | Error::NumericValueOutOfRange { .. }
             | Error::InvalidTextRepresentation { .. }
             | Error::DatatypeMismatch { .. }
+            | Error::CardinalityViolation { .. }
             | Error::InvalidDatetimeFormat { .. }
             | Error::InvalidArgumentForLogarithm { .. }
             | Error::InvalidArgumentForPowerFunction { .. }

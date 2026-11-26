@@ -8,7 +8,6 @@
 
 mod array_cell_geom;
 mod array_from;
-mod comma_lateral;
 mod cte_catalog;
 mod derived_from;
 mod derived_output;
@@ -18,6 +17,7 @@ mod entry_ann;
 mod grouped_distinct;
 pub mod helpers;
 mod joined_windows;
+mod lateral_from;
 mod limit;
 mod order_by;
 mod post_process;
