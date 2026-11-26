@@ -73,6 +73,9 @@ pub struct LateralJoinArgs<'a> {
     /// True when the enclosing join is LEFT JOIN LATERAL (outer rows
     /// preserved when inner produces no rows).
     pub left_join: bool,
+    /// True when the join tests ON subqueries per merged row. A hash join
+    /// tests no subquery, so the join takes the loop or top-k shape.
+    pub on_subqueries: bool,
     /// SELECT list projection to apply after the lateral.
     pub outer_projection: Vec<Projection>,
     /// The enclosing query's column namespace. The inner body nests inside it
@@ -96,6 +99,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         subquery,
         lateral_alias,
         left_join,
+        on_subqueries,
         outer_projection,
         outer_scope,
         catalog,
@@ -156,6 +160,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
             temporal,
         })
     } else if has_equi
+        && !on_subqueries
         && analysis.non_equi.is_empty()
         && let InnerScan {
             plan: inner_plan,
@@ -246,6 +251,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
             projection: outer_projection,
             outer_row_cap: LATERAL_LOOP_CAP,
             join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join,
         }))
     }
@@ -332,6 +338,7 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<LateralBody> {
         lateral_alias: lateral_alias.to_string(),
         projection: outer_projection,
         join_filters: Vec::new(),
+        on_subqueries: Vec::new(),
         left_join,
         temporal,
     }))

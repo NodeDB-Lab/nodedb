@@ -295,6 +295,7 @@ mod tests {
             projection: vec![],
             outer_row_cap: 10,
             join_filters: vec![],
+            on_subqueries: vec![],
             left_join: false,
         })
     }

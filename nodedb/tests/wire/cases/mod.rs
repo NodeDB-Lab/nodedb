@@ -197,6 +197,7 @@ mod last_value_snapshot;
 mod lateral_inner_expressions;
 mod lateral_join_shapes;
 mod lateral_mixed_from;
+mod lateral_on_subquery;
 mod lateral_outer_clauses;
 mod materialized_sum_crdt_delete_settlement_reads;
 mod materialized_sum_cross_shard_expanders;

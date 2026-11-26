@@ -83,8 +83,20 @@ fn collect(plan: &PhysicalPlan, out: &mut Vec<String>) {
                 collect(side, out);
             }
         }
-        QueryOp::LateralTopK { outer_plan, .. } | QueryOp::LateralLoop { outer_plan, .. } => {
-            collect(outer_plan, out)
+        QueryOp::LateralTopK {
+            outer_plan,
+            on_subqueries,
+            ..
+        }
+        | QueryOp::LateralLoop {
+            outer_plan,
+            on_subqueries,
+            ..
+        } => {
+            collect(outer_plan, out);
+            for on in on_subqueries {
+                collect(&on.plan, out);
+            }
         }
         QueryOp::SetOp { inputs, .. } => {
             for input in inputs {

@@ -23,6 +23,7 @@ pub mod gathered_source;
 pub mod graph;
 pub mod join_type;
 pub mod kv;
+pub mod lateral_on;
 pub mod meta;
 pub mod meta_calvin;
 pub mod meta_restore;
@@ -84,6 +85,7 @@ pub use kv::{
     KvBatchIntent, KvColumnsPending, KvCounterShape, KvDeclaredColumns, KvOp, KvResolveOutcome,
     KvResolvedMutation, SortedIndexRead, SortedIndexSpec, TransferAmount,
 };
+pub use lateral_on::{LateralOnSubquery, LateralOnTest};
 pub use meta::MetaOp;
 pub use meta_restore::{
     RestoredArrayCells, RestoredEdgeVersion, RestoredIdentity, RestoredKvKey, RestoredNodeLabels,

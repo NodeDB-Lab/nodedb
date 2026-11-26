@@ -73,10 +73,21 @@ pub fn plan_contains_cluster_partitioned_leaf(plan: &PhysicalPlan) -> bool {
             inputs.iter().any(plan_contains_cluster_partitioned_leaf)
         }
 
-        // Recurse through lateral outer plans.
-        PhysicalPlan::Query(QueryOp::LateralTopK { outer_plan, .. })
-        | PhysicalPlan::Query(QueryOp::LateralLoop { outer_plan, .. }) => {
+        // Recurse through lateral outer plans and ON subquery plans.
+        PhysicalPlan::Query(QueryOp::LateralTopK {
+            outer_plan,
+            on_subqueries,
+            ..
+        })
+        | PhysicalPlan::Query(QueryOp::LateralLoop {
+            outer_plan,
+            on_subqueries,
+            ..
+        }) => {
             plan_contains_cluster_partitioned_leaf(outer_plan)
+                || on_subqueries
+                    .iter()
+                    .any(|on| plan_contains_cluster_partitioned_leaf(&on.plan))
         }
 
         // Graph traversal / query ops are cluster-partitioned (node-id routed).

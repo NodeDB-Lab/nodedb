@@ -581,6 +581,9 @@ pub enum QueryOp {
         /// keyed by qualified field. A merged row that fails it is dropped. A
         /// LEFT join keeps an outer row none passes. Empty keeps every row.
         join_filters: Vec<u8>,
+        /// The ON subqueries of a LEFT join. Each merged row passes every one
+        /// of them and `join_filters`. Empty for any other join.
+        on_subqueries: Vec<crate::physical_plan::LateralOnSubquery>,
         /// LEFT join semantics: preserve outer rows when inner is empty.
         left_join: bool,
         /// The system-time scope every inner scan reads `inner_collection`
@@ -620,6 +623,8 @@ pub enum QueryOp {
         projection: Vec<JoinProjection>,
         /// See `QueryOp::LateralTopK::join_filters`.
         join_filters: Vec<u8>,
+        /// See `QueryOp::LateralTopK::on_subqueries`.
+        on_subqueries: Vec<crate::physical_plan::LateralOnSubquery>,
         /// LEFT join semantics.
         left_join: bool,
         /// Hard cap on outer rows. Queries that exceed this cap return a

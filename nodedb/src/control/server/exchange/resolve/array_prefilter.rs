@@ -39,13 +39,25 @@ pub(super) fn resolve_array_prefilters<'a>(
         match plan {
             PhysicalPlan::Vector(op) => resolve_search(state, txn_id, op).await?,
             PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp { child, .. }))
-            | PhysicalPlan::Query(QueryOp::PostProcess { input: child, .. })
-            | PhysicalPlan::Query(QueryOp::LateralTopK {
-                outer_plan: child, ..
+            | PhysicalPlan::Query(QueryOp::PostProcess { input: child, .. }) => {
+                resolve_array_prefilters(state, txn_id, child).await?
+            }
+            // The outer side and each ON subquery are plans of their own.
+            PhysicalPlan::Query(QueryOp::LateralTopK {
+                outer_plan,
+                on_subqueries,
+                ..
             })
             | PhysicalPlan::Query(QueryOp::LateralLoop {
-                outer_plan: child, ..
-            }) => resolve_array_prefilters(state, txn_id, child).await?,
+                outer_plan,
+                on_subqueries,
+                ..
+            }) => {
+                resolve_array_prefilters(state, txn_id, outer_plan).await?;
+                for on in on_subqueries.iter_mut() {
+                    resolve_array_prefilters(state, txn_id, &mut on.plan).await?;
+                }
+            }
             PhysicalPlan::Query(
                 QueryOp::Aggregate { input, .. } | QueryOp::PartialAggregateState { input, .. },
             ) => {

@@ -170,6 +170,7 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
             lateral_alias,
             projection,
             join_filters,
+            on_subqueries,
             left_join,
             temporal,
         }) => visitor.lateral_top_k(LateralTopKVisitArgs {
@@ -184,6 +185,7 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
             lateral_alias,
             projection,
             join_filters,
+            on_subqueries,
             left_join: *left_join,
             temporal: *temporal,
         }),
@@ -196,6 +198,7 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
             projection,
             outer_row_cap,
             join_filters,
+            on_subqueries,
             left_join,
         }) => visitor.lateral_loop(LateralLoopVisitArgs {
             outer,
@@ -206,6 +209,7 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
             projection,
             outer_row_cap: *outer_row_cap,
             join_filters,
+            on_subqueries,
             left_join: *left_join,
         }),
         SqlPlan::VectorPrimaryInsert(VectorPrimaryInsertPlan {

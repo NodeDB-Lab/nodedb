@@ -209,6 +209,7 @@ mod tests {
             lateral_alias: "l".into(),
             projection: Vec::new(),
             join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join: false,
             inner_system_time: nodedb_types::SystemTimeScope::Current,
         })
@@ -227,6 +228,7 @@ mod tests {
             lateral_alias: "l".into(),
             projection: Vec::new(),
             join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join: false,
             outer_row_cap: 0,
             inner_system_time: nodedb_types::SystemTimeScope::Current,

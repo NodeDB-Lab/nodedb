@@ -301,6 +301,7 @@ mod tests {
             lateral_alias: "l".to_string(),
             projection: Vec::new(),
             join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join: false,
             inner_system_time: SystemTimeScope::AsOf(1_800_000_000_000),
         });

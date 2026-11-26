@@ -368,6 +368,8 @@ pub struct LateralTopKVisitArgs<'a> {
     pub lateral_alias: &'a str,
     pub projection: &'a [Projection],
     pub join_filters: &'a [Filter],
+    /// The ON subqueries a LEFT join tests per merged row.
+    pub on_subqueries: &'a [crate::types::LateralOnSubquery],
     pub left_join: bool,
     pub temporal: crate::temporal::TemporalScope,
 }
@@ -382,6 +384,8 @@ pub struct LateralLoopVisitArgs<'a> {
     pub projection: &'a [Projection],
     pub outer_row_cap: usize,
     pub join_filters: &'a [Filter],
+    /// The ON subqueries a LEFT join tests per merged row.
+    pub on_subqueries: &'a [crate::types::LateralOnSubquery],
     pub left_join: bool,
 }
 

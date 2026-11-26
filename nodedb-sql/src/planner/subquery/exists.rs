@@ -58,6 +58,7 @@ pub(super) fn plan_exists_subquery(
     convert_projection(&select.projection, &nested)?;
 
     let mut on = Vec::new();
+    let mut outer_fields = Vec::new();
     let mut local_conjuncts = Vec::new();
     if let Some(where_expr) = &select.selection {
         let mut conjuncts = Vec::new();
@@ -67,7 +68,10 @@ pub(super) fn plan_exists_subquery(
             // column names before the conjunct is classified.
             convert_expr(&conjunct, &ColumnScope::Relations(&nested))?;
             match correlation_pair(&conjunct, &local, outer)? {
-                Some(pair) => on.push(pair),
+                Some(Correlation { pair, outer_field }) => {
+                    on.push(pair);
+                    outer_fields.push(outer_field);
+                }
                 None => local_conjuncts.push(conjunct),
             }
         }
@@ -84,6 +88,7 @@ pub(super) fn plan_exists_subquery(
 
     Ok(SubqueryJoin {
         on,
+        outer_fields,
         inner_plan,
         join_type: if negated {
             JoinType::Anti
@@ -130,27 +135,44 @@ enum Side {
     Other,
 }
 
+/// One correlation equality of an EXISTS subquery.
+struct Correlation {
+    /// The `(outer column, inner column)` probe key.
+    pair: (String, String),
+    /// The outer column, named as the outer scope's rows key it.
+    outer_field: String,
+}
+
 /// Classify one conjunct of the inner WHERE clause.
 ///
-/// Returns the `(outer column, inner column)` probe key for a correlation, or
-/// `None` for a predicate local to the inner query. A conjunct that reads an
-/// outer relation in any other shape raises a typed error naming that shape.
+/// Returns the correlation for an equality between an outer and an inner
+/// column, or `None` for a predicate local to the inner query. A conjunct
+/// that reads an outer relation in any other shape raises a typed error
+/// naming that shape.
 fn correlation_pair(
     expr: &ast::Expr,
     inner: &TableScope,
     outer: &TableScope,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<Correlation>> {
     let bare = unnest(expr);
     if let ast::Expr::BinaryOp { left, op, right } = bare {
         let l = classify(left, inner, outer);
         let r = classify(right, inner, outer);
         match (op, &l, &r) {
-            (ast::BinaryOperator::Eq, Side::Inner(ic), Side::Outer(oc))
-            | (ast::BinaryOperator::Eq, Side::Outer(oc), Side::Inner(ic)) => {
-                return Ok(Some((oc.clone(), ic.clone())));
+            (ast::BinaryOperator::Eq, Side::Inner(ic), Side::Outer(oc)) => {
+                return Ok(Some(Correlation {
+                    pair: (oc.clone(), ic.clone()),
+                    outer_field: outer_field(right, oc, outer)?,
+                }));
+            }
+            (ast::BinaryOperator::Eq, Side::Outer(oc), Side::Inner(ic)) => {
+                return Ok(Some(Correlation {
+                    pair: (oc.clone(), ic.clone()),
+                    outer_field: outer_field(left, oc, outer)?,
+                }));
             }
             (ast::BinaryOperator::Eq, Side::Outer(_), Side::Outer(_)) => {
-                return Err(SqlError::Unsupported {
+                return Err(SqlError::FeatureNotSupported {
                     detail: OUTER_ONLY_EQUALITY.into(),
                 });
             }
@@ -158,14 +180,14 @@ fn correlation_pair(
                 if references_outer(left, inner, outer)
                     || references_outer(right, inner, outer) =>
             {
-                return Err(SqlError::Unsupported {
+                return Err(SqlError::FeatureNotSupported {
                     detail: CORRELATION_UNDER_OR.into(),
                 });
             }
             (op, Side::Inner(_), Side::Outer(_)) | (op, Side::Outer(_), Side::Inner(_))
                 if is_inequality(op) =>
             {
-                return Err(SqlError::Unsupported {
+                return Err(SqlError::FeatureNotSupported {
                     detail: format!(
                         "a correlated inequality ('{op}') inside EXISTS is not supported; \
                          a semi join probes on equality keys only"
@@ -177,7 +199,7 @@ fn correlation_pair(
     }
 
     if references_outer(bare, inner, outer) {
-        return Err(SqlError::Unsupported {
+        return Err(SqlError::FeatureNotSupported {
             detail: format!(
                 "the correlated predicate '{expr}' inside EXISTS is not supported; \
                  a correlation must be an AND-ed equality between one outer column \
@@ -219,6 +241,23 @@ fn classify(expr: &ast::Expr, inner: &TableScope, outer: &TableScope) -> Side {
         ast::Expr::Nested(nested) => classify(nested, inner, outer),
         _ => Side::Other,
     }
+}
+
+/// The field the outer scope's rows key the outer column `column` by.
+/// `expr` is the column reference as written. Over a join's merged rows the
+/// field is `qualifier.column`, and over a single relation's rows it is the
+/// bare column.
+fn outer_field(expr: &ast::Expr, column: &str, outer: &TableScope) -> Result<String> {
+    let qualifier = match unnest(expr) {
+        ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            outer.qualified_column_qualifier(&normalize_ident(&parts[0]))
+        }
+        _ => outer.bare_column_qualifier(column)?,
+    };
+    Ok(crate::planner::select::qualified_name(
+        qualifier.as_deref(),
+        column,
+    ))
 }
 
 /// Whether any column reference anywhere in `expr` names an outer relation.

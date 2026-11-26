@@ -215,11 +215,13 @@ impl Scope<'_> {
                 inner_order_by,
                 projection,
                 join_filters,
+                on_subqueries,
                 ..
             }) => {
                 self.plan(outer)?;
                 self.filters(inner_filters)?;
                 self.filters(join_filters)?;
+                self.on_subqueries(on_subqueries)?;
                 self.sort_keys(inner_order_by)?;
                 if has_search_plan(outer) {
                     return Ok(());
@@ -231,11 +233,13 @@ impl Scope<'_> {
                 inner,
                 projection,
                 join_filters,
+                on_subqueries,
                 ..
             }) => {
                 self.plan(outer)?;
                 self.plan(inner)?;
                 self.filters(join_filters)?;
+                self.on_subqueries(on_subqueries)?;
                 if has_search_plan(outer) || has_search_plan(inner) {
                     return Ok(());
                 }
@@ -264,6 +268,16 @@ impl Scope<'_> {
             | SqlPlan::CreateIndex { .. }
             | SqlPlan::DropIndex { .. } => Ok(()),
         }
+    }
+
+    /// Each ON subquery of a LEFT LATERAL is a plan of its own, and its
+    /// comparison reads the merged row.
+    fn on_subqueries(&self, on_subqueries: &[crate::types::LateralOnSubquery]) -> Result<()> {
+        for on in on_subqueries {
+            self.plan(&on.plan)?;
+            self.filters(&on.filters)?;
+        }
+        Ok(())
     }
 }
 

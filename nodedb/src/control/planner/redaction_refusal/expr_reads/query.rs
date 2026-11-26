@@ -113,6 +113,7 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
             correlation_keys,
             projection,
             join_filters,
+            on_subqueries,
             ..
         } => {
             out.filter_bytes(inner_filters)?;
@@ -120,6 +121,10 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
             out.sort_keys(inner_order_by);
             out.computed_bytes(inner_computed)?;
             out.join_keys(correlation_keys);
+            for on in on_subqueries {
+                out.filter_bytes(&on.filters)?;
+                out.join_keys(&on.keys);
+            }
             join_renames(projection, out);
         }
         QueryOp::LateralLoop {
@@ -129,6 +134,7 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
             correlation_predicates,
             projection,
             join_filters,
+            on_subqueries,
             ..
         } => {
             out.filter_bytes(inner_filters)?;
@@ -136,6 +142,10 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
             out.sort_keys(inner_order_by);
             out.computed_bytes(inner_computed)?;
             out.join_keys(correlation_predicates);
+            for on in on_subqueries {
+                out.filter_bytes(&on.filters)?;
+                out.join_keys(&on.keys);
+            }
             join_renames(projection, out);
         }
         // A set operation compares whole rows of its inputs, each checked on

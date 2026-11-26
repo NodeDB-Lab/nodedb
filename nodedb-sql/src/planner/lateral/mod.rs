@@ -13,6 +13,7 @@ mod inner_order;
 mod inner_projection;
 mod inner_scan;
 mod lateral_star;
+pub mod on_subquery;
 pub mod outer_clauses;
 pub mod plan;
 pub mod predicate_walk;

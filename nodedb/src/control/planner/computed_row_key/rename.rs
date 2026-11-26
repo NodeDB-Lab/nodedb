@@ -46,7 +46,7 @@ impl Renamer<'_> {
     }
 
     /// `field`, a possibly qualified column name, read under its key.
-    fn field(&self, field: &mut String) {
+    pub(super) fn field(&self, field: &mut String) {
         let (table, name) = match field.rsplit_once('.') {
             Some((table, name)) => (Some(table), name),
             None => (None, field.as_str()),

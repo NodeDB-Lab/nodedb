@@ -19,7 +19,9 @@
 use sqlparser::ast;
 
 use super::body::{LateralBody, is_evaluated};
-use super::predicate_walk::{conjuncts, filter_holds_subquery, filter_reads_relation};
+use super::predicate_walk::{
+    conjuncts, filter_holds_subquery, filter_reads_relation, holds_subquery,
+};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::cp_projection::cp_entries_over_merged_rows;
@@ -216,9 +218,12 @@ pub(crate) fn lateral_on_predicate<'a>(
             });
         }
     };
-    let always_true = matches!(
-        convert_expr(predicate, &ColumnScope::Relations(scope))?,
-        SqlExpr::Literal(SqlValue::Bool(true))
-    );
+    // A subquery has no expression form, so a predicate that holds one is
+    // never the literal `true`.
+    let always_true = !holds_subquery(predicate)
+        && matches!(
+            convert_expr(predicate, &ColumnScope::Relations(scope))?,
+            SqlExpr::Literal(SqlValue::Bool(true))
+        );
     Ok((!always_true).then_some(predicate))
 }

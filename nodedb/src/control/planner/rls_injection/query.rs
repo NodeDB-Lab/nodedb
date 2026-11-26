@@ -132,20 +132,26 @@ pub(super) fn inject_query(ctx: &RlsCtx<'_>, op: &mut QueryOp) -> crate::Result<
 
         // Recurse and inject: `outer_plan` is a fully-formed plan producing the
         // driving rows, while `inner_collection` is scanned per outer row using
-        // `inner_filters` — so both halves need the policy.
+        // `inner_filters` — so both halves need the policy. Each ON subquery
+        // plan reads its own rows, so the policy reaches it too.
         QueryOp::LateralTopK {
             outer_plan,
             inner_collection,
             inner_filters,
+            on_subqueries,
             ..
         }
         | QueryOp::LateralLoop {
             outer_plan,
             inner_collection,
             inner_filters,
+            on_subqueries,
             ..
         } => {
             walk(ctx, outer_plan)?;
+            for on in on_subqueries.iter_mut() {
+                walk(ctx, &mut on.plan)?;
+            }
             ctx.merge_into(inner_collection, inner_filters)
         }
 

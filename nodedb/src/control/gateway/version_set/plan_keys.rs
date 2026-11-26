@@ -366,16 +366,25 @@ pub fn touched_collections(plan: &PhysicalPlan) -> Vec<String> {
                     out.push(right_collection.as_str().to_owned());
                 }
 
+                // A LATERAL join reads its inner collection, its outer side and
+                // each ON subquery. The two plans recurse like an Exchange child.
                 LateralTopK {
-                    inner_collection, ..
-                } => {
-                    out.push(inner_collection.as_str().to_owned());
+                    outer_plan,
+                    inner_collection,
+                    on_subqueries,
+                    ..
                 }
-
-                LateralLoop {
-                    inner_collection, ..
+                | LateralLoop {
+                    outer_plan,
+                    inner_collection,
+                    on_subqueries,
+                    ..
                 } => {
                     out.push(inner_collection.as_str().to_owned());
+                    out.extend(touched_collections(outer_plan));
+                    for on in on_subqueries {
+                        out.extend(touched_collections(&on.plan));
+                    }
                 }
 
                 // Exchange: recurse into the child plan for collection extraction.

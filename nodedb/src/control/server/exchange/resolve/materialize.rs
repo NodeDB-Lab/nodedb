@@ -17,7 +17,7 @@
 //! This pass happens per-request, post-cache, so identity-scoped catalog rows
 //! never enter the plan cache.
 
-use nodedb_physical::physical_plan::{ExchangeOp, PhysicalPlan, QueryOp};
+use nodedb_physical::physical_plan::{ExchangeOp, LateralOnSubquery, PhysicalPlan, QueryOp};
 use nodedb_physical::physical_task::PhysicalTask;
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -211,6 +211,7 @@ pub(super) async fn materialize_providers(
             lateral_alias,
             projection,
             join_filters,
+            on_subqueries,
             left_join,
             inner_system_time,
         }) => {
@@ -221,6 +222,8 @@ pub(super) async fn materialize_providers(
                 *outer_plan,
             ))
             .await?;
+            let on_subqueries =
+                materialize_on_subqueries(state, identity, database_id, on_subqueries).await?;
             Ok(PhysicalPlan::Query(QueryOp::LateralTopK {
                 outer_plan: Box::new(outer_plan),
                 outer_alias,
@@ -233,6 +236,7 @@ pub(super) async fn materialize_providers(
                 lateral_alias,
                 projection,
                 join_filters,
+                on_subqueries,
                 left_join,
                 inner_system_time,
             }))
@@ -250,6 +254,7 @@ pub(super) async fn materialize_providers(
             lateral_alias,
             projection,
             join_filters,
+            on_subqueries,
             left_join,
             outer_row_cap,
             inner_system_time,
@@ -261,6 +266,8 @@ pub(super) async fn materialize_providers(
                 *outer_plan,
             ))
             .await?;
+            let on_subqueries =
+                materialize_on_subqueries(state, identity, database_id, on_subqueries).await?;
             Ok(PhysicalPlan::Query(QueryOp::LateralLoop {
                 outer_plan: Box::new(outer_plan),
                 outer_alias,
@@ -273,6 +280,7 @@ pub(super) async fn materialize_providers(
                 lateral_alias,
                 projection,
                 join_filters,
+                on_subqueries,
                 left_join,
                 outer_row_cap,
                 inner_system_time,
@@ -348,4 +356,29 @@ pub(crate) async fn materialize_task_providers(
 ) -> crate::Result<PhysicalTask> {
     task.plan = materialize_providers(state, identity, task.database_id, task.plan).await?;
     Ok(task)
+}
+
+/// Each ON subquery of a LEFT LATERAL with the provider relations its plan
+/// reads filled for `identity`.
+async fn materialize_on_subqueries(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: crate::types::DatabaseId,
+    on_subqueries: Vec<LateralOnSubquery>,
+) -> crate::Result<Vec<LateralOnSubquery>> {
+    let mut filled = Vec::with_capacity(on_subqueries.len());
+    for on in on_subqueries {
+        let plan = Box::pin(materialize_providers(
+            state,
+            identity,
+            database_id,
+            *on.plan,
+        ))
+        .await?;
+        filled.push(LateralOnSubquery {
+            plan: Box::new(plan),
+            ..on
+        });
+    }
+    Ok(filled)
 }

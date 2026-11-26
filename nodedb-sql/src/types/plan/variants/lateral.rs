@@ -6,6 +6,7 @@ use crate::temporal::TemporalScope;
 use crate::types::filter::Filter;
 use crate::types::query::{Projection, SortKey};
 
+use super::lateral_on::LateralOnSubquery;
 use super::plan::SqlPlan;
 
 /// Payload of [`SqlPlan::LateralTopK`](crate::types::SqlPlan::LateralTopK).
@@ -39,6 +40,9 @@ pub struct LateralTopKPlan {
     /// that fails it is dropped. A LEFT join keeps an outer row none passes,
     /// with no inner fields. Empty for the comma form and for `ON true`.
     pub join_filters: Vec<Filter>,
+    /// The subqueries of a LEFT join's ON predicate. Each merged row passes
+    /// every one of them and `join_filters`. Empty for any other join.
+    pub on_subqueries: Vec<LateralOnSubquery>,
     /// LEFT join semantics: preserve outer rows even when inner is empty.
     pub left_join: bool,
     /// The statement's `AS OF`. Each inner scan reads at its system time, the
@@ -71,6 +75,8 @@ pub struct LateralLoopPlan {
     /// that fails it is dropped. A LEFT join keeps an outer row none passes,
     /// with no inner fields. Empty for the comma form and for `ON true`.
     pub join_filters: Vec<Filter>,
+    /// See [`LateralTopKPlan::on_subqueries`].
+    pub on_subqueries: Vec<LateralOnSubquery>,
     /// LEFT join semantics: preserve outer rows even when inner is empty.
     pub left_join: bool,
 }

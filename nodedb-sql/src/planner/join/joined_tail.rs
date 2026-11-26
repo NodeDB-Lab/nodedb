@@ -34,7 +34,7 @@ pub(crate) struct JoinedSelect<'a> {
 pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> {
     let JoinedSelect {
         select,
-        mut plan,
+        plan,
         scope,
         catalog,
         functions,
@@ -62,18 +62,9 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         Some(expr) => crate::planner::select::convert_where_to_filters(expr, &where_scope)?,
         None => Vec::new(),
     };
-    for sq in subquery_joins {
-        plan = SqlPlan::Join {
-            left: Box::new(plan),
-            right: Box::new(sq.inner_plan),
-            on: sq.on,
-            join_type: sq.join_type,
-            condition: None,
-            limit: None,
-            projection: Vec::new(),
-            filters: Vec::new(),
-        };
-    }
+    // The WHERE filters apply after every join below, so no join holds them.
+    let plan =
+        crate::planner::select::wrap_subquery_joins_filtered(plan, subquery_joins, Vec::new());
 
     if crate::planner::select::has_aggregation(select, functions) {
         // The WHERE predicates filter the joined rows before grouping. A join

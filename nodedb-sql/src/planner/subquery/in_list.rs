@@ -23,11 +23,12 @@ pub(super) fn try_plan_in_subquery(
 ) -> Result<Option<SubqueryJoin>> {
     // This rewrite consumes the whole predicate, so the outer operand never
     // reaches the expression converter. It is checked here or nowhere.
-    let outer_col = match outer_expr {
+    let (outer_col, outer_qualifier) = match outer_expr {
         Expr::Identifier(ident) => {
             let col = normalize_ident(ident);
             outer.check_name(None, &col)?;
-            col
+            let qualifier = outer.bare_column_qualifier(&col)?;
+            (col, qualifier)
         }
         Expr::CompoundIdentifier(parts) if parts.len() >= 3 => {
             let qualified: String = parts
@@ -45,7 +46,8 @@ pub(super) fn try_plan_in_subquery(
             let qualifier = normalize_ident(&parts[0]);
             let col = normalize_ident(&parts[1]);
             outer.check_name(Some(&qualifier), &col)?;
-            col
+            let row_qualifier = outer.qualified_column_qualifier(&qualifier);
+            (col, row_qualifier)
         }
         _ => return Ok(None), // Complex expression, can't rewrite.
     };
@@ -56,8 +58,11 @@ pub(super) fn try_plan_in_subquery(
     // Extract the projected column from the inner plan.
     let inner_col = extract_single_projected_column(subquery)?;
 
+    let outer_field =
+        crate::planner::select::qualified_name(outer_qualifier.as_deref(), &outer_col);
     Ok(Some(SubqueryJoin {
         on: vec![(outer_col, inner_col)],
+        outer_fields: vec![outer_field],
         inner_plan,
         // `NOT IN` is null-aware: a NULL on either side makes the predicate
         // unknown, unlike `NOT EXISTS`.

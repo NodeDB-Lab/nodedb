@@ -33,6 +33,8 @@ pub struct LateralTopKParams<'a> {
     pub projection: &'a [JoinProjection],
     /// The ON predicate over each merged row, as msgpack `ScanFilter`s.
     pub join_filters: &'a [u8],
+    /// The ON subqueries of a LEFT join, each run once.
+    pub on_subqueries: &'a [nodedb_physical::physical_plan::LateralOnSubquery],
     pub left_join: bool,
     /// The scope every inner scan reads at.
     pub inner_system_time: nodedb_types::SystemTimeScope,
@@ -75,6 +77,10 @@ impl CoreLoop {
         let join_filters = match decode_scan_filters(p.join_filters, "LATERAL ON predicate") {
             Ok(filters) => filters,
             Err(e) => return self.response_error(p.task, e),
+        };
+        let on_subqueries = match self.lateral_on_subquery_tests(p.task, p.on_subqueries) {
+            Ok(tests) => tests,
+            Err(resp) => return resp,
         };
 
         // A sort key over an outer column binds to each outer row's value.
@@ -136,6 +142,7 @@ impl CoreLoop {
                 inner_plan,
                 inner_computed: &inner_computed,
                 join_filters: &join_filters,
+                on_subqueries: &on_subqueries,
                 outer_alias: p.outer_alias,
                 lateral_alias: p.lateral_alias,
                 projection: p.projection,

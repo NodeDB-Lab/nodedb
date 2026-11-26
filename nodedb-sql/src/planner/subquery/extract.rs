@@ -43,6 +43,9 @@ pub struct SubqueryJoin {
     /// uncorrelated subquery: the probe then treats every inner row as a
     /// candidate, which is what `EXISTS` over an unrelated table means.
     pub on: Vec<(String, String)>,
+    /// The outer column of each `on` pair, named as the outer scope's rows
+    /// key it. Over a join's merged rows that is `qualifier.column`.
+    pub outer_fields: Vec<String>,
     /// The planned inner SELECT.
     pub inner_plan: SqlPlan,
     /// Semi (IN / EXISTS) or Anti (NOT IN / NOT EXISTS).

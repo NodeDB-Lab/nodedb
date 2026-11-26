@@ -64,6 +64,7 @@ pub(super) fn try_plan_scalar_subquery(
             // The scalar's one value pairs with every outer row, so the join
             // has no key.
             on: Vec::new(),
+            outer_fields: Vec::new(),
             inner_plan: qualified_side(&qualifier, inner_plan),
             join_type: JoinType::ScalarCross,
         },
@@ -77,7 +78,7 @@ const SCALAR_VALUE_COLUMN: &str = "scalar_value";
 
 /// The working key a scalar subquery's value carries in its own rows. It
 /// holds no dot, so the join qualifies it with the scalar's side.
-pub(super) fn scalar_value_key() -> String {
+pub(crate) fn scalar_value_key() -> String {
     format!("{WORKING_FIELD_MARK}{SCALAR_VALUE_COLUMN}")
 }
 
@@ -152,6 +153,31 @@ fn qualified_side(qualifier: &str, body: SqlPlan) -> SqlPlan {
             temporal: crate::TemporalScope::default(),
         }),
     })
+}
+
+/// The working qualifier and the body of a scalar join side that
+/// [`qualified_side`] built. `None` for any other plan.
+///
+/// The body's rows carry the value under [`scalar_value_key`]. A reader that
+/// runs the body on its own takes it apart here.
+pub(crate) fn scalar_side_body(side: SqlPlan) -> Option<(String, SqlPlan)> {
+    let SqlPlan::Cte(CtePlan {
+        mut definitions,
+        outer,
+    }) = side
+    else {
+        return None;
+    };
+    let reads_definition = definitions.len() == 1
+        && matches!(
+            outer.as_ref(),
+            SqlPlan::Scan { collection, .. } if *collection == definitions[0].0
+        );
+    if reads_definition {
+        definitions.pop()
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

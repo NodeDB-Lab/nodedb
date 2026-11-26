@@ -6,7 +6,9 @@
 //! inside the `QueryOp` so the Data Plane executor can materialise outer rows
 //! in-process before iterating over them.
 
-use nodedb_sql::types::{DocumentIndexLookupPlan, Filter, Projection, SortKey, SqlPlan};
+use nodedb_sql::types::{
+    DocumentIndexLookupPlan, Filter, LateralOnSubquery, Projection, SortKey, SqlPlan,
+};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -15,6 +17,7 @@ use nodedb_physical::physical_plan::{JoinProjection, QueryOp};
 
 use super::convert::ConvertContext;
 use super::filter::{serialize_filters, serialize_join_post_filters};
+use super::lateral_on::convert_on_subqueries;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 /// Bundled arguments for [`convert_lateral_top_k`].
@@ -32,6 +35,8 @@ pub(super) struct ConvertLateralTopKParams<'a> {
     pub projection: &'a [Projection],
     /// The ON predicate over each merged row.
     pub join_filters: &'a [Filter],
+    /// The ON subqueries a LEFT join tests per merged row.
+    pub on_subqueries: &'a [LateralOnSubquery],
     pub left_join: bool,
     pub temporal: nodedb_sql::temporal::TemporalScope,
     pub tenant_id: TenantId,
@@ -54,12 +59,13 @@ pub(super) fn convert_lateral_top_k(
         lateral_alias,
         projection,
         join_filters,
+        on_subqueries,
         left_join,
         temporal,
         tenant_id,
         ctx,
     } = params;
-    let outer_task = single_outer_task(outer, tenant_id, ctx)?;
+    let outer_task = single_task(outer, "the outer side", tenant_id, ctx)?;
     let outer_alias_str = outer_row_alias(outer, outer_alias);
     let vshard_id = inner_vshard(ctx, inner_collection);
 
@@ -86,6 +92,7 @@ pub(super) fn convert_lateral_top_k(
             lateral_alias: lateral_alias.to_string(),
             projection: join_projection,
             join_filters: serialize_join_post_filters(join_filters)?,
+            on_subqueries: convert_on_subqueries(on_subqueries, tenant_id, ctx)?,
             left_join,
             inner_system_time: temporal.system_time,
         }),
@@ -105,6 +112,8 @@ pub(super) struct ConvertLateralLoopParams<'a> {
     pub outer_row_cap: usize,
     /// The ON predicate over each merged row.
     pub join_filters: &'a [Filter],
+    /// The ON subqueries a LEFT join tests per merged row.
+    pub on_subqueries: &'a [LateralOnSubquery],
     pub left_join: bool,
     pub tenant_id: TenantId,
     pub ctx: &'a ConvertContext,
@@ -123,11 +132,12 @@ pub(super) fn convert_lateral_loop(
         projection,
         outer_row_cap,
         join_filters,
+        on_subqueries,
         left_join,
         tenant_id,
         ctx,
     } = params;
-    let outer_task = single_outer_task(outer, tenant_id, ctx)?;
+    let outer_task = single_task(outer, "the outer side", tenant_id, ctx)?;
     let outer_alias_str = outer_row_alias(outer, outer_alias);
 
     let inner_collection =
@@ -162,6 +172,7 @@ pub(super) fn convert_lateral_loop(
             lateral_alias: lateral_alias.to_string(),
             projection: join_projection,
             join_filters: serialize_join_post_filters(join_filters)?,
+            on_subqueries: convert_on_subqueries(on_subqueries, tenant_id, ctx)?,
             left_join,
             outer_row_cap,
             inner_system_time,
@@ -193,23 +204,25 @@ fn inner_vshard(ctx: &ConvertContext, inner_collection: &str) -> nodedb_types::i
     nodedb_types::CollectionKey::from_bare(ctx.database_id, inner_collection).vshard()
 }
 
-/// The one task a LATERAL join's outer side lowers to.
+/// The one task a plan the LATERAL join runs in process lowers to. `side`
+/// names the plan in the error, such as the outer side or an ON subquery.
 ///
-/// The Data Plane runs the outer plan in process on one core. A body of
-/// several tasks, such as a set operation, has no one plan to run. Taking its
-/// first task drops the rows of every other branch.
-fn single_outer_task(
-    outer: &SqlPlan,
+/// The Data Plane runs the plan in process on one core. A body of several
+/// tasks, such as a set operation, has no one plan to run. Taking its first
+/// task drops the rows of every other branch.
+pub(super) fn single_task(
+    plan: &SqlPlan,
+    side: &str,
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<PhysicalTask> {
-    let mut tasks = super::convert::convert_one(outer, tenant_id, ctx)?;
+    let mut tasks = super::convert::convert_one(plan, tenant_id, ctx)?;
     match (tasks.len(), tasks.pop()) {
         (1, Some(task)) => Ok(task),
         (count, _) => Err(crate::Error::PlanError {
             detail: format!(
-                "LATERAL: the outer side lowers to {count} physical tasks, and the join runs \
-                 exactly one; move the set operation out of the outer side"
+                "LATERAL: {side} lowers to {count} physical tasks, and the join runs \
+                 exactly one; move the set operation out of {side}"
             ),
         }),
     }

@@ -151,12 +151,17 @@ pub(super) fn validate_catalog_exprs(
             inner_order_by,
             projection,
             join_filters,
+            on_subqueries,
             ..
         }) => {
             validate_catalog_exprs(outer, catalog, database_id, tenant_id)?;
             validate_projection(inner_projection, catalog, database_id, tenant_id)?;
             validate_filters(inner_filters, catalog, database_id, tenant_id)?;
             validate_filters(join_filters, catalog, database_id, tenant_id)?;
+            for on in on_subqueries {
+                validate_catalog_exprs(&on.plan, catalog, database_id, tenant_id)?;
+                validate_filters(&on.filters, catalog, database_id, tenant_id)?;
+            }
             validate_sort_keys(inner_order_by, catalog, database_id, tenant_id)?;
             validate_projection(projection, catalog, database_id, tenant_id)?;
         }
@@ -165,12 +170,17 @@ pub(super) fn validate_catalog_exprs(
             inner,
             projection,
             join_filters,
+            on_subqueries,
             ..
         }) => {
             validate_catalog_exprs(outer, catalog, database_id, tenant_id)?;
             validate_catalog_exprs(inner, catalog, database_id, tenant_id)?;
             validate_projection(projection, catalog, database_id, tenant_id)?;
             validate_filters(join_filters, catalog, database_id, tenant_id)?;
+            for on in on_subqueries {
+                validate_catalog_exprs(&on.plan, catalog, database_id, tenant_id)?;
+                validate_filters(&on.filters, catalog, database_id, tenant_id)?;
+            }
         }
         SqlPlan::Merge(MergePlan {
             source, clauses, ..

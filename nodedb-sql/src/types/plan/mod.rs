@@ -29,10 +29,11 @@ pub use variants::{
     AlterArrayPlan, ArrayAggPlan, ArrayElementwisePlan, ArraySlicePlan, CreateArrayPlan,
     CreateIndexPlan, CtePlan, DeleteArrayPlan, DocumentIndexLookupPlan, DropIndexPlan,
     HybridSearchPlan, HybridSearchTriplePlan, IndexProbe, InsertArrayPlan, InsertPlan,
-    KvInsertPlan, LateralLoopPlan, LateralTopKPlan, MergePlan, RangeScanPlan, RecursiveScanPlan,
-    RecursiveValuePlan, TextScoreColumn, TextSearchPlan, TextSearchShape, TimeseriesAggOutput,
-    TimeseriesIngestPlan, TimeseriesScanPlan, UpsertPlan, VectorPrimaryDeletePlan,
-    VectorPrimaryInsertPlan, VectorPrimaryTruncatePlan, VectorPrimaryUpdatePlan,
+    KvInsertPlan, LateralLoopPlan, LateralOnKind, LateralOnSubquery, LateralTopKPlan, MergePlan,
+    RangeScanPlan, RecursiveScanPlan, RecursiveValuePlan, TextScoreColumn, TextSearchPlan,
+    TextSearchShape, TimeseriesAggOutput, TimeseriesIngestPlan, TimeseriesScanPlan, UpsertPlan,
+    VectorPrimaryDeletePlan, VectorPrimaryInsertPlan, VectorPrimaryTruncatePlan,
+    VectorPrimaryUpdatePlan,
 };
 pub use variants::{DistanceMetric, SqlPlan, TIMESERIES_BUCKET_KEY};
 pub use vector_opts::{ArrayPrefilter, IndexPrefilter, VectorAnnOptions, VectorQuantization};

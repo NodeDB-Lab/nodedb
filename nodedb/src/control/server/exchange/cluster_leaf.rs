@@ -172,14 +172,24 @@ fn inline_cluster_arrays<'a>(
                 }
             }
             PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp { child, .. }))
-            | PhysicalPlan::Query(QueryOp::PostProcess { input: child, .. })
-            | PhysicalPlan::Query(QueryOp::LateralTopK {
-                outer_plan: child, ..
+            | PhysicalPlan::Query(QueryOp::PostProcess { input: child, .. }) => {
+                inline_cluster_arrays(state, child, scope).await?;
+            }
+            // The outer side and each ON subquery are plans of their own.
+            PhysicalPlan::Query(QueryOp::LateralTopK {
+                outer_plan,
+                on_subqueries,
+                ..
             })
             | PhysicalPlan::Query(QueryOp::LateralLoop {
-                outer_plan: child, ..
+                outer_plan,
+                on_subqueries,
+                ..
             }) => {
-                inline_cluster_arrays(state, child, scope).await?;
+                inline_cluster_arrays(state, outer_plan, scope).await?;
+                for on in on_subqueries.iter_mut() {
+                    inline_cluster_arrays(state, &mut on.plan, scope).await?;
+                }
             }
             PhysicalPlan::Query(QueryOp::SetOp { inputs, .. }) => {
                 for child in inputs.iter_mut() {

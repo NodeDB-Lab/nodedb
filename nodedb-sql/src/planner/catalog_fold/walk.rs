@@ -9,7 +9,7 @@
 //! the data-plane evaluator pure (no catalog/session context) while still
 //! supporting the `'name'::regclass` / `'name'::regtype` PostgreSQL idiom.
 
-use crate::types::{CtePlan, LateralLoopPlan, LateralTopKPlan, MergePlan};
+use crate::types::{CtePlan, LateralLoopPlan, LateralOnSubquery, LateralTopKPlan, MergePlan};
 use nodedb_types::DatabaseId;
 
 use super::filter::fold_filter;
@@ -258,6 +258,7 @@ fn walk_plan(
             lateral_alias,
             mut projection,
             mut join_filters,
+            on_subqueries,
             left_join,
             temporal,
         }) => {
@@ -279,6 +280,7 @@ fn walk_plan(
                 lateral_alias,
                 projection,
                 join_filters,
+                on_subqueries: walk_on_subqueries(on_subqueries, catalog, database_id, tenant_id),
                 left_join,
                 temporal,
             })
@@ -293,6 +295,7 @@ fn walk_plan(
             mut projection,
             outer_row_cap,
             mut join_filters,
+            on_subqueries,
             left_join,
         }) => {
             fold_projection(&mut projection, catalog, database_id, tenant_id);
@@ -308,6 +311,7 @@ fn walk_plan(
                 projection,
                 outer_row_cap,
                 join_filters,
+                on_subqueries: walk_on_subqueries(on_subqueries, catalog, database_id, tenant_id),
                 left_join,
             })
         }
@@ -360,4 +364,26 @@ fn walk_plan(
             other
         }
     }
+}
+
+/// Each ON subquery of a LEFT LATERAL with its plan walked and its
+/// comparison folded.
+fn walk_on_subqueries(
+    on_subqueries: Vec<LateralOnSubquery>,
+    catalog: &dyn SqlCatalog,
+    database_id: DatabaseId,
+    tenant_id: u64,
+) -> Vec<LateralOnSubquery> {
+    on_subqueries
+        .into_iter()
+        .map(|mut on| {
+            for filter in &mut on.filters {
+                fold_filter(filter, catalog, database_id, tenant_id);
+            }
+            LateralOnSubquery {
+                plan: walk_plan(on.plan, catalog, database_id, tenant_id),
+                ..on
+            }
+        })
+        .collect()
 }

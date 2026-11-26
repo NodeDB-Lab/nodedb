@@ -15,16 +15,35 @@ use crate::types::*;
 /// subquery's result. It evaluates only after every scalar join attaches
 /// its value.
 pub(super) fn wrap_subquery_joins(mut plan: SqlPlan, joins: Vec<SubqueryJoin>) -> SqlPlan {
-    let outermost_scalar = joins
+    let moved = if joins.iter().any(|sq| sq.join_type == JoinType::ScalarCross) {
+        take_column_ref_filters(&mut plan)
+    } else {
+        Vec::new()
+    };
+    wrap_subquery_joins_filtered(plan, joins, moved)
+}
+
+/// `plan` wrapped in each of `joins`, innermost first, with `filters`
+/// applied to the joined rows.
+///
+/// The outermost scalar cross join holds `filters`, so each one reads every
+/// scalar value. With no scalar join the outermost join holds them. With no
+/// join at all a tail applies them.
+pub(crate) fn wrap_subquery_joins_filtered(
+    mut plan: SqlPlan,
+    joins: Vec<SubqueryJoin>,
+    mut filters: Vec<Filter>,
+) -> SqlPlan {
+    let holder = joins
         .iter()
-        .rposition(|sq| sq.join_type == JoinType::ScalarCross);
-    let mut moved = match outermost_scalar {
-        Some(_) => take_column_ref_filters(&mut plan),
-        None => Vec::new(),
+        .rposition(|sq| sq.join_type == JoinType::ScalarCross)
+        .or_else(|| joins.len().checked_sub(1));
+    let Some(holder) = holder else {
+        return crate::planner::join::joined_tail::with_filters(plan, filters);
     };
     for (position, sq) in joins.into_iter().enumerate() {
-        let join_filters = if Some(position) == outermost_scalar {
-            std::mem::take(&mut moved)
+        let join_filters = if position == holder {
+            std::mem::take(&mut filters)
         } else {
             Vec::new()
         };

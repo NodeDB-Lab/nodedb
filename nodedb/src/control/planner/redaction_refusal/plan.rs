@@ -285,8 +285,21 @@ fn walk_query(op: &QueryOp, ctx: &RefusalCtx<'_>) -> crate::Result<()> {
             collection, fields, ..
         } => refuse_facet_fields(ctx, collection, fields),
 
-        QueryOp::LateralTopK { outer_plan, .. } | QueryOp::LateralLoop { outer_plan, .. } => {
-            walk(outer_plan, ctx)
+        QueryOp::LateralTopK {
+            outer_plan,
+            on_subqueries,
+            ..
+        }
+        | QueryOp::LateralLoop {
+            outer_plan,
+            on_subqueries,
+            ..
+        } => {
+            walk(outer_plan, ctx)?;
+            for on in on_subqueries {
+                walk(&on.plan, ctx)?;
+            }
+            Ok(())
         }
 
         // The shuffle consumers merge partial state staged on this node by

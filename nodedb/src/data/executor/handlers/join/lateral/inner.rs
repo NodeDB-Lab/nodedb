@@ -11,6 +11,7 @@ use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::JoinProjection;
 
 use super::inner_computed::extend_inner_row;
+use super::on_subquery::OnSubqueryTests;
 use super::shared::{MAX_RESULT_ROWS, build_matching_row, build_row, inner_rows};
 
 /// One outer row of a LATERAL join and the inner scan it correlates with.
@@ -24,6 +25,8 @@ pub(super) struct OuterRowJoin<'a> {
     pub inner_computed: &'a [ComputedColumn],
     /// The ON predicate each merged row must pass.
     pub join_filters: &'a [ScanFilter],
+    /// The ON subqueries each merged row must pass.
+    pub on_subqueries: &'a OnSubqueryTests<'a>,
     pub outer_alias: &'a str,
     pub lateral_alias: &'a str,
     pub projection: &'a [JoinProjection],
@@ -106,7 +109,7 @@ impl CoreLoop {
                 inner_body.as_slice(),
                 (row.outer_alias, row.lateral_alias),
                 row.projection,
-                row.join_filters,
+                (row.join_filters, row.on_subqueries),
                 &crs,
             )
             .map_err(|error| self.response_error(task, ErrorCode::from(error)))?;

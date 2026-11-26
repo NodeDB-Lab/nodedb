@@ -9,6 +9,8 @@ use crate::data::executor::response_codec::{RowContext, scan_rows_in_context};
 use nodedb_physical::physical_plan::{DocumentOp, JoinProjection};
 use nodedb_types::object_msgpack::ObjectView;
 
+use super::on_subquery::OnSubqueryTests;
+
 pub(super) const MAX_RESULT_ROWS: usize = 100_000;
 
 /// One outer row of a LATERAL join, split by the row shape its plan
@@ -244,19 +246,24 @@ pub(super) fn build_scan_plan(
     }))
 }
 
-/// The merged row of `outer` and `inner`, projected, when it passes
-/// `join_filters`. `None` when the ON predicate rejects it.
+/// The merged row of `outer` and `inner`, projected, when it passes the ON
+/// predicate `on`: its filters, then its subqueries. `None` when the ON
+/// predicate rejects it.
 pub(super) fn build_matching_row(
     outer: &[u8],
     inner: &[u8],
     aliases: (&str, &str),
     projection: &[JoinProjection],
-    join_filters: &[ScanFilter],
+    on: (&[ScanFilter], &OnSubqueryTests<'_>),
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Option<Vec<u8>>> {
     let (outer_alias, lateral_alias) = aliases;
+    let (join_filters, on_subqueries) = on;
     let merged = merge_join_docs_binary(outer, Some(inner), outer_alias, lateral_alias)?;
     if !join_filters.is_empty() && !ScanFilter::all_match_binary(join_filters, &merged, crs)? {
+        return Ok(None);
+    }
+    if !on_subqueries.pass(&merged, crs)? {
         return Ok(None);
     }
     if projection.is_empty() {

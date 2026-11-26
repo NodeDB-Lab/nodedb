@@ -21,8 +21,8 @@
 //! write keeps its source's aliases, because the write reads them by name.
 
 use nodedb_sql::types::{
-    CtePlan, DocumentIndexLookupPlan, LateralLoopPlan, LateralTopKPlan, Projection, SqlPlan,
-    TimeseriesScanPlan,
+    CtePlan, DocumentIndexLookupPlan, LateralLoopPlan, LateralOnSubquery, LateralTopKPlan,
+    Projection, SqlPlan, TimeseriesScanPlan,
 };
 
 use super::rekey::{RowKeys, rekey_lateral_inner};
@@ -87,6 +87,14 @@ fn walk(plan: &mut SqlPlan, definitions: &[Definition]) -> Walked {
     Walked {
         keys,
         sources: children.sources,
+    }
+}
+
+/// Walk each ON subquery plan of a LATERAL join on its own. Its rows reach
+/// only the join's tests, so they expose nothing to the join.
+fn walk_on_subqueries(on_subqueries: &mut [LateralOnSubquery], definitions: &[Definition]) {
+    for on in on_subqueries {
+        walk(&mut on.plan, definitions);
     }
 }
 
@@ -169,8 +177,10 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
             inner_collection,
             inner_projection,
             lateral_alias,
+            on_subqueries,
             ..
         }) => {
+            walk_on_subqueries(on_subqueries, definitions);
             let mut children = lateral_outer(outer, outer_alias.as_deref(), definitions);
             children.sources.push(inner_collection.clone());
             children.sources.push(lateral_alias.clone());
@@ -184,8 +194,10 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
             outer_alias,
             inner,
             lateral_alias,
+            on_subqueries,
             ..
         }) => {
+            walk_on_subqueries(on_subqueries, definitions);
             let mut children = lateral_outer(outer, outer_alias.as_deref(), definitions);
             children.sources.push(lateral_alias.clone());
             let keys = rekey_lateral_inner(read_projection_mut(inner));

@@ -4,7 +4,6 @@
 
 use sqlparser::ast;
 
-use super::predicate_walk::filter_holds_subquery;
 use crate::error::{Result, SqlError};
 use crate::planner::select::convert_where_to_filters;
 use crate::resolver::columns::TableScope;
@@ -54,18 +53,11 @@ impl LateralBody {
         }
     }
 
-    /// The body joined on the ON predicate `on`. A top-k or loop plan tests
-    /// it per merged row. A hash join tests it per joined pair. Both keep an
-    /// unmatched outer row under LEFT semantics.
+    /// The body joined on the ON predicate `on`, which holds no subquery. A
+    /// top-k or loop plan tests it per merged row. A hash join tests it per
+    /// joined pair. Both keep an unmatched outer row under LEFT semantics.
     pub(crate) fn with_on(self, on: &ast::Expr, rows_scope: &TableScope) -> Result<Self> {
         let filters = convert_where_to_filters(on, rows_scope)?;
-        if filters.iter().any(filter_holds_subquery) {
-            return Err(SqlError::Unsupported {
-                detail: "a subquery in the ON clause of JOIN LATERAL is not supported; \
-                         move the subquery into the WHERE clause"
-                    .into(),
-            });
-        }
         Ok(match self {
             Self::Join(mut join) => {
                 join.condition = filters_as_expr(filters)?;
@@ -80,6 +72,27 @@ impl LateralBody {
                 Self::Loop(plan)
             }
         })
+    }
+
+    /// The body testing each merged row against `subqueries`, the ON
+    /// subqueries of a LEFT join. A hash join tests no subquery, so the
+    /// planner never gives one any.
+    pub(crate) fn with_on_subqueries(self, subqueries: Vec<LateralOnSubquery>) -> Result<Self> {
+        match self {
+            Self::TopK(mut plan) => {
+                plan.on_subqueries = subqueries;
+                Ok(Self::TopK(plan))
+            }
+            Self::Loop(mut plan) => {
+                plan.on_subqueries = subqueries;
+                Ok(Self::Loop(plan))
+            }
+            Self::Join(_) => Err(SqlError::FeatureNotSupported {
+                detail: "a subquery in the ON clause of a LEFT JOIN LATERAL planned as a hash \
+                         join, which tests no subquery per merged row"
+                    .into(),
+            }),
+        }
     }
 
     /// The plan emitting every merged field, for a later join or a WHERE

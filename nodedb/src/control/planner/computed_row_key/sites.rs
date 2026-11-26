@@ -21,6 +21,9 @@ pub(super) struct Sites<'a> {
     group_by: Option<(&'a mut Vec<SqlExpr>, &'a mut Vec<Option<String>>)>,
     aggregates: Option<&'a mut Vec<AggregateExpr>>,
     join_keys: Option<&'a mut Vec<(String, String)>>,
+    /// Single fields of the node's input rows, such as the merged-row key of
+    /// an ON subquery.
+    fields: Vec<&'a mut String>,
     condition: Option<&'a mut Option<SqlExpr>>,
     /// True when the node's own SELECT list writes rows a star can expose.
     rekeys: bool,
@@ -102,20 +105,33 @@ impl<'a> Sites<'a> {
                 condition: Some(condition),
                 ..Self::default()
             },
+            // Each ON subquery's comparison and merged-row keys read the
+            // merged row, as the ON filters do.
             SqlPlan::LateralTopK(LateralTopKPlan {
                 projection,
                 join_filters,
+                on_subqueries,
                 ..
             })
             | SqlPlan::LateralLoop(LateralLoopPlan {
                 projection,
                 join_filters,
+                on_subqueries,
                 ..
-            }) => Self {
-                projection: Some(projection),
-                filters: vec![join_filters],
-                ..Self::default()
-            },
+            }) => {
+                let mut filters = vec![join_filters];
+                let mut fields = Vec::new();
+                for on in on_subqueries.iter_mut() {
+                    filters.push(&mut on.filters);
+                    fields.extend(on.keys.iter_mut().map(|(merged, _)| merged));
+                }
+                Self {
+                    projection: Some(projection),
+                    filters,
+                    fields,
+                    ..Self::default()
+                }
+            }
             // Every other node names no input column a star beside a
             // computed entry writes.
             SqlPlan::RangeScan(_)
@@ -187,6 +203,9 @@ impl<'a> Sites<'a> {
         }
         if let Some(on) = self.join_keys.as_deref_mut() {
             renamer.join_keys(on);
+        }
+        for field in &mut self.fields {
+            renamer.field(field);
         }
         if let Some(Some(condition)) = self.condition.as_deref_mut() {
             renamer.expr(condition);
