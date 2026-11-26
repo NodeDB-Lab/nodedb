@@ -16,7 +16,6 @@ use super::placement::TaskPlacement;
 use super::planning::{consistency_for_tasks, has_replicated_writes};
 use super::result_shaping::ResultShaping;
 
-use super::super::super::types::error_to_sqlstate;
 use super::super::core::NodeDbPgHandler;
 
 /// This node has missed a topology transition and must not coordinate work
@@ -78,15 +77,8 @@ impl NodeDbPgHandler {
             return Ok(None);
         }
 
-        let needs_recon =
-            plan_needs_implicit_edge_recon(&self.state, tasks, tenant_id).map_err(|error| {
-                let (severity, code, message) = error_to_sqlstate(&error);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            })?;
+        let needs_recon = plan_needs_implicit_edge_recon(&self.state, tasks, tenant_id)
+            .map_err(|error| crate::control::server::pgwire::types::error_to_pg(&error))?;
         if needs_recon.is_none() {
             return Ok(None);
         }

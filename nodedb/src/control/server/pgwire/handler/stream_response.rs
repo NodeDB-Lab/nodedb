@@ -25,7 +25,7 @@ use crate::data::executor::response_codec::{
 };
 
 use super::super::types::wire_type::{TEXT_RESULTS, result_fields};
-use super::super::types::{error_to_pg_in_context, error_to_sqlstate, text_field};
+use super::super::types::{error_to_pg, error_to_pg_in_context, text_field};
 use super::shape_encode::{encode_shaped_row, shaped_query_response};
 
 /// The per-request plumbing a lazily-streamed pgwire response owns for its
@@ -56,7 +56,7 @@ pub(crate) struct StreamResponseContext {
 /// A global take-N is enforced when `limit < usize::MAX`: the stream stops
 /// emitting after `limit` rows across the whole union. A mid-stream
 /// `crate::Error` (over-budget, dispatch failure) is mapped to a pgwire
-/// `ErrorResponse` via `error_to_sqlstate`, so the client sees a proper error
+/// `ErrorResponse` via `error_to_pg`, so the client sees a proper error
 /// instead of a silently-truncated result.
 pub(crate) fn streaming_multirow_response(
     stream: ResultStream,
@@ -95,14 +95,7 @@ pub(crate) fn streaming_multirow_response(
             .await
             .unwrap_or_else(|revoked| Some(Err(revoked)))
         {
-            let batch = batch.map_err(|e| {
-                let (severity, code, message) = error_to_sqlstate(&e);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            })?;
+            let batch = batch.map_err(|e| error_to_pg(&e))?;
 
             if emitted >= limit {
                 break;
@@ -220,14 +213,7 @@ pub(crate) fn streaming_shaped_response(
             .await
             .unwrap_or_else(|revoked| Some(Err(revoked)))
         {
-            let batch = batch.map_err(|e| {
-                let (severity, code, message) = error_to_sqlstate(&e);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            })?;
+            let batch = batch.map_err(|e| error_to_pg(&e))?;
 
             if emitted >= limit {
                 break;
@@ -302,14 +288,7 @@ pub(crate) async fn streaming_star_response(
     while let Some(batch) = batches.next().await {
         let batch = match batch {
             Ok(b) => b,
-            Err(e) => {
-                let (severity, code, message) = error_to_sqlstate(&e);
-                return single_pgwire_error(PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                ))));
-            }
+            Err(e) => return single_pgwire_error(error_to_pg(&e)),
         };
 
         if values.len() >= limit {

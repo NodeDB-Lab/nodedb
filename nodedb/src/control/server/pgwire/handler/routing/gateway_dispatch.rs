@@ -122,14 +122,10 @@ impl NodeDbPgHandler {
             redaction: &redaction,
             session_id,
         };
-        let gateway = self.state.installed_gateway().map_err(|e| {
-            let (severity, code, message) = super::super::super::types::error_to_sqlstate(&e);
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                severity.to_owned(),
-                code.to_owned(),
-                message,
-            )))
-        })?;
+        let gateway = self
+            .state
+            .installed_gateway()
+            .map_err(|e| super::super::super::types::error_to_pg(&e))?;
 
         // Forwarding is autocommit only: an in-block statement never reaches
         // here (`maybe_dispatch_tasks_via_gateway`), so no transaction id.
@@ -147,14 +143,7 @@ impl NodeDbPgHandler {
         // exactly as Calvin's deposit rule has it.
         let mut fold = GatewayFold::for_tasks(&tasks);
         let metering_scope = resolve_gateway_metering_scope(&self.state, identity, database_id)
-            .map_err(|e| {
-                let (severity, code, message) = super::super::super::types::error_to_sqlstate(&e);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            })?;
+            .map_err(|e| super::super::super::types::error_to_pg(&e))?;
         for task in tasks {
             let plan_kind = describe_plan(&task.plan);
             // The task moves into authorization below; a row-producing task
@@ -173,14 +162,7 @@ impl NodeDbPgHandler {
                 task,
             )
             .await
-            .map_err(|e| {
-                let (severity, code, message) = super::super::super::types::error_to_sqlstate(&e);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            })?;
+            .map_err(|e| super::super::super::types::error_to_pg(&e))?;
             let checked =
                 match crate::control::server::shared::clone_write::intercept_and_authorize(
                     crate::control::server::shared::clone_write::InterceptAndAuthorizeParams {
@@ -194,15 +176,8 @@ impl NodeDbPgHandler {
                     },
                 )
                 .await
-                .map_err(|e| {
-                    let (severity, code, message) =
-                        super::super::super::types::error_to_sqlstate(&e);
-                    PgWireError::UserError(Box::new(ErrorInfo::new(
-                        severity.to_owned(),
-                        code.to_owned(),
-                        message,
-                    )))
-                })? {
+                .map_err(|e| super::super::super::types::error_to_pg(&e))?
+                {
                     crate::control::server::shared::clone_write::CloneCheckedOutcome::Handled(
                         resp,
                     ) => {

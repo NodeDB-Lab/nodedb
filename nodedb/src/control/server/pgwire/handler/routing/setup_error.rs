@@ -10,7 +10,7 @@
 
 use pgwire::error::{ErrorInfo, PgWireError};
 
-use crate::control::server::pgwire::types::error_to_sqlstate;
+use crate::control::server::pgwire::types::error_to_pg;
 use crate::control::server::shared::retry::RetryableSchemaChange;
 
 /// A failure escaping the retried statement-setup unit.
@@ -53,14 +53,8 @@ impl From<PgWireError> for StatementSetupError {
 impl From<StatementSetupError> for PgWireError {
     fn from(error: StatementSetupError) -> Self {
         match error {
-            StatementSetupError::Engine(error) => {
-                let (severity, code, message) = error_to_sqlstate(&error);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            }
+            // The one rendering of an engine error, DETAIL line included.
+            StatementSetupError::Engine(error) => error_to_pg(&error),
             StatementSetupError::Protocol(error) => error,
         }
     }

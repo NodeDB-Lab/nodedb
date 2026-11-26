@@ -49,15 +49,7 @@ impl NodeDbPgHandler {
             .build_for_client(&peer_addr)
             .map_err(|e| crate::control::server::pgwire::types::error_map::error_to_pg(&e))?;
         crate::control::server::session_auth::check_request_admission(&self.state, &request, "sql")
-            .map_err(|e| {
-                let (severity, code, message) =
-                    crate::control::server::pgwire::types::error_to_sqlstate(&e);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            })?;
+            .map_err(|e| crate::control::server::pgwire::types::error_map::error_to_pg(&e))?;
         Ok(())
     }
 

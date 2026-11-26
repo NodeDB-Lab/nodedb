@@ -92,15 +92,7 @@ impl NodeDbPgHandler {
         )
         .map_err(typed)?;
         crate::control::server::session_auth::check_blacklist_and_status(&self.state, &request)
-            .map_err(|e| {
-                let (severity, code, message) =
-                    crate::control::server::pgwire::types::error_to_sqlstate(&e);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            })?;
+            .map_err(|e| crate::control::server::pgwire::types::error_to_pg(&e))?;
 
         // Backup and restore both operate on a whole tenant — authorize
         // against the tenant-scoped `Backup` permission. Superuser bypasses

@@ -10,7 +10,7 @@
 
 use pgwire::api::portal::Format;
 use pgwire::api::results::Response;
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::PgWireResult;
 
 use crate::control::server::response_shape::schema::OutputSchema;
 use crate::control::server::response_shape::types::DmlOutcome;
@@ -19,7 +19,6 @@ use crate::control::server::shared::cluster_array_dispatch::{
 };
 use crate::control::server::shared::session::SessionId;
 
-use super::super::super::types::error_to_sqlstate;
 use super::super::core::NodeDbPgHandler;
 use super::super::shape_encode;
 
@@ -46,14 +45,8 @@ impl NodeDbPgHandler {
     ) -> PgWireResult<ClusterArrayResult> {
         match execute_cluster_array(&self.state, auth, authorized, projection)
             .await
-            .map_err(|e| {
-                let (severity, code, message) = error_to_sqlstate(&e);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            })? {
+            .map_err(|e| crate::control::server::pgwire::types::error_to_pg(&e))?
+        {
             ClusterArrayShaped::Rows(shaped) => {
                 let (response, notice) =
                     shape_encode::shaped_query_response(shaped, result_formats);
