@@ -125,6 +125,22 @@ pub fn to_cp_computed(projection: Projection) -> Projection {
     }
 }
 
+/// Whether `projection` holds a star beside an evaluated entry.
+///
+/// A join evaluates no entry beside a star. Its rows keep every merged
+/// field, so such a list projects in a tail over the join's rows. A renamed
+/// column reads a field and needs no tail. A Control-Plane entry evaluates
+/// after the rows return.
+pub fn star_beside_evaluated(projection: &[Projection]) -> bool {
+    let has_star = projection
+        .iter()
+        .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
+    has_star
+        && projection.iter().any(|p| {
+            matches!(p, Projection::Computed { expr, .. } if !matches!(expr, SqlExpr::Column { .. }))
+        })
+}
+
 /// The projection a scan that emits only its evaluated columns runs beside a
 /// star.
 ///

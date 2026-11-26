@@ -313,3 +313,42 @@ fn a_loop_inner_sort_key_keeps_its_outer_qualifier() {
         "{plan:?}"
     );
 }
+
+/// A RIGHT or FULL LATERAL subquery that reads a relation before it is
+/// SQLSTATE `42P10`, with PostgreSQL's message and DETAIL line. One that
+/// reads none joins as a derived table.
+#[test]
+fn a_right_or_full_lateral_reference_is_an_invalid_column_reference() {
+    for kind in ["RIGHT", "RIGHT OUTER", "FULL", "FULL OUTER"] {
+        let sql = format!(
+            "SELECT u.id FROM users u {kind} JOIN LATERAL (SELECT o.amount FROM orders o \
+             WHERE o.cust_id = u.id) x ON true"
+        );
+        let error = match try_plan_select_sql(&sql) {
+            Ok(plan) => panic!("{sql}: expected a refusal, got {plan:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            crate::error::SqlError::InvalidColumnReference {
+                detail: "invalid reference to FROM-clause entry for table \"u\"".into(),
+                secondary: Some(
+                    "The combined JOIN type must be INNER or LEFT for a LATERAL reference.".into()
+                ),
+            },
+            "{sql}"
+        );
+        let uncorrelated = format!(
+            "SELECT u.id, x.cust_id FROM users u {kind} JOIN LATERAL (SELECT o.cust_id \
+             FROM orders o) x ON x.cust_id = u.id"
+        );
+        let plan =
+            try_plan_select_sql(&uncorrelated).unwrap_or_else(|e| panic!("{uncorrelated}: {e:?}"));
+        // The subquery joins as a derived table: a CTE side of a plain join.
+        let rendered = format!("{plan:?}");
+        assert!(
+            rendered.contains("Join {") && rendered.contains("Cte("),
+            "{uncorrelated}: {plan:?}"
+        );
+    }
+}

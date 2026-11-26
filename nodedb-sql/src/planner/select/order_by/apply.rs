@@ -14,6 +14,8 @@ use super::group_keys::group_row_exprs;
 use super::triggers::{SortSearch, try_extract_sort_search};
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
+use crate::planner::ast_helpers::single_table_qualifiers;
+use crate::planner::column_qualifiers::unqualify_columns;
 use crate::planner::select::post_process::post_process;
 use crate::planner::sort::{sort_ascending, sort_nulls_first};
 use crate::resolver::ColumnScope;
@@ -171,7 +173,10 @@ pub(in crate::planner::select) fn apply_order_by(
             engine: *engine,
             filters: filters.clone(),
             projection: projection.clone(),
-            sort_keys: sort_by_computed_expressions(sort_keys, projection, window_functions)?,
+            sort_keys: one_relation_keys(
+                sort_by_computed_expressions(sort_keys, projection, window_functions)?,
+                scope,
+            ),
             limit: *limit,
             offset: *offset,
             distinct: *distinct,
@@ -183,11 +188,14 @@ pub(in crate::planner::select) fn apply_order_by(
         // that sorts and cuts a second time.
         SqlPlan::DocumentIndexLookup(lookup) => {
             Ok(SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
-                sort_keys: sort_by_computed_expressions(
-                    sort_keys,
-                    &lookup.projection,
-                    &lookup.window_functions,
-                )?,
+                sort_keys: one_relation_keys(
+                    sort_by_computed_expressions(
+                        sort_keys,
+                        &lookup.projection,
+                        &lookup.window_functions,
+                    )?,
+                    scope,
+                ),
                 ..lookup.clone()
             }))
         }
@@ -216,7 +224,7 @@ pub(in crate::planner::select) fn apply_order_by(
             having: having.clone(),
             limit: *limit,
             grouping_sets: grouping_sets.clone(),
-            sort_keys,
+            sort_keys: one_relation_keys(sort_keys, scope),
         }),
         // A timeseries scan carries its own sort keys: the engine returns
         // rows in the order it finds them (memtable, then partitions), which
@@ -246,6 +254,7 @@ pub(in crate::planner::select) fn apply_order_by(
             } else {
                 sort_keys
             };
+            let sort_keys = one_relation_keys(sort_keys, scope);
             Ok(SqlPlan::TimeseriesScan(TimeseriesScanPlan {
                 collection: collection.clone(),
                 time_range: *time_range,
@@ -281,9 +290,8 @@ pub(in crate::planner::select) fn apply_order_by(
         // A tail over a join's merged rows sorts them before it projects, so
         // it takes the keys itself. A second tail reads rows the first one
         // already narrowed. So does the `DISTINCT ON` tail over a tail that
-        // ranks whole stored rows. There a key on a computed alias sorts by
-        // the entry's expression, as a scan sorts it. A DISTINCT tail over a
-        // raw read keeps its own shape: a tail around it sorts the kept rows.
+        // ranks whole stored rows. A DISTINCT tail over a raw read keeps its
+        // own shape: a tail around it sorts the kept rows.
         SqlPlan::Subquery {
             input,
             filters,
@@ -296,10 +304,13 @@ pub(in crate::planner::select) fn apply_order_by(
         } if own_keys.is_empty()
             && (reads_joined_rows(input) || ranks_stored_rows(input, *distinct)) =>
         {
+            // A key on a computed alias sorts by the entry's expression, so
+            // a bare key names a field the rows carry, never an alias.
+            let sort_keys = sort_by_computed_expressions(sort_keys, projection, window_functions)?;
             let sort_keys = if reads_joined_rows(input) {
                 sort_keys
             } else {
-                sort_by_computed_expressions(sort_keys, projection, window_functions)?
+                one_relation_keys(sort_keys, scope)
             };
             Ok(SqlPlan::Subquery {
                 input: input.clone(),
@@ -317,8 +328,32 @@ pub(in crate::planner::select) fn apply_order_by(
         // pass through unchanged — that answers the query in whatever order
         // the engine happened to produce. Sort its rows in a post-processing
         // tail instead.
-        other => post_process(other.clone(), sort_keys, None, 0),
+        other => {
+            let sort_keys = if reads_joined_rows(other) {
+                sort_keys
+            } else {
+                one_relation_keys(sort_keys, scope)
+            };
+            post_process(other.clone(), sort_keys, None, 0)
+        }
     }
+}
+
+/// `keys` over the rows of the one relation of `scope`, each qualifier that
+/// names the relation dropped. Such rows key their fields by bare name.
+///
+/// The drop runs after the alias pass. A qualified key names the stored
+/// column, so a SELECT alias of the same name never takes its place. A
+/// scope over several relations returns `keys` unchanged.
+fn one_relation_keys(mut keys: Vec<SortKey>, scope: &TableScope) -> Vec<SortKey> {
+    let Some(table) = scope.single_table() else {
+        return keys;
+    };
+    let names = single_table_qualifiers(table);
+    for key in &mut keys {
+        unqualify_columns(&mut key.expr, &names);
+    }
+    keys
 }
 
 /// Whether `plan` emits a join's merged rows: a join, a LATERAL join, or a

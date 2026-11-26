@@ -253,13 +253,87 @@ fn distinct_on_over_a_where_subquery_names_the_joined_fields() {
         panic!("expected the keeping tail, got {plan:?}");
     };
     assert!(sort_keys.iter().all(|k| qualified(&k.expr)), "{plan:?}");
+}
 
-    let windowed = try_plan_select_sql(
+/// The first window tail under `plan`, through any wrapping tail: the tail
+/// that evaluates a window other than the `DISTINCT ON` ranking.
+fn select_list_window_tail(plan: &SqlPlan) -> Option<(&SqlPlan, &[WindowSpec])> {
+    let SqlPlan::Subquery {
+        input,
+        window_functions,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if window_functions
+        .iter()
+        .any(|spec| spec.function == "row_number" && spec.alias == "rn")
+    {
+        return Some((input.as_ref(), window_functions.as_slice()));
+    }
+    select_list_window_tail(input)
+}
+
+/// A WHERE subquery drops rows before a window reads them. The window then
+/// evaluates in a tail over the joined rows, never in the scan, and names
+/// the joined fields `orders.<column>`.
+#[test]
+fn a_window_over_a_where_subquery_reads_the_joined_rows() {
+    for sql in [
+        "SELECT DISTINCT ON (cust_id) cust_id, row_number() OVER (ORDER BY amount) AS rn \
+         FROM orders WHERE cust_id IN (SELECT id FROM users) ORDER BY cust_id, rn",
+        "SELECT amount, row_number() OVER (ORDER BY amount) AS rn FROM orders \
+         WHERE cust_id IN (SELECT id FROM users) ORDER BY rn",
+        "SELECT amount, row_number() OVER (ORDER BY amount) AS rn FROM orders \
+         WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = orders.cust_id)",
+    ] {
+        let plan = try_plan_select_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let (input, windows) =
+            select_list_window_tail(&plan).unwrap_or_else(|| panic!("{sql}: {plan:?}"));
+        let SqlPlan::Join { left, .. } = input else {
+            panic!("{sql}: expected the window tail over the join, got {plan:?}");
+        };
+        assert!(
+            matches!(left.as_ref(), SqlPlan::Scan { window_functions, .. } if window_functions.is_empty()),
+            "{sql}: {plan:?}"
+        );
+        assert!(
+            matches!(
+                &windows[0].order_by[0].expr,
+                SqlExpr::Column { table: Some(table), .. } if table == "orders"
+            ),
+            "{sql}: {plan:?}"
+        );
+    }
+    // The DISTINCT ON ranking reads the window's value as a column.
+    let plan = plan_select_sql(
+        "SELECT DISTINCT ON (cust_id) cust_id, row_number() OVER (ORDER BY amount) AS rn \
+         FROM orders WHERE cust_id IN (SELECT id FROM users) ORDER BY cust_id, rn",
+    );
+    let spec = rank_window(&plan).expect("rank window");
+    assert!(
+        matches!(&spec.order_by[1].expr, SqlExpr::Column { table: None, name } if name == "rn"),
+        "{plan:?}"
+    );
+    // The kept row reads the window's value. It never evaluates the call.
+    for sql in [
         "SELECT DISTINCT ON (cust_id) cust_id, row_number() OVER (ORDER BY amount) AS rn \
          FROM orders WHERE cust_id IN (SELECT id FROM users) ORDER BY cust_id",
-    );
-    assert!(
-        matches!(windowed, Err(SqlError::Unsupported { .. })),
-        "{windowed:?}"
-    );
+        "SELECT DISTINCT ON (cust_id) cust_id, row_number() OVER (ORDER BY amount) AS rn \
+         FROM orders ORDER BY cust_id",
+    ] {
+        let plan = plan_select_sql(sql);
+        let SqlPlan::Subquery { projection, .. } = &plan else {
+            panic!("{sql}: expected the keeping tail, got {plan:?}");
+        };
+        assert!(
+            projection.iter().any(|p| matches!(
+                p,
+                Projection::Computed { expr: SqlExpr::Column { table: None, name }, alias }
+                    if name == "rn" && alias == "rn"
+            )),
+            "{sql}: {plan:?}"
+        );
+    }
 }

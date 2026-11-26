@@ -103,6 +103,21 @@ pub struct ComputedColumn {
     pub expr: SqlExpr,
 }
 
+/// The first character of the internal row key a computed entry writes
+/// under. No wire identifier holds NUL, so such a key never meets a stored
+/// column.
+pub const COMPUTED_KEY_MARK: char = '\0';
+
+impl ComputedColumn {
+    /// Whether this column writes under an internal computed key.
+    ///
+    /// Such a key names one computed entry. A row that already holds a value
+    /// under it holds that entry's value, computed below the reader.
+    pub fn writes_internal_key(&self) -> bool {
+        self.alias.starts_with(COMPUTED_KEY_MARK)
+    }
+}
+
 /// A GROUP BY key specification for aggregate physical execution.
 ///
 /// A bare-column key extracts its value from the document field named by

@@ -70,7 +70,7 @@ pub(crate) fn plan_distinct_on(distinct: DistinctOn<'_>) -> Result<SqlPlan> {
         order_by,
         scope,
     } = distinct;
-    let (partition_by, order_by) = distinct_on_keys(on, order_by, &projection, scope)?;
+    let (partition_by, order_by) = distinct_on_keys(on, order_by, &projection, &[], scope)?;
     first_row_per_group(FirstRowPerGroup {
         input,
         filters,
@@ -86,11 +86,14 @@ pub(crate) fn plan_distinct_on(distinct: DistinctOn<'_>) -> Result<SqlPlan> {
 ///
 /// Both resolve a SELECT-list alias as ORDER BY does. The ranking reads the
 /// rows before the SELECT list `projection` evaluates, so a key on a
-/// computed alias ranks by the entry's expression.
+/// computed alias ranks by the entry's expression. A key on the alias of one
+/// of `window_functions` stays a column: the window fills it before the
+/// ranking runs.
 pub(crate) fn distinct_on_keys(
     on: &[ast::Expr],
     order_by: Option<&ast::OrderBy>,
     projection: &[Projection],
+    window_functions: &[WindowSpec],
     scope: &TableScope,
 ) -> Result<(Vec<SqlExpr>, Vec<SortKey>)> {
     let key_scope = scope.with_output_names(projection.iter().filter_map(|p| match p {
@@ -103,21 +106,25 @@ pub(crate) fn distinct_on_keys(
         .iter()
         .map(|expr| convert_expr(expr, &ColumnScope::Relations(&key_scope)))
         .collect::<Result<Vec<_>>>()?;
-    let partition_by = output_alias_exprs(partition_by, projection)?;
+    let partition_by = output_alias_exprs(partition_by, projection, window_functions)?;
     let order_by = match order_by.map(|o| &o.kind) {
         Some(ast::OrderByKind::Expressions(exprs)) => {
             crate::planner::sort::convert_sort_keys(exprs, &key_scope)?
         }
         Some(ast::OrderByKind::All(_)) | None => Vec::new(),
     };
-    let order_by = sort_by_computed_expressions(order_by, projection, &[])?;
+    let order_by = sort_by_computed_expressions(order_by, projection, window_functions)?;
     Ok((partition_by, order_by))
 }
 
 /// `exprs` with each bare name of a computed SELECT-list entry replaced by
 /// the entry's expression. Each runs through the ORDER BY alias rule as an
 /// ascending sort key, and only its expression is kept.
-fn output_alias_exprs(exprs: Vec<SqlExpr>, projection: &[Projection]) -> Result<Vec<SqlExpr>> {
+fn output_alias_exprs(
+    exprs: Vec<SqlExpr>,
+    projection: &[Projection],
+    window_functions: &[WindowSpec],
+) -> Result<Vec<SqlExpr>> {
     let keys = exprs
         .into_iter()
         .map(|expr| SortKey {
@@ -126,10 +133,12 @@ fn output_alias_exprs(exprs: Vec<SqlExpr>, projection: &[Projection]) -> Result<
             nulls_first: false,
         })
         .collect();
-    Ok(sort_by_computed_expressions(keys, projection, &[])?
-        .into_iter()
-        .map(|key| key.expr)
-        .collect())
+    Ok(
+        sort_by_computed_expressions(keys, projection, window_functions)?
+            .into_iter()
+            .map(|key| key.expr)
+            .collect(),
+    )
 }
 
 /// The rows a `DISTINCT ON` ranks, and how it ranks and sorts them.
@@ -236,6 +245,7 @@ fn check_leading_order(partition_by: &[SqlExpr], order_by: &[SortKey]) -> Result
 fn on_order_mismatch() -> SqlError {
     SqlError::InvalidColumnReference {
         detail: "SELECT DISTINCT ON expressions must match initial ORDER BY expressions".into(),
+        secondary: None,
     }
 }
 

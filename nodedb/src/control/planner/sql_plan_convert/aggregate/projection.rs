@@ -110,12 +110,16 @@ pub(in crate::control::planner::sql_plan_convert) fn serialize_join_computed_pro
     if !has_expression {
         return Ok(Vec::new());
     }
+    // The planner projects a star beside an evaluated entry in a tail over
+    // the join's rows, so a join never holds both.
     if proj
         .iter()
         .any(|item| matches!(item, Projection::Star | Projection::QualifiedStar(_)))
     {
-        return Err(crate::Error::BadRequest {
-            detail: "join projections cannot combine a wildcard with a computed expression; list the projected columns explicitly".into(),
+        return Err(crate::Error::Internal {
+            detail: "a join holds a star beside an evaluated entry. The planner projects such \
+                     a list in a tail over the join's rows"
+                .into(),
         });
     }
 
@@ -299,7 +303,7 @@ mod tests {
         ];
         assert!(matches!(
             serialize_join_computed_projection(&projection),
-            Err(crate::Error::BadRequest { .. })
+            Err(crate::Error::Internal { .. })
         ));
     }
 

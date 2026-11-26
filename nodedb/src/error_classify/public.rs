@@ -197,7 +197,7 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
             NodeDbError::from_wire(nodedb_types::error::ErrorCode::BAD_REQUEST, e.to_string())
         }
         // The public class `code_for_sqlstate` gives `42P10`.
-        Error::InvalidColumnReference { detail } => {
+        Error::InvalidColumnReference { detail, .. } => {
             NodeDbError::from_wire(nodedb_types::error::ErrorCode::BAD_REQUEST, detail.clone())
         }
         Error::UnknownStrictField { column, .. } => NodeDbError::undefined_column(column.clone()),

@@ -135,7 +135,8 @@ pub(crate) fn with_filters(mut plan: SqlPlan, filters: Vec<Filter>) -> SqlPlan {
 }
 
 /// `plan` with `filters`, the SELECT list `projection` and `distinct`
-/// applied. A join without DISTINCT holds the list itself. DISTINCT, and any
+/// applied. A join without DISTINCT holds the list itself, unless the list
+/// holds a star beside an evaluated entry. DISTINCT, that list, and any
 /// plan other than a join, take a tail.
 fn with_select_list(
     mut plan: SqlPlan,
@@ -144,6 +145,7 @@ fn with_select_list(
     distinct: bool,
 ) -> SqlPlan {
     if !distinct
+        && !crate::planner::cp_projection::star_beside_evaluated(&projection)
         && let SqlPlan::Join {
             projection: own_projection,
             filters: own_filters,

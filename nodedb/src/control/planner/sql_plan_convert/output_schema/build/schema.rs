@@ -25,7 +25,7 @@ use crate::control::server::response_shape::schema::{
 };
 use crate::control::server::response_shape::types::DdlColType;
 
-use super::super::columns::{StarSide, schema_from_star_sides};
+use super::super::columns::schema_from_star_sides;
 use super::super::cte_types::{CatalogRef, CteTypesCatalog};
 use super::super::lateral_star::{LateralInner, lateral_star_sides};
 use super::super::returning::build_returning_schema;
@@ -136,6 +136,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
         SqlPlan::Join {
             left,
             right,
+            join_type,
             projection,
             ..
         } => {
@@ -148,10 +149,26 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             // keys its qualifier prefixes.
             let types =
                 super::super::join_types::join_column_types(left, right, catalog, database_id)?;
-            let sides =
-                super::super::join_types::join_star_sides(left, right, catalog, database_id)?
-                    .unwrap_or_default();
-            schema_from_star_sides(projection, &types, &sides)
+            // A semi or anti join's star lists its left side alone.
+            let sides = super::super::join_types::join_star_sides(
+                left,
+                right,
+                *join_type,
+                catalog,
+                database_id,
+            )?
+            .unwrap_or_default();
+            // A star read from a semi join's rows leads with the left
+            // relation's key, as a star over that relation alone does.
+            OutputSchema {
+                declared_key: super::super::join_types::join_identity(
+                    left,
+                    *join_type,
+                    catalog,
+                    database_id,
+                )?,
+                ..schema_from_star_sides(projection, &types, &sides)
+            }
         }
         SqlPlan::ConstantResult {
             columns,
@@ -247,22 +264,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             if projection.is_empty() {
                 body
             } else {
-                // The tail names a body column by its output name or by the
-                // key the body emits it under. A name announced twice keeps
-                // its first type.
-                let mut types = HashMap::new();
-                for column in &body.columns {
-                    types
-                        .entry(column.display_name.clone())
-                        .or_insert(column.ty);
-                    types.entry(column.lookup_key.clone()).or_insert(column.ty);
-                }
-                // A star over the body takes the body's column order. That
-                // order is complete unless the body announces no column or
-                // its own star reads them from the rows.
-                let closed = !body.columns.is_empty() && (!body.is_star || body.star.expanded);
-                let side = StarSide::single(body.columns, closed);
-                schema_from_star_sides(projection, &types, std::slice::from_ref(&side))
+                super::tail_star::tail_schema(projection, body)
             }
         }
         // No single source collection spans both outer and inner rows, so

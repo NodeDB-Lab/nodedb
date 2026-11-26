@@ -6,6 +6,7 @@ pub mod columns;
 pub mod derived;
 pub mod expr;
 pub mod scope;
+pub mod star;
 pub mod text_column;
 mod write_columns;
 

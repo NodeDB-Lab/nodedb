@@ -8,6 +8,7 @@ use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
 use crate::resolver::columns::TableScope;
+use crate::resolver::star::relation_star;
 use crate::temporal::TemporalScope;
 use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlCatalog, SqlDataType, SqlPlan};
 
@@ -31,7 +32,25 @@ pub fn infer_subquery_relation(
     functions: &FunctionRegistry,
     temporal: TemporalScope,
 ) -> Result<CollectionInfo> {
+    infer_subquery_relation_and_star(catalog, alias, query, plan, functions, temporal)
+        .map(|(info, _)| info)
+}
+
+/// The relation a subquery alias exposes, as [`infer_subquery_relation`]
+/// gives it, and the columns a star over the alias lists.
+///
+/// The star lists the body's SELECT-list columns, which is what the body's
+/// rows return. The search cells resolve by name and are not in that list.
+pub fn infer_subquery_relation_and_star(
+    catalog: &dyn SqlCatalog,
+    alias: &str,
+    query: &ast::Query,
+    plan: Option<&SqlPlan>,
+    functions: &FunctionRegistry,
+    temporal: TemporalScope,
+) -> Result<(CollectionInfo, Vec<ColumnInfo>)> {
     let (mut columns, open_schema) = infer_projection(catalog, query, functions, temporal)?;
+    let star = columns.clone();
     // A search-shaped plan answers with the source columns plus two synthetic
     // cells: `distance` (Float64) and `_surrogate`, the internal row id
     // resolved to the user primary key. Neither is a declared column of a
@@ -47,7 +66,7 @@ pub fn infer_subquery_relation(
             columns.push(synthetic_column("_surrogate"));
         }
     }
-    Ok(CollectionInfo {
+    let info = CollectionInfo {
         name: alias.to_string(),
         engine: EngineType::DocumentSchemaless,
         columns,
@@ -60,7 +79,27 @@ pub fn infer_subquery_relation(
         partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
         open_schema,
         text_indexes: None,
-    })
+    };
+    Ok((info, star))
+}
+
+/// `star` renamed by the column alias list `names`, as
+/// [`rename_output_columns`] renames the relation's columns.
+pub fn rename_star_columns(star: Vec<ColumnInfo>, names: &[String]) -> Vec<ColumnInfo> {
+    if names.is_empty() {
+        return star;
+    }
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| match star.get(index) {
+            Some(column) => ColumnInfo {
+                name: name.clone(),
+                ..column.clone()
+            },
+            None => synthetic_column(name),
+        })
+        .collect()
 }
 
 /// A relation whose output shape is not inferable, named `alias`.
@@ -172,7 +211,7 @@ fn infer_select_projection(
         match item {
             SelectItem::Wildcard(_) => {
                 for table in scope.tables_in_order() {
-                    columns.extend(table.info.columns.iter().cloned());
+                    columns.extend(relation_star(catalog, table));
                     open |= table.info.open_schema;
                 }
             }
@@ -190,7 +229,7 @@ fn infer_select_projection(
                 };
                 match scope.table_by_ref(&table_ref) {
                     Some(table) => {
-                        columns.extend(table.info.columns.iter().cloned());
+                        columns.extend(relation_star(catalog, table));
                         open |= table.info.open_schema;
                     }
                     // The qualifier names a relation of an enclosing query.
@@ -258,27 +297,25 @@ fn synthetic_column(name: &str) -> ColumnInfo {
 /// The names the relations of a FROM clause are referenced by: each table's
 /// alias, else its name, and each derived table's alias.
 pub fn from_relation_names(from: &[ast::TableWithJoins]) -> Vec<String> {
-    let mut names = Vec::new();
-    let factors = from.iter().flat_map(|twj| {
-        std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
-    });
-    for factor in factors {
-        match factor {
-            ast::TableFactor::Table { name, alias, .. } => match alias {
-                Some(alias) => names.push(normalize_ident(&alias.name)),
-                None => {
-                    if let Ok(name) = normalize_object_name_checked(name) {
-                        names.push(name);
-                    }
-                }
-            },
-            ast::TableFactor::Derived {
-                alias: Some(alias), ..
-            } => names.push(normalize_ident(&alias.name)),
-            _ => {}
-        }
+    from.iter()
+        .flat_map(|twj| std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)))
+        .filter_map(factor_reference_name)
+        .collect()
+}
+
+/// The name a FROM-clause relation is referenced by: a table's alias, else
+/// its name, or a derived table's alias. `None` for any other factor.
+pub fn factor_reference_name(factor: &ast::TableFactor) -> Option<String> {
+    match factor {
+        ast::TableFactor::Table { name, alias, .. } => match alias {
+            Some(alias) => Some(normalize_ident(&alias.name)),
+            None => normalize_object_name_checked(name).ok(),
+        },
+        ast::TableFactor::Derived {
+            alias: Some(alias), ..
+        } => Some(normalize_ident(&alias.name)),
+        _ => None,
     }
-    names
 }
 
 /// The refusal for a derived table without `LATERAL` that refers to

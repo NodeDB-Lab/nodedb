@@ -80,7 +80,8 @@ fn is_self_alias(projection: &[ast::SelectItem], alias: &str) -> bool {
 }
 
 /// Refuse `GROUP BY n` when the SELECT list has no `n`-th expression, as
-/// PostgreSQL does. An integer key is never a constant group.
+/// PostgreSQL does, with SQLSTATE `42P10`. An integer key is never a
+/// constant group.
 ///
 /// A projection-less call (`convert_group_by`) has no SELECT list to check
 /// against and leaves the key as written.
@@ -100,8 +101,9 @@ fn reject_ordinal_out_of_range(expr: &ast::Expr, projection: &[ast::SelectItem])
     if in_range {
         return Ok(());
     }
-    Err(crate::error::SqlError::Unsupported {
+    Err(crate::error::SqlError::InvalidColumnReference {
         detail: format!("GROUP BY position {n} is not in select list"),
+        secondary: None,
     })
 }
 

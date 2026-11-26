@@ -175,13 +175,44 @@ async fn right_and_full_lateral_follow_postgres() {
         vec![row(&["u1", "gold"]), row(&["u2", "silver"])]
     );
 
-    // A LATERAL reference under RIGHT or FULL is refused.
-    for kind in ["RIGHT", "FULL"] {
-        let sql = format!(
-            "SELECT u.id FROM ljs_users u {kind} JOIN LATERAL (SELECT o.amount FROM ljs_orders o \
-             WHERE o.cust_id = u.id) x ON true"
-        );
-        assert!(srv.query_rows(&sql).await.is_err(), "{sql}");
+    let full = "SELECT u.id, x.tag FROM ljs_users u FULL JOIN LATERAL (SELECT t.user_id, \
+                t.tag FROM ljs_tags t) x ON x.user_id = u.id ORDER BY u.id";
+    assert_eq!(
+        rows(&srv, full).await,
+        vec![
+            row(&["u1", "gold"]),
+            row(&["u2", "silver"]),
+            row(&["u3", ""])
+        ]
+    );
+
+    // A LATERAL reference under RIGHT or FULL is SQLSTATE 42P10, qualified
+    // or bare, with PostgreSQL's message and detail.
+    for kind in ["RIGHT", "FULL", "FULL OUTER"] {
+        for reference in ["u.id", "name"] {
+            let sql = format!(
+                "SELECT u.id FROM ljs_users u {kind} JOIN LATERAL (SELECT o.amount FROM \
+                 ljs_orders o WHERE o.cust_id = {reference}) x ON true"
+            );
+            let error = match srv.client.simple_query(&sql).await {
+                Ok(_) => panic!("{sql}: expected a refusal"),
+                Err(error) => error,
+            };
+            let db = error
+                .as_db_error()
+                .unwrap_or_else(|| panic!("{sql}: {error:?}"));
+            assert_eq!(db.code().code(), "42P10", "{sql}");
+            assert_eq!(
+                db.message(),
+                "invalid reference to FROM-clause entry for table \"u\"",
+                "{sql}"
+            );
+            assert_eq!(
+                db.detail(),
+                Some("The combined JOIN type must be INNER or LEFT for a LATERAL reference."),
+                "{sql}"
+            );
+        }
     }
 }
 

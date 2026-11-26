@@ -6,7 +6,8 @@
 //! holds over one collection, over a GROUP BY, in a CTE body, in a derived
 //! table and in a WHERE subquery. Keys that do not match the leftmost ORDER
 //! BY keys are SQLSTATE `42P10`. A star never returns the ranking key, and
-//! the ranking reads NULLS FIRST / NULLS LAST.
+//! the ranking reads NULLS FIRST / NULLS LAST. A window reads only the rows
+//! a WHERE subquery keeps.
 
 use crate::harness::TestServer;
 
@@ -270,6 +271,57 @@ async fn distinct_on_with_a_where_subquery_ranks_the_joined_rows() {
         rows(&srv, others).await,
         vec![row(&["c2", "60"])],
         "{others}"
+    );
+}
+
+/// A window reads only the rows a WHERE subquery keeps, as in PostgreSQL.
+/// The VIP rows hold amounts 5, 12, 20 and 50. Every row adds 7, 9 and 30,
+/// so a window over every stored row numbers them differently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_reads_only_the_rows_a_where_subquery_keeps() {
+    let srv = TestServer::start().await;
+    seed(&srv).await;
+    seed_vip(&srv).await;
+
+    let distinct_on = "SELECT DISTINCT ON (cust_id) cust_id, amount, \
+                       row_number() OVER (ORDER BY amount) AS rn FROM dos_orders \
+                       WHERE cust_id IN (SELECT id FROM dos_vip) ORDER BY cust_id, amount DESC";
+    assert_eq!(
+        rows(&srv, distinct_on).await,
+        vec![row(&["c1", "50", "4"]), row(&["c3", "12", "2"])],
+        "{distinct_on}"
+    );
+    // The ranking reads the window's value.
+    let by_window = "SELECT DISTINCT ON (cust_id) cust_id, \
+                     row_number() OVER (ORDER BY amount DESC) AS rn FROM dos_orders \
+                     WHERE cust_id IN (SELECT id FROM dos_vip) ORDER BY cust_id, rn";
+    assert_eq!(
+        rows(&srv, by_window).await,
+        vec![row(&["c1", "1"]), row(&["c3", "3"])],
+        "{by_window}"
+    );
+
+    let plain = "SELECT amount, row_number() OVER (ORDER BY amount) AS rn FROM dos_orders \
+                 WHERE cust_id IN (SELECT id FROM dos_vip) ORDER BY amount";
+    let numbered = vec![
+        row(&["5", "1"]),
+        row(&["12", "2"]),
+        row(&["20", "3"]),
+        row(&["50", "4"]),
+    ];
+    assert_eq!(rows(&srv, plain).await, numbered, "{plain}");
+    let exists = "SELECT amount, row_number() OVER (ORDER BY amount) AS rn FROM dos_orders \
+                  WHERE EXISTS (SELECT 1 FROM dos_vip v WHERE v.id = dos_orders.cust_id) \
+                  ORDER BY rn DESC";
+    let mut reversed = numbered.clone();
+    reversed.reverse();
+    assert_eq!(rows(&srv, exists).await, reversed, "{exists}");
+    let anti = "SELECT k, row_number() OVER (PARTITION BY cust_id ORDER BY amount DESC) AS r \
+                FROM dos_orders WHERE cust_id NOT IN (SELECT id FROM dos_vip) ORDER BY k";
+    assert_eq!(
+        rows(&srv, anti).await,
+        vec![row(&["o4", "3"]), row(&["o5", "1"]), row(&["o7", "2"])],
+        "{anti}"
     );
 }
 

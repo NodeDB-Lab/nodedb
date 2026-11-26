@@ -79,15 +79,32 @@ pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
     if let SqlPlan::Join {
         left,
         right,
+        join_type,
         projection,
         ..
     } = plan
         && projection.is_empty()
     {
         let types = super::super::join_types::join_column_types(left, right, catalog, database_id)?;
-        let sides = super::super::join_types::join_star_sides(left, right, catalog, database_id)?
-            .unwrap_or_default();
-        return Ok(Some(schema_from_star_sides(&star, &types, &sides)));
+        let sides = super::super::join_types::join_star_sides(
+            left,
+            right,
+            *join_type,
+            catalog,
+            database_id,
+        )?
+        .unwrap_or_default();
+        // A star read from a semi join's rows leads with the left relation's
+        // key, as a star over that relation alone does.
+        return Ok(Some(OutputSchema {
+            declared_key: super::super::join_types::join_identity(
+                left,
+                *join_type,
+                catalog,
+                database_id,
+            )?,
+            ..schema_from_star_sides(&star, &types, &sides)
+        }));
     }
     if let SqlPlan::LateralTopK(LateralTopKPlan {
         outer,

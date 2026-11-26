@@ -6,7 +6,7 @@ use nodedb_types::DatabaseId;
 
 use crate::error::Result;
 use crate::resolver::derived::open_subquery_relation;
-use crate::types::{ArrayCatalogView, CollectionInfo, SqlCatalog, SqlCatalogError};
+use crate::types::{ArrayCatalogView, CollectionInfo, ColumnInfo, SqlCatalog, SqlCatalogError};
 
 /// Catalog wrapper that answers for a synthesized relation before delegating
 /// to the stored catalog.
@@ -14,6 +14,9 @@ pub(crate) struct CteCatalog<'a> {
     pub(crate) inner: &'a dyn SqlCatalog,
     /// Each synthesized relation name paired with the shape its body exposes.
     pub(crate) relations: Vec<(String, CollectionInfo)>,
+    /// Each synthesized relation name paired with the columns a star over it
+    /// lists, when they differ from the relation's columns.
+    pub(crate) stars: Vec<(String, Vec<ColumnInfo>)>,
 }
 
 impl<'a> CteCatalog<'a> {
@@ -25,6 +28,7 @@ impl<'a> CteCatalog<'a> {
         Self {
             inner,
             relations: vec![(name.to_string(), open_subquery_relation(name))],
+            stars: Vec::new(),
         }
     }
 }
@@ -84,6 +88,18 @@ impl SqlCatalog for CteCatalog<'_> {
     /// A definition nests inside the catalogs of the definitions around it.
     fn is_statement_relation(&self, name: &str) -> bool {
         self.relation(name).is_some() || self.inner.is_statement_relation(name)
+    }
+
+    /// A relation of this wrapper lists its recorded star, else its own
+    /// columns. Any other name reaches the stored catalog.
+    fn statement_relation_star(&self, name: &str) -> Option<Vec<ColumnInfo>> {
+        if let Some((_, star)) = self.stars.iter().find(|(key, _)| key == name) {
+            return Some(star.clone());
+        }
+        match self.relation(name) {
+            Some(info) => Some(info.columns.clone()),
+            None => self.inner.statement_relation_star(name),
+        }
     }
 
     fn crs_context(&self) -> nodedb_crs::CrsContext<'_> {

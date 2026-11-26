@@ -98,9 +98,13 @@ pub enum SqlError {
     /// A clause names a column or expression it cannot take, such as
     /// `DISTINCT ON` keys that do not match the leftmost ORDER BY keys.
     /// PostgreSQL rejects the same input with SQLSTATE `42P10`
-    /// (`invalid_column_reference`).
+    /// (`invalid_column_reference`). `secondary` holds the DETAIL line
+    /// PostgreSQL sends beside the message, when it sends one.
     #[error("{detail}")]
-    InvalidColumnReference { detail: String },
+    InvalidColumnReference {
+        detail: String,
+        secondary: Option<String>,
+    },
 
     #[error("type mismatch: {detail}")]
     TypeMismatch { detail: String },

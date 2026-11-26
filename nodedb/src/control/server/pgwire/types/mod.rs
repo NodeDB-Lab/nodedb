@@ -5,6 +5,7 @@
 //! Split into focused submodules so each concern lives in one place; this
 //! module is `pub mod` + `pub use` only.
 
+mod error_detail;
 pub mod error_map;
 pub mod field;
 pub mod numeric_sqlstate;

@@ -12,7 +12,9 @@ use crate::planner::select::cte_catalog::CteCatalog;
 use crate::planner::select::rekey_join_output;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
 use crate::reserved::check_ast_identifier;
-use crate::resolver::derived::{infer_subquery_relation, rename_output_columns};
+use crate::resolver::derived::{
+    infer_subquery_relation_and_star, rename_output_columns, rename_star_columns,
+};
 use crate::temporal::TemporalScope;
 use crate::types::{CtePlan, SqlCatalog, SqlPlan};
 
@@ -81,6 +83,7 @@ fn plan_query_at(
         // `WITH c AS (...), d AS (SELECT ... FROM c)`.
         let mut definitions = Vec::new();
         let mut relations = Vec::new();
+        let mut stars = Vec::new();
         for cte in &with.cte_tables {
             let name = check_ast_identifier(&cte.alias.name)?;
             crate::resolver::derived::check_materialized_column_aliases(
@@ -97,9 +100,10 @@ fn plan_query_at(
             let earlier = CteCatalog {
                 inner: catalog,
                 relations: relations.clone(),
+                stars: stars.clone(),
             };
             let cte_plan = plan_query(&cte.query, &earlier, functions, temporal)?;
-            let info = infer_subquery_relation(
+            let (info, star) = infer_subquery_relation_and_star(
                 &earlier,
                 &name,
                 &cte.query,
@@ -109,6 +113,7 @@ fn plan_query_at(
             )?;
             // The outer query reads the body by its output names.
             definitions.push((name.clone(), rekey_join_output(cte_plan)));
+            stars.push((name.clone(), rename_star_columns(star, &declared)));
             relations.push((name, rename_output_columns(info, &declared)));
         }
 
@@ -116,6 +121,7 @@ fn plan_query_at(
         let cte_catalog = CteCatalog {
             inner: catalog,
             relations,
+            stars,
         };
         let outer = plan_query_at(
             &inner_query,

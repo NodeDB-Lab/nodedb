@@ -47,10 +47,13 @@ pub(crate) fn rekey_join_output(body: SqlPlan) -> SqlPlan {
             limit,
         } if matches!(*input, SqlPlan::Join { .. }) => {
             // An empty tail projection passes the join's own columns
-            // through, so the tail takes the join's projection, renamed.
+            // through, so the tail takes the join's projection, renamed. The
+            // join evaluates its entries, so the tail reads their values.
             let projection = if projection.is_empty() {
                 match input.as_ref() {
-                    SqlPlan::Join { projection, .. } => bare_named(projection.clone()),
+                    SqlPlan::Join { projection, .. } => {
+                        super::post_process::read_evaluated_values(bare_named(projection.clone()))
+                    }
                     _ => Vec::new(),
                 }
             } else {

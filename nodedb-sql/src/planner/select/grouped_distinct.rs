@@ -88,7 +88,16 @@ fn distinct_on_groups(
     };
     // A key can name an aggregate the SELECT list does not compute. It
     // joins the aggregate list, so every group row carries it.
-    let partition_by = group_row_exprs(on, &mut aggregates, &group_by, items, functions, scope)?;
+    let mut partition_by =
+        group_row_exprs(on, &mut aggregates, &group_by, items, functions, scope)?;
+    // A group row keys its fields by bare name. A key qualified by the one
+    // relation names the same field.
+    if let Some(table) = scope.single_table() {
+        let names = crate::planner::ast_helpers::single_table_qualifiers(table);
+        for expr in &mut partition_by {
+            crate::planner::column_qualifiers::unqualify_columns(expr, &names);
+        }
+    }
     let grouped = SqlPlan::Aggregate {
         input,
         group_by,

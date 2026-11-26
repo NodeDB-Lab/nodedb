@@ -66,7 +66,7 @@ pub(in crate::planner::select) fn try_plan_derived_from(
     // Replan the outer SELECT against a catalog that resolves the alias to
     // the columns the subquery projects. The outer can reference `alias.col`
     // qualified or unqualified.
-    let relation = crate::resolver::derived::infer_subquery_relation(
+    let (relation, star) = crate::resolver::derived::infer_subquery_relation_and_star(
         catalog,
         &alias_name,
         subquery,
@@ -79,6 +79,10 @@ pub(in crate::planner::select) fn try_plan_derived_from(
         relations: vec![(
             alias_name.clone(),
             crate::resolver::derived::rename_output_columns(relation, &declared),
+        )],
+        stars: vec![(
+            alias_name.clone(),
+            crate::resolver::derived::rename_star_columns(star, &declared),
         )],
     };
     let mut outer_select = select.clone();

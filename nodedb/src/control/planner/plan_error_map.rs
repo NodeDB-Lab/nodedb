@@ -90,8 +90,8 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::UngroupedColumn { column } => {
             crate::Error::UngroupedColumn { column }
         }
-        nodedb_sql::SqlError::InvalidColumnReference { detail } => {
-            crate::Error::InvalidColumnReference { detail }
+        nodedb_sql::SqlError::InvalidColumnReference { detail, secondary } => {
+            crate::Error::InvalidColumnReference { detail, secondary }
         }
         nodedb_sql::SqlError::TextColumn {
             collection,

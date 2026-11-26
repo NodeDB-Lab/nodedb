@@ -323,7 +323,8 @@ pub(super) fn plan_select(
                 table,
                 filters,
                 projection,
-                items: &select.projection,
+                select,
+                functions,
                 window_functions,
                 subquery_joins,
                 on,
@@ -331,6 +332,29 @@ pub(super) fn plan_select(
                 scope: &scope,
                 temporal,
                 qualifiers: &valid_qualifiers,
+            },
+        )?;
+        return Ok(PlannedSelect { plan, scope });
+    }
+
+    // 8c. WHERE subqueries join around the scan and drop rows. A window
+    // reads only the rows WHERE keeps, so it evaluates over the join's rows.
+    // A star beside an evaluated entry projects there too: a join evaluates
+    // no entry beside a star.
+    if !subquery_joins.is_empty()
+        && (!window_functions.is_empty()
+            || crate::planner::cp_projection::star_beside_evaluated(&projection))
+    {
+        let (plan, scope) = super::joined_windows::plan_windows_over_joined_rows(
+            super::joined_windows::WindowsOverJoinedRows {
+                select,
+                functions,
+                scope: &scope,
+                table,
+                filters,
+                subquery_joins,
+                distinct: matches!(distinct, SelectDistinct::All),
+                temporal,
             },
         )?;
         return Ok(PlannedSelect { plan, scope });

@@ -9,19 +9,21 @@
 //!
 //! A WHERE subquery joins around the scan. The join keys each row's fields
 //! `<table>.<column>`, so every clause over those rows names them that way.
+//! The join drops the rows WHERE rejects, so the SELECT list's windows
+//! evaluate in a tail over the joined rows, before the ranking.
 
 use sqlparser::ast;
 
+use super::joined_windows::{JoinedRowClauses, joined_row_clauses, window_tail};
 use super::subquery_wrap::wrap_subquery_joins;
-use crate::error::{Result, SqlError};
+use crate::error::Result;
+use crate::functions::registry::FunctionRegistry;
 use crate::planner::column_qualifiers::unqualify_columns;
-use crate::planner::cp_projection::cp_entries_over_merged_rows;
 use crate::planner::join::distinct_on::{FirstRowPerGroup, distinct_on_keys, first_row_per_group};
-use crate::planner::select::convert_projection;
 use crate::planner::subquery::SubqueryJoin;
-use crate::resolver::columns::{ColumnNaming, ResolvedTable, TableScope};
+use crate::resolver::columns::{ResolvedTable, TableScope};
 use crate::temporal::TemporalScope;
-use crate::types::{Filter, Projection, SqlPlan, WindowSpec};
+use crate::types::{Filter, Projection, SqlExpr, SqlPlan, WindowSpec};
 
 /// A single-table SELECT with `DISTINCT ON`.
 pub(super) struct ScanDistinctOn<'a> {
@@ -30,9 +32,10 @@ pub(super) struct ScanDistinctOn<'a> {
     pub filters: Vec<Filter>,
     /// The SELECT list over the stored rows.
     pub projection: Vec<Projection>,
-    /// The raw SELECT list.
-    pub items: &'a [ast::SelectItem],
-    /// The SELECT list's window functions, evaluated over every stored row.
+    /// The SELECT whose list, windows and WHERE subqueries plan here.
+    pub select: &'a ast::Select,
+    pub functions: &'a FunctionRegistry,
+    /// The SELECT list's window functions over the stored rows.
     pub window_functions: Vec<WindowSpec>,
     /// The WHERE subqueries, joined around the scan.
     pub subquery_joins: Vec<SubqueryJoin>,
@@ -53,7 +56,8 @@ pub(super) fn plan_scan_distinct_on(args: ScanDistinctOn<'_>) -> Result<(SqlPlan
         table,
         filters,
         projection,
-        items,
+        select,
+        functions,
         window_functions,
         subquery_joins,
         on,
@@ -63,24 +67,24 @@ pub(super) fn plan_scan_distinct_on(args: ScanDistinctOn<'_>) -> Result<(SqlPlan
         qualifiers,
     } = args;
     let joined = !subquery_joins.is_empty();
-    let (rows_scope, projection) = if joined {
-        // The scan evaluates its windows before the join drops rows. WHERE
-        // filters the rows a window reads, so that order answers wrongly.
-        if !window_functions.is_empty() {
-            return Err(SqlError::Unsupported {
-                detail: "DISTINCT ON with a window function and a WHERE subquery; compute \
-                         the window in a derived table and apply DISTINCT ON outside it"
-                    .into(),
-            });
-        }
-        let rows_scope = scope.clone().with_column_naming(ColumnNaming::JoinRow);
-        let projection = cp_entries_over_merged_rows(convert_projection(items, &rows_scope)?);
-        (rows_scope, projection)
+    // Over joined rows the windows move from the scan to a tail over the
+    // join, so they read only the rows WHERE keeps.
+    let (rows_scope, projection, tail_windows, scan_windows) = if joined {
+        let JoinedRowClauses {
+            scope: rows_scope,
+            projection,
+            window_functions: tail_windows,
+        } = joined_row_clauses(select, functions, scope)?;
+        (rows_scope, projection, tail_windows, Vec::new())
     } else {
-        (scope.clone(), projection)
+        (scope.clone(), projection, Vec::new(), window_functions)
     };
+    // One of the two lists is empty. The ranking reads the other one's
+    // values as columns.
+    let ranked_windows = if joined { &tail_windows } else { &scan_windows };
     let (mut partition_by, mut order_by) =
-        distinct_on_keys(on, order_by, &projection, &rows_scope)?;
+        distinct_on_keys(on, order_by, &projection, ranked_windows, &rows_scope)?;
+    let projection = read_window_values(projection, ranked_windows);
     // The stored rows carry their fields unqualified, and `t.a` names the
     // same key as `a`. The joined rows keep the qualifier.
     if !joined {
@@ -102,14 +106,21 @@ pub(super) fn plan_scan_distinct_on(args: ScanDistinctOn<'_>) -> Result<(SqlPlan
         limit: None,
         offset: 0,
         distinct: false,
-        window_functions,
+        window_functions: scan_windows,
         indexes: table.info.indexes.clone(),
         temporal,
         bitemporal: table.info.bitemporal,
         has_auto_tier: table.info.has_auto_tier,
     })?;
+    // The window tail keeps every joined field beside each window's value.
+    let input = window_tail(
+        wrap_subquery_joins(scan, subquery_joins),
+        tail_windows,
+        vec![Projection::Star],
+        false,
+    );
     let plan = first_row_per_group(FirstRowPerGroup {
-        input: wrap_subquery_joins(scan, subquery_joins),
+        input,
         filters: Vec::new(),
         projection,
         partition_by,
@@ -117,4 +128,32 @@ pub(super) fn plan_scan_distinct_on(args: ScanDistinctOn<'_>) -> Result<(SqlPlan
         sort_keys: Vec::new(),
     })?;
     Ok((plan, rows_scope))
+}
+
+/// `projection` with each window entry reading the value its window wrote.
+///
+/// The windows evaluate below the ranking, so the kept rows hold each
+/// window's value under its alias. A window call never evaluates per row.
+fn read_window_values(projection: Vec<Projection>, windows: &[WindowSpec]) -> Vec<Projection> {
+    projection
+        .into_iter()
+        .map(|entry| match entry {
+            Projection::Computed { alias, .. }
+                if windows.iter().any(|spec| spec.alias == alias) =>
+            {
+                Projection::Computed {
+                    expr: SqlExpr::Column {
+                        table: None,
+                        name: alias.clone(),
+                    },
+                    alias,
+                }
+            }
+            Projection::Computed { .. }
+            | Projection::CpComputed { .. }
+            | Projection::Column(_)
+            | Projection::Star
+            | Projection::QualifiedStar(_) => entry,
+        })
+        .collect()
 }

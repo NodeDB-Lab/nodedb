@@ -30,22 +30,14 @@ pub fn dml_fold_error_to_pg(e: &DmlFoldError) -> PgWireError {
 /// one SQLSTATE table [`error_to_sqlstate`] owns.
 pub fn error_to_pg(err: &crate::Error) -> PgWireError {
     let (severity, code, message) = error_to_sqlstate(err);
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        severity.to_owned(),
-        code.to_owned(),
-        message,
-    )))
+    super::error_detail::pg_error(severity, code, message, err)
 }
 
 /// Map a NodeDB `Error` to the pgwire error the client reads, with `context`
 /// before its message. The SQLSTATE stays the error's own.
 pub fn error_to_pg_in_context(context: &str, err: &crate::Error) -> PgWireError {
     let (severity, code, message) = error_to_sqlstate(err);
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        severity.to_owned(),
-        code.to_owned(),
-        format!("{context}: {message}"),
-    )))
+    super::error_detail::pg_error(severity, code, format!("{context}: {message}"), err)
 }
 
 /// Map an error raised while shaping a response to the pgwire error the
@@ -131,7 +123,7 @@ fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, String) {
         crate::Error::UngroupedColumn { .. } => {
             ("ERROR", sqlstate::GROUPING_ERROR, err.to_string())
         }
-        crate::Error::InvalidColumnReference { detail } => {
+        crate::Error::InvalidColumnReference { detail, .. } => {
             ("ERROR", sqlstate::INVALID_COLUMN_REFERENCE, detail.clone())
         }
         crate::Error::UnknownStrictField { .. } => {

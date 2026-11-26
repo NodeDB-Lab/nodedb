@@ -116,7 +116,44 @@ fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec
         }
     }
 
-    Ok(if widened { original } else { Vec::new() })
+    Ok(if widened {
+        read_evaluated_values(original)
+    } else {
+        Vec::new()
+    })
+}
+
+/// `projection`, which a body below still evaluates, with each evaluated
+/// entry reading the value the body wrote under its alias.
+///
+/// The body's rows hold each entry's value, not every column the entry
+/// reads. So a tail that restates the list reads the value and never
+/// evaluates the entry again. A renamed column reads its source column,
+/// which the body keeps. A Control-Plane entry evaluates after the rows
+/// return.
+pub(in crate::planner::select) fn read_evaluated_values(
+    projection: Vec<Projection>,
+) -> Vec<Projection> {
+    projection
+        .into_iter()
+        .map(|entry| match entry {
+            Projection::Computed {
+                expr: SqlExpr::Column { .. },
+                ..
+            }
+            | Projection::Column(_)
+            | Projection::CpComputed { .. }
+            | Projection::Star
+            | Projection::QualifiedStar(_) => entry,
+            Projection::Computed { alias, .. } => Projection::Computed {
+                expr: SqlExpr::Column {
+                    table: None,
+                    name: alias.clone(),
+                },
+                alias,
+            },
+        })
+        .collect()
 }
 
 /// Whether `projection` already emits the column `table.name`, under either its

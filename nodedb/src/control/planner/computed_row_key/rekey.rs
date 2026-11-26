@@ -9,12 +9,21 @@ use super::key::{computed_display_name, computed_row_key};
 /// Each output name a plan's rows carry under another key, with that key.
 pub(super) type RowKeys = Vec<(String, String)>;
 
-/// Rekey the evaluated entries of `projection` when it holds a star, and
-/// return each alias with its key.
+/// Rekey the evaluated entries of `projection` when it holds a star, or
+/// when two of its entries share an output name, and return each alias with
+/// its key.
+///
+/// An evaluated value written under its alias meets any field of that name.
+/// A grouped SELECT can list the key `a` and the value `b + 1 AS a`. Its tail
+/// then reads the group row's `a` and writes the value under `a` again.
 ///
 /// A renamed column (`a AS x`) reads its source column and writes nothing,
-/// so it keeps its alias. A window spec and a bare sort key that name a
-/// rekeyed alias follow it.
+/// so it keeps its alias. A window spec that names a rekeyed alias follows
+/// it, and so does a bare sort key on that window's alias.
+///
+/// A bare sort key on any other name reads a field the rows carry. The
+/// planner sorts by an evaluated entry's expression, never by its alias. So
+/// beside `*, b + 1 AS a`, the key `a` reads the stored column `a`.
 pub(super) fn rekey_projection(
     projection: &mut [Projection],
     windows: &mut [WindowSpec],
@@ -23,7 +32,7 @@ pub(super) fn rekey_projection(
     let has_star = projection
         .iter()
         .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
-    if !has_star {
+    if !has_star && !shares_an_output_name(projection) {
         return RowKeys::new();
     }
     let mut renamed = RowKeys::new();
@@ -48,6 +57,7 @@ pub(super) fn rekey_projection(
             .find(|(old, _)| old == alias)
             .map(|(_, key)| key.clone())
     };
+    let window_aliases: Vec<String> = windows.iter().map(|spec| spec.alias.clone()).collect();
     for spec in windows.iter_mut() {
         if let Some(key) = key_of(&spec.alias) {
             spec.alias = key;
@@ -55,12 +65,46 @@ pub(super) fn rekey_projection(
     }
     for sort in sort_keys.iter_mut() {
         if let SqlExpr::Column { table: None, name } = &mut sort.expr
+            && window_aliases.contains(name)
             && let Some(key) = key_of(name)
         {
             *name = key;
         }
     }
     renamed
+}
+
+/// Whether an evaluated entry of `projection` shows the output name of
+/// another entry.
+fn shares_an_output_name(projection: &[Projection]) -> bool {
+    let shown: Vec<(String, bool)> = projection
+        .iter()
+        .filter_map(|entry| match entry {
+            Projection::Column(qualified) => Some((
+                qualified
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(qualified.as_str())
+                    .to_string(),
+                false,
+            )),
+            Projection::Computed {
+                expr: SqlExpr::Column { .. },
+                alias,
+            } => Some((computed_display_name(alias).into_owned(), false)),
+            Projection::Computed { alias, .. } | Projection::CpComputed { alias, .. } => {
+                Some((computed_display_name(alias).into_owned(), true))
+            }
+            Projection::Star | Projection::QualifiedStar(_) => None,
+        })
+        .collect();
+    shown.iter().enumerate().any(|(index, (name, evaluated))| {
+        *evaluated
+            && shown
+                .iter()
+                .enumerate()
+                .any(|(other, (other_name, _))| other != index && other_name == name)
+    })
 }
 
 /// The renamed columns of a LATERAL inner SELECT list: each output name
@@ -130,8 +174,9 @@ mod tests {
         }
     }
 
-    /// Beside a star an evaluated entry and a sort key on it take the
-    /// internal key. A renamed column keeps its alias.
+    /// Beside a star an evaluated entry takes the internal key. A renamed
+    /// column keeps its alias. A bare sort key on the alias's name reads the
+    /// stored column, so it keeps its name.
     #[test]
     fn a_star_rekeys_evaluated_entries() {
         let mut projection = vec![
@@ -155,7 +200,58 @@ mod tests {
         assert_eq!(keys, vec![("a".to_string(), key.clone())]);
         assert!(matches!(&projection[0], Projection::Computed { alias, .. } if *alias == key));
         assert!(matches!(&projection[1], Projection::Computed { alias, .. } if alias == "x"));
+        assert!(matches!(&sort_keys[0].expr, SqlExpr::Column { name, .. } if name == "a"));
+    }
+
+    /// A sort key on a window's alias follows the window's key.
+    #[test]
+    fn a_window_sort_key_follows_its_window() {
+        let mut projection = vec![
+            Projection::Computed {
+                expr: SqlExpr::Function {
+                    name: "row_number".into(),
+                    args: Vec::new(),
+                    distinct: false,
+                },
+                alias: "rn".into(),
+            },
+            Projection::Star,
+        ];
+        let mut windows = vec![WindowSpec {
+            function: "row_number".into(),
+            args: Vec::new(),
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+            alias: "rn".into(),
+            frame: nodedb_query::WindowFrame::default(),
+        }];
+        let mut sort_keys = vec![SortKey {
+            expr: column("rn"),
+            ascending: true,
+            nulls_first: false,
+        }];
+        rekey_projection(&mut projection, &mut windows, &mut sort_keys);
+        let key = computed_row_key(0, "rn");
+        assert_eq!(windows[0].alias, key);
         assert!(matches!(&sort_keys[0].expr, SqlExpr::Column { name, .. } if *name == key));
+    }
+
+    /// An evaluated entry that shares its output name with another entry
+    /// takes its own key without a star. The other entry keeps its name.
+    #[test]
+    fn a_shared_output_name_rekeys_the_evaluated_entry() {
+        let mut projection = vec![
+            Projection::Column("a".into()),
+            Projection::Computed {
+                expr: plus_one("b"),
+                alias: "a".into(),
+            },
+        ];
+        let keys = rekey_projection(&mut projection, &mut [], &mut []);
+        let key = computed_row_key(1, "a");
+        assert_eq!(keys, vec![("a".to_string(), key.clone())]);
+        assert!(matches!(&projection[0], Projection::Column(name) if name == "a"));
+        assert!(matches!(&projection[1], Projection::Computed { alias, .. } if *alias == key));
     }
 
     /// Without a star nothing meets a stored column, so nothing moves.

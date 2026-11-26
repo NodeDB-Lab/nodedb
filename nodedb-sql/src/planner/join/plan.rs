@@ -103,6 +103,7 @@ pub fn plan_join_from_select(
         } else if let Some(plan) = super::derived_side::plan_right_lateral_side(
             &join_item.relation,
             scope,
+            &relations_before(from, position),
             catalog,
             functions,
             temporal,
@@ -235,6 +236,14 @@ fn plan_lateral_rows(
     let lateral_alias = lateral.alias()?;
     let body = lateral.body(outer, outer_alias, &lateral_alias, Vec::new())?;
     Ok(body.into_rows())
+}
+
+/// The names the relations before join item `position` of `from` go by.
+fn relations_before(from: &ast::TableWithJoins, position: usize) -> Vec<String> {
+    std::iter::once(&from.relation)
+        .chain(from.joins.iter().take(position).map(|j| &j.relation))
+        .filter_map(crate::resolver::derived::factor_reference_name)
+        .collect()
 }
 
 /// Collect the normalized identifiers (alias and/or table name) by which a

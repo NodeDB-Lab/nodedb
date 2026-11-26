@@ -17,6 +17,7 @@ mod entry;
 mod entry_ann;
 mod grouped_distinct;
 pub mod helpers;
+mod joined_windows;
 mod limit;
 mod order_by;
 mod post_process;

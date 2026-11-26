@@ -19,6 +19,7 @@
 
 mod constraint_scope;
 mod conversions;
+mod detail_line;
 mod dispatch_capacity;
 mod ollp;
 mod types;

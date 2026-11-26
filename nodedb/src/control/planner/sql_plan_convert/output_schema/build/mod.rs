@@ -7,6 +7,7 @@ mod constant;
 #[cfg(test)]
 mod fixtures;
 mod schema;
+mod tail_star;
 mod whole_row;
 
 pub use schema::build_output_schema;

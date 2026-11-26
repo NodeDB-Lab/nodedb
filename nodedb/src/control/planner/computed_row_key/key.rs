@@ -5,10 +5,9 @@
 //! The key starts with NUL, which no wire identifier holds, so it never
 //! meets a stored column. Every text a user reads shows the alias inside it.
 
-/// The first character of every internal computed key.
 use std::borrow::Cow;
 
-const COMPUTED_KEY_MARK: char = '\0';
+use nodedb_query::expr::COMPUTED_KEY_MARK;
 
 /// The internal row key of the computed entry `alias` at SELECT-list
 /// `position`. The position keeps two entries with one alias apart.

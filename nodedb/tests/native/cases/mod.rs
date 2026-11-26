@@ -19,6 +19,7 @@ mod native_graph_edge_batch;
 mod native_index_ddl_opcodes;
 mod native_kv_atomic_autocommit_wal;
 mod native_kv_counter_faults;
+mod native_lateral_reference;
 mod native_multi_search_txn_overlay;
 mod native_primary_key_nullability;
 mod native_protocol;
