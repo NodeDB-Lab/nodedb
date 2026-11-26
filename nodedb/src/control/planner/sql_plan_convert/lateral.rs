@@ -325,10 +325,20 @@ fn serialize_inner_computed(projection: &[Projection]) -> crate::Result<Vec<u8>>
 /// Convert `SortKey` list to its physical form.
 ///
 /// Every key is carried, including computed ones: the scan evaluates the
-/// expression per row, so dropping a non-column key here would silently
-/// return the lateral side unordered.
+/// expression per row, so dropping a non-column key here returns the lateral
+/// side unordered.
+///
+/// An inner column is unqualified and an outer column keeps its qualifier.
+/// The executor binds each outer column to the outer row's value before the
+/// inner scan sorts, so a key over an outer column reads that row.
 fn sort_keys_to_spec(keys: &[SortKey]) -> Vec<SortKeySpec> {
-    super::expr::convert_sort_keys(keys)
+    keys.iter()
+        .map(|key| SortKeySpec {
+            expr: super::expr::sql_expr_to_bridge_expr_qualified(&key.expr),
+            ascending: key.ascending,
+            nulls_first: key.nulls_first,
+        })
+        .collect()
 }
 
 /// Convert `Projection` list to `JoinProjection` list. An empty list keeps

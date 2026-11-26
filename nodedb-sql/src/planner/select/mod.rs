@@ -12,8 +12,10 @@ mod comma_lateral;
 mod cte_catalog;
 mod derived_from;
 mod derived_output;
+mod distinct_on_scan;
 mod entry;
 mod entry_ann;
+mod grouped_distinct;
 pub mod helpers;
 mod limit;
 mod order_by;
@@ -21,6 +23,7 @@ mod post_process;
 mod query_tail;
 mod relation_leaf;
 mod select_stmt;
+mod subquery_wrap;
 mod text_call;
 mod text_options;
 mod where_search;
@@ -32,5 +35,5 @@ pub use helpers::{
     convert_projection, convert_where_to_filters, extract_float, extract_func_args,
     extract_string_literal, qualified_name,
 };
-pub(crate) use order_by::select_output_aliases;
+pub(crate) use order_by::{select_output_aliases, sort_by_computed_expressions};
 pub(crate) use select_stmt::has_aggregation;

@@ -4,6 +4,7 @@
 
 mod inner;
 mod inner_computed;
+mod inner_order;
 mod loop_handler;
 mod shared;
 mod top_k;

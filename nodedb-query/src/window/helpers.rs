@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
+use super::spec::WindowOrderKey;
 use crate::expr::types::SqlExpr;
 use crate::value_ops::{compare_sort_values, sort_peers, value_to_display_string};
 
@@ -25,7 +26,7 @@ use crate::value_ops::{compare_sort_values, sort_peers, value_to_display_string}
 pub(super) fn build_partitions(
     rows: &[(String, Value)],
     partition_by: &[SqlExpr],
-    order_by: &[(SqlExpr, bool)],
+    order_by: &[WindowOrderKey],
     crs: &CrsContext<'_>,
 ) -> Result<Vec<Vec<usize>>, crate::expr::EvalError> {
     let mut partitions = if partition_by.is_empty() {
@@ -56,7 +57,7 @@ pub(super) fn build_partitions(
             keys.push(
                 order_by
                     .iter()
-                    .map(|(expr, _)| expr.eval(doc, crs))
+                    .map(|key| key.expr.eval(doc, crs))
                     .collect::<Result<Vec<_>, _>>()?,
             );
         }
@@ -75,17 +76,19 @@ fn partition_key_part(v: &Value) -> String {
     format!("{}:{}", v.type_name(), value_to_display_string(v))
 }
 
-/// Decide NULL placement for one ORDER BY column, shared by every window
-/// evaluator's `compare_order_keys` and the MATCH ORDER BY.
-///
-/// NULL placement follows PostgreSQL's default: ASC places NULLs last, DESC
-/// places NULLs first. Neither caller carries an explicit NULLS FIRST/LAST
-/// override, so this default is fixed by direction alone. Returns `None`
-/// when neither value is NULL, leaving the non-null comparison to the
-/// caller.
+/// Decide NULL placement for one ORDER BY column under PostgreSQL's
+/// default: ASC places NULLs last, DESC places NULLs first. The MATCH ORDER
+/// BY carries no NULLS FIRST/LAST override, so it reads this default.
+/// Returns `None` when neither value is NULL, leaving the non-null
+/// comparison to the caller.
 pub fn null_order(a_null: bool, b_null: bool, ascending: bool) -> Option<std::cmp::Ordering> {
+    null_placement(a_null, b_null, !ascending)
+}
+
+/// Decide NULL placement for one ORDER BY column: `nulls_first` places NULLs
+/// before every non-NULL value. Returns `None` when neither value is NULL.
+pub fn null_placement(a_null: bool, b_null: bool, nulls_first: bool) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering;
-    let nulls_first = !ascending;
     match (a_null, b_null) {
         (true, true) => Some(Ordering::Equal),
         (true, false) => Some(if nulls_first {
@@ -103,20 +106,17 @@ pub fn null_order(a_null: bool, b_null: bool, ascending: bool) -> Option<std::cm
 }
 
 /// Compare two rows' pre-evaluated ORDER BY keys.
-fn compare_order_keys(
-    a: &[Value],
-    b: &[Value],
-    order_by: &[(SqlExpr, bool)],
-) -> std::cmp::Ordering {
+fn compare_order_keys(a: &[Value], b: &[Value], order_by: &[WindowOrderKey]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    for (idx, (_, ascending)) in order_by.iter().enumerate() {
+    for (idx, key) in order_by.iter().enumerate() {
         let (Some(va), Some(vb)) = (a.get(idx), b.get(idx)) else {
             continue;
         };
-        let ord = null_order(va.is_null(), vb.is_null(), *ascending).unwrap_or_else(|| {
-            let c = compare_sort_values(va, vb);
-            if *ascending { c } else { c.reverse() }
-        });
+        let ord =
+            null_placement(va.is_null(), vb.is_null(), key.nulls_first).unwrap_or_else(|| {
+                let c = compare_sort_values(va, vb);
+                if key.ascending { c } else { c.reverse() }
+            });
         if ord != Ordering::Equal {
             return ord;
         }
@@ -142,12 +142,12 @@ pub(super) fn order_keys_equal(
     rows: &[(String, Value)],
     a: usize,
     b: usize,
-    order_by: &[(SqlExpr, bool)],
+    order_by: &[WindowOrderKey],
     crs: &CrsContext<'_>,
 ) -> Result<bool, crate::expr::EvalError> {
-    for (expr, _) in order_by {
-        let va = expr.eval(&rows[a].1, crs)?;
-        let vb = expr.eval(&rows[b].1, crs)?;
+    for key in order_by {
+        let va = key.expr.eval(&rows[a].1, crs)?;
+        let vb = key.expr.eval(&rows[b].1, crs)?;
         if !sort_peers(&va, &vb) {
             return Ok(false);
         }

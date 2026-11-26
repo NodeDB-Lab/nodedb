@@ -8,8 +8,6 @@
 
 use std::collections::HashSet;
 
-use nodedb_types::columnar::schema::is_reserved_bitemporal_column;
-
 use super::super::schema::OutputSchema;
 use super::super::types::ShapedRow;
 
@@ -19,7 +17,7 @@ use super::super::types::ShapedRow;
 /// row keys that star reaches and no column reads, in first-seen order. An
 /// engine-added column stays visible that way: the audit triple of a
 /// document version is one. A key of a join side the star does not reach
-/// stays out. The strict `__*_ms` slots stay hidden.
+/// stays out. The strict `__*_ms` slots and every working key stay hidden.
 pub(super) fn expanded_star_columns(
     schema: &OutputSchema,
     rows: &[ShapedRow],
@@ -44,7 +42,7 @@ pub(super) fn expanded_star_columns(
         {
             for row in rows {
                 for key in row.keys() {
-                    if !is_reserved_bitemporal_column(key)
+                    if !super::kernel::is_hidden_row_key(key)
                         && span.reach.reaches(key)
                         && covered.insert(key.as_str())
                     {

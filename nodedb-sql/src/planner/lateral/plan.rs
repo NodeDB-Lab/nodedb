@@ -339,7 +339,7 @@ fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<InnerScan> {
     // and the list narrows only the lateral relation's columns.
     let projection = inner_projection(select, &inner_scope, &names)?;
     let sort_keys = match limit {
-        Some(_) => inner_order_by(subquery, &inner_scope, &projection)?,
+        Some(_) => inner_order_by(subquery, &inner_scope, &projection, &names)?,
         None => Vec::new(),
     };
     let reads_outer = evaluated_reads_outer(&projection);
@@ -420,7 +420,7 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<LateralBody> {
 
     // The inner scan sorts by the subquery's ORDER BY. A key over an
     // evaluated inner alias sorts by the entry's expression.
-    let inner_order_by = inner_order_by(subquery, &inner_scope, &inner_projection)?;
+    let inner_order_by = inner_order_by(subquery, &inner_scope, &inner_projection, &names)?;
 
     let correlation_keys: Vec<(String, String)> = equi_keys
         .into_iter()

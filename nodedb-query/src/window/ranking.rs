@@ -26,7 +26,7 @@ pub(super) fn apply_rank(
     rows: &mut [(String, Value)],
     indices: &[usize],
     alias: &str,
-    order_by: &[(SqlExpr, bool)],
+    order_by: &[super::spec::WindowOrderKey],
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
     if indices.is_empty() {
@@ -48,7 +48,7 @@ pub(super) fn apply_dense_rank(
     rows: &mut [(String, Value)],
     indices: &[usize],
     alias: &str,
-    order_by: &[(SqlExpr, bool)],
+    order_by: &[super::spec::WindowOrderKey],
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
     if indices.is_empty() {
@@ -96,7 +96,7 @@ pub(super) fn apply_percent_rank(
     rows: &mut [(String, Value)],
     indices: &[usize],
     alias: &str,
-    order_by: &[(SqlExpr, bool)],
+    order_by: &[super::spec::WindowOrderKey],
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
     let total = indices.len();
@@ -128,7 +128,7 @@ pub(super) fn apply_cume_dist(
     rows: &mut [(String, Value)],
     indices: &[usize],
     alias: &str,
-    order_by: &[(SqlExpr, bool)],
+    order_by: &[super::spec::WindowOrderKey],
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
     let total = indices.len();

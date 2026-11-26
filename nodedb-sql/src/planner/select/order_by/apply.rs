@@ -10,14 +10,14 @@ use sqlparser::ast;
 
 use super::aliases::{resolve_order_by_target, select_output_aliases};
 use super::computed_alias::sort_by_computed_expressions;
+use super::group_keys::group_row_exprs;
 use super::triggers::{SortSearch, try_extract_sort_search};
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
 use crate::planner::select::post_process::post_process;
 use crate::planner::sort::{sort_ascending, sort_nulls_first};
 use crate::resolver::ColumnScope;
-use crate::resolver::columns::{ColumnNaming, TableScope};
+use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;
 use crate::types::*;
 
@@ -92,10 +92,9 @@ pub(in crate::planner::select) fn apply_order_by(
         None => {}
     }
 
-    // After GROUP BY, an ORDER BY term may name an aggregate — projected or
-    // not — or compute over one. Those values exist only once the groups are
-    // finalized, so each call is bound to the column it lands in and any
-    // aggregate the sort alone introduces joins the computed list.
+    // After GROUP BY, an ORDER BY term can name an aggregate, projected or
+    // not, or compute over one. Any aggregate the sort alone introduces
+    // joins the computed list.
     let mut bound_aggregates: Option<Vec<AggregateExpr>> = None;
     let sort_keys: Vec<SortKey> = if let SqlPlan::Aggregate {
         aggregates,
@@ -104,49 +103,20 @@ pub(in crate::planner::select) fn apply_order_by(
     } = plan
     {
         let mut extended = aggregates.clone();
-        // A sort-only aggregate reads the aggregate's input rows. Over a
-        // join those are the merged rows, keyed `qualifier.column`, while the
-        // sort keys read the group rows, keyed by bare column name.
-        let input_scope = match scope.column_naming() {
-            ColumnNaming::OutputRow => scope.clone().with_column_naming(ColumnNaming::JoinRow),
-            ColumnNaming::AsWritten | ColumnNaming::JoinRow | ColumnNaming::JoinWriteRow => {
-                scope.clone()
-            }
-        };
-        // ORDER BY sorts after aggregates are renamed to their user aliases,
-        // so each key must address the output name. Binding runs to
-        // completion first: a sort-only aggregate appends to `extended`, and
-        // the name it lands in has to be in scope when the key converts.
-        let bound: Vec<ast::Expr> = exprs
-            .iter()
-            .map(|o| {
-                bind_aggregate_calls(
-                    &o.expr,
-                    select_items,
-                    &mut extended,
-                    functions,
-                    BindName::Output,
-                    &input_scope,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let output_names: Vec<String> = extended
-            .iter()
-            .map(|a| a.alias.clone())
-            .chain(select_output_aliases(select_items))
-            .collect();
-        let sort_scope = scope.with_output_names(output_names.iter().cloned());
-        // The GROUP BY keys name the aggregate's input fields, so a sort key
-        // is compared with them in that naming.
-        let key_scope = input_scope.with_output_names(output_names.iter().cloned());
+        let converted = group_row_exprs(
+            exprs.iter().map(|o| &o.expr),
+            &mut extended,
+            group_by,
+            select_items,
+            functions,
+            scope,
+        )?;
         let keys = exprs
             .iter()
-            .zip(&bound)
+            .zip(converted)
             .map(|(o, expr)| {
-                let converted = convert_expr(expr, &ColumnScope::Relations(&sort_scope))?;
-                let key_form = convert_expr(expr, &ColumnScope::Relations(&key_scope))?;
                 Ok(SortKey {
-                    expr: computed_group_key_ref(converted, &key_form, group_by),
+                    expr,
                     ascending: sort_ascending(&o.options)?,
                     nulls_first: sort_nulls_first(&o.options)?,
                 })
@@ -308,9 +278,12 @@ pub(in crate::planner::select) fn apply_order_by(
                 scope,
             )?),
         })),
-        // A tail over a join's merged rows sorts them before it projects,
-        // so it takes the keys itself. A second tail would read rows the
-        // first one already narrowed.
+        // A tail over a join's merged rows sorts them before it projects, so
+        // it takes the keys itself. A second tail reads rows the first one
+        // already narrowed. So does the `DISTINCT ON` tail over a tail that
+        // ranks whole stored rows. There a key on a computed alias sorts by
+        // the entry's expression, as a scan sorts it. A DISTINCT tail over a
+        // raw read keeps its own shape: a tail around it sorts the kept rows.
         SqlPlan::Subquery {
             input,
             filters,
@@ -320,16 +293,25 @@ pub(in crate::planner::select) fn apply_order_by(
             offset: 0,
             distinct,
             limit: None,
-        } if own_keys.is_empty() && reads_joined_rows(input) => Ok(SqlPlan::Subquery {
-            input: input.clone(),
-            filters: filters.clone(),
-            projection: projection.clone(),
-            window_functions: window_functions.clone(),
-            sort_keys,
-            offset: 0,
-            distinct: *distinct,
-            limit: None,
-        }),
+        } if own_keys.is_empty()
+            && (reads_joined_rows(input) || ranks_stored_rows(input, *distinct)) =>
+        {
+            let sort_keys = if reads_joined_rows(input) {
+                sort_keys
+            } else {
+                sort_by_computed_expressions(sort_keys, projection, window_functions)?
+            };
+            Ok(SqlPlan::Subquery {
+                input: input.clone(),
+                filters: filters.clone(),
+                projection: projection.clone(),
+                window_functions: window_functions.clone(),
+                sort_keys,
+                offset: 0,
+                distinct: *distinct,
+                limit: None,
+            })
+        }
         // The clause is non-empty here (`exprs` was checked above), so these
         // keys were asked for. A variant with no slot to hold them must not
         // pass through unchanged — that answers the query in whatever order
@@ -360,32 +342,44 @@ fn reads_joined_rows(plan: &SqlPlan) -> bool {
     false
 }
 
-/// `expr` as a reference to the group-row column of the computed GROUP BY key
-/// it equals, else unchanged.
-///
-/// A finalized group row carries a computed key (`time_bucket('1 hour', ts)`)
-/// under its `group_{index}` row name, and none of the input columns the
-/// expression reads. Evaluating the expression over the group row reads
-/// NULL, so the sort key reads the key's column instead. `SqlExpr` has no
-/// `PartialEq`, so the match compares the `Debug` rendering. Both sides pass
-/// through `convert_expr`, so equal expressions render identically.
-///
-/// `key_form` is the same key converted in the naming of the aggregate's
-/// input rows, the naming the GROUP BY keys carry. Over a join that naming
-/// keeps each qualifier, while `expr` names the group row's bare fields.
-fn computed_group_key_ref(expr: SqlExpr, key_form: &SqlExpr, group_by: &[SqlExpr]) -> SqlExpr {
-    if matches!(key_form, SqlExpr::Column { .. }) {
-        return expr;
-    }
-    let rendered = format!("{key_form:?}");
-    match group_by
-        .iter()
-        .position(|key| format!("{key:?}") == rendered)
+/// Whether a tail over `input` keeps rows a `DISTINCT ON` ranking tail
+/// numbered over whole stored rows. `distinct` is the outer tail's own flag.
+fn ranks_stored_rows(input: &SqlPlan, distinct: bool) -> bool {
+    !distinct && matches!(input, SqlPlan::Subquery { .. }) && reads_stored_rows(input)
+}
+
+/// Whether `plan` emits every stored field of one collection's rows: a read
+/// with no SELECT list, or a tail over one that passes every field through.
+fn reads_stored_rows(plan: &SqlPlan) -> bool {
+    if let SqlPlan::Subquery {
+        input, projection, ..
+    } = plan
     {
-        Some(index) => SqlExpr::Column {
-            table: None,
-            name: crate::planner::agg_naming::computed_group_key_name(index),
-        },
-        None => expr,
+        return projection
+            .iter()
+            .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+            && reads_stored_rows(input);
     }
+    if let SqlPlan::Scan { projection, .. }
+    | SqlPlan::PointGet { projection, .. }
+    | SqlPlan::RangeScan(RangeScanPlan { projection, .. })
+    | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan { projection, .. }) = plan
+    {
+        return projection.is_empty();
+    }
+    // A raw timeseries read emits stored rows. A grouped one emits groups.
+    if let SqlPlan::TimeseriesScan(TimeseriesScanPlan {
+        projection,
+        aggregates,
+        bucket_interval_ms,
+        group_by,
+        ..
+    }) = plan
+    {
+        return projection.is_empty()
+            && aggregates.is_empty()
+            && group_by.is_empty()
+            && *bucket_interval_ms == 0;
+    }
+    false
 }

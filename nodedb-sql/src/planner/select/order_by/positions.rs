@@ -6,6 +6,9 @@
 //! PostgreSQL. Each such key is rewritten before the ORDER BY plans: an
 //! aliased item becomes its alias, any other item becomes its expression.
 //! Every plan then reads the key the way it reads a written one.
+//!
+//! A `DISTINCT ON` key reads positions the same way: `DISTINCT ON (1)` names
+//! the first SELECT item.
 
 use std::borrow::Cow;
 
@@ -35,14 +38,39 @@ pub(in crate::planner::select) fn resolve_order_positions<'a>(
     if let ast::OrderByKind::Expressions(exprs) = &mut resolved.kind {
         for key in exprs.iter_mut() {
             if let Some(position) = position_of(&key.expr) {
-                key.expr = item_at(position, items)?;
+                key.expr = item_at("ORDER BY", position, items)?;
             }
         }
     }
     Ok(Some(Cow::Owned(resolved)))
 }
 
-/// The 1-based position an ORDER BY key names, when it is an integer literal.
+/// `select` with each positional `DISTINCT ON` key replaced by the SELECT
+/// item it names. Borrowed unchanged when no key is positional.
+///
+/// A position past the SELECT list, or at or past a `*`, is refused.
+pub(in crate::planner::select) fn resolve_distinct_on_positions(
+    select: &ast::Select,
+) -> Result<Cow<'_, ast::Select>> {
+    let Some(ast::Distinct::On(keys)) = &select.distinct else {
+        return Ok(Cow::Borrowed(select));
+    };
+    if !keys.iter().any(|key| position_of(key).is_some()) {
+        return Ok(Cow::Borrowed(select));
+    }
+    let keys = keys
+        .iter()
+        .map(|key| match position_of(key) {
+            Some(position) => item_at("DISTINCT ON", position, &select.projection),
+            None => Ok(key.clone()),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut resolved = select.clone();
+    resolved.distinct = Some(ast::Distinct::On(keys));
+    Ok(Cow::Owned(resolved))
+}
+
+/// The 1-based position a key names, when it is an integer literal.
 fn position_of(expr: &ast::Expr) -> Option<&str> {
     match expr {
         ast::Expr::Value(value) => match &value.value {
@@ -53,10 +81,11 @@ fn position_of(expr: &ast::Expr) -> Option<&str> {
     }
 }
 
-/// The expression the SELECT item at 1-based `position` sorts by.
-fn item_at(position: &str, items: &[ast::SelectItem]) -> Result<ast::Expr> {
+/// The expression the SELECT item at 1-based `position` stands for.
+/// `clause` names the clause the key belongs to.
+fn item_at(clause: &str, position: &str, items: &[ast::SelectItem]) -> Result<ast::Expr> {
     let out_of_range = || SqlError::Unsupported {
-        detail: format!("ORDER BY position {position} is not in select list"),
+        detail: format!("{clause} position {position} is not in select list"),
     };
     let index = position
         .parse::<usize>()
@@ -70,7 +99,7 @@ fn item_at(position: &str, items: &[ast::SelectItem]) -> Result<ast::Expr> {
         ) {
             return Err(SqlError::Unsupported {
                 detail: format!(
-                    "ORDER BY position {position} follows a `*` in the select list; \
+                    "{clause} position {position} follows a `*` in the select list; \
                      name the column instead"
                 ),
             });
@@ -119,6 +148,24 @@ mod tests {
         };
         assert_eq!(exprs[0].expr.to_string(), "count(*)");
         assert_eq!(exprs[1].expr.to_string(), "parity");
+    }
+
+    #[test]
+    fn a_distinct_on_position_names_its_item() {
+        let q = query("SELECT DISTINCT ON (2) a, b % 2 AS parity FROM t ORDER BY parity, a");
+        let ast::SetExpr::Select(select) = q.body.as_ref() else {
+            panic!("expected a SELECT");
+        };
+        let resolved = resolve_distinct_on_positions(select).expect("resolves");
+        let Some(ast::Distinct::On(keys)) = &resolved.distinct else {
+            panic!("expected DISTINCT ON");
+        };
+        assert_eq!(keys[0].to_string(), "parity");
+        let past = query("SELECT DISTINCT ON (3) a, b FROM t");
+        let ast::SetExpr::Select(select) = past.body.as_ref() else {
+            panic!("expected a SELECT");
+        };
+        assert!(resolve_distinct_on_positions(select).is_err());
     }
 
     #[test]

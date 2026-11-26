@@ -122,13 +122,13 @@ pub(super) fn order_keys_equal_v(
     b: usize,
     column_index: &HashMap<String, usize>,
     crs: &CrsContext<'_>,
-    order_by: &[(SqlExpr, bool)],
+    order_by: &[super::spec::WindowOrderKey],
 ) -> Result<bool, WindowError> {
-    for (expr, _) in order_by {
+    for key in order_by {
         let row_a = rows.get(a).map(|r| r.as_slice()).unwrap_or(&[]);
         let row_b = rows.get(b).map(|r| r.as_slice()).unwrap_or(&[]);
-        let va = eval_arg_for_row(expr, row_a, column_index, crs)?;
-        let vb = eval_arg_for_row(expr, row_b, column_index, crs)?;
+        let va = eval_arg_for_row(&key.expr, row_a, column_index, crs)?;
+        let vb = eval_arg_for_row(&key.expr, row_b, column_index, crs)?;
         if !matches!(cmp_values(&va, &vb), std::cmp::Ordering::Equal) {
             return Ok(false);
         }
@@ -477,7 +477,10 @@ mod tests {
             func_name: func.to_string(),
             args,
             partition_by,
-            order_by,
+            order_by: order_by
+                .into_iter()
+                .map(|(expr, ascending)| crate::window::WindowOrderKey::new(expr, ascending))
+                .collect(),
             frame: WindowFrame::default(),
         }
     }

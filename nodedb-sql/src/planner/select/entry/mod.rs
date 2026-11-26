@@ -5,6 +5,8 @@
 #[cfg(test)]
 mod derived_join;
 #[cfg(test)]
+mod distinct_on;
+#[cfg(test)]
 mod fixtures;
 #[cfg(test)]
 mod having_alias;

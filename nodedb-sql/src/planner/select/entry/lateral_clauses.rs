@@ -3,6 +3,7 @@
 //! The SELECT body's clauses over a LATERAL join reach the plan.
 
 use super::fixtures::{plan_select_sql, try_plan_select_sql};
+use crate::types::plan::referenced_columns;
 use crate::types::*;
 
 const TOP_K_FROM: &str = "FROM users u, LATERAL (SELECT o.amount FROM orders o \
@@ -258,4 +259,57 @@ fn a_computed_sort_key_sorts_in_a_merged_row_tail() {
         panic!("expected LateralTopK, got {plan:?}");
     };
     assert!(top_k.projection.is_empty(), "{plan:?}");
+}
+
+/// An inner sort key names inner columns unqualified and keeps the qualifier
+/// of each outer column, so the join binds the outer row's value.
+#[test]
+fn an_inner_sort_key_keeps_its_outer_qualifier() {
+    let plan = plan_select_sql(
+        "SELECT x.amount FROM users u, LATERAL (SELECT o.amount FROM orders o \
+         WHERE o.cust_id = u.id ORDER BY abs(o.amount - u.target), u.target LIMIT 1) x",
+    );
+    let SqlPlan::LateralTopK(top_k) = &plan else {
+        panic!("expected LateralTopK, got {plan:?}");
+    };
+    let keys: Vec<Vec<String>> = top_k
+        .inner_order_by
+        .iter()
+        .map(|key| referenced_columns(&key.expr))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            vec!["amount".to_string(), "u.target".to_string()],
+            vec!["u.target".to_string()],
+        ],
+        "{plan:?}"
+    );
+}
+
+/// The loop's inner scan carries the same key naming.
+#[test]
+fn a_loop_inner_sort_key_keeps_its_outer_qualifier() {
+    let plan = plan_select_sql(
+        "SELECT x.amount FROM users u JOIN LATERAL (SELECT o.amount FROM orders o \
+         WHERE o.amount > 0 ORDER BY abs(o.amount - u.target), u.target LIMIT 1) x ON true",
+    );
+    let SqlPlan::LateralLoop(lateral_loop) = &plan else {
+        panic!("expected LateralLoop, got {plan:?}");
+    };
+    let SqlPlan::Scan { sort_keys, .. } = lateral_loop.inner.as_ref() else {
+        panic!("expected an inner Scan, got {plan:?}");
+    };
+    let keys: Vec<Vec<String>> = sort_keys
+        .iter()
+        .map(|key| referenced_columns(&key.expr))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            vec!["amount".to_string(), "u.target".to_string()],
+            vec!["u.target".to_string()],
+        ],
+        "{plan:?}"
+    );
 }

@@ -19,7 +19,7 @@ use crate::types::{Projection, SortKey, SqlExpr, WindowSpec};
 /// A window alias stays: its window function fills the column before the
 /// sort runs. An entry that calls a sequence function evaluates only on the
 /// Control Plane after the sort, so a key on it is refused.
-pub(super) fn sort_by_computed_expressions(
+pub(crate) fn sort_by_computed_expressions(
     keys: Vec<SortKey>,
     projection: &[Projection],
     window_functions: &[WindowSpec],

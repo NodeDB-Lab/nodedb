@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: BUSL-1.1
+
+//! The columns of a read that keeps every field.
+//!
+//! A read with no SELECT list emits every stored field. The planner builds
+//! one under a tail that ranks or filters whole rows, as `DISTINCT ON` does.
+//! The read announces no column of its own. A tail's star over it takes the
+//! columns a star over the same read announces, so it keeps their declared
+//! order instead of reading the order from the rows.
+
+use std::collections::HashMap;
+
+use nodedb_sql::SqlError;
+use nodedb_sql::catalog::SqlCatalog;
+use nodedb_sql::types::query::Projection;
+use nodedb_sql::types::{
+    DocumentIndexLookupPlan, LateralLoopPlan, LateralTopKPlan, RangeScanPlan, SqlPlan,
+    TimeseriesScanPlan,
+};
+
+use crate::control::server::response_shape::schema::OutputSchema;
+
+use super::super::columns::{StarSide, column_types_for, declared_key_for, schema_from_star_sides};
+use super::super::lateral_star::{LateralInner, lateral_star_sides};
+
+/// The schema a star over `plan` announces, when `plan` keeps every field
+/// under an empty SELECT list. `None` for any other plan.
+pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
+    plan: &SqlPlan,
+    catalog: &C,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<Option<OutputSchema>, SqlError> {
+    let star = [Projection::Star];
+    if let SqlPlan::Scan {
+        collection,
+        projection,
+        ..
+    }
+    | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+        collection,
+        projection,
+        ..
+    })
+    | SqlPlan::SpatialScan {
+        collection,
+        projection,
+        ..
+    }
+    | SqlPlan::PointGet {
+        collection,
+        projection,
+        ..
+    }
+    | SqlPlan::RangeScan(RangeScanPlan {
+        collection,
+        projection,
+        ..
+    }) = plan
+        && projection.is_empty()
+    {
+        return collection_star(collection, &star, catalog, database_id).map(Some);
+    }
+    // A raw timeseries read emits stored rows. A grouped one emits groups.
+    if let SqlPlan::TimeseriesScan(TimeseriesScanPlan {
+        collection,
+        projection,
+        aggregates,
+        group_by,
+        bucket_interval_ms,
+        ..
+    }) = plan
+        && projection.is_empty()
+        && aggregates.is_empty()
+        && group_by.is_empty()
+        && *bucket_interval_ms == 0
+    {
+        return collection_star(collection, &star, catalog, database_id).map(Some);
+    }
+    if let SqlPlan::Join {
+        left,
+        right,
+        projection,
+        ..
+    } = plan
+        && projection.is_empty()
+    {
+        let types = super::super::join_types::join_column_types(left, right, catalog, database_id)?;
+        let sides = super::super::join_types::join_star_sides(left, right, catalog, database_id)?
+            .unwrap_or_default();
+        return Ok(Some(schema_from_star_sides(&star, &types, &sides)));
+    }
+    if let SqlPlan::LateralTopK(LateralTopKPlan {
+        outer,
+        outer_alias,
+        inner_collection,
+        inner_projection,
+        lateral_alias,
+        projection,
+        ..
+    }) = plan
+        && projection.is_empty()
+    {
+        let sides = lateral_star_sides(
+            outer,
+            outer_alias.as_deref(),
+            Some(LateralInner {
+                collection: inner_collection,
+                projection: inner_projection,
+            }),
+            lateral_alias,
+            catalog,
+            database_id,
+        )?
+        .unwrap_or_default();
+        return Ok(Some(schema_from_star_sides(&star, &HashMap::new(), &sides)));
+    }
+    if let SqlPlan::LateralLoop(LateralLoopPlan {
+        outer,
+        outer_alias,
+        inner,
+        lateral_alias,
+        projection,
+        ..
+    }) = plan
+        && projection.is_empty()
+    {
+        let sides = lateral_star_sides(
+            outer,
+            outer_alias.as_deref(),
+            LateralInner::of_loop(inner),
+            lateral_alias,
+            catalog,
+            database_id,
+        )?
+        .unwrap_or_default();
+        return Ok(Some(schema_from_star_sides(&star, &HashMap::new(), &sides)));
+    }
+    Ok(None)
+}
+
+/// The schema a star over the collection `collection` announces.
+pub(super) fn collection_star<C: SqlCatalog + ?Sized>(
+    collection: &str,
+    projection: &[Projection],
+    catalog: &C,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<OutputSchema, SqlError> {
+    let types = column_types_for(catalog, database_id, collection)?;
+    let side = StarSide::for_collection(catalog, database_id, collection)?;
+    Ok(OutputSchema {
+        declared_key: declared_key_for(catalog, database_id, collection)?,
+        ..schema_from_star_sides(projection, &types, std::slice::from_ref(&side))
+    })
+}

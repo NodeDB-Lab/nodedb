@@ -269,7 +269,11 @@ pub(in crate::control::planner::sql_plan_convert) fn serialize_window_functions(
             order_by: s
                 .order_by
                 .iter()
-                .map(|k| (convert(&k.expr), k.ascending))
+                .map(|k| crate::bridge::window_func::WindowOrderKey {
+                    expr: convert(&k.expr),
+                    ascending: k.ascending,
+                    nulls_first: k.nulls_first,
+                })
                 .collect(),
             frame: s.frame.clone(),
         })

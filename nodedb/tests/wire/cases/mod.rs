@@ -106,6 +106,7 @@ mod ddl_router_error_aborts_block;
 mod declared_key_scan_rows;
 mod declared_width_computed_writes;
 mod define_field_type_update;
+mod distinct_on_single_table;
 mod dml_returning_columnar;
 mod dml_returning_columnar_policies;
 mod dml_returning_insert;

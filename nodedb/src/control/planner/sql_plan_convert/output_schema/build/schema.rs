@@ -25,7 +25,7 @@ use crate::control::server::response_shape::schema::{
 };
 use crate::control::server::response_shape::types::DdlColType;
 
-use super::super::columns::{StarSide, column_types_for, declared_key_for, schema_from_star_sides};
+use super::super::columns::{StarSide, schema_from_star_sides};
 use super::super::cte_types::{CatalogRef, CteTypesCatalog};
 use super::super::lateral_star::{LateralInner, lateral_star_sides};
 use super::super::returning::build_returning_schema;
@@ -131,12 +131,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             ..
         }) => {
             // A star over a closed relation expands into its storage order.
-            let types = column_types_for(catalog, database_id, collection)?;
-            let side = StarSide::for_collection(catalog, database_id, collection)?;
-            OutputSchema {
-                declared_key: declared_key_for(catalog, database_id, collection)?,
-                ..schema_from_star_sides(projection, &types, std::slice::from_ref(&side))
-            }
+            super::whole_row::collection_star(collection, projection, catalog, database_id)?
         }
         SqlPlan::Join {
             left,
@@ -235,16 +230,20 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
         }
         // A post-processor's projected shape is its outer projection over the
         // body's announced columns. An empty projection (SELECT *) inherits
-        // the body's columns.
+        // the body's columns. A body that keeps every field under no SELECT
+        // list announces the columns a star over it announces.
         SqlPlan::Subquery {
             input, projection, ..
         } => {
-            let body = build_output_schema(
-                std::slice::from_ref(input.as_ref()),
-                catalog,
-                database_id,
-                returning,
-            )?;
+            let body = match super::whole_row::whole_row_schema(input, catalog, database_id)? {
+                Some(body) => body,
+                None => build_output_schema(
+                    std::slice::from_ref(input.as_ref()),
+                    catalog,
+                    database_id,
+                    returning,
+                )?,
+            };
             if projection.is_empty() {
                 body
             } else {
@@ -660,6 +659,37 @@ mod tests {
         .expect("schema derives");
         assert_eq!(types_of(&schema), [DdlColType::Int8, DdlColType::Float8]);
         assert_eq!(schema.declared_key, None);
+    }
+
+    /// A star over two tails over a read with no SELECT list, the shape of
+    /// `DISTINCT ON`, keeps the collection's declared column order.
+    #[test]
+    fn a_star_over_whole_row_tails_keeps_the_declared_order() {
+        let tail = |input: SqlPlan| SqlPlan::Subquery {
+            input: Box::new(input),
+            filters: Vec::new(),
+            projection: vec![Projection::Star],
+            window_functions: Vec::new(),
+            sort_keys: Vec::new(),
+            offset: 0,
+            distinct: false,
+            limit: None,
+        };
+        let plans = vec![tail(tail(scan_plan("metrics", Vec::new())))];
+        let schema = build_output_schema(
+            &plans,
+            &TypedCatalog,
+            nodedb_types::DatabaseId::DEFAULT,
+            None,
+        )
+        .expect("schema derives");
+        let names: Vec<&str> = schema
+            .columns
+            .iter()
+            .map(|c| c.display_name.as_str())
+            .collect();
+        assert_eq!(names, ["region", "n", "amount"]);
+        assert!(schema.is_star && schema.star.expanded, "{schema:?}");
     }
 
     /// A post-processor tail types its projection from the body it reads.

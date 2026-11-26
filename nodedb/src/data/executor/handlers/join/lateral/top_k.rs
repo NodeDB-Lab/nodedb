@@ -13,6 +13,7 @@ use nodedb_physical::physical_plan::JoinProjection;
 
 use super::inner::{OuterRowJoin, encode_inner_filters};
 use super::inner_computed::decode_inner_computed;
+use super::inner_order::{bind_outer_sort_keys, sort_keys_read_outer};
 use super::shared::{build_scan_plan, correlation_value, outer_rows, strip_filter_qualifiers};
 
 /// Parameters for `LateralTopK` execution.
@@ -76,6 +77,8 @@ impl CoreLoop {
             Err(e) => return self.response_error(p.task, e),
         };
 
+        // A sort key over an outer column binds to each outer row's value.
+        let order_reads_outer = sort_keys_read_outer(p.inner_order_by);
         let mut result: Vec<Vec<u8>> = Vec::new();
 
         for outer in &outer_rows {
@@ -98,13 +101,24 @@ impl CoreLoop {
                 }
             }
 
+            let bound_order_by;
+            let order_by = if order_reads_outer {
+                bound_order_by = match bind_outer_sort_keys(p.inner_order_by, outer, p.outer_alias)
+                {
+                    Ok(keys) => keys,
+                    Err(error) => return self.response_error(p.task, ErrorCode::from(error)),
+                };
+                bound_order_by.as_slice()
+            } else {
+                p.inner_order_by
+            };
             let inner_plan = if satisfiable {
                 match encode_inner_filters(&corr_filters) {
                     Ok(filter_bytes) => match build_scan_plan(
                         p.task.request.database_id,
                         p.inner_collection,
                         filter_bytes,
-                        p.inner_order_by,
+                        order_by,
                         p.inner_limit,
                         p.inner_system_time,
                     ) {

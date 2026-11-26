@@ -34,6 +34,7 @@ pub mod text_search;
 pub mod ts_functions;
 pub mod value_ops;
 pub mod window;
+pub mod working_field;
 
 pub use chunk_text::{ChunkError, ChunkStrategy, TextChunk, chunk_text};
 pub use expr::{BinaryOp, CastType, ComputedColumn, EvalError, SqlExpr};
@@ -47,6 +48,6 @@ pub use numeric_sum::ExactSum;
 pub use partition_hash::{partition_hash, partition_hash_seeded};
 pub use scan_filter::ScanFilter;
 pub use window::{
-    FrameBound, WINDOW_FUNCTION_NAMES, WindowError, WindowFrame, WindowFuncSpec,
+    FrameBound, WINDOW_FUNCTION_NAMES, WindowError, WindowFrame, WindowFuncSpec, WindowOrderKey,
     evaluate_window_functions, evaluate_window_functions_value,
 };

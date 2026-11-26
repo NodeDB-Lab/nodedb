@@ -56,7 +56,7 @@ pub(super) fn inner_projection(
             }),
             Projection::Star | Projection::QualifiedStar(_) => Ok(Projection::Star),
             Projection::Computed { mut expr, alias } => {
-                unqualify_inner(&mut expr, &qualifier);
+                unqualify_inner_columns(&mut expr, inner_names);
                 Ok(Projection::Computed { expr, alias })
             }
             // A nested SELECT list never resolves a sequence accessor, so no
@@ -71,56 +71,10 @@ pub(super) fn inner_projection(
         .collect()
 }
 
-/// Rewrite each column of `expr` to the qualifier `qualifier` gives it:
-/// none for the inner relation, its own for an outer relation.
-fn unqualify_inner(expr: &mut SqlExpr, qualifier: &impl Fn(Option<&str>) -> Option<String>) {
-    match expr {
-        SqlExpr::Column { table, .. } => *table = qualifier(table.as_deref()),
-        SqlExpr::Literal(_) | SqlExpr::Wildcard | SqlExpr::Subquery(_) => {}
-        SqlExpr::BinaryOp { left, right, .. } => {
-            unqualify_inner(left, qualifier);
-            unqualify_inner(right, qualifier);
-        }
-        SqlExpr::UnaryOp { expr, .. }
-        | SqlExpr::Cast { expr, .. }
-        | SqlExpr::IsNull { expr, .. } => unqualify_inner(expr, qualifier),
-        SqlExpr::Function { args, .. } | SqlExpr::ArrayLiteral(args) => {
-            args.iter_mut()
-                .for_each(|arg| unqualify_inner(arg, qualifier));
-        }
-        SqlExpr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            if let Some(operand) = operand {
-                unqualify_inner(operand, qualifier);
-            }
-            for (when, then) in when_then.iter_mut() {
-                unqualify_inner(when, qualifier);
-                unqualify_inner(then, qualifier);
-            }
-            if let Some(else_expr) = else_expr {
-                unqualify_inner(else_expr, qualifier);
-            }
-        }
-        SqlExpr::InList { expr, list, .. } => {
-            unqualify_inner(expr, qualifier);
-            list.iter_mut()
-                .for_each(|item| unqualify_inner(item, qualifier));
-        }
-        SqlExpr::Between {
-            expr, low, high, ..
-        } => {
-            unqualify_inner(expr, qualifier);
-            unqualify_inner(low, qualifier);
-            unqualify_inner(high, qualifier);
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            unqualify_inner(expr, qualifier);
-            unqualify_inner(pattern, qualifier);
-        }
-    }
+/// `expr` with each inner column unqualified and each outer column keeping
+/// its qualifier. `inner_names` are the names the inner relation goes by.
+pub(super) fn unqualify_inner_columns(expr: &mut SqlExpr, inner_names: &[&str]) {
+    crate::planner::column_qualifiers::unqualify_columns(expr, inner_names);
 }
 
 /// Whether an evaluated entry of `projection` reads an outer column. An

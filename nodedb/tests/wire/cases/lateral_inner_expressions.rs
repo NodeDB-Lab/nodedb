@@ -5,6 +5,7 @@
 //! A computed inner ORDER BY key sorts each outer row's inner rows by its
 //! value. An evaluated inner SELECT-list entry evaluates per inner row, on
 //! the top-k plan, the loop plan and the shape that would be a hash join.
+//! An inner sort key over an outer column reads the outer row.
 
 use crate::harness::TestServer;
 
@@ -182,4 +183,71 @@ async fn an_evaluated_inner_entry_reads_the_outer_row() {
                FROM lie_orders o WHERE o.cust_id = u.id ORDER BY o.amount DESC LIMIT 1) x \
                WHERE u.id = 'u2'";
     assert_eq!(rows(&srv, sql).await, vec![row(&["22"])]);
+}
+
+/// `lio_users (id, target)` and `lio_orders (k, cust_id, amount, target)`.
+/// Both sides carry a `target` column, so a key that reads the inner field
+/// instead of the outer one picks another row. Insertion order is never the
+/// expected order.
+async fn seed_targets(srv: &TestServer) {
+    exec_all(
+        srv,
+        &[
+            "CREATE COLLECTION lio_users (id TEXT PRIMARY KEY, target INT) \
+             WITH (engine='document_strict')",
+            "CREATE COLLECTION lio_orders (k TEXT PRIMARY KEY, cust_id TEXT, amount INT, \
+             target INT) WITH (engine='document_strict')",
+            "INSERT INTO lio_users (id, target) VALUES ('u1', 12)",
+            "INSERT INTO lio_users (id, target) VALUES ('u2', 92)",
+            "INSERT INTO lio_orders (k, cust_id, amount, target) VALUES ('o1', 'u1', 30, 0)",
+            "INSERT INTO lio_orders (k, cust_id, amount, target) VALUES ('o2', 'u1', 10, 100)",
+            "INSERT INTO lio_orders (k, cust_id, amount, target) VALUES ('o3', 'u1', 15, 50)",
+            "INSERT INTO lio_orders (k, cust_id, amount, target) VALUES ('o5', 'u2', 99, 99)",
+            "INSERT INTO lio_orders (k, cust_id, amount, target) VALUES ('o4', 'u2', 90, 200)",
+        ],
+    )
+    .await;
+}
+
+/// An inner sort key that reads an outer column reads the outer row's value,
+/// never the inner field of the same name. Holds on the top-k and loop plans.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inner_sort_key_reads_the_outer_row() {
+    let srv = TestServer::start().await;
+    seed_targets(&srv).await;
+
+    // Top-k: the order closest to each customer's target.
+    let closest = "SELECT u.id, x.amount FROM lio_users u, LATERAL (SELECT o.amount \
+                   FROM lio_orders o WHERE o.cust_id = u.id \
+                   ORDER BY abs(o.amount - u.target) LIMIT 1) x ORDER BY u.id";
+    assert_eq!(
+        rows(&srv, closest).await,
+        vec![row(&["u1", "10"]), row(&["u2", "90"])]
+    );
+
+    // Top-k: a plain outer column ties every inner row, so the next key decides.
+    let plain = "SELECT u.id, x.amount FROM lio_users u, LATERAL (SELECT o.amount \
+                 FROM lio_orders o WHERE o.cust_id = u.id \
+                 ORDER BY u.target, o.amount LIMIT 1) x ORDER BY u.id";
+    assert_eq!(
+        rows(&srv, plain).await,
+        vec![row(&["u1", "10"]), row(&["u2", "90"])]
+    );
+
+    // Loop: an uncorrelated LATERAL reads every order for each customer.
+    let looped_closest = "SELECT u.id, x.amount FROM lio_users u JOIN LATERAL \
+                          (SELECT o.amount FROM lio_orders o WHERE o.amount > 0 \
+                          ORDER BY abs(o.amount - u.target) LIMIT 1) x ON true ORDER BY u.id";
+    assert_eq!(
+        rows(&srv, looped_closest).await,
+        vec![row(&["u1", "10"]), row(&["u2", "90"])]
+    );
+
+    let looped_plain = "SELECT u.id, x.amount FROM lio_users u JOIN LATERAL \
+                        (SELECT o.amount FROM lio_orders o WHERE o.amount > 0 \
+                        ORDER BY u.target, o.amount DESC LIMIT 1) x ON true ORDER BY u.id";
+    assert_eq!(
+        rows(&srv, looped_plain).await,
+        vec![row(&["u1", "99"]), row(&["u2", "99"])]
+    );
 }

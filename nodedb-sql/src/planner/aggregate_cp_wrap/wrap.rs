@@ -133,6 +133,34 @@ pub fn wrap_aggregate_cp_items(
     }
 }
 
+/// The projection restating the grouped plan `plan`'s output columns in
+/// SELECT-list order, for a tail over its finalized group rows.
+///
+/// A tail that removes duplicate group rows projects this list itself, so
+/// [`wrap_aggregate_cp_items`] does not wrap it a second time. A sequence
+/// accessor in a SELECT that does not produce the statement's output rows is
+/// refused, as that wrap refuses it.
+pub(crate) fn group_row_projection(
+    plan: &SqlPlan,
+    items: &[ast::SelectItem],
+    functions: &FunctionRegistry,
+    scope: &TableScope,
+) -> Result<Vec<crate::types::Projection>> {
+    let input_scope;
+    let scope = if scope.column_naming() == ColumnNaming::OutputRow {
+        input_scope = scope.clone().with_column_naming(ColumnNaming::JoinRow);
+        &input_scope
+    } else {
+        scope
+    };
+    if let Some(name) = items.iter().find_map(item_accessor)
+        && !scope.is_statement_output()
+    {
+        return Err(SqlError::SequencePerRowUnsupported { name });
+    }
+    aggregate_cp_projection(plan, items, functions, scope)
+}
+
 /// The GROUP BY keys of the grouped plan `plan` wraps, when it is one.
 ///
 /// A raw timeseries scan is not grouped. Neither is any other shape: the wrap

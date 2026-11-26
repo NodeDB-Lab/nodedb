@@ -8,10 +8,13 @@ use super::pk_prefilter::apply_vector_pk_prefilter;
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::aggregate_cp_wrap::wrap_aggregate_cp_items;
+use crate::planner::join::distinct_on::{SelectDistinct, select_distinct};
 use crate::planner::select::array_cell_geom::rewrite_cell_read_query;
+use crate::planner::select::grouped_distinct::distinct_over_groups;
 use crate::planner::select::limit::apply_limit;
 use crate::planner::select::order_by::{
-    apply_order_by, resolve_order_positions, try_hybrid_from_projection,
+    apply_order_by, resolve_distinct_on_positions, resolve_order_positions,
+    try_hybrid_from_projection,
 };
 use crate::planner::select::query_tail::QueryTail;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
@@ -35,6 +38,9 @@ pub(super) fn plan_select_query(
         Some(rewrite) => (&rewrite.select, rewrite.order_by.as_ref()),
         None => (select, query.order_by.as_ref()),
     };
+    // `DISTINCT ON (1)` names the first SELECT item, as ORDER BY does.
+    let distinct_positioned = resolve_distinct_on_positions(select)?;
+    let select = &*distinct_positioned;
     // `ORDER BY 2` names the second SELECT item. Each positional key becomes
     // that item before any plan reads the clause.
     let positioned = resolve_order_positions(query_order_by, &select.projection)?;
@@ -69,6 +75,19 @@ pub(super) fn plan_select_query(
     };
     if let Some(order_by) = query_order_by {
         plan = apply_order_by(&plan, order_by, functions, &select.projection, &scope)?;
+    }
+    // DISTINCT over groups reads the sorted group rows, and LIMIT then cuts
+    // the rows it keeps.
+    let grouped = has_aggregation(select, functions);
+    let grouped_distinct = grouped && !matches!(select_distinct(select)?, SelectDistinct::None);
+    if grouped_distinct {
+        plan = distinct_over_groups(
+            plan,
+            select_distinct(select)?,
+            &select.projection,
+            functions,
+            &scope,
+        )?;
     }
     // Fall back to a SELECT-projection scan for hybrid-search and
     // text-search triggers. The `SELECT id, rrf_score(...) AS score
@@ -136,14 +155,12 @@ pub(super) fn plan_select_query(
     // tail now that the search holds its own ORDER BY and LIMIT bound.
     let plan = crate::planner::search_tail::lift_search_computed(plan, functions);
     // ORDER BY and LIMIT sit on the aggregate by now, so the wrap
-    // only restates the output columns around it.
-    wrap_aggregate_cp_items(
-        plan,
-        &select.projection,
-        has_aggregation(select, functions),
-        functions,
-        &scope,
-    )
+    // only restates the output columns around it. A DISTINCT tail over the
+    // groups restates them already.
+    if grouped_distinct {
+        return Ok(plan);
+    }
+    wrap_aggregate_cp_items(plan, &select.projection, grouped, functions, &scope)
 }
 
 #[cfg(test)]

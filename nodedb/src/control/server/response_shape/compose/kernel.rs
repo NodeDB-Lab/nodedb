@@ -247,7 +247,7 @@ pub(super) fn derive_columns(rows: &[ShapedRow], identity: &str) -> Vec<String> 
             seen.insert(identity);
         }
         for key in first.keys() {
-            if key != identity && !is_reserved_bitemporal_column(key) {
+            if key != identity && !is_hidden_row_key(key) {
                 cols.push(key.clone());
                 seen.insert(key.as_str());
             }
@@ -255,12 +255,22 @@ pub(super) fn derive_columns(rows: &[ShapedRow], identity: &str) -> Vec<String> 
     }
     for row in rows.iter().skip(1) {
         for key in row.keys() {
-            if !is_reserved_bitemporal_column(key) && seen.insert(key.as_str()) {
+            if !is_hidden_row_key(key) && seen.insert(key.as_str()) {
                 cols.push(key.clone());
             }
         }
     }
     cols
+}
+
+/// Whether a star leaves out the row key `key`.
+///
+/// The strict `__*_ms` slots stay hidden. So does every working key a plan
+/// adds for its own use, such as the row number `DISTINCT ON` filters on.
+/// Every tail keeps a working key, so rows leave the query with it and the
+/// star drops it here.
+pub(super) fn is_hidden_row_key(key: &str) -> bool {
+    is_reserved_bitemporal_column(key) || nodedb_query::working_field::is_working_field(key)
 }
 
 /// A result set with no columns and no rows.

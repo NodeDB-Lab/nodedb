@@ -9,10 +9,12 @@ use super::comma_lateral::try_plan_comma_lateral;
 use super::derived_from::try_plan_derived_from;
 use super::helpers::{convert_projection, convert_where_to_filters};
 use super::query_tail::QueryTail;
+use super::subquery_wrap::wrap_subquery_joins;
 use super::where_search::{SearchBodyClauses, refuse_dropped_clauses, try_extract_where_search};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::ast_helpers::{single_table_qualifiers, strip_single_table_qualifiers};
+use crate::planner::join::distinct_on::{SelectDistinct, select_distinct};
 use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::temporal::TemporalScope;
 use crate::types::*;
@@ -212,7 +214,7 @@ pub(super) fn plan_select(
                     SearchBodyClauses {
                         has_subqueries: !subquery_joins.is_empty(),
                         aggregates: has_aggregation(select, functions),
-                        distinct: select.distinct.is_some(),
+                        distinct: !matches!(select_distinct(select)?, SelectDistinct::None),
                         windows: !crate::planner::window::extract_window_functions(
                             select, functions, &scope,
                         )?
@@ -312,6 +314,28 @@ pub(super) fn plan_select(
     let window_functions =
         crate::planner::window::extract_window_functions(select, functions, &scope)?;
 
+    // 8b. DISTINCT ON ranks the stored rows before the SELECT list narrows
+    // them, so it plans its own scan.
+    let distinct = select_distinct(select)?;
+    if let SelectDistinct::On(on) = distinct {
+        let (plan, scope) = super::distinct_on_scan::plan_scan_distinct_on(
+            super::distinct_on_scan::ScanDistinctOn {
+                table,
+                filters,
+                projection,
+                items: &select.projection,
+                window_functions,
+                subquery_joins,
+                on,
+                order_by: tail.order_by,
+                scope: &scope,
+                temporal,
+                qualifiers: &valid_qualifiers,
+            },
+        )?;
+        return Ok(PlannedSelect { plan, scope });
+    }
+
     // 9. Build base scan plan.
     let scan_projection = if subquery_joins.is_empty() {
         projection.clone()
@@ -341,7 +365,7 @@ pub(super) fn plan_select(
     };
 
     let rules = crate::engine_rules::resolve_engine_rules(table.info.engine);
-    let mut plan = rules.plan_scan(crate::engine_rules::ScanParams {
+    let plan = rules.plan_scan(crate::engine_rules::ScanParams {
         collection: table.name.clone(),
         alias: table.alias.clone(),
         filters,
@@ -349,7 +373,7 @@ pub(super) fn plan_select(
         sort_keys,
         limit,
         offset,
-        distinct: select.distinct.is_some(),
+        distinct: matches!(distinct, SelectDistinct::All),
         window_functions,
         indexes: table.info.indexes.clone(),
         temporal,
@@ -358,45 +382,7 @@ pub(super) fn plan_select(
     })?;
 
     // 10. Wrap with subquery joins (semi/anti/cross) if any.
-    for sq in subquery_joins {
-        // For cross-joins (scalar subqueries), move column-referencing filters
-        // from the base scan to the join's post-filters. The filter compares
-        // a field from the base scan with a field from the subquery result,
-        // so it can only be evaluated after the join merges both sides.
-        let join_filters = if sq.join_type == JoinType::Cross {
-            if let SqlPlan::Scan {
-                ref mut filters, ..
-            } = plan
-            {
-                // Move filters that reference the scalar result column to the join.
-                let mut moved = Vec::new();
-                filters.retain(|f| {
-                    if has_column_ref_filter(&f.expr) {
-                        moved.push(f.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                moved
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-
-        plan = SqlPlan::Join {
-            left: Box::new(plan),
-            right: Box::new(sq.inner_plan),
-            on: sq.on,
-            join_type: sq.join_type,
-            condition: None,
-            limit: None,
-            projection: Vec::new(),
-            filters: join_filters,
-        };
-    }
+    let mut plan = wrap_subquery_joins(plan, subquery_joins);
 
     if let SqlPlan::Join {
         projection: ref mut join_projection,
@@ -407,32 +393,6 @@ pub(super) fn plan_select(
     }
 
     Ok(PlannedSelect { plan, scope })
-}
-
-/// Check if a filter expression contains a column-vs-column comparison
-/// (from scalar subquery rewriting). These filters must be evaluated
-/// post-join, not pre-join, since one column comes from the subquery result.
-fn has_column_ref_filter(expr: &FilterExpr) -> bool {
-    match expr {
-        FilterExpr::Expr(sql_expr) => has_column_comparison(sql_expr),
-        FilterExpr::And(filters) => filters.iter().any(|f| has_column_ref_filter(&f.expr)),
-        FilterExpr::Or(filters) => filters.iter().any(|f| has_column_ref_filter(&f.expr)),
-        _ => false,
-    }
-}
-
-fn has_column_comparison(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::BinaryOp { left, right, .. } => {
-            let left_is_col = matches!(left.as_ref(), SqlExpr::Column { .. });
-            let right_is_col = matches!(right.as_ref(), SqlExpr::Column { .. });
-            if left_is_col && right_is_col {
-                return true;
-            }
-            has_column_comparison(left) || has_column_comparison(right)
-        }
-        _ => false,
-    }
 }
 
 /// Check if a SELECT has aggregation (GROUP BY or aggregate functions in projection).
