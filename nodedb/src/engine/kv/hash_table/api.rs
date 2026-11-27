@@ -143,6 +143,7 @@ impl KvHashTable {
             && let Some(idx) = Self::probe_find_index_static(old_slots, h, key)
         {
             let old_entry = old_slots[idx].take()?;
+            Self::repair_after_delete_static(old_slots, idx);
             let superseded = Superseded::of(&old_entry, &self.overflow);
             free_value_from(&old_entry.value, &mut self.overflow);
             let stamp = VersionStamp::of(ordinal, superseded.sys_from);
@@ -533,5 +534,67 @@ mod tests {
         }
 
         assert!(t.mem_usage() > base);
+    }
+
+    /// Find `count` distinct keys whose ideal slot in a `cap`-slot table is `slot`.
+    fn colliding_keys(cap: usize, slot: usize, count: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(count);
+        let mut n = 0u64;
+        while out.len() < count {
+            let k = n.to_be_bytes().to_vec();
+            let idx = (super::hash_key(&k) as usize) & (cap - 1);
+            if idx == slot {
+                out.push(k);
+            }
+            n += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn rehash_step_keeps_displaced_neighbors_reachable_without_duplicates() {
+        // Capacity 8, threshold 0.25 (>2 triggers rehash), batch size 1.
+        let mut t = KvHashTable::new(8, 0.25, 1, 64);
+        let keys = colliding_keys(8, 2, 4);
+
+        t.put(&keys[0], b"v0", NO_EXPIRY, Surrogate::new(1), 1);
+        t.put(&keys[1], b"v1", NO_EXPIRY, Surrogate::new(2), 2);
+        // Third colliding key triggers rehash (3/8 = 0.375 > 0.25); inserted in primary.
+        t.put(&keys[2], b"v2", NO_EXPIRY, Surrogate::new(3), 3);
+        assert!(t.is_rehashing());
+
+        // Batch 1 migrates old[2] (`keys[0]`). Without backward-shift repair on
+        // `rehash_source`, `keys[1]` stays stranded at old[3] behind None at old[2].
+        t.put(&keys[3], b"v3", NO_EXPIRY, Surrogate::new(4), 4);
+
+        assert_eq!(t.get(&keys[1], 0), Some(b"v1".as_slice()));
+        let old = t.put(&keys[1], b"v1_new", NO_EXPIRY, Surrogate::new(99), 5);
+        assert_eq!(old, Some(b"v1".to_vec()));
+        assert_eq!(t.len(), 4);
+        assert!(t.delete(&keys[1], 6));
+        assert!(t.get(&keys[1], 0).is_none());
+        assert_eq!(t.len(), 3);
+    }
+
+    #[test]
+    fn put_migrating_from_rehash_source_keeps_displaced_neighbors_reachable() {
+        let mut t = KvHashTable::new(8, 0.25, 1, 64);
+        let keys = colliding_keys(8, 5, 3);
+        let probe_zero = colliding_keys(8, 0, 1);
+
+        // Two colliding keys at ideal slot 5, plus an unrelated key at slot 0 so
+        // the next `rehash_step` touches slot 0 and leaves old[5..=6] untouched.
+        t.put(&keys[0], b"k0", NO_EXPIRY, Surrogate::new(1), 1);
+        t.put(&keys[1], b"k1", NO_EXPIRY, Surrogate::new(2), 2);
+        t.put(&probe_zero[0], b"z0", NO_EXPIRY, Surrogate::new(3), 3);
+        assert!(t.is_rehashing());
+
+        // Update `keys[0]` while it sits in `old_slots[5]`: removing it must
+        // shift `keys[1]` back from `old_slots[6]` to `old_slots[5]`.
+        let prev = t.put(&keys[0], b"k0_new", NO_EXPIRY, Surrogate::new(1), 4);
+        assert_eq!(prev, Some(b"k0".to_vec()));
+        assert_eq!(t.get(&keys[1], 0), Some(b"k1".as_slice()));
+        assert!(t.delete(&keys[1], 5));
+        assert_eq!(t.len(), 2);
     }
 }
