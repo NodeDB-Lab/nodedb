@@ -72,7 +72,8 @@ pub(super) async fn import_csv(
     for (ln, line) in data_lines(content, has_header) {
         let _row = reserve_row(ctx.memory, path, ln, line, Some(delimiter))?;
         let fields = csv_row_fields(line, ln, opts, &headers)?;
-        let sql = fields_to_insert_sql(collection, &fields);
+        let sql = fields_to_insert_sql(collection, &fields)
+            .map_err(|e| wrap_row_error(DdlError::from_sql_error(e, ctx.tenant_id), ln, "CSV"))?;
         plan_and_dispatch(
             ctx.state,
             ctx.identity,
