@@ -217,6 +217,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             column: "id".into(),
         },
         E::UngroupedColumn { column: "x".into() },
+        E::AggregateInClause { clause: "WHERE" },
         E::InvalidColumnReference {
             detail: text(),
             secondary: None,

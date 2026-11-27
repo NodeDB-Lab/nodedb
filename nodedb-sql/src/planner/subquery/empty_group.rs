@@ -17,7 +17,7 @@ use sqlparser::ast::{self, VisitMut, VisitorMut};
 
 use crate::aggregate_walk::{aggregate_call_name, is_aggregate_call};
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::const_fold::ndb_to_sql_value;
+use crate::planner::fold_value::ndb_to_sql_value;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;

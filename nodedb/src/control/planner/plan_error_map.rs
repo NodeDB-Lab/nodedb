@@ -78,6 +78,10 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::VectorElementNotNumeric { .. } => crate::Error::DatatypeMismatch {
             detail: error.to_string(),
         },
+        // A WHERE whose value is no boolean: `42804`, as PostgreSQL gives it.
+        nodedb_sql::SqlError::DatatypeMismatch { detail } => {
+            crate::Error::DatatypeMismatch { detail }
+        }
         nodedb_sql::SqlError::InvalidLimitValue { clause, value } => {
             crate::Error::InvalidLimitValue { clause, value }
         }
@@ -89,6 +93,9 @@ pub(crate) fn map_plan_error(
         }
         nodedb_sql::SqlError::UngroupedColumn { column } => {
             crate::Error::UngroupedColumn { column }
+        }
+        nodedb_sql::SqlError::AggregateInClause { clause } => {
+            crate::Error::AggregateInClause { clause }
         }
         nodedb_sql::SqlError::InvalidColumnReference { detail, secondary } => {
             crate::Error::InvalidColumnReference { detail, secondary }

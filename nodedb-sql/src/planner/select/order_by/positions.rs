@@ -266,13 +266,19 @@ fn column_at(
 }
 
 /// The key a positional reference to `item` reads, when the item has one.
+///
+/// An item that is itself a number keys by its value. Parentheses keep it
+/// apart from a position, so no later clause reads it as one.
 fn item_key(clause: Clause, item: &ast::SelectItem) -> Option<ast::Expr> {
     match (item, clause) {
         (ast::SelectItem::ExprWithAlias { alias, .. }, Clause::OrderBy | Clause::DistinctOn) => {
             Some(ast::Expr::Identifier(alias.clone()))
         }
         (ast::SelectItem::ExprWithAlias { expr, .. }, Clause::GroupBy)
-        | (ast::SelectItem::UnnamedExpr(expr), _) => Some(expr.clone()),
+        | (ast::SelectItem::UnnamedExpr(expr), _) => Some(match constant_key(expr) {
+            Some(_) => ast::Expr::Nested(Box::new(expr.clone())),
+            None => expr.clone(),
+        }),
         (
             ast::SelectItem::ExprWithAliases { .. }
             | ast::SelectItem::Wildcard(_)
@@ -401,6 +407,16 @@ mod tests {
         let select =
             select_keys("SELECT a, b, count(*) FROM t GROUP BY ROLLUP (1, 2)").expect("resolves");
         assert_eq!(group_keys(&select), ["ROLLUP (a, b)"]);
+    }
+
+    /// An item that is a number keys by its value. The key is no position,
+    /// so `GROUP BY 1` over `SELECT 2, count(*)` never reads `count(*)`.
+    #[test]
+    fn a_numeric_item_keys_by_its_value() {
+        let select = select_keys("SELECT 2, count(*) FROM t GROUP BY 1").expect("resolves");
+        assert_eq!(group_keys(&select), ["(2)"]);
+        let keys = order_keys("SELECT a, 1 FROM t ORDER BY 2").expect("resolves");
+        assert_eq!(keys, ["(1)"]);
     }
 
     #[test]

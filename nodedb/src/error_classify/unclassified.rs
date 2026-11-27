@@ -90,6 +90,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::TextColumn { .. }
         | Error::AmbiguousColumn { .. }
         | Error::UngroupedColumn { .. }
+        | Error::AggregateInClause { .. }
         | Error::InvalidColumnReference { .. }
         | Error::InvalidFromReference { .. }
         | Error::UnknownStrictField { .. }

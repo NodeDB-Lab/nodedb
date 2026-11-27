@@ -6,6 +6,7 @@
 //! search patterns (vector, text, hybrid, spatial) directly from the AST
 //! instead of reverse-engineering an optimizer's output.
 
+mod aggregate_placement;
 mod array_cell_geom;
 mod array_from;
 mod constant_select;
@@ -30,6 +31,7 @@ mod subquery_wrap;
 mod text_call;
 mod text_options;
 mod where_search;
+mod where_type;
 
 pub(crate) use cte_catalog::CteCatalog;
 pub(crate) use derived_output::rekey_join_output;

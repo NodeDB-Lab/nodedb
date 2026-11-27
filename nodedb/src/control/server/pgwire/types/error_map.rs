@@ -120,7 +120,7 @@ fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, String) {
             sqlstate::AMBIGUOUS_COLUMN,
             format!("column reference \"{column}\" is ambiguous"),
         ),
-        crate::Error::UngroupedColumn { .. } => {
+        crate::Error::UngroupedColumn { .. } | crate::Error::AggregateInClause { .. } => {
             ("ERROR", sqlstate::GROUPING_ERROR, err.to_string())
         }
         crate::Error::InvalidColumnReference { detail, .. } => {

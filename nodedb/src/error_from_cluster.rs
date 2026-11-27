@@ -219,6 +219,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::TextColumn { .. }
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
+            | Error::AggregateInClause { .. }
             | Error::InvalidColumnReference { .. }
             | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }

@@ -95,6 +95,18 @@ pub enum SqlError {
     )]
     UngroupedColumn { column: String },
 
+    /// An aggregate call sits in a clause that runs before the rows group,
+    /// such as WHERE or GROUP BY. PostgreSQL rejects the same input with
+    /// SQLSTATE `42803` (`grouping_error`).
+    #[error("aggregate functions are not allowed in {clause}")]
+    AggregateInClause { clause: &'static str },
+
+    /// A clause takes a value of a type it cannot use, such as a WHERE whose
+    /// value is no boolean. PostgreSQL rejects the same input with SQLSTATE
+    /// `42804` (`datatype_mismatch`).
+    #[error("{detail}")]
+    DatatypeMismatch { detail: String },
+
     /// A clause names a column or expression it cannot take, such as
     /// `DISTINCT ON` keys that do not match the leftmost ORDER BY keys.
     /// PostgreSQL rejects the same input with SQLSTATE `42P10`

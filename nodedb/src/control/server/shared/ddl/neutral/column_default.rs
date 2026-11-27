@@ -143,9 +143,9 @@ pub(super) fn validate_clause_expr(
 fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
     let sqlstate = match error {
         SqlError::UndefinedFunction { .. } => sqlstate::UNDEFINED_FUNCTION,
-        SqlError::TypeMismatch { .. } | SqlError::VectorElementNotNumeric { .. } => {
-            sqlstate::DATATYPE_MISMATCH
-        }
+        SqlError::TypeMismatch { .. }
+        | SqlError::VectorElementNotNumeric { .. }
+        | SqlError::DatatypeMismatch { .. } => sqlstate::DATATYPE_MISMATCH,
         SqlError::IntegerOutOfRange { .. }
         | SqlError::FloatOutOfRange { .. }
         | SqlError::DecimalOutOfRange { .. }
@@ -162,7 +162,9 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         }
         SqlError::UnknownColumn { .. } => sqlstate::UNDEFINED_COLUMN,
         SqlError::AmbiguousColumn { .. } => sqlstate::AMBIGUOUS_COLUMN,
-        SqlError::UngroupedColumn { .. } => sqlstate::GROUPING_ERROR,
+        SqlError::UngroupedColumn { .. } | SqlError::AggregateInClause { .. } => {
+            sqlstate::GROUPING_ERROR
+        }
         SqlError::InvalidColumnReference { .. } => sqlstate::INVALID_COLUMN_REFERENCE,
         SqlError::InvalidFromReference { .. } => sqlstate::UNDEFINED_TABLE,
         SqlError::TextColumn { fault, .. } => fault.sqlstate(),

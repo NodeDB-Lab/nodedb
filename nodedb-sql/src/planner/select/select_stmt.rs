@@ -43,6 +43,13 @@ pub(super) fn plan_select(
     tail: &QueryTail<'_>,
     statement_output: bool,
 ) -> Result<PlannedSelect> {
+    // WHERE and GROUP BY run before the rows group, so every FROM shape
+    // refuses an aggregate there.
+    super::aggregate_placement::refuse_pre_group_aggregates(select, functions)?;
+    // A constant WHERE is boolean, whatever the FROM shape.
+    let typed = super::where_type::typed_where(select, catalog, functions)?;
+    let select = typed.as_ref();
+
     // 0. Intercept array table-valued functions before catalog resolution
     //    so a name like `ARRAY_SLICE` is not looked up as a collection.
     if let Some(planned) =
@@ -77,7 +84,14 @@ pub(super) fn plan_select(
     // 2. Handle constant queries (no FROM clause): SELECT 1, SELECT 'hello', etc.
     if select.from.is_empty() {
         return super::constant_select::plan_constant_select(
-            select, catalog, functions, temporal, scope,
+            super::constant_select::ConstantSelect {
+                select,
+                catalog,
+                functions,
+                temporal,
+                order_by: tail.order_by,
+            },
+            scope,
         );
     }
 
@@ -399,13 +413,15 @@ pub(crate) fn with_projection(select: &Select, items: Vec<ast::SelectItem>) -> S
     out
 }
 
-/// Check if a SELECT has aggregation (GROUP BY or aggregate functions in projection).
+/// Whether a SELECT groups its rows: GROUP BY, HAVING, or an aggregate call
+/// in its SELECT list. A HAVING with no GROUP BY makes the rows one group,
+/// as in PostgreSQL.
 pub(crate) fn has_aggregation(select: &Select, functions: &FunctionRegistry) -> bool {
     let group_by_non_empty = match &select.group_by {
         ast::GroupByExpr::All(_) => true,
         ast::GroupByExpr::Expressions(exprs, _) => !exprs.is_empty(),
     };
-    if group_by_non_empty {
+    if group_by_non_empty || select.having.is_some() {
         return true;
     }
     for item in &select.projection {
@@ -424,7 +440,7 @@ pub(crate) fn has_aggregation(select: &Select, functions: &FunctionRegistry) -> 
 /// A join and a LATERAL join emit merged rows keyed `qualifier.column`, as
 /// does a tail over one. An aggregate over a join emits group rows keyed by
 /// bare column name.
-fn joined_rows_naming(plan: &SqlPlan) -> ColumnNaming {
+pub(super) fn joined_rows_naming(plan: &SqlPlan) -> ColumnNaming {
     if matches!(plan, SqlPlan::Aggregate { .. }) {
         ColumnNaming::OutputRow
     } else {

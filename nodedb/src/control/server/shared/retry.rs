@@ -165,6 +165,7 @@ impl RetryableSchemaChange for Error {
             | Error::TextColumn { .. }
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
+            | Error::AggregateInClause { .. }
             | Error::InvalidColumnReference { .. }
             | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }

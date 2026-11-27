@@ -193,7 +193,7 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         } => crate::error_from_data_plane::text_column_to_public(collection, column, fault),
         Error::AmbiguousColumn { column } => NodeDbError::ambiguous_column(column.clone()),
         // The public class `code_for_sqlstate` gives `42803`.
-        e @ Error::UngroupedColumn { .. } => {
+        e @ (Error::UngroupedColumn { .. } | Error::AggregateInClause { .. }) => {
             NodeDbError::from_wire(nodedb_types::error::ErrorCode::BAD_REQUEST, e.to_string())
         }
         // The public class `code_for_sqlstate` gives `42P10`.

@@ -331,6 +331,7 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::WrongObjectType { .. }
             | crate::Error::AmbiguousColumn { .. }
             | crate::Error::UngroupedColumn { .. }
+            | crate::Error::AggregateInClause { .. }
             | crate::Error::InvalidColumnReference { .. }
             | crate::Error::InvalidFromReference { .. }
             | crate::Error::LimitExceeded { .. }

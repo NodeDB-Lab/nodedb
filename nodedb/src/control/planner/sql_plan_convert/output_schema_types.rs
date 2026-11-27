@@ -290,8 +290,9 @@ pub fn time_bucket_type(source: Option<DdlColType>) -> DdlColType {
 /// Infers the result type of an aggregate expression.
 ///
 /// - `COUNT(...)` is always Postgres `bigint` (`Int8`).
-/// - `MIN`/`MAX` preserve the input type when the argument is a resolvable
-///   bare column; otherwise `Text`.
+/// - `MIN`/`MAX` keep their argument's inferred type: a bare column's
+///   declared type, or the type of a literal or expression, as in `max(5)`.
+///   An unresolvable argument is `Text`.
 /// - `SUM` is typed from its argument's inferred type, as PostgreSQL types
 ///   it: `Int8` over a `smallint` or `integer`, `Numeric` over a `bigint` or
 ///   a numeric, `Float8` over a float. The run-time SUM of integers is an
@@ -306,7 +307,6 @@ pub fn infer_aggregate_type(
     agg: &AggregateExpr,
     types: &HashMap<String, DdlColType>,
 ) -> DdlColType {
-    let arg_bare_type = || agg.args.first().and_then(|a| bare_column_type(a, types));
     match agg.function.as_str() {
         // A HyperLogLog estimate finalizes to a rounded integer.
         "count" | "approx_count_distinct" => DdlColType::Int8,
@@ -317,7 +317,10 @@ pub fn infer_aggregate_type(
         // The space-saving top-k finalizes to an array of
         // `{item, count, error}` objects.
         "approx_topk" => DdlColType::Json,
-        "min" | "max" => arg_bare_type().unwrap_or(DdlColType::Text),
+        "min" | "max" => agg
+            .args
+            .first()
+            .map_or(DdlColType::Text, |arg| infer_computed_expr_type(arg, types)),
         "sum" => match agg
             .args
             .first()
@@ -646,10 +649,15 @@ mod tests {
             infer_aggregate_type(&agg("max", Some(column("amount"))), &t),
             DdlColType::Float8
         );
-        // Non-column / unresolvable argument stays Text.
+        // An unresolvable argument stays Text.
         assert_eq!(
             infer_aggregate_type(&agg("min", Some(SqlExpr::Wildcard)), &t),
             DdlColType::Text
+        );
+        // A literal argument keeps its own type: `max(5)` is an integer.
+        assert_eq!(
+            infer_aggregate_type(&agg("max", Some(SqlExpr::Literal(SqlValue::Int(5)))), &t),
+            DdlColType::Int4
         );
     }
 

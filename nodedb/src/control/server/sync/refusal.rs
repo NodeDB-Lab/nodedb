@@ -137,6 +137,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::TextColumn { .. }
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
+        | crate::Error::AggregateInClause { .. }
         | crate::Error::InvalidColumnReference { .. }
         | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
@@ -313,6 +314,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::TextColumn { .. }
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
+        | crate::Error::AggregateInClause { .. }
         | crate::Error::InvalidColumnReference { .. }
         | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }

@@ -370,6 +370,13 @@ pub enum Error {
     )]
     UngroupedColumn { column: String },
 
+    /// An aggregate call sat in a clause that runs before the rows group,
+    /// such as WHERE or GROUP BY. Propagated from
+    /// `SqlError::AggregateInClause`. The pgwire layer renders it as
+    /// SQLSTATE `42803` (grouping_error).
+    #[error("aggregate functions are not allowed in {clause}")]
+    AggregateInClause { clause: &'static str },
+
     /// A clause named a column or expression it cannot take, such as
     /// `DISTINCT ON` keys that do not match the leftmost ORDER BY keys.
     /// Propagated from `SqlError::InvalidColumnReference`. The pgwire layer

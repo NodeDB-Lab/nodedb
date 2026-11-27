@@ -38,7 +38,10 @@ pub fn wrap_aggregate_cp_items(
     functions: &FunctionRegistry,
     scope: &TableScope,
 ) -> Result<SqlPlan> {
-    if !grouped || !scope.is_row_scope() {
+    // A FROM-less SELECT has no row scope. Its grouped plan reads one
+    // constant row, so it takes the wrap a relation's grouped plan takes.
+    // Any other plan without a row scope returns as planned.
+    if !grouped || (!scope.is_row_scope() && grouped_keys(&plan).is_none()) {
         return Ok(plan);
     }
     // ORDER BY over a join aggregate names the group rows' bare fields. The

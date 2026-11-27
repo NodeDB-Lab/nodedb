@@ -120,6 +120,7 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::TextColumn { .. }
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
+        | crate::Error::AggregateInClause { .. }
         | crate::Error::InvalidColumnReference { .. }
         | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }

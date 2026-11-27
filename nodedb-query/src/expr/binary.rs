@@ -159,11 +159,9 @@ fn sql_or(left: &Value, right: &Value) -> Value {
     }
 }
 
-pub(crate) fn eval_binary_op(
-    left: &Value,
-    op: BinaryOp,
-    right: &Value,
-) -> Result<Value, EvalError> {
+/// `left op right` as the row-scope evaluator computes it. The plan-time
+/// constant folder calls it too, so both give one answer.
+pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value, EvalError> {
     match op {
         // Arithmetic: a Decimal operand keeps exact numeric arithmetic, and a
         // Float operand makes it float8, as PostgreSQL casts numeric to
