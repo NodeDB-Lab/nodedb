@@ -41,9 +41,8 @@ pub fn value_to_msgpack(value: &crate::Value) -> zerompk::Result<Vec<u8>> {
 /// Serialize `fields` as one standard msgpack map whose keys keep the given
 /// order.
 ///
-/// A `Value::Object` writes its keys in hash order, which differs between
-/// two maps of the same keys. A row whose bytes must be reproducible, or
-/// whose columns must read in a fixed order, is written through this.
+/// A `Value::Object` writes its keys in byte order. A row whose columns
+/// must read in another fixed order is written through this.
 pub fn ordered_map_to_msgpack(fields: &[(&str, &crate::Value)]) -> zerompk::Result<Vec<u8>> {
     zerompk::to_msgpack_vec(&OrderedMapRef(fields))
 }
@@ -122,7 +121,7 @@ fn write_typed_value<W: Write>(writer: &mut W, value: &crate::Value) -> zerompk:
         }
         crate::Value::Object(map) => {
             writer.write_map_len(map.len())?;
-            for (key, item) in map {
+            for (key, item) in sorted_fields(map) {
                 writer.write_string(key)?;
                 write_typed_value(writer, item)?;
             }
@@ -130,6 +129,16 @@ fn write_typed_value<W: Write>(writer: &mut W, value: &crate::Value) -> zerompk:
         }
         other => write_native_value(writer, other),
     }
+}
+
+/// The fields of `map` in key byte order, so two equal objects encode to
+/// the same bytes at any depth.
+fn sorted_fields(
+    map: &std::collections::HashMap<String, crate::Value>,
+) -> Vec<(&String, &crate::Value)> {
+    let mut fields: Vec<_> = map.iter().collect();
+    fields.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    fields
 }
 
 /// Borrowed key/value pairs written as one plain msgpack map, in order.
@@ -175,7 +184,7 @@ pub(crate) fn write_native_value<W: Write>(
         }
         crate::Value::Object(map) => {
             writer.write_map_len(map.len())?;
-            for (k, v) in map {
+            for (k, v) in sorted_fields(map) {
                 writer.write_string(k)?;
                 write_native_value(writer, v)?;
             }
@@ -287,6 +296,34 @@ mod tests {
             crate::json_msgpack::msgpack_to_json_string(&bytes).expect("json text"),
             r#"["550e8400-e29b-41d4-a716-446655440000","12.50",1]"#
         );
+    }
+
+    #[test]
+    fn nested_object_keys_encode_in_byte_order() {
+        let keys = ["d", "b", "e", "a", "c", "f", "h", "g"];
+        let inner = |order: &[&str]| {
+            crate::Value::Object(
+                order
+                    .iter()
+                    .map(|k| (k.to_string(), crate::Value::Integer(1)))
+                    .collect(),
+            )
+        };
+        let mut reversed = keys;
+        reversed.reverse();
+        let one = crate::Value::Object([("m".to_string(), inner(&keys))].into());
+        let two = crate::Value::Object([("m".to_string(), inner(&reversed))].into());
+        assert_eq!(
+            value_to_msgpack(&one).expect("encode"),
+            value_to_msgpack(&two).expect("encode")
+        );
+        assert_eq!(
+            value_to_typed_msgpack(&one).expect("encode"),
+            value_to_typed_msgpack(&two).expect("encode")
+        );
+        let bytes = value_to_msgpack(&inner(&keys)).expect("encode");
+        // fixmap of 8, then fixstr "a" first.
+        assert_eq!(&bytes[..3], &[0x88, 0xa1, b'a']);
     }
 
     #[test]
