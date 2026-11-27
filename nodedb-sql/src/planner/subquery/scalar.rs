@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Scalar subqueries: `col > (SELECT <expression> FROM tbl ...)`.
+//!
+//! An uncorrelated scalar joins as a scalar cross join. A correlated one
+//! plans in [`super::scalar_correlated`].
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -9,6 +12,7 @@ use sqlparser::ast::{self, Expr, SetExpr};
 
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
+use crate::resolver::columns::TableScope;
 use crate::types::*;
 
 use super::extract::SubqueryJoin;
@@ -39,10 +43,12 @@ pub(super) struct ScalarSubqueryResult {
 /// cardinality error (SQLSTATE `21000`).
 ///
 /// `index` is the subquery's position among the scalar subqueries of one
-/// WHERE clause.
+/// WHERE clause. `outer` is the enclosing query's scope. A subquery that
+/// reads it plans as a scalar left join keyed on its correlation columns.
 pub(super) fn try_plan_scalar_subquery(
     subquery: &ast::Query,
     index: usize,
+    outer: &TableScope,
     catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
     temporal: crate::TemporalScope,
@@ -51,9 +57,21 @@ pub(super) fn try_plan_scalar_subquery(
     let Some(aliased) = alias_scalar_item(subquery, &value_key) else {
         return Ok(None);
     };
+    let qualifier = scalar_value_qualifier(index, subquery);
+    if let Some(correlated) =
+        super::scalar_correlated::try_plan_correlated(super::scalar_correlated::CorrelatedScalar {
+            subquery,
+            qualifier: &qualifier,
+            outer,
+            catalog,
+            functions,
+            temporal,
+        })?
+    {
+        return Ok(Some(correlated));
+    }
     let inner_plan = crate::planner::select::plan_query(&aliased, catalog, functions, temporal)?;
 
-    let qualifier = scalar_value_qualifier(index, subquery);
     let replacement = Expr::CompoundIdentifier(vec![
         ast::Ident::with_quote('"', qualifier.as_str()),
         ast::Ident::with_quote('"', value_key.as_str()),
@@ -131,7 +149,7 @@ pub(super) fn scalar_value_qualifier(index: usize, subquery: &ast::Query) -> Str
 /// `body` as a derived join side named `qualifier`: a one-definition CTE
 /// whose outer query reads the definition under that alias. The join keys
 /// the body's columns `<qualifier>.<column>`.
-fn qualified_side(qualifier: &str, body: SqlPlan) -> SqlPlan {
+pub(super) fn qualified_side(qualifier: &str, body: SqlPlan) -> SqlPlan {
     SqlPlan::Cte(CtePlan {
         definitions: vec![(
             qualifier.to_string(),

@@ -11,6 +11,11 @@
 //!   - `WHERE EXISTS (SELECT ... )` → semi-join
 //!   - `WHERE NOT EXISTS (SELECT ... )` → anti-join
 //!   - `WHERE col > (SELECT AGG(...) FROM tbl ...)` → scalar subquery (materialized)
+//!   - `WHERE (SELECT ...) > col` → the same, with the subquery on the left
+//!
+//! A subquery that reads the outer query joins on its correlation keys: a
+//! scalar as a scalar left join, `IN` as a semi join and `NOT IN` as a
+//! correlated null-aware anti join.
 
 use sqlparser::ast::{self, Expr};
 
@@ -48,7 +53,8 @@ pub struct SubqueryJoin {
     pub outer_fields: Vec<String>,
     /// The planned inner SELECT.
     pub inner_plan: SqlPlan,
-    /// Semi (IN / EXISTS) or Anti (NOT IN / NOT EXISTS).
+    /// Semi (IN / EXISTS), Anti (NOT EXISTS), a null-aware anti join
+    /// (NOT IN), or a scalar join.
     pub join_type: JoinType,
 }
 
@@ -135,6 +141,12 @@ fn extract_recursive(
             subquery,
             negated,
         } => {
+            // An IN over an ungrouped aggregate compares with its one value.
+            if let Some(comparison) =
+                super::in_list::scalar_comparison(outer_expr, subquery, *negated, functions)
+            {
+                return extract_recursive(&comparison, out, outer, catalog, functions, temporal);
+            }
             if let Some(join) = super::in_list::try_plan_in_subquery(
                 outer_expr, subquery, *negated, outer, catalog, functions, temporal,
             )? {
@@ -146,26 +158,17 @@ fn extract_recursive(
             }
         }
 
-        // Scalar subquery comparison: `col > (SELECT AGG(...) FROM ...)`
+        // Scalar subquery comparison: `col > (SELECT AGG(...) FROM ...)`, with
+        // the subquery on either side. Each subquery operand reads as its
+        // value in the comparison.
         Expr::BinaryOp { left, op, right } if is_comparison_op(op) => {
-            if let Expr::Subquery(subquery) = right.as_ref() {
-                let index = out.scalar_values.len();
-                if let Some(scalar) = super::scalar::try_plan_scalar_subquery(
-                    subquery, index, catalog, functions, temporal,
-                )? {
-                    out.joins.push(scalar.join);
-                    out.scalar_values.push(scalar.qualifier);
-                    Ok(Some(Expr::BinaryOp {
-                        left: left.clone(),
-                        op: op.clone(),
-                        right: Box::new(scalar.replacement_expr),
-                    }))
-                } else {
-                    Ok(Some(expr.clone()))
-                }
-            } else {
-                Ok(Some(expr.clone()))
-            }
+            let left = scalar_operand(left, out, outer, catalog, functions, temporal)?;
+            let right = scalar_operand(right, out, outer, catalog, functions, temporal)?;
+            Ok(Some(Expr::BinaryOp {
+                left: Box::new(left),
+                op: op.clone(),
+                right: Box::new(right),
+            }))
         }
 
         // EXISTS (SELECT ...): rewrite as semi-join.
@@ -186,6 +189,33 @@ fn extract_recursive(
 
         // Not a subquery pattern — return as-is.
         _ => Ok(Some(expr.clone())),
+    }
+}
+
+/// `operand` of a comparison, with a scalar subquery replaced by the
+/// reference to its value. The subquery joins through `out`. Any other
+/// operand, and a subquery no scalar plan takes, is returned as written.
+fn scalar_operand(
+    operand: &Expr,
+    out: &mut Extracted,
+    outer: &TableScope,
+    catalog: &dyn SqlCatalog,
+    functions: &FunctionRegistry,
+    temporal: crate::TemporalScope,
+) -> Result<Expr> {
+    let Expr::Subquery(subquery) = operand else {
+        return Ok(operand.clone());
+    };
+    let index = out.scalar_values.len();
+    match super::scalar::try_plan_scalar_subquery(
+        subquery, index, outer, catalog, functions, temporal,
+    )? {
+        Some(scalar) => {
+            out.joins.push(scalar.join);
+            out.scalar_values.push(scalar.qualifier);
+            Ok(scalar.replacement_expr)
+        }
+        None => Ok(operand.clone()),
     }
 }
 

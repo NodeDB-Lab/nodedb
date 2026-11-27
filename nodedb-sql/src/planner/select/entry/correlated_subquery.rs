@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Correlated scalar, IN and NOT IN subqueries in WHERE.
+//!
+//! Each plans its inner query once, decorrelated, and joins it on the
+//! correlation keys: a scalar as a scalar left join, IN as a semi join, and
+//! NOT IN as a correlated null-aware anti join with the value key last.
+
+use super::fixtures::{plan_select_sql, try_plan_select_sql};
+use crate::error::SqlError;
+use crate::types::*;
+
+const CORR_0: &str = "\0\0corr_0";
+const IN_VALUE: &str = "\0\0in_value";
+
+/// The join at the root of `plan`, with its type, keys and filters.
+fn root_join(plan: &SqlPlan) -> (JoinType, &[(String, String)], &[Filter], &SqlPlan) {
+    match plan {
+        SqlPlan::Join {
+            join_type,
+            on,
+            filters,
+            right,
+            ..
+        } => (
+            *join_type,
+            on.as_slice(),
+            filters.as_slice(),
+            right.as_ref(),
+        ),
+        other => panic!("expected a join, got {other:?}"),
+    }
+}
+
+fn pair(outer: &str, inner: &str) -> (String, String) {
+    (outer.to_string(), inner.to_string())
+}
+
+/// A correlated aggregate scalar is a scalar left join keyed on the outer
+/// column and the correlation key. The join holds the comparison.
+#[test]
+fn a_correlated_scalar_plans_a_scalar_left_join() {
+    let plan = plan_select_sql(
+        "SELECT u.id FROM users u \
+         WHERE 20 < (SELECT max(o.amount) FROM orders o WHERE o.cust_id = u.id)",
+    );
+    let (join_type, on, filters, right) = root_join(&plan);
+    assert_eq!(join_type, JoinType::ScalarLeft);
+    assert_eq!(join_type.as_str(), "scalar_left");
+    assert_eq!(on, [pair("id", CORR_0)]);
+    assert_eq!(filters.len(), 1, "{plan:?}");
+    // The inner side groups by the correlation column.
+    let rendered = format!("{right:?}");
+    assert!(rendered.contains("Aggregate"), "{rendered}");
+    assert!(rendered.contains("corr_0"), "{rendered}");
+}
+
+/// The subquery on the left of the comparison plans as it does on the
+/// right, correlated or not.
+#[test]
+fn a_scalar_on_the_left_plans_like_one_on_the_right() {
+    let plan = plan_select_sql(
+        "SELECT u.id FROM users u \
+         WHERE (SELECT max(o.amount) FROM orders o WHERE o.cust_id = u.id) > 20",
+    );
+    let (join_type, _, filters, _) = root_join(&plan);
+    assert_eq!(join_type, JoinType::ScalarLeft);
+    assert_eq!(filters.len(), 1);
+
+    let plan = plan_select_sql(
+        "SELECT user_id FROM orders WHERE (SELECT avg(amount) FROM orders) < amount",
+    );
+    let (join_type, on, filters, _) = root_join(&plan);
+    assert_eq!(join_type, JoinType::ScalarCross);
+    assert!(on.is_empty());
+    assert_eq!(filters.len(), 1, "{plan:?}");
+}
+
+/// A literal compared with an uncorrelated scalar runs on the joined rows,
+/// not on the scan, which lacks the scalar's value.
+#[test]
+fn a_literal_comparison_with_a_scalar_runs_on_the_joined_rows() {
+    let plan =
+        plan_select_sql("SELECT user_id FROM orders WHERE 20 < (SELECT avg(amount) FROM orders)");
+    let SqlPlan::Join { left, filters, .. } = &plan else {
+        panic!("expected a join, got {plan:?}");
+    };
+    assert_eq!(filters.len(), 1, "{plan:?}");
+    let SqlPlan::Scan {
+        filters: scan_filters,
+        ..
+    } = left.as_ref()
+    else {
+        panic!("expected a scan on the join left");
+    };
+    assert!(scan_filters.is_empty(), "{scan_filters:?}");
+}
+
+/// A count compares through its empty-input value: an outer row with no
+/// inner rows reads 0, so the comparison reads the presence marker.
+#[test]
+fn a_count_scalar_reads_zero_for_an_absent_group() {
+    let plan = plan_select_sql(
+        "SELECT u.id FROM users u \
+         WHERE 0 = (SELECT count(*) FROM tags t WHERE t.user_id = u.id)",
+    );
+    let (join_type, on, filters, _) = root_join(&plan);
+    assert_eq!(join_type, JoinType::ScalarLeft);
+    assert_eq!(on, [pair("id", CORR_0)]);
+    let rendered = format!("{filters:?}");
+    assert!(rendered.contains("scalar_present"), "{rendered}");
+    assert!(rendered.contains("Case"), "{rendered}");
+
+    // `max` over no rows is NULL, so no presence marker is read.
+    let plan = plan_select_sql(
+        "SELECT u.id FROM users u \
+         WHERE 0 = (SELECT max(t.n) FROM tags t WHERE t.user_id = u.id)",
+    );
+    let (_, _, filters, _) = root_join(&plan);
+    assert!(!format!("{filters:?}").contains("scalar_present"));
+}
+
+/// An IN over an ungrouped aggregate compares with its one value.
+#[test]
+fn an_in_over_an_aggregate_plans_a_scalar_comparison() {
+    for sql in [
+        "SELECT k FROM orders o WHERE o.amount IN \
+         (SELECT max(o2.amount) FROM orders o2 WHERE o2.cust_id = o.cust_id)",
+        "SELECT k FROM orders o WHERE o.amount NOT IN \
+         (SELECT max(o2.amount) FROM orders o2 WHERE o2.cust_id = o.cust_id)",
+    ] {
+        let plan = plan_select_sql(sql);
+        let (join_type, on, filters, _) = root_join(&plan);
+        assert_eq!(join_type, JoinType::ScalarLeft, "{sql}");
+        assert_eq!(on, [pair("cust_id", CORR_0)], "{sql}");
+        assert_eq!(filters.len(), 1, "{sql}");
+    }
+}
+
+/// A correlated IN is a semi join and a correlated NOT IN a correlated
+/// null-aware anti join, each keyed on the correlation then the value.
+#[test]
+fn a_correlated_in_joins_on_the_correlation_then_the_value() {
+    let plan = plan_select_sql(
+        "SELECT k FROM orders o WHERE o.amount IN \
+         (SELECT o2.amount + 15 AS v FROM orders o2 WHERE o2.cust_id = o.cust_id)",
+    );
+    let (join_type, on, _, _) = root_join(&plan);
+    assert_eq!(join_type, JoinType::Semi);
+    assert_eq!(on, [pair("cust_id", CORR_0), pair("amount", IN_VALUE)]);
+
+    let plan = plan_select_sql(
+        "SELECT u.id FROM users u WHERE u.name NOT IN \
+         (SELECT t.tag FROM tags t WHERE t.user_id = u.id)",
+    );
+    let (join_type, on, _, _) = root_join(&plan);
+    assert_eq!(join_type, JoinType::AntiNullAwareCorrelated);
+    assert_eq!(join_type.as_str(), "anti_null_aware_correlated");
+    assert_eq!(on, [pair("id", CORR_0), pair("name", IN_VALUE)]);
+}
+
+/// An alias hides the inner table's name, so `orders.cust_id` correlates
+/// with the outer `orders`.
+#[test]
+fn a_hidden_table_name_correlates_with_the_outer_query() {
+    let plan = plan_select_sql(
+        "SELECT k FROM orders WHERE amount < \
+         (SELECT avg(amount) FROM orders o2 WHERE o2.cust_id = orders.cust_id)",
+    );
+    let (join_type, on, _, _) = root_join(&plan);
+    assert_eq!(join_type, JoinType::ScalarLeft);
+    assert_eq!(on, [pair("cust_id", CORR_0)]);
+}
+
+/// `ORDER BY ... LIMIT 1` keeps each key's first row.
+#[test]
+fn a_first_row_scalar_keeps_one_row_per_key() {
+    let plan = plan_select_sql(
+        "SELECT u.id FROM users u WHERE 25 < \
+         (SELECT o.amount FROM orders o WHERE o.cust_id = u.id ORDER BY o.amount DESC LIMIT 1)",
+    );
+    let (join_type, on, _, right) = root_join(&plan);
+    assert_eq!(join_type, JoinType::ScalarLeft);
+    assert_eq!(on, [pair("id", CORR_0)]);
+    assert!(format!("{right:?}").contains("row_number"), "{right:?}");
+}
+
+fn refusal(sql: &str) -> String {
+    match try_plan_select_sql(sql) {
+        Err(SqlError::FeatureNotSupported { detail }) => detail,
+        other => panic!("{sql}: expected 0A000, got {other:?}"),
+    }
+}
+
+/// A row bound other than LIMIT 1 over rows, and a correlated inequality,
+/// are typed refusals.
+#[test]
+fn unsupported_correlated_shapes_are_refused() {
+    let limit = refusal(
+        "SELECT u.id FROM users u WHERE 5 < \
+         (SELECT o.amount FROM orders o WHERE o.cust_id = u.id LIMIT 2)",
+    );
+    assert!(limit.contains("LIMIT"), "{limit}");
+    let inequality = refusal(
+        "SELECT u.id FROM users u WHERE 5 < \
+         (SELECT max(o.amount) FROM orders o WHERE o.cust_id > u.id)",
+    );
+    assert!(
+        inequality.contains("inside a scalar subquery"),
+        "{inequality}"
+    );
+    let in_limit = refusal(
+        "SELECT u.id FROM users u WHERE u.name IN \
+         (SELECT t.tag FROM tags t WHERE t.user_id = u.id LIMIT 1)",
+    );
+    assert!(in_limit.contains("inside IN"), "{in_limit}");
+}
+
+/// A scalar subquery in the SELECT list never makes the outer query an
+/// aggregate.
+#[test]
+fn a_select_list_scalar_does_not_aggregate_the_outer_query() {
+    match try_plan_select_sql("SELECT (SELECT count(*) FROM orders) AS n FROM users") {
+        Ok(plan) => assert!(!matches!(plan, SqlPlan::Aggregate { .. }), "{plan:?}"),
+        Err(error) => assert!(
+            !matches!(error, SqlError::UngroupedColumn { .. }),
+            "{error:?}"
+        ),
+    }
+}
+
+/// A WHERE conjunct that reads no scalar value stays on the outer scan,
+/// below the scalar left join, so the join's per-row cardinality check sees
+/// only the rows it keeps. The conjunct that reads the value moves to the
+/// join.
+#[test]
+fn an_outer_only_conjunct_stays_below_the_scalar_join() {
+    let plan = plan_select_sql(
+        "SELECT u.id FROM users u WHERE u.id = 'u3' AND 5 < \
+         (SELECT o.amount FROM orders o WHERE o.cust_id = u.id)",
+    );
+    let SqlPlan::Join {
+        left,
+        join_type,
+        filters,
+        ..
+    } = &plan
+    else {
+        panic!("expected a join, got {plan:?}");
+    };
+    assert_eq!(*join_type, JoinType::ScalarLeft);
+    assert_eq!(filters.len(), 1, "{plan:?}");
+    assert!(
+        format!("{filters:?}").contains("scalar_value"),
+        "{filters:?}"
+    );
+    let SqlPlan::Scan {
+        filters: scan_filters,
+        ..
+    } = left.as_ref()
+    else {
+        panic!("expected a scan on the join left, got {left:?}");
+    };
+    assert_eq!(scan_filters.len(), 1, "{scan_filters:?}");
+    assert!(!format!("{scan_filters:?}").contains("scalar_value"));
+}
+
+/// Over joined FROM rows, the outer-only conjunct filters the join chain
+/// below the scalar left join.
+#[test]
+fn an_outer_only_conjunct_filters_the_join_chain_below_the_scalar_join() {
+    let plan = plan_select_sql(
+        "SELECT u.id FROM users u JOIN tags t ON t.user_id = u.id \
+         WHERE u.id = 'u3' AND 5 < (SELECT o.amount FROM orders o WHERE o.cust_id = u.id)",
+    );
+    let SqlPlan::Join {
+        left,
+        join_type,
+        filters,
+        ..
+    } = &plan
+    else {
+        panic!("expected a join, got {plan:?}");
+    };
+    assert_eq!(*join_type, JoinType::ScalarLeft);
+    assert!(
+        format!("{filters:?}").contains("scalar_value"),
+        "{filters:?}"
+    );
+    let SqlPlan::Join {
+        filters: chain_filters,
+        ..
+    } = left.as_ref()
+    else {
+        panic!("expected the join chain on the left, got {left:?}");
+    };
+    assert_eq!(chain_filters.len(), 1, "{chain_filters:?}");
+    assert!(!format!("{chain_filters:?}").contains("scalar_value"));
+}

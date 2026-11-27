@@ -457,7 +457,7 @@ fn sql_to_ndb_value(v: SqlValue) -> Value {
     }
 }
 
-fn ndb_to_sql_value(v: Value) -> SqlValue {
+pub(crate) fn ndb_to_sql_value(v: Value) -> SqlValue {
     match v {
         Value::Null => SqlValue::Null,
         Value::Bool(b) => SqlValue::Bool(b),

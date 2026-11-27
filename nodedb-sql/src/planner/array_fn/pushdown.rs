@@ -60,7 +60,12 @@ fn relation_scan_filters<'a>(plan: &'a SqlPlan, relation: &str) -> Option<&'a [F
     } = plan
         && matches!(
             join_type,
-            JoinType::Semi | JoinType::Anti | JoinType::AntiNullAware | JoinType::ScalarCross
+            JoinType::Semi
+                | JoinType::Anti
+                | JoinType::AntiNullAware
+                | JoinType::AntiNullAwareCorrelated
+                | JoinType::ScalarCross
+                | JoinType::ScalarLeft
         )
     {
         return relation_scan_filters(left, relation);

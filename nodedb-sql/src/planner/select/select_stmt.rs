@@ -155,8 +155,9 @@ pub(super) fn plan_select(
     // For a single table the column qualifier (`t.` or its alias) is always
     // redundant, so strip it from the projection, WHERE, and GROUP BY here —
     // before it can become a literal `"t.col"` field-lookup string that
-    // silently matches zero rows / projects an empty value. A qualifier that
-    // matches neither the table name nor its alias becomes a typed error. This
+    // silently matches zero rows / projects an empty value. The table answers
+    // to its alias when it has one, else to its name, since an alias hides
+    // the name. Any other qualifier becomes a typed error. This
     // is scoped to the single-table branch only: the JOIN path (handled above
     // by `try_plan_join`) deliberately keeps qualifiers for merged-document
     // evaluation and is never reached here.

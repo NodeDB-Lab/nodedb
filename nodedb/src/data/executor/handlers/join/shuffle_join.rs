@@ -91,10 +91,10 @@ impl CoreLoop {
         // the local path). The caller routes only equi-joins through this entry;
         // a keyless `on` is a routing bug, so surface it loudly rather than
         // hash-partitioning a cartesian product (which would be wrong).
-        // `NOT IN` needs whole-build-side facts no partition holds, so the
-        // planner never shuffles it: reaching here is a routing bug too.
-        if super::hash::is_cross_product(join.join_type)
-            || join.join_type == super::hash::NULL_AWARE_ANTI
+        // `NOT IN`, a correlated `NOT IN` and a scalar left join need
+        // whole-build-side facts no partition holds, so the planner never
+        // shuffles them: reaching here is a routing bug too.
+        if super::hash::reads_whole_build_side(join.join_type)
             || build_keys.is_empty()
             || probe_keys.is_empty()
         {

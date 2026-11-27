@@ -174,7 +174,13 @@ impl CoreLoop {
         // build an index. Declared deferral — fall through to the unchanged
         // in-memory path (which handles cross). (Streaming the cross-join probe is
         // a separate unit.)
+        //
+        // A scalar left join and a correlated `NOT IN` read facts of the
+        // whole build side, which no grace partition holds. They take the
+        // in-memory path, which probes them.
         if super::hash::is_cross_product(join.join_type)
+            || join.join_type == nodedb_physical::physical_plan::SCALAR_LEFT_JOIN
+            || join.join_type == nodedb_physical::physical_plan::ANTI_NULL_AWARE_CORRELATED_JOIN
             || build_keys.is_empty()
             || probe_keys.is_empty()
         {

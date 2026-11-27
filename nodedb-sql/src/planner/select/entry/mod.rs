@@ -3,6 +3,8 @@
 //! SELECT query routing and search lowering.
 
 #[cfg(test)]
+mod correlated_subquery;
+#[cfg(test)]
 mod derived_join;
 #[cfg(test)]
 mod distinct_on;

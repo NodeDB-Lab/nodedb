@@ -41,6 +41,7 @@ pub fn contains_aggregate(expr: &Expr, functions: &FunctionRegistry) -> bool {
     let mut detector = AggregateDetector {
         functions,
         found: false,
+        query_depth: 0,
     };
     let _ = expr.visit(&mut detector);
     detector.found
@@ -81,6 +82,7 @@ pub fn extract_aggregates(
         alias,
         scope,
         inside_aggregate: 0,
+        query_depth: 0,
         out: Vec::new(),
         error: None,
     };
@@ -96,13 +98,28 @@ pub fn extract_aggregates(
 struct AggregateDetector<'a> {
     functions: &'a FunctionRegistry,
     found: bool,
+    /// How many nested queries enclose the visited node. An aggregate
+    /// inside a subquery belongs to that subquery, so it counts only at
+    /// depth 0.
+    query_depth: u32,
 }
 
 impl Visitor for AggregateDetector<'_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth = self.query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if let Expr::Function(f) = expr
+        if self.query_depth == 0
+            && let Expr::Function(f) = expr
             && self.functions.is_aggregate(&function_name(f))
             // A function with an OVER clause is a window function, not an
             // aggregate. Window functions are handled by the window planner
@@ -126,6 +143,10 @@ struct AggregateExtractor<'a> {
     /// subtree of an already-extracted aggregate. A second aggregate
     /// found in that subtree is an illegal nested aggregate.
     inside_aggregate: u32,
+    /// How many nested queries enclose the visited node. An aggregate
+    /// inside a subquery belongs to that subquery, so it is extracted only
+    /// at depth 0.
+    query_depth: u32,
     out: Vec<AggregateExpr>,
     /// Deferred error — `Visitor::Break` is `()` so we can't carry the
     /// error through the control flow directly without boxing. Storing
@@ -137,11 +158,22 @@ struct AggregateExtractor<'a> {
 impl Visitor for AggregateExtractor<'_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth = self.query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         if self.error.is_some() {
             return ControlFlow::Break(());
         }
-        if let Expr::Function(f) = expr
+        if self.query_depth == 0
+            && let Expr::Function(f) = expr
             && self.functions.is_aggregate(&function_name(f))
             // Skip window function calls — those with OVER are handled by the
             // window planner, not the aggregate planner.
@@ -201,7 +233,8 @@ impl Visitor for AggregateExtractor<'_> {
     }
 
     fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if let Expr::Function(f) = expr
+        if self.query_depth == 0
+            && let Expr::Function(f) = expr
             && self.functions.is_aggregate(&function_name(f))
             && f.over.is_none()
             && self.inside_aggregate > 0
@@ -213,6 +246,17 @@ impl Visitor for AggregateExtractor<'_> {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
+
+/// Whether `f` is an aggregate call: a registered aggregate with no OVER
+/// clause. A call with OVER is a window function.
+pub fn is_aggregate_call(f: &ast::Function, functions: &FunctionRegistry) -> bool {
+    functions.is_aggregate(&function_name(f)) && f.over.is_none()
+}
+
+/// The registry name of the function `f` calls, lowercased.
+pub fn aggregate_call_name(f: &ast::Function) -> String {
+    function_name(f)
+}
 
 /// Return the function name, or a qualified stub that will never match any
 /// registered function if the name is schema-qualified.
@@ -468,7 +512,40 @@ mod tests {
         ));
     }
 
+    /// An aggregate inside a scalar subquery belongs to the subquery, so
+    /// the enclosing expression holds none.
+    #[test]
+    fn aggregate_inside_a_subquery_is_not_detected() {
+        assert!(!contains_aggregate(
+            &first_expr("SELECT (SELECT count(*) FROM orders) AS n FROM users"),
+            &functions(),
+        ));
+        assert!(!contains_aggregate(
+            &first_expr("SELECT x + (SELECT max(y) FROM t2) FROM t"),
+            &functions(),
+        ));
+        assert!(contains_aggregate(
+            &first_expr("SELECT sum(x) + (SELECT max(y) FROM t2) FROM t"),
+            &functions(),
+        ));
+    }
+
     // ── extraction ──
+
+    /// Extraction skips the aggregates of a nested subquery and keeps the
+    /// enclosing query's own.
+    #[test]
+    fn extraction_skips_aggregates_inside_a_subquery() {
+        let aggs = extract_aggregates(
+            &first_expr("SELECT sum(x) + (SELECT max(y) FROM t2) AS r FROM t"),
+            "r",
+            &functions(),
+            &open_scope(),
+        )
+        .unwrap();
+        assert_eq!(aggs.len(), 1);
+        assert_eq!(aggs[0].function, "sum");
+    }
 
     #[test]
     fn extract_plain_aggregate() {

@@ -80,7 +80,7 @@ pub use graph::{
     GraphOp, GraphReadScope, GraphSystemCut, RagBindingRow, RagLegs, RagStage, RagTextHit,
     RagVectorHit, WccSuperstepPlan, WccSuperstepResult,
 };
-pub use join_type::SCALAR_CROSS_JOIN;
+pub use join_type::{ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_CROSS_JOIN, SCALAR_LEFT_JOIN};
 pub use kv::{
     KvBatchIntent, KvColumnsPending, KvCounterShape, KvDeclaredColumns, KvOp, KvResolveOutcome,
     KvResolvedMutation, SortedIndexRead, SortedIndexSpec, TransferAmount,

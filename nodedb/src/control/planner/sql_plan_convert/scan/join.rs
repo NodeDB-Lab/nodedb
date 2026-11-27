@@ -4,7 +4,7 @@
 //! synthesis it depends on.
 
 use nodedb_sql::planner::bitmap_emit::predicate::BitmapHint;
-use nodedb_sql::types::SqlPlan;
+use nodedb_sql::types::{JoinType, SqlPlan};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::DatabaseId;
@@ -54,6 +54,28 @@ fn side_qualifier(plan: &SqlPlan) -> Option<String> {
         return side_qualifier(&cte.outer);
     }
     extract_scan_alias(plan).or_else(|| super::super::aggregate::extract_collection_name(plan))
+}
+
+/// Whether a join of `join_type` gives the same rows when both sides are
+/// hash-partitioned by its keys. `NOT IN` needs whole-build-side facts (any
+/// NULL key, any row at all) that no partition holds. A correlated `NOT IN`
+/// needs each group's NULL facts, and a scalar left join counts each outer
+/// row's matches, so both read the whole build side. A keyless join has no
+/// key to partition by.
+fn partitions_by_key(join_type: JoinType) -> bool {
+    match join_type {
+        JoinType::Inner
+        | JoinType::Left
+        | JoinType::Right
+        | JoinType::Full
+        | JoinType::Semi
+        | JoinType::Anti => true,
+        JoinType::AntiNullAware
+        | JoinType::AntiNullAwareCorrelated
+        | JoinType::ScalarLeft
+        | JoinType::ScalarCross
+        | JoinType::Cross => false,
+    }
 }
 
 fn shuffle_supports_join_tail(
@@ -193,19 +215,28 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
     let mut on_keys = on.to_vec();
     let mut left_input = left_input;
     let mut right_input = right_input;
-    let effective_join_type = if join_type.as_str() == "right" {
-        std::mem::swap(&mut left_collection, &mut right_collection);
-        std::mem::swap(&mut left_raw, &mut right_raw);
-        std::mem::swap(&mut left_alias, &mut right_alias);
-        std::mem::swap(&mut left_input, &mut right_input);
-        std::mem::swap(&mut left_scan_filters, &mut right_scan_filters);
-        on_keys = on_keys.into_iter().map(|(l, r)| (r, l)).collect();
-        "left".to_string()
-    } else if *join_type == nodedb_sql::types::JoinType::ScalarCross {
+    let effective_join_type = match join_type {
+        JoinType::Right => {
+            std::mem::swap(&mut left_collection, &mut right_collection);
+            std::mem::swap(&mut left_raw, &mut right_raw);
+            std::mem::swap(&mut left_alias, &mut right_alias);
+            std::mem::swap(&mut left_input, &mut right_input);
+            std::mem::swap(&mut left_scan_filters, &mut right_scan_filters);
+            on_keys = on_keys.into_iter().map(|(l, r)| (r, l)).collect();
+            "left".to_string()
+        }
         // The executor checks the scalar side holds at most one row.
-        SCALAR_CROSS_JOIN.to_string()
-    } else {
-        join_type.as_str().to_string()
+        JoinType::ScalarCross => SCALAR_CROSS_JOIN.to_string(),
+        // The executor checks each outer row matches at most one row.
+        JoinType::ScalarLeft => SCALAR_LEFT_JOIN.to_string(),
+        JoinType::AntiNullAwareCorrelated => ANTI_NULL_AWARE_CORRELATED_JOIN.to_string(),
+        JoinType::Inner
+        | JoinType::Left
+        | JoinType::Full
+        | JoinType::Semi
+        | JoinType::Anti
+        | JoinType::AntiNullAware
+        | JoinType::Cross => join_type.as_str().to_string(),
     };
 
     // Analyze join children for selective-predicate bitmap pushdown.
@@ -250,9 +281,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
     //      neither is cheap to broadcast). Un-analyzed collections fall back to
     //      broadcast — see `join_cost::cost_model_picks_shuffle`.
     let structurally_shufflable = !on_keys.is_empty()
-        // `NOT IN` needs whole-build-side facts (any NULL key, any row at
-        // all) that no shuffle partition holds.
-        && join_type != &nodedb_sql::types::JoinType::AntiNullAware
+        && partitions_by_key(*join_type)
         && left_input.is_none()
         && right_input.is_none()
         // Shuffle consumers currently execute only the bare equi-join. Keep

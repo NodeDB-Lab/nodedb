@@ -62,7 +62,16 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         Some(expr) => crate::planner::select::convert_where_to_filters(expr, &where_scope)?,
         None => Vec::new(),
     };
-    // The WHERE filters apply after every join below, so no join holds them.
+    // A WHERE conjunct that reads no scalar subquery's value holds on the
+    // joined FROM rows, below every subquery join. The joins, and a scalar
+    // left join's per-row cardinality check, then see only the rows it
+    // keeps. The conjuncts that read a scalar value apply after every join.
+    let (plan, filters) = if subquery_joins.is_empty() {
+        (plan, filters)
+    } else {
+        let (outer_only, reading) = crate::planner::select::split_scalar_reading_filters(filters);
+        (with_filters(plan, outer_only), reading)
+    };
     let plan =
         crate::planner::select::wrap_subquery_joins_filtered(plan, subquery_joins, Vec::new());
 

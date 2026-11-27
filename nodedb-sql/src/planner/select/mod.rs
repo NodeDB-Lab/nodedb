@@ -38,4 +38,4 @@ pub use helpers::{
 };
 pub(crate) use order_by::{select_output_aliases, sort_by_computed_expressions};
 pub(crate) use select_stmt::has_aggregation;
-pub(crate) use subquery_wrap::wrap_subquery_joins_filtered;
+pub(crate) use subquery_wrap::{split_scalar_reading_filters, wrap_subquery_joins_filtered};

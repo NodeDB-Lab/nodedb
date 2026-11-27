@@ -3,30 +3,108 @@
 //! WHERE subqueries joined around a single-table read.
 //!
 //! An `IN` or `EXISTS` subquery becomes a semi or anti join, and a scalar
-//! subquery becomes a scalar cross join. Each wraps the base read in turn.
+//! subquery becomes a scalar cross join, or a scalar left join when it is
+//! correlated. Each wraps the base read in turn.
+
+use nodedb_query::working_field::is_working_field;
 
 use crate::planner::subquery::SubqueryJoin;
 use crate::types::*;
 
 /// `plan` wrapped in each of `joins`, innermost first.
 ///
-/// The outermost scalar cross join takes the base scan's column-vs-column
-/// filters as its own. Such a filter compares a scanned field with a
-/// subquery's result. It evaluates only after every scalar join attaches
-/// its value.
+/// The outermost scalar join takes the AND conjuncts of the base scan's
+/// filters that read a scalar's working key. They evaluate only after every
+/// scalar join attaches its value. Every other conjunct stays on the scan,
+/// so the joins, and a scalar left join's per-row cardinality check, see
+/// only the rows it keeps.
 pub(super) fn wrap_subquery_joins(mut plan: SqlPlan, joins: Vec<SubqueryJoin>) -> SqlPlan {
-    let moved = if joins.iter().any(|sq| sq.join_type == JoinType::ScalarCross) {
-        take_column_ref_filters(&mut plan)
+    let moved = if joins.iter().any(|sq| attaches_scalar(sq.join_type)) {
+        take_scalar_reading_filters(&mut plan)
     } else {
         Vec::new()
     };
     wrap_subquery_joins_filtered(plan, joins, moved)
 }
 
+/// `filters` split by AND conjunct into the conjuncts that read no scalar
+/// subquery's value and those that read one. The first set holds on the
+/// outer rows before any subquery join. The second holds only after the
+/// scalar joins attach their values.
+pub(crate) fn split_scalar_reading_filters(filters: Vec<Filter>) -> (Vec<Filter>, Vec<Filter>) {
+    let mut outer_only = Vec::new();
+    let mut reading = Vec::new();
+    for filter in filters {
+        let mut conjuncts = Vec::new();
+        filter_conjuncts(filter, &mut conjuncts);
+        for conjunct in conjuncts {
+            if reads_working_field(&conjunct.expr) {
+                reading.push(conjunct);
+            } else {
+                outer_only.push(conjunct);
+            }
+        }
+    }
+    (outer_only, reading)
+}
+
+/// The AND conjuncts of `filter`, in order.
+fn filter_conjuncts(filter: Filter, out: &mut Vec<Filter>) {
+    match filter.expr {
+        FilterExpr::And(parts) => {
+            for part in parts {
+                filter_conjuncts(part, out);
+            }
+        }
+        FilterExpr::Expr(expr) => expr_conjuncts(expr, out),
+        other @ (FilterExpr::Comparison { .. }
+        | FilterExpr::InList { .. }
+        | FilterExpr::Between { .. }
+        | FilterExpr::IsNull { .. }
+        | FilterExpr::IsNotNull { .. }
+        | FilterExpr::Or(_)
+        | FilterExpr::Not(_)) => out.push(Filter { expr: other }),
+    }
+}
+
+/// The AND conjuncts of the expression filter `expr`, each its own filter.
+fn expr_conjuncts(expr: SqlExpr, out: &mut Vec<Filter>) {
+    match expr {
+        SqlExpr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            expr_conjuncts(*left, out);
+            expr_conjuncts(*right, out);
+        }
+        other => out.push(Filter {
+            expr: FilterExpr::Expr(other),
+        }),
+    }
+}
+
+/// Whether a join of `join_type` attaches a scalar subquery's value to its
+/// outer rows.
+fn attaches_scalar(join_type: JoinType) -> bool {
+    match join_type {
+        JoinType::ScalarCross | JoinType::ScalarLeft => true,
+        JoinType::Inner
+        | JoinType::Left
+        | JoinType::Right
+        | JoinType::Full
+        | JoinType::Semi
+        | JoinType::Anti
+        | JoinType::AntiNullAware
+        | JoinType::AntiNullAwareCorrelated
+        | JoinType::Cross => false,
+    }
+}
+
 /// `plan` wrapped in each of `joins`, innermost first, with `filters`
 /// applied to the joined rows.
 ///
-/// The outermost scalar cross join holds `filters`, so each one reads every
+/// The outermost scalar join holds `filters`, so each one reads every
 /// scalar value. With no scalar join the outermost join holds them. With no
 /// join at all a tail applies them.
 pub(crate) fn wrap_subquery_joins_filtered(
@@ -36,7 +114,7 @@ pub(crate) fn wrap_subquery_joins_filtered(
 ) -> SqlPlan {
     let holder = joins
         .iter()
-        .rposition(|sq| sq.join_type == JoinType::ScalarCross)
+        .rposition(|sq| attaches_scalar(sq.join_type))
         .or_else(|| joins.len().checked_sub(1));
     let Some(holder) = holder else {
         return crate::planner::join::joined_tail::with_filters(plan, filters);
@@ -61,66 +139,76 @@ pub(crate) fn wrap_subquery_joins_filtered(
     plan
 }
 
-/// Remove and return the column-vs-column filters of a base read. A plan
-/// that is no single-relation read yields none.
-fn take_column_ref_filters(plan: &mut SqlPlan) -> Vec<Filter> {
+/// Remove and return the filter conjuncts of a base read that read a
+/// scalar subquery's value. A plan that is no single-relation read yields
+/// none.
+fn take_scalar_reading_filters(plan: &mut SqlPlan) -> Vec<Filter> {
     let (SqlPlan::Scan { filters, .. }
     | SqlPlan::TimeseriesScan(TimeseriesScanPlan { filters, .. })
     | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan { filters, .. })) = plan
     else {
         return Vec::new();
     };
-    let mut moved = Vec::new();
-    filters.retain(|f| {
-        if has_column_ref_filter(&f.expr) {
-            moved.push(f.clone());
-            false
-        } else {
-            true
-        }
-    });
-    moved
+    let (outer_only, reading) = split_scalar_reading_filters(std::mem::take(filters));
+    *filters = outer_only;
+    reading
 }
 
-/// Check if a filter expression contains a column-vs-column comparison
-/// (from scalar subquery rewriting). These filters must be evaluated
-/// post-join, not pre-join, since one column comes from the subquery result.
-fn has_column_ref_filter(expr: &FilterExpr) -> bool {
+/// Whether a filter reads a working key, such as a scalar subquery's value
+/// or its presence marker. Only a join attaches such a key.
+fn reads_working_field(expr: &FilterExpr) -> bool {
     match expr {
-        FilterExpr::Expr(sql_expr) => has_column_comparison(sql_expr),
-        FilterExpr::And(filters) => filters.iter().any(|f| has_column_ref_filter(&f.expr)),
-        FilterExpr::Or(filters) => filters.iter().any(|f| has_column_ref_filter(&f.expr)),
-        FilterExpr::Comparison { .. }
-        | FilterExpr::InList { .. }
-        | FilterExpr::Between { .. }
-        | FilterExpr::IsNull { .. }
-        | FilterExpr::IsNotNull { .. }
-        | FilterExpr::Not(_) => false,
+        FilterExpr::Comparison { field, .. }
+        | FilterExpr::InList { field, .. }
+        | FilterExpr::Between { field, .. }
+        | FilterExpr::IsNull { field }
+        | FilterExpr::IsNotNull { field } => is_working_field(field),
+        FilterExpr::And(filters) | FilterExpr::Or(filters) => {
+            filters.iter().any(|f| reads_working_field(&f.expr))
+        }
+        FilterExpr::Not(inner) => reads_working_field(&inner.expr),
+        FilterExpr::Expr(sql_expr) => expr_reads_working_field(sql_expr),
     }
 }
 
-fn has_column_comparison(expr: &SqlExpr) -> bool {
+/// Whether any column `expr` reads is a working key.
+fn expr_reads_working_field(expr: &SqlExpr) -> bool {
     match expr {
-        SqlExpr::BinaryOp { left, right, .. } => {
-            let left_is_col = matches!(left.as_ref(), SqlExpr::Column { .. });
-            let right_is_col = matches!(right.as_ref(), SqlExpr::Column { .. });
-            if left_is_col && right_is_col {
-                return true;
-            }
-            has_column_comparison(left) || has_column_comparison(right)
+        SqlExpr::Column { table, name } => {
+            is_working_field(name) || table.as_deref().is_some_and(is_working_field)
         }
-        SqlExpr::Column { .. }
-        | SqlExpr::Literal(_)
-        | SqlExpr::Wildcard
-        | SqlExpr::Subquery(_)
-        | SqlExpr::UnaryOp { .. }
-        | SqlExpr::Cast { .. }
-        | SqlExpr::IsNull { .. }
-        | SqlExpr::Function { .. }
-        | SqlExpr::ArrayLiteral(_)
-        | SqlExpr::Case { .. }
-        | SqlExpr::InList { .. }
-        | SqlExpr::Between { .. }
-        | SqlExpr::Like { .. } => false,
+        SqlExpr::BinaryOp { left, right, .. } => {
+            expr_reads_working_field(left) || expr_reads_working_field(right)
+        }
+        SqlExpr::UnaryOp { expr, .. }
+        | SqlExpr::Cast { expr, .. }
+        | SqlExpr::IsNull { expr, .. } => expr_reads_working_field(expr),
+        SqlExpr::Function { args, .. } => args.iter().any(expr_reads_working_field),
+        SqlExpr::ArrayLiteral(items) => items.iter().any(expr_reads_working_field),
+        SqlExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_reads_working_field)
+                || when_then
+                    .iter()
+                    .any(|(w, t)| expr_reads_working_field(w) || expr_reads_working_field(t))
+                || else_expr.as_deref().is_some_and(expr_reads_working_field)
+        }
+        SqlExpr::InList { expr, list, .. } => {
+            expr_reads_working_field(expr) || list.iter().any(expr_reads_working_field)
+        }
+        SqlExpr::Between {
+            expr, low, high, ..
+        } => {
+            expr_reads_working_field(expr)
+                || expr_reads_working_field(low)
+                || expr_reads_working_field(high)
+        }
+        SqlExpr::Like { expr, pattern, .. } => {
+            expr_reads_working_field(expr) || expr_reads_working_field(pattern)
+        }
+        SqlExpr::Literal(_) | SqlExpr::Wildcard | SqlExpr::Subquery(_) => false,
     }
 }

@@ -187,15 +187,13 @@ pub fn strip_single_table_qualifiers(
     Ok(out)
 }
 
-/// The qualifiers a single-table query's column references may carry: the
-/// table's name, and its alias when it has one.
+/// The qualifier a single-table query's column references may carry: the
+/// alias when the table has one, else the table's name.
+///
+/// An alias hides the table name, as in PostgreSQL. Inside a subquery over
+/// `orders o2`, `orders.cust_id` names the enclosing query's `orders`.
 pub(crate) fn single_table_qualifiers(table: &ResolvedTable) -> Vec<&str> {
-    let ref_name = table.ref_name();
-    if ref_name == table.name {
-        vec![table.name.as_str()]
-    } else {
-        vec![table.name.as_str(), ref_name]
-    }
+    vec![table.ref_name()]
 }
 
 /// Strip `qualifier.` from all compound identifiers in `expr`, then convert
@@ -214,4 +212,55 @@ pub fn strip_and_convert_filters(
         .collect();
     let rebuilt = rebuild_and_expr(stripped);
     convert_where_to_filters(&rebuilt, scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{CollectionInfo, EngineType};
+
+    fn table(alias: Option<&str>) -> ResolvedTable {
+        ResolvedTable {
+            name: "orders".into(),
+            alias: alias.map(str::to_owned),
+            info: CollectionInfo {
+                name: "orders".into(),
+                engine: EngineType::DocumentSchemaless,
+                columns: Vec::new(),
+                primary_key: None,
+                has_auto_tier: false,
+                indexes: Vec::new(),
+                bitemporal: false,
+                primary: nodedb_types::PrimaryEngine::Document,
+                vector_primary: None,
+                partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
+                text_indexes: None,
+            },
+        }
+    }
+
+    /// An aliased relation answers to its alias only. An unaliased one
+    /// answers to its name.
+    #[test]
+    fn an_alias_hides_the_table_name() {
+        assert_eq!(single_table_qualifiers(&table(Some("o2"))), vec!["o2"]);
+        assert_eq!(single_table_qualifiers(&table(None)), vec!["orders"]);
+    }
+
+    /// A reference through the hidden table name is a foreign qualifier,
+    /// never stripped into a bare column of the aliased relation.
+    #[test]
+    fn the_hidden_table_name_is_a_foreign_qualifier() {
+        let aliased = table(Some("o2"));
+        let valid = single_table_qualifiers(&aliased);
+        let expr = ast::Expr::CompoundIdentifier(vec![
+            ast::Ident::new("orders"),
+            ast::Ident::new("cust_id"),
+        ]);
+        assert_eq!(
+            find_foreign_qualifier(&expr, &valid),
+            Some("orders".to_string())
+        );
+    }
 }

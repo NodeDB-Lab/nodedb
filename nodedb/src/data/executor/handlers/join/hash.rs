@@ -20,6 +20,17 @@ pub(super) fn is_cross_product(join_type: &str) -> bool {
     join_type == "cross" || join_type == nodedb_physical::physical_plan::SCALAR_CROSS_JOIN
 }
 
+/// Whether a physical join type reads facts of the whole build side, so no
+/// hash partition of it answers alone. A cross product pairs every row.
+/// `NOT IN` reads every NULL key. A correlated `NOT IN` reads each group's
+/// NULL facts, and a scalar left join counts each probe row's matches.
+pub(super) fn reads_whole_build_side(join_type: &str) -> bool {
+    is_cross_product(join_type)
+        || join_type == NULL_AWARE_ANTI
+        || join_type == nodedb_physical::physical_plan::SCALAR_LEFT_JOIN
+        || join_type == nodedb_physical::physical_plan::ANTI_NULL_AWARE_CORRELATED_JOIN
+}
+
 /// The residual ON predicates of a join and the CRS context they evaluate in.
 #[derive(Clone, Copy)]
 pub(super) struct JoinResidual<'a> {
@@ -35,7 +46,7 @@ impl JoinResidual<'_> {
 }
 
 /// Whether `row` passes `residual`. A join without a residual admits it.
-fn residual_admits(
+pub(super) fn residual_admits(
     residual: Option<&JoinResidual<'_>>,
     row: &[u8],
 ) -> Result<bool, nodedb_query::EvalError> {
@@ -70,13 +81,13 @@ pub(super) struct ProbeParams<'a> {
 impl ProbeParams<'_> {
     /// Whether another row fits: under the row limit, with the output budget
     /// not passed.
-    fn has_room(&self, results: &[Vec<u8>]) -> bool {
+    pub(super) fn has_room(&self, results: &[Vec<u8>]) -> bool {
         results.len() < self.limit && !self.output_budget.is_some_and(|b| b.get().exceeded())
     }
 
     /// Charge `row` to the output budget and keep it. A row that takes the
     /// budget past its limit is not kept. The budget records the excess.
-    fn emit(&self, results: &mut Vec<Vec<u8>>, row: Vec<u8>) {
+    pub(super) fn emit(&self, results: &mut Vec<Vec<u8>>, row: Vec<u8>) {
         if let Some(cell) = self.output_budget {
             let mut budget = cell.get();
             let fits = budget.charge(row.len()).is_ok();

@@ -96,8 +96,9 @@ pub(super) fn join_column_types<C: SqlCatalog + ?Sized>(
 /// name. A catalog lookup error is returned.
 ///
 /// A semi or anti join emits only its left side's rows, so its star lists
-/// the left side alone. A scalar cross join emits its outer rows with the
-/// scalar's value attached, so its star lists the outer sides alone.
+/// the left side alone. A scalar cross or scalar left join emits its outer
+/// rows with the scalar's value attached, so its star lists the outer sides
+/// alone.
 pub(super) fn join_star_sides<C: SqlCatalog + ?Sized>(
     left: &SqlPlan,
     right: &SqlPlan,
@@ -107,7 +108,7 @@ pub(super) fn join_star_sides<C: SqlCatalog + ?Sized>(
 ) -> Result<Option<Vec<StarSide>>, SqlError> {
     let stored = CatalogRef(catalog);
     let mut sides = Vec::new();
-    if join_type == JoinType::ScalarCross {
+    if matches!(join_type, JoinType::ScalarCross | JoinType::ScalarLeft) {
         // The outer rows, each with the scalar's value attached. The star
         // lists the outer sides and never the value.
         return outer_star_sides(left, &stored, database_id);
@@ -176,14 +177,19 @@ pub(super) fn relation_read(plan: &SqlPlan) -> Option<(&str, Option<&str>)> {
 
 /// Whether a join of `join_type` emits the fields of its right side. A
 /// semi or anti join keeps or drops each left row and emits only its fields.
-/// A scalar cross join's right field is the scalar's value, which the star
-/// does not list.
+/// A scalar join's right field is the scalar's value, which the star does
+/// not list.
 pub(super) fn emits_right_rows(join_type: JoinType) -> bool {
     match join_type {
         JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Cross => {
             true
         }
-        JoinType::Semi | JoinType::Anti | JoinType::AntiNullAware | JoinType::ScalarCross => false,
+        JoinType::Semi
+        | JoinType::Anti
+        | JoinType::AntiNullAware
+        | JoinType::AntiNullAwareCorrelated
+        | JoinType::ScalarCross
+        | JoinType::ScalarLeft => false,
     }
 }
 

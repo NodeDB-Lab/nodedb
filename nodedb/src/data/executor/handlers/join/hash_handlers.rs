@@ -11,8 +11,11 @@ use crate::data::executor::handlers::scan_budget_rows::{BudgetedScan, FilterSet}
 use nodedb_query::msgpack_scan;
 
 use super::hash::{HashIndex, JoinResidual, ProbeParams, probe_hash_index};
+use super::null_aware_correlated::probe_null_aware_correlated;
 use super::params::HashJoinParams;
+use super::scalar_left::{JoinProbeFault, probe_scalar_left};
 use super::support::row_qualifier;
+use nodedb_physical::physical_plan::{ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_LEFT_JOIN};
 
 /// One locally-scanned join side: the collection to read and the two predicate
 /// sets its rows must pass before the join sees them.
@@ -389,7 +392,15 @@ impl CoreLoop {
             );
         }
 
-        let right_index = match HashIndex::build(&right_docs, &right_keys) {
+        // A correlated `NOT IN` groups the build rows itself, so its index
+        // holds no key.
+        let null_aware_correlated = join.join_type == ANTI_NULL_AWARE_CORRELATED_JOIN;
+        let index_keys: &[&str] = if null_aware_correlated {
+            &[]
+        } else {
+            &right_keys
+        };
+        let right_index = match HashIndex::build(&right_docs, index_keys) {
             Ok(index) => index,
             Err(e) => return self.response_error(join.task, ErrorCode::from(e)),
         };
@@ -407,7 +418,7 @@ impl CoreLoop {
         }));
 
         let crs = self.crs_context();
-        let mut results = match probe_hash_index(&ProbeParams {
+        let probe = ProbeParams {
             probe_docs: &left_docs,
             index: &right_index,
             index_docs: &right_docs,
@@ -422,11 +433,20 @@ impl CoreLoop {
             }),
             emit_unmatched_right: true,
             output_budget: Some(&output_budget),
-        }) {
+        };
+        let probed = if join.join_type == SCALAR_LEFT_JOIN {
+            probe_scalar_left(&probe)
+        } else if null_aware_correlated {
+            probe_null_aware_correlated(&probe, &right_keys).map_err(JoinProbeFault::from)
+        } else {
+            probe_hash_index(&probe).map_err(JoinProbeFault::from)
+        };
+        let mut results = match probed {
             Ok(r) => r,
             // An evaluation error in a residual ON predicate reaches the
-            // client under its own SQLSTATE.
-            Err(e) => return self.response_error(join.task, ErrorCode::from(e)),
+            // client under its own SQLSTATE, and a scalar side with two rows
+            // for one outer row under `21000`.
+            Err(fault) => return self.response_error(join.task, ErrorCode::from(fault)),
         };
 
         // The probe stops emitting at the row that passes the output budget.

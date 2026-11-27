@@ -114,7 +114,7 @@ impl OnSubqueryScope<'_> {
                 return Err(SqlError::FeatureNotSupported {
                     detail: "a subquery in the ON clause of LEFT JOIN LATERAL must be an \
                              IN, NOT IN, EXISTS or NOT EXISTS predicate, or a comparison \
-                             with a scalar subquery on its right"
+                             with a scalar subquery as one operand"
                         .into(),
                 });
             }
@@ -155,6 +155,14 @@ fn on_test(join: SubqueryJoin) -> Result<LateralOnSubquery> {
                     value_field,
                 },
                 filters: Vec::new(),
+            });
+        }
+        JoinType::ScalarLeft | JoinType::AntiNullAwareCorrelated => {
+            return Err(SqlError::FeatureNotSupported {
+                detail: "a correlated scalar or NOT IN subquery in the ON clause of LEFT JOIN \
+                         LATERAL is not supported; no merged-row test reads its correlation \
+                         keys"
+                    .into(),
             });
         }
         JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Cross => {

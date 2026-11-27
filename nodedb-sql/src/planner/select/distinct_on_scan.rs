@@ -45,7 +45,7 @@ pub(super) struct ScanDistinctOn<'a> {
     pub order_by: Option<&'a ast::OrderBy>,
     pub scope: &'a TableScope,
     pub temporal: TemporalScope,
-    /// The names the table goes by: its name and its alias.
+    /// The name the table goes by: its alias, else its name.
     pub qualifiers: &'a [&'a str],
 }
 
