@@ -60,8 +60,10 @@ async fn survives_kill_9(h: CrashHarness) {
         .query_col_idx("SELECT n FROM crash_ctr WHERE key = 'k'", 0)
         .await;
     assert_eq!(counter, vec!["7".to_string()], "live typed counter");
-    let raw = counter_value(&h, "SELECT KV_INCR('crash_ctr_raw', 'k', 0)").await;
-    assert_eq!(raw, serde_json::json!(7), "live raw counter");
+    let raw = h
+        .query_col_idx("SELECT KV_INCR('crash_ctr_raw', 'k', 0)", 0)
+        .await;
+    assert_eq!(raw, vec!["7".to_string()], "live raw counter");
     let score = h
         .query_col_idx("SELECT score FROM crash_score WHERE key = 's'", 0)
         .await;
@@ -80,7 +82,8 @@ async fn survives_kill_9(h: CrashHarness) {
         "an acknowledged autocommit KV_INCR did not survive kill -9 and WAL replay"
     );
     assert_eq!(
-        counter_value(&h, "SELECT KV_INCR('crash_ctr_raw', 'k', 0)").await,
+        h.query_col_idx("SELECT KV_INCR('crash_ctr_raw', 'k', 0)", 0)
+            .await,
         raw,
         "an acknowledged autocommit KV_INCR on a raw counter did not survive kill -9"
     );
@@ -90,13 +93,4 @@ async fn survives_kill_9(h: CrashHarness) {
         score,
         "WAL replay must add the same decimal digits the live KV_INCR_FLOAT added"
     );
-}
-
-/// The `value` field of the JSON document a counter function returns.
-async fn counter_value(h: &CrashHarness, sql: &str) -> serde_json::Value {
-    let rows = h.query_col_idx(sql, 0).await;
-    assert_eq!(rows.len(), 1, "{sql} returns one row: {rows:?}");
-    let doc: serde_json::Value =
-        serde_json::from_str(&rows[0]).unwrap_or_else(|e| panic!("{sql} returns JSON: {e}"));
-    doc["value"].clone()
 }

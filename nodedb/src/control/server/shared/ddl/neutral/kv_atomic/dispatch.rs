@@ -5,6 +5,7 @@
 //! directory (`handlers` here, and the sibling `kv_sorted_index`,
 //! `weighted_pick`, `rate_gate`, `transfer` modules).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value as JsonValue};
@@ -33,8 +34,9 @@ pub(crate) struct KvAtomicDispatch<'a> {
 }
 
 /// Dispatch a KvOp through the protocol-neutral in-transaction staging gate
-/// and return the JSON response as a single text-column row keyed by the
-/// lower-cased function name.
+/// and return one column keyed by the lower-cased function name. `KV_INCR`
+/// and `KV_DECR` answer one `INT8` column. The other functions answer the JSON
+/// response as one text column.
 ///
 /// Outside a transaction block the gate answers `Autocommit`, and the op takes
 /// the durable route every planned autocommit write takes: proposed through
@@ -146,9 +148,33 @@ pub(crate) async fn dispatch_and_respond(
         Err(StagingGateError::Rejected { code }) => return Err(refusal_to_ddl(code.as_ref())),
     };
 
-    let payload_text = crate::data::executor::response_codec::decode_payload_to_json(&payload);
+    Ok(vec![shape_atomic_result(func_name, &payload)?])
+}
+
+fn shape_atomic_result(func_name: &str, payload: &[u8]) -> Result<DdlResult, DdlError> {
+    let payload_text = crate::data::executor::response_codec::decode_payload_to_json(payload);
     let col_name = func_name.to_lowercase();
-    Ok(vec![single_text_col(&col_name, payload_text)])
+    if matches!(func_name, "KV_INCR" | "KV_DECR") {
+        let parsed: serde_json::Value = sonic_rs::from_str(&payload_text).map_err(|e| {
+            DdlError::internal(format!("{func_name}: invalid counter reply payload: {e}"))
+        })?;
+        let value = parsed
+            .get("value")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| {
+                DdlError::internal(format!(
+                    "{func_name}: counter reply payload missing integer 'value': {payload_text}"
+                ))
+            })?;
+        let mut row = BTreeMap::new();
+        row.insert(col_name.clone(), nodedb_types::Value::Integer(value));
+        return Ok(DdlResult::Rows(ShapedRows::from_rows(
+            vec![col_name],
+            vec![DdlColType::Int8],
+            vec![row],
+        )));
+    }
+    Ok(single_text_col(&col_name, payload_text))
 }
 
 /// Apply one autocommit op on the durable route and return its payload.
@@ -216,10 +242,10 @@ pub(crate) fn error_to_ddl(error: &crate::Error) -> DdlError {
 }
 
 /// The column of `SELECT KV_INCR(...)`: the function name in lower case.
-pub(crate) const KV_INCR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_incr", DdlColType::Text)];
+pub(crate) const KV_INCR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_incr", DdlColType::Int8)];
 
 /// The column of `SELECT KV_DECR(...)`: the function name in lower case.
-pub(crate) const KV_DECR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_decr", DdlColType::Text)];
+pub(crate) const KV_DECR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_decr", DdlColType::Int8)];
 
 /// The column of `SELECT KV_INCR_FLOAT(...)`: the function name in lower case.
 pub(crate) const KV_INCR_FLOAT_COLUMNS: &[ColumnSpec] =
@@ -430,5 +456,47 @@ mod tests {
         assert_eq!(KV_CAS_COLUMNS[0].name, "KV_CAS".to_lowercase());
         assert_eq!(KV_GETSET_COLUMNS[0].name, "KV_GETSET".to_lowercase());
         assert_eq!(TRANSFER_COLUMNS[0].name, "TRANSFER".to_lowercase());
+    }
+
+    #[test]
+    fn shape_atomic_result_unwraps_incr_and_decr_to_int8_scalar() {
+        let payload = nodedb_types::json_to_msgpack(&serde_json::json!({ "value": 13 }))
+            .expect("encode msgpack");
+        let DdlResult::Rows(shaped) = shape_atomic_result("KV_INCR", &payload).expect("incr")
+        else {
+            panic!("expected Rows");
+        };
+        assert_eq!(shaped.columns, vec!["kv_incr"]);
+        assert_eq!(shaped.column_types, vec![DdlColType::Int8]);
+        assert_eq!(
+            shaped.rows[0].get("kv_incr"),
+            Some(&nodedb_types::Value::Integer(13))
+        );
+
+        let neg_payload = nodedb_types::json_to_msgpack(&serde_json::json!({ "value": -5 }))
+            .expect("encode msgpack");
+        let DdlResult::Rows(decr) = shape_atomic_result("KV_DECR", &neg_payload).expect("decr")
+        else {
+            panic!("expected Rows");
+        };
+        assert_eq!(decr.columns, vec!["kv_decr"]);
+        assert_eq!(decr.column_types, vec![DdlColType::Int8]);
+        assert_eq!(
+            decr.rows[0].get("kv_decr"),
+            Some(&nodedb_types::Value::Integer(-5))
+        );
+
+        let cas_payload = nodedb_types::json_to_msgpack(
+            &serde_json::json!({ "success": true, "current_value": null }),
+        )
+        .expect("encode msgpack");
+        let DdlResult::Rows(cas) = shape_atomic_result("KV_CAS", &cas_payload).expect("cas") else {
+            panic!("expected Rows");
+        };
+        assert_eq!(cas.column_types, vec![DdlColType::Text]);
+        assert!(matches!(
+            cas.rows[0].get("kv_cas"),
+            Some(nodedb_types::Value::String(_))
+        ));
     }
 }
