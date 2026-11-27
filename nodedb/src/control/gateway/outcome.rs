@@ -12,7 +12,8 @@ use crate::bridge::envelope::{ErrorCode, Payload, Response, Status};
 use crate::control::server::shared::clone_write::CloneCheckedTask;
 use crate::types::{Lsn, ReadShards, RequestId, VShardId};
 
-use super::core::{Gateway, QueryContext, authorized_plan_for_context};
+use super::admit::{Admitted, admit};
+use super::core::{Gateway, QueryContext};
 
 /// A gateway execution's payloads, per-shard read watermarks, and read
 /// vShards, as [`GatewayOutcome::into_parts`] returns them.
@@ -71,11 +72,16 @@ impl Gateway {
         ctx: &QueryContext,
         checked: CloneCheckedTask,
     ) -> Result<Response, Error> {
-        let (plan, user_roles, _lease) = authorized_plan_for_context(ctx, checked)?;
-        Ok(self
-            .execute_plan_outcome(ctx, plan, &user_roles)
-            .await?
-            .into_response())
+        let shared = self.shared()?;
+        let outcome = match admit(&shared, ctx, checked).await? {
+            Admitted::Resolved(outcome) => outcome,
+            Admitted::Route {
+                plan,
+                user_roles,
+                lease: _lease,
+            } => self.execute_plan_outcome(ctx, *plan, &user_roles).await?,
+        };
+        Ok(outcome.into_response())
     }
 }
 

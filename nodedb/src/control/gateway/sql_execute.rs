@@ -10,7 +10,8 @@ use crate::Error;
 use crate::control::server::shared::clone_write::CloneCheckedTask;
 use nodedb_physical::physical_plan::PhysicalPlan;
 
-use super::core::{Gateway, QueryContext, authorized_plan_for_context};
+use super::admit::{Admitted, admit};
+use super::core::{Gateway, QueryContext};
 use super::lowered_plan::LoweredPlan;
 use super::plan_cache::{PlanCacheKey, SqlKey, hash_placeholder_types, hash_sql};
 use super::version_set::{
@@ -105,11 +106,7 @@ impl Gateway {
                 if let Some(cached_plan) = self.plan_cache.get(&full_key) {
                     debug!(sql = %sql, "gateway: plan cache hit (two-phase)");
                     let checked = authorize_fn(cached_plan.as_ref().clone()).await?;
-                    let (plan, user_roles, _lease) = authorized_plan_for_context(ctx, checked)?;
-                    return self
-                        .execute_with_version_set(ctx, plan, stored_vs, &user_roles)
-                        .await
-                        .map(|outcome| outcome.payloads);
+                    return self.execute_admitted(ctx, checked, stored_vs).await;
                 }
             }
         }
@@ -141,9 +138,28 @@ impl Gateway {
         }
 
         let checked = authorize_fn(plan.clone()).await?;
-        let (plan, user_roles, _lease) = authorized_plan_for_context(ctx, checked)?;
-        self.execute_with_version_set(ctx, plan, actual_vs, &user_roles)
-            .await
-            .map(|outcome| outcome.payloads)
+        self.execute_admitted(ctx, checked, actual_vs).await
+    }
+
+    /// Run `checked` under `version_set`. A write that resolves before it is
+    /// proposed resolves here instead.
+    async fn execute_admitted(
+        &self,
+        ctx: &QueryContext,
+        checked: CloneCheckedTask,
+        version_set: super::version_set::GatewayVersionSet,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let shared = self.shared()?;
+        match admit(&shared, ctx, checked).await? {
+            Admitted::Resolved(outcome) => Ok(outcome.payloads),
+            Admitted::Route {
+                plan,
+                user_roles,
+                lease: _lease,
+            } => self
+                .execute_with_version_set(ctx, *plan, version_set, &user_roles)
+                .await
+                .map(|outcome| outcome.payloads),
+        }
     }
 }

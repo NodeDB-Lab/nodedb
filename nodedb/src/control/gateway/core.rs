@@ -199,8 +199,15 @@ impl Gateway {
         ctx: &QueryContext,
         checked: CloneCheckedTask,
     ) -> Result<GatewayOutcome, Error> {
-        let (plan, user_roles, _lease) = authorized_plan_for_context(ctx, checked)?;
-        self.execute_plan_outcome(ctx, plan, &user_roles).await
+        let shared = self.shared()?;
+        match super::admit::admit(&shared, ctx, checked).await? {
+            super::admit::Admitted::Resolved(outcome) => Ok(outcome),
+            super::admit::Admitted::Route {
+                plan,
+                user_roles,
+                lease: _lease,
+            } => self.execute_plan_outcome(ctx, *plan, &user_roles).await,
+        }
     }
 
     /// Execute an authorized plan and keep every route's result detail. A
