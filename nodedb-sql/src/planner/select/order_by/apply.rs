@@ -329,7 +329,7 @@ pub(in crate::planner::select) fn apply_order_by(
         // the engine happened to produce. Sort its rows in a post-processing
         // tail instead.
         other => {
-            let sort_keys = if reads_joined_rows(other) {
+            let sort_keys = if reads_joined_rows(other) && !projects_one_relation(other, scope) {
                 sort_keys
             } else {
                 one_relation_keys(sort_keys, scope)
@@ -354,6 +354,21 @@ fn one_relation_keys(mut keys: Vec<SortKey>, scope: &TableScope) -> Vec<SortKey>
         unqualify_columns(&mut key.expr, &names);
     }
     keys
+}
+
+/// Whether `plan` is a join over the one relation of `scope` that projects
+/// its SELECT list. Only subquery joins join such a relation. The SELECT
+/// list names its columns bare, so the projected rows key them bare.
+fn projects_one_relation(plan: &SqlPlan, scope: &TableScope) -> bool {
+    scope.single_table().is_some()
+        && matches!(
+            plan,
+            SqlPlan::Join { projection, .. }
+                if !projection.is_empty()
+                    && !projection
+                        .iter()
+                        .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+        )
 }
 
 /// Whether `plan` emits a join's merged rows: a join, a LATERAL join, or a

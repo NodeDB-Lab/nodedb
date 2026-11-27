@@ -135,10 +135,19 @@ pub fn star_beside_evaluated(projection: &[Projection]) -> bool {
     let has_star = projection
         .iter()
         .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
-    has_star
-        && projection.iter().any(|p| {
-            matches!(p, Projection::Computed { expr, .. } if !matches!(expr, SqlExpr::Column { .. }))
-        })
+    has_star && holds_evaluated_entry(projection)
+}
+
+/// Whether `projection` holds an entry the Data Plane evaluates: a computed
+/// entry that is no renamed column.
+///
+/// A join over one relation keys its merged fields `qualifier.column`, and
+/// such an entry reads its columns by those keys. So it evaluates in a tail
+/// over the join's rows, which names every field that way.
+pub fn holds_evaluated_entry(projection: &[Projection]) -> bool {
+    projection.iter().any(|p| {
+        matches!(p, Projection::Computed { expr, .. } if !matches!(expr, SqlExpr::Column { .. }))
+    })
 }
 
 /// The projection a scan that emits only its evaluated columns runs beside a

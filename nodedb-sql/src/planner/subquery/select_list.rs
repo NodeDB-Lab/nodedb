@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Scalar subqueries used as SELECT-list expressions.
+//!
+//! Each scalar subquery of a SELECT item plans as the scalar join a WHERE
+//! scalar plans as: a scalar cross join, or a scalar left join keyed on its
+//! correlation columns. The item then reads the value the join attaches.
+//! The joins sit above the rows WHERE keeps, and above the groups of a
+//! grouped query. A SELECT-list scalar never makes its query an aggregate.
+
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{self, Expr, SetExpr, Visit, VisitMut, Visitor, VisitorMut};
+
+use crate::error::{Result, SqlError};
+use crate::functions::registry::FunctionRegistry;
+use crate::parser::normalize::normalize_ident;
+use crate::resolver::columns::TableScope;
+use crate::types::SqlCatalog;
+
+use super::extract::{SubqueryJoin, scalar_value_scope};
+use super::scalar::try_plan_scalar_subquery;
+
+/// The SELECT list of a query whose items hold scalar subqueries.
+pub(crate) struct SelectListScalars {
+    /// The SELECT list, each scalar subquery replaced by the reference to its
+    /// value. An item that held one carries an alias.
+    pub items: Vec<ast::SelectItem>,
+    /// The SELECT list, each scalar subquery replaced by NULL. A grouped
+    /// query plans its groups from it, so no scalar value reaches them.
+    pub null_items: Vec<ast::SelectItem>,
+    /// One scalar join per subquery, in SELECT-list order.
+    pub joins: Vec<SubqueryJoin>,
+    /// The working qualifier each join keys its value under.
+    pub qualifiers: Vec<String>,
+}
+
+impl SelectListScalars {
+    /// `scope` with each scalar's working qualifier added. Only a qualified
+    /// reference reaches one, so an item reads its value as
+    /// `<qualifier>.<column>`.
+    pub(crate) fn item_scope(&self, scope: &TableScope) -> Result<TableScope> {
+        scalar_value_scope(scope, self.qualifiers.clone())
+    }
+}
+
+/// What planning the scalar subqueries of a SELECT list reads.
+pub(crate) struct SelectListQuery<'a> {
+    pub items: &'a [ast::SelectItem],
+    /// The scope of the query the SELECT list belongs to.
+    pub outer: &'a TableScope,
+    /// The position of the first scalar here among the query's scalars. The
+    /// WHERE clause's scalars come first, so each scalar has its own
+    /// qualifier.
+    pub first_index: usize,
+    pub catalog: &'a dyn SqlCatalog,
+    pub functions: &'a FunctionRegistry,
+    pub temporal: crate::TemporalScope,
+}
+
+/// Plan the scalar subqueries of a SELECT list. `None` when no item holds
+/// one outside a nested query.
+pub(crate) fn extract_select_list_scalars(
+    query: SelectListQuery<'_>,
+) -> Result<Option<SelectListScalars>> {
+    if !holds_select_list_scalar(query.items) {
+        return Ok(None);
+    }
+    let mut rewriter = ScalarRewriter {
+        query: &query,
+        query_depth: 0,
+        joins: Vec::new(),
+        qualifiers: Vec::new(),
+        error: None,
+    };
+    let mut items = Vec::with_capacity(query.items.len());
+    let mut null_items = Vec::with_capacity(query.items.len());
+    for item in query.items {
+        let Some((expr, alias)) = item_expr(item).filter(|(expr, _)| holds_scalar(expr)) else {
+            items.push(item.clone());
+            null_items.push(item.clone());
+            continue;
+        };
+        let alias = scalar_item_alias(expr, alias);
+        let mut rewritten = expr.clone();
+        let _ = VisitMut::visit(&mut rewritten, &mut rewriter);
+        if let Some(error) = rewriter.error.take() {
+            return Err(error);
+        }
+        let mut nulled = expr.clone();
+        let _ = VisitMut::visit(&mut nulled, &mut NullScalars { query_depth: 0 });
+        items.push(ast::SelectItem::ExprWithAlias {
+            expr: rewritten,
+            alias: alias.clone(),
+        });
+        null_items.push(ast::SelectItem::ExprWithAlias {
+            expr: nulled,
+            alias,
+        });
+    }
+    Ok(Some(SelectListScalars {
+        items,
+        null_items,
+        joins: rewriter.joins,
+        qualifiers: rewriter.qualifiers,
+    }))
+}
+
+/// Whether a SELECT item holds a scalar subquery outside a nested query.
+pub(crate) fn holds_select_list_scalar(items: &[ast::SelectItem]) -> bool {
+    items
+        .iter()
+        .filter_map(item_expr)
+        .any(|(expr, _)| holds_scalar(expr))
+}
+
+/// `order_by` with each key that is an item holding a scalar subquery, as a
+/// position resolves to or as written out, replaced by the item's alias.
+/// The key then reads the value the item projects. `None` when no key is
+/// such an item.
+pub(crate) fn name_scalar_sort_keys(
+    order_by: &ast::OrderBy,
+    items: &[ast::SelectItem],
+) -> Option<ast::OrderBy> {
+    let mut renamed = order_by.clone();
+    let ast::OrderByKind::Expressions(keys) = &mut renamed.kind else {
+        return None;
+    };
+    let mut changed = false;
+    for key in keys.iter_mut() {
+        if !holds_scalar(&key.expr) {
+            continue;
+        }
+        let alias = items
+            .iter()
+            .filter_map(item_expr)
+            .find_map(|(expr, alias)| (*expr == key.expr).then(|| scalar_item_alias(expr, alias)));
+        if let Some(alias) = alias {
+            key.expr = Expr::Identifier(alias);
+            changed = true;
+        }
+    }
+    changed.then_some(renamed)
+}
+
+/// The output name of an item that holds a scalar subquery: its alias, or
+/// the name [`scalar_item_name`] gives it.
+fn scalar_item_alias(expr: &Expr, alias: Option<&ast::Ident>) -> ast::Ident {
+    match alias {
+        Some(alias) => alias.clone(),
+        None => ast::Ident::with_quote('"', scalar_item_name(expr)),
+    }
+}
+
+/// The expression and alias of a SELECT item that has one.
+fn item_expr(item: &ast::SelectItem) -> Option<(&Expr, Option<&ast::Ident>)> {
+    match item {
+        ast::SelectItem::UnnamedExpr(expr) => Some((expr, None)),
+        ast::SelectItem::ExprWithAlias { expr, alias } => Some((expr, Some(alias))),
+        ast::SelectItem::ExprWithAliases { .. }
+        | ast::SelectItem::Wildcard(_)
+        | ast::SelectItem::QualifiedWildcard(..) => None,
+    }
+}
+
+/// Whether `expr` holds a scalar subquery outside a nested query.
+fn holds_scalar(expr: &Expr) -> bool {
+    let mut finder = ScalarFinder {
+        query_depth: 0,
+        found: false,
+    };
+    let _ = Visit::visit(expr, &mut finder);
+    finder.found
+}
+
+/// The output name of an unaliased item that holds a scalar subquery.
+///
+/// A bare subquery takes the name of its one SELECT item, as PostgreSQL
+/// names it. Any wider expression takes its text, as every other unaliased
+/// computed item does.
+fn scalar_item_name(expr: &Expr) -> String {
+    let mut bare = expr;
+    while let Expr::Nested(inner) = bare {
+        bare = inner.as_ref();
+    }
+    if let Expr::Subquery(query) = bare
+        && let SetExpr::Select(select) = query.body.as_ref()
+        && let [item] = select.projection.as_slice()
+    {
+        match item {
+            ast::SelectItem::ExprWithAlias { alias, .. } => return normalize_ident(alias),
+            ast::SelectItem::UnnamedExpr(Expr::Identifier(ident)) => {
+                return normalize_ident(ident);
+            }
+            ast::SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                if let Some(last) = parts.last() {
+                    return normalize_ident(last);
+                }
+            }
+            ast::SelectItem::UnnamedExpr(inner) => return format!("{inner}").to_lowercase(),
+            ast::SelectItem::ExprWithAliases { .. }
+            | ast::SelectItem::Wildcard(_)
+            | ast::SelectItem::QualifiedWildcard(..) => {}
+        }
+    }
+    format!("{expr}").to_lowercase()
+}
+
+/// Finds a scalar subquery outside a nested query.
+struct ScalarFinder {
+    query_depth: usize,
+    found: bool,
+}
+
+impl Visitor for ScalarFinder {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth = self.query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.query_depth == 0 && matches!(expr, Expr::Subquery(_)) {
+            self.found = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Replaces each scalar subquery outside a nested query by the reference
+/// to its value, and plans its join.
+///
+/// The walk visits the replacement's children, never the subquery's own
+/// body, so a subquery nested in it stays with its own query.
+struct ScalarRewriter<'q, 'a> {
+    query: &'q SelectListQuery<'a>,
+    query_depth: usize,
+    joins: Vec<SubqueryJoin>,
+    qualifiers: Vec<String>,
+    /// The first planning error. The walk stops at it.
+    error: Option<SqlError>,
+}
+
+impl VisitorMut for ScalarRewriter<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut ast::Query) -> ControlFlow<()> {
+        self.query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut ast::Query) -> ControlFlow<()> {
+        self.query_depth = self.query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.query_depth != 0 {
+            return ControlFlow::Continue(());
+        }
+        let Expr::Subquery(subquery) = &*expr else {
+            return ControlFlow::Continue(());
+        };
+        let q = self.query;
+        let index = q.first_index + self.joins.len();
+        let planned = match try_plan_scalar_subquery(
+            subquery,
+            index,
+            q.outer,
+            q.catalog,
+            q.functions,
+            q.temporal,
+        ) {
+            Ok(Some(scalar)) => scalar,
+            Ok(None) => {
+                self.error = Some(no_scalar(subquery));
+                return ControlFlow::Break(());
+            }
+            Err(error) => {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
+        };
+        self.joins.push(planned.join);
+        self.qualifiers.push(planned.qualifier);
+        *expr = Expr::Nested(Box::new(planned.replacement_expr));
+        ControlFlow::Continue(())
+    }
+}
+
+/// Replaces each scalar subquery outside a nested query by NULL.
+struct NullScalars {
+    query_depth: usize,
+}
+
+impl VisitorMut for NullScalars {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut ast::Query) -> ControlFlow<()> {
+        self.query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut ast::Query) -> ControlFlow<()> {
+        self.query_depth = self.query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.query_depth == 0 && matches!(expr, Expr::Subquery(_)) {
+            *expr = Expr::Value(ast::Value::Null.into());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The error for a SELECT-list subquery no scalar plan takes.
+///
+/// A SELECT of other than one column is the PostgreSQL syntax error
+/// (SQLSTATE `42601`). Any other body is a typed refusal.
+fn no_scalar(subquery: &ast::Query) -> SqlError {
+    match subquery.body.as_ref() {
+        SetExpr::Select(select)
+            if select.projection.len() != 1
+                || matches!(
+                    select.projection.as_slice(),
+                    [ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..)]
+                ) =>
+        {
+            SqlError::Parse {
+                detail: "subquery must return only one column".into(),
+            }
+        }
+        _ => SqlError::FeatureNotSupported {
+            detail: "a scalar subquery in the SELECT list must be one SELECT of one \
+                     expression; a set operation or a schema-qualified column is not \
+                     supported there"
+                .into(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::statement::parse_sql;
+    use sqlparser::ast::Statement;
+
+    fn items(sql: &str) -> Vec<ast::SelectItem> {
+        let statements = parse_sql(sql).expect("parse");
+        let Statement::Query(query) = &statements[0] else {
+            panic!("expected query");
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("expected select");
+        };
+        select.projection.clone()
+    }
+
+    /// A subquery in an item counts. One inside IN or EXISTS, or inside
+    /// another subquery, belongs to that query.
+    #[test]
+    fn only_a_top_level_subquery_is_a_select_list_scalar() {
+        assert!(holds_select_list_scalar(&items(
+            "SELECT 1 + (SELECT count(*) FROM o) AS n FROM u"
+        )));
+        assert!(!holds_select_list_scalar(&items(
+            "SELECT id, count(*) FROM u"
+        )));
+        assert!(!holds_select_list_scalar(&items(
+            "SELECT id IN (SELECT (SELECT 1) FROM o) FROM u"
+        )));
+    }
+
+    /// A bare subquery takes the name of its one item. A wider expression
+    /// takes its text.
+    #[test]
+    fn an_unaliased_scalar_item_takes_a_name() {
+        let names: Vec<String> = items(
+            "SELECT (SELECT max(o.amount) AS top FROM o), (SELECT o.k FROM o), \
+             (SELECT count(*) FROM o), 1 + (SELECT 2) FROM u",
+        )
+        .iter()
+        .filter_map(item_expr)
+        .map(|(expr, _)| scalar_item_name(expr))
+        .collect();
+        assert_eq!(names[0], "top");
+        assert_eq!(names[1], "k");
+        assert_eq!(names[2], "count(*)");
+        assert_eq!(names[3], "1 + (select 2)");
+    }
+
+    /// A NULL takes each subquery's place in the item a grouped query plans
+    /// its groups from.
+    #[test]
+    fn the_grouped_items_read_null_for_each_scalar() {
+        let mut expr = match &items("SELECT count(*) + (SELECT 1) FROM u")[0] {
+            ast::SelectItem::UnnamedExpr(expr) => expr.clone(),
+            other => panic!("expected an expression, got {other:?}"),
+        };
+        let _ = VisitMut::visit(&mut expr, &mut NullScalars { query_depth: 0 });
+        assert_eq!(expr.to_string(), "count(*) + NULL");
+    }
+}

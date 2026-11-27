@@ -2,6 +2,8 @@
 
 //! Group-row column qualification.
 
+use nodedb_query::working_field::is_working_field;
+
 use crate::types::SqlExpr;
 
 /// How an expression over the input relations reads a finalized group row.
@@ -19,9 +21,10 @@ pub(super) struct GroupRowNames {
 /// A sub-expression equal to a computed GROUP BY key becomes a reference to
 /// the key's row column. `SqlExpr` has no `PartialEq` (it can carry a subquery
 /// plan), so the match compares the `Debug` rendering. Both sides pass through
-/// `convert_expr`, so equal expressions render identically. Every other column
-/// reference is stripped of its table qualifier and renamed to the name the
-/// row carries it under.
+/// `convert_expr`, so equal expressions render identically. A reference under
+/// a working qualifier reads a scalar subquery's value and keeps it. Every
+/// other column reference is stripped of its table qualifier and renamed to
+/// the name the row carries it under.
 pub(super) fn group_row_columns(expr: SqlExpr, names: &GroupRowNames) -> SqlExpr {
     if !names.computed_keys.is_empty() && !matches!(expr, SqlExpr::Column { .. }) {
         let rendered = format!("{expr:?}");
@@ -35,6 +38,15 @@ pub(super) fn group_row_columns(expr: SqlExpr, names: &GroupRowNames) -> SqlExpr
     let go = |e: SqlExpr| group_row_columns(e, names);
     let go_box = |e: Box<SqlExpr>| Box::new(group_row_columns(*e, names));
     match expr {
+        // A scalar subquery's value sits beside the group row under its
+        // working qualifier, which the joined row keys it by.
+        SqlExpr::Column {
+            table: Some(table),
+            name,
+        } if is_working_field(&table) => SqlExpr::Column {
+            table: Some(table),
+            name,
+        },
         SqlExpr::Column { name, .. } => {
             let name = names
                 .renames

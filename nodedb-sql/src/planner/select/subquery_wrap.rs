@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! WHERE subqueries joined around a single-table read.
+//! WHERE and SELECT-list subqueries joined around a single-table read.
 //!
 //! An `IN` or `EXISTS` subquery becomes a semi or anti join, and a scalar
 //! subquery becomes a scalar cross join, or a scalar left join when it is
-//! correlated. Each wraps the base read in turn.
+//! correlated. Each wraps the base read in turn. A SELECT-list scalar joins
+//! above every WHERE join.
 
 use nodedb_query::working_field::is_working_field;
 
@@ -25,6 +26,21 @@ pub(super) fn wrap_subquery_joins(mut plan: SqlPlan, joins: Vec<SubqueryJoin>) -
         Vec::new()
     };
     wrap_subquery_joins_filtered(plan, joins, moved)
+}
+
+/// `plan` wrapped in the WHERE subquery joins `where_joins`, then in the
+/// SELECT-list scalar joins `select_joins` above them.
+///
+/// Every WHERE conjunct holds below the SELECT-list joins. A scalar left
+/// join's per-row cardinality check then sees only the rows WHERE keeps, as
+/// PostgreSQL evaluates a SELECT-list subquery only for an output row.
+pub(super) fn wrap_where_and_select_joins(
+    plan: SqlPlan,
+    where_joins: Vec<SubqueryJoin>,
+    select_joins: Vec<SubqueryJoin>,
+) -> SqlPlan {
+    let plan = wrap_subquery_joins(plan, where_joins);
+    wrap_subquery_joins_filtered(plan, select_joins, Vec::new())
 }
 
 /// `filters` split by AND conjunct into the conjuncts that read no scalar

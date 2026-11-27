@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Correlated scalar, IN and NOT IN subqueries in WHERE.
+//! Correlated scalar, IN and NOT IN subqueries in WHERE, and scalar
+//! subqueries in the SELECT list.
 //!
-//! Each subquery reads the outer row through an equality in its WHERE
-//! clause. Every expected row is the PostgreSQL result.
+//! Each correlated subquery reads the outer row through an equality in its
+//! WHERE clause. Every expected row is the PostgreSQL result.
 
 use crate::harness::TestServer;
 
@@ -242,38 +243,172 @@ async fn cs_correlated_scalar_under_an_outer_group_by() {
     assert_eq!(rows, vec![list(&["u1", "10"]), list(&["u2", "5"])], "{sql}");
 }
 
+/// Every row of `sql`, each cell as text. NULL reads as an empty cell.
+async fn rows(srv: &TestServer, sql: &str) -> Vec<Vec<String>> {
+    srv.query_rows(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
+    rows.iter().map(|row| list(row)).collect()
+}
+
 /// A scalar subquery in the SELECT list never makes the outer query an
-/// aggregate: there is one row per user, or a typed refusal.
+/// aggregate: there is one row per user.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cs_select_list_scalar_keeps_every_outer_row() {
     let srv = TestServer::start().await;
     seed(&srv).await;
 
     let sql = "SELECT (SELECT count(*) FROM cs_orders) AS n FROM cs_users ORDER BY n";
-    match srv.client.simple_query(sql).await {
-        Ok(messages) => {
-            let rows: Vec<String> = messages
-                .into_iter()
-                .filter_map(|message| match message {
-                    tokio_postgres::SimpleQueryMessage::Row(row) => {
-                        Some(row.get(0).unwrap_or("").to_string())
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(rows, list(&["5", "5", "5"]), "{sql}");
-        }
-        Err(error) => {
-            let code = error
-                .as_db_error()
-                .unwrap_or_else(|| panic!("{sql}: {error:?}"))
-                .code()
-                .code()
-                .to_string();
-            assert!(
-                code == "0A000" || code == "42601",
-                "{sql}: expected a typed refusal, got {code}: {error:?}"
-            );
-        }
-    }
+    assert_eq!(keys(&srv, sql).await, list(&["5", "5", "5"]), "{sql}");
+    // Two rows for every outer row is a cardinality error.
+    let many = "SELECT (SELECT amount FROM cs_orders) AS a FROM cs_users";
+    assert_eq!(sqlstate(&srv, many).await, "21000", "{many}");
+}
+
+/// A correlated SELECT-list scalar reads each user's own value. An empty
+/// group reads NULL, and a count over it reads 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cs_correlated_select_list_scalar_per_outer_row() {
+    let srv = TestServer::start().await;
+    seed(&srv).await;
+
+    let per_user = |value: &str| {
+        format!(
+            "SELECT u.id, (SELECT {value} WHERE t.user_id = u.id) AS v \
+             FROM cs_users u ORDER BY u.id"
+        )
+    };
+    let top = per_user("max(t.tag) FROM cs_tags t");
+    let expected = table(&[&["u1", "gold"], &["u2", "silver"], &["u3", ""]]);
+    assert_eq!(rows(&srv, &top).await, expected, "{top}");
+    let tag = per_user("t.tag FROM cs_tags t");
+    assert_eq!(rows(&srv, &tag).await, expected, "{tag}");
+    let count = per_user("count(*) FROM cs_tags t");
+    let expected = table(&[&["u1", "1"], &["u2", "1"], &["u3", "0"]]);
+    assert_eq!(rows(&srv, &count).await, expected, "{count}");
+
+    let largest = "SELECT u.id, (SELECT max(o.amount) FROM cs_orders o WHERE o.cust_id = u.id) \
+                   AS m FROM cs_users u ORDER BY u.id";
+    let expected = table(&[&["u1", "30"], &["u2", "20"], &["u3", "7"]]);
+    assert_eq!(rows(&srv, largest).await, expected, "{largest}");
+
+    // u1 has two orders. WHERE keeps only u3, whose one order is 7.
+    let sub = "(SELECT o.amount FROM cs_orders o WHERE o.cust_id = u.id)";
+    let kept = format!("SELECT u.id, {sub} AS a FROM cs_users u WHERE u.id = 'u3'");
+    assert_eq!(rows(&srv, &kept).await, table(&[&["u3", "7"]]), "{kept}");
+    let every = format!("SELECT u.id, {sub} AS a FROM cs_users u");
+    assert_eq!(sqlstate(&srv, &every).await, "21000", "{every}");
+}
+
+/// The scalar inside a wider expression, sorted by its alias and by its
+/// position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cs_select_list_scalar_inside_an_expression() {
+    let srv = TestServer::start().await;
+    seed(&srv).await;
+
+    let select = "SELECT u.id, 1 + (SELECT max(o.amount) FROM cs_orders o \
+                  WHERE o.cust_id = u.id) AS x FROM cs_users u";
+    let ascending = format!("{select} ORDER BY x");
+    let expected = table(&[&["u3", "8"], &["u2", "21"], &["u1", "31"]]);
+    assert_eq!(rows(&srv, &ascending).await, expected, "{ascending}");
+    let descending = format!("{select} ORDER BY 2 DESC");
+    let expected = table(&[&["u1", "31"], &["u2", "21"], &["u3", "8"]]);
+    assert_eq!(rows(&srv, &descending).await, expected, "{descending}");
+}
+
+/// Under GROUP BY the scalar evaluates once per group, after the aggregate,
+/// and reads the grouped column. An ungrouped outer column is `42803`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cs_select_list_scalar_per_group() {
+    let srv = TestServer::start().await;
+    seed(&srv).await;
+
+    let names = "SELECT o.cust_id, (SELECT u.name FROM cs_users u WHERE u.id = o.cust_id) \
+                 AS name FROM cs_orders o GROUP BY o.cust_id ORDER BY o.cust_id";
+    let expected = table(&[&["u1", "ann"], &["u2", "bob"], &["u3", "cy"]]);
+    assert_eq!(rows(&srv, names).await, expected, "{names}");
+
+    // u3 has no tag. The sort reads the scalar's alias, then the key.
+    let tagged = "SELECT o.cust_id, sum(o.amount) AS s, \
+                  (SELECT count(*) FROM cs_tags t WHERE t.user_id = o.cust_id) AS n \
+                  FROM cs_orders o GROUP BY o.cust_id ORDER BY n, o.cust_id";
+    let expected = table(&[&["u3", "7", "0"], &["u1", "40", "1"], &["u2", "25", "1"]]);
+    assert_eq!(rows(&srv, tagged).await, expected, "{tagged}");
+
+    let ungrouped = "SELECT o.cust_id, (SELECT u.name FROM cs_users u WHERE u.id = o.k) \
+                     FROM cs_orders o GROUP BY o.cust_id";
+    assert_eq!(sqlstate(&srv, ungrouped).await, "42803", "{ungrouped}");
+}
+
+/// An aggregate with no GROUP BY keeps its one row beside the scalar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cs_select_list_scalar_beside_an_ungrouped_aggregate() {
+    let srv = TestServer::start().await;
+    seed(&srv).await;
+
+    let sql = "SELECT count(*), (SELECT max(amount) FROM cs_orders) FROM cs_users";
+    assert_eq!(rows(&srv, sql).await, table(&[&["3", "30"]]), "{sql}");
+}
+
+/// A SELECT with no FROM clause reads each scalar once. An empty subquery
+/// reads NULL, and one of two or more rows is a cardinality error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cs_select_list_scalar_without_from() {
+    let srv = TestServer::start().await;
+    seed(&srv).await;
+
+    let count = "SELECT (SELECT count(*) FROM cs_orders)";
+    assert_eq!(rows(&srv, count).await, table(&[&["5"]]), "{count}");
+    let plus = "SELECT (SELECT max(amount) FROM cs_orders) + 1 AS m";
+    assert_eq!(rows(&srv, plus).await, table(&[&["31"]]), "{plus}");
+    let empty = "SELECT (SELECT amount FROM cs_orders WHERE amount > 100) AS e";
+    assert_eq!(rows(&srv, empty).await, table(&[&[""]]), "{empty}");
+    let many = "SELECT (SELECT amount FROM cs_orders) AS a";
+    assert_eq!(sqlstate(&srv, many).await, "21000", "{many}");
+}
+
+/// DISTINCT ON over the groups keeps the first group of each scalar value:
+/// u3 has no tag, and u1 sorts before u2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cs_select_list_scalar_distinct_on_groups() {
+    let srv = TestServer::start().await;
+    seed(&srv).await;
+
+    let sql = "SELECT DISTINCT ON (s) o.cust_id, \
+               (SELECT count(*) FROM cs_tags t WHERE t.user_id = o.cust_id) AS s \
+               FROM cs_orders o GROUP BY o.cust_id ORDER BY s, o.cust_id";
+    let expected = table(&[&["u3", "0"], &["u1", "1"]]);
+    assert_eq!(rows(&srv, sql).await, expected, "{sql}");
+}
+
+/// A grouped timeseries query sorts by an aggregate its SELECT list does
+/// not show: host b peaks at 5, host a at 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cs_select_list_scalar_sorts_timeseries_groups_by_a_hidden_aggregate() {
+    let srv = TestServer::start().await;
+    seed(&srv).await;
+    exec_all(
+        &srv,
+        &[
+            "CREATE COLLECTION cs_metrics (ts BIGINT TIME_KEY, host TEXT, v BIGINT) \
+             WITH (engine='timeseries')",
+            "INSERT INTO cs_metrics (ts, host, v) VALUES (1700000000000, 'a', 1)",
+            "INSERT INTO cs_metrics (ts, host, v) VALUES (1700000000001, 'a', 4)",
+            "INSERT INTO cs_metrics (ts, host, v) VALUES (1700000000002, 'b', 3)",
+            "INSERT INTO cs_metrics (ts, host, v) VALUES (1700000000003, 'b', 5)",
+        ],
+    )
+    .await;
+
+    let sql = "SELECT host, (SELECT count(*) FROM cs_users) AS n FROM cs_metrics \
+               GROUP BY host ORDER BY max(v) DESC";
+    assert_eq!(
+        rows(&srv, sql).await,
+        table(&[&["b", "3"], &["a", "3"]]),
+        "{sql}"
+    );
 }

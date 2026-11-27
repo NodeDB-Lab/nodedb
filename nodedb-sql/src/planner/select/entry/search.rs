@@ -19,6 +19,7 @@ use crate::planner::select::order_by::{
 use crate::planner::select::query_tail::QueryTail;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
 use crate::planner::select::select_stmt::{has_aggregation, plan_select};
+use crate::planner::subquery::{holds_select_list_scalar, name_scalar_sort_keys};
 use crate::temporal::TemporalScope;
 use crate::types::{Projection, SqlCatalog, SqlPlan};
 use sqlparser::ast::{Query, Select};
@@ -48,7 +49,15 @@ pub(super) fn plan_select_query(
     let select_positioned = resolve_select_positions(select, &mut stars)?;
     let positioned = resolve_order_positions(query_order_by, &select.projection, &mut stars)?;
     let select = &*select_positioned;
-    let query_order_by = positioned.as_deref();
+    // A key that is an item holding a scalar subquery sorts by the item's
+    // value, which the item projects under its alias.
+    let named = positioned
+        .as_deref()
+        .and_then(|order_by| name_scalar_sort_keys(order_by, &select.projection));
+    let query_order_by = match &named {
+        Some(order_by) => Some(order_by),
+        None => positioned.as_deref(),
+    };
     // ORDER BY / LIMIT belong to the query, not to its SELECT body,
     // but the scan planner needs them to pick an access path that can
     // honour them — so they travel down with the SELECT.
@@ -77,13 +86,19 @@ pub(super) fn plan_select_query(
         SqlPlan::Scan { collection, .. } => Some(collection.clone()),
         _ => None,
     };
-    if let Some(order_by) = query_order_by {
+    // A grouped SELECT list that holds a scalar subquery plans a tail over
+    // the groups. The tail holds the ORDER BY, DISTINCT and the SELECT list.
+    let grouped = has_aggregation(select, functions);
+    let grouped_scalars = grouped && holds_select_list_scalar(&select.projection);
+    if let Some(order_by) = query_order_by
+        && !grouped_scalars
+    {
         plan = apply_order_by(&plan, order_by, functions, &select.projection, &scope)?;
     }
     // DISTINCT over groups reads the sorted group rows, and LIMIT then cuts
     // the rows it keeps.
-    let grouped = has_aggregation(select, functions);
-    let grouped_distinct = grouped && !matches!(select_distinct(select)?, SelectDistinct::None);
+    let grouped_distinct =
+        grouped && !grouped_scalars && !matches!(select_distinct(select)?, SelectDistinct::None);
     if grouped_distinct {
         plan = distinct_over_groups(
             plan,
@@ -160,8 +175,8 @@ pub(super) fn plan_select_query(
     let plan = crate::planner::search_tail::lift_search_computed(plan, functions);
     // ORDER BY and LIMIT sit on the aggregate by now, so the wrap
     // only restates the output columns around it. A DISTINCT tail over the
-    // groups restates them already.
-    if grouped_distinct {
+    // groups restates them already, as does the tail over joined scalars.
+    if grouped_distinct || grouped_scalars {
         return Ok(plan);
     }
     wrap_aggregate_cp_items(plan, &select.projection, grouped, functions, &scope)

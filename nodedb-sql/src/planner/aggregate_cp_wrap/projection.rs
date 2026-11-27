@@ -2,6 +2,8 @@
 
 //! Grouped output projection: the SELECT list restated over the group rows.
 
+use nodedb_query::working_field::is_working_field;
+
 use super::expression::{GroupRowNames, group_row_columns};
 use crate::aggregate_walk::contains_aggregate;
 use crate::error::{Result, SqlError};
@@ -129,6 +131,41 @@ impl<'a> GroupRow<'a> {
                 .map(|(key, name)| (format!("{key:?}"), name.clone()))
                 .collect(),
         }
+    }
+}
+
+/// The name the finalized group rows of `plan` carry the GROUP BY column
+/// `field` under. `field` names the column as the grouped input rows key
+/// it: bare, or `qualifier.column` over a join's merged rows. `None` when no
+/// GROUP BY key is that column.
+pub(crate) fn group_row_column(plan: &SqlPlan, field: &str) -> Result<Option<String>> {
+    let row = GroupRow::of(plan)?;
+    Ok(row
+        .group_by
+        .iter()
+        .zip(&row.row_names)
+        .find_map(|(key, row_name)| match key {
+            SqlExpr::Column { table, name } if names_field(table.as_deref(), name, field) => {
+                Some(row_name.clone())
+            }
+            _ => None,
+        }))
+}
+
+/// `expr`, an expression over the input relations, read from the finalized
+/// group rows of `plan`. Each column drops its qualifier and takes the name
+/// the rows carry it under. A reference to a scalar subquery's value keeps
+/// its working qualifier.
+pub(crate) fn group_row_expr(plan: &SqlPlan, expr: SqlExpr) -> Result<SqlExpr> {
+    Ok(group_row_columns(expr, &GroupRow::of(plan)?.names()))
+}
+
+/// Whether the column `table.name` is the input field `field`. A qualifier
+/// on only one side names the same column as none.
+fn names_field(table: Option<&str>, name: &str, field: &str) -> bool {
+    match field.rsplit_once('.') {
+        Some((qualifier, column)) => column == name && table.is_none_or(|table| table == qualifier),
+        None => field == name,
     }
 }
 
@@ -284,6 +321,8 @@ fn computed_over_group_row(
 
 /// Refuse an item that reads a column the finalized group row does not
 /// carry: a column that is neither a GROUP BY key nor inside an aggregate.
+/// A scalar subquery's value is joined beside the group row under a working
+/// key, so an item reads it.
 ///
 /// A column inside a GROUP BY expression is not a key by itself. With
 /// `GROUP BY x / 0`, the item `x` reads no key, as PostgreSQL rules. The item
@@ -291,9 +330,10 @@ fn computed_over_group_row(
 /// the key's row column.
 fn require_group_row_columns(expr: &SqlExpr, readable: &[&str]) -> Result<()> {
     match referenced_columns(expr).into_iter().find(|column| {
-        !readable
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(column))
+        !is_working_field(column)
+            && !readable
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(column))
     }) {
         Some(column) => Err(SqlError::UngroupedColumn { column }),
         None => Ok(()),
@@ -309,4 +349,20 @@ fn slot_row_name(slot: AggOutputSlot, row: &GroupRow<'_>) -> Result<String> {
     .ok_or_else(|| SqlError::Unsupported {
         detail: format!("aggregate output slot {slot:?} names no output column"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_field;
+
+    /// A qualified field names a key of its qualifier or a bare key. A bare
+    /// field names a key of that column under any qualifier.
+    #[test]
+    fn a_field_names_its_group_key_column() {
+        assert!(names_field(None, "cust_id", "o.cust_id"));
+        assert!(names_field(Some("o"), "cust_id", "o.cust_id"));
+        assert!(names_field(None, "cust_id", "cust_id"));
+        assert!(!names_field(Some("u"), "cust_id", "o.cust_id"));
+        assert!(!names_field(None, "k", "o.cust_id"));
+    }
 }

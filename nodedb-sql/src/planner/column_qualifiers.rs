@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Dropping the qualifier of the columns that name given relations.
+//! Dropping the qualifier of the columns that name given relations, and
+//! renaming a bare column.
 //!
 //! The rows of one relation carry its columns unqualified. An expression
 //! over such rows names each of that relation's columns bare. A column of
@@ -11,17 +12,27 @@ use crate::types::SqlExpr;
 /// `expr` with each column qualified by one of `names` unqualified. Every
 /// other column keeps its qualifier.
 pub(crate) fn unqualify_columns(expr: &mut SqlExpr, names: &[&str]) {
-    requalify(expr, &|table: Option<&str>| {
-        table
-            .filter(|table| !names.contains(table))
-            .map(str::to_string)
+    requalify(expr, &|table: &mut Option<String>, _: &mut String| {
+        if table.as_deref().is_some_and(|table| names.contains(&table)) {
+            *table = None;
+        }
     });
 }
 
-/// Rewrite each column of `expr` to the qualifier `qualifier` gives it.
-fn requalify(expr: &mut SqlExpr, qualifier: &impl Fn(Option<&str>) -> Option<String>) {
+/// `expr` with each unqualified column named `from` renamed to `to`.
+pub(crate) fn rename_bare_column(expr: &mut SqlExpr, from: &str, to: &str) {
+    requalify(expr, &|table: &mut Option<String>, name: &mut String| {
+        if table.is_none() && name == from {
+            *name = to.to_string();
+        }
+    });
+}
+
+/// Rewrite each column of `expr` with `qualifier`, which can change its
+/// qualifier and its name.
+fn requalify(expr: &mut SqlExpr, qualifier: &impl Fn(&mut Option<String>, &mut String)) {
     match expr {
-        SqlExpr::Column { table, .. } => *table = qualifier(table.as_deref()),
+        SqlExpr::Column { table, name } => qualifier(table, name),
         SqlExpr::Literal(_) | SqlExpr::Wildcard | SqlExpr::Subquery(_) => {}
         SqlExpr::BinaryOp { left, right, .. } => {
             requalify(left, qualifier);

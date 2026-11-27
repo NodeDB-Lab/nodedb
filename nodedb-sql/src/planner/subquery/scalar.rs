@@ -43,7 +43,8 @@ pub(super) struct ScalarSubqueryResult {
 /// cardinality error (SQLSTATE `21000`).
 ///
 /// `index` is the subquery's position among the scalar subqueries of one
-/// WHERE clause. `outer` is the enclosing query's scope. A subquery that
+/// query: its WHERE clause first, then its SELECT list. `outer` is the
+/// enclosing query's scope. A subquery that
 /// reads it plans as a scalar left join keyed on its correlation columns.
 pub(super) fn try_plan_scalar_subquery(
     subquery: &ast::Query,
@@ -131,11 +132,12 @@ fn alias_scalar_item(query: &ast::Query, value_key: &str) -> Option<ast::Query> 
     Some(aliased)
 }
 
-/// The working qualifier of the scalar subquery at WHERE position `index`.
+/// The working qualifier of the scalar subquery at position `index` of its
+/// query.
 ///
 /// It starts with the working-field mark, so no identifier names it and the
 /// response star leaves its keys out. The position keeps two scalars of one
-/// WHERE apart. The hash of the subquery's text keeps a scalar nested in
+/// query apart. The hash of the subquery's text keeps a scalar nested in
 /// another apart from it, since the outer text holds the inner one.
 pub(super) fn scalar_value_qualifier(index: usize, subquery: &ast::Query) -> String {
     let mut hasher = DefaultHasher::new();

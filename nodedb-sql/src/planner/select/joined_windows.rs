@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Window functions over one collection that WHERE subqueries join around.
+//! Window functions over one collection that subqueries join around.
 //!
 //! An `IN` or `EXISTS` subquery becomes a semi or anti join around the scan.
 //! The join drops the rows the subquery rejects. A window reads only the
 //! rows WHERE keeps, so it evaluates in a tail over the join's rows and never
 //! in the scan. A star beside an evaluated entry projects in the same tail,
-//! since a join evaluates no entry beside a star. The join keys each field
+//! since a join evaluates no entry beside a star. So does DISTINCT, which
+//! reads the projected rows. A SELECT-list scalar joins above the WHERE
+//! joins, and the tail reads its value. The join keys each field
 //! `<table>.<column>`, so the windows and the SELECT list name the fields
 //! that way.
 
 use sqlparser::ast;
 
-use super::subquery_wrap::wrap_subquery_joins;
+use super::subquery_wrap::wrap_where_and_select_joins;
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::cp_projection::cp_entries_over_merged_rows;
@@ -35,6 +37,8 @@ pub(super) struct WindowsOverJoinedRows<'a> {
     pub filters: Vec<Filter>,
     /// The WHERE subqueries, joined around the scan.
     pub subquery_joins: Vec<SubqueryJoin>,
+    /// The SELECT-list scalar subqueries, joined above the WHERE joins.
+    pub select_joins: Vec<SubqueryJoin>,
     /// Whether the SELECT is `DISTINCT`.
     pub distinct: bool,
     pub temporal: TemporalScope,
@@ -56,6 +60,7 @@ pub(super) fn plan_windows_over_joined_rows(
         table,
         filters,
         subquery_joins,
+        select_joins,
         distinct,
         temporal,
     } = args;
@@ -77,7 +82,7 @@ pub(super) fn plan_windows_over_joined_rows(
         has_auto_tier: table.info.has_auto_tier,
     })?;
     let plan = window_tail(
-        wrap_subquery_joins(scan, subquery_joins),
+        wrap_where_and_select_joins(scan, subquery_joins, select_joins),
         clauses.window_functions,
         clauses.projection,
         distinct,

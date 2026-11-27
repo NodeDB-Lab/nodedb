@@ -5,15 +5,18 @@
 //! A join chain, a LATERAL join, or both emit merged rows keyed
 //! `qualifier.column`. WHERE subqueries become semi, anti or cross joins over
 //! those rows. The rest of WHERE, the SELECT list, DISTINCT, DISTINCT ON,
-//! GROUP BY and aggregates read them. A join holds its own filters and
-//! SELECT list. Any other plan takes a tail that applies them.
+//! GROUP BY and aggregates read them. A SELECT-list scalar subquery joins
+//! above the rows WHERE keeps, or above the groups of a grouped query. A
+//! join holds its own filters and SELECT list. Any other plan takes a tail
+//! that applies them.
 
 use sqlparser::ast::{self, Select};
 
 use super::distinct_on::{DistinctOn, SelectDistinct, plan_distinct_on, select_distinct};
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
-use crate::resolver::columns::TableScope;
+use crate::planner::subquery::{SelectListQuery, extract_select_list_scalars};
+use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::types::*;
 
 /// A SELECT body over the merged rows of `plan`.
@@ -42,7 +45,7 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         order_by,
     } = joined;
     // The rest of WHERE resolves a scalar subquery's value by its name.
-    let (subquery_joins, effective_where, where_scope) = match &select.selection {
+    let (subquery_joins, effective_where, where_scope, where_scalars) = match &select.selection {
         Some(expr) => {
             let extraction = crate::planner::subquery::extract_subqueries(
                 expr, scope, catalog, functions, temporal,
@@ -51,12 +54,31 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
                 extraction.joins,
                 extraction.remaining_where,
                 extraction.where_scope,
+                extraction.scalar_count,
             )
         }
-        None => (Vec::new(), None, scope.clone()),
+        None => (Vec::new(), None, scope.clone(), 0),
+    };
+    // A scalar subquery in the SELECT list joins above the rows WHERE keeps.
+    // Each item reads its value by the working qualifier `item_scope` adds.
+    let select_scalars = extract_select_list_scalars(SelectListQuery {
+        items: &select.projection,
+        outer: scope,
+        first_index: where_scalars,
+        catalog,
+        functions,
+        temporal,
+    })?;
+    let item_scope = match &select_scalars {
+        Some(scalars) => scalars.item_scope(scope)?,
+        None => scope.clone(),
+    };
+    let items = match &select_scalars {
+        Some(scalars) => scalars.items.as_slice(),
+        None => select.projection.as_slice(),
     };
     let projection = crate::planner::cp_projection::cp_entries_over_merged_rows(
-        crate::planner::select::convert_projection(&select.projection, scope)?,
+        crate::planner::select::convert_projection(items, &item_scope)?,
     );
     let filters = match &effective_where {
         Some(expr) => crate::planner::select::convert_where_to_filters(expr, &where_scope)?,
@@ -80,14 +102,25 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         // aggregate is always the generic aggregate, so ORDER BY need not be
         // inspected for aggregates of its own.
         let input = with_filters(plan, filters);
+        // The groups plan with NULL in each scalar's place. The scalars join
+        // above the groups.
+        let grouped_select;
+        let agg_select = match &select_scalars {
+            Some(scalars) => {
+                grouped_select =
+                    crate::planner::select::with_projection(select, scalars.null_items.clone());
+                &grouped_select
+            }
+            None => select,
+        };
         let clauses = crate::planner::aggregate_clauses::plan_aggregate_clauses(
-            select,
+            agg_select,
             None,
             &[],
             scope,
             functions,
         )?;
-        return Ok(SqlPlan::Aggregate {
+        let aggregate = SqlPlan::Aggregate {
             input: Box::new(input),
             group_by: clauses.group_by,
             group_by_aliases: clauses.group_by_aliases,
@@ -97,8 +130,37 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
             limit: crate::planner::aggregate::AGGREGATE_NO_LIMIT,
             grouping_sets: clauses.grouping_sets,
             sort_keys: Vec::new(),
-        });
+        };
+        return match select_scalars {
+            // The group rows key each field by bare column name.
+            Some(scalars) => crate::planner::select::plan_grouped_scalars(
+                crate::planner::select::GroupedScalars {
+                    grouped: aggregate,
+                    scalars,
+                    order_by,
+                    distinct: select_distinct(select)?,
+                    functions,
+                    scope: &scope.clone().with_column_naming(ColumnNaming::OutputRow),
+                },
+            ),
+            None => Ok(aggregate),
+        };
     }
+
+    // Every WHERE conjunct holds below the SELECT-list scalar joins, so a
+    // scalar left join's per-row cardinality check sees only the rows WHERE
+    // keeps.
+    let (plan, filters) = match select_scalars {
+        Some(scalars) => (
+            crate::planner::select::wrap_subquery_joins_filtered(
+                with_filters(plan, filters),
+                scalars.joins,
+                Vec::new(),
+            ),
+            Vec::new(),
+        ),
+        None => (plan, filters),
+    };
 
     match select_distinct(select)? {
         SelectDistinct::None => Ok(with_select_list(plan, projection, filters, false)),
@@ -109,7 +171,7 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
             projection,
             on,
             order_by,
-            scope,
+            scope: &item_scope,
         }),
     }
 }

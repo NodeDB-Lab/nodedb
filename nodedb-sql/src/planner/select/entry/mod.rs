@@ -31,6 +31,8 @@ mod query;
 mod search;
 #[cfg(test)]
 mod search_over_relation;
+#[cfg(test)]
+mod select_list_scalar;
 
 pub use query::{plan_query, plan_statement_query};
 

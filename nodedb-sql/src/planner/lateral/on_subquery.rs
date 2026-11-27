@@ -75,6 +75,7 @@ impl OnSubqueryScope<'_> {
             joins,
             remaining_where,
             where_scope,
+            ..
         } = extract_subqueries(
             predicate,
             self.rows_scope,

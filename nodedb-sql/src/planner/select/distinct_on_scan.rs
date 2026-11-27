@@ -15,7 +15,7 @@
 use sqlparser::ast;
 
 use super::joined_windows::{JoinedRowClauses, joined_row_clauses, window_tail};
-use super::subquery_wrap::wrap_subquery_joins;
+use super::subquery_wrap::wrap_where_and_select_joins;
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::column_qualifiers::unqualify_columns;
@@ -39,6 +39,8 @@ pub(super) struct ScanDistinctOn<'a> {
     pub window_functions: Vec<WindowSpec>,
     /// The WHERE subqueries, joined around the scan.
     pub subquery_joins: Vec<SubqueryJoin>,
+    /// The SELECT-list scalar subqueries, joined above the WHERE joins.
+    pub select_joins: Vec<SubqueryJoin>,
     /// The group key expressions.
     pub on: &'a [ast::Expr],
     /// The query's ORDER BY, which picks each group's first row.
@@ -60,13 +62,14 @@ pub(super) fn plan_scan_distinct_on(args: ScanDistinctOn<'_>) -> Result<(SqlPlan
         functions,
         window_functions,
         subquery_joins,
+        select_joins,
         on,
         order_by,
         scope,
         temporal,
         qualifiers,
     } = args;
-    let joined = !subquery_joins.is_empty();
+    let joined = !subquery_joins.is_empty() || !select_joins.is_empty();
     // Over joined rows the windows move from the scan to a tail over the
     // join, so they read only the rows WHERE keeps.
     let (rows_scope, projection, tail_windows, scan_windows) = if joined {
@@ -114,7 +117,7 @@ pub(super) fn plan_scan_distinct_on(args: ScanDistinctOn<'_>) -> Result<(SqlPlan
     })?;
     // The window tail keeps every joined field beside each window's value.
     let input = window_tail(
-        wrap_subquery_joins(scan, subquery_joins),
+        wrap_where_and_select_joins(scan, subquery_joins, select_joins),
         tail_windows,
         vec![Projection::Star],
         false,

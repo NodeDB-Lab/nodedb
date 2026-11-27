@@ -6,14 +6,16 @@ use sqlparser::ast::{self, Select};
 
 use super::array_from::try_plan_array_from;
 use super::derived_from::try_plan_derived_from;
+use super::grouped_scalars::{GroupedScalars, plan_grouped_scalars};
 use super::helpers::{convert_projection, convert_where_to_filters};
 use super::query_tail::QueryTail;
-use super::subquery_wrap::wrap_subquery_joins;
+use super::subquery_wrap::{wrap_subquery_joins, wrap_where_and_select_joins};
 use super::where_search::{SearchBodyClauses, refuse_dropped_clauses, try_extract_where_search};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::ast_helpers::{single_table_qualifiers, strip_single_table_qualifiers};
 use crate::planner::join::distinct_on::{SelectDistinct, select_distinct};
+use crate::planner::subquery::{SelectListQuery, extract_select_list_scalars};
 use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::temporal::TemporalScope;
 use crate::types::*;
@@ -74,61 +76,9 @@ pub(super) fn plan_select(
 
     // 2. Handle constant queries (no FROM clause): SELECT 1, SELECT 'hello', etc.
     if select.from.is_empty() {
-        // Intercept maintenance functions (ARRAY_FLUSH / ARRAY_COMPACT)
-        // before falling through to constant evaluation.
-        if let Some(plan) =
-            crate::planner::array_fn::try_plan_array_maint_fn(&select.projection, catalog)?
-        {
-            return Ok(PlannedSelect { plan, scope });
-        }
-        let projection = convert_projection(&select.projection, &scope)?;
-        let mut columns = Vec::new();
-        let mut values = Vec::new();
-        let mut cast_types = Vec::new();
-        let mut volatile = false;
-        for (i, proj) in projection.iter().enumerate() {
-            cast_types.push(match proj {
-                Projection::Computed {
-                    expr: SqlExpr::Cast { to_type, .. },
-                    ..
-                } => Some(to_type.clone()),
-                // An integer expression folds to an `i64`. Its PostgreSQL
-                // width types the column: `SELECT 1` is `integer`, and
-                // `SELECT 1::INT8 * 2` is `bigint`.
-                Projection::Computed { expr, .. } => crate::resolver::expr::int_width_of(
-                    expr,
-                    &crate::resolver::ColumnScope::Relations(&scope),
-                )
-                .map(|width| width.type_name().to_ascii_uppercase()),
-                _ => None,
-            });
-            match proj {
-                Projection::Computed { expr, alias } => {
-                    columns.push(alias.clone());
-                    volatile |= crate::types::plan::expr_is_volatile(expr);
-                    values.push(crate::planner::catalog_expr_fold::eval_catalog_constant(
-                        expr, catalog, functions,
-                    )?);
-                }
-                Projection::Column(name) => {
-                    columns.push(name.clone());
-                    values.push(SqlValue::Null);
-                }
-                _ => {
-                    columns.push(format!("col{i}"));
-                    values.push(SqlValue::Null);
-                }
-            }
-        }
-        return Ok(PlannedSelect {
-            plan: SqlPlan::ConstantResult {
-                columns,
-                values,
-                cast_types,
-                volatile,
-            },
-            scope,
-        });
+        return super::constant_select::plan_constant_select(
+            select, catalog, functions, temporal, scope,
+        );
     }
 
     // 3. Check for JOINs, including LATERAL and a comma LATERAL.
@@ -167,17 +117,43 @@ pub(super) fn plan_select(
 
     // 4. Extract subqueries from WHERE and rewrite them as joins. The rest
     // of WHERE resolves a scalar subquery's value by its name.
-    let (subquery_joins, effective_where, where_scope) = if let Some(expr) = &select.selection {
-        let extraction = crate::planner::subquery::extract_subqueries(
-            expr, &scope, catalog, functions, temporal,
-        )?;
-        (
-            extraction.joins,
-            extraction.remaining_where,
-            extraction.where_scope,
-        )
-    } else {
-        (Vec::new(), None, scope.clone())
+    let (subquery_joins, effective_where, where_scope, where_scalars) =
+        if let Some(expr) = &select.selection {
+            let extraction = crate::planner::subquery::extract_subqueries(
+                expr, &scope, catalog, functions, temporal,
+            )?;
+            (
+                extraction.joins,
+                extraction.remaining_where,
+                extraction.where_scope,
+                extraction.scalar_count,
+            )
+        } else {
+            (Vec::new(), None, scope.clone(), 0)
+        };
+
+    // 4b. Scalar subqueries in the SELECT list join above the rows WHERE
+    // keeps. Each item reads its scalar's value by the working qualifier,
+    // which only `item_scope` resolves.
+    let select_scalars = extract_select_list_scalars(SelectListQuery {
+        items: &select.projection,
+        outer: &scope,
+        first_index: where_scalars,
+        catalog,
+        functions,
+        temporal,
+    })?;
+    let item_scope = match &select_scalars {
+        Some(scalars) => scalars.item_scope(&scope)?,
+        None => scope.clone(),
+    };
+    let scalar_select;
+    let select = match &select_scalars {
+        Some(scalars) => {
+            scalar_select = with_projection(select, scalars.items.clone());
+            &scalar_select
+        }
+        None => select,
     };
 
     // 5. Convert remaining WHERE filters. When a WHERE clause is present the
@@ -192,7 +168,7 @@ pub(super) fn plan_select(
             // Check for search-triggering functions in WHERE. The resolved
             // SELECT target list is threaded through so the search plan
             // self-describes its output columns.
-            let where_projection = convert_projection(&select.projection, &scope)?;
+            let where_projection = convert_projection(&select.projection, &item_scope)?;
             if let Some(plan) = try_extract_where_search(
                 expr,
                 table,
@@ -206,11 +182,13 @@ pub(super) fn plan_select(
                 refuse_dropped_clauses(
                     &plan,
                     SearchBodyClauses {
-                        has_subqueries: !subquery_joins.is_empty(),
+                        has_subqueries: !subquery_joins.is_empty() || select_scalars.is_some(),
                         aggregates: has_aggregation(select, functions),
                         distinct: !matches!(select_distinct(select)?, SelectDistinct::None),
                         windows: !crate::planner::window::extract_window_functions(
-                            select, functions, &scope,
+                            select,
+                            functions,
+                            &item_scope,
                         )?
                         .is_empty(),
                     },
@@ -238,9 +216,19 @@ pub(super) fn plan_select(
         } else {
             scope.clone()
         };
+        // The groups plan with NULL in each scalar's place. The scalars join
+        // above the groups.
+        let grouped_select;
+        let agg_select = match &select_scalars {
+            Some(scalars) => {
+                grouped_select = with_projection(select, scalars.null_items.clone());
+                &grouped_select
+            }
+            None => select,
+        };
         let mut plan = crate::planner::aggregate::plan_aggregate(
             crate::planner::aggregate::AggregateQuery {
-                select,
+                select: agg_select,
                 order_by: tail.order_by,
                 table,
                 filters: &filters,
@@ -267,19 +255,32 @@ pub(super) fn plan_select(
             );
             **input = wrap_subquery_joins(*base_input, subquery_joins);
         }
+        let plan = match select_scalars {
+            Some(scalars) => plan_grouped_scalars(GroupedScalars {
+                grouped: plan,
+                scalars,
+                order_by: tail.order_by,
+                distinct: select_distinct(select)?,
+                functions,
+                scope: &scope,
+            })?,
+            None => plan,
+        };
         return Ok(PlannedSelect { plan, scope });
     }
+    let select_joins = select_scalars.map_or_else(Vec::new, |scalars| scalars.joins);
+    let joined = !subquery_joins.is_empty() || !select_joins.is_empty();
 
     // 7. Convert projection (reuse the WHERE-search conversion if we already
     // did it in step 5, to avoid converting the same projection twice).
     let projection = match cached_projection {
         Some(p) => p,
-        None => convert_projection(&select.projection, &scope)?,
+        None => convert_projection(&select.projection, &item_scope)?,
     };
 
     // 8. Convert window functions (SELECT with OVER).
     let window_functions =
-        crate::planner::window::extract_window_functions(select, functions, &scope)?;
+        crate::planner::window::extract_window_functions(select, functions, &item_scope)?;
 
     // 8b. DISTINCT ON ranks the stored rows before the SELECT list narrows
     // them, so it plans its own scan.
@@ -294,9 +295,10 @@ pub(super) fn plan_select(
                 functions,
                 window_functions,
                 subquery_joins,
+                select_joins,
                 on,
                 order_by: tail.order_by,
-                scope: &scope,
+                scope: &item_scope,
                 temporal,
                 qualifiers: &valid_qualifiers,
             },
@@ -304,22 +306,25 @@ pub(super) fn plan_select(
         return Ok(PlannedSelect { plan, scope });
     }
 
-    // 8c. WHERE subqueries join around the scan and drop rows. A window
+    // 8c. Subqueries join around the scan, and WHERE's drop rows. A window
     // reads only the rows WHERE keeps, so it evaluates over the join's rows.
-    // A star beside an evaluated entry projects there too: a join evaluates
-    // no entry beside a star.
-    if !subquery_joins.is_empty()
+    // An evaluated entry projects there too: the join keys each field
+    // `<table>.<column>`, and the tail names the fields that way. DISTINCT
+    // reads the projected rows, so it removes duplicates in that tail.
+    if joined
         && (!window_functions.is_empty()
-            || crate::planner::cp_projection::star_beside_evaluated(&projection))
+            || crate::planner::cp_projection::holds_evaluated_entry(&projection)
+            || matches!(distinct, SelectDistinct::All))
     {
         let (plan, scope) = super::joined_windows::plan_windows_over_joined_rows(
             super::joined_windows::WindowsOverJoinedRows {
                 select,
                 functions,
-                scope: &scope,
+                scope: &item_scope,
                 table,
                 filters,
                 subquery_joins,
+                select_joins,
                 distinct: matches!(distinct, SelectDistinct::All),
                 temporal,
             },
@@ -328,10 +333,10 @@ pub(super) fn plan_select(
     }
 
     // 9. Build base scan plan.
-    let scan_projection = if subquery_joins.is_empty() {
-        projection.clone()
-    } else {
+    let scan_projection = if joined {
         Vec::new()
+    } else {
+        projection.clone()
     };
 
     // The enclosing query's ORDER BY / LIMIT are resolved here, before
@@ -345,14 +350,14 @@ pub(super) fn plan_select(
     // ordering and bounding the join's input instead of its output would
     // answer the query from the wrong rows. Those clauses land on the join
     // itself downstream — the same reason `scan_projection` is empty here.
-    let (sort_keys, limit, offset) = if subquery_joins.is_empty() {
+    let (sort_keys, limit, offset) = if joined {
+        (Vec::new(), None, 0)
+    } else {
         let (limit, offset) = tail.limit_offset()?;
         // ORDER BY resolves against the output names the SELECT list
         // introduces as well as the input columns.
         let order_scope = scope.with_output_names(super::select_output_aliases(&select.projection));
         (tail.sort_keys(&order_scope)?, limit, offset)
-    } else {
-        (Vec::new(), None, 0)
     };
 
     let rules = crate::engine_rules::resolve_engine_rules(table.info.engine);
@@ -372,8 +377,9 @@ pub(super) fn plan_select(
         has_auto_tier: table.info.has_auto_tier,
     })?;
 
-    // 10. Wrap with subquery joins (semi/anti/cross) if any.
-    let mut plan = wrap_subquery_joins(plan, subquery_joins);
+    // 10. Wrap with the WHERE subquery joins (semi/anti/cross), then the
+    // SELECT-list scalar joins above the rows they keep.
+    let mut plan = wrap_where_and_select_joins(plan, subquery_joins, select_joins);
 
     if let SqlPlan::Join {
         projection: ref mut join_projection,
@@ -384,6 +390,13 @@ pub(super) fn plan_select(
     }
 
     Ok(PlannedSelect { plan, scope })
+}
+
+/// `select` with its SELECT list replaced by `items`.
+pub(crate) fn with_projection(select: &Select, items: Vec<ast::SelectItem>) -> Select {
+    let mut out = select.clone();
+    out.projection = items;
+    out
 }
 
 /// Check if a SELECT has aggregation (GROUP BY or aggregate functions in projection).

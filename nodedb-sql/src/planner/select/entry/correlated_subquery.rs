@@ -217,16 +217,13 @@ fn unsupported_correlated_shapes_are_refused() {
 }
 
 /// A scalar subquery in the SELECT list never makes the outer query an
-/// aggregate.
+/// aggregate. It joins above the outer rows as a scalar cross join.
 #[test]
 fn a_select_list_scalar_does_not_aggregate_the_outer_query() {
-    match try_plan_select_sql("SELECT (SELECT count(*) FROM orders) AS n FROM users") {
-        Ok(plan) => assert!(!matches!(plan, SqlPlan::Aggregate { .. }), "{plan:?}"),
-        Err(error) => assert!(
-            !matches!(error, SqlError::UngroupedColumn { .. }),
-            "{error:?}"
-        ),
-    }
+    let plan = plan_select_sql("SELECT (SELECT count(*) FROM orders) AS n FROM users");
+    let (join_type, on, _, _) = root_join(&plan);
+    assert_eq!(join_type, JoinType::ScalarCross);
+    assert!(on.is_empty());
 }
 
 /// A WHERE conjunct that reads no scalar value stays on the outer scan,

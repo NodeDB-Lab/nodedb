@@ -33,6 +33,9 @@ pub struct SubqueryExtraction {
     /// The scope `remaining_where` resolves against: the outer scope, with
     /// each scalar subquery's working qualifier added.
     pub where_scope: TableScope,
+    /// How many scalar subqueries the WHERE clause holds. Each takes a
+    /// position, so a SELECT-list scalar numbers after them.
+    pub scalar_count: usize,
 }
 
 /// What the WHERE walk pulls out.
@@ -78,18 +81,23 @@ pub fn extract_subqueries(
         scalar_values: Vec::new(),
     };
     let remaining = extract_recursive(expr, &mut extracted, outer, catalog, functions, temporal)?;
+    let scalar_count = extracted.scalar_values.len();
     let where_scope = scalar_value_scope(outer, extracted.scalar_values)?;
     Ok(SubqueryExtraction {
         joins: extracted.joins,
         remaining_where: remaining,
         where_scope,
+        scalar_count,
     })
 }
 
 /// `outer` with each scalar subquery's working qualifier added as a
 /// relation only a qualified reference reaches. The comparison reads the
 /// value as `<qualifier>.<column>`, and any column name resolves there.
-fn scalar_value_scope(outer: &TableScope, qualifiers: Vec<String>) -> Result<TableScope> {
+pub(super) fn scalar_value_scope(
+    outer: &TableScope,
+    qualifiers: Vec<String>,
+) -> Result<TableScope> {
     let mut scope = outer.clone();
     for qualifier in qualifiers {
         scope.add_qualified_only(ResolvedTable {
