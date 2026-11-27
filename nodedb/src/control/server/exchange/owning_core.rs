@@ -11,7 +11,7 @@
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::local_dispatch::reject_data_plane_error;
-use crate::control::server::dispatch_utils::dispatch_routed_read_to_data_plane;
+use crate::control::server::dispatch_utils::{RoutedRead, dispatch_routed_read_to_data_plane};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, TraceId, TxnId, VShardId};
 
@@ -85,12 +85,16 @@ pub async fn dispatch_single_owning_core(
     // single-node gather, or a leg another node sent here.
     let resp = Box::pin(dispatch_routed_read_to_data_plane(
         state,
-        tenant_id,
-        database_id,
-        vshard_id,
-        plan,
-        trace_id,
-        txn_id,
+        RoutedRead {
+            tenant_id,
+            database_id,
+            vshard_id,
+            plan,
+            trace_id,
+            txn_id,
+            // The plan is a resolved body: no set operation is left in it.
+            requester: None,
+        },
     ))
     .await?;
 

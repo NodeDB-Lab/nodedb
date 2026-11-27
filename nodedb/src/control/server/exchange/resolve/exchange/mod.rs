@@ -26,6 +26,7 @@ mod hash_join_arm;
 mod lateral_arm;
 mod post_process_arm;
 mod set_op_arm;
+mod set_op_stamp;
 mod shuffle_arm;
 mod txn_source_arm;
 

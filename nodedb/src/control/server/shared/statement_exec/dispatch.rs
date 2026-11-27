@@ -17,7 +17,7 @@ use crate::control::gateway::router::is_task_vshard_scoped;
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::{AuthenticatedIdentity, Permission, required_permission};
 use crate::control::server::exchange::resolve::{Resolved, resolve_and_materialize};
-use crate::control::server::exchange::{DistributedReadCapture, ReadScope};
+use crate::control::server::exchange::{DistributedReadCapture, ReadRequester, ReadScope};
 use crate::control::server::shared::authorization::{AuthorizedTask, authorize_task_set};
 use crate::control::server::shared::clone_read::{
     CloneReadInterceptParams, CloneReadOutcome, maybe_intercept_clone_read,
@@ -195,12 +195,14 @@ pub(crate) async fn dispatch_statement_task(
         });
     }
 
+    let requester = ReadRequester::for_statement(identity);
     let scope = ReadScope {
         database_id: task.database_id,
         tenant_id: task.tenant_id,
         trace_id: TraceId::ZERO,
         txn_id: task.txn_id,
         linearizable,
+        requester: Some(&requester),
     };
     match resolve_and_materialize(state, identity, task.plan, scope).await? {
         Resolved::Gathered(response, _watermarks, distributed_reads) => {

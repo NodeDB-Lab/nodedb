@@ -27,7 +27,7 @@ use super::post_process_arm::{ChildRows, materialize_child_rows, provider_scan_o
 /// plan is materialized on the coordinator, and its rows replace it.
 pub(super) async fn resolve_lateral_outer(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     mut plan: PhysicalPlan,
 ) -> crate::Result<Resolved> {
@@ -65,7 +65,7 @@ pub(super) async fn resolve_lateral_outer(
 /// `label` names the plan in the error.
 async fn materialize_rows_of(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     side: &mut PhysicalPlan,
     label: &str,
@@ -140,13 +140,14 @@ mod tests {
         (state, directory)
     }
 
-    fn scope() -> ReadScope {
+    fn scope() -> ReadScope<'static> {
         ReadScope {
             database_id: DB,
             tenant_id: TENANT,
             trace_id: TraceId::ZERO,
             txn_id: None,
             linearizable: false,
+            requester: None,
         }
     }
 

@@ -36,7 +36,7 @@ struct Side<'a> {
 /// read policy moves onto that scan.
 async fn resolve_side(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     side: Side<'_>,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
@@ -60,7 +60,7 @@ async fn resolve_side(
 /// other plan comes back unchanged.
 pub(super) async fn resolve_by_name_join(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     plan: PhysicalPlan,
 ) -> crate::Result<Resolved> {

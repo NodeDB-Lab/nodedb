@@ -17,10 +17,10 @@ use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 use crate::bridge::envelope::describe_row_context;
 use crate::control::local_dispatch::reject_data_plane_error;
 use crate::control::server::dispatch_utils::dispatch_to_data_plane_with_txn;
-use crate::control::server::exchange::ReadScope;
 use crate::control::server::exchange::gather::stream_to_response;
 use crate::control::server::exchange::resolve::exchange::provider_scan_of_rows;
 use crate::control::server::exchange::resolve::{Resolved, resolve_and_materialize};
+use crate::control::server::exchange::{ReadRequester, ReadScope};
 use crate::control::server::payload_merge::encode_msgpack_array;
 use crate::control::server::shared::authorization::{authorize_task_set, gathered_sources};
 use crate::control::server::shared::plan_util::extract_collection;
@@ -58,12 +58,14 @@ pub(super) async fn read_set_op_through_clone(
     if !resolve_set_op_branches(params, &mut plan).await? {
         return Ok(None);
     }
+    let requester = ReadRequester::for_statement(params.identity);
     let scope = ReadScope {
         database_id: params.task.database_id,
         tenant_id: params.task.tenant_id,
         trace_id: TraceId::ZERO,
         txn_id: params.task.txn_id,
         linearizable: params.linearizable,
+        requester: Some(&requester),
     };
     let answer = match resolve_and_materialize(params.state, params.identity, plan, scope).await? {
         Resolved::Gathered(response, _watermarks, distributed_reads) => CloneReadAnswer {

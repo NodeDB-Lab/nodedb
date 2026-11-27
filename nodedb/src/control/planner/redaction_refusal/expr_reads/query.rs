@@ -149,15 +149,10 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
             join_renames(projection, out);
         }
         // A set operation compares whole rows of its inputs, each checked on
-        // its own. It evaluates each input's Control-Plane computed columns
-        // over that input's stored values. A gather moves rows. A value CTE
-        // reads no collection.
-        QueryOp::SetOp { computed, .. } => {
-            for columns in computed {
-                out.computed_bytes(columns)?;
-            }
-        }
-        QueryOp::Exchange(_) | QueryOp::RecursiveValue { .. } => {}
+        // its own. Its Control-Plane computed columns evaluate after column
+        // redaction, as a plain SELECT's do, so they read no stored value. A
+        // gather moves rows. A value CTE reads no collection.
+        QueryOp::SetOp { .. } | QueryOp::Exchange(_) | QueryOp::RecursiveValue { .. } => {}
     }
     Ok(())
 }

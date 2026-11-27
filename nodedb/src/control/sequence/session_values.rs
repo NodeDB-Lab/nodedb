@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use super::registry::registry_key;
 
 /// One connection's `currval` state, shared with the plan-time catalog adapter.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct SessionSequenceValues {
     values: Mutex<HashMap<String, i64>>,
 }

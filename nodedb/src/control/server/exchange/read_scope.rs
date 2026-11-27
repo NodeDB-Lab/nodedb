@@ -4,9 +4,11 @@
 
 use crate::types::{DatabaseId, TenantId, TraceId, TxnId};
 
+use super::read_requester::ReadRequester;
+
 /// Who a distributed read runs for, and what it must observe.
 #[derive(Debug, Clone, Copy)]
-pub struct ReadScope {
+pub struct ReadScope<'r> {
     pub database_id: DatabaseId,
     pub tenant_id: TenantId,
     pub trace_id: TraceId,
@@ -17,4 +19,8 @@ pub struct ReadScope {
     /// node serving each leg confirms the leg's group first (see
     /// `control::cluster::linearizable_read`).
     pub linearizable: bool,
+    /// The requester's session state. A set-operation branch evaluates its
+    /// Control-Plane computed columns against it. `None` for a read that
+    /// runs for no requester, such as an internal read.
+    pub requester: Option<&'r ReadRequester>,
 }

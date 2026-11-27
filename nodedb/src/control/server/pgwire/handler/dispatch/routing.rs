@@ -8,10 +8,10 @@ use std::sync::Arc;
 use crate::bridge::envelope::Response;
 use crate::control::cluster::linearizable_read::{StatementDeadline, confirm_linearizable_read};
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::exchange::ReadScope;
 use crate::control::server::exchange::resolve::{
     DistributedReadCapture, Resolved, resolve_and_materialize,
 };
+use crate::control::server::exchange::{ReadRequester, ReadScope};
 use crate::control::server::shared::write_admission::{check_mirror_read, plan_is_write};
 use crate::types::TraceId;
 use nodedb_physical::physical_task::PhysicalTask;
@@ -125,12 +125,14 @@ impl NodeDbPgHandler {
         }
 
         // Resolve derived Exchange plans before authorizing the dispatched task.
+        let requester = ReadRequester::for_statement(identity);
         let scope = ReadScope {
             database_id: task.database_id,
             tenant_id: task.tenant_id,
             trace_id: TraceId::ZERO,
             txn_id: task.txn_id,
             linearizable,
+            requester: Some(&requester),
         };
         match resolve_and_materialize(&self.state, identity, task.plan, scope).await? {
             Resolved::Gathered(resp, _watermarks, caps) => {

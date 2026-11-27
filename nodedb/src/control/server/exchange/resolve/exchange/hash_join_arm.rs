@@ -43,7 +43,7 @@ pub(super) struct HashJoinFields {
 /// in `left_input` / `right_input`, then cross-node gather the build side.
 pub(super) async fn resolve_hash_join(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     fields: HashJoinFields,
 ) -> crate::Result<Resolved> {

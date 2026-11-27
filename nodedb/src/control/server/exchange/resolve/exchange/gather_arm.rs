@@ -19,7 +19,7 @@ use super::entry::Resolved;
 /// Resolve a root-level `Exchange{Gather}` node.
 pub(super) async fn resolve_gather(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     child: PhysicalPlan,
     as_aggregate: bool,
     captures: &mut Vec<DistributedReadCapture>,
@@ -30,6 +30,7 @@ pub(super) async fn resolve_gather(
         trace_id,
         txn_id,
         linearizable,
+        ..
     } = ctx;
     let child = match Box::pin(resolve_exchange(state, ctx, child, captures)).await? {
         Resolved::Plan(p) => *p,
@@ -136,7 +137,7 @@ pub(super) async fn resolve_gather(
 /// Gather without merge.
 pub(super) async fn resolve_broadcast(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     child: PhysicalPlan,
     captures: &mut Vec<DistributedReadCapture>,
 ) -> crate::Result<Resolved> {

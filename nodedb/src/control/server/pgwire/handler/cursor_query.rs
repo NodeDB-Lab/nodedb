@@ -105,6 +105,16 @@ impl NodeDbPgHandler {
             .await
             .map_err(PgWireError::from)?;
 
+        // The cursor's rows are a SELECT's result rows, so the same column
+        // redaction applies. They never reach the response shaper, so the
+        // mask applies here, once per payload, as `COPY ... TO` applies it.
+        let redaction =
+            crate::control::server::response_shape::redaction::QueryRedaction::for_plans(
+                tenant_id,
+                auth_ctx,
+                tasks.iter().map(|task| (&task.plan, task.database_id)),
+            );
+
         let mut rows = Vec::new();
         for task in tasks {
             let tenant_id = task.tenant_id;
@@ -134,9 +144,130 @@ impl NodeDbPgHandler {
                     row_context,
                 )
                 .map_err(|e| super::super::types::error_to_pg(&e))?;
-                rows.push(json);
+                rows.extend(
+                    cursor_rows(&json, row_context, &redaction, &self.state.redaction)
+                        .map_err(|e| super::super::types::error_to_pg(&e))?,
+                );
             }
         }
         Ok(rows)
+    }
+}
+
+/// The cursor rows of `json`, one decoded payload, each as its own JSON
+/// text. The statement's column redaction applies to every row.
+///
+/// A payload that holds an array of rows gives one cursor row per element,
+/// so FETCH and MOVE count result rows. Any other payload is one row.
+/// `context` is the row shape of the producing plan.
+fn cursor_rows(
+    json: &str,
+    context: crate::data::executor::response_codec::RowContext,
+    redaction: &crate::control::server::response_shape::redaction::QueryRedaction,
+    store: &crate::control::security::redaction::RedactionStore,
+) -> crate::Result<Vec<String>> {
+    if json.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parsed: serde_json::Value =
+        sonic_rs::from_str(json).map_err(|e| crate::Error::Codec {
+            detail: format!("cursor rows do not decode: {e}"),
+        })?;
+    if redaction.has_any_rule(store) {
+        crate::control::server::response_shape::redaction::redact_decoded_value(
+            Some(redaction),
+            store,
+            context,
+            &mut parsed,
+        );
+    }
+    let rows = match parsed {
+        serde_json::Value::Array(rows) => rows,
+        row => vec![row],
+    };
+    rows.iter()
+        .map(|row| {
+            sonic_rs::to_string(row).map_err(|e| crate::Error::Serialization {
+                format: "json".into(),
+                detail: format!("cursor row: {e}"),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::security::redaction::{
+        RedactionMode, RedactionPolicy, RedactionRule, RedactionStore,
+    };
+    use crate::control::server::response_shape::redaction::QueryRedaction;
+    use crate::data::executor::response_codec::RowContext;
+    use crate::types::TenantId;
+
+    fn store_masking_ssn() -> RedactionStore {
+        let store = RedactionStore::new();
+        store.create_policy(RedactionPolicy {
+            name: "users_support_ssn".to_string(),
+            tenant_id: 1,
+            collection: "users".to_string(),
+            display_collection: "users".to_string(),
+            for_role: "support".to_string(),
+            rules: vec![RedactionRule {
+                field: "ssn".to_string(),
+                mode: RedactionMode::Mask("***".to_string()),
+            }],
+        });
+        store
+    }
+
+    fn redaction(role: &str) -> QueryRedaction {
+        QueryRedaction::new(
+            TenantId::new(1),
+            vec![role.to_string()],
+            vec![(String::new(), "users".to_string())],
+        )
+    }
+
+    #[test]
+    fn cursor_rows_are_masked_for_the_policy_role() {
+        let store = store_masking_ssn();
+        let masked = cursor_rows(
+            r#"[{"id":1,"ssn":"123-45-6789"}]"#,
+            RowContext::Flat,
+            &redaction("support"),
+            &store,
+        )
+        .expect("redact");
+        assert_eq!(masked.len(), 1, "{masked:?}");
+        assert!(masked[0].contains("***"), "{masked:?}");
+        assert!(!masked[0].contains("123-45-6789"), "{masked:?}");
+    }
+
+    #[test]
+    fn cursor_rows_pass_unchanged_for_an_unruled_role() {
+        let store = store_masking_ssn();
+        let kept = cursor_rows(
+            r#"[{"id":1,"ssn":"123-45-6789"}]"#,
+            RowContext::Flat,
+            &redaction("analyst"),
+            &store,
+        )
+        .expect("redact");
+        assert_eq!(kept, vec![r#"{"id":1,"ssn":"123-45-6789"}"#.to_string()]);
+    }
+
+    /// A payload of several rows gives one cursor row per result row.
+    #[test]
+    fn a_payload_of_rows_gives_one_cursor_row_each() {
+        let store = store_masking_ssn();
+        let rows = cursor_rows(
+            r#"[{"id":1},{"id":2},{"id":3}]"#,
+            RowContext::Flat,
+            &redaction("analyst"),
+            &store,
+        )
+        .expect("split");
+        assert_eq!(rows, vec![r#"{"id":1}"#, r#"{"id":2}"#, r#"{"id":3}"#]);
     }
 }

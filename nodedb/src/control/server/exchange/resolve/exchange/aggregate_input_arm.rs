@@ -45,7 +45,7 @@ pub(super) struct AggregateFields {
 /// full relation and no Exchange reaches a Data-Plane core.
 pub(super) async fn resolve_aggregate_input(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     fields: AggregateFields,
 ) -> crate::Result<Resolved> {

@@ -75,6 +75,9 @@ pub(super) struct DataPlaneDispatch {
     pub(super) read_route: ReadRoute,
     /// Whether the write publishes its change events on this node's feed.
     pub(super) change_feed: super::submit_write::ChangeFeedOwner,
+    /// The requester a set operation in the plan evaluates its computed
+    /// columns for. `None` for a dispatch that runs for no user.
+    pub(super) requester: Option<crate::control::server::exchange::ReadRequester>,
 }
 
 /// Where the funnel runs a read.

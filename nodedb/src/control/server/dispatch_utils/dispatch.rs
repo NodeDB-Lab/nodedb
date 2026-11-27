@@ -17,6 +17,7 @@ use super::submit_write::{
     ChangeFeedOwner, SubmitWrite, WalDurability, WriteOrdering, submit_write,
 };
 use super::types::{AutocommitWrite, DataPlaneDispatch, ReadRoute, WriteDispatch};
+use crate::control::server::exchange::ReadRequester;
 
 /// Dispatch a clone-checked, capability-bearing external task to the Data Plane.
 ///
@@ -31,6 +32,7 @@ pub async fn dispatch_authorized_to_data_plane(
     // The write lease lives until the dispatch returns its outcome.
     let (authorized, _lease) = checked.into_parts();
     let user_roles = authorized.identity().role_names();
+    let requester = Some(ReadRequester::for_statement(authorized.identity()));
     let task = authorized.into_physical_task();
     dispatch_to_data_plane_inner(
         shared,
@@ -52,6 +54,7 @@ pub async fn dispatch_authorized_to_data_plane(
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            requester,
         },
     )
     .await
@@ -66,6 +69,7 @@ pub async fn dispatch_authorized_autocommit_write(
     // The write lease lives until the dispatch returns its outcome.
     let (authorized, _lease) = checked.into_parts();
     let user_roles = authorized.identity().role_names();
+    let requester = Some(ReadRequester::for_statement(authorized.identity()));
     let task = authorized.into_physical_task();
     dispatch_to_data_plane_inner(
         shared,
@@ -89,6 +93,7 @@ pub async fn dispatch_authorized_autocommit_write(
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            requester,
         },
     )
     .await
@@ -110,6 +115,7 @@ pub(crate) async fn dispatch_authorized_autocommit_write_with_source(
     // The write lease lives until the dispatch returns its outcome.
     let (authorized, _lease) = checked.into_parts();
     let user_roles = authorized.identity().role_names();
+    let requester = Some(ReadRequester::for_statement(authorized.identity()));
     let task = authorized.into_physical_task();
     dispatch_to_data_plane_inner(
         shared,
@@ -133,6 +139,7 @@ pub(crate) async fn dispatch_authorized_autocommit_write_with_source(
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            requester,
         },
     )
     .await
@@ -202,6 +209,8 @@ pub(crate) async fn dispatch_to_data_plane_with_source(
             // state. It publishes no change event.
             change_feed: ChangeFeedOwner::Unowned,
             read_route: ReadRoute::Owned,
+            // Trusted internal plumbing runs for no user.
+            requester: None,
         },
     )
     .await
@@ -257,6 +266,8 @@ pub(crate) async fn dispatch_trusted_internal_write_to_data_plane(
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            // A trusted internal write runs for no user.
+            requester: None,
         },
     )
     .await
@@ -304,6 +315,8 @@ pub(crate) async fn dispatch_replayed_write_to_data_plane(
             },
             read_route: ReadRoute::Owned,
             change_feed: ChangeFeedOwner::Unowned,
+            // A replayed write runs for no user.
+            requester: None,
         },
     )
     .await
@@ -335,6 +348,9 @@ pub(crate) async fn dispatch_autocommit_write(
         txn_id,
         user_roles,
     } = write;
+    // The write carries its roles, not its identity: the requester is named
+    // by those roles.
+    let requester = Some(ReadRequester::for_roles(user_roles.clone()));
     dispatch_to_data_plane_inner(
         shared,
         DataPlaneDispatch {
@@ -359,6 +375,7 @@ pub(crate) async fn dispatch_autocommit_write(
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            requester,
         },
     )
     .await
@@ -393,6 +410,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
         mut durability,
         read_route,
         change_feed,
+        requester,
     } = params;
     let owner = RecordOwner {
         tenant_id,
@@ -433,6 +451,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
                 trace_id,
                 txn_id: None,
                 linearizable: read_route == ReadRoute::Owned,
+                requester: requester.as_ref(),
             },
         )
         .await?;

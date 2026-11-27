@@ -188,7 +188,7 @@ pub(in crate::control::server::exchange::resolve) enum ChildRows {
 /// child's base collection in `captures` on the vShards it read.
 pub(in crate::control::server::exchange::resolve) async fn materialize_child_rows(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     input: PhysicalPlan,
 ) -> crate::Result<ChildRows> {
@@ -344,7 +344,7 @@ pub(in crate::control::server::exchange::resolve) async fn materialize_child_row
 /// gathered here, so the relational tail never runs per-shard.
 pub(super) async fn resolve_post_process(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     fields: PostProcessFields,
 ) -> crate::Result<Resolved> {

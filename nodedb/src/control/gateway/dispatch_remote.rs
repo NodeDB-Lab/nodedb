@@ -86,12 +86,16 @@ pub(super) async fn dispatch_remote(
     // Cluster remote-dispatch: no session-transaction context crosses this
     // boundary yet, so `None`. TRACKED: cross-node in-transaction reads are a
     // known gap (see resolve/exchange.rs).
+    // The route carries the statement's roles, and this node runs the
+    // statement: a set operation in the plan resolves here for that requester.
+    let requester = crate::control::server::exchange::ReadRequester::for_roles(user_roles.clone());
     let scope = crate::control::server::exchange::ReadScope {
         database_id,
         tenant_id,
         trace_id,
         txn_id: None,
         linearizable,
+        requester: Some(&requester),
     };
     let plan = match Box::pin(crate::control::server::exchange::resolve_exchange_in_plan(
         shared, plan, scope,

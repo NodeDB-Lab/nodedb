@@ -10,6 +10,7 @@ use crate::types::{DatabaseId, TenantId, TraceId, VShardId};
 use super::dispatch::dispatch_to_data_plane_inner;
 use super::submit_write::WalDurability;
 use super::types::{DataPlaneDispatch, ReadRoute};
+use crate::control::server::exchange::ReadRequester;
 
 /// Dispatch a physical plan to the Data Plane carrying an explicit transaction
 /// id so the Data Plane can resolve this transaction's staging overlay
@@ -39,6 +40,9 @@ pub(crate) async fn dispatch_to_data_plane_with_txn(
             plan,
             trace_id,
             txn_id,
+            // Every caller resolves its set operations before it dispatches
+            // here, or runs for no user.
+            requester: None,
         },
         ReadRoute::Owned,
     )
@@ -50,13 +54,17 @@ pub(crate) async fn dispatch_to_data_plane_with_txn(
 /// route, or a leg another node sent here. A read runs on this node as is.
 pub(crate) async fn dispatch_routed_read_to_data_plane(
     shared: &SharedState,
-    tenant_id: TenantId,
-    database_id: DatabaseId,
-    vshard_id: VShardId,
-    plan: PhysicalPlan,
-    trace_id: TraceId,
-    txn_id: Option<crate::types::TxnId>,
+    read: RoutedRead,
 ) -> crate::Result<Response> {
+    let RoutedRead {
+        tenant_id,
+        database_id,
+        vshard_id,
+        plan,
+        trace_id,
+        txn_id,
+        requester,
+    } = read;
     dispatch_unlogged(
         shared,
         UnloggedDispatch {
@@ -66,10 +74,24 @@ pub(crate) async fn dispatch_routed_read_to_data_plane(
             plan,
             trace_id,
             txn_id,
+            requester,
         },
         ReadRoute::Routed,
     )
     .await
+}
+
+/// One read the caller already routed to this node.
+pub(crate) struct RoutedRead {
+    pub(crate) tenant_id: TenantId,
+    pub(crate) database_id: DatabaseId,
+    pub(crate) vshard_id: VShardId,
+    pub(crate) plan: PhysicalPlan,
+    pub(crate) trace_id: TraceId,
+    pub(crate) txn_id: Option<crate::types::TxnId>,
+    /// The user a set operation in the plan evaluates its computed columns
+    /// for. `None` for a leg that runs for no user.
+    pub(crate) requester: Option<ReadRequester>,
 }
 
 /// One dispatch that appends no WAL record of its own.
@@ -80,6 +102,7 @@ struct UnloggedDispatch {
     plan: PhysicalPlan,
     trace_id: TraceId,
     txn_id: Option<crate::types::TxnId>,
+    requester: Option<ReadRequester>,
 }
 
 async fn dispatch_unlogged(
@@ -94,6 +117,7 @@ async fn dispatch_unlogged(
         plan,
         trace_id,
         txn_id,
+        requester,
     } = dispatch;
     super::durability_barrier::refuse_unlogged_write(&plan)?;
     dispatch_to_data_plane_inner(
@@ -121,6 +145,7 @@ async fn dispatch_unlogged(
             },
             read_route,
             change_feed: super::submit_write::ChangeFeedOwner::LocalApply,
+            requester,
         },
     )
     .await

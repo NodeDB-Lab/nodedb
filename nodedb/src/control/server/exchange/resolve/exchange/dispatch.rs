@@ -47,7 +47,7 @@ use super::{
 /// already-taken captures up unchanged.
 pub(super) async fn resolve_exchange(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     plan: PhysicalPlan,
     captures: &mut Vec<DistributedReadCapture>,
 ) -> crate::Result<Resolved> {

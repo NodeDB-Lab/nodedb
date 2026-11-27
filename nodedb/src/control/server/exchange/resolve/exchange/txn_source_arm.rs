@@ -37,7 +37,7 @@ pub(super) enum TxnRewrite {
 /// other plan, comes back unchanged.
 pub(super) async fn txn_aggregate(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     plan: PhysicalPlan,
 ) -> crate::Result<TxnRewrite> {
@@ -136,7 +136,7 @@ pub(super) async fn txn_aggregate(
 /// scan.
 pub(super) async fn txn_join_side(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     side: ScanSide<'_>,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {

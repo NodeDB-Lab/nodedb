@@ -37,7 +37,7 @@ use super::resolve::exchange::provider_scan_of_rows;
 pub(super) async fn gather_cluster_partitioned(
     state: &SharedState,
     plan: PhysicalPlan,
-    scope: ReadScope,
+    scope: ReadScope<'_>,
 ) -> crate::Result<GatherOutcome> {
     if let PhysicalPlan::ClusterArray(op) = &plan {
         let rows = read_cluster_array(state, op, scope.txn_id).await?;
@@ -144,7 +144,7 @@ fn cluster_array_rows(op: &ClusterArrayOp, payload: Vec<u8>) -> crate::Result<Ve
 fn inline_cluster_arrays<'a>(
     state: &'a SharedState,
     plan: &'a mut PhysicalPlan,
-    scope: ReadScope,
+    scope: ReadScope<'a>,
 ) -> Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'a>> {
     Box::pin(async move {
         match plan {

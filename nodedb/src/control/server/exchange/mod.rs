@@ -16,6 +16,7 @@ pub mod gather;
 pub mod gather_outcome;
 pub mod owner_dispatch;
 pub mod owning_core;
+pub mod read_requester;
 pub mod read_scope;
 pub mod received;
 pub mod resolve;
@@ -29,6 +30,7 @@ pub(crate) use all_cores::{
 pub use gather::finalize_aggregate;
 pub(crate) use gather::gather_all_cores;
 pub use gather_outcome::GatherOutcome;
+pub use read_requester::ReadRequester;
 pub use read_scope::ReadScope;
 pub(crate) use received::execute_received_plan;
 pub use resolve::{

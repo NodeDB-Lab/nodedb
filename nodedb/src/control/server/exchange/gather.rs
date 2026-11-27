@@ -375,7 +375,7 @@ pub(crate) fn gather_all_cores_stream(
 pub(crate) async fn gather_all_vshards(
     state: &SharedState,
     plan: PhysicalPlan,
-    scope: ReadScope,
+    scope: ReadScope<'_>,
 ) -> crate::Result<GatherOutcome> {
     let ReadScope {
         database_id,
@@ -383,6 +383,7 @@ pub(crate) async fn gather_all_vshards(
         trace_id,
         txn_id,
         linearizable,
+        ..
     } = scope;
     let gateway = state.installed_gateway()?;
 

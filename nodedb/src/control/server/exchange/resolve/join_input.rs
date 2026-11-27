@@ -37,7 +37,7 @@ use crate::control::server::shared::authorization::gathered_sources;
 /// side of a join arrives here embedded, and its join names no collection.
 pub(super) async fn resolve_join_input(
     state: &SharedState,
-    scope: ReadScope,
+    scope: ReadScope<'_>,
     input: Option<Box<PhysicalPlan>>,
     captures: &mut Vec<DistributedReadCapture>,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
@@ -150,7 +150,7 @@ pub(super) async fn resolve_join_input(
 /// (constant rows) has nothing to validate. Autocommit reads capture nothing.
 fn capture_gathered_reads(
     state: &SharedState,
-    scope: ReadScope,
+    scope: ReadScope<'_>,
     sources: &[GatheredSource],
     outcome: &GatherOutcome,
     captures: &mut Vec<DistributedReadCapture>,
@@ -183,7 +183,7 @@ fn capture_gathered_reads(
 /// resolution recurses once per nested join input.
 async fn search_hits_input(
     state: &SharedState,
-    scope: ReadScope,
+    scope: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     child: PhysicalPlan,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
@@ -218,7 +218,7 @@ async fn search_hits_input(
 /// [`require_full_scan_plan`]: crate::control::server::exchange::full_scan::require_full_scan_plan
 pub(super) async fn gather_join_build_side(
     state: &SharedState,
-    scope: ReadScope,
+    scope: ReadScope<'_>,
     side: ScanSide<'_>,
     captures: &mut Vec<DistributedReadCapture>,
 ) -> crate::Result<Box<PhysicalPlan>> {

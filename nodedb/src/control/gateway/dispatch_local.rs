@@ -9,8 +9,9 @@ use crate::Error;
 use crate::bridge::envelope::{PhysicalPlan, Response};
 use crate::control::local_dispatch::reject_data_plane_error;
 use crate::control::server::dispatch_utils::{
-    AutocommitWrite, dispatch_autocommit_write, dispatch_routed_read_to_data_plane,
+    AutocommitWrite, RoutedRead, dispatch_autocommit_write, dispatch_routed_read_to_data_plane,
 };
+use crate::control::server::exchange::ReadRequester;
 use crate::control::server::shared::write_admission::plan_is_write;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, Lsn, TenantId, TraceId, TxnId, VShardId};
@@ -220,12 +221,17 @@ async fn dispatch_local_plan(local: LocalPlan<'_>) -> Result<Response, Error> {
     }
     dispatch_routed_read_to_data_plane(
         shared,
-        tenant_id,
-        database_id,
-        vshard_id,
-        plan,
-        trace_id,
-        txn_id,
+        RoutedRead {
+            tenant_id,
+            database_id,
+            vshard_id,
+            plan,
+            trace_id,
+            txn_id,
+            // The route carries the statement's roles: a set operation in the
+            // plan evaluates its computed columns for that requester.
+            requester: Some(ReadRequester::for_roles(user_roles.to_vec())),
+        },
     )
     .await
 }
