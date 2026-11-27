@@ -2,7 +2,7 @@
 
 //! Memtable state of one index: its postings and its corpus stats.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_types::Surrogate;
 
@@ -69,10 +69,26 @@ impl ScopeState {
 
     /// Remove a document's postings from every term of this index.
     pub(super) fn remove_doc(&mut self, doc_id: Surrogate) -> Removed {
+        self.remove_where(|id| id == doc_id, std::iter::once(doc_id))
+    }
+
+    /// Remove every document of `doc_ids` in one pass over the postings.
+    pub(super) fn remove_docs(&mut self, doc_ids: &HashSet<Surrogate>) -> Removed {
+        self.remove_where(|id| doc_ids.contains(&id), doc_ids.iter().copied())
+    }
+
+    /// Drop each posting whose document `is_removed` admits, then drop the
+    /// stats of each document of `doc_ids`. `doc_ids` must hold each
+    /// admitted document once.
+    fn remove_where(
+        &mut self,
+        is_removed: impl Fn(Surrogate) -> bool,
+        doc_ids: impl IntoIterator<Item = Surrogate>,
+    ) -> Removed {
         let mut removed = Removed::default();
         self.postings.retain(|_, postings| {
             let before = postings.len();
-            postings.retain(|p| p.doc_id != doc_id);
+            postings.retain(|p| !is_removed(p.doc_id));
             removed.postings += before - postings.len();
             if postings.len() < before
                 && !postings.is_empty()
@@ -87,10 +103,16 @@ impl ScopeState {
             keep
         });
         self.total_postings -= removed.postings;
+        for doc_id in doc_ids {
+            self.forget_doc_stats(doc_id);
+        }
+        removed
+    }
 
-        // Decrement stats using the exact-length sidecar so the subtraction
-        // matches the exact-length increment in record_doc. Using the
-        // smallfloat-decoded length here would drift upward on churn.
+    /// Decrement the stats by the exact-length sidecar, so the subtraction
+    /// matches the exact increment in `record_doc`. A smallfloat-decoded
+    /// length drifts upward on churn.
+    fn forget_doc_stats(&mut self, doc_id: Surrogate) {
         if let Some(slot) = self.fieldnorms_exact.get_mut(doc_id.0 as usize)
             && *slot > 0
         {
@@ -99,7 +121,6 @@ impl ScopeState {
             self.stats.0 = self.stats.0.saturating_sub(1);
             self.stats.1 = self.stats.1.saturating_sub(doc_len as u64);
         }
-        removed
     }
 
     /// Whether the index holds neither postings nor counted documents.

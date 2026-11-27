@@ -12,7 +12,7 @@ use crate::{
     scope::IndexScope,
 };
 use nodedb_types::Surrogate;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
 impl<B: FtsBackend> FtsIndex<B> {
@@ -131,17 +131,45 @@ impl<B: FtsBackend> FtsIndex<B> {
         index: impl Into<IndexScope<'a>>,
         doc_id: Surrogate,
     ) -> Result<(), FtsIndexError<B::Error>> {
+        self.remove_documents(database_id, tid, index, &[doc_id])
+    }
+
+    /// Remove every document of `doc_ids` from one index, as
+    /// [`Self::remove_document`] does for each.
+    ///
+    /// The memtable drops their postings in one pass, and the segment delete
+    /// sets are read and stored once. The stats lose each held document's
+    /// length. A repeated surrogate counts once.
+    pub fn remove_documents<'a>(
+        &self,
+        database_id: u64,
+        tid: u64,
+        index: impl Into<IndexScope<'a>>,
+        doc_ids: &[Surrogate],
+    ) -> Result<(), FtsIndexError<B::Error>> {
         let index = index.into();
-        let doc_len = self
+        let mut unique = doc_ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(());
+        }
+        let lengths = self
             .backend
-            .read_doc_length(database_id, tid, index, doc_id)
+            .read_doc_lengths(database_id, tid, index, &unique)
             .map_err(FtsIndexError::backend)?;
 
-        self.memtable.remove_doc(database_id, tid, index, doc_id);
+        let gone: HashSet<Surrogate> = unique.iter().copied().collect();
+        self.memtable.remove_docs(database_id, tid, index, &gone);
 
-        let Some(len) = doc_len else {
+        let held: Vec<(Surrogate, u32)> = unique
+            .iter()
+            .zip(lengths)
+            .filter_map(|(doc_id, len)| len.map(|len| (*doc_id, len)))
+            .collect();
+        if held.is_empty() {
             return Ok(());
-        };
+        }
         let segments = self
             .backend
             .list_segments(database_id, tid, index)
@@ -149,15 +177,19 @@ impl<B: FtsBackend> FtsIndex<B> {
         if !segments.is_empty() {
             let mut deletes =
                 SegmentDeletes::load(&self.backend, database_id, tid, index, &segments)?;
-            deletes.mark_removed(&segments, doc_id);
+            for (doc_id, _) in &held {
+                deletes.mark_removed(&segments, *doc_id);
+            }
             deletes.store(&self.backend, database_id, tid, index)?;
         }
-        self.backend
-            .remove_doc_length(database_id, tid, index, doc_id)
-            .map_err(FtsIndexError::backend)?;
-        self.backend
-            .decrement_stats(database_id, tid, index, len)
-            .map_err(FtsIndexError::backend)?;
+        for (doc_id, len) in held {
+            self.backend
+                .remove_doc_length(database_id, tid, index, doc_id)
+                .map_err(FtsIndexError::backend)?;
+            self.backend
+                .decrement_stats(database_id, tid, index, len)
+                .map_err(FtsIndexError::backend)?;
+        }
 
         Ok(())
     }
@@ -223,6 +255,33 @@ mod tests {
 
         let (count, _) = idx.backend.collection_stats(DB, T, DOCS).unwrap();
         assert_eq!(count, 1);
+    }
+
+    /// A batch removes flushed and memtable documents alike. A repeated or
+    /// absent surrogate leaves the stats exact.
+    #[test]
+    fn remove_documents_covers_segments_and_memtable() {
+        let idx = make_index();
+        idx.index_document(DB, T, "docs", Surrogate(1), "rust tokio")
+            .unwrap();
+        idx.index_document(DB, T, "docs", Surrogate(2), "rust axum")
+            .unwrap();
+        idx.flush_memtable(DB, T, "docs").unwrap();
+        idx.index_document(DB, T, "docs", Surrogate(3), "rust serde")
+            .unwrap();
+        idx.index_document(DB, T, "docs", Surrogate(4), "rust hyper")
+            .unwrap();
+
+        let gone = [Surrogate(1), Surrogate(3), Surrogate(1), Surrogate(9)];
+        idx.remove_documents(DB, T, "docs", &gone).unwrap();
+
+        assert_eq!(hits(&idx, "rust"), vec![2, 4]);
+        assert!(hits(&idx, "tokio").is_empty());
+        assert!(hits(&idx, "serde").is_empty());
+        assert_eq!(idx.backend.collection_stats(DB, T, DOCS).unwrap(), (2, 4));
+
+        idx.remove_documents(DB, T, "docs", &[]).unwrap();
+        assert_eq!(idx.backend.collection_stats(DB, T, DOCS).unwrap(), (2, 4));
     }
 
     fn hits(idx: &FtsIndex<MemoryBackend>, query: &str) -> Vec<u32> {

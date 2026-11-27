@@ -11,7 +11,7 @@
 //! thresholds bound the sum over every index.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_types::Surrogate;
 
@@ -118,6 +118,32 @@ impl Memtable {
 
     /// Remove a document's postings from every term of one index.
     pub fn remove_doc(&self, database_id: u64, tid: u64, index: IndexScope<'_>, doc_id: Surrogate) {
+        self.remove_from(database_id, tid, index, |state| state.remove_doc(doc_id));
+    }
+
+    /// Remove every document of `doc_ids` from one index in one pass over
+    /// its postings.
+    pub fn remove_docs(
+        &self,
+        database_id: u64,
+        tid: u64,
+        index: IndexScope<'_>,
+        doc_ids: &HashSet<Surrogate>,
+    ) {
+        if doc_ids.is_empty() {
+            return;
+        }
+        self.remove_from(database_id, tid, index, |state| state.remove_docs(doc_ids));
+    }
+
+    /// Run `remove` on one index's state, then drop the state once vacant.
+    fn remove_from(
+        &self,
+        database_id: u64,
+        tid: u64,
+        index: IndexScope<'_>,
+        remove: impl FnOnce(&mut ScopeState) -> Removed,
+    ) {
         let mut scopes = self.scopes.borrow_mut();
         let Some(fields) = scopes
             .get_mut(&(database_id, tid))
@@ -128,7 +154,7 @@ impl Memtable {
         let Some(state) = fields.get_mut(index.field_key()) else {
             return;
         };
-        let removed = state.remove_doc(doc_id);
+        let removed = remove(state);
         if state.is_vacant() {
             fields.remove(index.field_key());
         }
@@ -423,6 +449,51 @@ mod tests {
         assert_eq!(mt.get_postings(DB, T, S, "hello").len(), 1);
         assert_eq!(mt.get_postings(DB, T, S, "hello")[0].doc_id, Surrogate(1));
         assert_eq!(mt.stats(DB, T, S).0, 1); // Only doc 1 remains.
+    }
+
+    #[test]
+    fn remove_docs_matches_one_remove_per_doc() {
+        let batch = Memtable::new(MemtableConfig::default());
+        let single = Memtable::new(MemtableConfig::default());
+        for mt in [&batch, &single] {
+            for doc in 0..4u32 {
+                mt.insert_doc(
+                    DB,
+                    T,
+                    S,
+                    Surrogate(doc),
+                    10 + doc,
+                    [
+                        ("shared", make_posting(doc, 1)),
+                        (["a", "b", "c", "d"][doc as usize], make_posting(doc, 1)),
+                    ],
+                );
+            }
+        }
+        let gone: HashSet<Surrogate> = [Surrogate(0), Surrogate(2)].into();
+        batch.remove_docs(DB, T, S, &gone);
+        for doc in &gone {
+            single.remove_doc(DB, T, S, *doc);
+        }
+
+        for mt in [&batch, &single] {
+            let shared: Vec<_> = mt
+                .get_postings(DB, T, S, "shared")
+                .iter()
+                .map(|p| p.doc_id)
+                .collect();
+            assert_eq!(shared, vec![Surrogate(1), Surrogate(3)]);
+            assert!(mt.get_postings(DB, T, S, "a").is_empty());
+            assert!(mt.get_postings(DB, T, S, "c").is_empty());
+            assert_eq!(mt.posting_count(), 4);
+            assert_eq!(mt.term_count(), 3);
+            assert_eq!(mt.stats(DB, T, S), (2, 11 + 13));
+        }
+
+        batch.remove_docs(DB, T, S, &[Surrogate(1), Surrogate(3)].into());
+        assert!(batch.is_empty());
+        assert_eq!(batch.posting_count(), 0);
+        assert_eq!(batch.term_count(), 0);
     }
 
     #[test]
