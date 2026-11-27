@@ -281,16 +281,19 @@ fn extract_named_string_arg(sql: &str, name: &str) -> Option<String> {
         let bytes = after.as_bytes();
         let mut i = 1;
         let mut result = String::new();
+        // `'` is ASCII, so each cut around it is a char boundary.
+        let mut copied = i;
         while i < bytes.len() {
             if bytes[i] == b'\'' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    result.push('\'');
+                    result.push_str(&after[copied..=i]);
                     i += 2;
+                    copied = i;
                     continue;
                 }
+                result.push_str(&after[copied..i]);
                 return Some(result);
             }
-            result.push(bytes[i] as char);
             i += 1;
         }
     }

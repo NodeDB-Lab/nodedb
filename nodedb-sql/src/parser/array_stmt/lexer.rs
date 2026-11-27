@@ -120,17 +120,19 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
             let start = i + 1;
             let mut j = start;
             let mut s = String::new();
+            // `'` is ASCII, so each cut around it is a char boundary.
+            let mut copied = start;
             while j < bytes.len() {
                 if bytes[j] == b'\'' {
                     // Doubled `''` → literal single quote.
                     if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
-                        s.push('\'');
+                        s.push_str(&src[copied..=j]);
                         j += 2;
+                        copied = j;
                         continue;
                     }
                     break;
                 }
-                s.push(bytes[j] as char);
                 j += 1;
             }
             if j >= bytes.len() {
@@ -138,6 +140,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                     detail: format!("unterminated string literal at offset {i}"),
                 });
             }
+            s.push_str(&src[copied..j]);
             out.push(Token {
                 tok: Tok::Str(s),
                 pos: i,
