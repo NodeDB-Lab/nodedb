@@ -20,15 +20,6 @@ use nodedb_query::msgpack_scan::join_match_identity;
 use super::hash::ProbeParams;
 use super::merge_join_docs_binary;
 
-/// What `NOT IN` reads of one group of build rows.
-#[derive(Default)]
-struct GroupFacts {
-    /// Whether any row of the group has a NULL value.
-    has_null: bool,
-    /// The identity of every non-NULL value in the group.
-    values: HashSet<String>,
-}
-
 /// Probe `p.probe_docs` against `p.index_docs` as a correlated `NOT IN`.
 ///
 /// `build_keys` are the build-side key columns, value key last, in the
@@ -38,23 +29,13 @@ pub(super) fn probe_null_aware_correlated(
     p: &ProbeParams<'_>,
     build_keys: &[&str],
 ) -> Result<Vec<Vec<u8>>, EvalError> {
-    let (Some((build_value, build_corr)), Some((probe_value, probe_corr))) =
-        (build_keys.split_last(), p.probe_keys.split_last())
-    else {
-        return Err(EvalError::ArgumentValue {
-            function: "join",
-            position: 1,
-            reason: "a correlated NOT IN join carries no value key".into(),
-        });
-    };
-    let groups = group_facts(p.index_docs, build_corr, build_value)?;
-
+    let groups = CorrelatedNotIn::build(p.index_docs, build_keys)?;
     let mut results = Vec::new();
     for (_, row) in p.probe_docs {
         if !p.has_room(&results) {
             break;
         }
-        if keeps(row, probe_corr, probe_value, &groups)? {
+        if groups.keeps(row, p.probe_keys)? {
             p.emit(
                 &mut results,
                 merge_join_docs_binary(row, None, p.probe_collection, "")?,
@@ -64,45 +45,72 @@ pub(super) fn probe_null_aware_correlated(
     Ok(results)
 }
 
-/// The facts of every group of `docs`, keyed by correlation identity.
-fn group_facts(
-    docs: &[(String, Vec<u8>)],
-    corr_keys: &[&str],
-    value_key: &str,
-) -> Result<HashMap<String, GroupFacts>, EvalError> {
-    let mut groups: HashMap<String, GroupFacts> = HashMap::new();
-    for (_, row) in docs {
-        let Some(corr) = join_match_identity(row, corr_keys)? else {
-            continue;
-        };
-        let facts = groups.entry(corr).or_default();
-        match join_match_identity(row, &[value_key])? {
-            Some(value) => {
-                facts.values.insert(value);
-            }
-            None => facts.has_null = true,
-        }
-    }
-    Ok(groups)
+/// What `NOT IN` reads of one group of build rows.
+#[derive(Default)]
+struct GroupFacts {
+    /// Whether any row of the group has a NULL value.
+    has_null: bool,
+    /// The identity of every non-NULL value in the group.
+    values: HashSet<String>,
 }
 
-/// Whether `NOT IN` holds for the outer row `row`.
-fn keeps(
-    row: &[u8],
-    corr_keys: &[&str],
-    value_key: &str,
-    groups: &HashMap<String, GroupFacts>,
-) -> Result<bool, EvalError> {
-    let Some(corr) = join_match_identity(row, corr_keys)? else {
-        return Ok(true);
-    };
-    let Some(group) = groups.get(&corr) else {
-        return Ok(true);
-    };
-    let Some(value) = join_match_identity(row, &[value_key])? else {
-        return Ok(false);
-    };
-    Ok(!group.has_null && !group.values.contains(&value))
+/// The `NOT IN` facts of every group of a correlated build side, keyed by
+/// correlation identity. The hash join and the LATERAL ON test share it.
+pub(super) struct CorrelatedNotIn {
+    groups: HashMap<String, GroupFacts>,
+}
+
+impl CorrelatedNotIn {
+    /// The groups of `docs` by `build_keys`: correlation keys, value key
+    /// last.
+    pub(super) fn build(
+        docs: &[(String, Vec<u8>)],
+        build_keys: &[&str],
+    ) -> Result<Self, EvalError> {
+        let (value_key, corr_keys) = split_value_key(build_keys)?;
+        let mut groups: HashMap<String, GroupFacts> = HashMap::new();
+        for (_, row) in docs {
+            let Some(corr) = join_match_identity(row, corr_keys)? else {
+                continue;
+            };
+            let facts = groups.entry(corr).or_default();
+            match join_match_identity(row, &[value_key])? {
+                Some(value) => {
+                    facts.values.insert(value);
+                }
+                None => facts.has_null = true,
+            }
+        }
+        Ok(Self { groups })
+    }
+
+    /// Whether `NOT IN` holds for the probe row `row`. `probe_keys` are its
+    /// correlation keys, value key last, in the order of the build keys.
+    pub(super) fn keeps(&self, row: &[u8], probe_keys: &[&str]) -> Result<bool, EvalError> {
+        let (value_key, corr_keys) = split_value_key(probe_keys)?;
+        let Some(corr) = join_match_identity(row, corr_keys)? else {
+            return Ok(true);
+        };
+        let Some(group) = self.groups.get(&corr) else {
+            return Ok(true);
+        };
+        let Some(value) = join_match_identity(row, &[value_key])? else {
+            return Ok(false);
+        };
+        Ok(!group.has_null && !group.values.contains(&value))
+    }
+}
+
+/// The value key, last, and the correlation keys before it.
+fn split_value_key<'k>(keys: &'k [&'k str]) -> Result<(&'k str, &'k [&'k str]), EvalError> {
+    match keys.split_last() {
+        Some((value, corr)) => Ok((value, corr)),
+        None => Err(EvalError::ArgumentValue {
+            function: "join",
+            position: 1,
+            reason: "a correlated NOT IN join carries no value key".into(),
+        }),
+    }
 }
 
 #[cfg(test)]

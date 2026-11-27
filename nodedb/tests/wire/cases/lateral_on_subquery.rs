@@ -9,28 +9,28 @@
 
 use crate::harness::TestServer;
 
-async fn exec_all(srv: &TestServer, statements: &[&str]) {
+pub(super) async fn exec_all(srv: &TestServer, statements: &[&str]) {
     for sql in statements {
         srv.exec(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 }
 
-async fn rows(srv: &TestServer, sql: &str) -> Vec<Vec<String>> {
+pub(super) async fn rows(srv: &TestServer, sql: &str) -> Vec<Vec<String>> {
     srv.query_rows(sql)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
-fn row(cells: &[&str]) -> Vec<String> {
+pub(super) fn row(cells: &[&str]) -> Vec<String> {
     cells.iter().map(|c| c.to_string()).collect()
 }
 
-fn table(cells: &[[&str; 2]]) -> Vec<Vec<String>> {
+pub(super) fn table(cells: &[[&str; 2]]) -> Vec<Vec<String>> {
     cells.iter().map(|cells| row(cells.as_slice())).collect()
 }
 
 /// The SQLSTATE `sql` fails with.
-async fn sqlstate(srv: &TestServer, sql: &str) -> String {
+pub(super) async fn sqlstate(srv: &TestServer, sql: &str) -> String {
     let error = match srv.client.simple_query(sql).await {
         Ok(_) => panic!("{sql}: expected a refusal"),
         Err(error) => error,
@@ -44,7 +44,7 @@ async fn sqlstate(srv: &TestServer, sql: &str) -> String {
 /// `los_users (id, name)`, `los_orders (k, cust_id, amount)`,
 /// `los_tags (t, user_id, tag)` and `los_vals (k, v)`, where `los_vals`
 /// holds a NULL.
-async fn seed(srv: &TestServer) {
+pub(super) async fn seed(srv: &TestServer) {
     exec_all(
         srv,
         &[
@@ -75,17 +75,18 @@ async fn seed(srv: &TestServer) {
 
 /// Each user's two largest orders: u1 has 30 and 10, u2 has 20 and 5, and
 /// u3 has 7.
-const TOP_2: &str = "LATERAL (SELECT o.amount FROM los_orders o WHERE o.cust_id = u.id \
+pub(super) const TOP_2: &str = "LATERAL (SELECT o.amount FROM los_orders o WHERE o.cust_id = u.id \
                      ORDER BY o.amount DESC LIMIT 2) x";
 /// Every order of each user. No LIMIT, so an INNER join takes the hash shape.
-const EVERY: &str = "LATERAL (SELECT o.amount FROM los_orders o WHERE o.cust_id = u.id) x";
+pub(super) const EVERY: &str =
+    "LATERAL (SELECT o.amount FROM los_orders o WHERE o.cust_id = u.id) x";
 /// The order amounts above 15: 30 and 20.
 const IN_BIG: &str = "x.amount IN (SELECT o.amount FROM los_orders o WHERE o.amount > 15)";
 const HAS_TAG: &str = "EXISTS (SELECT 1 FROM los_tags g WHERE g.user_id = u.id)";
 
 /// `SELECT u.id, x.amount` over `join` of `lateral` on `on`, in user and
 /// amount order.
-fn select(join: &str, lateral: &str, on: &str) -> String {
+pub(super) fn select(join: &str, lateral: &str, on: &str) -> String {
     format!(
         "SELECT u.id, x.amount FROM los_users u {join} {lateral} ON {on} \
          ORDER BY u.id, x.amount"

@@ -237,3 +237,130 @@ fn a_left_on_exists_with_a_correlated_inequality_is_refused() {
         "{error:?}"
     );
 }
+
+/// The correlation key of the first correlation column.
+fn corr_0() -> String {
+    crate::planner::subquery::correlated_side::corr_key(0)
+}
+
+#[test]
+fn a_left_on_correlated_scalar_keys_its_value_by_the_correlation_columns() {
+    let sql = format!(
+        "SELECT u.id FROM users u LEFT JOIN {TOP_2} \
+         ON x.amount < (SELECT max(o.amount) FROM orders o WHERE o.cust_id = u.id)"
+    );
+    let tests = left_tests(&sql);
+    let [test] = tests.as_slice() else {
+        panic!("{sql}: expected one ON subquery, got {tests:?}");
+    };
+    let LateralOnKind::ScalarKeyed {
+        value_field,
+        row_field,
+        present_field,
+        present_row_field,
+    } = &test.kind
+    else {
+        panic!("{sql}: expected a keyed scalar test, got {test:?}");
+    };
+    assert!(
+        row_field.ends_with(&format!(".{value_field}")),
+        "{row_field}"
+    );
+    assert!(
+        present_row_field.ends_with(&format!(".{present_field}")),
+        "{present_row_field}"
+    );
+    assert_ne!(value_field, present_field);
+    assert_eq!(test.keys, vec![("u.id".to_string(), corr_0())]);
+    assert_eq!(test.filters.len(), 1, "{test:?}");
+    // The test runs the decorrelated body, never its join side.
+    assert!(!matches!(test.plan, SqlPlan::Cte(_)), "{test:?}");
+}
+
+#[test]
+fn a_left_on_correlated_count_reads_its_empty_group_value() {
+    let sql = format!(
+        "SELECT u.id FROM users u LEFT JOIN {TOP_2} \
+         ON x.amount > (SELECT count(*) FROM orders o WHERE o.cust_id = u.id)"
+    );
+    let tests = left_tests(&sql);
+    let [test] = tests.as_slice() else {
+        panic!("{sql}: expected one ON subquery, got {tests:?}");
+    };
+    let LateralOnKind::ScalarKeyed { present_field, .. } = &test.kind else {
+        panic!("{sql}: expected a keyed scalar test, got {test:?}");
+    };
+    // The comparison reads 0 through a CASE over the presence marker.
+    assert_eq!(test.filters.len(), 1, "{test:?}");
+    let marker = format!("{present_field:?}");
+    assert!(
+        format!("{:?}", test.filters).contains(marker.trim_matches('"')),
+        "{test:?}"
+    );
+}
+
+#[test]
+fn a_left_on_correlated_not_in_keys_its_value_last() {
+    let sql = format!(
+        "SELECT u.id FROM users u LEFT JOIN {TOP_2} \
+         ON x.amount NOT IN (SELECT o.amount FROM orders o WHERE o.cust_id = u.id)"
+    );
+    let tests = left_tests(&sql);
+    let [test] = tests.as_slice() else {
+        panic!("{sql}: expected one ON subquery, got {tests:?}");
+    };
+    assert_eq!(test.kind, LateralOnKind::AntiNullAwareCorrelated);
+    assert_eq!(
+        test.keys,
+        vec![
+            ("u.id".to_string(), corr_0()),
+            (
+                "x.amount".to_string(),
+                crate::planner::subquery::in_correlated::in_value_key()
+            ),
+        ]
+    );
+    assert!(test.filters.is_empty());
+    assert!(!matches!(test.plan, SqlPlan::Cte(_)), "{test:?}");
+}
+
+#[test]
+fn a_left_on_correlated_in_is_a_semi_test_on_both_keys() {
+    let sql = format!(
+        "SELECT u.id FROM users u LEFT JOIN {TOP_2} \
+         ON x.amount IN (SELECT o.amount FROM orders o WHERE o.cust_id = u.id)"
+    );
+    let tests = left_tests(&sql);
+    let [test] = tests.as_slice() else {
+        panic!("{sql}: expected one ON subquery, got {tests:?}");
+    };
+    assert_eq!(test.kind, LateralOnKind::Semi);
+    assert_eq!(test.keys.len(), 2, "{test:?}");
+    assert_eq!(test.keys[0], ("u.id".to_string(), corr_0()));
+    assert!(!matches!(test.plan, SqlPlan::Cte(_)), "{test:?}");
+}
+
+#[test]
+fn a_left_on_mixes_a_correlated_and_an_uncorrelated_scalar() {
+    let sql = format!(
+        "SELECT u.id FROM users u LEFT JOIN {TOP_2} \
+         ON x.amount < (SELECT max(o.amount) FROM orders o WHERE o.cust_id = u.id) \
+         AND x.amount > (SELECT min(o.amount) FROM orders o)"
+    );
+    let tests = left_tests(&sql);
+    assert_eq!(tests.len(), 2, "{tests:?}");
+    let kinds: Vec<bool> = tests
+        .iter()
+        .map(|test| matches!(test.kind, LateralOnKind::ScalarKeyed { .. }))
+        .collect();
+    assert!(kinds.contains(&true) && kinds.contains(&false), "{tests:?}");
+    // The last scalar test holds both comparisons, and no other test holds
+    // a filter.
+    let (last, rest) = tests.split_last().expect("two tests");
+    assert!(rest.iter().all(|test| test.filters.is_empty()), "{tests:?}");
+    let text = format!("{:?}", last.filters);
+    assert!(
+        text.contains("op: Lt") && text.contains("op: Gt"),
+        "{tests:?}"
+    );
+}

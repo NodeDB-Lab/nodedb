@@ -181,22 +181,45 @@ pub(super) fn qualified_side(qualifier: &str, body: SqlPlan) -> SqlPlan {
 /// The body's rows carry the value under [`scalar_value_key`]. A reader that
 /// runs the body on its own takes it apart here.
 pub(crate) fn scalar_side_body(side: SqlPlan) -> Option<(String, SqlPlan)> {
-    let SqlPlan::Cte(CtePlan {
-        mut definitions,
-        outer,
-    }) = side
-    else {
-        return None;
-    };
-    let reads_definition = definitions.len() == 1
-        && matches!(
-            outer.as_ref(),
-            SqlPlan::Scan { collection, .. } if *collection == definitions[0].0
-        );
-    if reads_definition {
-        definitions.pop()
-    } else {
-        None
+    split_side(side, |_| true).ok()
+}
+
+/// The body of a join side that [`qualified_side`] built under a working
+/// qualifier. Any other plan, a user CTE included, comes back unchanged.
+///
+/// A correlated side keys its rows by working keys. A reader that tests
+/// each row against those keys runs the body on its own.
+pub(crate) fn working_side_body(side: SqlPlan) -> SqlPlan {
+    match split_side(side, nodedb_query::working_field::is_working_field) {
+        Ok((_, body)) => body,
+        Err(side) => *side,
+    }
+}
+
+/// The qualifier and body of a one-definition CTE whose outer query scans
+/// that definition, when `accept` takes the qualifier. `side` back, boxed,
+/// for any other plan.
+fn split_side(
+    side: SqlPlan,
+    accept: impl Fn(&str) -> bool,
+) -> std::result::Result<(String, SqlPlan), Box<SqlPlan>> {
+    match side {
+        SqlPlan::Cte(CtePlan {
+            mut definitions,
+            outer,
+        }) if definitions.len() == 1
+            && accept(&definitions[0].0)
+            && matches!(
+                outer.as_ref(),
+                SqlPlan::Scan { collection, .. } if *collection == definitions[0].0
+            ) =>
+        {
+            match definitions.pop() {
+                Some(definition) => Ok(definition),
+                None => Err(Box::new(SqlPlan::Cte(CtePlan { definitions, outer }))),
+            }
+        }
+        other => Err(Box::new(other)),
     }
 }
 

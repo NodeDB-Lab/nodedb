@@ -10,7 +10,9 @@
 //! A LEFT LATERAL tests its ON predicate per merged row, before it decides
 //! to null-extend an outer row. The join itself tests each ON subquery. Each
 //! subquery runs once, and the join matches every merged row against its
-//! rows.
+//! rows. A correlated subquery runs decorrelated: its rows carry each
+//! correlation column under a working key, and the test probes them by the
+//! merged row's correlation values.
 
 use sqlparser::ast;
 
@@ -18,7 +20,8 @@ use super::predicate_walk::{conjuncts, holds_subquery};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::select::{convert_where_to_filters, wrap_subquery_joins_filtered};
-use crate::planner::subquery::scalar::{scalar_side_body, scalar_value_key};
+use crate::planner::subquery::scalar::{scalar_side_body, scalar_value_key, working_side_body};
+use crate::planner::subquery::scalar_correlated::scalar_present_key;
 use crate::planner::subquery::{SubqueryExtraction, SubqueryJoin, extract_subqueries};
 use crate::resolver::columns::TableScope;
 use crate::types::*;
@@ -104,10 +107,12 @@ impl OnSubqueryScope<'_> {
         let mut tests = joins.into_iter().map(on_test).collect::<Result<Vec<_>>>()?;
         // Every scalar value is in the merged row before any comparison
         // runs, so the last scalar test holds them all.
-        let last_scalar = tests
-            .iter_mut()
-            .rev()
-            .find(|test| matches!(test.kind, LateralOnKind::Scalar { .. }));
+        let last_scalar = tests.iter_mut().rev().find(|test| {
+            matches!(
+                test.kind,
+                LateralOnKind::Scalar { .. } | LateralOnKind::ScalarKeyed { .. }
+            )
+        });
         match last_scalar {
             Some(test) => test.filters = std::mem::take(&mut filters),
             None if filters.is_empty() => {}
@@ -140,7 +145,8 @@ fn on_test(join: SubqueryJoin) -> Result<LateralOnSubquery> {
         JoinType::Semi => LateralOnKind::Semi,
         JoinType::Anti => LateralOnKind::Anti,
         JoinType::AntiNullAware => LateralOnKind::AntiNullAware,
-        JoinType::ScalarCross => {
+        JoinType::AntiNullAwareCorrelated => LateralOnKind::AntiNullAwareCorrelated,
+        JoinType::ScalarCross | JoinType::ScalarLeft => {
             let (qualifier, body) =
                 scalar_side_body(inner_plan).ok_or_else(|| SqlError::FeatureNotSupported {
                     detail: "a scalar subquery in the ON clause of LEFT JOIN LATERAL planned \
@@ -148,22 +154,26 @@ fn on_test(join: SubqueryJoin) -> Result<LateralOnSubquery> {
                         .into(),
                 })?;
             let value_field = scalar_value_key();
+            let row_field = format!("{qualifier}.{value_field}");
+            let kind = if join_type == JoinType::ScalarLeft {
+                let present_field = scalar_present_key();
+                LateralOnKind::ScalarKeyed {
+                    present_row_field: format!("{qualifier}.{present_field}"),
+                    present_field,
+                    row_field,
+                    value_field,
+                }
+            } else {
+                LateralOnKind::Scalar {
+                    row_field,
+                    value_field,
+                }
+            };
             return Ok(LateralOnSubquery {
                 plan: body,
                 keys,
-                kind: LateralOnKind::Scalar {
-                    row_field: format!("{qualifier}.{value_field}"),
-                    value_field,
-                },
+                kind,
                 filters: Vec::new(),
-            });
-        }
-        JoinType::ScalarLeft | JoinType::AntiNullAwareCorrelated => {
-            return Err(SqlError::FeatureNotSupported {
-                detail: "a correlated scalar or NOT IN subquery in the ON clause of LEFT JOIN \
-                         LATERAL is not supported; no merged-row test reads its correlation \
-                         keys"
-                    .into(),
             });
         }
         JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Cross => {
@@ -176,8 +186,10 @@ fn on_test(join: SubqueryJoin) -> Result<LateralOnSubquery> {
             });
         }
     };
+    // A correlated IN or NOT IN side keys its rows by working keys, and the
+    // test reads them from the body's own rows.
     Ok(LateralOnSubquery {
-        plan: inner_plan,
+        plan: working_side_body(inner_plan),
         keys,
         kind,
         filters: Vec::new(),

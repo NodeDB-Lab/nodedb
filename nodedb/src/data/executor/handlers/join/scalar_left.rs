@@ -13,8 +13,13 @@
 use nodedb_query::EvalError;
 
 use super::hash::{ProbeParams, residual_admits};
+use super::hash_index::HashIndex;
 use super::merge_join_docs_binary;
 use crate::bridge::envelope::ErrorCode;
+
+/// The detail of SQLSTATE `21000` for a scalar subquery of several rows.
+pub(super) const TOO_MANY_SCALAR_ROWS: &str =
+    "more than one row returned by a subquery used as an expression";
 
 /// Why a join probe produced no rows.
 #[derive(Debug)]
@@ -36,9 +41,37 @@ impl From<JoinProbeFault> for ErrorCode {
         match fault {
             JoinProbeFault::Eval(error) => ErrorCode::from(error),
             JoinProbeFault::TooManyScalarRows => ErrorCode::CardinalityViolation {
-                detail: "more than one row returned by a subquery used as an expression".into(),
+                detail: TOO_MANY_SCALAR_ROWS.into(),
             },
         }
+    }
+}
+
+impl From<JoinProbeFault> for crate::Error {
+    fn from(fault: JoinProbeFault) -> Self {
+        match fault {
+            JoinProbeFault::Eval(error) => crate::Error::from(error),
+            JoinProbeFault::TooManyScalarRows => crate::Error::CardinalityViolation {
+                detail: TOO_MANY_SCALAR_ROWS.into(),
+            },
+        }
+    }
+}
+
+/// The one row of `docs` that `index` matches to `row` by `probe_keys`.
+/// `None` for no match, a NULL key included. Two or more matches are
+/// [`JoinProbeFault::TooManyScalarRows`].
+pub(super) fn scalar_match<'d>(
+    index: &HashIndex,
+    row: &[u8],
+    probe_keys: &[&str],
+    docs: &'d [(String, Vec<u8>)],
+) -> Result<Option<&'d [u8]>, JoinProbeFault> {
+    let (_, candidates) = index.probe_row(row, probe_keys, docs)?;
+    match candidates.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(docs[*only].1.as_slice())),
+        [_, _, ..] => Err(JoinProbeFault::TooManyScalarRows),
     }
 }
 
@@ -46,12 +79,7 @@ impl From<JoinProbeFault> for ErrorCode {
 pub(super) fn probe_scalar_left(p: &ProbeParams<'_>) -> Result<Vec<Vec<u8>>, JoinProbeFault> {
     let mut results = Vec::new();
     for (_, value) in p.probe_docs {
-        let (_, candidates) = p.index.probe_row(value, p.probe_keys, p.index_docs)?;
-        let matched = match candidates.as_slice() {
-            [] => None,
-            [only] => Some(p.index_docs[*only].1.as_slice()),
-            [_, _, ..] => return Err(JoinProbeFault::TooManyScalarRows),
-        };
+        let matched = scalar_match(p.index, value, p.probe_keys, p.index_docs)?;
         if !p.has_room(&results) {
             continue;
         }

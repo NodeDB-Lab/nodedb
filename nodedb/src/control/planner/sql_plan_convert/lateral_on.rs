@@ -42,12 +42,24 @@ fn on_test(kind: &LateralOnKind) -> LateralOnTest {
         LateralOnKind::Semi => LateralOnTest::Semi,
         LateralOnKind::Anti => LateralOnTest::Anti,
         LateralOnKind::AntiNullAware => LateralOnTest::AntiNullAware,
+        LateralOnKind::AntiNullAwareCorrelated => LateralOnTest::AntiNullAwareCorrelated,
         LateralOnKind::Scalar {
             value_field,
             row_field,
         } => LateralOnTest::Scalar {
             value_field: value_field.clone(),
             row_field: row_field.clone(),
+        },
+        LateralOnKind::ScalarKeyed {
+            value_field,
+            row_field,
+            present_field,
+            present_row_field,
+        } => LateralOnTest::ScalarKeyed {
+            value_field: value_field.clone(),
+            row_field: row_field.clone(),
+            present_field: present_field.clone(),
+            present_row_field: present_row_field.clone(),
         },
     }
 }
