@@ -114,6 +114,12 @@ pub fn backfill_from_buffer(
 
 /// Update a single MV's state from a CdcEvent.
 fn update_mv(event: &CdcEvent, mv_state: &MvState) {
+    if let Some(filter) = mv_state.filter()
+        && !event_matches_filter(event, filter)
+    {
+        return;
+    }
+
     // Extract GROUP BY key from the event.
     let group_key = extract_group_key(event, &mv_state.group_by_columns);
 
@@ -133,7 +139,43 @@ fn update_mv(event: &CdcEvent, mv_state: &MvState) {
     );
 }
 
-/// Extract the GROUP BY key by concatenating column values from the event.
+/// Evaluate a streaming MV's compiled `WHERE` predicate against one CDC event.
+///
+/// Mirrors [`extract_group_key`] precedence: envelope metadata (`event_type`,
+/// `op`, `collection`, `partition`, `row_id`, `tenant_id`) overlays the decoded
+/// `new_value` object. Only SQL `TRUE` admits the event; `FALSE`, `NULL`, and
+/// evaluation errors drop it.
+fn event_matches_filter(event: &CdcEvent, filter: &nodedb_query::SqlExpr) -> bool {
+    let mut map = match &event.new_value {
+        Some(serde_json::Value::Object(obj)) => obj.clone(),
+        _ => serde_json::Map::new(),
+    };
+    map.insert(
+        "event_type".into(),
+        serde_json::Value::String(event.op.clone()),
+    );
+    map.insert("op".into(), serde_json::Value::String(event.op.clone()));
+    map.insert(
+        "collection".into(),
+        serde_json::Value::String(event.collection.clone()),
+    );
+    map.insert(
+        "partition".into(),
+        serde_json::Value::from(u64::from(event.partition)),
+    );
+    map.insert(
+        "row_id".into(),
+        serde_json::Value::String(event.row_id.clone()),
+    );
+    map.insert("tenant_id".into(), serde_json::Value::from(event.tenant_id));
+    let doc = serde_json::Value::Object(map);
+    matches!(
+        nodedb_query::eval_expr_on_json(filter, &doc, &nodedb_crs::CrsContext::empty()),
+        Ok(serde_json::Value::Bool(true))
+    )
+}
+
+/// Extract the GROUP BY key by encoding each column segment cleanly.
 ///
 /// Looks for column values in:
 /// 1. CdcEvent's own fields (event_type, collection, partition, etc.)
@@ -142,45 +184,54 @@ fn extract_group_key(event: &CdcEvent, group_by_columns: &[String]) -> String {
     let mut parts = Vec::with_capacity(group_by_columns.len());
 
     for col in group_by_columns {
-        let val = match col.as_str() {
-            "event_type" | "op" => event.op.clone(),
-            "collection" => event.collection.clone(),
-            "partition" => event.partition.to_string(),
-            "row_id" => event.row_id.clone(),
-            "tenant_id" => event.tenant_id.to_string(),
+        let encoded = match col.as_str() {
+            "event_type" | "op" => super::group_key::encode_text_cell(&event.op),
+            "collection" => super::group_key::encode_text_cell(&event.collection),
+            "partition" => super::group_key::encode_text_cell(&event.partition.to_string()),
+            "row_id" => super::group_key::encode_text_cell(&event.row_id),
+            "tenant_id" => super::group_key::encode_text_cell(&event.tenant_id.to_string()),
             // Look in new_value JSON.
-            field => event
-                .new_value
-                .as_ref()
-                .and_then(|v| v.get(field))
-                .map(|v| match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_else(|| "NULL".to_string()),
+            field => super::group_key::encode_json_cell(
+                event.new_value.as_ref().and_then(|v| v.get(field)),
+            ),
         };
-        parts.push(val);
+        parts.push(encoded);
     }
 
-    parts.join(":")
+    super::group_key::join_encoded_segments(&parts)
 }
 
 /// Extract one aggregate's input from the event.
 ///
-/// COUNT takes the event itself. SUM / MIN / MAX / AVG take the value of the
-/// aggregate's source column — the same one the definition-time redaction
-/// refusal decides on — read from new_value as the exact `Value` it holds:
-/// an integer stays an integer, a `u64` above `i64::MAX` stays exact. A
-/// missing or null field is [`AggInput::Absent`]. Which values a function
-/// takes is the state's rule (`GroupState::update`).
+/// `COUNT(*)` takes the event itself. `COUNT(col)` / `SUM` / `MIN` / `MAX` /
+/// `AVG` take the value of the aggregate's source column from `new_value`
+/// (`AggInput::Absent` for missing or JSON `null`).
 fn extract_agg_input(event: &CdcEvent, agg: &AggDef) -> AggInput {
-    if agg.function == AggFunction::Count {
+    if agg.function == AggFunction::Count && agg.input_expr.trim().is_empty() {
         return AggInput::Event;
     }
     let Some(field_name) = agg.source_field() else {
         // An aggregate naming no column has nothing to read.
         return AggInput::Absent;
     };
+    if agg.function == AggFunction::Count {
+        match field_name {
+            "event_type" | "op" => {
+                return AggInput::Value(nodedb_types::Value::String(event.op.clone()));
+            }
+            "collection" => {
+                return AggInput::Value(nodedb_types::Value::String(event.collection.clone()));
+            }
+            "partition" => {
+                return AggInput::Value(nodedb_types::Value::Integer(i64::from(event.partition)));
+            }
+            "row_id" => return AggInput::Value(nodedb_types::Value::String(event.row_id.clone())),
+            "tenant_id" => {
+                return AggInput::Value(nodedb_types::Value::from_u64(event.tenant_id));
+            }
+            _ => {}
+        }
+    }
     match event.new_value.as_ref().and_then(|v| v.get(field_name)) {
         None | Some(serde_json::Value::Null) => AggInput::Absent,
         Some(v) => AggInput::Value(nodedb_types::conversion::json_to_value_ref(v)),
@@ -397,5 +448,74 @@ mod tests {
             .expect("view results");
         assert!(results.iter().any(|(key, _)| key == "orders"));
         assert!(!results.iter().any(|(key, _)| key.contains('/')));
+    }
+
+    #[test]
+    fn where_filter_count_col_and_disjoint_group_keys() {
+        let db = crate::types::DatabaseId::new(7);
+        let registry = MvRegistry::new();
+        registry.register(crate::event::streaming_mv::types::StreamingMvDef {
+            database_id: db,
+            tenant_id: 1,
+            name: "filtered".into(),
+            source_stream: "orders_stream".into(),
+            group_by_columns: vec!["status".into()],
+            aggregates: vec![
+                AggDef {
+                    output_name: "cnt_all".into(),
+                    function: AggFunction::Count,
+                    input_expr: String::new(),
+                },
+                AggDef {
+                    output_name: "cnt_note".into(),
+                    function: AggFunction::Count,
+                    input_expr: "note".into(),
+                },
+            ],
+            filter_expr: Some("event_type = 'INSERT' AND total > 10".into()),
+            owner: "admin".into(),
+            created_at: 0,
+        });
+
+        let mut e_skip_op = make_event("DELETE", 100.0);
+        e_skip_op.new_value =
+            Some(serde_json::json!({"total": 100.0, "status": "ok", "note": "a"}));
+        let mut e_skip_val = make_event("INSERT", 5.0);
+        e_skip_val.new_value = Some(serde_json::json!({"total": 5.0, "status": "ok", "note": "b"}));
+
+        let mut e_missing = make_event("INSERT", 50.0);
+        e_missing.new_value = Some(serde_json::json!({"total": 50.0}));
+        let mut e_null = make_event("INSERT", 50.0);
+        e_null.new_value = Some(serde_json::json!({"total": 50.0, "status": null, "note": null}));
+        let mut e_text_null = make_event("INSERT", 50.0);
+        e_text_null.new_value =
+            Some(serde_json::json!({"total": 50.0, "status": "NULL", "note": "ok"}));
+
+        for ev in [&e_skip_op, &e_skip_val, &e_missing, &e_null, &e_text_null] {
+            process_event_for_mvs(ev, &registry, "orders_stream");
+        }
+
+        let state = registry.get_state(db, 1, "filtered").expect("state");
+        let results = state.read_results().expect("results");
+        // Deleted event and total <= 10 event must not appear (`ok` group absent).
+        assert_eq!(
+            results.len(),
+            2,
+            "only NULL and \"NULL\" groups: {results:?}"
+        );
+
+        let text_group = results
+            .iter()
+            .find(|(k, _)| k == "NULL")
+            .expect("literal text NULL stays distinct");
+        assert_eq!(text_group.1[0].1, Value::Integer(1));
+        assert_eq!(text_group.1[1].1, Value::Integer(1));
+
+        let null_group = results
+            .iter()
+            .find(|(k, _)| k != "NULL")
+            .expect("missing and json null group together");
+        assert_eq!(null_group.1[0].1, Value::Integer(2)); // COUNT(*) = 2
+        assert_eq!(null_group.1[1].1, Value::Integer(0)); // COUNT(note) skips NULL/missing
     }
 }

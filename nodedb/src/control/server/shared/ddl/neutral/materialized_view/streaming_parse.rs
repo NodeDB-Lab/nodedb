@@ -1,188 +1,56 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Parser for the streaming variant of `CREATE MATERIALIZED VIEW ... STREAMING`.
-//!
-//! The extraction logic (source stream from the `FROM` clause, `GROUP BY`
-//! columns, `WHERE` filter, and the `COUNT/SUM/MIN/MAX/AVG` aggregate list)
-//! operates on the already-split query body (`query_sql`, the text after
-//! ` AS `) plus the view `name` that the DDL parser extracted. Parse failures
-//! surface as protocol-neutral [`DdlError`] with SQLSTATE `42601`.
 
-use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::event::streaming_mv::types::{AggDef, AggFunction};
-use nodedb_sql::parser::preprocess::lex::{
-    find_ascii_case_insensitive, rfind_ascii_case_insensitive,
-};
+use nodedb_sql::{StreamingMvAggKind, parse_streaming_mv_query};
 
 use super::super::super::result::DdlError;
 
-fn parse_err(message: &str) -> DdlError {
-    DdlError::new("42601", message)
-}
-
 /// Parsed pieces of a streaming materialized view definition.
 pub struct ParsedStreamingMv {
-    /// GROUP BY column names (lowercased).
+    /// GROUP BY column names (normalized).
     pub group_by_columns: Vec<String>,
     /// Aggregate functions to compute, in SELECT-list order.
     pub aggregates: Vec<AggDef>,
-    /// Optional WHERE filter expression (raw SQL fragment).
+    /// Optional WHERE filter expression.
     pub filter_expr: Option<String>,
-    /// Source change stream name (lowercased), derived from the FROM clause.
+    /// Columns referenced inside `filter_expr`.
+    pub filter_columns: Vec<String>,
+    /// Source change stream name, derived from the FROM clause.
     pub source_stream: String,
 }
 
 /// Parse the SELECT body of a streaming MV.
 ///
 /// `query_sql` is the query text after ` AS ` (e.g.
-/// `SELECT status, count(*) AS cnt FROM orders_stream GROUP BY status`). The
-/// source stream is the token following `FROM` — a change stream, not the `ON`
-/// lineage collection.
+/// `SELECT status, count(*) AS cnt FROM orders_stream GROUP BY status`).
 pub fn parse_streaming_mv(query_sql: &str) -> Result<ParsedStreamingMv, DdlError> {
-    let query = query_sql.trim().trim_end_matches(';').trim();
-    // Extract FROM <stream>.
-    let from_pos = find_ascii_case_insensitive(query, " FROM ")
-        .ok_or_else(|| parse_err("expected FROM clause"))?;
-    let after_from = query
-        .get(from_pos + " FROM ".len()..)
-        .unwrap_or_default()
-        .trim();
-    let source_stream = parse_ident_token(
-        after_from
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| parse_err("expected a source name after FROM"))?,
-    )?;
-
-    // Extract GROUP BY columns.
-    let group_by_columns = if let Some(gb_pos) = find_ascii_case_insensitive(query, " GROUP BY ") {
-        let gb_str = query
-            .get(gb_pos + " GROUP BY ".len()..)
-            .unwrap_or_default()
-            .trim();
-        gb_str
-            .split(',')
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(parse_ident_token)
-            .collect::<Result<Vec<String>, DdlError>>()?
-    } else {
-        Vec::new()
-    };
-
-    // Extract WHERE filter (between FROM <stream> and GROUP BY).
-    let filter_expr = if let Some(where_pos) = find_ascii_case_insensitive(query, " WHERE ") {
-        let end = find_ascii_case_insensitive(query, " GROUP BY ").unwrap_or(query.len());
-        if where_pos < end {
-            Some(
-                query
-                    .get(where_pos + " WHERE ".len()..end)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string(),
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // Extract SELECT list (between SELECT and FROM).
-    if !query
-        .get(.."SELECT ".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SELECT "))
-    {
-        return Err(parse_err("expected SELECT"));
-    }
-    let select_list = query
-        .get("SELECT ".len()..from_pos)
-        .unwrap_or_default()
-        .trim();
-
-    // Parse aggregates from SELECT list.
-    let aggregates = parse_select_aggregates(select_list)?;
-
-    if aggregates.is_empty() {
-        return Err(parse_err(
-            "streaming MV requires at least one aggregate function (COUNT, SUM, MIN, MAX, AVG)",
-        ));
-    }
+    let spec = parse_streaming_mv_query(query_sql)
+        .map_err(|err| DdlError::from_sql_error(err, crate::types::TenantId::new(1)))?;
+    let aggregates = spec
+        .aggregates
+        .into_iter()
+        .map(|agg| AggDef {
+            output_name: agg.output_name,
+            function: match agg.kind {
+                StreamingMvAggKind::Count => AggFunction::Count,
+                StreamingMvAggKind::Sum => AggFunction::Sum,
+                StreamingMvAggKind::Min => AggFunction::Min,
+                StreamingMvAggKind::Max => AggFunction::Max,
+                StreamingMvAggKind::Avg => AggFunction::Avg,
+            },
+            input_expr: agg.input_expr,
+        })
+        .collect();
 
     Ok(ParsedStreamingMv {
-        group_by_columns,
+        group_by_columns: spec.group_by_columns,
         aggregates,
-        filter_expr,
-        source_stream,
+        filter_expr: spec.filter_expr,
+        filter_columns: spec.filter_columns,
+        source_stream: spec.source_stream,
     })
-}
-
-/// Parse aggregate functions from a SELECT list.
-///
-/// Supports: `count(*) AS cnt`, `sum(field) AS total`, `min(field)`, etc.
-/// Non-aggregate items (e.g. GROUP BY column references) are skipped.
-///
-/// Returns an error when an alias is not a usable SQL identifier.
-fn parse_select_aggregates(select_list: &str) -> Result<Vec<AggDef>, DdlError> {
-    let mut aggregates = Vec::new();
-
-    for item in select_list.split(',') {
-        let item = item.trim();
-        if item.is_empty() || item == "*" {
-            continue;
-        }
-
-        // Split on AS to get alias.
-        let (expr_part, alias) = if let Some(as_pos) = rfind_ascii_case_insensitive(item, " AS ") {
-            (
-                item.get(..as_pos).unwrap_or_default().trim(),
-                parse_ident_token(item.get(as_pos + " AS ".len()..).unwrap_or_default().trim())?,
-            )
-        } else {
-            (item, item.to_lowercase().replace(['(', ')', '*', ' '], "_"))
-        };
-
-        // Parse aggregate function: func(args).
-        let expr_upper = expr_part.to_uppercase();
-        let func = if expr_upper.starts_with("COUNT(") {
-            Some(AggFunction::Count)
-        } else if expr_upper.starts_with("SUM(") {
-            Some(AggFunction::Sum)
-        } else if expr_upper.starts_with("MIN(") {
-            Some(AggFunction::Min)
-        } else if expr_upper.starts_with("MAX(") {
-            Some(AggFunction::Max)
-        } else if expr_upper.starts_with("AVG(") {
-            Some(AggFunction::Avg)
-        } else {
-            // Not an aggregate — skip (could be a GROUP BY column reference).
-            None
-        };
-
-        if let Some(function) = func {
-            // Extract the input expression between parentheses.
-            let inner = expr_part
-                .split_once('(')
-                .and_then(|(_, rest)| rest.rsplit_once(')'))
-                .map(|(inner, _)| inner.trim().to_string())
-                .unwrap_or_default();
-
-            let input_expr = if inner == "*" {
-                // COUNT(*).
-                String::new()
-            } else {
-                inner
-            };
-
-            aggregates.push(AggDef {
-                output_name: alias,
-                function,
-                input_expr,
-            });
-        }
-    }
-
-    Ok(aggregates)
 }
 
 #[cfg(test)]

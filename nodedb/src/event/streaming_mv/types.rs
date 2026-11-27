@@ -40,19 +40,13 @@ pub struct AggDef {
 
 impl AggDef {
     /// The stored column this aggregate reads from an event's `new_value`, or
-    /// `None` when it reads no column value.
+    /// `None` when it reads no column value (such as `COUNT(*)`).
     ///
-    /// `COUNT` counts events and never looks at a column, and an empty input
-    /// expression (`COUNT(*)`) names none. Anything else is a field name,
-    /// written plainly or wrapped in `doc_get(new_value, '$.field')`.
-    ///
-    /// The processor extracts the aggregate input through this, and the
-    /// definition-time redaction refusal decides on it, so the column a rule is
-    /// matched against is the same one the MV would actually persist.
+    /// Anything with a non-empty `input_expr` is a field name, written plainly
+    /// or wrapped in `doc_get(new_value, '$.field')`. Both the processor and the
+    /// definition-time redaction check call this so `COUNT(col)` counts only
+    /// non-NULL column values and honors column redaction.
     pub fn source_field(&self) -> Option<&str> {
-        if self.function == AggFunction::Count {
-            return None;
-        }
         let field = if self.input_expr.contains("doc_get") {
             self.input_expr
                 .split("'$.")

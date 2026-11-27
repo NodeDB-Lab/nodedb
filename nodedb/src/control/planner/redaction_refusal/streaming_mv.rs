@@ -75,6 +75,27 @@ pub fn refuse_redacted_streaming_mv(
     Ok(())
 }
 
+/// Refuse a streaming MV `WHERE` clause whose predicate evaluates a redacted
+/// column on every incoming event.
+pub fn refuse_redacted_streaming_mv_filters(
+    store: &RedactionStore,
+    tenant_id: u64,
+    source_collection: Option<&str>,
+    filter_columns: &[String],
+) -> crate::Result<()> {
+    for column in filter_columns {
+        if store.has_rule_for_field_any_role(tenant_id, source_collection, column) {
+            return Err(refusal(
+                tenant_id,
+                source_collection,
+                column,
+                "filtering on",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn refusal(tenant_id: u64, collection: Option<&str>, column: &str, action: &str) -> crate::Error {
     let scope = match collection {
         Some(name) => format!("on '{name}'"),

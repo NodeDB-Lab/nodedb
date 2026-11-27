@@ -141,17 +141,17 @@ pub fn mv_state_to_record_batch(mv_state: &MvState) -> crate::Result<Option<Reco
     let mut fields: Vec<Field> = Vec::new();
     let mut columns: Vec<ArrayRef> = Vec::new();
 
+    let decoded_keys: Vec<Vec<Option<String>>> = results
+        .iter()
+        .map(|(key, _, _)| super::group_key::decode_group_key(key, num_group_cols))
+        .collect();
+
     for (i, col) in mv_state.group_by_columns.iter().enumerate() {
-        let values: Vec<String> = results
+        let values: Vec<Option<&str>> = decoded_keys
             .iter()
-            .map(|(key, _, _)| {
-                key.splitn(num_group_cols, ':')
-                    .nth(i)
-                    .unwrap_or("")
-                    .to_string()
-            })
+            .map(|row| row.get(i).and_then(|v| v.as_deref()))
             .collect();
-        fields.push(Field::new(col, DataType::Utf8, false));
+        fields.push(Field::new(col, DataType::Utf8, true));
         columns.push(Arc::new(StringArray::from(values)));
     }
 

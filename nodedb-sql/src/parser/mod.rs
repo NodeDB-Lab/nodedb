@@ -7,4 +7,5 @@ pub mod object_literal;
 pub mod preprocess;
 pub mod query_function;
 pub mod statement;
+pub mod streaming_mv;
 pub mod type_expr;
