@@ -260,6 +260,13 @@ mod tests {
     }
 
     #[test]
+    fn tokenize_non_ascii_string_keeps_its_characters() {
+        let toks = tokenize("'café' 'İ ''ﬀ'' 水'").unwrap();
+        assert_eq!(toks[0].tok, Tok::Str("café".into()));
+        assert_eq!(toks[1].tok, Tok::Str("İ 'ﬀ' 水".into()));
+    }
+
+    #[test]
     fn tokenize_dotdot_range() {
         let toks = tokenize("[0..23]").unwrap();
         assert!(matches!(toks[1].tok, Tok::Int(0)));

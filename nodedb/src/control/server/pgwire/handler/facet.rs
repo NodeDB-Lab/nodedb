@@ -396,6 +396,15 @@ mod tests {
     }
 
     #[test]
+    fn named_argument_keeps_non_ascii_characters() {
+        let sql = "SELECT SEARCH_WITH_FACETS(filter => 'kind = ''café 水''', facets => ['kind'])";
+        assert_eq!(
+            extract_named_string_arg(sql, "filter"),
+            Some("kind = 'café 水'".to_string())
+        );
+    }
+
+    #[test]
     fn inner_query_keywords_after_unicode_text_preserve_original_offsets() {
         let (collection, filter) =
             extract_collection_and_filter("SELECT ﬀﬀ FROM items WHERE kind = 'book' ORDER BY id")
