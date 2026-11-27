@@ -84,8 +84,12 @@ pub(super) fn node_property(
 }
 
 /// `stored <op> expected` through the shared typed comparison
-/// (`value_ops`): numbers of any kind compare by value, instants by time.
+/// (`value_ops`): numbers of any kind compare by value, instants by time. A
+/// NULL on either side is unknown, so the comparison does not hold.
 pub(super) fn compare(op: ComparisonOp, stored: &Value, expected: &Value) -> bool {
+    if stored.is_null() || expected.is_null() {
+        return false;
+    }
     let order = || partial_compare_values(stored, expected);
     match op {
         ComparisonOp::Eq => coerced_eq(stored, expected),

@@ -18,7 +18,7 @@ use crate::msgpack_scan::reader::{
     array_header, map_header, read_null, read_str, read_value, skip_value,
 };
 use crate::scan_filter::like::sql_like_match;
-use crate::scan_filter::types::column_compare;
+use crate::scan_filter::types::{column_compare, not_in};
 use crate::scan_filter::{FilterOp, ScanFilter};
 
 impl ScanFilter {
@@ -226,7 +226,7 @@ fn eval_op(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> bool {
         FilterOp::IsNull => read_null(doc, start),
         FilterOp::IsNotNull => !read_null(doc, start),
         FilterOp::Eq => eq_value(doc, start, &filter.value),
-        FilterOp::Ne => !eq_value(doc, start, &filter.value),
+        FilterOp::Ne => ne_value(doc, start, &filter.value),
         FilterOp::Gt => cmp_value(doc, start, &filter.value) == Some(Ordering::Greater),
         FilterOp::Gte => matches!(
             cmp_value(doc, start, &filter.value),
@@ -255,13 +255,11 @@ fn eval_op(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> bool {
                 false
             }
         }
-        FilterOp::NotIn => {
-            if let Some(mut iter) = filter.value.as_array_iter() {
-                !iter.any(|v| eq_value(doc, start, v))
-            } else {
-                true
-            }
-        }
+        FilterOp::NotIn => not_in(
+            &filter.value,
+            |v| eq_value(doc, start, v),
+            read_null(doc, start),
+        ),
         FilterOp::ArrayContains => array_any(doc, start, |elem_start| {
             eq_value(doc, elem_start, &filter.value)
         }),
@@ -335,10 +333,12 @@ fn find_field_by_suffix(doc: &[u8], suffix: &str) -> Option<(usize, usize)> {
 
 /// Coerced equality: read msgpack value at offset → compare with `Value`.
 /// Uses `Value::eq_coerced` — single source of truth for type coercion.
+/// SQL `field = filter_val` as a filter decides it: a NULL on either side
+/// is unknown, so the row does not pass.
 #[inline]
 fn eq_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> bool {
-    if read_null(buf, offset) {
-        return filter_val.is_null();
+    if read_null(buf, offset) || filter_val.is_null() {
+        return false;
     }
     match read_value(buf, offset) {
         Some(field_val) => filter_val.eq_coerced(&field_val),
@@ -346,12 +346,19 @@ fn eq_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> bool
     }
 }
 
-/// Coerced ordering: read msgpack value at offset → compare with `Value`.
-/// Uses `Value::partial_cmp_coerced` — single source of truth for ordering.
-///
-/// Returns ordering of field_val relative to filter_val (field <=> filter),
-/// or `None` when the cell cannot be read or the pair has no defined order,
-/// so a range predicate over it matches nothing.
+/// SQL `field <> filter_val` as a filter decides it: a NULL on either side
+/// is unknown, so the row does not pass.
+#[inline]
+fn ne_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> bool {
+    if read_null(buf, offset) || filter_val.is_null() {
+        return false;
+    }
+    match read_value(buf, offset) {
+        Some(field_val) => !filter_val.eq_coerced(&field_val),
+        None => false,
+    }
+}
+
 #[inline]
 fn cmp_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> Option<Ordering> {
     read_value(buf, offset)?.partial_cmp_coerced(filter_val)
@@ -366,12 +373,11 @@ fn str_match(
     icase: bool,
     negate: bool,
 ) -> bool {
-    let result = if let (Some(s), Some(pattern)) = (read_str(buf, offset), pattern_val.as_str()) {
-        sql_like_match(s, pattern, icase)
-    } else {
-        false
-    };
-    if negate { !result } else { result }
+    // A field that is no string, NULL included, fails LIKE and NOT LIKE.
+    match (read_str(buf, offset), pattern_val.as_str()) {
+        (Some(s), Some(pattern)) => sql_like_match(s, pattern, icase) != negate,
+        _ => false,
+    }
 }
 
 /// Iterate msgpack array elements, return true if any satisfies predicate.
@@ -872,6 +878,75 @@ mod tests {
             .matches_binary(&doc, &crs())
             .unwrap()
         );
+    }
+
+    /// On the binary path a NULL field fails every comparison, `NOT LIKE`
+    /// and `NOT IN`, and a NULL literal fails `=` and `<>`.
+    #[test]
+    fn null_field_fails_every_comparison() {
+        let doc = encode(&json!({"a": null, "b": 5, "n": 7}));
+        let idx = FieldIndex::build(&doc, 0).unwrap();
+        let rejected = [
+            filter("a", "eq", nodedb_types::Value::Integer(5)),
+            filter("a", "ne", nodedb_types::Value::Integer(5)),
+            filter("a", "gt", nodedb_types::Value::Integer(5)),
+            filter("a", "lte", nodedb_types::Value::Integer(5)),
+            filter("a", "eq", nodedb_types::Value::Null),
+            filter("b", "ne", nodedb_types::Value::Null),
+            filter("a", "not_like", nodedb_types::Value::String("x%".into())),
+            filter("n", "not_like", nodedb_types::Value::String("x%".into())),
+            filter("a", "ne_col", nodedb_types::Value::String("b".into())),
+            filter("a", "eq_col", nodedb_types::Value::String("a".into())),
+            filter(
+                "a",
+                "not_in",
+                nodedb_types::Value::Array(vec![nodedb_types::Value::Integer(1)]),
+            ),
+            filter(
+                "b",
+                "not_in",
+                nodedb_types::Value::Array(vec![
+                    nodedb_types::Value::Integer(1),
+                    nodedb_types::Value::Null,
+                ]),
+            ),
+            filter(
+                "a",
+                "in",
+                nodedb_types::Value::Array(vec![nodedb_types::Value::Null]),
+            ),
+        ];
+        for f in &rejected {
+            assert!(
+                !f.matches_binary(&doc, &crs()).unwrap(),
+                "{} {:?}",
+                f.field,
+                f.op
+            );
+            assert!(
+                !f.matches_binary_indexed(&doc, &idx, &crs()).unwrap(),
+                "{} {:?}",
+                f.field,
+                f.op
+            );
+        }
+        let accepted = [
+            filter("b", "ne", nodedb_types::Value::Integer(4)),
+            filter("a", "is_null", nodedb_types::Value::Null),
+            filter(
+                "b",
+                "not_in",
+                nodedb_types::Value::Array(vec![nodedb_types::Value::Integer(1)]),
+            ),
+        ];
+        for f in &accepted {
+            assert!(
+                f.matches_binary(&doc, &crs()).unwrap(),
+                "{} {:?}",
+                f.field,
+                f.op
+            );
+        }
     }
 
     // ── Indexed variant tests ──────────────────────────────────────────

@@ -2,6 +2,8 @@
 
 //! Binary-operator evaluation on `Value` operands.
 
+use std::cmp::Ordering;
+
 use rust_decimal::Decimal;
 
 use nodedb_types::Value;
@@ -101,6 +103,62 @@ fn float_arith(a: f64, op: BinaryOp, b: f64) -> Result<Value, EvalError> {
     Ok(Value::Float(result))
 }
 
+/// `left op right` for a comparison operator, in SQL three-valued logic. A
+/// NULL operand gives NULL. A pair with no order gives `false` for a range
+/// operator. [`partial_compare_values`] keeps its NULL placement for sorting.
+fn sql_compare(left: &Value, op: BinaryOp, right: &Value) -> Value {
+    if left.is_null() || right.is_null() {
+        return Value::Null;
+    }
+    let order = || partial_compare_values(left, right);
+    Value::Bool(match op {
+        BinaryOp::Eq => coerced_eq(left, right),
+        BinaryOp::NotEq => !coerced_eq(left, right),
+        BinaryOp::Gt => matches!(order(), Some(Ordering::Greater)),
+        BinaryOp::GtEq => matches!(order(), Some(Ordering::Greater | Ordering::Equal)),
+        BinaryOp::Lt => matches!(order(), Some(Ordering::Less)),
+        BinaryOp::LtEq => matches!(order(), Some(Ordering::Less | Ordering::Equal)),
+        BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Mul
+        | BinaryOp::Div
+        | BinaryOp::Mod
+        | BinaryOp::And
+        | BinaryOp::Or
+        | BinaryOp::Concat => return Value::Null,
+    })
+}
+
+/// The truth value of a logical operand: `None` for NULL, else its
+/// truthiness.
+fn truth(v: &Value) -> Option<bool> {
+    if v.is_null() {
+        None
+    } else {
+        Some(is_truthy(v))
+    }
+}
+
+/// SQL `AND`: `false` when either side is false, else NULL when either side
+/// is NULL, else `true`.
+fn sql_and(left: &Value, right: &Value) -> Value {
+    match (truth(left), truth(right)) {
+        (Some(false), _) | (_, Some(false)) => Value::Bool(false),
+        (Some(true), Some(true)) => Value::Bool(true),
+        (None, _) | (_, None) => Value::Null,
+    }
+}
+
+/// SQL `OR`: `true` when either side is true, else NULL when either side is
+/// NULL, else `false`.
+fn sql_or(left: &Value, right: &Value) -> Value {
+    match (truth(left), truth(right)) {
+        (Some(true), _) | (_, Some(true)) => Value::Bool(true),
+        (Some(false), Some(false)) => Value::Bool(false),
+        (None, _) | (_, None) => Value::Null,
+    }
+}
+
 pub(crate) fn eval_binary_op(
     left: &Value,
     op: BinaryOp,
@@ -130,31 +188,23 @@ pub(crate) fn eval_binary_op(
                 _ => Ok(Value::Null),
             }
         }
+        // `||` on a NULL operand is NULL, as PostgreSQL's text concat.
         BinaryOp::Concat => {
+            if left.is_null() || right.is_null() {
+                return Ok(Value::Null);
+            }
             let ls = value_to_display_string(left);
             let rs = value_to_display_string(right);
             Ok(Value::String(format!("{ls}{rs}")))
         }
-        BinaryOp::Eq => Ok(Value::Bool(coerced_eq(left, right))),
-        BinaryOp::NotEq => Ok(Value::Bool(!coerced_eq(left, right))),
-        BinaryOp::Gt => Ok(Value::Bool(matches!(
-            partial_compare_values(left, right),
-            Some(std::cmp::Ordering::Greater)
-        ))),
-        BinaryOp::GtEq => Ok(Value::Bool(matches!(
-            partial_compare_values(left, right),
-            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-        ))),
-        BinaryOp::Lt => Ok(Value::Bool(matches!(
-            partial_compare_values(left, right),
-            Some(std::cmp::Ordering::Less)
-        ))),
-        BinaryOp::LtEq => Ok(Value::Bool(matches!(
-            partial_compare_values(left, right),
-            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-        ))),
-        BinaryOp::And => Ok(Value::Bool(is_truthy(left) && is_truthy(right))),
-        BinaryOp::Or => Ok(Value::Bool(is_truthy(left) || is_truthy(right))),
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq => Ok(sql_compare(left, op, right)),
+        BinaryOp::And => Ok(sql_and(left, right)),
+        BinaryOp::Or => Ok(sql_or(left, right)),
     }
 }
 
@@ -344,5 +394,138 @@ mod tests {
             ),
             Ok(Value::Float(f)) if f.is_nan()
         ));
+    }
+
+    const COMPARISONS: [BinaryOp; 6] = [
+        BinaryOp::Eq,
+        BinaryOp::NotEq,
+        BinaryOp::Gt,
+        BinaryOp::GtEq,
+        BinaryOp::Lt,
+        BinaryOp::LtEq,
+    ];
+
+    fn binop(left: Value, op: BinaryOp, right: Value) -> Value {
+        eval_binary_op(&left, op, &right).unwrap()
+    }
+
+    /// Every comparison with a NULL operand is NULL, on either side.
+    #[test]
+    fn comparison_with_null_is_null() {
+        for op in COMPARISONS {
+            assert_eq!(
+                binop(Value::Integer(10), op, Value::Null),
+                Value::Null,
+                "{op:?}"
+            );
+            assert_eq!(
+                binop(Value::Null, op, Value::Integer(10)),
+                Value::Null,
+                "{op:?}"
+            );
+            assert_eq!(binop(Value::Null, op, Value::Null), Value::Null, "{op:?}");
+            assert_eq!(
+                binop(Value::String(String::new()), op, Value::Null),
+                Value::Null,
+                "{op:?}"
+            );
+        }
+    }
+
+    /// Comparisons of two non-NULL values stay two-valued.
+    #[test]
+    fn comparison_without_null_is_boolean() {
+        assert_eq!(
+            binop(Value::Integer(10), BinaryOp::Gt, Value::Integer(6)),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            binop(Value::Integer(5), BinaryOp::Gt, Value::Integer(6)),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            binop(Value::Integer(5), BinaryOp::NotEq, Value::Float(5.0)),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            binop(
+                Value::String("b".into()),
+                BinaryOp::Lt,
+                Value::String("c".into())
+            ),
+            Value::Bool(true)
+        );
+    }
+
+    /// SQL `AND`: false dominates, then NULL, then true.
+    #[test]
+    fn and_truth_table() {
+        let (t, f, n) = (Value::Bool(true), Value::Bool(false), Value::Null);
+        let cases = [
+            (&t, &t, &t),
+            (&t, &f, &f),
+            (&t, &n, &n),
+            (&f, &t, &f),
+            (&f, &f, &f),
+            (&f, &n, &f),
+            (&n, &t, &n),
+            (&n, &f, &f),
+            (&n, &n, &n),
+        ];
+        for (l, r, want) in cases {
+            assert_eq!(
+                &binop(l.clone(), BinaryOp::And, r.clone()),
+                want,
+                "{l:?} AND {r:?}"
+            );
+        }
+    }
+
+    /// SQL `OR`: true dominates, then NULL, then false.
+    #[test]
+    fn or_truth_table() {
+        let (t, f, n) = (Value::Bool(true), Value::Bool(false), Value::Null);
+        let cases = [
+            (&t, &t, &t),
+            (&t, &f, &t),
+            (&t, &n, &t),
+            (&f, &t, &t),
+            (&f, &f, &f),
+            (&f, &n, &n),
+            (&n, &t, &t),
+            (&n, &f, &n),
+            (&n, &n, &n),
+        ];
+        for (l, r, want) in cases {
+            assert_eq!(
+                &binop(l.clone(), BinaryOp::Or, r.clone()),
+                want,
+                "{l:?} OR {r:?}"
+            );
+        }
+    }
+
+    /// Arithmetic and `||` with a NULL operand are NULL.
+    #[test]
+    fn arithmetic_and_concat_with_null_are_null() {
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Mod,
+            BinaryOp::Concat,
+        ] {
+            assert_eq!(
+                binop(Value::Integer(10), op, Value::Null),
+                Value::Null,
+                "{op:?}"
+            );
+            assert_eq!(binop(Value::Null, op, dec("1.5")), Value::Null, "{op:?}");
+        }
+        assert_eq!(
+            binop(Value::String("a".into()), BinaryOp::Concat, Value::Null),
+            Value::Null
+        );
     }
 }

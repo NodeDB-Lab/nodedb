@@ -204,8 +204,8 @@ impl ScanFilter {
         Ok(match self.op {
             FilterOp::MatchAll | FilterOp::Exists | FilterOp::NotExists => true,
             FilterOp::Or | FilterOp::Expr => false,
-            FilterOp::Eq => self.value.eq_coerced(field_val),
-            FilterOp::Ne => !self.value.eq_coerced(field_val),
+            FilterOp::Eq => sql_eq(&self.value, field_val),
+            FilterOp::Ne => sql_ne(&self.value, field_val),
             FilterOp::Gt => {
                 field_val.partial_cmp_coerced(&self.value) == Some(std::cmp::Ordering::Greater)
             }
@@ -257,23 +257,17 @@ impl ScanFilter {
             }
             FilterOp::In => {
                 if let Some(mut iter) = self.value.as_array_iter() {
-                    iter.any(|v| v.eq_coerced(field_val))
+                    iter.any(|v| sql_eq(v, field_val))
                 } else {
                     false
                 }
             }
-            FilterOp::NotIn => {
-                if let Some(mut iter) = self.value.as_array_iter() {
-                    !iter.any(|v| v.eq_coerced(field_val))
-                } else {
-                    true
-                }
-            }
+            FilterOp::NotIn => not_in(&self.value, |v| sql_eq(v, field_val), field_val.is_null()),
             FilterOp::IsNull => field_val.is_null(),
             FilterOp::IsNotNull => !field_val.is_null(),
             FilterOp::ArrayContains => {
                 if let Some(arr) = field_val.as_array() {
-                    arr.iter().any(|v| self.value.eq_coerced(v))
+                    arr.iter().any(|v| sql_eq(&self.value, v))
                 } else {
                     false
                 }
@@ -282,7 +276,7 @@ impl ScanFilter {
                 if let (Some(field_arr), Some(mut needles)) =
                     (field_val.as_array(), self.value.as_array_iter())
                 {
-                    needles.all(|needle| field_arr.iter().any(|v| needle.eq_coerced(v)))
+                    needles.all(|needle| field_arr.iter().any(|v| sql_eq(needle, v)))
                 } else {
                     false
                 }
@@ -291,7 +285,7 @@ impl ScanFilter {
                 if let (Some(field_arr), Some(mut needles)) =
                     (field_val.as_array(), self.value.as_array_iter())
                 {
-                    needles.any(|needle| field_arr.iter().any(|v| needle.eq_coerced(v)))
+                    needles.any(|needle| field_arr.iter().any(|v| sql_eq(needle, v)))
                 } else {
                     false
                 }
@@ -319,14 +313,56 @@ impl ScanFilter {
     }
 }
 
+/// SQL `a = b` as a filter decides it: NULL on either side is unknown, so
+/// the row does not pass.
+pub(crate) fn sql_eq(a: &nodedb_types::Value, b: &nodedb_types::Value) -> bool {
+    !a.is_null() && !b.is_null() && a.eq_coerced(b)
+}
+
+/// SQL `a <> b` as a filter decides it: NULL on either side is unknown, so
+/// the row does not pass.
+pub(crate) fn sql_ne(a: &nodedb_types::Value, b: &nodedb_types::Value) -> bool {
+    !a.is_null() && !b.is_null() && !a.eq_coerced(b)
+}
+
+/// SQL `field NOT IN (list)` as a filter decides it. `matches` tells
+/// whether the field equals a list element. A NULL field, or a NULL element
+/// with no match, makes the predicate unknown, so the row does not pass. A
+/// `list` that is no array holds no element, and every non-NULL field passes.
+pub(crate) fn not_in(
+    list: &nodedb_types::Value,
+    mut matches: impl FnMut(&nodedb_types::Value) -> bool,
+    field_is_null: bool,
+) -> bool {
+    if field_is_null {
+        return false;
+    }
+    let Some(iter) = list.as_array_iter() else {
+        return true;
+    };
+    let mut saw_null = false;
+    for element in iter {
+        if element.is_null() {
+            saw_null = true;
+        } else if matches(element) {
+            return false;
+        }
+    }
+    !saw_null
+}
+
 /// Evaluate a column-vs-column operator over two cells of the same row.
-/// Any other operator has no column form and matches nothing.
+/// Any other operator has no column form and matches nothing. A NULL cell
+/// on either side fails every operator.
 pub(crate) fn column_compare(
     op: FilterOp,
     left: &nodedb_types::Value,
     right: &nodedb_types::Value,
 ) -> bool {
     use std::cmp::Ordering;
+    if left.is_null() || right.is_null() {
+        return false;
+    }
     match op {
         FilterOp::GtColumn => left.partial_cmp_coerced(right) == Some(Ordering::Greater),
         FilterOp::GteColumn => matches!(
@@ -553,5 +589,165 @@ mod tests {
         };
         let encoded = zerompk::to_msgpack_vec(&filter).expect("encode");
         assert_eq!(encoded, wire_with_op("eq"));
+    }
+
+    fn crs() -> nodedb_crs::CrsContext<'static> {
+        nodedb_crs::CrsContext::builtin_only()
+    }
+
+    /// A row with `a` NULL, `b` 5, and no `m`.
+    fn null_row() -> Value {
+        Value::Object(
+            [
+                ("a".to_string(), Value::Null),
+                ("b".to_string(), Value::Integer(5)),
+                ("s".to_string(), Value::String("x".into())),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+
+    fn on(field: &str, op: FilterOp, value: Value) -> ScanFilter {
+        ScanFilter {
+            field: field.into(),
+            op,
+            value,
+            clauses: Vec::new(),
+            expr: None,
+        }
+    }
+
+    fn passes(filter: &ScanFilter) -> bool {
+        filter.matches_value(&null_row(), &crs()).unwrap()
+    }
+
+    /// An expression predicate that evaluates to NULL rejects the row, and
+    /// so does its negation.
+    #[test]
+    fn expr_filter_rejects_a_null_predicate() {
+        let expr = |text: &str| ScanFilter {
+            field: String::new(),
+            op: FilterOp::Expr,
+            value: Value::Null,
+            clauses: Vec::new(),
+            expr: Some(crate::expr_parse::parse_generated_expr(text).unwrap().0),
+        };
+        for text in [
+            "a + 1 > 6",
+            "NOT (a + 1 > 6)",
+            "m > 6",
+            "NOT (m > 6)",
+            "a + 0 IN (10, NULL)",
+            "b + 0 NOT IN (10, NULL)",
+            "a BETWEEN 1 AND 20",
+            "s LIKE NULL",
+        ] {
+            assert!(!passes(&expr(text)), "{text}");
+        }
+        assert!(passes(&expr("b + 1 > 5")));
+        assert!(passes(&expr("(a + 1 > 6) IS NULL")));
+        assert!(passes(&expr("a + 1 > 6 OR b = 5")));
+    }
+
+    /// A NULL field or a NULL literal fails every comparison operator.
+    #[test]
+    fn null_operand_fails_every_comparison() {
+        for op in [
+            FilterOp::Eq,
+            FilterOp::Ne,
+            FilterOp::Gt,
+            FilterOp::Gte,
+            FilterOp::Lt,
+            FilterOp::Lte,
+        ] {
+            assert!(!passes(&on("a", op, Value::Integer(5))), "a {op:?} 5");
+            assert!(!passes(&on("a", op, Value::Null)), "a {op:?} NULL");
+            assert!(!passes(&on("b", op, Value::Null)), "b {op:?} NULL");
+            assert!(!passes(&on("m", op, Value::Integer(5))), "m {op:?} 5");
+        }
+        assert!(passes(&on("b", FilterOp::Ne, Value::Integer(4))));
+        assert!(passes(&on("a", FilterOp::IsNull, Value::Null)));
+        assert!(passes(&on("m", FilterOp::IsNull, Value::Null)));
+        assert!(!passes(&on("a", FilterOp::IsNotNull, Value::Null)));
+        assert!(!passes(&on(
+            "a",
+            FilterOp::NotLike,
+            Value::String("x%".into())
+        )));
+    }
+
+    /// `IN` never matches a NULL. `NOT IN` fails a NULL field. Against a
+    /// list holding NULL, `NOT IN` fails a field with no match as unknown
+    /// and a field with a match as false.
+    #[test]
+    fn in_and_not_in_with_null() {
+        let list = |items: Vec<Value>| Value::Array(items);
+        let with_null = list(vec![Value::Integer(10), Value::Null]);
+        let plain = list(vec![Value::Integer(10), Value::Integer(11)]);
+        assert!(!passes(&on("a", FilterOp::In, with_null.clone())));
+        assert!(!passes(&on("b", FilterOp::In, with_null.clone())));
+        assert!(!passes(&on("a", FilterOp::NotIn, plain.clone())));
+        assert!(!passes(&on("b", FilterOp::NotIn, with_null)));
+        assert!(passes(&on("b", FilterOp::NotIn, plain)));
+        let matched = list(vec![Value::Integer(5), Value::Null]);
+        assert!(passes(&on("b", FilterOp::In, matched.clone())));
+        assert!(!passes(&on("b", FilterOp::NotIn, matched)));
+    }
+
+    /// A column-vs-column comparison fails when either cell is NULL.
+    #[test]
+    fn column_compare_fails_on_null() {
+        for op in [
+            FilterOp::EqColumn,
+            FilterOp::NeColumn,
+            FilterOp::GtColumn,
+            FilterOp::GteColumn,
+            FilterOp::LtColumn,
+            FilterOp::LteColumn,
+        ] {
+            assert!(
+                !passes(&on("a", op, Value::String("b".into()))),
+                "a {op:?} b"
+            );
+            assert!(
+                !passes(&on("b", op, Value::String("a".into()))),
+                "b {op:?} a"
+            );
+            assert!(
+                !passes(&on("a", op, Value::String("a".into()))),
+                "a {op:?} a"
+            );
+        }
+        assert!(passes(&on(
+            "b",
+            FilterOp::EqColumn,
+            Value::String("b".into())
+        )));
+    }
+
+    /// An array predicate never matches a NULL element against a NULL needle.
+    #[test]
+    fn array_predicates_never_match_null() {
+        let row = Value::Object(
+            [(
+                "tags".to_string(),
+                Value::Array(vec![Value::Null, Value::Integer(1)]),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let check =
+            |op: FilterOp, value: Value| on("tags", op, value).matches_value(&row, &crs()).unwrap();
+        assert!(!check(FilterOp::ArrayContains, Value::Null));
+        assert!(!check(
+            FilterOp::ArrayOverlap,
+            Value::Array(vec![Value::Null])
+        ));
+        assert!(!check(
+            FilterOp::ArrayContainsAll,
+            Value::Array(vec![Value::Null, Value::Integer(1)])
+        ));
+        assert!(check(FilterOp::ArrayContains, Value::Integer(1)));
     }
 }

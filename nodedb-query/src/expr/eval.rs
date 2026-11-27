@@ -321,8 +321,13 @@ impl SqlExpr {
                 };
                 for (when_expr, then_expr) in when_thens {
                     let when_val = when_expr.eval_scope(scope)?;
+                    // A WHEN is taken only on `true`. A NULL operand or a NULL
+                    // WHEN value compares as NULL, and a NULL condition is not
+                    // taken.
                     let matches = match &op_val {
-                        Some(ov) => coerced_eq(ov, &when_val),
+                        Some(ov) => {
+                            !ov.is_null() && !when_val.is_null() && coerced_eq(ov, &when_val)
+                        }
                         None => is_truthy(&when_val),
                     };
                     if matches {
@@ -603,5 +608,127 @@ mod tests {
             right: Box::new(SqlExpr::Literal(Value::Integer(2))),
         };
         assert_eq!(expr.eval(&doc(), &crs()).unwrap(), Value::Integer(5));
+    }
+
+    /// Evaluate SQL `text` against the row `{a: 10, n: NULL, s: 'alice'}`.
+    /// Column `m` is absent.
+    fn sql(text: &str) -> Value {
+        let (expr, _) = crate::expr_parse::parse_generated_expr(text).unwrap();
+        let row = Value::Object(
+            [
+                ("a".to_string(), Value::Integer(10)),
+                ("n".to_string(), Value::Null),
+                ("s".to_string(), Value::String("alice".into())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        expr.eval(&row, &crs()).unwrap()
+    }
+
+    /// A NULL column and an absent column compare as NULL, on either side.
+    #[test]
+    fn comparison_with_null_column_is_null() {
+        for text in [
+            "a > n",
+            "n > a",
+            "n = n",
+            "a > m",
+            "m < a",
+            "m <> 1",
+            "n = NULL",
+            "a >= NULL",
+        ] {
+            assert_eq!(sql(text), Value::Null, "{text}");
+        }
+        assert_eq!(sql("a > 6"), Value::Bool(true));
+    }
+
+    /// `NOT` of NULL is NULL, and `NOT` of a NULL comparison stays NULL.
+    #[test]
+    fn not_null_is_null() {
+        assert_eq!(sql("NOT NULL"), Value::Null);
+        assert_eq!(sql("NOT (n > 6)"), Value::Null);
+        assert_eq!(sql("NOT (a > 6)"), Value::Bool(false));
+        assert_eq!(sql("NOT (n > 6 AND a > 6)"), Value::Null);
+        assert_eq!(sql("NOT (n > 6 AND a > 60)"), Value::Bool(true));
+    }
+
+    /// `IN` with a NULL element and no match is NULL. `NOT IN` with a NULL
+    /// element is NULL without a match and false with one.
+    #[test]
+    fn in_list_with_null_element() {
+        assert_eq!(sql("a IN (10, NULL)"), Value::Bool(true));
+        assert_eq!(sql("a IN (5, NULL)"), Value::Null);
+        assert_eq!(sql("a IN (5, 6)"), Value::Bool(false));
+        assert_eq!(sql("n IN (5, 6)"), Value::Null);
+        assert_eq!(sql("a NOT IN (10, NULL)"), Value::Bool(false));
+        assert_eq!(sql("a NOT IN (5, NULL)"), Value::Null);
+        assert_eq!(sql("a NOT IN (5, 6)"), Value::Bool(true));
+        assert_eq!(sql("n NOT IN (5, 6)"), Value::Null);
+    }
+
+    /// `BETWEEN` with a NULL operand or bound is NULL unless a known bound
+    /// already fails.
+    #[test]
+    fn between_with_null() {
+        assert_eq!(sql("n BETWEEN 1 AND 20"), Value::Null);
+        assert_eq!(sql("n NOT BETWEEN 1 AND 20"), Value::Null);
+        assert_eq!(sql("a BETWEEN 1 AND NULL"), Value::Null);
+        assert_eq!(sql("a BETWEEN 11 AND NULL"), Value::Bool(false));
+        assert_eq!(sql("a BETWEEN 1 AND 20"), Value::Bool(true));
+    }
+
+    /// `LIKE`, `ILIKE` and their negations with a NULL operand are NULL.
+    #[test]
+    fn like_with_null() {
+        assert_eq!(sql("n LIKE 'a%'"), Value::Null);
+        assert_eq!(sql("n NOT LIKE 'a%'"), Value::Null);
+        assert_eq!(sql("s ILIKE NULL"), Value::Null);
+        assert_eq!(sql("s NOT ILIKE NULL"), Value::Null);
+        assert_eq!(sql("s LIKE 'a%'"), Value::Bool(true));
+    }
+
+    /// A WHEN whose condition is NULL is not taken.
+    #[test]
+    fn case_with_null_condition_takes_else() {
+        assert_eq!(sql("CASE WHEN n > 6 THEN 1 ELSE 0 END"), Value::Integer(0));
+        assert_eq!(sql("CASE WHEN n > 6 THEN 1 END"), Value::Null);
+        assert_eq!(sql("CASE WHEN a > 6 THEN 1 ELSE 0 END"), Value::Integer(1));
+        assert_eq!(sql("COALESCE(n, 0) + 1 > 6"), Value::Bool(false));
+        assert_eq!(sql("COALESCE(m, a) + 1 > 6"), Value::Bool(true));
+    }
+
+    /// A simple CASE with a NULL operand or a NULL WHEN value matches no
+    /// branch, as `NULL = NULL` is NULL.
+    #[test]
+    fn simple_case_never_matches_null() {
+        let case = |operand: Value, when: Value| SqlExpr::Case {
+            operand: Some(Box::new(SqlExpr::Literal(operand))),
+            when_thens: vec![(SqlExpr::Literal(when), SqlExpr::Literal(Value::Integer(1)))],
+            else_expr: Some(Box::new(SqlExpr::Literal(Value::Integer(0)))),
+        };
+        let eval = |e: SqlExpr| e.eval(&doc(), &crs()).unwrap();
+        assert_eq!(eval(case(Value::Null, Value::Null)), Value::Integer(0));
+        assert_eq!(
+            eval(case(Value::Integer(1), Value::Null)),
+            Value::Integer(0)
+        );
+        assert_eq!(
+            eval(case(Value::Null, Value::Integer(1))),
+            Value::Integer(0)
+        );
+        assert_eq!(
+            eval(case(Value::Integer(1), Value::Integer(1))),
+            Value::Integer(1)
+        );
+    }
+
+    /// `IS NULL` and `IS NOT NULL` of a NULL comparison are two-valued.
+    #[test]
+    fn is_null_of_a_null_predicate() {
+        assert_eq!(sql("(n > 6) IS NULL"), Value::Bool(true));
+        assert_eq!(sql("(a > 6) IS NULL"), Value::Bool(false));
+        assert_eq!(sql("(m > 6) IS NOT NULL"), Value::Bool(false));
     }
 }
