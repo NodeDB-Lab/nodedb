@@ -158,25 +158,30 @@ impl Default for MvRegistry {
     }
 }
 
+/// The empty live state of `def`.
+///
+/// A stored `WHERE` that does not compile admits no event: aggregating without
+/// it would answer a different query.
 fn build_mv_state(def: &StreamingMvDef) -> MvState {
-    MvState::new(
-        def.name.clone(),
-        def.group_by_columns.clone(),
-        def.aggregates.clone(),
-    )
-    .with_filter(def.filter_expr.as_deref())
-    .unwrap_or_else(|error| {
-        tracing::warn!(
-            mv = %def.name,
-            %error,
-            "failed to compile streaming MV WHERE predicate; ignoring filter"
-        );
+    let unfiltered = || {
         MvState::new(
             def.name.clone(),
             def.group_by_columns.clone(),
             def.aggregates.clone(),
         )
-    })
+    };
+    unfiltered()
+        .with_filter(def.filter_expr.as_deref())
+        .unwrap_or_else(|error| {
+            tracing::error!(
+                mv = %def.name,
+                tenant = def.tenant_id,
+                %error,
+                "streaming MV WHERE does not compile; the view takes no event until it is \
+                 dropped and created again"
+            );
+            unfiltered().admitting_no_event()
+        })
 }
 
 #[cfg(test)]

@@ -8,4 +8,5 @@ pub mod preprocess;
 pub mod query_function;
 pub mod statement;
 pub mod streaming_mv;
+pub mod streaming_mv_filter;
 pub mod type_expr;

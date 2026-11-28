@@ -15,7 +15,7 @@ use sqlparser::ast::{
 
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
-use crate::resolver::{ColumnScope, expr::convert_expr};
+use crate::parser::streaming_mv_filter::compile_streaming_mv_filter;
 
 /// Aggregate function kind in a streaming materialized view query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,9 +106,10 @@ pub fn parse_streaming_mv_query(query_sql: &str) -> Result<StreamingMvQuerySpec>
 
     let (filter_expr, filter_columns) = match &select.selection {
         Some(where_expr) => {
-            let compiled = convert_expr(where_expr, &ColumnScope::Unchecked)?;
-            let cols = crate::types::plan::referenced_columns(&compiled);
-            (Some(where_expr.to_string()), cols)
+            let text = where_expr.to_string();
+            let compiled = compile_streaming_mv_filter(&text)?;
+            let columns = nodedb_query::expr_parse::referenced_columns(&compiled);
+            (Some(text), columns)
         }
         None => (None, Vec::new()),
     };

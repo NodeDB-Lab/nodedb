@@ -114,10 +114,20 @@ pub fn backfill_from_buffer(
 
 /// Update a single MV's state from a CdcEvent.
 fn update_mv(event: &CdcEvent, mv_state: &MvState) {
-    if let Some(filter) = mv_state.filter()
-        && !event_matches_filter(event, filter)
-    {
-        return;
+    if let Some(filter) = mv_state.filter() {
+        match event_matches_filter(event, filter) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                tracing::warn!(
+                    mv = %mv_state.name,
+                    sequence = event.sequence,
+                    %error,
+                    "streaming MV WHERE failed on an event; the event is not aggregated"
+                );
+                return;
+            }
+        }
     }
 
     // Extract GROUP BY key from the event.
@@ -143,9 +153,12 @@ fn update_mv(event: &CdcEvent, mv_state: &MvState) {
 ///
 /// Mirrors [`extract_group_key`] precedence: envelope metadata (`event_type`,
 /// `op`, `collection`, `partition`, `row_id`, `tenant_id`) overlays the decoded
-/// `new_value` object. Only SQL `TRUE` admits the event; `FALSE`, `NULL`, and
-/// evaluation errors drop it.
-fn event_matches_filter(event: &CdcEvent, filter: &nodedb_query::SqlExpr) -> bool {
+/// `new_value` object. Only a `true` result admits the event. A missing field
+/// reads as NULL, under the row evaluator's comparison rules.
+fn event_matches_filter(
+    event: &CdcEvent,
+    filter: &nodedb_query::SqlExpr,
+) -> Result<bool, nodedb_query::EvalError> {
     let mut map = match &event.new_value {
         Some(serde_json::Value::Object(obj)) => obj.clone(),
         _ => serde_json::Map::new(),
@@ -169,10 +182,9 @@ fn event_matches_filter(event: &CdcEvent, filter: &nodedb_query::SqlExpr) -> boo
     );
     map.insert("tenant_id".into(), serde_json::Value::from(event.tenant_id));
     let doc = serde_json::Value::Object(map);
-    matches!(
-        nodedb_query::eval_expr_on_json(filter, &doc, &nodedb_crs::CrsContext::builtin_only()),
-        Ok(serde_json::Value::Bool(true))
-    )
+    let result =
+        nodedb_query::eval_expr_on_json(filter, &doc, &nodedb_crs::CrsContext::builtin_only())?;
+    Ok(result == serde_json::Value::Bool(true))
 }
 
 /// Extract the GROUP BY key by encoding each column segment cleanly.

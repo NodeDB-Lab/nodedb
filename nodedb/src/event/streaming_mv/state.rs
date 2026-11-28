@@ -142,18 +142,21 @@ impl MvState {
         }
     }
 
-    /// Attach a compiled `WHERE` filter parsed from `filter_expr`.
+    /// Attach the `WHERE` filter compiled from `filter_expr`.
     pub fn with_filter(mut self, filter_expr: Option<&str>) -> crate::Result<Self> {
         self.filter = filter_expr
-            .map(|text| {
-                nodedb_sql::parse_expr_string(text)
-                    .and_then(|expr| nodedb_sql::query_expr::convert_sql_expr(&expr))
-            })
+            .map(nodedb_sql::compile_streaming_mv_filter)
             .transpose()
             .map_err(|e| crate::Error::PlanError {
                 detail: format!("invalid streaming MV WHERE predicate: {e}"),
             })?;
         Ok(self)
+    }
+
+    /// Set a filter no event passes.
+    pub(crate) fn admitting_no_event(mut self) -> Self {
+        self.filter = Some(nodedb_query::SqlExpr::Literal(Value::Bool(false)));
+        self
     }
 
     /// Compiled `WHERE` filter expression, if any.
