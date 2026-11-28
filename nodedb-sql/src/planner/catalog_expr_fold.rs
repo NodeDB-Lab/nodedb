@@ -30,14 +30,13 @@ pub(super) fn eval_catalog_constant(
             })?;
         return Ok(SqlValue::String(normalized));
     }
-    if let Some(value) = eval_sequence_accessor(expr, catalog)? {
-        return Ok(value);
-    }
+    // Every sequence accessor in `expr` runs once, at any nesting depth.
     // A from-less SELECT's plan is marked volatile when it holds a volatile
     // call, so it is never cached. Evaluating the call here therefore serves
     // this execution only, and the next execution re-plans and re-evaluates.
+    let resolved = super::sequence_substitute::resolve_sequence_accessors(expr, catalog)?;
     Ok(crate::planner::const_fold::fold_constant_scoped(
-        expr,
+        &resolved,
         functions,
         FoldScope::Once,
         &catalog.crs_context(),
