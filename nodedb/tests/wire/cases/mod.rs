@@ -108,6 +108,7 @@ mod columnar_vector_fts_fusion;
 mod columnar_write_row_level_security;
 mod command_complete_tag_conformance;
 mod computed_alias_shadow;
+mod continuous_aggregate_distinct;
 mod continuous_aggregate_restart;
 mod continuous_aggregate_serving;
 mod continuous_aggregate_snapshot;
