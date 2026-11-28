@@ -3,12 +3,14 @@
 //!
 //! A predicate UPDATE/DELETE and an `INSERT ... ON CONFLICT DO NOTHING`
 //! depend on stored rows, so the log record names the rows they write. A
-//! pgwire autocommit statement sent to a node that does not lead the
+//! write under a write policy is decided before it is proposed. A pgwire
+//! autocommit statement sent to a node that does not lead the
 //! collection's data group goes through the gateway. The statement must
 //! answer as it does on the leader, and every replica must hold the result.
 
 use crate::common;
 use common::cluster_harness::{TestCluster, TestClusterNode};
+use common::pgwire_harness::raw_pgwire::{RawPgConn, command_tags, error_sqlstate};
 
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,8 @@ use nodedb::types::DatabaseId;
 
 const PREDICATE: &str = "kv_resolve_fwd_pred";
 const CONFLICT: &str = "kv_resolve_fwd_conflict";
+const GOVERNED: &str = "kv_resolve_fwd_governed";
+const WRITER: &str = "kv_resolve_fwd_writer";
 
 fn pg_detail(e: &tokio_postgres::Error) -> String {
     match e.as_db_error() {
@@ -202,6 +206,82 @@ async fn a_kv_insert_on_conflict_do_nothing_from_a_non_leader_keeps_the_stored_r
         CONFLICT,
         &[("k1", "10"), ("k2", "20")],
         "ON CONFLICT DO NOTHING",
+    )
+    .await;
+
+    for node in cluster.nodes {
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_governed_kv_write_from_a_non_leader_applies_or_refuses() {
+    let cluster = TestCluster::spawn_three()
+        .await
+        .expect("spawn 3-node cluster");
+    for sql in [
+        format!(
+            "CREATE COLLECTION {GOVERNED} (key TEXT PRIMARY KEY, owner TEXT, n INT) \
+             WITH (engine='kv')"
+        ),
+        format!("CREATE USER {WRITER} WITH PASSWORD 'kv-resolve-fwd-secret-42'"),
+        format!("GRANT ROLE readwrite TO {WRITER}"),
+    ] {
+        cluster
+            .exec_ddl_on_any_leader(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (key, owner, n) in [("k1", WRITER, 10), ("k2", "alice", 20)] {
+        cluster.nodes[0]
+            .client
+            .simple_query(&format!(
+                "INSERT INTO {GOVERNED} (key, owner, n) VALUES ('{key}', '{owner}', {n})"
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("seed {GOVERNED}/{key}: {}", pg_detail(&e)));
+    }
+    let policy = format!(
+        "CREATE RLS POLICY kv_resolve_fwd_w ON {GOVERNED} FOR WRITE \
+         USING (owner = $auth.username)"
+    );
+    cluster
+        .exec_ddl_on_any_leader(&policy)
+        .await
+        .unwrap_or_else(|e| panic!("{policy}: {e}"));
+    cluster
+        .wait_for_full_apply_convergence(Duration::from_secs(15))
+        .await;
+
+    let node = non_leader(&cluster, GOVERNED);
+    let mut conn = RawPgConn::connect(node.pg_addr.port(), WRITER, "default").await;
+
+    let sql = format!("UPDATE {GOVERNED} SET n = 11 WHERE key = 'k1'");
+    let messages = conn
+        .try_simple_query(&sql)
+        .await
+        .unwrap_or_else(|body| panic!("{sql}: {}", String::from_utf8_lossy(&body)));
+    assert_eq!(command_tags(&messages), ["UPDATE 1"], "{sql}");
+
+    let sql = format!("UPDATE {GOVERNED} SET n = 21 WHERE key = 'k2'");
+    let Err(body) = conn.try_simple_query(&sql).await else {
+        panic!("{sql}: the write policy must refuse this row");
+    };
+    assert_eq!(
+        error_sqlstate(&body).as_deref(),
+        Some("42501"),
+        "{sql}: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    cluster
+        .wait_for_full_apply_convergence(Duration::from_secs(15))
+        .await;
+    assert_every_node_reads(
+        &cluster,
+        GOVERNED,
+        &[("k1", "11"), ("k2", "20")],
+        "the governed UPDATE",
     )
     .await;
 
