@@ -40,6 +40,7 @@ use nodedb_types::StoredVectorIndexParams;
 use super::core_fanout::{
     CoreFanout, DISPATCH_TIMEOUT, FanoutAnswers, fan_out, send_to_every_core,
 };
+use super::detached::run_until_shutdown;
 
 /// The longest a parameter install waits for its cores to answer: the
 /// `SetParams` dispatch deadline, then the reshape's. Its record's window
@@ -193,7 +194,9 @@ async fn install_params(
     // Cores outlived the dispatch deadline. The caller moves on while this
     // task waits for their final answers.
     let _ = ready.send(());
-    finish_put(&shared, &entry, stage, minted).await;
+    // Shutdown ends the wait, and the dropped window holds its records.
+    let rest = finish_put(&shared, &entry, stage, minted);
+    run_until_shutdown(shared.shutdown.subscribe(), rest).await;
 }
 
 /// Resolve a handed-off parameter install once every core answered.
@@ -318,8 +321,12 @@ async fn drop_index(name: IndexName, shared: Arc<SharedState>, ready: oneshot::S
     // Cores still working past the deadline answer later. The caller moves
     // on while this task waits for their final answers.
     let _ = ready.send(());
-    let refused = answers.into_final_refusals().await;
-    close_drop(&target, refused, minted);
+    // Shutdown ends the wait, and the dropped window holds its record.
+    let rest = async {
+        let refused = answers.into_final_refusals().await;
+        close_drop(&target, refused, minted);
+    };
+    run_until_shutdown(shared.shutdown.subscribe(), rest).await;
 }
 
 /// Close a drop's window from the cores that did not drop the index.

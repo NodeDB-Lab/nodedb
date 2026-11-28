@@ -8,23 +8,29 @@
 //! a task left waiting keeps the node state, and the catalog file lock with
 //! it, for that whole deadline.
 //!
-//! Only work that boot rebuilds from the catalog runs here: shutdown drops it
-//! where it stands.
+//! Only work that boot restores runs here, from the catalog or from a WAL
+//! record the dropped work holds: shutdown drops it where it stands.
 
 use std::future::Future;
 
 use crate::control::shutdown::ShutdownReceiver;
 
 /// Spawn `work` and drop it when `shutdown` is signalled.
-pub fn spawn_until_shutdown<F>(mut shutdown: ShutdownReceiver, work: F)
+pub fn spawn_until_shutdown<F>(shutdown: ShutdownReceiver, work: F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            () = shutdown.wait_cancelled() => {}
-            () = work => {}
-        }
-    });
+    tokio::spawn(run_until_shutdown(shutdown, work));
+}
+
+/// Run `work` on the current task and drop it when `shutdown` is signalled.
+pub async fn run_until_shutdown<F>(mut shutdown: ShutdownReceiver, work: F)
+where
+    F: Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        () = shutdown.wait_cancelled() => {}
+        () = work => {}
+    }
 }
