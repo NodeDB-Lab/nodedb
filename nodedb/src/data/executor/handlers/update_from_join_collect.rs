@@ -145,7 +145,7 @@ impl CoreLoop {
             // Extract the join key from the target document.
             // The source row whose join key a WHERE `=` would match. A
             // target row with no such row is not updated.
-            let source_doc = match source_map.probe(target_doc.get(target_join_col)) {
+            let source_doc = match source_map.probe(post.get(target_join_col))? {
                 Some(row) => &row.doc,
                 None => continue,
             };

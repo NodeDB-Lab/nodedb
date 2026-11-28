@@ -29,8 +29,8 @@
 //! ## Why partitioning is correct
 //!
 //! Identical reasoning to `grace_partitioner`: [`partition_hash`] hashes the
-//! SAME canonical key identity that [`HashIndex`] matches on, with a fixed
-//! seed, so any pair that *could* match co-locates in one partition.
+//! route key of the values [`HashIndex`] matches on, with a fixed seed, so
+//! any pair that *could* match co-locates in one partition.
 //! Cross / keyless joins are cartesian products and run as a single partition.
 //!
 //! ## Why the doc id is dropped
@@ -306,9 +306,9 @@ impl PartitionedSpiller {
             });
         }
 
-        // A composite `NOT IN` holds its NULL-bearing probe rows: one pass over
-        // every partition's build rows decides each before the partitions are
-        // probed and consumed.
+        // `NOT IN` holds the probe rows a build row outside their partition
+        // can reject: one pass over every partition's build rows decides each
+        // before the partitions are probed and consumed.
         if let Some(facts) = null_aware.as_mut()
             && facts.holds_probes()
         {

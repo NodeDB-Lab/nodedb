@@ -82,7 +82,7 @@ impl CoreLoop {
         let left_keys: Vec<&str> = on.iter().map(|(l, _)| l.as_str()).collect();
         let right_keys: Vec<&str> = on.iter().map(|(_, r)| r.as_str()).collect();
 
-        // Read canonical match keys once: O(n·keys·fields) instead of
+        // Read route keys and key values once: O(n·keys·fields) instead of
         // O(n·log(n)·keys·fields).
         let left_match_keys = match rows_match_keys(&left_docs, &left_keys) {
             Ok(keys) => keys,
@@ -108,41 +108,41 @@ impl CoreLoop {
         let right_qualifier = row_qualifier(right_collection, database_id);
 
         let left_only = LeftOnlyMode::from_join_type(join_type).is_some();
-        // A composite `NOT IN` compares row-wise, so it needs each side's
-        // key tuples rather than its match keys.
-        let composite = if LeftOnlyMode::from_join_type(join_type)
-            == Some(LeftOnlyMode::AntiNullAware)
-            && left_keys.len() > 1
-        {
-            let tuples = |docs: &[(String, Vec<u8>)], keys: &[&str]| {
-                docs.iter()
-                    .map(|(_, bytes)| KeyTuple::of_row(bytes, keys))
-                    .collect::<Result<Vec<_>, _>>()
-            };
-            match (
-                tuples(&left_docs, &left_keys),
-                tuples(&right_docs, &right_keys),
-            ) {
-                (Ok(left), Ok(right)) => Some(CompositeTuples { left, right }),
-                (Err(error), _) | (_, Err(error)) => {
-                    return self.response_error(task, ErrorCode::from(error));
+        // `NOT IN` compares row-wise, NULL and incomparable pairs included,
+        // so it needs each side's key tuples rather than its match keys.
+        let composite =
+            if LeftOnlyMode::from_join_type(join_type) == Some(LeftOnlyMode::AntiNullAware) {
+                let tuples = |docs: &[(String, Vec<u8>)], keys: &[&str]| {
+                    docs.iter()
+                        .map(|(_, bytes)| KeyTuple::of_row(bytes, keys))
+                        .collect::<Result<Vec<_>, _>>()
+                };
+                match (
+                    tuples(&left_docs, &left_keys),
+                    tuples(&right_docs, &right_keys),
+                ) {
+                    (Ok(left), Ok(right)) => Some(CompositeTuples { left, right }),
+                    (Err(error), _) | (_, Err(error)) => {
+                        return self.response_error(task, ErrorCode::from(error));
+                    }
                 }
-            }
-        } else {
-            None
-        };
-        let pairs = merge_pairs(
+            } else {
+                None
+            };
+        let pairs = match merge_pairs(
             &left_match_keys,
             &right_match_keys,
-            &MergeSpec {
+            MergeSpec {
                 left_only: LeftOnlyMode::from_join_type(join_type),
                 is_left,
                 is_right,
-                pre_sorted,
                 limit,
                 composite,
             },
-        );
+        ) {
+            Ok(pairs) => pairs,
+            Err(error) => return self.response_error(task, ErrorCode::from(error)),
+        };
         let mut results: Vec<Vec<u8>> = Vec::with_capacity(pairs.len());
         for pair in pairs {
             let merged = match pair {

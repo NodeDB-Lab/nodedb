@@ -45,4 +45,4 @@ pub(in crate::data::executor) use spill::SpillPartitionWriter;
 // stays crate-public. The rest are join-internal helpers (private re-export,
 // visible to the join submodules via `super::`).
 pub use support::merge_join_docs_binary;
-use support::{binary_row_matches_filters, binary_row_project, compare_join_keys};
+use support::{binary_row_matches_filters, binary_row_project};

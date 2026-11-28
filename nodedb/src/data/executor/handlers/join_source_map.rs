@@ -5,15 +5,16 @@
 //! source relation, so both statements build their source here and cannot
 //! diverge on decode, key equality, or duplicate handling.
 //!
-//! Join keys compare by [`Value::eq_coerced`], the equality a WHERE `=`
-//! uses: `1`, `1.0`, `'1'`, and `'1.0'` all match an integer `1`, and NULL
-//! matches nothing. Rows are bucketed by [`Value::eq_coerced_bucket`] and
-//! each candidate in a bucket is confirmed with `eq_coerced`.
+//! Join keys compare under the join match rule of
+//! [`nodedb_query::join_match`]: the equality a WHERE `=` uses. `1`, `1.0`,
+//! `'1'`, and `'1.0'` all match an integer `1`, `'1'` does not match
+//! `'1.0'`, and NULL matches nothing. Keys read typed from the shipped rows
+//! and the target row, so a decimal and an instant keep their kind.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 
+use nodedb_query::join_match::{JoinBuckets, MatchScratch};
 use nodedb_types::Value;
-use nodedb_types::value::coerce::EqCoercedBucket;
 
 use crate::data::executor::doc_format;
 
@@ -32,8 +33,13 @@ pub(in crate::data::executor) struct SourceRow {
 
 /// The shipped source rows, indexed by join key.
 pub(in crate::data::executor) struct JoinSource {
+    statement: String,
+    source_label: String,
+    join_col: String,
     rows: Vec<SourceRow>,
-    buckets: HashMap<EqCoercedBucket, Vec<usize>>,
+    buckets: JoinBuckets,
+    /// Match buffers every probe reuses.
+    scratch: RefCell<MatchScratch>,
 }
 
 impl JoinSource {
@@ -50,58 +56,75 @@ impl JoinSource {
         join_col: &str,
         shipped: &[Vec<u8>],
     ) -> crate::Result<Self> {
-        let mut rows = Vec::with_capacity(shipped.len());
-        let mut buckets: HashMap<EqCoercedBucket, Vec<usize>> = HashMap::new();
+        let mut source = Self {
+            statement: statement.to_owned(),
+            source_label: source_label.to_owned(),
+            join_col: join_col.to_owned(),
+            rows: Vec::with_capacity(shipped.len()),
+            buckets: JoinBuckets::default(),
+            scratch: RefCell::default(),
+        };
         for (index, bytes) in shipped.iter().enumerate() {
             let doc = doc_format::decode_document(bytes)?;
-            let key = doc
-                .get(join_col)
-                .map(|value| Value::from(value.clone()))
-                .filter(|value| !value.is_null());
-            if let Some(this_key) = key.as_ref()
-                && let Some(bucket) = this_key.eq_coerced_bucket()
-            {
-                let slot = buckets.entry(bucket).or_default();
-                let duplicate = slot
-                    .iter()
-                    .find_map(|&other| rows_key(&rows, other).filter(|k| k.eq_coerced(this_key)));
-                if let Some(other_key) = duplicate {
-                    let key = this_key;
-                    return Err(crate::Error::BadRequest {
-                        detail: format!(
-                            "{statement}: more than one row of source '{source_label}' has \
-                             {join_col} = '{key}' (also '{other_key}'); each target row must \
-                             match at most one source row"
-                        ),
-                    });
+            let key = typed_key(bytes, join_col)?.filter(|value| !value.is_null());
+            if let Some(this_key) = key.as_ref() {
+                if let Some(other) = source.single_match(this_key)? {
+                    return Err(source.ambiguous(this_key, other));
                 }
-                slot.push(index);
+                source.buckets.insert(index, vec![this_key.clone()]);
             }
-            rows.push(SourceRow {
+            source.rows.push(SourceRow {
                 id: index.to_string(),
                 index,
                 doc,
                 key,
             });
         }
-        Ok(Self { rows, buckets })
+        Ok(source)
     }
 
     /// The source row whose join key equals `target_key`, by the equality a
-    /// WHERE `=` uses. `None` for an absent or NULL target key.
+    /// WHERE `=` uses. `None` for an absent or NULL target key. A target key
+    /// two source rows equal, such as `5` against `'5'` and `'5.0'`, is an
+    /// error: the target row would match more than one source row.
     pub(in crate::data::executor) fn probe(
         &self,
-        target_key: Option<&serde_json::Value>,
-    ) -> Option<&SourceRow> {
-        let target = Value::from(target_key?.clone());
-        let bucket = target.eq_coerced_bucket()?;
-        self.buckets.get(&bucket)?.iter().find_map(|&index| {
-            let row = self.rows.get(index)?;
-            row.key
-                .as_ref()
-                .is_some_and(|key| key.eq_coerced(&target))
-                .then_some(row)
-        })
+        target_key: Option<&Value>,
+    ) -> crate::Result<Option<&SourceRow>> {
+        let Some(target) = target_key.filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        Ok(self
+            .single_match(target)?
+            .and_then(|index| self.rows.get(index)))
+    }
+
+    /// The one filed row whose key equals `key`. Two or more is an error.
+    fn single_match(&self, key: &Value) -> crate::Result<Option<usize>> {
+        let mut scratch = self.scratch.borrow_mut();
+        self.buckets
+            .matches_into(std::slice::from_ref(key), &mut scratch);
+        match scratch.hits.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(*one)),
+            [first, ..] => Err(self.ambiguous(key, *first)),
+        }
+    }
+
+    /// The error for a key more than one source row equals.
+    fn ambiguous(&self, key: &Value, other: usize) -> crate::Error {
+        let other_key = self
+            .rows
+            .get(other)
+            .and_then(|row| row.key.as_ref())
+            .map_or_else(String::new, ToString::to_string);
+        crate::Error::BadRequest {
+            detail: format!(
+                "{}: more than one row of source '{}' has {} = '{key}' (also '{other_key}'); \
+                 each target row must match at most one source row",
+                self.statement, self.source_label, self.join_col
+            ),
+        }
     }
 
     /// Every source row in shipped order, joinable or not.
@@ -114,8 +137,20 @@ impl JoinSource {
     }
 }
 
-fn rows_key(rows: &[SourceRow], index: usize) -> Option<&Value> {
-    rows.get(index).and_then(|row| row.key.as_ref())
+/// The typed value of field `column` in a shipped row. A msgpack object
+/// reads that one field. Any other body decodes whole.
+fn typed_key(bytes: &[u8], column: &str) -> crate::Result<Option<Value>> {
+    match nodedb_types::ObjectView::new(bytes) {
+        Ok(view) => view
+            .get(column)
+            .map_err(|error| crate::Error::Serialization {
+                format: "msgpack".to_string(),
+                detail: error.to_string(),
+            }),
+        Err(_) => Ok(doc_format::decode_document_value(bytes)?
+            .get(column)
+            .cloned()),
+    }
 }
 
 #[cfg(test)]
@@ -131,7 +166,8 @@ mod tests {
 
     fn name_of(source: &JoinSource, key: serde_json::Value) -> Option<String> {
         source
-            .probe(Some(&key))
+            .probe(Some(&Value::from(key)))
+            .expect("one source row at most")
             .and_then(|row| row.doc.get("name"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
@@ -172,8 +208,8 @@ mod tests {
     fn a_null_key_joins_nothing_but_stays_a_source_row() {
         let rows = vec![row(Value::Null, "orphan")];
         let source = JoinSource::build("MERGE", "src", "id", &rows).expect("build source");
-        assert!(source.probe(Some(&serde_json::Value::Null)).is_none());
-        assert!(source.probe(None).is_none());
+        assert!(source.probe(Some(&Value::Null)).expect("probe").is_none());
+        assert!(source.probe(None).expect("probe").is_none());
         assert_eq!(
             source.rows().len(),
             1,
@@ -197,6 +233,25 @@ mod tests {
                 Ok(_) => panic!("expected a duplicate-key error, got a source"),
             }
         }
+    }
+
+    /// `5` equals both `'5'` and `'5.0'`, which differ from each other: a
+    /// target key of `5` matches two source rows.
+    #[test]
+    fn a_target_key_two_source_rows_equal_is_an_error() {
+        let rows = vec![
+            row(Value::String("5".into()), "five"),
+            row(Value::String("5.0".into()), "five point oh"),
+        ];
+        let source = JoinSource::build("MERGE", "src", "id", &rows).expect("build source");
+        assert!(source.probe(Some(&Value::Integer(5))).is_err());
+        assert_eq!(
+            source
+                .probe(Some(&Value::String("5".into())))
+                .expect("probe")
+                .map(|row| row.index),
+            Some(0)
+        );
     }
 
     #[test]

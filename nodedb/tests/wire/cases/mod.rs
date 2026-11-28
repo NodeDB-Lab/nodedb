@@ -398,6 +398,7 @@ mod sql_integer_width_arithmetic;
 mod sql_join_correctness;
 mod sql_join_cte_side;
 mod sql_join_derived_table;
+mod sql_join_match_rule;
 mod sql_join_row_level_security;
 mod sql_join_unqualified_columns;
 mod sql_json_path_ops;

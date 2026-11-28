@@ -1,184 +1,126 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! SQL row comparison for a composite `NOT IN` key.
+//! SQL row comparison for a `NOT IN` key, over row bytes.
 //!
 //! For a probe tuple `p` and a build tuple `b`, `p = b` is TRUE when every
-//! component pair is equal, FALSE when some pair of non-NULL components
-//! differs, and UNKNOWN otherwise. `p NOT IN (build)` is TRUE only when
-//! `p = b` is FALSE for every `b`, or the build side is empty. So `p` is
-//! rejected exactly when some `b` agrees with it on every component that is
-//! non-NULL in both: `b` *possibly matches* `p`.
+//! component pair orders `Equal`, FALSE when some pair orders unequal, and
+//! UNKNOWN otherwise. A NULL or incomparable pair is UNKNOWN. `p NOT IN
+//! (build)` is TRUE only when `p = b` is FALSE for every `b`, or the build
+//! side is empty. So `p` is rejected exactly when some `b` *possibly
+//! matches* it.
 //!
-//! [`PossibleMatchIndex`] answers that question over a set of build tuples.
-//! It groups the tuples by NULL pattern. For a probe with NULL pattern `mp`
-//! and a group with pattern `mb`, the compared components are those non-NULL
-//! in both (`c = !mb & !mp`):
-//! - `c` empty: every tuple of the group possibly matches.
-//! - otherwise: the probe is rejected when its projection onto `c` is in the
-//!   group's projection set for `c`.
-//!
-//! Cost: the projection set of one `(mb, c)` pair is built once, on first
-//! use, in one pass over that group. A probe then costs one hash lookup per
-//! NULL pattern present on the build side. At most `3^k` pairs exist for `k`
-//! key columns, and only pairs the probe side asks for are ever built.
-
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+//! The rule lives in [`nodedb_query::join_match::NotInIndex`]. This module
+//! reads key tuples from rows and holds the indexes the joins share.
 
 use nodedb_query::EvalError;
-use nodedb_query::msgpack_scan::group_key::encode_group_values;
+use nodedb_query::join_match::{MAX_NOT_IN_COLUMNS, NotInIndex};
 use nodedb_query::msgpack_scan::join_key_values;
 use nodedb_types::Value;
 
-/// The most key columns a composite `NOT IN` compares: one bit per column.
-const MAX_KEY_COLUMNS: usize = 64;
-
-/// One key tuple: the canonical identity of each component, `None` for NULL
-/// or missing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One key tuple: each component's value, NULL for NULL or missing.
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct KeyTuple {
-    components: Vec<Option<String>>,
+    components: Vec<Value>,
 }
 
 impl KeyTuple {
     /// The key tuple of `keys` in the object row `doc`. More than
-    /// [`MAX_KEY_COLUMNS`] columns is an error.
+    /// [`MAX_NOT_IN_COLUMNS`] columns is an error.
     pub(super) fn of_row<S: AsRef<str>>(doc: &[u8], keys: &[S]) -> Result<Self, EvalError> {
-        if keys.len() > MAX_KEY_COLUMNS {
+        if keys.len() > MAX_NOT_IN_COLUMNS {
             return Err(EvalError::ArgumentValue {
                 function: "not in",
                 position: 1,
                 reason: format!(
-                    "compares at most {MAX_KEY_COLUMNS} key columns, got {}",
+                    "compares at most {MAX_NOT_IN_COLUMNS} key columns, got {}",
                     keys.len()
                 ),
             });
         }
-        let components = join_key_values(doc, keys)?
-            .into_iter()
-            .map(|value| match value {
-                Value::Null => Ok(None),
-                value => encode_group_values(std::slice::from_ref(&value)).map(Some),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { components })
+        Ok(Self {
+            components: join_key_values(doc, keys)?,
+        })
     }
 
-    /// The bit mask of the NULL components.
-    fn null_mask(&self) -> u64 {
-        self.components
-            .iter()
-            .enumerate()
-            .filter(|(_, component)| component.is_none())
-            .fold(0, |mask, (i, _)| mask | (1 << i))
+    /// The components, in key order.
+    pub(super) fn components(&self) -> &[Value] {
+        &self.components
     }
 
     /// Whether any component is NULL.
     pub(super) fn has_null(&self) -> bool {
-        self.components.iter().any(Option::is_none)
-    }
-
-    /// The mask with one bit per component.
-    fn full_mask(&self) -> u64 {
-        match self.components.len() {
-            MAX_KEY_COLUMNS => u64::MAX,
-            n => (1 << n) - 1,
-        }
-    }
-
-    /// The components selected by `mask`, joined in position order. Every
-    /// selected component is non-NULL.
-    fn projection(&self, mask: u64) -> String {
-        let mut out = String::new();
-        for (i, component) in self.components.iter().enumerate() {
-            if mask & (1 << i) != 0 {
-                out.push_str(component.as_deref().unwrap_or_default());
-                // A unit separator never occurs in a JSON or hex identity.
-                out.push('\x1F');
-            }
-        }
-        out
+        self.components
+            .iter()
+            .any(|component| matches!(component, Value::Null))
     }
 }
 
-/// Build tuples grouped by NULL pattern, answering whether any possibly
-/// matches a probe tuple.
+/// Build tuples answering whether any possibly matches a probe tuple.
 #[derive(Debug, Default)]
 pub(super) struct PossibleMatchIndex {
-    groups: HashMap<u64, Vec<KeyTuple>>,
-    projections: RefCell<HashMap<(u64, u64), HashSet<String>>>,
+    index: Option<NotInIndex>,
 }
 
 impl PossibleMatchIndex {
     /// Add one build tuple.
-    pub(super) fn insert(&mut self, tuple: KeyTuple) {
-        self.projections.get_mut().clear();
-        self.groups
-            .entry(tuple.null_mask())
-            .or_default()
-            .push(tuple);
+    pub(super) fn insert(&mut self, tuple: KeyTuple) -> Result<(), EvalError> {
+        let width = tuple.components.len();
+        let index = match &mut self.index {
+            Some(index) => index,
+            slot => slot.insert(NotInIndex::new(width)?),
+        };
+        let id = index.len();
+        index.insert(id, tuple.components);
+        Ok(())
     }
 
     /// Whether the index holds no tuple.
     pub(super) fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.index.as_ref().is_none_or(NotInIndex::is_empty)
     }
 
-    /// Whether some build tuple agrees with `probe` on every component that
-    /// is non-NULL in both.
+    /// Whether some build tuple possibly matches `probe`.
     pub(super) fn possibly_matches(&self, probe: &KeyTuple) -> bool {
-        let probe_nulls = probe.null_mask();
-        let full = probe.full_mask();
-        let mut projections = self.projections.borrow_mut();
-        for (&build_nulls, tuples) in &self.groups {
-            let compared = full & !build_nulls & !probe_nulls;
-            if compared == 0 {
-                return true;
-            }
-            let set = projections
-                .entry((build_nulls, compared))
-                .or_insert_with(|| tuples.iter().map(|t| t.projection(compared)).collect());
-            if set.contains(&probe.projection(compared)) {
-                return true;
-            }
-        }
-        false
+        self.index
+            .as_ref()
+            .is_some_and(|index| index.possibly_matches(&probe.components))
     }
 }
 
-/// NULL-bearing probe tuples awaiting a check against a stream of build
-/// tuples, indexed by the projection each is compared on.
+/// Probe tuples awaiting a check against a stream of build tuples.
 #[derive(Debug, Default)]
 pub(super) struct PendingNullProbes {
-    /// Probe NULL mask → projection onto its non-NULL components → probes.
-    by_mask: HashMap<u64, HashMap<String, Vec<usize>>>,
+    held: Option<NotInIndex>,
     rejected: Vec<bool>,
+    /// The probes the last build tuple possibly matched, reused per tuple.
+    hits: Vec<usize>,
 }
 
 impl PendingNullProbes {
     /// Hold probe number `index` (its position in the caller's list).
-    pub(super) fn hold(&mut self, index: usize, tuple: &KeyTuple) {
-        let compared = tuple.full_mask() & !tuple.null_mask();
-        self.by_mask
-            .entry(tuple.null_mask())
-            .or_default()
-            .entry(tuple.projection(compared))
-            .or_default()
-            .push(index);
+    pub(super) fn hold(&mut self, index: usize, tuple: &KeyTuple) -> Result<(), EvalError> {
+        let width = tuple.components.len();
+        let held = match &mut self.held {
+            Some(held) => held,
+            slot => slot.insert(NotInIndex::new(width)?),
+        };
+        held.insert(index, tuple.components.clone());
         if self.rejected.len() <= index {
             self.rejected.resize(index + 1, false);
         }
+        Ok(())
     }
 
-    /// Reject every held probe a non-NULL build tuple possibly matches.
+    /// Reject every held probe the build tuple possibly matches. Possible
+    /// match is symmetric, so the held probes answer it as a set.
     pub(super) fn check_build(&mut self, build: &KeyTuple) {
-        let full = build.full_mask();
-        for (&probe_nulls, by_projection) in &self.by_mask {
-            let compared = full & !probe_nulls;
-            if let Some(indices) = by_projection.get(&build.projection(compared)) {
-                for &i in indices {
-                    self.rejected[i] = true;
-                }
+        let Some(held) = self.held.as_ref() else {
+            return;
+        };
+        held.possible_matches_into(&build.components, &mut self.hits);
+        for &i in &self.hits {
+            if let Some(rejected) = self.rejected.get_mut(i) {
+                *rejected = true;
             }
         }
     }
@@ -206,7 +148,7 @@ mod tests {
     fn rejects(probe: KeyTuple, build: Vec<KeyTuple>) -> bool {
         let mut index = PossibleMatchIndex::default();
         for b in build {
-            index.insert(b);
+            index.insert(b).expect("insert");
         }
         index.possibly_matches(&probe)
     }
@@ -248,9 +190,9 @@ mod tests {
     #[test]
     fn pending_probes_match_streamed_build_tuples() {
         let mut pending = PendingNullProbes::default();
-        pending.hold(0, &tuple(I(1), Null));
-        pending.hold(1, &tuple(I(9), Null));
-        pending.hold(2, &tuple(Null, Null));
+        pending.hold(0, &tuple(I(1), Null)).expect("hold");
+        pending.hold(1, &tuple(I(9), Null)).expect("hold");
+        pending.hold(2, &tuple(Null, Null)).expect("hold");
         pending.check_build(&tuple(I(1), I(2)));
         assert!(pending.is_rejected(0));
         assert!(!pending.is_rejected(1));

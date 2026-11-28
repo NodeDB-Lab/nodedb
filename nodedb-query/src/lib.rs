@@ -19,6 +19,7 @@ pub mod expr_parse;
 pub mod functions;
 pub mod fusion;
 pub mod geo_functions;
+pub mod join_match;
 pub mod json_expr;
 pub mod json_ops;
 pub mod metadata_filter;

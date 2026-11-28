@@ -10,13 +10,14 @@
 //!
 //! ## Why partitioning is correct
 //!
-//! The join matches rows by equality of their canonical key identity (see
-//! `hash.rs::HashIndex`). The partitioner hashes that SAME identity with a
-//! FIXED-SEED hasher, so two rows whose keys match always produce the same
-//! `partition_hash` and therefore land in the same partition. Any pair that
+//! The join matches rows when every key pair orders `Equal` under
+//! `Value::sql_order` (see `hash_index.rs::HashIndex`). The partitioner hashes
+//! each row's route key with a FIXED-SEED hasher. Two values that order
+//! `Equal` share a route key, so two rows whose keys match always produce the
+//! same `partition_hash` and land in the same partition. Any pair that
 //! *could* match is never separated across partitions. Hash collisions between
 //! non-matching rows are harmless: the per-partition `probe_hash_index` still
-//! compares identities exactly as the un-partitioned path does.
+//! confirms each pair exactly as the un-partitioned path does.
 
 use super::hash::{HashIndex, ProbeParams, probe_hash_index};
 
@@ -38,7 +39,7 @@ pub(super) struct GraceSpec<'a> {
 
 /// Stable, fixed-seed partition hash over a document's join-key values.
 ///
-/// Hashes the same canonical key identity [`HashIndex`] matches on, read
+/// Hashes the route key of the values [`HashIndex`] matches on, read
 /// through the row's object format. A missing field reads as NULL. A plain
 /// and a native row with equivalent key values co-locate. A row that is not
 /// a decodable object is an error.
@@ -72,9 +73,9 @@ pub(super) fn partition_hash<S: AsRef<str>>(
 /// Re-partitioning a partition that overflowed its memory budget with the SAME
 /// hash would deterministically reproduce the same split (every row lands in the
 /// same sub-bucket), making no progress. Mixing a fresh `seed` into the hasher
-/// BEFORE the key identity redistributes DISTINCT keys across the sub-buckets
+/// BEFORE the route key redistributes DISTINCT keys across the sub-buckets
 /// while preserving the co-location invariant WITHIN that seed: two rows with
-/// equal keys still hash identically (same seed, same identity), so any pair that
+/// equal keys still hash identically (same seed, same route key), so any pair that
 /// could match still co-locates in the same sub-partition. (Identical-key skew
 /// is therefore unsplittable at any seed — the depth cap in `grace_spill`
 /// handles that case with a clean `MemoryExhausted`.)

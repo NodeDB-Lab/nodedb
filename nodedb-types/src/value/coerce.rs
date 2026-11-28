@@ -176,7 +176,7 @@ pub enum EqCoercedBucket {
 /// The number a value denotes for coerced comparison: an integer, a float,
 /// a decimal, or a string that parses as a number. A bool has no numeric
 /// reading here. `None` for anything else.
-fn numeric_reading(v: &Value) -> Option<Numeric> {
+pub(super) fn numeric_reading(v: &Value) -> Option<Numeric> {
     match v {
         Value::Integer(i) => Some(Numeric::Int(i128::from(*i))),
         Value::Float(f) => Some(Numeric::Float(*f)),
@@ -189,7 +189,7 @@ fn numeric_reading(v: &Value) -> Option<Numeric> {
 /// Epoch micros for a datetime-typed value, or a string that parses as an
 /// ISO-8601 / SQL timestamp. Returns `None` for anything not datetime-like so
 /// ordinary strings keep lexicographic ordering.
-fn datetime_micros(v: &Value) -> Option<i64> {
+pub(super) fn datetime_micros(v: &Value) -> Option<i64> {
     match v {
         Value::NaiveDateTime(dt) | Value::DateTime(dt) => Some(dt.micros),
         Value::String(s) => crate::NdbDateTime::parse(s).map(|dt| dt.micros),
@@ -200,7 +200,7 @@ fn datetime_micros(v: &Value) -> Option<i64> {
 /// The canonical UUID text a string reads as, for a comparison against a
 /// typed UUID. A string with a numeric reading reads as no UUID, so a
 /// string never has both readings and one bucket holds every equal pair.
-fn uuid_reading(s: &str) -> Option<String> {
+pub(super) fn uuid_reading(s: &str) -> Option<String> {
     if parse_numeric_str(s).is_some() {
         return None;
     }

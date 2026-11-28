@@ -2,7 +2,9 @@
 
 //! Semi and anti sort-merge joins: emit left rows by whether each matches.
 
-use super::merge_pairs::{MatchKey, Pair, compare_present};
+use nodedb_query::EvalError;
+
+use super::merge_pairs::{MatchKey, Pair, compare_present, keys_match};
 use super::null_aware_tuple::{KeyTuple, PossibleMatchIndex};
 
 /// A join that emits only left rows, by whether each has a match.
@@ -37,64 +39,65 @@ pub(super) struct LeftOnlyInput<'a> {
     pub(super) left_indices: &'a [usize],
     pub(super) left_null: &'a [usize],
     pub(super) right_indices: &'a [usize],
-    pub(super) right_has_null: bool,
     pub(super) mode: LeftOnlyMode,
     pub(super) limit: usize,
-    /// Each side's key tuples, for a composite `NOT IN`: SQL row comparison
-    /// decides it, not the match keys.
-    pub(super) composite: Option<&'a CompositeTuples>,
+    /// Each side's key tuples, for a `NOT IN`: SQL row comparison decides
+    /// it, not the match keys.
+    pub(super) composite: Option<CompositeTuples>,
 }
 
-/// Both sides' key tuples of a composite `NOT IN`, positionally aligned
-/// with the rows.
+/// Both sides' key tuples of a `NOT IN`, positionally aligned with the
+/// rows.
 #[derive(Debug, Default)]
 pub(super) struct CompositeTuples {
     pub(super) left: Vec<KeyTuple>,
     pub(super) right: Vec<KeyTuple>,
 }
 
-/// Left rows of a composite `NOT IN`, in input order: a row is kept when
-/// the right side is empty, or no right tuple possibly equals it under SQL
-/// row comparison. One index pass over the right side, then one lookup per
-/// NULL pattern per left row.
-fn composite_not_in_rows(tuples: &CompositeTuples, limit: usize) -> Vec<Pair> {
+/// Left rows of a `NOT IN`, in input order: a row is kept when the right
+/// side is empty, or no right tuple possibly equals it under SQL row
+/// comparison. A NULL or incomparable pair is UNKNOWN and drops the row.
+fn not_in_rows(tuples: CompositeTuples, limit: usize) -> Result<Vec<Pair>, EvalError> {
+    let CompositeTuples { left, right } = tuples;
     let mut index = PossibleMatchIndex::default();
-    for tuple in &tuples.right {
-        index.insert(tuple.clone());
+    for tuple in right {
+        index.insert(tuple)?;
     }
-    tuples
-        .left
+    Ok(left
         .iter()
         .enumerate()
         .filter(|(_, tuple)| index.is_empty() || !index.possibly_matches(tuple))
         .take(limit)
         .map(|(l, _)| Pair::LeftOnly(l))
-        .collect()
+        .collect())
 }
 
 /// Left rows a semi or anti join emits, in merge order, then NULL-key rows.
-pub(super) fn left_only_rows(input: LeftOnlyInput<'_>) -> Vec<Pair> {
+pub(super) fn left_only_rows(input: LeftOnlyInput<'_>) -> Result<Vec<Pair>, EvalError> {
     let LeftOnlyInput {
         left,
         right,
         left_indices,
         left_null,
         right_indices,
-        right_has_null,
         mode,
         limit,
         composite,
     } = input;
-    if mode == LeftOnlyMode::AntiNullAware
-        && let Some(tuples) = composite
-    {
-        return composite_not_in_rows(tuples, limit);
-    }
-    let right_empty = right.is_empty();
-    // `x NOT IN (s)` with a NULL in a non-empty `s` is never true.
-    if mode == LeftOnlyMode::AntiNullAware && !right_empty && right_has_null {
-        return Vec::new();
-    }
+    let semi = match mode {
+        LeftOnlyMode::Semi => true,
+        LeftOnlyMode::Anti => false,
+        // `NOT IN` reads NULL and incomparable pairs, which the match keys
+        // do not carry: SQL row comparison over the key tuples decides it.
+        LeftOnlyMode::AntiNullAware => {
+            let tuples = composite.ok_or_else(|| EvalError::ArgumentValue {
+                function: "not in",
+                position: 1,
+                reason: "a sort-merge NOT IN carries no key tuples".into(),
+            })?;
+            return not_in_rows(tuples, limit);
+        }
+    };
     let mut matched = vec![false; left.len()];
     let mut ri = 0usize;
     for &l in left_indices {
@@ -106,23 +109,25 @@ pub(super) fn left_only_rows(input: LeftOnlyInput<'_>) -> Vec<Pair> {
                 break;
             }
         }
-        matched[l] = matches!(
-            right_indices.get(ri).map(|&r| &right[r]),
-            Some(Some(right_key)) if compare_present(left_key, right_key).is_eq()
-        );
+        // Every right row of the left row's route key is a candidate. Each
+        // is confirmed under `sql_order`.
+        matched[l] = right_indices[ri..]
+            .iter()
+            .map_while(|&r| {
+                right[r]
+                    .as_ref()
+                    .filter(|right_key| compare_present(left_key, right_key).is_eq())
+            })
+            .any(|right_key| keys_match(left_key, right_key));
     }
-    let keeps = |l: usize, null_key: bool| match mode {
-        LeftOnlyMode::Semi => matched[l],
-        LeftOnlyMode::Anti => !matched[l],
-        // `NULL NOT IN (s)` is true only over an empty `s`.
-        LeftOnlyMode::AntiNullAware => !matched[l] && (!null_key || right_empty),
-    };
-    left_indices
+    // A NULL-key row matches nothing: a semi join drops it, an anti join
+    // keeps it.
+    Ok(left_indices
         .iter()
-        .map(|&l| (l, false))
-        .chain(left_null.iter().map(|&l| (l, true)))
-        .filter(|&(l, null_key)| keeps(l, null_key))
+        .map(|&l| (l, matched[l]))
+        .chain(left_null.iter().map(|&l| (l, false)))
+        .filter(|&(_, has_match)| has_match == semi)
         .take(limit)
         .map(|(l, _)| Pair::LeftOnly(l))
-        .collect()
+        .collect())
 }

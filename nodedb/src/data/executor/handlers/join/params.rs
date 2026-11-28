@@ -84,10 +84,11 @@ pub(crate) struct NestedLoopJoinParams<'a> {
     pub system_time: &'a nodedb_types::SystemTimeScope,
 }
 
-/// Sort-merge join: O((N+M)·log N) equi-join with optional pre-sorted inputs.
+/// Sort-merge join: O((N+M)·log N) equi-join.
 ///
 /// `on` is a slice of `(left_key, right_key)` column pairs. `pre_sorted`
-/// skips the sort phase when the planner guarantees inputs arrive in key order.
+/// reports the planner's input order. The join sorts each side by route key
+/// either way, because stored-column order is not route order.
 pub(crate) struct SortMergeJoinParams<'a> {
     pub task: &'a ExecutionTask,
     pub tid: u64,

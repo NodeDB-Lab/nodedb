@@ -27,7 +27,8 @@ pub use field::{extract_field, extract_path};
 pub use group_key::{build_group_key, build_group_key_values, build_group_key_values_indexed};
 pub use index::FieldIndex;
 pub use join_key::{
-    join_key_identity, join_key_values, join_match_identity, join_match_key, resolve_qualified_key,
+    hash_join_route, join_key_identity, join_key_values, join_key_values_into,
+    join_values_identity, resolve_qualified_key,
 };
 pub use kv_body::{
     KvBodyError, KvBodyShape, kv_body_shape, kv_body_to_row, kv_row_to_body_fields, row_to_kv_body,

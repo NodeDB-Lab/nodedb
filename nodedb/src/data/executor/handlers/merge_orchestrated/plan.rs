@@ -165,7 +165,7 @@ impl CoreLoop {
             let target_doc = &target.doc;
             // The source row whose join key a WHERE `=` would match.
             let (arm_kind, source_doc, ordinal): (MergeClauseKindOp, &serde_json::Value, usize) =
-                if let Some(source_row) = source.probe(target_doc.get(params.target_join_col)) {
+                if let Some(source_row) = source.probe(target.typed.get(params.target_join_col))? {
                     matched_source_rows.insert(source_row.id.as_str());
                     (
                         MergeClauseKindOp::Matched,

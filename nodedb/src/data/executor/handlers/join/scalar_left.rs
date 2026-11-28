@@ -11,6 +11,7 @@
 //! probe stops.
 
 use nodedb_query::EvalError;
+use nodedb_query::join_match::ProbeScratch;
 
 use super::hash::{ProbeParams, residual_admits};
 use super::hash_index::HashIndex;
@@ -66,9 +67,10 @@ pub(super) fn scalar_match<'d>(
     row: &[u8],
     probe_keys: &[&str],
     docs: &'d [(String, Vec<u8>)],
+    scratch: &mut ProbeScratch,
 ) -> Result<Option<&'d [u8]>, JoinProbeFault> {
-    let (_, candidates) = index.probe_row(row, probe_keys, docs)?;
-    match candidates.as_slice() {
+    index.probe_row(row, probe_keys, docs, scratch)?;
+    match scratch.matching.hits.as_slice() {
         [] => Ok(None),
         [only] => Ok(Some(docs[*only].1.as_slice())),
         [_, _, ..] => Err(JoinProbeFault::TooManyScalarRows),
@@ -78,8 +80,9 @@ pub(super) fn scalar_match<'d>(
 /// Probe `p.index` as a scalar left join and return the joined rows.
 pub(super) fn probe_scalar_left(p: &ProbeParams<'_>) -> Result<Vec<Vec<u8>>, JoinProbeFault> {
     let mut results = Vec::new();
+    let mut scratch = ProbeScratch::default();
     for (_, value) in p.probe_docs {
-        let matched = scalar_match(p.index, value, p.probe_keys, p.index_docs)?;
+        let matched = scalar_match(p.index, value, p.probe_keys, p.index_docs, &mut scratch)?;
         if !p.has_room(&results) {
             continue;
         }

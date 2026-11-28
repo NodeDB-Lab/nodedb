@@ -3,19 +3,24 @@
 //! Correlated `NOT IN` probe: `x NOT IN (SELECT v ... WHERE inner = outer)`.
 //!
 //! The last join key is the value key. Every other key is a correlation
-//! key, and each correlation identity names one group of build rows. The
-//! NULL rules of `NOT IN` apply within the group an outer row reads:
+//! key. The build rows group by correlation identity. An outer row reads
+//! every group whose correlation values match its own under the join match
+//! rule (see [`nodedb_query::join_match`]), and the `NOT IN` rules apply
+//! over the values those groups hold:
 //! - A build row with a NULL correlation column belongs to no group.
-//! - An outer row with a NULL correlation column reads an empty group, so
-//!   it is kept.
-//! - An outer row whose group is empty is kept.
-//! - Otherwise a NULL outer value, a NULL value in the group, or the outer
-//!   value found in the group drops the row. Any other row is kept.
+//! - An outer row with a NULL correlation column reads no group, so it is
+//!   kept.
+//! - An outer row that reads no group is kept.
+//! - Otherwise a NULL outer value, a NULL value in a group, the outer value
+//!   found in a group, or a group value incomparable with the outer value
+//!   drops the row. Any other row is kept.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use nodedb_query::EvalError;
-use nodedb_query::msgpack_scan::join_match_identity;
+use nodedb_query::join_match::{JoinBuckets, NotInIndex, ProbeScratch};
+use nodedb_query::msgpack_scan::{join_key_values_into, join_values_identity};
+use nodedb_types::Value;
 
 use super::hash::ProbeParams;
 use super::merge_join_docs_binary;
@@ -31,11 +36,12 @@ pub(super) fn probe_null_aware_correlated(
 ) -> Result<Vec<Vec<u8>>, EvalError> {
     let groups = CorrelatedNotIn::build(p.index_docs, build_keys)?;
     let mut results = Vec::new();
+    let mut scratch = ProbeScratch::default();
     for (_, row) in p.probe_docs {
         if !p.has_room(&results) {
             break;
         }
-        if groups.keeps(row, p.probe_keys)? {
+        if groups.keeps(row, p.probe_keys, &mut scratch)? {
             p.emit(
                 &mut results,
                 merge_join_docs_binary(row, None, p.probe_collection, "")?,
@@ -45,19 +51,13 @@ pub(super) fn probe_null_aware_correlated(
     Ok(results)
 }
 
-/// What `NOT IN` reads of one group of build rows.
-#[derive(Default)]
-struct GroupFacts {
-    /// Whether any row of the group has a NULL value.
-    has_null: bool,
-    /// The identity of every non-NULL value in the group.
-    values: HashSet<String>,
-}
-
-/// The `NOT IN` facts of every group of a correlated build side, keyed by
-/// correlation identity. The hash join and the LATERAL ON test share it.
+/// The `NOT IN` values of every group of a correlated build side. The hash
+/// join and the LATERAL ON test share it.
 pub(super) struct CorrelatedNotIn {
-    groups: HashMap<String, GroupFacts>,
+    /// Each group's correlation values, filed by bucket key.
+    by_correlation: JoinBuckets,
+    /// Each group's values, by group number.
+    groups: Vec<NotInIndex>,
 }
 
 impl CorrelatedNotIn {
@@ -67,37 +67,65 @@ impl CorrelatedNotIn {
         docs: &[(String, Vec<u8>)],
         build_keys: &[&str],
     ) -> Result<Self, EvalError> {
-        let (value_key, corr_keys) = split_value_key(build_keys)?;
-        let mut groups: HashMap<String, GroupFacts> = HashMap::new();
-        for (_, row) in docs {
-            let Some(corr) = join_match_identity(row, corr_keys)? else {
+        split_value_key(build_keys)?;
+        let mut by_identity: HashMap<String, usize> = HashMap::new();
+        let mut by_correlation = JoinBuckets::default();
+        let mut groups: Vec<NotInIndex> = Vec::new();
+        // Each row decodes once: the correlation values, then the value.
+        let mut row_values: Vec<Value> = Vec::with_capacity(build_keys.len());
+        for (row_number, (_, row)) in docs.iter().enumerate() {
+            join_key_values_into(row, build_keys, &mut row_values)?;
+            let Some(value) = row_values.pop() else {
                 continue;
             };
-            let facts = groups.entry(corr).or_default();
-            match join_match_identity(row, &[value_key])? {
-                Some(value) => {
-                    facts.values.insert(value);
+            let corr = row_values.as_slice();
+            if corr
+                .iter()
+                .any(|component| matches!(component, Value::Null))
+            {
+                continue;
+            }
+            let identity = join_values_identity(corr)?;
+            let group = match by_identity.get(&identity) {
+                Some(&group) => group,
+                None => {
+                    let group = groups.len();
+                    groups.push(NotInIndex::new(1)?);
+                    by_correlation.insert(group, corr.to_vec());
+                    by_identity.insert(identity, group);
+                    group
                 }
-                None => facts.has_null = true,
+            };
+            if let Some(values) = groups.get_mut(group) {
+                values.insert(row_number, vec![value]);
             }
         }
-        Ok(Self { groups })
+        Ok(Self {
+            by_correlation,
+            groups,
+        })
     }
 
     /// Whether `NOT IN` holds for the probe row `row`. `probe_keys` are its
     /// correlation keys, value key last, in the order of the build keys.
-    pub(super) fn keeps(&self, row: &[u8], probe_keys: &[&str]) -> Result<bool, EvalError> {
-        let (value_key, corr_keys) = split_value_key(probe_keys)?;
-        let Some(corr) = join_match_identity(row, corr_keys)? else {
+    pub(super) fn keeps(
+        &self,
+        row: &[u8],
+        probe_keys: &[&str],
+        scratch: &mut ProbeScratch,
+    ) -> Result<bool, EvalError> {
+        split_value_key(probe_keys)?;
+        let ProbeScratch { values, matching } = scratch;
+        join_key_values_into(row, probe_keys, values)?;
+        let Some(value) = values.pop() else {
             return Ok(true);
         };
-        let Some(group) = self.groups.get(&corr) else {
-            return Ok(true);
-        };
-        let Some(value) = join_match_identity(row, &[value_key])? else {
-            return Ok(false);
-        };
-        Ok(!group.has_null && !group.values.contains(&value))
+        self.by_correlation.matches_into(values, matching);
+        Ok(matching
+            .hits
+            .iter()
+            .filter_map(|&group| self.groups.get(group))
+            .all(|values| !values.possibly_matches(std::slice::from_ref(&value))))
     }
 }
 

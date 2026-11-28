@@ -141,7 +141,7 @@ fn ts_row_to_doc(row: Value) -> crate::Result<(String, Vec<u8>)> {
 mod tests {
     use std::collections::HashMap;
 
-    use nodedb_query::msgpack_scan::{build_group_key, join_key_identity, join_match_identity};
+    use nodedb_query::msgpack_scan::{build_group_key, join_key_identity, join_key_values};
     use nodedb_types::InstantKind;
 
     use super::*;
@@ -255,11 +255,11 @@ mod tests {
             ("ok", Value::Bool(true)),
         ]));
         for keys in [["price"], ["device"], ["ts"], ["ok"]] {
-            let ts_key = join_match_identity(&ts_row, &keys).expect("ts key");
-            assert!(ts_key.is_some(), "{keys:?}");
+            let ts_key = join_key_values(&ts_row, &keys).expect("ts key");
+            assert!(!ts_key.contains(&Value::Null), "{keys:?}");
             assert_eq!(
                 ts_key,
-                join_match_identity(&schemaless, &keys).expect("native key"),
+                join_key_values(&schemaless, &keys).expect("native key"),
                 "{keys:?}"
             );
             assert_eq!(

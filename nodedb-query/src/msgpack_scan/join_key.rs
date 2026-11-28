@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Join and partition key values read from plain or native object rows.
+//! Join key values read from plain or native object rows.
 //!
 //! A row is a plain MessagePack map or a native tagged `Value::Object`.
 //! Every reader here decodes through [`ObjectView`], so a native row's
 //! tagged values never read as plain arrays. Key identity is the GROUP BY
 //! key encoding over canonical values: plain and native values, and numbers
 //! equal by exact value, share it.
+//!
+//! Identity is exact grouping, not join equality: `'5'` and `5` have two
+//! identities, though a WHERE `=` reports them equal. An equality join
+//! matches through [`crate::join_match`].
 
 use nodedb_types::{ObjectView, Value};
 
 use crate::expr::EvalError;
+use crate::join_match::hash_join_key_from;
 
 use super::aggregate_helpers::decode_error;
-use super::canonical_key::canonical_key_value;
 use super::group_key::encode_group_values;
 
 /// The value of join key `key` in `view`: the field itself, else the trailing
@@ -32,48 +36,55 @@ fn join_key_value(view: ObjectView<'_>, key: &str) -> Result<Option<Value>, Eval
 /// The typed values of `keys` in the object row `doc`, in `keys` order. A
 /// missing field reads as NULL. A row that is not an object is an error.
 pub fn join_key_values<S: AsRef<str>>(doc: &[u8], keys: &[S]) -> Result<Vec<Value>, EvalError> {
+    let mut values = Vec::with_capacity(keys.len());
+    join_key_values_into(doc, keys, &mut values)?;
+    Ok(values)
+}
+
+/// [`join_key_values`] into `out`, which it clears first. A probe loop reuses
+/// one buffer across rows.
+pub fn join_key_values_into<S: AsRef<str>>(
+    doc: &[u8],
+    keys: &[S],
+    out: &mut Vec<Value>,
+) -> Result<(), EvalError> {
+    out.clear();
     let view = ObjectView::new(doc).map_err(decode_error)?;
-    keys.iter()
-        .map(|key| Ok(join_key_value(view, key.as_ref())?.unwrap_or(Value::Null)))
-        .collect()
+    for key in keys {
+        out.push(join_key_value(view, key.as_ref())?.unwrap_or(Value::Null));
+    }
+    Ok(())
 }
 
 /// The canonical identity of `keys` in `doc`. Two rows share it exactly when
 /// their key values are equal under the GROUP BY key encoding, whether each
 /// row is plain or native.
 pub fn join_key_identity<S: AsRef<str>>(doc: &[u8], keys: &[S]) -> Result<String, EvalError> {
-    encode_group_values(&join_key_values(doc, keys)?)
+    join_values_identity(&join_key_values(doc, keys)?)
 }
 
-/// The canonical identity an equi-join matches `doc` on, without the key
-/// values. `None` when any key component is NULL or missing. The hash join
-/// probes on this alone.
-pub fn join_match_identity<S: AsRef<str>>(
-    doc: &[u8],
-    keys: &[S],
-) -> Result<Option<String>, EvalError> {
-    let values = join_key_values(doc, keys)?;
-    if values.iter().any(|value| matches!(value, Value::Null)) {
-        return Ok(None);
-    }
-    encode_group_values(&values).map(Some)
+/// The canonical identity of key values already read from a row: what
+/// [`join_key_identity`] returns for the row they came from.
+pub fn join_values_identity(values: &[Value]) -> Result<String, EvalError> {
+    encode_group_values(values)
 }
 
-/// The canonical identity an equi-join matches `doc` on, with its
-/// canonical key values. `None` when any key component is NULL or missing:
-/// `NULL = x` is never true, so such a row matches no row. Two rows match
-/// exactly when both are `Some` with equal identity.
-pub fn join_match_key<S: AsRef<str>>(
+/// Feed `hasher` the route key of `keys` in `doc`, as `hash_join_key` feeds
+/// the route key of the values [`join_key_values`] reads, without collecting
+/// the values.
+pub fn hash_join_route<S: AsRef<str>, H: std::hash::Hasher + Clone>(
+    hasher: &mut H,
     doc: &[u8],
     keys: &[S],
-) -> Result<Option<(Vec<Value>, String)>, EvalError> {
-    let values = join_key_values(doc, keys)?;
-    if values.iter().any(|value| matches!(value, Value::Null)) {
-        return Ok(None);
-    }
-    let canonical: Vec<Value> = values.into_iter().map(canonical_key_value).collect();
-    let identity = encode_group_values(&canonical)?;
-    Ok(Some((canonical, identity)))
+) -> Result<(), EvalError> {
+    let view = ObjectView::new(doc).map_err(decode_error)?;
+    hash_join_key_from(hasher, keys.len(), |column| {
+        let Some(key) = keys.get(column) else {
+            return Ok(None);
+        };
+        let value = join_key_value(view, key.as_ref())?.unwrap_or(Value::Null);
+        Ok(value.eq_coerced_bucket())
+    })
 }
 
 /// The qualified field name in `doc` that the bare key `key` names: the
@@ -165,48 +176,6 @@ mod tests {
         .expect("decimal");
         assert_ne!(one, text);
         assert_ne!(one, decimal);
-    }
-
-    #[test]
-    fn null_or_missing_components_never_match() {
-        let doc = native(&[("a", Value::Integer(1)), ("b", Value::Null)]);
-        assert_eq!(join_match_key(&doc, &["a", "b"]).expect("null"), None);
-        assert_eq!(join_match_key(&doc, &["a", "c"]).expect("missing"), None);
-        assert!(join_match_key(&doc, &["a"]).expect("present").is_some());
-    }
-
-    #[test]
-    fn match_identity_equals_match_key_identity() {
-        for value in [
-            Value::Integer(5),
-            Value::Decimal("1.50".parse().expect("decimal")),
-            Value::Null,
-        ] {
-            let doc = native(&[("k", value)]);
-            assert_eq!(
-                join_match_identity(&doc, &["k"]).expect("identity"),
-                join_match_key(&doc, &["k"])
-                    .expect("key")
-                    .map(|(_, identity)| identity)
-            );
-        }
-    }
-
-    #[test]
-    fn match_keys_agree_across_numeric_types() {
-        let id = |value: Value| {
-            join_match_key(&native(&[("k", value)]), &["k"])
-                .expect("key")
-                .map(|(_, identity)| identity)
-        };
-        let five = id(Value::Integer(5));
-        assert_eq!(id(Value::Float(5.0)), five);
-        assert_eq!(id(Value::Decimal("5.00".parse().expect("decimal"))), five);
-        assert_eq!(id(Value::Float(-0.0)), id(Value::Integer(0)));
-        assert_ne!(
-            id(Value::Float(0.1)),
-            id(Value::Decimal("0.1".parse().expect("decimal")))
-        );
     }
 
     #[test]

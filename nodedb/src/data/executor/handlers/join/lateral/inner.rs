@@ -12,6 +12,8 @@ use nodedb_physical::physical_plan::JoinProjection;
 
 use super::inner_computed::extend_inner_row;
 use super::on_subquery::OnSubqueryTests;
+use nodedb_query::join_match::ProbeScratch;
+
 use super::shared::{MAX_RESULT_ROWS, build_matching_row, build_row, inner_rows};
 
 /// One outer row of a LATERAL join and the inner scan it correlates with.
@@ -103,6 +105,7 @@ impl CoreLoop {
         };
 
         let mut matched = false;
+        let mut scratch = ProbeScratch::default();
         for inner_body in &inner_docs {
             let joined = build_matching_row(
                 row.flat_outer,
@@ -111,6 +114,7 @@ impl CoreLoop {
                 row.projection,
                 (row.join_filters, row.on_subqueries),
                 &crs,
+                &mut scratch,
             )
             .map_err(|error| self.response_error(task, ErrorCode::from(error)))?;
             if let Some(joined) = joined {

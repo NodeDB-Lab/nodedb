@@ -4,6 +4,8 @@
 
 use std::cell::Cell;
 
+use nodedb_query::join_match::ProbeScratch;
+
 pub(super) use super::hash_index::HashIndex;
 use super::{binary_row_matches_filters, merge_join_docs_binary};
 use crate::data::executor::handlers::scan_budget::RowBudget;
@@ -103,7 +105,8 @@ impl ProbeParams<'_> {
 /// Probe a hash index with probe-side documents and produce join results.
 ///
 /// Returns binary msgpack rows — no JSON decode.
-/// Matches keys by their canonical identity.
+/// Matches keys under the join match rule: every key pair `Equal` under
+/// `Value::sql_order`.
 ///
 /// This is the single-shot (fully-materialized probe side) entry point. It is
 /// composed from the streaming-friendly pieces [`probe_rows_into`] and
@@ -221,18 +224,23 @@ pub(super) fn probe_rows_into(
         return Ok(());
     }
 
+    // One scratch serves every probe row of this call.
+    let mut scratch = ProbeScratch::default();
+    let mut filtered: Vec<usize> = Vec::new();
     for (_, value) in p.probe_docs {
         // For RIGHT/FULL joins, we must complete the full probe to populate
         // index_matched, even after we have enough result rows.
         if !is_right && !p.has_room(results) {
             break;
         }
-        // A composite `NOT IN` compares row-wise: the row is dropped when
-        // some build tuple possibly equals it, else emitted as unmatched.
-        if null_aware && p.probe_keys.len() > 1 {
+        // `NOT IN` compares row-wise: the row is dropped when some build
+        // tuple possibly equals it, else emitted as unmatched. A NULL or
+        // incomparable pair, such as `5` against `true`, is UNKNOWN and
+        // drops the row. A residual ON predicate decides per pair below.
+        if null_aware && p.join_filters.is_none() {
             if !p
                 .index
-                .composite_not_in_rejects(value, p.probe_keys, p.index_docs)?
+                .not_in_rejects(value, p.probe_keys, p.index_docs, &mut scratch)?
                 && p.has_room(results)
             {
                 p.emit(
@@ -242,7 +250,9 @@ pub(super) fn probe_rows_into(
             }
             continue;
         }
-        let (null_key, candidate_indices) = p.index.probe_row(value, p.probe_keys, p.index_docs)?;
+        let null_key = p
+            .index
+            .probe_row(value, p.probe_keys, p.index_docs, &mut scratch)?;
         // `NULL NOT IN (s)` is unknown for a non-empty `s`: the row is
         // excluded. Over an empty `s` it is true, and the row is kept below.
         if null_aware && null_key && p.index.rows > 0 {
@@ -251,22 +261,24 @@ pub(super) fn probe_rows_into(
         // A closure can't use `?`, so filter with an explicit loop: a div-by-zero
         // in the residual ON predicate returns `Err` from this fn (SQLSTATE
         // 22012) instead of folding to "no match".
-        let mut matched_indices: Vec<usize> = Vec::new();
-        for index in candidate_indices {
-            let Some(residual) = p.join_filters.as_ref() else {
-                matched_indices.push(index);
-                continue;
-            };
-            let merged = merge_join_docs_binary(
-                value,
-                Some(&p.index_docs[index].1),
-                p.probe_collection,
-                p.index_collection,
-            )?;
-            if residual.admits(&merged)? {
-                matched_indices.push(index);
+        let matched_indices: &[usize] = match p.join_filters.as_ref() {
+            None => &scratch.matching.hits,
+            Some(residual) => {
+                filtered.clear();
+                for &index in &scratch.matching.hits {
+                    let merged = merge_join_docs_binary(
+                        value,
+                        Some(&p.index_docs[index].1),
+                        p.probe_collection,
+                        p.index_collection,
+                    )?;
+                    if residual.admits(&merged)? {
+                        filtered.push(index);
+                    }
+                }
+                &filtered
             }
-        }
+        };
 
         if !matched_indices.is_empty() {
             if is_semi {
@@ -279,7 +291,7 @@ pub(super) fn probe_rows_into(
             } else if is_anti {
                 // Skip — has match.
             } else {
-                for &mi in &matched_indices {
+                for &mi in matched_indices {
                     if is_right {
                         index_matched[mi] = true;
                     }
@@ -539,6 +551,35 @@ mod tests {
             "empty subquery keeps every row"
         );
         assert_eq!(count(&one(I(1), I(1)), &one(I(1), I(1))), 0, "exact match");
+    }
+
+    /// Keys join by `Value::sql_order`: text that reads as a number joins
+    /// it, and `NOT IN` drops a row an incomparable set value makes
+    /// UNKNOWN.
+    #[test]
+    fn keys_join_by_sql_order_and_not_in_rejects_unknown() {
+        let text = |s: &str| keyed(Value::String(s.into()));
+        let build = vec![text("5"), keyed(Value::Integer(5)), text("abc")];
+        assert_eq!(join_rows(&[text("5.0")], &build, "inner"), 1);
+        assert_eq!(join_rows(&[keyed(Value::Integer(5))], &build, "inner"), 2);
+        assert_eq!(join_rows(&[text("5")], &build, "inner"), 2);
+
+        let bools = vec![keyed(Value::Bool(true))];
+        assert_eq!(
+            join_rows(&[keyed(Value::Integer(5))], &bools, NULL_AWARE_ANTI),
+            0
+        );
+        assert_eq!(
+            join_rows(&[keyed(Value::Bool(false))], &bools, NULL_AWARE_ANTI),
+            1
+        );
+        assert_eq!(join_rows(&[keyed(Value::Integer(5))], &bools, "anti"), 1);
+        let numbers = vec![keyed(Value::Integer(6)), text("7")];
+        assert_eq!(
+            join_rows(&[keyed(Value::Integer(5))], &numbers, NULL_AWARE_ANTI),
+            1
+        );
+        assert_eq!(join_rows(&[text("6")], &numbers, NULL_AWARE_ANTI), 0);
     }
 
     #[test]

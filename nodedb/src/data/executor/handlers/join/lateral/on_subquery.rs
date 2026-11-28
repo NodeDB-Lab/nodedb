@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::{LateralOnSubquery, LateralOnTest};
+use nodedb_query::join_match::ProbeScratch;
 use nodedb_types::{ObjectView, Value};
 
 use crate::bridge::envelope::{ErrorCode, Response, Status};
@@ -100,19 +101,26 @@ impl OnSubqueryTests<'_> {
         &self,
         merged: &[u8],
         crs: &nodedb_crs::CrsContext<'_>,
+        scratch: &mut ProbeScratch,
     ) -> crate::Result<bool> {
         for keyed in &self.keyed {
             let rows = &keyed.rows;
             let keys = rows.merged_keys.as_slice();
             let passes = match keyed.test {
-                KeyedTest::Semi => !rows.index.probe_row(merged, keys, &rows.rows)?.1.is_empty(),
-                KeyedTest::Anti => rows.index.probe_row(merged, keys, &rows.rows)?.1.is_empty(),
+                KeyedTest::Semi => {
+                    rows.index.probe_row(merged, keys, &rows.rows, scratch)?;
+                    !scratch.matching.hits.is_empty()
+                }
+                KeyedTest::Anti => {
+                    rows.index.probe_row(merged, keys, &rows.rows, scratch)?;
+                    scratch.matching.hits.is_empty()
+                }
                 // An empty subquery admits every row, a NULL key included.
                 KeyedTest::AntiNullAware => {
                     rows.index.rows == 0
                         || !rows
                             .index
-                            .composite_not_in_rejects(merged, keys, &rows.rows)?
+                            .not_in_rejects(merged, keys, &rows.rows, scratch)?
                 }
             };
             if !passes {
@@ -120,7 +128,7 @@ impl OnSubqueryTests<'_> {
             }
         }
         for not_in in &self.not_in {
-            if !not_in.groups.keeps(merged, &not_in.merged_keys)? {
+            if !not_in.groups.keeps(merged, &not_in.merged_keys, scratch)? {
                 return Ok(false);
             }
         }
@@ -130,7 +138,7 @@ impl OnSubqueryTests<'_> {
         let attached = if self.keyed_scalars.is_empty() {
             None
         } else {
-            Some(self.row_scalars(merged)?)
+            Some(self.row_scalars(merged, scratch)?)
         };
         let Some(scalars) = attached.as_deref().or(self.fixed_scalars.as_deref()) else {
             return Ok(ScanFilter::all_match_binary(
@@ -146,11 +154,12 @@ impl OnSubqueryTests<'_> {
     /// Every scalar value `merged` reads, as one object: the uncorrelated
     /// values, then each correlated scalar's value and presence marker from
     /// the merged row's one subquery row.
-    fn row_scalars(&self, merged: &[u8]) -> crate::Result<Vec<u8>> {
+    fn row_scalars(&self, merged: &[u8], scratch: &mut ProbeScratch) -> crate::Result<Vec<u8>> {
         let mut values = self.scalars.clone();
         for scalar in &self.keyed_scalars {
             let rows = &scalar.rows;
-            let matched = scalar_match(&rows.index, merged, &rows.merged_keys, &rows.rows)?;
+            let matched =
+                scalar_match(&rows.index, merged, &rows.merged_keys, &rows.rows, scratch)?;
             let (value, present) = match matched {
                 Some(row) => (
                     row_field_value(row, scalar.value_field)?,
@@ -328,7 +337,8 @@ mod tests {
 
     /// The scalars a merged row of `id` attaches, decoded.
     fn attached(tests: &OnSubqueryTests<'_>, id: Value) -> crate::Result<HashMap<String, Value>> {
-        let bytes = tests.row_scalars(&row(&[("u.id", id)]))?;
+        let mut scratch = ProbeScratch::default();
+        let bytes = tests.row_scalars(&row(&[("u.id", id)]), &mut scratch)?;
         match zerompk::from_msgpack::<Value>(&bytes).expect("object") {
             Value::Object(map) => Ok(map),
             other => panic!("expected an object, got {other:?}"),
@@ -391,9 +401,10 @@ mod tests {
         let mut tests = OnSubqueryTests::default();
         tests.add(&subquery, rows).expect("add");
         let crs = nodedb_crs::CrsContext::builtin_only();
-        let pass = |id: Value, v: Value| {
+        let mut scratch = ProbeScratch::default();
+        let mut pass = |id: Value, v: Value| {
             tests
-                .pass(&row(&[("u.id", id), ("x.v", v)]), &crs)
+                .pass(&row(&[("u.id", id), ("x.v", v)]), &crs, &mut scratch)
                 .expect("pass")
         };
         assert!(!pass(text("u1"), Value::Integer(10)));

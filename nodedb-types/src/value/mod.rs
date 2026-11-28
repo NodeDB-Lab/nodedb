@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod coerce;
+pub mod compare_kind;
 pub mod convert;
 pub mod core;
 pub mod display;

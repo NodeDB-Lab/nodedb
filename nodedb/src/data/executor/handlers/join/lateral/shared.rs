@@ -7,6 +7,7 @@ use crate::bridge::scan_filter::{FilterOp, ScanFilter};
 use crate::data::executor::handlers::join::{binary_row_project, merge_join_docs_binary};
 use crate::data::executor::response_codec::{RowContext, scan_rows_in_context};
 use nodedb_physical::physical_plan::{DocumentOp, JoinProjection};
+use nodedb_query::join_match::ProbeScratch;
 use nodedb_types::object_msgpack::ObjectView;
 
 use super::on_subquery::OnSubqueryTests;
@@ -256,6 +257,7 @@ pub(super) fn build_matching_row(
     projection: &[JoinProjection],
     on: (&[ScanFilter], &OnSubqueryTests<'_>),
     crs: &nodedb_crs::CrsContext<'_>,
+    scratch: &mut ProbeScratch,
 ) -> crate::Result<Option<Vec<u8>>> {
     let (outer_alias, lateral_alias) = aliases;
     let (join_filters, on_subqueries) = on;
@@ -263,7 +265,7 @@ pub(super) fn build_matching_row(
     if !join_filters.is_empty() && !ScanFilter::all_match_binary(join_filters, &merged, crs)? {
         return Ok(None);
     }
-    if !on_subqueries.pass(&merged, crs)? {
+    if !on_subqueries.pass(&merged, crs, scratch)? {
         return Ok(None);
     }
     if projection.is_empty() {
