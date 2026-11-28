@@ -518,4 +518,27 @@ mod tests {
         assert_eq!(null_group.1[0].1, Value::Integer(2)); // COUNT(*) = 2
         assert_eq!(null_group.1[1].1, Value::Integer(0)); // COUNT(note) skips NULL/missing
     }
+
+    /// A stored `WHERE` the view cannot compile admits no event.
+    #[test]
+    fn a_stored_where_that_does_not_compile_admits_no_event() {
+        let db = crate::types::DatabaseId::new(7);
+        let registry = MvRegistry::new();
+        registry.register(crate::event::streaming_mv::types::StreamingMvDef {
+            database_id: db,
+            tenant_id: 1,
+            name: "uncompilable".into(),
+            source_stream: "orders_stream".into(),
+            group_by_columns: Vec::new(),
+            aggregates: vec![agg(AggFunction::Count, "")],
+            filter_expr: Some("total > (SELECT 1)".into()),
+            owner: "admin".into(),
+            created_at: 0,
+        });
+
+        process_event_for_mvs(&make_event("INSERT", 100.0), &registry, "orders_stream");
+
+        let state = registry.get_state(db, 1, "uncompilable").expect("state");
+        assert!(state.read_results().expect("results").is_empty());
+    }
 }

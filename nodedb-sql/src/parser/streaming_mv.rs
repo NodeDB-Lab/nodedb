@@ -370,6 +370,41 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_where_the_view_cannot_evaluate() {
+        for predicate in [
+            "COUNT(*) > 1",
+            "row_number() OVER () = 1",
+            "nextval('q') > 1",
+            "bm25_score(body, 'x') > 0",
+            "text_match(body, 'x')",
+            "s.total > 1",
+            "doc_get(new_value, '$.total') > 1",
+            "old_value IS NULL",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM s WHERE {predicate}");
+            let result = parse_streaming_mv_query(&sql);
+            assert!(
+                matches!(result, Err(SqlError::Unsupported { .. })),
+                "{predicate}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_a_row_predicate_and_lists_its_columns() {
+        let spec = parse_streaming_mv_query(
+            "SELECT COUNT(*) FROM s WHERE event_type = 'INSERT' AND total BETWEEN 1 AND 5 \
+             AND name LIKE 'a%' AND status IN ('x', 'y') AND upper(region) = 'EU' \
+             AND note IS NOT NULL",
+        )
+        .expect("a row predicate must be accepted");
+        assert_eq!(
+            spec.filter_columns,
+            ["event_type", "total", "name", "status", "region", "note"]
+        );
+    }
+
+    #[test]
     fn parses_doc_get_without_splitting_on_comma() {
         let spec = parse_streaming_mv_query(
             "SELECT status, SUM(doc_get(new_value, '$.total')) AS s FROM orders_stream GROUP BY status",
