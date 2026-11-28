@@ -731,4 +731,49 @@ mod tests {
         assert_eq!(sql("(a > 6) IS NULL"), Value::Bool(false));
         assert_eq!(sql("(m > 6) IS NOT NULL"), Value::Bool(false));
     }
+
+    /// `IS DISTINCT FROM` over row columns: a NULL column and an absent
+    /// column are both NULL, and NULL is not distinct from NULL.
+    #[test]
+    fn is_distinct_from_over_columns() {
+        let row = Value::Object(
+            [
+                ("a".to_string(), Value::Integer(10)),
+                ("b".to_string(), Value::Integer(10)),
+                ("c".to_string(), Value::Integer(5)),
+                ("n".to_string(), Value::Null),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let test = |l: &str, op: BinaryOp, r: &str| {
+            SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column(l.into())),
+                op,
+                right: Box::new(SqlExpr::Column(r.into())),
+            }
+            .eval(&row, &crs())
+            .unwrap()
+        };
+        for (l, r, distinct) in [
+            ("a", "b", false),
+            ("a", "c", true),
+            ("a", "n", true),
+            ("n", "a", true),
+            ("n", "n", false),
+            ("n", "m", false),
+            ("a", "m", true),
+        ] {
+            assert_eq!(
+                test(l, BinaryOp::IsDistinctFrom, r),
+                Value::Bool(distinct),
+                "{l} IS DISTINCT FROM {r}"
+            );
+            assert_eq!(
+                test(l, BinaryOp::IsNotDistinctFrom, r),
+                Value::Bool(!distinct),
+                "{l} IS NOT DISTINCT FROM {r}"
+            );
+        }
+    }
 }

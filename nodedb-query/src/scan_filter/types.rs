@@ -750,4 +750,40 @@ mod tests {
         ));
         assert!(check(FilterOp::ArrayContains, Value::Integer(1)));
     }
+
+    /// An `IS [NOT] DISTINCT FROM` expression filter treats NULL as a value.
+    #[test]
+    fn expr_filter_is_distinct_from_matches_null() {
+        use crate::expr::{BinaryOp, SqlExpr};
+        let distinct = |op: BinaryOp, field: &str, value: Value| ScanFilter {
+            field: String::new(),
+            op: FilterOp::Expr,
+            value: Value::Null,
+            clauses: Vec::new(),
+            expr: Some(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column(field.into())),
+                op,
+                right: Box::new(SqlExpr::Literal(value)),
+            }),
+        };
+        for (field, value, is_distinct) in [
+            ("a", Value::Null, false),
+            ("m", Value::Null, false),
+            ("a", Value::Integer(5), true),
+            ("b", Value::Null, true),
+            ("b", Value::Integer(5), false),
+            ("b", Value::Integer(4), true),
+        ] {
+            assert_eq!(
+                passes(&distinct(BinaryOp::IsDistinctFrom, field, value.clone())),
+                is_distinct,
+                "{field} IS DISTINCT FROM {value:?}"
+            );
+            assert_eq!(
+                passes(&distinct(BinaryOp::IsNotDistinctFrom, field, value.clone())),
+                !is_distinct,
+                "{field} IS NOT DISTINCT FROM {value:?}"
+            );
+        }
+    }
 }

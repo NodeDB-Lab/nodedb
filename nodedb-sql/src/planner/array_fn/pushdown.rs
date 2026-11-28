@@ -289,7 +289,9 @@ fn predicate_bounds(
         | BinaryOp::Ne
         | BinaryOp::And
         | BinaryOp::Or
-        | BinaryOp::Concat => None,
+        | BinaryOp::Concat
+        | BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom => None,
     }
 }
 

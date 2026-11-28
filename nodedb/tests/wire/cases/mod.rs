@@ -413,6 +413,7 @@ mod sql_merge_declared_types;
 mod sql_merge_sources;
 mod sql_multi_statement_batch;
 mod sql_null_predicate_parity;
+mod sql_null_safe_comparison;
 mod sql_object_literal_insert;
 mod sql_on_conflict_primary_key_identity;
 mod sql_order_by;

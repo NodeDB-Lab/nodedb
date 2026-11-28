@@ -78,7 +78,9 @@ pub fn infer_computed_expr_type(expr: &SqlExpr, types: &HashMap<String, DdlColTy
             | BinaryOp::Lt
             | BinaryOp::Le
             | BinaryOp::And
-            | BinaryOp::Or => DdlColType::Bool,
+            | BinaryOp::Or
+            | BinaryOp::IsDistinctFrom
+            | BinaryOp::IsNotDistinctFrom => DdlColType::Bool,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 arithmetic_type(
                     infer_computed_expr_type(left, types),

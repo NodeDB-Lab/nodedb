@@ -974,6 +974,50 @@ mod tests {
             );
         }
     }
+
+    /// On the binary path an `IS [NOT] DISTINCT FROM` expression filter
+    /// treats a NULL field and an absent field as equal NULLs.
+    #[test]
+    fn expr_filter_is_distinct_from_on_binary() {
+        use crate::expr::{BinaryOp, SqlExpr};
+        let doc = encode(&json!({"a": null, "b": 5}));
+        let idx = FieldIndex::build(&doc, 0).unwrap();
+        let distinct = |op: BinaryOp, field: &str, value: nodedb_types::Value| ScanFilter {
+            field: String::new(),
+            op: FilterOp::Expr,
+            value: nodedb_types::Value::Null,
+            clauses: vec![],
+            expr: Some(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column(field.into())),
+                op,
+                right: Box::new(SqlExpr::Literal(value)),
+            }),
+        };
+        for (field, value, is_distinct) in [
+            ("a", nodedb_types::Value::Null, false),
+            ("missing", nodedb_types::Value::Null, false),
+            ("a", nodedb_types::Value::Integer(5), true),
+            ("b", nodedb_types::Value::Null, true),
+            ("b", nodedb_types::Value::Integer(5), false),
+        ] {
+            for (op, want) in [
+                (BinaryOp::IsDistinctFrom, is_distinct),
+                (BinaryOp::IsNotDistinctFrom, !is_distinct),
+            ] {
+                let f = distinct(op, field, value.clone());
+                assert_eq!(
+                    f.matches_binary(&doc, &crs()).unwrap(),
+                    want,
+                    "{field} {op:?} {value:?}"
+                );
+                assert_eq!(
+                    f.matches_binary_indexed(&doc, &idx, &crs()).unwrap(),
+                    want,
+                    "{field} {op:?} {value:?} indexed"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

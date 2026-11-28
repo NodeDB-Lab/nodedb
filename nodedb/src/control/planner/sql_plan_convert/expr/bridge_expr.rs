@@ -64,6 +64,12 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
                 nodedb_sql::types::BinaryOp::And => crate::bridge::expr_eval::BinaryOp::And,
                 nodedb_sql::types::BinaryOp::Or => crate::bridge::expr_eval::BinaryOp::Or,
                 nodedb_sql::types::BinaryOp::Concat => crate::bridge::expr_eval::BinaryOp::Concat,
+                nodedb_sql::types::BinaryOp::IsDistinctFrom => {
+                    crate::bridge::expr_eval::BinaryOp::IsDistinctFrom
+                }
+                nodedb_sql::types::BinaryOp::IsNotDistinctFrom => {
+                    crate::bridge::expr_eval::BinaryOp::IsNotDistinctFrom
+                }
             },
             right: Box::new(convert_expr_inner(right, qualify)),
         },

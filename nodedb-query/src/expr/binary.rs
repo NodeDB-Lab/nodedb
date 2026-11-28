@@ -125,8 +125,23 @@ fn sql_compare(left: &Value, op: BinaryOp, right: &Value) -> Value {
         | BinaryOp::Mod
         | BinaryOp::And
         | BinaryOp::Or
-        | BinaryOp::Concat => return Value::Null,
+        | BinaryOp::Concat
+        | BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom => return Value::Null,
     })
+}
+
+/// `left IS DISTINCT FROM right`. It is never NULL.
+///
+/// Two NULLs are not distinct. A NULL and a value are distinct. Two values
+/// are distinct when `<>` holds, so a pair of types `=` cannot compare
+/// answers as `<>` does.
+fn sql_is_distinct(left: &Value, right: &Value) -> bool {
+    match (left.is_null(), right.is_null()) {
+        (true, true) => false,
+        (true, false) | (false, true) => true,
+        (false, false) => matches!(sql_compare(left, BinaryOp::NotEq, right), Value::Bool(true)),
+    }
 }
 
 /// The truth value of a logical operand: `None` for NULL, else its
@@ -203,6 +218,8 @@ pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value
         | BinaryOp::LtEq => Ok(sql_compare(left, op, right)),
         BinaryOp::And => Ok(sql_and(left, right)),
         BinaryOp::Or => Ok(sql_or(left, right)),
+        BinaryOp::IsDistinctFrom => Ok(Value::Bool(sql_is_distinct(left, right))),
+        BinaryOp::IsNotDistinctFrom => Ok(Value::Bool(!sql_is_distinct(left, right))),
     }
 }
 
@@ -525,5 +542,55 @@ mod tests {
             binop(Value::String("a".into()), BinaryOp::Concat, Value::Null),
             Value::Null
         );
+    }
+
+    /// `IS DISTINCT FROM` treats NULL as a value and is never NULL.
+    #[test]
+    fn is_distinct_from_truth_table() {
+        let (one, two, n) = (Value::Integer(1), Value::Integer(2), Value::Null);
+        let cases = [
+            (&one, &one, false),
+            (&one, &two, true),
+            (&one, &n, true),
+            (&n, &one, true),
+            (&n, &n, false),
+        ];
+        for (l, r, distinct) in cases {
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsDistinctFrom, r.clone()),
+                Value::Bool(distinct),
+                "{l:?} IS DISTINCT FROM {r:?}"
+            );
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()),
+                Value::Bool(!distinct),
+                "{l:?} IS NOT DISTINCT FROM {r:?}"
+            );
+        }
+    }
+
+    /// Two non-NULL operands compare as `=` and `<>` do, coercion included.
+    #[test]
+    fn is_distinct_from_follows_eq_on_values() {
+        let pairs = [
+            (Value::Integer(1), Value::Float(1.0)),
+            (Value::Integer(1), dec("1.0")),
+            (Value::String("a".into()), Value::String("a".into())),
+            (Value::String("a".into()), Value::String("b".into())),
+            (Value::Bool(true), Value::Bool(false)),
+            (Value::Integer(1), Value::String("1".into())),
+        ];
+        for (l, r) in pairs {
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()),
+                binop(l.clone(), BinaryOp::Eq, r.clone()),
+                "{l:?} vs {r:?}"
+            );
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsDistinctFrom, r.clone()),
+                binop(l.clone(), BinaryOp::NotEq, r.clone()),
+                "{l:?} vs {r:?}"
+            );
+        }
     }
 }

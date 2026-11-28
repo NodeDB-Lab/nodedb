@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Plan-time folding of predicates over constants: comparisons, AND, OR,
-//! NOT, IS NULL and IS NOT NULL.
+//! NOT, IS NULL, IS NOT NULL and IS [NOT] DISTINCT FROM.
 //!
 //! Each operator folds through the row-scope evaluator in `nodedb_query`.
 //! A folded predicate and a run-time predicate then give one answer. SQL
-//! three-valued logic holds: a comparison with NULL is NULL.
+//! three-valued logic holds: a comparison with NULL is NULL. `IS [NOT]
+//! DISTINCT FROM` is the exception: it is never NULL.
 
 use nodedb_query::expr::binary::eval_binary_op;
 use nodedb_query::expr::types::BinaryOp as EvalBinaryOp;
@@ -25,7 +26,9 @@ pub(crate) fn is_predicate_op(op: BinaryOp) -> bool {
         | BinaryOp::Lt
         | BinaryOp::Le
         | BinaryOp::And
-        | BinaryOp::Or => true,
+        | BinaryOp::Or
+        | BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom => true,
         BinaryOp::Add
         | BinaryOp::Sub
         | BinaryOp::Mul
@@ -198,5 +201,40 @@ mod tests {
         assert!(!is_predicate_op(BinaryOp::Add));
         assert!(!is_predicate_op(BinaryOp::Concat));
         assert!(is_predicate_op(BinaryOp::Ge));
+        assert!(is_predicate_op(BinaryOp::IsDistinctFrom));
+        assert!(is_predicate_op(BinaryOp::IsNotDistinctFrom));
+    }
+
+    /// `IS [NOT] DISTINCT FROM` folds to a boolean, NULL operands included.
+    #[test]
+    fn is_distinct_from_folds_null_safely() {
+        let n = SqlValue::Null;
+        for (l, r, distinct) in [
+            (int(1), int(1), false),
+            (int(1), int(2), true),
+            (int(1), n.clone(), true),
+            (n.clone(), int(1), true),
+            (n.clone(), n.clone(), false),
+            (text("a"), text("a"), false),
+        ] {
+            assert_eq!(
+                folded(fold_binary_predicate(
+                    l.clone(),
+                    BinaryOp::IsDistinctFrom,
+                    r.clone()
+                )),
+                SqlValue::Bool(distinct),
+                "{l:?} IS DISTINCT FROM {r:?}"
+            );
+            assert_eq!(
+                folded(fold_binary_predicate(
+                    l.clone(),
+                    BinaryOp::IsNotDistinctFrom,
+                    r.clone()
+                )),
+                SqlValue::Bool(!distinct),
+                "{l:?} IS NOT DISTINCT FROM {r:?}"
+            );
+        }
     }
 }

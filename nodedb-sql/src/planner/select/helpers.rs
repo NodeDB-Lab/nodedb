@@ -207,6 +207,8 @@ fn flip_comparison(op: BinaryOp) -> Option<BinaryOp> {
         BinaryOp::Ge => Some(BinaryOp::Le),
         BinaryOp::Lt => Some(BinaryOp::Gt),
         BinaryOp::Le => Some(BinaryOp::Ge),
+        BinaryOp::IsDistinctFrom => Some(BinaryOp::IsDistinctFrom),
+        BinaryOp::IsNotDistinctFrom => Some(BinaryOp::IsNotDistinctFrom),
         BinaryOp::Add
         | BinaryOp::Sub
         | BinaryOp::Mul

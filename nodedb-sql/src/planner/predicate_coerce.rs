@@ -82,7 +82,9 @@ pub(crate) fn coerce_predicate_literals(expr: &mut SqlExpr, scope: &TableScope) 
             | BinaryOp::Gt
             | BinaryOp::Ge
             | BinaryOp::Lt
-            | BinaryOp::Le => match (left.as_mut(), right.as_mut()) {
+            | BinaryOp::Le
+            | BinaryOp::IsDistinctFrom
+            | BinaryOp::IsNotDistinctFrom => match (left.as_mut(), right.as_mut()) {
                 (SqlExpr::Column { table, name }, SqlExpr::Literal(value))
                 | (SqlExpr::Literal(value), SqlExpr::Column { table, name }) => {
                     coerce_literal(scope, table.as_deref(), name, value)

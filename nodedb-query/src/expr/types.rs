@@ -85,6 +85,10 @@ pub enum BinaryOp {
     And,
     Or,
     Concat,
+    /// `IS DISTINCT FROM`: `<>` with NULL as a value, so never NULL.
+    IsDistinctFrom,
+    /// `IS NOT DISTINCT FROM`: `=` with NULL as a value, so never NULL.
+    IsNotDistinctFrom,
 }
 
 pub use super::cast_type::CastType;

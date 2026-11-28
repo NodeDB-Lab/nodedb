@@ -77,19 +77,7 @@ fn type_name(predicate: &SqlExpr, value: &SqlValue) -> &'static str {
     match value {
         SqlValue::Int(_) => crate::resolver::expr::int_width_of(predicate, &ColumnScope::Unchecked)
             .map_or("bigint", |width| width.type_name()),
-        SqlValue::Float(_) => "double precision",
-        SqlValue::Decimal(_) => "numeric",
-        SqlValue::Bool(_) => "boolean",
-        SqlValue::String(_) => "text",
-        SqlValue::Bytes(_) => "bytea",
-        SqlValue::Uuid(_) => "uuid",
-        SqlValue::Array(_) => "array",
-        SqlValue::Object(_) => "json",
-        SqlValue::Timestamp(_) => "timestamp without time zone",
-        SqlValue::Timestamptz(_) => "timestamp with time zone",
-        SqlValue::Geometry(_) => "geometry",
-        SqlValue::Duration(_) => "interval",
-        SqlValue::Null => "unknown",
+        other => other.pg_type_name(),
     }
 }
 

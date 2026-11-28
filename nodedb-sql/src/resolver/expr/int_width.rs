@@ -127,7 +127,9 @@ fn is_arithmetic(op: BinaryOp) -> bool {
         | BinaryOp::Le
         | BinaryOp::And
         | BinaryOp::Or
-        | BinaryOp::Concat => false,
+        | BinaryOp::Concat
+        | BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom => false,
     }
 }
 
