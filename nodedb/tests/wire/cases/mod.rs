@@ -221,6 +221,7 @@ mod kv_sql_select;
 mod kv_transfer_decimal;
 mod kv_update_bare_value_455;
 mod kv_vector_fts_fusion;
+mod kv_transfer_engine;
 mod kv_write_row_level_security;
 mod kv_write_row_level_security_atomics;
 mod last_value_snapshot;
