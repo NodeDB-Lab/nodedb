@@ -47,6 +47,15 @@ pub fn build_collection_type(
 
     match engine {
         Some("kv") => {
+            // A KV collection keeps system-time versions without the flag and
+            // has no valid-time columns for it to add.
+            if bitemporal {
+                return Err(SqlError::Unsupported {
+                    detail: "a key-value collection keeps no valid time; use a \
+                             document_strict collection for bitemporal data"
+                        .into(),
+                });
+            }
             let ct = build_kv_collection_type(columns, options)?;
             Ok((ct, Vec::new()))
         }
