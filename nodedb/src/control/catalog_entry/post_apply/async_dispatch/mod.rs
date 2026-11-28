@@ -25,6 +25,7 @@ pub mod collection;
 pub mod continuous_aggregate;
 mod core_fanout;
 pub mod crdt_compact;
+pub(super) mod detached;
 #[cfg(test)]
 mod detached_tests;
 mod dispatcher;
