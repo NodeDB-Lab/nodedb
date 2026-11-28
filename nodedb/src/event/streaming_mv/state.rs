@@ -145,7 +145,10 @@ impl MvState {
     /// Attach a compiled `WHERE` filter parsed from `filter_expr`.
     pub fn with_filter(mut self, filter_expr: Option<&str>) -> crate::Result<Self> {
         self.filter = filter_expr
-            .map(nodedb_sql::parse_expr_string)
+            .map(|text| {
+                nodedb_sql::parse_expr_string(text)
+                    .and_then(|expr| nodedb_sql::query_expr::convert_sql_expr(&expr))
+            })
             .transpose()
             .map_err(|e| crate::Error::PlanError {
                 detail: format!("invalid streaming MV WHERE predicate: {e}"),

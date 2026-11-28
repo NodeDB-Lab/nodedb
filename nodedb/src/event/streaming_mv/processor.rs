@@ -170,7 +170,7 @@ fn event_matches_filter(event: &CdcEvent, filter: &nodedb_query::SqlExpr) -> boo
     map.insert("tenant_id".into(), serde_json::Value::from(event.tenant_id));
     let doc = serde_json::Value::Object(map);
     matches!(
-        nodedb_query::eval_expr_on_json(filter, &doc, &nodedb_crs::CrsContext::empty()),
+        nodedb_query::eval_expr_on_json(filter, &doc, &nodedb_crs::CrsContext::builtin_only()),
         Ok(serde_json::Value::Bool(true))
     )
 }

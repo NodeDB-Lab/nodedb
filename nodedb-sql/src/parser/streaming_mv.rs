@@ -62,8 +62,7 @@ pub fn parse_streaming_mv_query(query_sql: &str) -> Result<StreamingMvQuerySpec>
 
     if query.with.is_some()
         || query.order_by.is_some()
-        || query.limit.is_some()
-        || query.offset.is_some()
+        || query.limit_clause.is_some()
         || query.fetch.is_some()
         || !query.locks.is_empty()
     {
@@ -108,7 +107,7 @@ pub fn parse_streaming_mv_query(query_sql: &str) -> Result<StreamingMvQuerySpec>
     let (filter_expr, filter_columns) = match &select.selection {
         Some(where_expr) => {
             let compiled = convert_expr(where_expr, &ColumnScope::Unchecked)?;
-            let cols = nodedb_query::expr_parse::referenced_columns(&compiled);
+            let cols = crate::types::plan::referenced_columns(&compiled);
             (Some(where_expr.to_string()), cols)
         }
         None => (None, Vec::new()),
@@ -181,6 +180,11 @@ fn parse_projection(
             }
             SelectItem::UnnamedExpr(expr) => (expr, None),
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(normalize_ident(alias))),
+            SelectItem::ExprWithAliases { .. } => {
+                return Err(SqlError::Unsupported {
+                    detail: format!("streaming MV SELECT item '{item}' takes one alias"),
+                });
+            }
         };
 
         match expr {
