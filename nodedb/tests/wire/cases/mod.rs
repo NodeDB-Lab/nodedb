@@ -322,6 +322,7 @@ mod request_of_mixed_verbs;
 mod restart_after_soft_drop;
 mod restart_refused_write_not_resurrected;
 mod resp_governed_write;
+mod restart_refused_write_not_resurrected;
 mod restart_skipped_insert_not_resurrected;
 mod returning_vote_object_literal;
 mod returning_vote_pgwire_routes;
