@@ -12,8 +12,9 @@ use crate::control::state::SharedState;
 use crate::engine::timeseries::continuous_agg::{ContinuousAggregateDef, RefreshPolicy};
 use crate::engine::timeseries::retention_policy::types::{RetentionPolicyDef, TierDef};
 use crate::wal::WalManager;
+use nodedb_types::StoredVectorIndexParams;
 
-use super::run_post_apply_async_side_effects;
+use super::{run_post_apply_async_side_effects, vector};
 
 /// A node whose one core takes requests and never answers them. The data
 /// sides stay alive so each enqueue succeeds.
@@ -141,6 +142,50 @@ async fn a_pending_tier_register_releases_the_node_at_shutdown() {
         created_at: 0,
     };
     super::super::retention_policy::put(&policy, &shared);
+
+    assert_released_at_shutdown(&shared).await;
+}
+
+/// The install outlives the dispatch deadline and waits for a silent core. The
+/// clock is paused, so the deadline passes at once.
+#[tokio::test(start_paused = true)]
+async fn a_pending_vector_install_releases_the_node_at_shutdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (shared, _data_sides) = node_with_a_silent_core(&dir);
+
+    let entry = StoredVectorIndexParams {
+        database_id: 0,
+        tenant_id: 1,
+        collection: "documents".into(),
+        field_name: "embedding".into(),
+        dim: 4,
+        metric: "l2".into(),
+        m: 16,
+        ef_construction: 200,
+        index_type: "hnsw".into(),
+        pq_m: 8,
+        ivf_cells: 64,
+        ivf_nprobe: 16,
+        modification_hlc: nodedb_types::Hlc::ZERO,
+    };
+    vector::put_async(entry, Arc::clone(&shared)).await;
+
+    assert_released_at_shutdown(&shared).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_vector_drop_releases_the_node_at_shutdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (shared, _data_sides) = node_with_a_silent_core(&dir);
+
+    vector::delete_async(
+        0,
+        1,
+        "documents".into(),
+        "embedding".into(),
+        Arc::clone(&shared),
+    )
+    .await;
 
     assert_released_at_shutdown(&shared).await;
 }
