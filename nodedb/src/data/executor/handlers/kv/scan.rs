@@ -449,10 +449,15 @@ mod tests {
 
         let expected = keys(&["dt", "iso", "spaced"]);
         assert_eq!(probed(&engine, Value::DateTime(instant)), expected);
-        assert_eq!(
-            probed(&engine, Value::String("2024-01-02T03:04:05".into())),
-            expected
-        );
+        assert_eq!(matching(&engine, Value::DateTime(instant)), expected);
+
+        // A text literal probes the instant's key, so its candidates hold
+        // every spelling of the instant. The predicate keeps the typed
+        // instant and the same text, and drops another spelling: text
+        // against text compares as bytes.
+        let text = Value::String("2024-01-02T03:04:05".into());
+        assert_eq!(probed(&engine, text.clone()), expected);
+        assert_eq!(matching(&engine, text), keys(&["dt", "iso"]));
     }
 
     /// An update re-files a row under its new value's key and a delete

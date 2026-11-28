@@ -411,6 +411,7 @@ mod sql_math_domain;
 mod sql_merge;
 mod sql_merge_declared_types;
 mod sql_merge_sources;
+mod sql_mixed_kind_compare;
 mod sql_multi_statement_batch;
 mod sql_null_predicate_parity;
 mod sql_null_safe_comparison;

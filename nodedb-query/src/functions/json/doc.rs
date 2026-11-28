@@ -83,9 +83,10 @@ pub(super) fn doc_exists(args: &[Value]) -> Result<Value, EvalError> {
 }
 
 /// `doc_array_contains(doc, path, value)`: whether the array at `path` holds
-/// an element equal to `value`. Equality coerces a numeric string to a
-/// number and an ISO-8601 string to an instant. A missing path or a
-/// non-array value at the path gives `false`.
+/// an element equal to `value` under `Value::sql_order`. A numeric string
+/// reads as a number against a number, and an ISO-8601 string as an
+/// instant against an instant. Two strings compare as text. A missing path
+/// or a non-array value at the path gives `false`.
 pub(super) fn doc_array_contains(args: &[Value]) -> Result<Value, EvalError> {
     let needle = args.get(2).unwrap_or(&Value::Null);
     let contains = match resolve("doc_array_contains", args)? {

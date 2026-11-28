@@ -14,14 +14,19 @@
 //! - `In` on a missing field is false. `NotIn` on a missing field is true.
 //! - `And([])` is true. `Or([])` is false.
 //!
-//! Coercion, one rule for equality and order:
-//! - Numeric: numbers, decimals, numeric strings and bools (`true` = 1)
-//!   compare as numbers. Integer pairs compare exactly.
-//! - Instant: a typed instant compares with an instant or an ISO-8601 string
-//!   by epoch microseconds.
-//! - Text: strings, UUIDs and ULIDs order lexicographically.
+//! Coercion is [`Value::sql_order`], the rule every SQL predicate path uses:
+//! - Numbers and decimals compare as numbers. A string reads as a number
+//!   against a number. Integer pairs compare exactly.
+//! - A typed instant compares with an instant or an ISO-8601 string by
+//!   epoch microseconds.
+//! - Two strings compare as text bytes. A UUID compares with the text that
+//!   spells it.
+//! - A bool compares only with a bool.
 //! - Any other pair of different kinds is unequal and has no order. So
 //!   `{"score": "n/a"}` fails `score > 5`, and an array fails every order.
+//!
+//! The filter is two-valued: `Ne` and `Not` negate their operand, so an
+//! unequal or unordered pair passes them.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -30,8 +35,6 @@ use std::convert::Infallible;
 
 use nodedb_types::Value;
 use nodedb_types::filter::MetadataFilter;
-
-use crate::value_ops::{coerced_eq, involves_instant, numeric_order};
 
 /// A stored property object the evaluator cannot read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -117,42 +120,15 @@ fn equals(found: Option<&Value>, value: &Value) -> bool {
     }
 }
 
-/// Equality under the module's coercion rule: [`coerced_eq`], plus text
-/// kinds equal by their text.
+/// Equality under [`Value::sql_order`]. Two NULLs are equal.
 fn filter_eq(a: &Value, b: &Value) -> bool {
-    coerced_eq(a, b) || matches!((text(a), text(b)), (Some(x), Some(y)) if x == y)
+    a.eq_coerced(b)
 }
 
 fn ordered(found: Option<&Value>, value: &Value, accept: impl Fn(Ordering) -> bool) -> bool {
-    match found {
-        Some(found) if !found.is_null() && !value.is_null() => {
-            filter_order(found, value).is_some_and(accept)
-        }
-        _ => false,
-    }
-}
-
-/// Order under the module's coercion rule. `None` for a pair of different
-/// kinds outside the coercions. NaN sorts above every number and equals NaN.
-fn filter_order(a: &Value, b: &Value) -> Option<Ordering> {
-    if involves_instant(a, b) {
-        return a.partial_cmp_coerced(b);
-    }
-    if let Some(order) = numeric_order(a, b) {
-        return Some(order);
-    }
-    match (text(a), text(b)) {
-        (Some(x), Some(y)) => Some(x.cmp(y)),
-        _ => None,
-    }
-}
-
-/// The text of a string-kind value: a string, UUID or ULID.
-fn text(v: &Value) -> Option<&str> {
-    match v {
-        Value::String(s) | Value::Uuid(s) | Value::Ulid(s) => Some(s),
-        _ => None,
-    }
+    found
+        .and_then(|found| found.sql_order(value))
+        .is_some_and(accept)
 }
 
 /// `filter` against a field map (Lite edge properties).
@@ -334,16 +310,22 @@ mod tests {
         ));
     }
 
+    /// A numeric string equals the number it spells. A bool equals only a
+    /// bool, never the number 1.
     #[test]
-    fn eq_coerces_numeric_strings_and_bools() {
+    fn eq_coerces_numeric_strings_but_not_bools() {
         let doc = json!({"n": "5", "flag": true});
         assert!(matches_metadata_filter(
             &doc,
             &MetadataFilter::eq("n", Value::Integer(5))
         ));
-        assert!(matches_metadata_filter(
+        assert!(!matches_metadata_filter(
             &doc,
             &MetadataFilter::eq("flag", Value::Integer(1))
+        ));
+        assert!(matches_metadata_filter(
+            &doc,
+            &MetadataFilter::eq("flag", Value::Bool(true))
         ));
     }
 
@@ -598,7 +580,8 @@ mod tests {
         }
     }
 
-    /// The coercions order the same pairs that compare equal.
+    /// The readings order the same pairs that compare equal. A bool reads
+    /// as no number.
     #[test]
     fn coerced_kinds_order_and_compare_alike() {
         let fields = HashMap::from([
@@ -618,13 +601,17 @@ mod tests {
             &fields,
             &MetadataFilter::eq("n", Value::Integer(10))
         ));
-        assert!(matches_metadata_fields(
+        assert!(!matches_metadata_fields(
             &fields,
             &gt("flag", Value::Integer(0))
         ));
-        assert!(matches_metadata_fields(
+        assert!(!matches_metadata_fields(
             &fields,
             &MetadataFilter::eq("flag", Value::Integer(1))
+        ));
+        assert!(matches_metadata_fields(
+            &fields,
+            &gt("flag", Value::Bool(false))
         ));
         assert!(matches_metadata_fields(
             &fields,

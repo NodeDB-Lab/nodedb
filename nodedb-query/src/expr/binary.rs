@@ -8,9 +8,7 @@ use rust_decimal::Decimal;
 
 use nodedb_types::Value;
 
-use crate::value_ops::{
-    coerced_eq, is_truthy, partial_compare_values, value_to_display_string, value_to_f64,
-};
+use crate::value_ops::{is_truthy, value_to_display_string, value_to_f64};
 
 use super::eval::EvalError;
 use super::out_of_range::OutOfRange;
@@ -103,21 +101,21 @@ fn float_arith(a: f64, op: BinaryOp, b: f64) -> Result<Value, EvalError> {
     Ok(Value::Float(result))
 }
 
-/// `left op right` for a comparison operator, in SQL three-valued logic. A
-/// NULL operand gives NULL. A pair with no order gives `false` for a range
-/// operator. [`partial_compare_values`] keeps its NULL placement for sorting.
+/// `left op right` for a comparison operator, in SQL three-valued logic.
+///
+/// Every operator derives from [`Value::sql_order`]. A NULL operand or an
+/// incomparable pair has no order, and the comparison is NULL.
 fn sql_compare(left: &Value, op: BinaryOp, right: &Value) -> Value {
-    if left.is_null() || right.is_null() {
+    let Some(order) = left.sql_order(right) else {
         return Value::Null;
-    }
-    let order = || partial_compare_values(left, right);
+    };
     Value::Bool(match op {
-        BinaryOp::Eq => coerced_eq(left, right),
-        BinaryOp::NotEq => !coerced_eq(left, right),
-        BinaryOp::Gt => matches!(order(), Some(Ordering::Greater)),
-        BinaryOp::GtEq => matches!(order(), Some(Ordering::Greater | Ordering::Equal)),
-        BinaryOp::Lt => matches!(order(), Some(Ordering::Less)),
-        BinaryOp::LtEq => matches!(order(), Some(Ordering::Less | Ordering::Equal)),
+        BinaryOp::Eq => order == Ordering::Equal,
+        BinaryOp::NotEq => order != Ordering::Equal,
+        BinaryOp::Gt => order == Ordering::Greater,
+        BinaryOp::GtEq => order != Ordering::Less,
+        BinaryOp::Lt => order == Ordering::Less,
+        BinaryOp::LtEq => order != Ordering::Greater,
         BinaryOp::Add
         | BinaryOp::Sub
         | BinaryOp::Mul
@@ -134,13 +132,13 @@ fn sql_compare(left: &Value, op: BinaryOp, right: &Value) -> Value {
 /// `left IS DISTINCT FROM right`. It is never NULL.
 ///
 /// Two NULLs are not distinct. A NULL and a value are distinct. Two values
-/// are distinct when `<>` holds, so a pair of types `=` cannot compare
-/// answers as `<>` does.
+/// are not distinct only when [`Value::sql_order`] orders them `Equal`, so
+/// an incomparable pair is distinct.
 fn sql_is_distinct(left: &Value, right: &Value) -> bool {
     match (left.is_null(), right.is_null()) {
         (true, true) => false,
         (true, false) | (false, true) => true,
-        (false, false) => matches!(sql_compare(left, BinaryOp::NotEq, right), Value::Bool(true)),
+        (false, false) => left.sql_order(right) != Some(Ordering::Equal),
     }
 }
 
@@ -592,5 +590,55 @@ mod tests {
                 "{l:?} vs {r:?}"
             );
         }
+    }
+
+    /// An incomparable pair is NULL under every comparison operator and
+    /// distinct under `IS DISTINCT FROM`.
+    #[test]
+    fn an_incomparable_pair_is_null_and_distinct() {
+        let pairs = [
+            (Value::String("abc".into()), Value::Integer(5)),
+            (Value::Bool(true), Value::Integer(1)),
+            (Value::Bool(true), Value::String("true".into())),
+        ];
+        for (l, r) in pairs {
+            for op in COMPARISONS {
+                assert_eq!(
+                    binop(l.clone(), op, r.clone()),
+                    Value::Null,
+                    "{l:?} {op:?} {r:?}"
+                );
+                assert_eq!(
+                    binop(r.clone(), op, l.clone()),
+                    Value::Null,
+                    "{r:?} {op:?} {l:?}"
+                );
+            }
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsDistinctFrom, r.clone()),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()),
+                Value::Bool(false)
+            );
+        }
+    }
+
+    /// Two strings compare as text, and a numeric string against a number
+    /// reads as the number.
+    #[test]
+    fn strings_compare_as_text_and_read_as_numbers_against_numbers() {
+        let s = |t: &str| Value::String(t.into());
+        assert_eq!(binop(s("10"), BinaryOp::Gt, s("9")), Value::Bool(false));
+        assert_eq!(
+            binop(s("10"), BinaryOp::Gt, Value::Integer(9)),
+            Value::Bool(true)
+        );
+        assert_eq!(binop(s("1.0"), BinaryOp::Eq, s("1")), Value::Bool(false));
+        assert_eq!(
+            binop(s("1.0"), BinaryOp::Eq, Value::Integer(1)),
+            Value::Bool(true)
+        );
     }
 }

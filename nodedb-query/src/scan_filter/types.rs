@@ -204,22 +204,12 @@ impl ScanFilter {
         Ok(match self.op {
             FilterOp::MatchAll | FilterOp::Exists | FilterOp::NotExists => true,
             FilterOp::Or | FilterOp::Expr => false,
-            FilterOp::Eq => sql_eq(&self.value, field_val),
-            FilterOp::Ne => sql_ne(&self.value, field_val),
-            FilterOp::Gt => {
-                field_val.partial_cmp_coerced(&self.value) == Some(std::cmp::Ordering::Greater)
-            }
-            FilterOp::Gte => matches!(
-                field_val.partial_cmp_coerced(&self.value),
-                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-            ),
-            FilterOp::Lt => {
-                field_val.partial_cmp_coerced(&self.value) == Some(std::cmp::Ordering::Less)
-            }
-            FilterOp::Lte => matches!(
-                field_val.partial_cmp_coerced(&self.value),
-                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-            ),
+            FilterOp::Eq
+            | FilterOp::Ne
+            | FilterOp::Gt
+            | FilterOp::Gte
+            | FilterOp::Lt
+            | FilterOp::Lte => order_passes(self.op, field_val.sql_order(&self.value)),
             FilterOp::Contains => {
                 if let (Some(s), Some(pattern)) = (field_val.as_str(), self.value.as_str()) {
                     s.contains(pattern)
@@ -262,7 +252,7 @@ impl ScanFilter {
                     false
                 }
             }
-            FilterOp::NotIn => not_in(&self.value, |v| sql_eq(v, field_val), field_val.is_null()),
+            FilterOp::NotIn => not_in(&self.value, |v| field_val.sql_order(v), field_val.is_null()),
             FilterOp::IsNull => field_val.is_null(),
             FilterOp::IsNotNull => !field_val.is_null(),
             FilterOp::ArrayContains => {
@@ -313,25 +303,56 @@ impl ScanFilter {
     }
 }
 
-/// SQL `a = b` as a filter decides it: NULL on either side is unknown, so
-/// the row does not pass.
+/// SQL `a = b` as a filter decides it: true only when
+/// [`nodedb_types::Value::sql_order`] orders the pair `Equal`. NULL or an
+/// incomparable pair is unknown, so the row does not pass.
 pub(crate) fn sql_eq(a: &nodedb_types::Value, b: &nodedb_types::Value) -> bool {
-    !a.is_null() && !b.is_null() && a.eq_coerced(b)
+    a.sql_order(b) == Some(std::cmp::Ordering::Equal)
 }
 
-/// SQL `a <> b` as a filter decides it: NULL on either side is unknown, so
-/// the row does not pass.
-pub(crate) fn sql_ne(a: &nodedb_types::Value, b: &nodedb_types::Value) -> bool {
-    !a.is_null() && !b.is_null() && !a.eq_coerced(b)
+/// Whether a comparison operator passes for a pair ordered `order`. `None`
+/// is NULL or incomparable: the predicate is unknown, so the row does not
+/// pass. `<>` passes only for an ordered, unequal pair.
+pub(crate) fn order_passes(op: FilterOp, order: Option<std::cmp::Ordering>) -> bool {
+    use std::cmp::Ordering;
+    let Some(order) = order else {
+        return false;
+    };
+    match op {
+        FilterOp::Eq | FilterOp::EqColumn => order == Ordering::Equal,
+        FilterOp::Ne | FilterOp::NeColumn => order != Ordering::Equal,
+        FilterOp::Gt | FilterOp::GtColumn => order == Ordering::Greater,
+        FilterOp::Gte | FilterOp::GteColumn => order != Ordering::Less,
+        FilterOp::Lt | FilterOp::LtColumn => order == Ordering::Less,
+        FilterOp::Lte | FilterOp::LteColumn => order != Ordering::Greater,
+        FilterOp::Contains
+        | FilterOp::Like
+        | FilterOp::NotLike
+        | FilterOp::Ilike
+        | FilterOp::NotIlike
+        | FilterOp::In
+        | FilterOp::NotIn
+        | FilterOp::IsNull
+        | FilterOp::IsNotNull
+        | FilterOp::ArrayContains
+        | FilterOp::ArrayContainsAll
+        | FilterOp::ArrayOverlap
+        | FilterOp::MatchAll
+        | FilterOp::Exists
+        | FilterOp::NotExists
+        | FilterOp::Or
+        | FilterOp::Expr => false,
+    }
 }
 
-/// SQL `field NOT IN (list)` as a filter decides it. `matches` tells
-/// whether the field equals a list element. A NULL field, or a NULL element
-/// with no match, makes the predicate unknown, so the row does not pass. A
-/// `list` that is no array holds no element, and every non-NULL field passes.
+/// SQL `field NOT IN (list)` as a filter decides it. `order` orders the
+/// field against one list element. A NULL field, or a list element with no
+/// order (NULL or an incomparable kind) and no equal element, makes the
+/// predicate unknown, so the row does not pass. A `list` that is no array
+/// holds no element, and every non-NULL field passes.
 pub(crate) fn not_in(
     list: &nodedb_types::Value,
-    mut matches: impl FnMut(&nodedb_types::Value) -> bool,
+    mut order: impl FnMut(&nodedb_types::Value) -> Option<std::cmp::Ordering>,
     field_is_null: bool,
 ) -> bool {
     if field_is_null {
@@ -340,42 +361,32 @@ pub(crate) fn not_in(
     let Some(iter) = list.as_array_iter() else {
         return true;
     };
-    let mut saw_null = false;
+    let mut unknown = false;
     for element in iter {
-        if element.is_null() {
-            saw_null = true;
-        } else if matches(element) {
-            return false;
+        match order(element) {
+            Some(std::cmp::Ordering::Equal) => return false,
+            Some(_) => {}
+            None => unknown = true,
         }
     }
-    !saw_null
+    !unknown
 }
 
-/// Evaluate a column-vs-column operator over two cells of the same row.
-/// Any other operator has no column form and matches nothing. A NULL cell
-/// on either side fails every operator.
+/// Evaluate a column-vs-column operator over two cells of the same row,
+/// through [`order_passes`]. Any other operator has no column form and
+/// matches nothing. A NULL cell on either side fails every operator.
 pub(crate) fn column_compare(
     op: FilterOp,
     left: &nodedb_types::Value,
     right: &nodedb_types::Value,
 ) -> bool {
-    use std::cmp::Ordering;
-    if left.is_null() || right.is_null() {
-        return false;
-    }
     match op {
-        FilterOp::GtColumn => left.partial_cmp_coerced(right) == Some(Ordering::Greater),
-        FilterOp::GteColumn => matches!(
-            left.partial_cmp_coerced(right),
-            Some(Ordering::Greater | Ordering::Equal)
-        ),
-        FilterOp::LtColumn => left.partial_cmp_coerced(right) == Some(Ordering::Less),
-        FilterOp::LteColumn => matches!(
-            left.partial_cmp_coerced(right),
-            Some(Ordering::Less | Ordering::Equal)
-        ),
-        FilterOp::EqColumn => left.eq_coerced(right),
-        FilterOp::NeColumn => !left.eq_coerced(right),
+        FilterOp::GtColumn
+        | FilterOp::GteColumn
+        | FilterOp::LtColumn
+        | FilterOp::LteColumn
+        | FilterOp::EqColumn
+        | FilterOp::NeColumn => order_passes(op, left.sql_order(right)),
         FilterOp::Eq
         | FilterOp::Ne
         | FilterOp::Gt

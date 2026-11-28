@@ -219,11 +219,10 @@ fn apply_op(op: &ComparisonOp, lhs: &str, rhs: &str) -> bool {
 
 /// Coerce a raw WHERE-literal string into a typed [`nodedb_types::Value`].
 ///
-/// The parser stores the RHS of a property predicate as a bare string (quotes
-/// already stripped), so `"25"` must compare as the integer `25` against an
-/// integer field. We try, in order: integer, float, bool, else text. The
-/// numeric/bool ladder matches how `value_ops` coerces on comparison, so e.g.
-/// `WHERE a.age = '25'` against an integer field `25` is equal.
+/// The parser stores the RHS of a property predicate as a bare string, quotes
+/// stripped, so the literal's kind is recovered here. The order is integer,
+/// float, bool, else text. `WHERE a.age = '25'` against an integer field `25`
+/// is equal, and `WHERE a.active = true` against a bool field matches.
 fn coerce_literal(expected: &str) -> nodedb_types::Value {
     use nodedb_types::Value;
     if let Ok(i) = expected.parse::<i64>() {

@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use nodedb_types::Value;
 
 use crate::numeric_cmp::{
-    Numeric, cmp_numeric, cmp_numeric_total, decimal_reading, numeric_eq, parse_numeric_str,
+    Numeric, cmp_numeric, cmp_numeric_total, decimal_reading, parse_numeric_str,
 };
 
 /// Coerce a Value to f64.
@@ -35,7 +35,7 @@ pub fn value_to_f64(v: &Value, coerce_bool: bool) -> Option<f64> {
 }
 
 /// Whether either side is a typed instant, so the pair compares by epoch
-/// microseconds through `Value::partial_cmp_coerced` (an ISO string on the
+/// microseconds through `Value::sql_order` (an ISO string on the
 /// other side is parsed).
 pub fn involves_instant(a: &Value, b: &Value) -> bool {
     a.as_instant().is_some() || b.as_instant().is_some()
@@ -57,51 +57,31 @@ fn numeric_reading(v: &Value) -> Option<Numeric> {
 
 /// Numeric order of `a` and `b` when both have a numeric reading (number,
 /// decimal, numeric string, bool). `None` when a side is not numeric. The
-/// order is total: NaN sorts above every number and equals NaN.
+/// order is total: NaN sorts above every number and equals NaN. It serves
+/// sorting. A predicate orders through [`Value::sql_order`].
 pub fn numeric_order(a: &Value, b: &Value) -> Option<Ordering> {
     let (na, nb) = (numeric_reading(a)?, numeric_reading(b)?);
     Some(cmp_numeric(na, nb))
 }
 
-/// Compare two Values with type coercion, for a predicate.
-///
-/// A typed instant compares by epoch microseconds against another instant
-/// or an ISO-8601 string, and against anything else has no order: `None`,
-/// so `WHERE at >= 5` over an instant matches nothing. Otherwise numeric
-/// comparison first (with bool coercion, exact for integers and decimals,
-/// NaN above every number), then string comparison of the display forms.
-pub fn partial_compare_values(a: &Value, b: &Value) -> Option<Ordering> {
-    compare_with(a, b, cmp_numeric)
-}
-
-/// [`partial_compare_values`] with `numeric` ordering a pair that both read
-/// as numbers.
-fn compare_with(
-    a: &Value,
-    b: &Value,
-    numeric: fn(Numeric, Numeric) -> Ordering,
-) -> Option<Ordering> {
-    if involves_instant(a, b) {
-        return a.partial_cmp_coerced(b);
-    }
-    if let (Some(na), Some(nb)) = (numeric_reading(a), numeric_reading(b)) {
-        return Some(numeric(na, nb));
-    }
-    let sa = value_to_display_string(a);
-    let sb = value_to_display_string(b);
-    Some(sa.cmp(&sb))
-}
-
 /// Compare two Values with type coercion, for sorting and extremum
 /// selection (ORDER BY, MIN / MAX, GREATEST / LEAST, window frames).
 ///
-/// [`partial_compare_values`] with an unordered pair placed as `Equal`, so a
-/// stable sort keeps such rows in their input order. Numbers order by
+/// An instant orders against an instant or its text, and sorts as `Equal`
+/// beside anything else, so a stable sort keeps such rows in input order.
+/// Other numeric readings (bools included) order as numbers, and any other
+/// pair orders by display text. Numbers order by
 /// [`cmp_numeric_total`]: a decimal against a float compares exactly, so the
 /// order stays transitive across integer, float and decimal values. A
-/// predicate uses `partial_compare_values` instead.
+/// predicate uses `Value::sql_order` instead.
 pub fn compare_values(a: &Value, b: &Value) -> Ordering {
-    compare_with(a, b, cmp_numeric_total).unwrap_or(Ordering::Equal)
+    if involves_instant(a, b) {
+        return a.cmp_coerced(b);
+    }
+    if let (Some(na), Some(nb)) = (numeric_reading(a), numeric_reading(b)) {
+        return cmp_numeric_total(na, nb);
+    }
+    value_to_display_string(a).cmp(&value_to_display_string(b))
 }
 
 /// Order of two non-NULL values for an ORDER BY over output rows (window
@@ -128,23 +108,10 @@ pub fn sort_peers(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Check equality with type coercion.
-///
-/// A typed instant equals another instant or an ISO-8601 string with the
-/// same epoch microseconds. Handles `"5" == 5` by reading both sides as
-/// numbers when each has a numeric reading. Every numeric pair compares
-/// exactly, and NaN equals NaN.
+/// Whether two values are equal for a predicate: [`Value::sql_order`]
+/// orders them `Equal`. A NULL side or an incomparable pair is not equal.
 pub fn coerced_eq(a: &Value, b: &Value) -> bool {
-    if a == b {
-        return true;
-    }
-    if involves_instant(a, b) {
-        return a.eq_coerced(b);
-    }
-    match (numeric_reading(a), numeric_reading(b)) {
-        (Some(na), Some(nb)) => numeric_eq(na, nb),
-        _ => false,
-    }
+    a.sql_order(b) == Some(Ordering::Equal)
 }
 
 /// Check if a Value is truthy (for boolean contexts).
@@ -212,11 +179,30 @@ mod tests {
         assert!(!coerced_eq(&Value::Integer(5), &Value::String("6".into())));
     }
 
+    /// A bool compares only with a bool. Against a number it is neither
+    /// equal nor ordered, so the predicate is NULL.
     #[test]
-    fn coerced_eq_bool_numeric() {
-        assert!(coerced_eq(&Value::Bool(true), &Value::Integer(1)));
-        assert!(coerced_eq(&Value::Bool(false), &Value::Integer(0)));
-        assert!(!coerced_eq(&Value::Bool(true), &Value::Integer(0)));
+    fn a_bool_against_a_number_is_incomparable() {
+        assert!(!coerced_eq(&Value::Bool(true), &Value::Integer(1)));
+        assert!(!coerced_eq(&Value::Bool(false), &Value::Integer(0)));
+        assert_eq!(Value::Bool(true).sql_order(&Value::Integer(0)), None);
+        assert!(coerced_eq(&Value::Bool(true), &Value::Bool(true)));
+    }
+
+    /// Text that reads as no number has no order against a number. Two
+    /// strings compare as text bytes.
+    #[test]
+    fn predicate_order_has_no_display_text_fallback() {
+        let abc = Value::String("abc".into());
+        assert_eq!(abc.sql_order(&Value::Integer(5)), None);
+        assert_eq!(
+            Value::String("10".into()).sql_order(&Value::String("9".into())),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            Value::String("10".into()).sql_order(&Value::Integer(9)),
+            Some(Ordering::Greater)
+        );
     }
 
     #[test]
@@ -233,15 +219,15 @@ mod tests {
         let above = Value::Integer(9_007_199_254_740_993);
         let at = Value::Integer(9_007_199_254_740_992);
         assert!(!coerced_eq(&above, &at));
-        assert_eq!(partial_compare_values(&above, &at), Some(Ordering::Greater));
-        assert_eq!(partial_compare_values(&at, &above), Some(Ordering::Less));
+        assert_eq!(above.sql_order(&at), Some(Ordering::Greater));
+        assert_eq!(at.sql_order(&above), Some(Ordering::Less));
         // Nanosecond timestamps one tick apart.
         let t0 = Value::Integer(1_700_000_000_000_000_001);
         let t1 = Value::Integer(1_700_000_000_000_000_002);
         assert!(!coerced_eq(&t0, &t1));
-        assert_eq!(partial_compare_values(&t0, &t1), Some(Ordering::Less));
+        assert_eq!(t0.sql_order(&t1), Some(Ordering::Less));
         assert_eq!(
-            partial_compare_values(&Value::Integer(i64::MAX), &Value::Integer(i64::MAX - 1)),
+            Value::Integer(i64::MAX).sql_order(&Value::Integer(i64::MAX - 1)),
             Some(Ordering::Greater)
         );
     }
@@ -251,36 +237,33 @@ mod tests {
         let above = Value::Integer(9_007_199_254_740_993);
         let float = Value::Float(9_007_199_254_740_992.0);
         assert!(!coerced_eq(&above, &float));
+        assert_eq!(above.sql_order(&float), Some(Ordering::Greater));
+        assert_eq!(float.sql_order(&above), Some(Ordering::Less));
         assert_eq!(
-            partial_compare_values(&above, &float),
-            Some(Ordering::Greater)
-        );
-        assert_eq!(partial_compare_values(&float, &above), Some(Ordering::Less));
-        assert_eq!(
-            partial_compare_values(&Value::Integer(2), &Value::Float(2.5)),
+            Value::Integer(2).sql_order(&Value::Float(2.5)),
             Some(Ordering::Less)
         );
         assert_eq!(
-            partial_compare_values(&Value::Integer(-2), &Value::Float(-2.5)),
+            Value::Integer(-2).sql_order(&Value::Float(-2.5)),
             Some(Ordering::Greater)
         );
         assert!(coerced_eq(&Value::Integer(3), &Value::Float(3.0)));
         // `i64::MAX` rounds up to `2^63` as an `f64`, so it is below that float.
         const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
         assert_eq!(
-            partial_compare_values(&Value::Integer(i64::MAX), &Value::Float(TWO_POW_63)),
+            Value::Integer(i64::MAX).sql_order(&Value::Float(TWO_POW_63)),
             Some(Ordering::Less)
         );
         assert_eq!(
-            partial_compare_values(&Value::Integer(i64::MIN), &Value::Float(-TWO_POW_63)),
+            Value::Integer(i64::MIN).sql_order(&Value::Float(-TWO_POW_63)),
             Some(Ordering::Equal)
         );
         assert_eq!(
-            partial_compare_values(&Value::Integer(i64::MIN), &Value::Float(f64::NEG_INFINITY)),
+            Value::Integer(i64::MIN).sql_order(&Value::Float(f64::NEG_INFINITY)),
             Some(Ordering::Greater)
         );
         assert_eq!(
-            partial_compare_values(&Value::Integer(0), &Value::Float(f64::NAN)),
+            Value::Integer(0).sql_order(&Value::Float(f64::NAN)),
             Some(Ordering::Less)
         );
     }
@@ -326,7 +309,7 @@ mod tests {
         let low = rust_decimal::Decimal::from_str("12345678901234567.01").unwrap();
         let high = rust_decimal::Decimal::from_str("12345678901234567.02").unwrap();
         assert_eq!(
-            partial_compare_values(&Value::Decimal(low), &Value::Decimal(high)),
+            Value::Decimal(low).sql_order(&Value::Decimal(high)),
             Some(Ordering::Less)
         );
         assert!(!coerced_eq(&Value::Decimal(low), &Value::Decimal(high)));
@@ -337,17 +320,11 @@ mod tests {
         assert!(coerced_eq(&low_text, &Value::Decimal(low)));
         let half = rust_decimal::Decimal::from_str("9007199254740993.5").unwrap();
         assert_eq!(
-            partial_compare_values(
-                &Value::Decimal(half),
-                &Value::Integer(9_007_199_254_740_993)
-            ),
+            Value::Decimal(half).sql_order(&Value::Integer(9_007_199_254_740_993)),
             Some(Ordering::Greater)
         );
         assert_eq!(
-            partial_compare_values(
-                &Value::Integer(9_007_199_254_740_994),
-                &Value::Decimal(half)
-            ),
+            Value::Integer(9_007_199_254_740_994).sql_order(&Value::Decimal(half)),
             Some(Ordering::Greater)
         );
     }
@@ -358,25 +335,19 @@ mod tests {
     fn integral_decimals_compare_exactly() {
         let u_max = Value::from_u64(u64::MAX);
         let u_max_less_one = Value::from_u64(u64::MAX - 1);
-        assert_eq!(
-            partial_compare_values(&u_max_less_one, &u_max),
-            Some(Ordering::Less)
-        );
+        assert_eq!(u_max_less_one.sql_order(&u_max), Some(Ordering::Less));
         assert!(!coerced_eq(&u_max_less_one, &u_max));
         assert_eq!(
-            partial_compare_values(&u_max, &Value::Integer(i64::MAX)),
+            u_max.sql_order(&Value::Integer(i64::MAX)),
             Some(Ordering::Greater)
         );
         let two_pow_63 = Value::from_u64(1 << 63);
         assert_eq!(
-            partial_compare_values(&two_pow_63, &Value::Integer(i64::MAX)),
+            two_pow_63.sql_order(&Value::Integer(i64::MAX)),
             Some(Ordering::Greater)
         );
         assert_eq!(
-            partial_compare_values(
-                &Value::Decimal(rust_decimal::Decimal::new(15, 1)),
-                &Value::Integer(1)
-            ),
+            Value::Decimal(rust_decimal::Decimal::new(15, 1)).sql_order(&Value::Integer(1)),
             Some(Ordering::Greater)
         );
     }
@@ -416,8 +387,8 @@ mod tests {
         let at = Value::NaiveDateTime(nodedb_types::NdbDateTime::from_micros(
             1_583_402_400_000_000,
         ));
-        assert_eq!(partial_compare_values(&at, &Value::Integer(5)), None);
-        assert_eq!(partial_compare_values(&Value::Integer(5), &at), None);
+        assert_eq!(at.sql_order(&Value::Integer(5)), None);
+        assert_eq!(Value::Integer(5).sql_order(&at), None);
         assert_eq!(compare_values(&at, &Value::Integer(5)), Ordering::Equal);
     }
 
@@ -452,10 +423,7 @@ mod tests {
     #[test]
     fn sort_order_is_exact_and_predicate_order_casts_decimal() {
         let tenth = Value::Decimal("0.1".parse().unwrap());
-        assert_eq!(
-            partial_compare_values(&tenth, &Value::Float(0.1)),
-            Some(Ordering::Equal)
-        );
+        assert_eq!(tenth.sql_order(&Value::Float(0.1)), Some(Ordering::Equal));
         assert!(coerced_eq(&tenth, &Value::Float(0.1)));
         assert_eq!(compare_values(&tenth, &Value::Float(0.1)), Ordering::Less);
         let mut values = [

@@ -4,8 +4,8 @@
 //!
 //! `ScanFilter::matches_binary(doc: &[u8])` evaluates a filter predicate
 //! directly on msgpack bytes without decoding to `serde_json::Value`.
-//! Uses `Value::eq_coerced`/`partial_cmp_coerced` for type coercion — single
-//! source of truth shared with the JSON filter path.
+//! Every comparison derives from `Value::sql_order`, the rule the decoded
+//! filter path and the row evaluator share.
 
 use std::cmp::Ordering;
 
@@ -18,7 +18,7 @@ use crate::msgpack_scan::reader::{
     array_header, map_header, read_null, read_str, read_value, skip_value,
 };
 use crate::scan_filter::like::sql_like_match;
-use crate::scan_filter::types::{column_compare, not_in};
+use crate::scan_filter::types::{column_compare, not_in, order_passes};
 use crate::scan_filter::{FilterOp, ScanFilter};
 
 impl ScanFilter {
@@ -225,18 +225,12 @@ fn eval_op(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> bool {
     match filter.op {
         FilterOp::IsNull => read_null(doc, start),
         FilterOp::IsNotNull => !read_null(doc, start),
-        FilterOp::Eq => eq_value(doc, start, &filter.value),
-        FilterOp::Ne => ne_value(doc, start, &filter.value),
-        FilterOp::Gt => cmp_value(doc, start, &filter.value) == Some(Ordering::Greater),
-        FilterOp::Gte => matches!(
-            cmp_value(doc, start, &filter.value),
-            Some(Ordering::Greater | Ordering::Equal)
-        ),
-        FilterOp::Lt => cmp_value(doc, start, &filter.value) == Some(Ordering::Less),
-        FilterOp::Lte => matches!(
-            cmp_value(doc, start, &filter.value),
-            Some(Ordering::Less | Ordering::Equal)
-        ),
+        FilterOp::Eq
+        | FilterOp::Ne
+        | FilterOp::Gt
+        | FilterOp::Gte
+        | FilterOp::Lt
+        | FilterOp::Lte => order_passes(filter.op, cmp_value(doc, start, &filter.value)),
         FilterOp::Contains => {
             if let (Some(s), Some(pattern)) = (read_str(doc, start), filter.value.as_str()) {
                 s.contains(pattern)
@@ -257,7 +251,7 @@ fn eval_op(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> bool {
         }
         FilterOp::NotIn => not_in(
             &filter.value,
-            |v| eq_value(doc, start, v),
+            |v| cmp_value(doc, start, v),
             read_null(doc, start),
         ),
         FilterOp::ArrayContains => array_any(doc, start, |elem_start| {
@@ -331,37 +325,20 @@ fn find_field_by_suffix(doc: &[u8], suffix: &str) -> Option<(usize, usize)> {
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-/// Coerced equality: read msgpack value at offset → compare with `Value`.
-/// Uses `Value::eq_coerced` — single source of truth for type coercion.
-/// SQL `field = filter_val` as a filter decides it: a NULL on either side
-/// is unknown, so the row does not pass.
+/// SQL `field = filter_val` as a filter decides it: the pair orders
+/// `Equal`. NULL or an incomparable pair is unknown, so the row does not
+/// pass.
 #[inline]
 fn eq_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> bool {
-    if read_null(buf, offset) || filter_val.is_null() {
-        return false;
-    }
-    match read_value(buf, offset) {
-        Some(field_val) => filter_val.eq_coerced(&field_val),
-        None => false,
-    }
+    cmp_value(buf, offset, filter_val) == Some(Ordering::Equal)
 }
 
-/// SQL `field <> filter_val` as a filter decides it: a NULL on either side
-/// is unknown, so the row does not pass.
-#[inline]
-fn ne_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> bool {
-    if read_null(buf, offset) || filter_val.is_null() {
-        return false;
-    }
-    match read_value(buf, offset) {
-        Some(field_val) => !filter_val.eq_coerced(&field_val),
-        None => false,
-    }
-}
-
+/// The field at `offset` ordered against `filter_val` by
+/// [`nodedb_types::Value::sql_order`]. `None` for NULL, an incomparable
+/// pair, or an unreadable field.
 #[inline]
 fn cmp_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> Option<Ordering> {
-    read_value(buf, offset)?.partial_cmp_coerced(filter_val)
+    read_value(buf, offset)?.sql_order(filter_val)
 }
 
 /// LIKE/ILIKE/NOT LIKE/NOT ILIKE helper.
@@ -839,38 +816,31 @@ mod tests {
         );
     }
 
+    /// A stored ISO string reads as an instant against a typed instant
+    /// literal. Against a string literal it compares as text.
     #[test]
     fn timestamp_upper_bound_matches() {
         let doc = encode(&json!({"t": "2026-07-02T13:00:00.000000Z"}));
-        assert!(
-            filter(
-                "t",
-                "lte",
-                nodedb_types::Value::String("2026-07-02 14:00:00".into())
+        let at = |text: &str| {
+            nodedb_types::Value::NaiveDateTime(
+                nodedb_types::NdbDateTime::parse(text).expect("instant"),
             )
-            .matches_binary(&doc, &crs())
-            .unwrap()
-        );
+        };
+        for (op, bound) in [
+            ("lte", "2026-07-02 14:00:00"),
+            ("lt", "2026-07-02 14:00:00"),
+            ("gte", "2026-07-02 12:00:00"),
+            ("eq", "2026-07-02 13:00:00"),
+        ] {
+            assert!(
+                filter("t", op, at(bound))
+                    .matches_binary(&doc, &crs())
+                    .unwrap(),
+                "t {op} {bound}"
+            );
+        }
         assert!(
-            filter(
-                "t",
-                "lt",
-                nodedb_types::Value::String("2026-07-02 14:00:00".into())
-            )
-            .matches_binary(&doc, &crs())
-            .unwrap()
-        );
-        assert!(
-            filter(
-                "t",
-                "gte",
-                nodedb_types::Value::String("2026-07-02 12:00:00".into())
-            )
-            .matches_binary(&doc, &crs())
-            .unwrap()
-        );
-        assert!(
-            filter(
+            !filter(
                 "t",
                 "eq",
                 nodedb_types::Value::String("2026-07-02 13:00:00".into())
