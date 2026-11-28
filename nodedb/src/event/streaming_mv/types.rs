@@ -39,14 +39,24 @@ pub struct AggDef {
 }
 
 impl AggDef {
+    /// Whether this is a `COUNT` that reads no column: `COUNT(*)`, or `COUNT`
+    /// of a non-null literal such as `COUNT(1)`.
+    pub fn counts_every_event(&self) -> bool {
+        self.function == AggFunction::Count
+            && (self.input_expr.trim().is_empty() || nodedb_sql::is_count_literal(&self.input_expr))
+    }
+
     /// The stored column this aggregate reads from an event's `new_value`, or
-    /// `None` when it reads no column value (such as `COUNT(*)`).
+    /// `None` when it reads no column value.
     ///
-    /// Anything with a non-empty `input_expr` is a field name, written plainly
-    /// or wrapped in `doc_get(new_value, '$.field')`. Both the processor and the
-    /// definition-time redaction check call this so `COUNT(col)` counts only
+    /// Any other non-empty `input_expr` is a field name, written plainly or
+    /// wrapped in `doc_get(new_value, '$.field')`. Both the processor and the
+    /// definition-time redaction check call this, so `COUNT(col)` counts only
     /// non-NULL column values and honors column redaction.
     pub fn source_field(&self) -> Option<&str> {
+        if self.counts_every_event() {
+            return None;
+        }
         let field = if self.input_expr.contains("doc_get") {
             self.input_expr
                 .split("'$.")

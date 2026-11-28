@@ -35,6 +35,18 @@ pub struct StreamingMvAggSpec {
     pub input_expr: String,
 }
 
+/// Whether a `COUNT` input text is a non-null literal, so the call counts
+/// every event.
+///
+/// A stored definition holds the argument as written, such as `1` or `'x'`.
+pub fn is_count_literal(input_expr: &str) -> bool {
+    let text = input_expr.trim();
+    text.eq_ignore_ascii_case("true")
+        || text.eq_ignore_ascii_case("false")
+        || (text.len() >= 2 && text.starts_with('\'') && text.ends_with('\''))
+        || (text.starts_with(|c: char| c.is_ascii_digit()) && text.parse::<f64>().is_ok())
+}
+
 /// Validated streaming MV SELECT definition returned by [`parse_streaming_mv_query`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamingMvQuerySpec {
@@ -269,7 +281,30 @@ fn parse_aggregate_call(func: &ast::Function, alias: Option<String>) -> Result<S
             String::new()
         }
         FunctionArg::Unnamed(FunctionArgExpr::Expr(inner)) => match inner {
-            Expr::Identifier(ident) => normalize_ident(ident),
+            Expr::Identifier(ident) => {
+                let column = normalize_ident(ident);
+                // The stored text of such a column reads as a literal.
+                if kind == StreamingMvAggKind::Count && is_count_literal(&column) {
+                    return Err(SqlError::Unsupported {
+                        detail: format!(
+                            "streaming MV cannot COUNT the column '{column}': its name reads \
+                             as a literal"
+                        ),
+                    });
+                }
+                column
+            }
+            Expr::Value(literal)
+                if kind == StreamingMvAggKind::Count
+                    && matches!(
+                        literal.value,
+                        ast::Value::Number(..)
+                            | ast::Value::SingleQuotedString(_)
+                            | ast::Value::Boolean(_)
+                    ) =>
+            {
+                String::new()
+            }
             Expr::Function(inner_fn) => {
                 extract_doc_get_call(inner_fn).ok_or_else(|| SqlError::Unsupported {
                     detail: format!(

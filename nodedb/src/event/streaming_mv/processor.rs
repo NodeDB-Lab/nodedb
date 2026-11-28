@@ -215,11 +215,11 @@ fn extract_group_key(event: &CdcEvent, group_by_columns: &[String]) -> String {
 
 /// Extract one aggregate's input from the event.
 ///
-/// `COUNT(*)` takes the event itself. `COUNT(col)` / `SUM` / `MIN` / `MAX` /
-/// `AVG` take the value of the aggregate's source column from `new_value`
+/// `COUNT(*)` and `COUNT` of a literal take the event itself. `COUNT(col)` /
+/// `SUM` / `MIN` / `MAX` / `AVG` take the value of the aggregate's source column from `new_value`
 /// (`AggInput::Absent` for missing or JSON `null`).
 fn extract_agg_input(event: &CdcEvent, agg: &AggDef) -> AggInput {
-    if agg.function == AggFunction::Count && agg.input_expr.trim().is_empty() {
+    if agg.counts_every_event() {
         return AggInput::Event;
     }
     let Some(field_name) = agg.source_field() else {
