@@ -90,6 +90,15 @@ fn rmpv_scalar_to_string(val: &rmpv::Value) -> Option<String> {
         rmpv::Value::Boolean(b) => Some(b.to_string()),
         rmpv::Value::F32(f) => Some(f.to_string()),
         rmpv::Value::F64(f) => Some(f.to_string()),
+        // A decimal files under its normalized text, so `1.5` and `1.50`
+        // share one key. A probe on a decimal literal reads the same text.
+        rmpv::Value::Ext(ext_type, payload) => {
+            match nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload)? {
+                nodedb_types::Value::Decimal(d) => Some(d.normalize().to_string()),
+                nodedb_types::Value::Uuid(u) => Some(u),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -155,7 +164,15 @@ pub(crate) fn rmpv_to_json(val: &rmpv::Value) -> serde_json::Value {
             }
             serde_json::Value::Object(obj)
         }
-        rmpv::Value::Ext(_, _) => serde_json::Value::Null,
+        // An instant, a UUID or a decimal renders as its JSON text. Any
+        // other ext has no JSON form.
+        rmpv::Value::Ext(ext_type, payload) => {
+            let typed = match nodedb_types::json_msgpack::instant_from_ext(*ext_type, payload) {
+                Some((kind, micros)) => Some(kind.from_micros(micros)),
+                None => nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload),
+            };
+            typed.map_or(serde_json::Value::Null, serde_json::Value::from)
+        }
     }
 }
 

@@ -22,6 +22,7 @@ use crate::data::executor::task::ExecutionTask;
 use crate::types::{DatabaseId, TenantId};
 use nodedb_physical::physical_plan::UpdateValue;
 
+use super::typed_post_image::{assign_typed, finish_post_image, retain_fields};
 use super::update_from_join::ResolvedUpdateRow;
 
 /// Borrowed inputs for [`CoreLoop::collect_update_from_join_rows`], bundled to
@@ -185,16 +186,7 @@ impl CoreLoop {
                         expr.eval(&merged_ndb, &crs).map_err(crate::Error::from)?
                     }
                 };
-                let json = serde_json::Value::from(val.clone());
-                if let Some(baseline_obj) = baseline.as_object_mut() {
-                    baseline_obj.insert(field.clone(), json.clone());
-                }
-                if let Some(target_obj) = target_doc.as_object_mut() {
-                    target_obj.insert(field.clone(), json);
-                }
-                if let nodedb_types::Value::Object(post_obj) = &mut post {
-                    post_obj.insert(field.clone(), val);
-                }
+                assign_typed(&mut post, &mut target_doc, &mut baseline, field, val);
             }
 
             // Only schemaless needs this check, and only here does a computed
@@ -257,7 +249,14 @@ impl CoreLoop {
             // Every field the JSON passes above changed (an injected default, a
             // generated column, a coerced declared number) takes its new value;
             // every other field keeps its typed value.
-            reconcile_post_image(&mut post, &baseline, &target_doc);
+            // A declared field the JSON pass holds as text reads back as its
+            // type.
+            finish_post_image(
+                &mut post,
+                &baseline,
+                &target_doc,
+                install.map_or(&[][..], |config| config.declared_columns.as_slice()),
+            )?;
 
             // A strict row encodes under the install config's schema. A pin
             // older than the stored row's layout refuses the statement. The
@@ -268,14 +267,9 @@ impl CoreLoop {
                 None => None,
             };
             if let Some(schema) = rewrite {
-                let keeps =
-                    |field: &String| rewrite_keeps_field(schema, field, assigns(updates, field));
-                if let nodedb_types::Value::Object(fields) = &mut post {
-                    fields.retain(|field, _| keeps(field));
-                }
-                if let Some(fields) = target_doc.as_object_mut() {
-                    fields.retain(|field, _| keeps(field));
-                }
+                retain_fields(&mut post, &mut target_doc, |field| {
+                    rewrite_keeps_field(schema, field, assigns(updates, field))
+                });
             }
             let encode_schema = rewrite.or(strict_schema);
 
@@ -317,61 +311,5 @@ impl CoreLoop {
             });
         }
         Ok(rows)
-    }
-}
-
-/// Bring the typed post-image in line with its JSON copy after the JSON-only
-/// passes. `baseline` is the JSON each field held before those passes. A
-/// field whose JSON the passes changed, or added, takes the JSON's value; a
-/// field the JSON dropped is dropped. A field the passes left alone keeps
-/// its typed value.
-fn reconcile_post_image(
-    post: &mut nodedb_types::Value,
-    baseline: &serde_json::Value,
-    json: &serde_json::Value,
-) {
-    let (nodedb_types::Value::Object(typed), Some(json)) = (post, json.as_object()) else {
-        return;
-    };
-    typed.retain(|field, _| json.contains_key(field));
-    for (field, value) in json {
-        let unchanged =
-            typed.contains_key(field) && baseline.get(field).is_some_and(|before| before == value);
-        if !unchanged {
-            typed.insert(field.clone(), nodedb_types::Value::from(value.clone()));
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_untouched_typed_field_keeps_its_type_and_a_changed_one_follows_json() {
-        let uuid = nodedb_types::Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into());
-        let mut post = nodedb_types::Value::Object(
-            [
-                ("u".to_string(), uuid.clone()),
-                ("n".to_string(), nodedb_types::Value::Integer(1)),
-                ("gone".to_string(), nodedb_types::Value::Integer(2)),
-            ]
-            .into(),
-        );
-        let baseline = serde_json::json!({
-            "u": "550e8400-e29b-41d4-a716-446655440000",
-            "n": 1,
-            "gone": 2,
-        });
-        let json = serde_json::json!({
-            "u": "550e8400-e29b-41d4-a716-446655440000",
-            "n": 5,
-            "added": true,
-        });
-        reconcile_post_image(&mut post, &baseline, &json);
-        assert_eq!(post.get("u"), Some(&uuid));
-        assert_eq!(post.get("n"), Some(&nodedb_types::Value::Integer(5)));
-        assert_eq!(post.get("added"), Some(&nodedb_types::Value::Bool(true)));
-        assert_eq!(post.get("gone"), None);
     }
 }

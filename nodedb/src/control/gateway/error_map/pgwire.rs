@@ -86,6 +86,9 @@ mod tests {
             Error::UndefinedFunction {
                 name: "no_such_fn".into(),
             },
+            Error::UndefinedOperator {
+                detail: "operator does not exist: integer = boolean".into(),
+            },
             Error::UndefinedObject {
                 kind: "sequence",
                 name: "s".into(),

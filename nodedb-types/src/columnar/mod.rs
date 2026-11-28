@@ -17,7 +17,10 @@ pub mod truncate_wal_record;
 pub mod wal_record;
 
 pub use column_def::{ColumnDef, ColumnModifier};
-pub use column_parse::{ColumnTypeParseError, DECLARED_FLOAT_KEYWORDS, DECLARED_INT_KEYWORDS};
+pub use column_parse::{
+    ColumnTypeParseError, DECLARED_FLOAT_KEYWORDS, DECLARED_INT_KEYWORDS, UNTYPED_DECLARED_TYPE,
+    is_untyped_declared_type,
+};
 pub use column_type::ColumnType;
 pub use decimal_typmod::{
     DecimalOutOfRange, DecimalTypmod, DecimalTypmodError, MAX_DECIMAL_PRECISION,

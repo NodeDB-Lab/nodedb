@@ -149,6 +149,17 @@ fn cell_f64(cell: &rmpv::Value) -> Result<Option<f64>, &'static str> {
             .map(Some)
             .ok_or("the value cell is not representable as f64"),
         rmpv::Value::Nil => Ok(None),
+        // A `DECIMAL` value column reads as its nearest `f64`.
+        rmpv::Value::Ext(ext_type, payload) => {
+            match nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload) {
+                Some(nodedb_types::Value::Decimal(d)) => {
+                    rust_decimal::prelude::ToPrimitive::to_f64(&d)
+                        .map(Some)
+                        .ok_or("the value cell is not representable as f64")
+                }
+                _ => Err("the value cell is not numeric"),
+            }
+        }
         _ => Err("the value cell is not numeric"),
     }
 }

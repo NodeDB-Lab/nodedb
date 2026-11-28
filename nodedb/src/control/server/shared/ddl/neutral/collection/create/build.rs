@@ -250,6 +250,8 @@ pub async fn build_and_persist(
         flags.iter().any(|f| f == "HASH_CHAIN"),
     )?;
 
+    let field_defs = schemaless_generated_fields(&collection_type, &expanded_columns)?;
+
     let mut fields = expanded_columns.clone();
     if fields.is_empty() && !columnar_schema_columns.is_empty() {
         fields = columnar_schema_columns;
@@ -319,7 +321,7 @@ pub async fn build_and_persist(
         modification_hlc: nodedb_types::Hlc::ZERO,
         incarnation: nodedb_types::Hlc::ZERO,
         fields,
-        field_defs: Vec::new(),
+        field_defs,
         event_defs: Vec::new(),
         collection_type,
         timeseries_config: schema_json,
@@ -376,4 +378,38 @@ pub async fn build_and_persist(
         outcome,
         collection: coll,
     })
+}
+
+/// The generated fields of a schemaless collection: one field definition per
+/// `GENERATED ALWAYS AS (expr)` column, computed on every write. A strict
+/// collection keeps its generated columns on its schema, so it has none.
+fn schemaless_generated_fields(
+    collection_type: &nodedb_types::CollectionType,
+    columns: &[(String, String)],
+) -> Result<Vec<crate::control::security::catalog::FieldDefinition>, DdlError> {
+    if !matches!(
+        collection_type,
+        nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
+    ) {
+        return Ok(Vec::new());
+    }
+    let mut defs = Vec::new();
+    for (name, type_str) in columns {
+        let clause = nodedb_sql::ddl_ast::collection_type::parse_generated_clause(type_str)
+            .map_err(|e| err("42601", e.to_string()))?;
+        if let Some(clause) = clause {
+            defs.push(crate::control::security::catalog::FieldDefinition {
+                name: name.clone(),
+                field_type: String::new(),
+                default_expr: String::new(),
+                value_expr: clause.expr_json,
+                assert_expr: String::new(),
+                readonly: false,
+                sequence_name: None,
+                is_generated: true,
+                generated_deps: clause.deps,
+            });
+        }
+    }
+    Ok(defs)
 }

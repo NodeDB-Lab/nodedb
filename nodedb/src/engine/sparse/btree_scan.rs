@@ -19,6 +19,34 @@ use super::btree_versioned::index_visible::{EntryRange, for_each_visible_entry};
 use super::btree_versioned::key::{coll_prefix, coll_prefix_end, tenant_prefix, tenant_prefix_end};
 use super::btree_versioned::visible::{ScanRange, for_each_visible};
 
+/// One value of an indexed field with the current rows filed under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexGroup {
+    /// The index key text. A decimal files under its normalized text, so
+    /// `1.5` and `1.50` are one group.
+    pub value: String,
+    pub count: usize,
+    /// The first row the scan met in the group. A caller renders the group
+    /// from this row's stored value, so a decimal keeps its scale.
+    pub sample: StorageKey,
+}
+
+/// Count `doc_id` into the group of `value`.
+fn add_to_group(
+    groups: &mut std::collections::BTreeMap<String, IndexGroup>,
+    value: &str,
+    doc_id: StorageKey,
+) {
+    groups
+        .entry(value.to_string())
+        .or_insert_with(|| IndexGroup {
+            value: value.to_string(),
+            count: 0,
+            sample: doc_id,
+        })
+        .count += 1;
+}
+
 impl SparseEngine {
     /// Visit the current version of every document of `collection`, in
     /// doc-id order, until `visit` breaks.
@@ -114,20 +142,18 @@ impl SparseEngine {
         tenant_id: u64,
         collection: &str,
         field: &str,
-    ) -> crate::Result<Vec<(String, usize)>> {
+    ) -> crate::Result<Vec<IndexGroup>> {
         // A value holding `:` can sort between the entries of a shorter
         // value, so equal values are not always adjacent: count by value.
-        let mut groups: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut groups = std::collections::BTreeMap::new();
         self.for_each_current_index_entry(
             database_id,
             tenant_id,
             collection,
             field,
-            |value, _| {
-                *groups.entry(value.to_string()).or_default() += 1;
-            },
+            |value, doc_id| add_to_group(&mut groups, value, doc_id),
         )?;
-        let result: Vec<(String, usize)> = groups.into_iter().collect();
+        let result: Vec<IndexGroup> = groups.into_values().collect();
         debug!(collection, field, groups = result.len(), "index group scan");
         Ok(result)
     }
@@ -143,8 +169,8 @@ impl SparseEngine {
         collection: &str,
         field: &str,
         doc_ids: &std::collections::HashSet<StorageKey>,
-    ) -> crate::Result<Vec<(String, usize)>> {
-        let mut groups: std::collections::HashMap<String, usize> = Default::default();
+    ) -> crate::Result<Vec<IndexGroup>> {
+        let mut groups = std::collections::BTreeMap::new();
         self.for_each_current_index_entry(
             database_id,
             tenant_id,
@@ -152,12 +178,12 @@ impl SparseEngine {
             field,
             |value, doc_id| {
                 if doc_ids.contains(&doc_id) {
-                    *groups.entry(value.to_string()).or_default() += 1;
+                    add_to_group(&mut groups, value, doc_id);
                 }
             },
         )?;
-        let mut result: Vec<(String, usize)> = groups.into_iter().collect();
-        result.sort_by_key(|r| std::cmp::Reverse(r.1));
+        let mut result: Vec<IndexGroup> = groups.into_values().collect();
+        result.sort_by_key(|group| std::cmp::Reverse(group.count));
         debug!(
             collection,
             field,
@@ -354,7 +380,12 @@ mod tests {
             })
             .unwrap();
         put("rome", 2, 20);
-        let groups = engine.scan_index_groups(0, 1, "users", "city").unwrap();
+        let groups: Vec<(String, usize)> = engine
+            .scan_index_groups(0, 1, "users", "city")
+            .unwrap()
+            .into_iter()
+            .map(|group| (group.value, group.count))
+            .collect();
         assert_eq!(
             groups,
             vec![("oslo".to_string(), 1), ("rome".to_string(), 2)]

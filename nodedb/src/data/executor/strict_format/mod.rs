@@ -14,7 +14,7 @@ mod reserved;
 
 pub(crate) use coerce::{coerce_value, float_to_i64};
 pub(crate) use declared::{
-    coerce_declared, coerce_declared_body, coerce_declared_doc, coerce_declared_row,
+    coerce_declared, coerce_declared_body, coerce_declared_doc, coerce_declared_row, stores_as,
 };
 pub(crate) use decode::{
     binary_tuple_columns_to_msgpack, binary_tuple_to_json, binary_tuple_to_msgpack,

@@ -95,6 +95,7 @@ impl GatewayErrorMap {
             | Error::UngroupedColumn { .. }
             | Error::AggregateInClause { .. }
             | Error::InvalidColumnReference { .. }
+            | Error::UndefinedOperator { .. }
             | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }
             | Error::ReservedStrictField { .. }

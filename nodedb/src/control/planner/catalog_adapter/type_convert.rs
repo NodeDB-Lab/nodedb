@@ -274,6 +274,11 @@ fn convert_column_type(ct: &nodedb_types::columnar::ColumnType) -> SqlDataType {
 /// A token that names no known type resolves to `SqlDataType::String`, the
 /// widest rendering a catalog column can fall back to.
 fn parse_type_str(s: &str) -> SqlDataType {
+    // `any` is a field with no declared type: an untyped `DEFINE FIELD`, or
+    // a field a schemaless insert named. It carries no plan-time type.
+    if nodedb_types::columnar::is_untyped_declared_type(s) {
+        return SqlDataType::Unknown;
+    }
     match nodedb_types::columnar::ColumnType::from_declared_type(s) {
         Some(declared) => declared_column_type_to_sql(declared),
         None => SqlDataType::String,
@@ -315,6 +320,13 @@ mod tests {
 
     use super::{SqlDataType, convert_collection_type, parse_type_str};
     use crate::control::security::catalog::StoredCollection;
+
+    /// A field with no declared type carries no plan-time type.
+    #[test]
+    fn an_untyped_field_has_no_plan_time_type() {
+        assert_eq!(parse_type_str("any"), SqlDataType::Unknown);
+        assert_eq!(parse_type_str("ANY DEFAULT 1"), SqlDataType::Unknown);
+    }
 
     /// The planner reads a cell as an instant for exactly the declared types
     /// `ColumnType::is_instant` names, which is the same predicate the Data

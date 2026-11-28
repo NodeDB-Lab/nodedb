@@ -222,6 +222,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             detail: text(),
             secondary: None,
         },
+        E::UndefinedOperator { detail: text() },
         E::InvalidFromReference { table: "u".into() },
         E::UnknownStrictField {
             collection: collection(),

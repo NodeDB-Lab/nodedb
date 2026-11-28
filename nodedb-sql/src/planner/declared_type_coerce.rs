@@ -14,7 +14,7 @@
 //! float — so the stored cell always matches what the column declared.
 //!
 //! Two engines have no typed schema — key-value and document-schemaless. The
-//! Data Plane re-types only their declared integer, float, and `DECIMAL(p,s)`
+//! Data Plane re-types only their declared integer, float, and decimal
 //! columns, and stores every other value as handed. Left uncoerced, a column declared
 //! `REAL` / `DOUBLE` holds the string `"1.5"` while `RowDescription` advertises
 //! float4 / float8, and the pgwire encoder — which correctly refuses to encode
@@ -69,7 +69,7 @@
 //! # Relation to the Data Plane rule
 //!
 //! The key-value and document-schemaless write paths re-type every value
-//! stored under a declared integer, float, or `DECIMAL(p,s)` column on the
+//! stored under a declared integer, float, or decimal column on the
 //! Data Plane, through the strict encoder's `coerce_value` and the declared
 //! width. That rule covers computed values, which this pass never sees.
 //!
@@ -225,10 +225,10 @@ fn coerce_for_column(name: &str, column: &ColumnInfo, value: SqlValue) -> Result
 /// Coerce one literal to `declared`, returning it unchanged when the declared
 /// type imposes no representation of its own.
 ///
-/// The one rule for a literal bound for a declared column, on the write side
-/// (`VALUES`, `SET`) and on the read side (`predicate_coerce`, for a literal
-/// compared against the column), so a row is found by the same literal that
-/// stored it.
+/// The one rule for a literal bound for a declared column on the write side
+/// (`VALUES`, `SET`). The read side reads a numeric literal compared with an
+/// instant column through it too (`compare_type`), so a row is found by the
+/// same epoch literal that stored it.
 pub(crate) fn coerce_value(
     column: &str,
     value: SqlValue,

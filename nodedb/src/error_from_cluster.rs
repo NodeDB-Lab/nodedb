@@ -221,6 +221,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::UngroupedColumn { .. }
             | Error::AggregateInClause { .. }
             | Error::InvalidColumnReference { .. }
+            | Error::UndefinedOperator { .. }
             | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }
             | Error::ReservedStrictField { .. }

@@ -100,6 +100,7 @@ pub mod transaction;
 pub mod truncate;
 pub mod truncate_response;
 pub mod truncate_row;
+pub(super) mod typed_post_image;
 pub mod unbound_surrogate;
 pub mod unregister_collection;
 pub mod unregister_materialized_view;

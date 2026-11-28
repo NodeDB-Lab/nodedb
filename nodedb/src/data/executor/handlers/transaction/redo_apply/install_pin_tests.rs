@@ -713,7 +713,8 @@ fn installed_kv(current: &DocConfigWire, pins: &RedoPins, path: Path) -> Value {
 }
 
 /// A replica with a later declared-column type stores the KV value a
-/// replica without it stores. With no pins the later type applies.
+/// replica without it stores. With no pins the record's own columns apply.
+/// This record carries none, so the value is stored as supplied.
 #[test]
 fn a_later_declared_column_type_changes_no_kv_value() {
     let proposer = kv_wire("DECIMAL(5,2)");
@@ -723,7 +724,11 @@ fn a_later_declared_column_type_changes_no_kv_value() {
         let without = installed_kv(&proposer, &pins, path);
         let with = installed_kv(&later, &pins, path);
         assert_eq!(with, without, "{path:?}");
-        assert_eq!(with, Value::String("1.01".into()), "{path:?}");
+        // The pinned DECIMAL(5,2) column fits the text to a typed decimal.
+        assert!(
+            matches!(&with, Value::Decimal(d) if d.to_string() == "1.01"),
+            "{path:?}: {with:?}"
+        );
         let unpinned = installed_kv(&later, &RedoPins::default(), path);
         assert_eq!(unpinned, Value::String("1.005".into()), "{path:?}");
     }

@@ -75,7 +75,8 @@ impl PayloadKey {
             Value::DateTime(dt) | Value::NaiveDateTime(dt) => {
                 Some(PayloadKey::DateTime(format!("{dt:?}")))
             }
-            Value::Decimal(d) => Some(PayloadKey::String(d.to_string())),
+            // One key per value: `1.5` and `1.50` share it.
+            Value::Decimal(d) => Some(PayloadKey::String(d.normalize().to_string())),
             // Complex values that cannot be equality-indexed.
             Value::Array(_)
             | Value::Object(_)

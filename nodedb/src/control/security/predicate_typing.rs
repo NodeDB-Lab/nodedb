@@ -7,21 +7,21 @@
 //! `captured_at > 1583402400000` or `captured_at > '2020-03-05'`. The Data
 //! Plane compares an instant column against a typed instant, and an untyped
 //! integer has no order against one, so a policy left untyped matches
-//! nothing on such a column. This pass resolves every literal compared
-//! against a declared `TIMESTAMP` / `TIMESTAMPTZ` column through
-//! [`nodedb_sql::planner::predicate_coerce::coerce_read_literal`], the same
-//! rule the planner applies to a query's `WHERE` literal, so a policy and a
-//! query on the same column agree on the instant.
+//! nothing on such a column. This pass reads every literal compared against
+//! a declared column through
+//! [`nodedb_sql::planner::compare_type::coerce_column_literal`], the rule
+//! the planner applies to a query's `WHERE` literal, so a policy and a
+//! query on the same column agree.
 //!
 //! A literal the declared type cannot read (`captured_at >= true`) is an
 //! error naming the column and the literal. The caller refuses the policy:
 //! a policy that cannot be enforced as written is never stored.
 
-use nodedb_sql::planner::predicate_coerce::coerce_read_literal;
+use nodedb_sql::planner::compare_type::coerce_column_literal;
 use nodedb_sql::types::{ColumnInfo, SqlValue};
 use nodedb_types::json_msgpack::InstantKind;
 
-use super::predicate::{PredicateValue, RlsPredicate};
+use super::predicate::{CompareOp, PredicateValue, RlsPredicate};
 
 /// Type every literal in `predicate` that a `Compare` node pairs with a
 /// declared column of `columns`.
@@ -35,7 +35,7 @@ pub fn type_predicate_literals(
 ) -> crate::Result<RlsPredicate> {
     Ok(match predicate {
         RlsPredicate::Compare { field, op, value } => {
-            let value = type_compare_literal(&field, value, columns)?;
+            let value = type_compare_literal(&field, op, value, columns)?;
             RlsPredicate::Compare { field, op, value }
         }
         RlsPredicate::And(children) => RlsPredicate::And(type_children(children, columns)?),
@@ -61,15 +61,33 @@ fn type_children(
         .collect()
 }
 
+/// The SQL operator a policy comparison runs as. `None` for a pattern or
+/// NULL test, which compares no literal against the column's type.
+fn compare_symbol(op: CompareOp) -> Option<&'static str> {
+    match op {
+        CompareOp::Eq | CompareOp::In | CompareOp::NotIn => Some("="),
+        CompareOp::Ne => Some("<>"),
+        CompareOp::Gt => Some(">"),
+        CompareOp::Gte => Some(">="),
+        CompareOp::Lt => Some("<"),
+        CompareOp::Lte => Some("<="),
+        CompareOp::Like | CompareOp::ILike | CompareOp::IsNull | CompareOp::IsNotNull => None,
+    }
+}
+
 /// Type the right-hand side of `field <op> value` when it is a literal and
 /// `field` names a declared column.
 fn type_compare_literal(
     field: &str,
+    op: CompareOp,
     value: PredicateValue,
     columns: &[ColumnInfo],
 ) -> crate::Result<PredicateValue> {
     let PredicateValue::Literal(literal) = value else {
         return Ok(value);
+    };
+    let Some(symbol) = compare_symbol(op) else {
+        return Ok(PredicateValue::Literal(literal));
     };
     let Some(column) = columns
         .iter()
@@ -80,10 +98,11 @@ fn type_compare_literal(
     let Some(sql_literal) = json_to_sql_literal(&literal) else {
         return Ok(PredicateValue::Literal(literal));
     };
-    let coerced =
-        coerce_read_literal(column, sql_literal).map_err(|error| crate::Error::BadRequest {
-            detail: format!("RLS predicate: {error}"),
-        })?;
+    let coerced = coerce_column_literal(column, symbol, sql_literal).map_err(|error| {
+        crate::Error::BadRequest {
+            detail: format!("RLS predicate on column '{}': {error}", column.name),
+        }
+    })?;
     Ok(sql_literal_to_predicate_value(coerced, literal))
 }
 

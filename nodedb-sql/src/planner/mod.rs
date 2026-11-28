@@ -19,6 +19,7 @@ pub mod catalog_plan_shapes;
 pub mod catalog_plan_validate;
 pub mod collection_predicate;
 pub mod column_qualifiers;
+pub mod compare_type;
 pub mod computed_tail;
 pub mod const_fold;
 pub mod cp_projection;

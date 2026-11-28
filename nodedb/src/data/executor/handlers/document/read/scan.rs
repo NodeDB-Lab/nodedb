@@ -277,11 +277,10 @@ impl CoreLoop {
                         Err(e) => return self.response_error(task, e),
                     };
                     let deduped = if distinct {
-                        let mut seen = std::collections::HashSet::new();
-                        projected_rows
-                            .into_iter()
-                            .filter(|(_, value)| seen.insert(value.clone()))
-                            .collect::<Vec<_>>()
+                        match distinct_rows(projected_rows) {
+                            Ok(rows) => rows,
+                            Err(e) => return self.response_error(task, e),
+                        }
                     } else {
                         projected_rows
                     };
@@ -307,26 +306,23 @@ impl CoreLoop {
                         Err(e) => return self.response_error(task, e),
                     };
                     let deduped = if distinct {
-                        let mut seen = std::collections::HashSet::new();
-                        projected_rows
-                            .into_iter()
-                            .filter(|(_, value)| seen.insert(value.clone()))
-                            .collect()
+                        match distinct_rows(projected_rows) {
+                            Ok(rows) => rows,
+                            Err(e) => return self.response_error(task, e),
+                        }
                     } else {
                         projected_rows
                     };
                     let result: Vec<_> = deduped.into_iter().skip(offset).take(limit).collect();
                     self.send_document_rows_raw(task, &result, stream_chunk_size)
                 } else {
-                    // No projection — `SELECT DISTINCT *` semantics dedupe
-                    // on the entire raw value, which is what the
-                    // pre-existing path does.
+                    // No projection: `SELECT DISTINCT *` dedupes on the whole
+                    // row.
                     let deduped = if distinct {
-                        let mut seen = std::collections::HashSet::new();
-                        sorted
-                            .into_iter()
-                            .filter(|(_, value)| seen.insert(value.clone()))
-                            .collect()
+                        match distinct_rows(sorted) {
+                            Ok(rows) => rows,
+                            Err(e) => return self.response_error(task, e),
+                        }
                     } else {
                         sorted
                     };
@@ -337,4 +333,18 @@ impl CoreLoop {
             Err(e) => self.response_error(task, e),
         }
     }
+}
+
+/// The rows of `rows` whose canonical identity no earlier row has, in
+/// order. Identity compares values, not bytes: `5`, `5.0` and a decimal
+/// `5.00` are one value, and column order does not count.
+fn distinct_rows(rows: Vec<(String, Vec<u8>)>) -> crate::Result<Vec<(String, Vec<u8>)>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(rows.len());
+    for (key, row) in rows {
+        if seen.insert(crate::util::value_identity::named_row_identity(&row)?) {
+            kept.push((key, row));
+        }
+    }
+    Ok(kept)
 }

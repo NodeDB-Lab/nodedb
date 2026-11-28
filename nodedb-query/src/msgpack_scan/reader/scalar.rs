@@ -31,6 +31,11 @@ pub fn read_f64(buf: &[u8], offset: usize) -> Option<f64> {
         INT16 => Some(read_u16_be(buf, offset + 1)? as i16 as f64),
         INT32 => Some(read_u32_be(buf, offset + 1)? as i32 as f64),
         INT64 => Some(read_u64_be(buf, offset + 1)? as i64 as f64),
+        // The decimal ext reads as its nearest `f64`.
+        FIXEXT16 => match super::value::read_value(buf, offset)? {
+            nodedb_types::Value::Decimal(d) => rust_decimal::prelude::ToPrimitive::to_f64(&d),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -69,6 +74,12 @@ pub(crate) fn read_numeric(buf: &[u8], offset: usize) -> Option<crate::numeric_c
         Some(i) => Some(Numeric::Int(i)),
         None => match get(buf, offset)? {
             FLOAT32 | FLOAT64 => read_f64(buf, offset).map(Numeric::Float),
+            // The decimal ext reads as its exact decimal, scale kept, so a
+            // SUM of `2.00` stays `2.00`.
+            FIXEXT16 => match super::value::read_value(buf, offset)? {
+                nodedb_types::Value::Decimal(d) => Some(Numeric::Decimal(d)),
+                _ => None,
+            },
             _ => None,
         },
     }

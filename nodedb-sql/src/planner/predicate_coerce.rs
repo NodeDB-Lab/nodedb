@@ -1,188 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Coerce the literals a predicate compares against a declared `TIMESTAMP` /
-//! `TIMESTAMPTZ` column into typed instants, once, at plan time.
+//! Type the comparisons of a predicate against the declared columns of its
+//! relations, once, at plan time.
 //!
-//! # Why this exists
+//! Every comparison runs on the class [`super::compare_type`] resolves for
+//! its pair:
 //!
-//! A time literal in a `WHERE`, `ON`, or `WHEN` clause reaches the planner as
-//! whatever the user typed: `at > 1583402400000`, `at > '2020-03-05
-//! 10:00:00'`, `at > TIMESTAMP '...'`. The write side already resolves the
-//! same three spellings to one typed instant through
-//! [`super::declared_type_coerce::coerce_value`], so every engine stores an
-//! instant. Left as typed, a numeric read literal is an `Integer` the Data
-//! Plane compares against an instant: the pair has no defined equality or
-//! order, so `=` never matches and `>=` either matches nothing or, on a path
-//! that guessed a unit, matches by accident.
+//! - A literal compared against a declared column reads as the column's
+//!   type. `at > 1583402400000` and `at > '2020-03-05 10:00:00'` both become
+//!   a typed instant, and `n = '5'` becomes the integer 5. The Data Plane
+//!   then only compares values of one type.
+//! - A literal the column's type cannot read fails the statement, as in
+//!   PostgreSQL: `n = 'x'` is `22P02` and `at = 'x'` is `22007`.
+//! - Two typed operands of different families fail as `42883`, such as
+//!   `at = true` or `name > 5`.
+//! - A column the scope does not declare, a schemaless field among them,
+//!   defers to the runtime comparison.
 //!
-//! Resolving the literal here, against the declared column type the scope
-//! already carries, means the Data Plane only ever compares instants with
-//! instants. It also puts the type error where PostgreSQL puts it: `WHERE at
-//! = true` fails the statement naming the column, instead of scanning every
-//! row to match none.
+//! The primary-key column keeps its literal as written, mirroring the write
+//! side: the engines derive a row's identity from the literal's own text.
 //!
-//! # Scope
-//!
-//! Only `TIMESTAMP` / `TIMESTAMPTZ` columns are coerced. Every other declared
-//! type is left as written: the Data Plane's coerced comparison already
-//! reads `"5"` against `5` and `1.5` against `1`, so no read literal for
-//! those types is lost the way a bare integer against an instant is.
-//!
-//! The primary-key column is exempt, mirroring the write side: the engines
-//! derive a row's identity from the literal's own rendering on both the
-//! write and the read side, and re-typing one side would make the row
-//! unfindable by the other.
-//!
-//! A column the scope does not declare (a schemaless field, a computed
-//! alias, an aggregate output) is left untouched: there is no declared type
-//! to coerce to.
+//! [`crate::resolver::expr::convert_expr`] types every comparison it
+//! converts. This pass re-runs the typing over a predicate a caller
+//! assembles from converted parts, such as a join's combined `ON`. Typing is
+//! idempotent, so a predicate typed twice is unchanged.
 
 use crate::error::Result;
+use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
-use crate::types::{BinaryOp, ColumnInfo, SqlDataType, SqlExpr, SqlValue, UnaryOp};
+use crate::types::SqlExpr;
 
-use super::declared_type_coerce::coerce_value;
+use super::compare_type::type_comparisons;
 
-/// Coerce one literal compared against `column` by the read-side rule.
-///
-/// The one rule for a literal a predicate compares against a declared
-/// column: an instant column (`TIMESTAMP` / `TIMESTAMPTZ`) types the literal
-/// through [`coerce_value`], the primary-key column and every other declared
-/// type keep the literal as written. `WHERE` clauses reach it through
-/// [`coerce_predicate_literals`]; row-level-security policy compilation calls
-/// it directly, so a policy literal and a query literal on the same column
-/// resolve to the same typed instant.
-///
-/// Errors name the column and the literal when the literal carries no
-/// instant.
-pub fn coerce_read_literal(column: &ColumnInfo, value: SqlValue) -> Result<SqlValue> {
-    if column.is_primary_key || !is_instant(&column.data_type) {
-        return Ok(value);
-    }
-    coerce_value(&column.name, value, &column.data_type)
-}
-
-/// Coerce, in place, every literal `expr` compares against a declared
-/// instant column.
-///
-/// Walks `AND` / `OR` / `NOT` down to each predicate and handles the shapes
-/// that pair one column with literals: `column <op> literal` (either
-/// orientation), `column BETWEEN literal AND literal`, and `column IN
-/// (literal, …)`. A literal of a kind that carries no instant (a boolean,
-/// bytes, an array) is a typed error naming the column.
+/// Type, in place, every comparison `expr` holds against the declared
+/// columns of `scope`.
 pub(crate) fn coerce_predicate_literals(expr: &mut SqlExpr, scope: &TableScope) -> Result<()> {
-    match expr {
-        SqlExpr::BinaryOp { left, op, right } => match op {
-            BinaryOp::And | BinaryOp::Or => {
-                coerce_predicate_literals(left, scope)?;
-                coerce_predicate_literals(right, scope)
-            }
-            BinaryOp::Eq
-            | BinaryOp::Ne
-            | BinaryOp::Gt
-            | BinaryOp::Ge
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::IsDistinctFrom
-            | BinaryOp::IsNotDistinctFrom => match (left.as_mut(), right.as_mut()) {
-                (SqlExpr::Column { table, name }, SqlExpr::Literal(value))
-                | (SqlExpr::Literal(value), SqlExpr::Column { table, name }) => {
-                    coerce_literal(scope, table.as_deref(), name, value)
-                }
-                // Column-vs-column, computed operands, subqueries: no literal
-                // to coerce.
-                _ => Ok(()),
-            },
-            BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod
-            | BinaryOp::Concat => Ok(()),
-        },
-        SqlExpr::UnaryOp {
-            op: UnaryOp::Not,
-            expr,
-        } => coerce_predicate_literals(expr, scope),
-        SqlExpr::Between {
-            expr, low, high, ..
-        } => {
-            let SqlExpr::Column { table, name } = expr.as_ref() else {
-                return Ok(());
-            };
-            for bound in [low.as_mut(), high.as_mut()] {
-                if let SqlExpr::Literal(value) = bound {
-                    coerce_literal(scope, table.as_deref(), name, value)?;
-                }
-            }
-            Ok(())
-        }
-        SqlExpr::InList { expr, list, .. } => {
-            let SqlExpr::Column { table, name } = expr.as_ref() else {
-                return Ok(());
-            };
-            for element in list.iter_mut() {
-                if let SqlExpr::Literal(value) = element {
-                    coerce_literal(scope, table.as_deref(), name, value)?;
-                }
-            }
-            Ok(())
-        }
-        SqlExpr::UnaryOp {
-            op: UnaryOp::Neg, ..
-        }
-        | SqlExpr::Column { .. }
-        | SqlExpr::Literal(_)
-        | SqlExpr::Function { .. }
-        | SqlExpr::Case { .. }
-        | SqlExpr::Cast { .. }
-        | SqlExpr::Subquery(_)
-        | SqlExpr::Wildcard
-        | SqlExpr::IsNull { .. }
-        | SqlExpr::Like { .. }
-        | SqlExpr::ArrayLiteral(_) => Ok(()),
-    }
-}
-
-/// Coerce one literal compared against the column `table.name` names, when
-/// the scope declares that column as an instant.
-fn coerce_literal(
-    scope: &TableScope,
-    table: Option<&str>,
-    name: &str,
-    value: &mut SqlValue,
-) -> Result<()> {
-    let Some(column) = scope.declared_column(table, name) else {
-        return Ok(());
-    };
-    let taken = std::mem::replace(value, SqlValue::Null);
-    *value = coerce_read_literal(column, taken)?;
-    Ok(())
-}
-
-/// Whether a declared type stores a typed instant.
-fn is_instant(declared: &SqlDataType) -> bool {
-    match declared {
-        SqlDataType::Timestamp | SqlDataType::Timestamptz => true,
-        SqlDataType::Int64
-        | SqlDataType::Float64
-        | SqlDataType::String
-        | SqlDataType::Bool
-        | SqlDataType::Bytes
-        | SqlDataType::Decimal(_)
-        | SqlDataType::Uuid
-        | SqlDataType::Vector(_)
-        | SqlDataType::Geometry
-        | SqlDataType::Json
-        | SqlDataType::Unknown => false,
-    }
+    type_comparisons(expr, &ColumnScope::Relations(scope))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::resolver::columns::ResolvedTable;
-    use crate::types::{CollectionInfo, ColumnInfo, EngineType};
+    use crate::types::{
+        BinaryOp, CollectionInfo, ColumnInfo, EngineType, SqlDataType, SqlValue, UnaryOp,
+    };
     use nodedb_types::datetime::NdbDateTime;
 
     /// `2020-03-05T10:00:00Z` as epoch milliseconds.
@@ -433,20 +295,21 @@ mod tests {
         assert_eq!(literal_of(null_lit), &SqlValue::Null);
     }
 
+    /// A boolean against an instant column is `42883`, naming both types.
     #[test]
-    fn a_boolean_literal_is_a_typed_error_naming_the_column() {
+    fn a_boolean_literal_is_an_undefined_operator() {
         let mut expr = cmp(col(None, "at"), BinaryOp::Eq, lit(SqlValue::Bool(true)));
         let err = coerce_predicate_literals(&mut expr, &scope())
             .expect_err("a boolean carries no instant");
-        let detail = err.to_string();
-        assert!(
-            detail.contains("at") && detail.contains("a boolean"),
-            "error must name the column and the kind: {detail}"
+        assert_eq!(
+            err.to_string(),
+            "operator does not exist: timestamp without time zone = boolean"
         );
     }
 
+    /// Text that spells no instant is `22007`, naming the text.
     #[test]
-    fn unparseable_text_is_a_typed_error_naming_the_column_and_literal() {
+    fn unparseable_text_is_an_invalid_datetime_naming_the_literal() {
         let mut expr = SqlExpr::InList {
             expr: Box::new(col(None, "at")),
             list: vec![lit(SqlValue::String("not a date".into()))],
@@ -454,10 +317,29 @@ mod tests {
         };
         let err = coerce_predicate_literals(&mut expr, &scope())
             .expect_err("text that spells no instant is refused");
-        let detail = err.to_string();
         assert!(
-            detail.contains("at") && detail.contains("not a date"),
-            "error must name the column and the literal: {detail}"
+            matches!(&err, crate::error::SqlError::InvalidDatetimeFormat { text, .. }
+                if text == "not a date"),
+            "{err:?}"
         );
+    }
+
+    /// Typing a typed predicate again changes nothing.
+    #[test]
+    fn typing_is_idempotent() {
+        let once = coerced(cmp(
+            col(None, "n"),
+            BinaryOp::Eq,
+            lit(SqlValue::String("5".into())),
+        ));
+        let SqlExpr::BinaryOp { right, .. } = &once else {
+            panic!("shape preserved");
+        };
+        assert_eq!(literal_of(right), &SqlValue::Int(5));
+        let twice = coerced(once.clone());
+        let SqlExpr::BinaryOp { right, .. } = &twice else {
+            panic!("shape preserved");
+        };
+        assert_eq!(literal_of(right), &SqlValue::Int(5));
     }
 }

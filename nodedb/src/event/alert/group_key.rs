@@ -18,7 +18,8 @@ pub enum AlertGroupCell {
     /// `f64` bits, the identity the Data Plane groups a float cell by.
     Float(u64),
     Text(String),
-    /// A typed MessagePack extension cell (an instant), by its encoding.
+    /// A typed MessagePack extension cell (an instant, or a decimal by its
+    /// normalized value), by its encoding.
     Ext {
         bytes: Vec<u8>,
         rendered: String,
@@ -79,6 +80,20 @@ impl AlertGroupCell {
                     nodedb_types::value_from_msgpack(&bytes).map_err(|e| crate::Error::Codec {
                         detail: format!("alert group column '{column}': {e}"),
                     })?;
+                // A decimal group is its value, whatever scale a window's
+                // first row carried: `1.5` and `1.50` are one group.
+                if let nodedb_types::Value::Decimal(d) = &decoded {
+                    let normalized = d.normalize();
+                    let bytes =
+                        nodedb_types::value_to_msgpack(&nodedb_types::Value::Decimal(normalized))
+                            .map_err(|e| crate::Error::Codec {
+                            detail: format!("alert group column '{column}': {e}"),
+                        })?;
+                    return Ok(Self::Ext {
+                        rendered: normalized.to_string(),
+                        bytes,
+                    });
+                }
                 Self::Ext {
                     rendered: decoded.to_string(),
                     bytes,

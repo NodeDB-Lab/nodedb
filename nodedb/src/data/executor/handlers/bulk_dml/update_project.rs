@@ -16,6 +16,9 @@ use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use crate::data::executor::doc_format;
 use crate::data::executor::handlers::identity_guard::IdentitySnapshot;
 use crate::data::executor::handlers::transaction::redo_apply::{assigns, rewrite_keeps_field};
+use crate::data::executor::handlers::typed_post_image::{
+    assign_typed, finish_post_image, retain_fields,
+};
 use crate::engine::document::store::StorageKey;
 use crate::types::{DatabaseId, TenantId};
 
@@ -172,29 +175,41 @@ impl CoreLoop {
         // DELETE's write-gate judges. A row the statement matched but cannot
         // decode fails the statement rather than under-reporting the
         // affected count.
-        let mut doc = match strict_schema {
-            Some(schema) => {
+        //
+        // The typed row is the post-image's base, so a field the statement
+        // does not touch keeps its stored type. Its JSON copy drives
+        // typeguards, generated columns and the index diff.
+        let undecodable = || {
+            crate::diag::strict_row_undecodable(collection, doc_id, "bulk_update_project");
+            let identity = key.to_identity();
+            crate::data::executor::strict_format::undecodable_strict_row(
+                collection,
+                identity.as_str(),
+            )
+        };
+        let (mut post, mut doc) = match strict_schema {
+            Some(schema) => (
+                crate::data::executor::strict_format::binary_tuple_to_row_value(
+                    &current_bytes,
+                    schema,
+                )
+                .ok_or_else(undecodable)?,
                 crate::data::executor::strict_format::binary_tuple_to_json(&current_bytes, schema)
-                    .ok_or_else(|| {
-                    crate::diag::strict_row_undecodable(collection, doc_id, "bulk_update_project");
-                    let identity = key.to_identity();
-                    crate::data::executor::strict_format::undecodable_strict_row(
-                        collection,
-                        identity.as_str(),
-                    )
-                })?
-            }
+                    .ok_or_else(undecodable)?,
+            ),
             None => {
                 // `key` is the storage key from the apply set. The
                 // decoded document's identity column holds the row's
                 // client-visible identity, not the storage key.
                 let identity = key.to_identity();
-                crate::data::executor::handlers::returning_doc::from_stored_json(
+                let typed = crate::data::executor::handlers::returning_doc::from_stored(
                     &current_bytes,
                     &identity,
                     None,
                     &self.identity_column(database_id, tid, collection),
-                )?
+                )?;
+                let json = serde_json::Value::from(typed.clone());
+                (typed, json)
             }
         };
 
@@ -202,29 +217,29 @@ impl CoreLoop {
             IdentitySnapshot::capture(strict_schema, declared_primary_key, updates, &doc);
         // Feeds the secondary-index SET diff for values the UPDATE drops.
         let old_doc = doc.clone();
-        // All assignments see this pre-update snapshot — they don't
+        // All assignments see this typed pre-update snapshot — they don't
         // observe each other, matching PostgreSQL semantics.
-        let eval_doc: nodedb_types::Value = doc.clone().into();
-        if let Some(obj) = doc.as_object_mut() {
-            for (field, update_val) in updates {
-                let val: serde_json::Value =
-                    match update_val {
-                        UpdateValue::Literal(bytes) => nodedb_types::json_from_msgpack(bytes)
-                            .map_err(|e| crate::Error::Serialization {
-                                format: "msgpack".into(),
-                                detail: format!(
-                                    "literal assigned to \"{field}\" for document \"{doc_id}\" \
+        let eval_doc = post.clone();
+        // The JSON each field holds before the JSON-only passes below, so the
+        // reconcile step can tell which fields those passes changed.
+        let mut baseline = doc.clone();
+        for (field, update_val) in updates {
+            // A literal decodes to its typed value, which keeps a UUID, an
+            // instant, a decimal and bytes typed.
+            let val: nodedb_types::Value =
+                match update_val {
+                    UpdateValue::Literal(bytes) => nodedb_types::value_from_msgpack(bytes)
+                        .map_err(|e| crate::Error::Serialization {
+                            format: "msgpack".into(),
+                            detail: format!(
+                                "literal assigned to \"{field}\" for document \"{doc_id}\" \
                                  of collection \"{collection}\" does not decode: {e}"
-                                ),
-                            })?,
-                        // Division or modulo by zero fails the statement.
-                        UpdateValue::Expr(expr) => {
-                            let result: nodedb_types::Value = expr.eval(&eval_doc, crs)?;
-                            result.into()
-                        }
-                    };
-                obj.insert(field.clone(), val);
-            }
+                            ),
+                        })?,
+                    // Division or modulo by zero fails the statement.
+                    UpdateValue::Expr(expr) => expr.eval(&eval_doc, crs)?,
+                };
+            assign_typed(&mut post, &mut doc, &mut baseline, field, val);
         }
 
         // Only schemaless needs this check, and only here does a computed
@@ -283,10 +298,11 @@ impl CoreLoop {
 
         // A declared numeric column holds the value its type stores, whether
         // the assignment was a literal or computed.
-        crate::data::executor::strict_format::coerce_declared_doc(
-            &mut doc,
-            install.map_or(&[][..], |config| config.declared_columns.as_slice()),
-        )?;
+        let declared = install.map_or(&[][..], |config| config.declared_columns.as_slice());
+        crate::data::executor::strict_format::coerce_declared_doc(&mut doc, declared)?;
+        // Every field the JSON passes changed takes its new value. Every
+        // other field keeps its typed value.
+        finish_post_image(&mut post, &baseline, &doc, declared)?;
         // A strict row encodes under the install config's schema. A pin
         // older than the stored row's layout refuses the statement. The row
         // decoded under the current schema, so a column it added after the
@@ -295,8 +311,10 @@ impl CoreLoop {
             Some(_) => self.write_rewrite_schema(&config_key, &current_bytes)?,
             None => None,
         };
-        if let (Some(schema), Some(fields)) = (rewrite, doc.as_object_mut()) {
-            fields.retain(|field, _| rewrite_keeps_field(schema, field, assigns(updates, field)));
+        if let Some(schema) = rewrite {
+            retain_fields(&mut post, &mut doc, |field| {
+                rewrite_keeps_field(schema, field, assigns(updates, field))
+            });
         }
         let encode_schema = rewrite.or(strict_schema);
 
@@ -320,9 +338,8 @@ impl CoreLoop {
         // valid interval, as the point update encodes it.
         let updated_bytes = match (encode_schema, bitemporal_sys_from) {
             (Some(schema), Some(sys_from)) if schema.bitemporal => {
-                let ndb_val: nodedb_types::Value = doc.clone().into();
                 crate::data::executor::strict_format::value_to_binary_tuple_bitemporal(
-                    &ndb_val,
+                    &post,
                     schema,
                     sys_from,
                     valid.from_ms,
@@ -330,13 +347,10 @@ impl CoreLoop {
                     collection,
                 )?
             }
-            (Some(schema), _) => {
-                let ndb_val: nodedb_types::Value = doc.clone().into();
-                crate::data::executor::strict_format::value_to_binary_tuple(
-                    &ndb_val, schema, collection,
-                )?
-            }
-            (None, _) => doc_format::encode_to_msgpack(&doc),
+            (Some(schema), _) => crate::data::executor::strict_format::value_to_binary_tuple(
+                &post, schema, collection,
+            )?,
+            (None, _) => doc_format::encode_typed_resolved_body(&post)?,
         };
 
         Ok(ProjectedUpdateRow {

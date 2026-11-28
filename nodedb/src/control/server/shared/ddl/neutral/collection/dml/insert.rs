@@ -214,28 +214,26 @@ fn insert_status(rows_affected: u64) -> DdlResult {
     }
 }
 
-/// The `(field, sql_type)` pairs the written rows contribute to the
-/// collection's inferred projection, one pair per field, from the first row
-/// that names it. `id` is the document key, never a projected column. An
-/// integer infers `BIGINT`: the value is an `i64`, and `INT` declares the
-/// 32-bit width that range-checks every later write. A fractional literal is
-/// an exact decimal and infers a plain `DECIMAL`, which keeps every digit.
+/// The `(field, "any")` pairs the written rows contribute to the
+/// collection's inferred projection, one pair per field name. `id` is the
+/// document key, never a projected column.
+///
+/// A schemaless field has no declared type. Each row holds its own value
+/// kind, so the first row's kind types nothing: an inferred field is `any`,
+/// the type an untyped `DEFINE FIELD` records. The planner reads `any` as no
+/// plan-time type, and the Data Plane re-types no `any` field.
 fn inferred_field_types(rows: &[HashMap<String, nodedb_types::Value>]) -> Vec<(String, String)> {
     let mut seen = std::collections::HashSet::new();
     let mut inferred = Vec::new();
     for fields in rows {
-        for (name, value) in fields {
+        for name in fields.keys() {
             if name.as_str() == "id" || !seen.insert(name.clone()) {
                 continue;
             }
-            let sql_type = match value {
-                nodedb_types::Value::Float(_) => "FLOAT",
-                nodedb_types::Value::Decimal(_) => "DECIMAL",
-                nodedb_types::Value::Integer(_) => "BIGINT",
-                nodedb_types::Value::Bool(_) => "BOOL",
-                _ => "TEXT",
-            };
-            inferred.push((name.clone(), sql_type.to_string()));
+            inferred.push((
+                name.clone(),
+                nodedb_types::columnar::UNTYPED_DECLARED_TYPE.to_string(),
+            ));
         }
     }
     inferred
@@ -286,8 +284,8 @@ mod tests {
         assert_eq!(
             inferred,
             vec![
-                ("n".to_string(), "BIGINT".to_string()),
-                ("tag".to_string(), "TEXT".to_string()),
+                ("n".to_string(), "any".to_string()),
+                ("tag".to_string(), "any".to_string()),
             ]
         );
     }

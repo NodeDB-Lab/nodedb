@@ -22,8 +22,13 @@ const MAX_CONVERT_DEPTH: usize = 128;
 /// An integer operation whose PostgreSQL result type is `smallint` or
 /// `integer` converts to a cast of itself to that type, so its result is
 /// checked at that width.
+///
+/// Every comparison in the result is typed against `scope`, as PostgreSQL
+/// types it: see [`crate::planner::compare_type::type_comparisons`].
 pub fn convert_expr(expr: &Expr, scope: &ColumnScope<'_>) -> Result<SqlExpr> {
-    convert_expr_depth(expr, &mut 0, scope)
+    let mut converted = convert_expr_depth(expr, &mut 0, scope)?;
+    crate::planner::compare_type::type_comparisons(&mut converted, scope)?;
+    Ok(converted)
 }
 
 /// Internal recursive helper that carries a depth counter to enforce

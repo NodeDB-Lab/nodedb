@@ -30,6 +30,7 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::doc_format;
 use crate::data::executor::enforcement::typeguard::GuardScope;
 use crate::data::executor::handlers::transaction::redo_apply::fit_stored_rewrite;
+use crate::data::executor::handlers::typed_post_image::finish_post_image;
 use crate::data::executor::handlers::upsert::{apply_on_conflict_updates, merge_values};
 use crate::data::executor::handlers::write_body;
 use crate::data::executor::strict_format;
@@ -190,9 +191,11 @@ impl CoreLoop {
 
         // Apply typeguards and generated columns to the merged row, as the
         // durable merge does, judging the assigned and injected fields.
+        // A field the rewrite leaves alone keeps its typed value.
         let mut merged = match self.install_doc_config(&config_key)? {
             Some(config) if write_body::rewrites_body(config) => {
-                let mut doc = serde_json::Value::from(merged);
+                let baseline = serde_json::Value::from(merged.clone());
+                let mut doc = baseline.clone();
                 write_body::materialize_write_body(
                     config,
                     &mut doc,
@@ -200,7 +203,9 @@ impl CoreLoop {
                     &crs,
                 )
                 .map_err(crate::Error::DataPlane)?;
-                nodedb_types::Value::from(doc)
+                let mut typed = merged;
+                finish_post_image(&mut typed, &baseline, &doc, &[])?;
+                typed
             }
             _ => merged,
         };
@@ -237,12 +242,9 @@ impl CoreLoop {
                 strict_format::value_to_binary_tuple(&merged, schema, ctx.collection)
             }
         } else {
-            let body = nodedb_types::value_to_msgpack(&merged).map_err(|e| {
-                crate::Error::Serialization {
-                    format: "msgpack".into(),
-                    detail: format!("staged upsert merge: {e}"),
-                }
-            })?;
+            // The plain map when it keeps every field's type, else the native
+            // object.
+            let body = doc_format::encode_typed_resolved_body(&merged)?;
             // A declared numeric column holds the value its type stores, as
             // on the durable path.
             strict_format::coerce_declared_body(body, self.declared_columns(&config_key)?)

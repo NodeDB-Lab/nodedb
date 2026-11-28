@@ -29,9 +29,9 @@ use crate::util::rmpv_value::{rmpv_to_value, value_to_rmpv};
 /// Rows are compared on the keys in significance order. A field absent from a
 /// row compares as NULL, and NULL sorts last ascending — PostgreSQL's default.
 ///
-/// `decimal_keys` flags the keys that read a DECIMAL column. A row carries a
-/// decimal as its text, so a flagged key orders by the decimal's value, as the
-/// document sort orders a `DECIMAL` key.
+/// `decimal_keys` flags the keys that read a DECIMAL column. A flagged key
+/// orders by the decimal's value, whether the cell is the decimal ext or
+/// decimal text, as the document sort orders a `DECIMAL` key.
 pub(in crate::data::executor) fn sort_rows_with(
     rows: &mut [rmpv::Value],
     sort_keys: &[SortKeySpec],
@@ -180,6 +180,12 @@ fn as_number(value: &rmpv::Value) -> Option<nodedb_types::Value> {
         },
         rmpv::Value::F32(f) => Some(nodedb_types::Value::Float(f64::from(*f))),
         rmpv::Value::F64(f) => Some(nodedb_types::Value::Float(*f)),
+        rmpv::Value::Ext(ext_type, payload) => {
+            match nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload)? {
+                decimal @ nodedb_types::Value::Decimal(_) => Some(decimal),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

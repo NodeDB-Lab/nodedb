@@ -129,6 +129,7 @@ fn classified_sqlstates() -> Vec<(usize, &'static str)> {
         (125, sqlstate::GROUPING_ERROR),
         (134, sqlstate::GROUPING_ERROR),
         (131, sqlstate::INVALID_COLUMN_REFERENCE),
+        (135, sqlstate::UNDEFINED_FUNCTION),
         (133, sqlstate::UNDEFINED_TABLE),
         (84, sqlstate::INVALID_ARGUMENT_FOR_LOGARITHM),
         (1, sqlstate::INVALID_ARGUMENT_FOR_POWER_FUNCTION),

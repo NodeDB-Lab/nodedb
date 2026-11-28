@@ -19,6 +19,7 @@ use crate::data::executor::enforcement::typeguard::GuardScope;
 use crate::data::executor::handlers::identity_guard::IdentitySnapshot;
 use crate::data::executor::handlers::merge_helpers::check_declared_pk_not_null;
 use crate::data::executor::handlers::transaction::redo_apply::{assigns, rewrite_keeps_field};
+use crate::data::executor::handlers::typed_post_image::{assign_typed, finish_post_image};
 use crate::data::executor::handlers::write_body;
 use crate::data::executor::{doc_format, strict_format};
 use crate::types::TenantId;
@@ -99,12 +100,10 @@ impl CoreLoop {
         let value: Vec<u8> = if let Some(config) = install
             && write_body::rewrites_body(config)
         {
-            // A native body keeps every field's type through the rewrite, as
-            // `freeze_document_body` keeps it on the durable path. A JSON
-            // round trip would turn a Decimal, a UUID or an instant into text.
-            if crate::data::executor::response_codec::is_native_row(value)
-                && let Ok(mut doc) = doc_format::decode_document_value(value)
-            {
+            // Every body rewrites typed, as `freeze_document_body` rewrites it
+            // on the durable path. A JSON round trip turns a decimal, a UUID
+            // or an instant into text.
+            if let Ok(mut doc) = doc_format::decode_document_value(value) {
                 crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
                     config,
                     &mut doc,
@@ -112,14 +111,14 @@ impl CoreLoop {
                     &crs,
                 )
                 .map_err(crate::Error::DataPlane)?;
-                zerompk::to_msgpack_vec(&doc).map_err(|e| crate::Error::Serialization {
-                    format: "msgpack".into(),
-                    detail: format!("staged native body: {e}"),
-                })?
-            } else if let Ok(mut doc) = doc_format::decode_document(value) {
-                write_body::materialize_write_body(config, &mut doc, GuardScope::Document, &crs)
-                    .map_err(crate::Error::DataPlane)?;
-                doc_format::encode_to_msgpack(&doc)
+                if crate::data::executor::response_codec::is_native_row(value) {
+                    zerompk::to_msgpack_vec(&doc).map_err(|e| crate::Error::Serialization {
+                        format: "msgpack".into(),
+                        detail: format!("staged native body: {e}"),
+                    })?
+                } else {
+                    doc_format::encode_typed_resolved_body(&doc)?
+                }
             } else {
                 value.to_vec()
             }
@@ -229,20 +228,31 @@ impl CoreLoop {
             }
         });
 
-        let mut doc =
-            match strict_schema.as_ref() {
-                Some(schema) => strict_format::binary_tuple_to_json(current_bytes, schema)
-                    .ok_or_else(|| crate::Error::Storage {
-                        engine: "binary_tuple".into(),
-                        detail: "failed to decode Binary Tuple for staged update".into(),
-                    })?,
-                None => doc_format::decode_document(current_bytes).map_err(|e| {
-                    crate::Error::Storage {
-                        engine: "sparse".into(),
-                        detail: format!("failed to decode document for staged update: {e}"),
-                    }
-                })?,
-            };
+        // The typed row is the post-image's base, so a field the update does
+        // not touch keeps its stored type. Its JSON copy drives typeguards,
+        // generated columns and the identity checks.
+        let tuple_undecodable = || crate::Error::Storage {
+            engine: "binary_tuple".into(),
+            detail: "failed to decode Binary Tuple for staged update".into(),
+        };
+        let (mut post, mut doc) = match strict_schema.as_ref() {
+            Some(schema) => (
+                strict_format::binary_tuple_to_row_value(current_bytes, schema)
+                    .ok_or_else(tuple_undecodable)?,
+                strict_format::binary_tuple_to_json(current_bytes, schema)
+                    .ok_or_else(tuple_undecodable)?,
+            ),
+            None => {
+                let undecodable = |e: crate::Error| crate::Error::Storage {
+                    engine: "sparse".into(),
+                    detail: format!("failed to decode document for staged update: {e}"),
+                };
+                (
+                    doc_format::decode_document_value(current_bytes).map_err(undecodable)?,
+                    doc_format::decode_document(current_bytes).map_err(undecodable)?,
+                )
+            }
+        };
 
         let identity =
             IdentitySnapshot::capture(strict_schema.as_ref(), declared_primary_key, updates, &doc);
@@ -250,30 +260,30 @@ impl CoreLoop {
         // Expressions evaluate against the pre-update snapshot (PostgreSQL
         // semantics): a later assignment observing a column updated earlier in
         // the same statement still sees the pre-statement value.
-        let eval_doc: nodedb_types::Value = doc.clone().into();
+        let eval_doc = post.clone();
         // The post-image is a row body: it derives under the install config
         // and its CRS set. A pinned stage's are its proposer's.
         let crs = self.install_crs_context();
-        if let Some(obj) = doc.as_object_mut() {
-            for (field, update_val) in updates {
-                let val =
-                    match update_val {
-                        UpdateValue::Literal(bytes) => nodedb_types::json_from_msgpack(bytes)
-                            .map_err(|e| crate::Error::Serialization {
-                                format: "msgpack".into(),
-                                detail: format!("staged update field '{field}': {e}"),
-                            })?,
-                        UpdateValue::Expr(expr) => {
-                            // Division/modulo by zero fails the staged
-                            // write, same as the literal decode-failure arm
-                            // above.
-                            let result: nodedb_types::Value =
-                                expr.eval(&eval_doc, &crs).map_err(crate::Error::from)?;
-                            result.into()
-                        }
-                    };
-                obj.insert(field.clone(), val);
-            }
+        // The JSON each field holds before the JSON-only passes below, so the
+        // reconcile step can tell which fields those passes changed.
+        let mut baseline = doc.clone();
+        for (field, update_val) in updates {
+            // A literal decodes to its typed value, which keeps a UUID, an
+            // instant, a decimal and bytes typed.
+            let val: nodedb_types::Value =
+                match update_val {
+                    UpdateValue::Literal(bytes) => nodedb_types::value_from_msgpack(bytes)
+                        .map_err(|e| crate::Error::Serialization {
+                            format: "msgpack".into(),
+                            detail: format!("staged update field '{field}': {e}"),
+                        })?,
+                    // Division/modulo by zero fails the staged write, same as the
+                    // literal decode-failure arm above.
+                    UpdateValue::Expr(expr) => {
+                        expr.eval(&eval_doc, &crs).map_err(crate::Error::from)?
+                    }
+                };
+            assign_typed(&mut post, &mut doc, &mut baseline, field, val);
         }
 
         // Only schemaless needs this check, and only here does a computed
@@ -311,10 +321,14 @@ impl CoreLoop {
 
         // A declared numeric column holds the value its type stores, whether
         // the assignment was a literal or computed.
-        strict_format::coerce_declared_doc(&mut doc, self.declared_columns(&config_key)?)?;
+        let declared = self.declared_columns(&config_key)?;
+        strict_format::coerce_declared_doc(&mut doc, declared)?;
+        // Every field the JSON passes changed takes its new value. Every
+        // other field keeps its typed value.
+        finish_post_image(&mut post, &baseline, &doc, declared)?;
 
         if strict_schema.is_none() {
-            return Ok(doc_format::encode_to_msgpack(&doc));
+            return doc_format::encode_typed_resolved_body(&post);
         }
         // The tuple encodes under the install config's schema. A pinned
         // stage's is its proposer's, so every replica stages one tuple. A pin
@@ -324,7 +338,7 @@ impl CoreLoop {
                 detail: "strict config missing during staged re-encode".into(),
             });
         };
-        let mut ndb_val: nodedb_types::Value = doc.into();
+        let mut ndb_val = post;
         // A column the current schema added after the install schema reads
         // as null, so it is dropped. A field the update assigns stays.
         if let nodedb_types::Value::Object(fields) = &mut ndb_val {

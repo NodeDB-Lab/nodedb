@@ -117,6 +117,7 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::UngroupedColumn { .. }
         | crate::Error::AggregateInClause { .. }
         | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::UndefinedOperator { .. }
         | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
         | crate::Error::ReservedStrictField { .. }

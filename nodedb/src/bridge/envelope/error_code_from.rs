@@ -333,6 +333,7 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::UngroupedColumn { .. }
             | crate::Error::AggregateInClause { .. }
             | crate::Error::InvalidColumnReference { .. }
+            | crate::Error::UndefinedOperator { .. }
             | crate::Error::InvalidFromReference { .. }
             | crate::Error::LimitExceeded { .. }
             | crate::Error::Promql(_)

@@ -128,6 +128,17 @@ pub enum SqlError {
     #[error("type mismatch: {detail}")]
     TypeMismatch { detail: String },
 
+    /// A comparison of two typed operands whose types have no operator
+    /// between them, such as `integer = boolean`. PostgreSQL rejects the
+    /// same input with SQLSTATE `42883` (`undefined_function`). `left` and
+    /// `right` are the PostgreSQL type names.
+    #[error("operator does not exist: {left} {op} {right}")]
+    UndefinedOperator {
+        op: &'static str,
+        left: &'static str,
+        right: &'static str,
+    },
+
     /// An element of an array bound for a declared `VECTOR(dim)` column is
     /// not a number. Rendered as SQLSTATE `42804` (datatype_mismatch).
     /// `element` names the refused element's kind, and its text for a string.

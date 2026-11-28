@@ -251,7 +251,7 @@ pub(super) fn canonicalize_document_for_storage(bytes: &[u8]) -> Vec<u8> {
 
     // A native object is a canonical stored body: it keeps every field's
     // exact type, as the durable put path stores it. Converting it to a
-    // plain map would turn a Decimal, a UUID or an instant into text.
+    // plain map would turn a UUID into text.
     if super::response_codec::is_native_row(bytes)
         && nodedb_types::object_msgpack::decode_object(bytes).is_ok()
     {

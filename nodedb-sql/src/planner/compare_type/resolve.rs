@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Decide every comparison of a converted expression at plan time, as
+//! PostgreSQL does.
+//!
+//! - Two typed operands of one family compare. Two typed operands of
+//!   different families are [`SqlError::UndefinedOperator`], SQLSTATE
+//!   `42883`.
+//! - An untyped string literal against a typed operand reads as that type,
+//!   through the type's input syntax. Text that spells no value of the type
+//!   is SQLSTATE `22P02`, `22007` for an instant, or `22003` past an
+//!   integer width.
+//! - A numeric literal against an instant is epoch milliseconds. Every write
+//!   path reads an integer time literal so.
+//! - An operand with no plan-time type defers the pair to the runtime
+//!   comparison, `nodedb_types::Value::sql_order`.
+//!
+//! A primary-key column keeps its literal as written: the engines derive a
+//! row's identity from the literal's own text on the write and the read
+//! side. The literal is still checked against the key's type.
+//!
+//! Two numeric operands of one class compare at run time as they are. Every
+//! engine stores a decimal typed, so `1.5 = 1.50` holds there.
+
+use crate::error::{Result, SqlError};
+use crate::resolver::ColumnScope;
+use crate::types::{BinaryOp, ColumnInfo, SqlDataType, SqlExpr, SqlValue};
+
+use super::operand_type::{CompareClass, OperandType, PgType, column_type, operand_type};
+use crate::planner::fold_value::ndb_to_sql_value;
+
+/// Type every comparison in `expr`, in place.
+///
+/// Reaches comparisons under `AND`, `OR`, `NOT`, arithmetic, function
+/// arguments, `CASE`, `IN`, `BETWEEN` and `IS [NOT] DISTINCT FROM`. A
+/// subquery is planned in its own scope and is not entered.
+pub fn type_comparisons(expr: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<()> {
+    match expr {
+        SqlExpr::BinaryOp { left, op, right } => {
+            type_comparisons(left, scope)?;
+            type_comparisons(right, scope)?;
+            match comparison_symbol(*op) {
+                Some(symbol) => resolve_pair(symbol, left, right, scope),
+                None => Ok(()),
+            }
+        }
+        SqlExpr::Between {
+            expr: target,
+            low,
+            high,
+            ..
+        } => {
+            type_comparisons(target, scope)?;
+            type_comparisons(low, scope)?;
+            type_comparisons(high, scope)?;
+            resolve_pair(">=", target, low, scope)?;
+            resolve_pair("<=", target, high, scope)
+        }
+        SqlExpr::InList {
+            expr: target, list, ..
+        } => {
+            type_comparisons(target, scope)?;
+            for item in list.iter_mut() {
+                type_comparisons(item, scope)?;
+                resolve_pair("=", target, item, scope)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(operand) = operand.as_deref_mut() {
+                type_comparisons(operand, scope)?;
+            }
+            for (when, then) in when_then.iter_mut() {
+                type_comparisons(when, scope)?;
+                type_comparisons(then, scope)?;
+                if let Some(operand) = operand.as_deref_mut() {
+                    resolve_pair("=", operand, when, scope)?;
+                }
+            }
+            match else_expr.as_deref_mut() {
+                Some(else_expr) => type_comparisons(else_expr, scope),
+                None => Ok(()),
+            }
+        }
+        SqlExpr::UnaryOp { expr: inner, .. }
+        | SqlExpr::Cast { expr: inner, .. }
+        | SqlExpr::IsNull { expr: inner, .. } => type_comparisons(inner, scope),
+        SqlExpr::Like { expr, pattern, .. } => {
+            type_comparisons(expr, scope)?;
+            type_comparisons(pattern, scope)
+        }
+        SqlExpr::Function { args, .. } | SqlExpr::ArrayLiteral(args) => {
+            for arg in args.iter_mut() {
+                type_comparisons(arg, scope)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Column { .. } | SqlExpr::Literal(_) | SqlExpr::Subquery(_) | SqlExpr::Wildcard => {
+            Ok(())
+        }
+    }
+}
+
+/// The PostgreSQL operator a comparison runs as, for an error message.
+/// `IS [NOT] DISTINCT FROM` runs the `=` operator. `None` for an operator
+/// that is no comparison.
+fn comparison_symbol(op: BinaryOp) -> Option<&'static str> {
+    match op {
+        BinaryOp::Eq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => Some("="),
+        BinaryOp::Ne => Some("<>"),
+        BinaryOp::Gt => Some(">"),
+        BinaryOp::Ge => Some(">="),
+        BinaryOp::Lt => Some("<"),
+        BinaryOp::Le => Some("<="),
+        BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Mul
+        | BinaryOp::Div
+        | BinaryOp::Mod
+        | BinaryOp::And
+        | BinaryOp::Or
+        | BinaryOp::Concat => None,
+    }
+}
+
+/// Decide `left <symbol> right`, coercing an untyped or epoch literal and
+/// casting a `numeric` column in place.
+fn resolve_pair(
+    symbol: &'static str,
+    left: &mut SqlExpr,
+    right: &mut SqlExpr,
+    scope: &ColumnScope<'_>,
+) -> Result<()> {
+    match (operand_type(left, scope), operand_type(right, scope)) {
+        (OperandType::Typed(a), OperandType::Typed(b)) => {
+            if a.class == b.class {
+                return Ok(());
+            }
+            let read = if a.class == CompareClass::Instant && b.class == CompareClass::Numeric {
+                let keep = is_primary_key(left, scope);
+                epoch_literal(right, a, keep)?
+            } else if a.class == CompareClass::Numeric && b.class == CompareClass::Instant {
+                let keep = is_primary_key(right, scope);
+                epoch_literal(left, b, keep)?
+            } else {
+                false
+            };
+            if read {
+                Ok(())
+            } else {
+                Err(undefined(symbol, a, b))
+            }
+        }
+        (OperandType::Untyped, OperandType::Typed(target)) => {
+            let keep = is_primary_key(right, scope);
+            coerce_untyped(left, target, keep)
+        }
+        (OperandType::Typed(target), OperandType::Untyped) => {
+            let keep = is_primary_key(left, scope);
+            coerce_untyped(right, target, keep)
+        }
+        (
+            OperandType::Untyped | OperandType::Unknown,
+            OperandType::Untyped | OperandType::Unknown,
+        )
+        | (OperandType::Typed(_), OperandType::Unknown)
+        | (OperandType::Unknown, OperandType::Typed(_)) => Ok(()),
+    }
+}
+
+fn undefined(op: &'static str, left: PgType, right: PgType) -> SqlError {
+    SqlError::UndefinedOperator {
+        op,
+        left: left.name,
+        right: right.name,
+    }
+}
+
+/// Whether `expr` is a primary-key column of `scope`.
+fn is_primary_key(expr: &SqlExpr, scope: &ColumnScope<'_>) -> bool {
+    let SqlExpr::Column { table, name } = expr else {
+        return false;
+    };
+    scope
+        .declared_column(table.as_deref(), name)
+        .is_some_and(|column| column.is_primary_key)
+}
+
+/// Replace a numeric literal `number` compared with the instant `instant`
+/// by the instant it names in epoch milliseconds. `keep` leaves the literal
+/// as written. `false` when `number` is no literal: such an operand has no
+/// instant reading.
+fn epoch_literal(number: &mut SqlExpr, instant: PgType, keep: bool) -> Result<bool> {
+    let SqlExpr::Literal(value) = number else {
+        return Ok(false);
+    };
+    if keep {
+        return Ok(true);
+    }
+    let declared = if instant.cast == Some(nodedb_query::CastType::Timestamptz) {
+        SqlDataType::Timestamptz
+    } else {
+        SqlDataType::Timestamp
+    };
+    let taken = std::mem::replace(value, SqlValue::Null);
+    *value = crate::planner::declared_type_coerce::coerce_value("literal", taken, &declared)?;
+    Ok(true)
+}
+
+/// Read the untyped literal `expr` as `target`. `keep` checks the text and
+/// keeps it as written.
+fn coerce_untyped(expr: &mut SqlExpr, target: PgType, keep: bool) -> Result<()> {
+    let SqlExpr::Literal(SqlValue::String(text)) = expr else {
+        return Ok(());
+    };
+    let typed = read_untyped(text, target)?;
+    if !keep {
+        *expr = SqlExpr::Literal(typed);
+    }
+    Ok(())
+}
+
+/// The value of type `target` the text `text` spells, through the type's
+/// input syntax: the cast `CAST(text AS target)` the row evaluator runs.
+pub(crate) fn read_untyped(text: &str, target: PgType) -> Result<SqlValue> {
+    match target.class {
+        CompareClass::Text => return Ok(SqlValue::String(text.to_owned())),
+        CompareClass::Bytes => {
+            return nodedb_types::bytea_text::parse_bytea_text(text)
+                .map(SqlValue::Bytes)
+                .ok_or_else(|| SqlError::InvalidTextRepresentation {
+                    type_name: "bytea",
+                    text: text.to_owned(),
+                });
+        }
+        CompareClass::Interval => {
+            return nodedb_types::NdbDuration::parse(text)
+                .map(SqlValue::Duration)
+                .ok_or_else(|| SqlError::InvalidTextRepresentation {
+                    type_name: "interval",
+                    text: text.to_owned(),
+                });
+        }
+        CompareClass::Numeric | CompareClass::Bool | CompareClass::Instant | CompareClass::Uuid => {
+        }
+    }
+    let Some(cast) = target.cast else {
+        return Ok(SqlValue::String(text.to_owned()));
+    };
+    let value = nodedb_types::Value::String(text.to_owned());
+    match nodedb_query::cast::eval_cast(&value, &cast) {
+        Ok(read) => Ok(ndb_to_sql_value(read)),
+        Err(e) => Ok(crate::planner::const_fold::eval_failure(e)?
+            .unwrap_or_else(|| SqlValue::String(text.to_owned()))),
+    }
+}
+
+/// The value a literal compared with `column` reads as, by the rule
+/// [`type_comparisons`] applies to a query literal. `symbol` names the
+/// operator for an error. A primary key keeps its literal as written. A
+/// literal of a family the column does not compare with is `42883`.
+pub fn coerce_column_literal(
+    column: &ColumnInfo,
+    symbol: &'static str,
+    value: SqlValue,
+) -> Result<SqlValue> {
+    let OperandType::Typed(target) = column_type(column) else {
+        return Ok(value);
+    };
+    match super::operand_type::literal_type(&value) {
+        OperandType::Untyped => {
+            let SqlValue::String(text) = &value else {
+                return Ok(value);
+            };
+            let typed = read_untyped(text, target)?;
+            Ok(if column.is_primary_key { value } else { typed })
+        }
+        OperandType::Typed(literal) if literal.class == target.class => Ok(value),
+        OperandType::Typed(literal)
+            if target.class == CompareClass::Instant && literal.class == CompareClass::Numeric =>
+        {
+            let mut expr = SqlExpr::Literal(value);
+            epoch_literal(&mut expr, target, column.is_primary_key)?;
+            let SqlExpr::Literal(value) = expr else {
+                return Err(undefined(symbol, target, literal));
+            };
+            Ok(value)
+        }
+        OperandType::Typed(literal) => Err(undefined(symbol, target, literal)),
+        OperandType::Unknown => Ok(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolver::columns::{ResolvedTable, TableScope};
+    use crate::types::{CollectionInfo, EngineType};
+
+    fn column(name: &str, data_type: SqlDataType, is_primary_key: bool) -> ColumnInfo {
+        ColumnInfo {
+            name: name.to_string(),
+            data_type,
+            nullable: true,
+            is_primary_key,
+            default: None,
+            raw_type: None,
+            int_width: None,
+            float_width: None,
+        }
+    }
+
+    fn table_scope() -> TableScope {
+        let info = CollectionInfo {
+            name: "t".into(),
+            engine: EngineType::DocumentStrict,
+            columns: vec![
+                column("id", SqlDataType::Int64, true),
+                column("n", SqlDataType::Int64, false),
+                column("name", SqlDataType::String, false),
+                column("at", SqlDataType::Timestamp, false),
+                column("flag", SqlDataType::Bool, false),
+                column("price", SqlDataType::Decimal(None), false),
+                column("cost", SqlDataType::Decimal(None), false),
+            ],
+            primary_key: Some("id".into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
+            text_indexes: None,
+        };
+        TableScope::single(ResolvedTable {
+            name: info.name.clone(),
+            alias: None,
+            info,
+        })
+        .expect("single-relation scope")
+    }
+
+    fn col(name: &str) -> Box<SqlExpr> {
+        Box::new(SqlExpr::Column {
+            table: None,
+            name: name.into(),
+        })
+    }
+
+    fn lit(value: SqlValue) -> Box<SqlExpr> {
+        Box::new(SqlExpr::Literal(value))
+    }
+
+    fn cmp(left: Box<SqlExpr>, op: BinaryOp, right: Box<SqlExpr>) -> SqlExpr {
+        SqlExpr::BinaryOp { left, op, right }
+    }
+
+    fn typed(mut expr: SqlExpr) -> Result<SqlExpr> {
+        let tables = table_scope();
+        type_comparisons(&mut expr, &ColumnScope::Relations(&tables))?;
+        Ok(expr)
+    }
+
+    fn right_literal(expr: &SqlExpr) -> &SqlValue {
+        match expr {
+            SqlExpr::BinaryOp { right, .. } => match right.as_ref() {
+                SqlExpr::Literal(v) => v,
+                other => panic!("expected a literal, got {other:?}"),
+            },
+            other => panic!("expected a comparison, got {other:?}"),
+        }
+    }
+
+    /// An untyped literal against an integer column reads as an integer.
+    #[test]
+    fn untyped_text_reads_as_the_column_type() {
+        let expr = typed(cmp(
+            col("n"),
+            BinaryOp::Eq,
+            lit(SqlValue::String("5".into())),
+        ))
+        .expect("types");
+        assert_eq!(right_literal(&expr), &SqlValue::Int(5));
+        let expr = typed(cmp(
+            col("flag"),
+            BinaryOp::Eq,
+            lit(SqlValue::String("t".into())),
+        ))
+        .expect("types");
+        assert_eq!(right_literal(&expr), &SqlValue::Bool(true));
+        let expr = typed(cmp(
+            col("name"),
+            BinaryOp::Gt,
+            lit(SqlValue::String("10".into())),
+        ))
+        .expect("types");
+        assert_eq!(right_literal(&expr), &SqlValue::String("10".into()));
+    }
+
+    /// Text that spells no value of the column type is `22P02`, or `22007`
+    /// for an instant.
+    #[test]
+    fn unreadable_text_is_an_input_syntax_error() {
+        let err = typed(cmp(
+            col("n"),
+            BinaryOp::Gt,
+            lit(SqlValue::String("abc".into())),
+        ))
+        .expect_err("abc is no integer");
+        assert!(
+            matches!(&err, SqlError::InvalidTextRepresentation { type_name, text }
+                if *type_name == "bigint" && text == "abc"),
+            "{err:?}"
+        );
+        let err = typed(cmp(
+            col("at"),
+            BinaryOp::Gt,
+            lit(SqlValue::String("abc".into())),
+        ))
+        .expect_err("abc is no instant");
+        assert!(
+            matches!(err, SqlError::InvalidDatetimeFormat { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// Two typed operands of different families are `42883`.
+    #[test]
+    fn typed_operands_of_different_families_are_an_undefined_operator() {
+        let err = typed(cmp(col("n"), BinaryOp::Eq, lit(SqlValue::Bool(true))))
+            .expect_err("no integer = boolean");
+        assert_eq!(
+            err,
+            SqlError::UndefinedOperator {
+                op: "=",
+                left: "bigint",
+                right: "boolean",
+            }
+        );
+        assert_eq!(err.to_string(), "operator does not exist: bigint = boolean");
+        let err = typed(cmp(col("name"), BinaryOp::Gt, lit(SqlValue::Int(5))))
+            .expect_err("no text > integer");
+        assert_eq!(err.to_string(), "operator does not exist: text > integer");
+        let err = typed(cmp(
+            lit(SqlValue::Bool(true)),
+            BinaryOp::Gt,
+            lit(SqlValue::Int(1)),
+        ))
+        .expect_err("no boolean > integer");
+        assert_eq!(
+            err.to_string(),
+            "operator does not exist: boolean > integer"
+        );
+    }
+
+    /// A numeric literal against an instant column is epoch milliseconds.
+    #[test]
+    fn a_number_against_an_instant_is_epoch_milliseconds() {
+        let expr = typed(cmp(
+            col("at"),
+            BinaryOp::Ge,
+            lit(SqlValue::Int(1_583_402_400_000)),
+        ))
+        .expect("types");
+        assert!(matches!(right_literal(&expr), SqlValue::Timestamp(at)
+            if at.micros == 1_583_402_400_000_000));
+    }
+
+    /// A primary key keeps its literal as written, and the literal is still
+    /// checked against the key's type.
+    #[test]
+    fn a_primary_key_keeps_its_literal() {
+        let expr = typed(cmp(
+            col("id"),
+            BinaryOp::Eq,
+            lit(SqlValue::String("5".into())),
+        ))
+        .expect("types");
+        assert_eq!(right_literal(&expr), &SqlValue::String("5".into()));
+        assert!(
+            typed(cmp(
+                col("id"),
+                BinaryOp::Eq,
+                lit(SqlValue::String("x".into()))
+            ))
+            .is_err()
+        );
+    }
+
+    /// An operand with no plan-time type defers the pair to run time.
+    #[test]
+    fn an_unknown_operand_defers_to_run_time() {
+        let undeclared = cmp(
+            col("free"),
+            BinaryOp::Gt,
+            lit(SqlValue::String("abc".into())),
+        );
+        let expr = typed(undeclared).expect("defers");
+        assert_eq!(right_literal(&expr), &SqlValue::String("abc".into()));
+        assert!(typed(cmp(col("free"), BinaryOp::Eq, lit(SqlValue::Bool(true)))).is_ok());
+        assert!(typed(cmp(col("n"), BinaryOp::Eq, lit(SqlValue::Null))).is_ok());
+    }
+
+    /// `IN`, `BETWEEN`, a simple `CASE` and nested predicates are typed.
+    #[test]
+    fn membership_ranges_and_case_are_typed() {
+        let in_list = SqlExpr::InList {
+            expr: col("n"),
+            list: vec![SqlExpr::Literal(SqlValue::String("1".into()))],
+            negated: false,
+        };
+        let SqlExpr::InList { list, .. } = typed(in_list).expect("types") else {
+            panic!("expected IN");
+        };
+        assert!(matches!(list[0], SqlExpr::Literal(SqlValue::Int(1))));
+        let between = SqlExpr::Between {
+            expr: col("n"),
+            low: lit(SqlValue::String("1".into())),
+            high: lit(SqlValue::String("x".into())),
+            negated: false,
+        };
+        assert!(matches!(
+            typed(between),
+            Err(SqlError::InvalidTextRepresentation { .. })
+        ));
+        let case = SqlExpr::Case {
+            operand: Some(col("flag")),
+            when_then: vec![(
+                SqlExpr::Literal(SqlValue::Int(1)),
+                SqlExpr::Literal(SqlValue::Int(1)),
+            )],
+            else_expr: None,
+        };
+        assert!(matches!(
+            typed(case),
+            Err(SqlError::UndefinedOperator { .. })
+        ));
+        let nested = SqlExpr::UnaryOp {
+            op: crate::types::UnaryOp::Not,
+            expr: Box::new(cmp(col("n"), BinaryOp::Lt, lit(SqlValue::Bool(false)))),
+        };
+        assert!(typed(nested).is_err());
+    }
+
+    /// Two numeric columns compare as they are: no cast wraps either.
+    #[test]
+    fn numeric_columns_compare_uncast() {
+        for op in [
+            BinaryOp::Eq,
+            BinaryOp::Ne,
+            BinaryOp::IsDistinctFrom,
+            BinaryOp::Gt,
+        ] {
+            let expr = typed(cmp(col("price"), op, col("cost"))).expect("types");
+            assert!(
+                matches!(expr, SqlExpr::BinaryOp { ref left, ref right, .. }
+                    if matches!(**left, SqlExpr::Column { .. })
+                        && matches!(**right, SqlExpr::Column { .. })),
+                "{op:?}"
+            );
+        }
+    }
+
+    /// The column-literal rule a policy literal reads through.
+    #[test]
+    fn a_policy_literal_reads_by_the_column_rule() {
+        let at = column("at", SqlDataType::Timestamp, false);
+        assert!(matches!(
+            coerce_column_literal(&at, ">=", SqlValue::String("2020-03-05".into())),
+            Ok(SqlValue::Timestamp(_))
+        ));
+        assert!(matches!(
+            coerce_column_literal(&at, ">=", SqlValue::Bool(true)),
+            Err(SqlError::UndefinedOperator { .. })
+        ));
+        let id = column("id", SqlDataType::String, true);
+        assert_eq!(
+            coerce_column_literal(&id, "=", SqlValue::Int(5)),
+            Ok(SqlValue::Int(5))
+        );
+    }
+}

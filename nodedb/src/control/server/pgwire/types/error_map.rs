@@ -126,6 +126,9 @@ fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, String) {
         crate::Error::InvalidColumnReference { detail, .. } => {
             ("ERROR", sqlstate::INVALID_COLUMN_REFERENCE, detail.clone())
         }
+        crate::Error::UndefinedOperator { detail } => {
+            ("ERROR", sqlstate::UNDEFINED_FUNCTION, detail.clone())
+        }
         crate::Error::InvalidFromReference { .. } => {
             ("ERROR", sqlstate::UNDEFINED_TABLE, err.to_string())
         }

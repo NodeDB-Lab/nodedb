@@ -142,7 +142,9 @@ pub(super) fn validate_clause_expr(
 /// Map a clause validation error onto its SQLSTATE.
 fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
     let sqlstate = match error {
-        SqlError::UndefinedFunction { .. } => sqlstate::UNDEFINED_FUNCTION,
+        SqlError::UndefinedFunction { .. } | SqlError::UndefinedOperator { .. } => {
+            sqlstate::UNDEFINED_FUNCTION
+        }
         SqlError::TypeMismatch { .. }
         | SqlError::VectorElementNotNumeric { .. }
         | SqlError::DatatypeMismatch { .. } => sqlstate::DATATYPE_MISMATCH,

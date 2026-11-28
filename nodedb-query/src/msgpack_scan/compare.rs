@@ -200,7 +200,15 @@ fn type_rank(buf: &[u8], off: usize, tag: u8) -> u8 {
                 RANK_EXT
             }
         }
-        0xc7..=0xc9 | 0xd4..=0xd6 | 0xd8 => RANK_EXT,
+        // The decimal ext is a number. Any other 16-byte ext is an ext.
+        0xd8 => {
+            if read_numeric(buf, off).is_some() {
+                RANK_NUMBER
+            } else {
+                RANK_EXT
+            }
+        }
+        0xc7..=0xc9 | 0xd4..=0xd6 => RANK_EXT,
         _ => RANK_UNKNOWN,
     }
 }

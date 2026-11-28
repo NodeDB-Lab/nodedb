@@ -133,6 +133,7 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::UngroupedColumn { .. }
         | crate::Error::AggregateInClause { .. }
         | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::UndefinedOperator { .. }
         | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
         | crate::Error::ReservedStrictField { .. }

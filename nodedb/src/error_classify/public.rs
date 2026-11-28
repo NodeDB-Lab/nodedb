@@ -200,6 +200,11 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         Error::InvalidColumnReference { detail, .. } => {
             NodeDbError::from_wire(nodedb_types::error::ErrorCode::BAD_REQUEST, detail.clone())
         }
+        // `42883`, the class `NodeDbError::undefined_function` carries.
+        Error::UndefinedOperator { detail } => NodeDbError::from_wire(
+            nodedb_types::error::ErrorCode::UNDEFINED_FUNCTION,
+            detail.clone(),
+        ),
         // The public class `code_for_sqlstate` gives `42P01`.
         e @ Error::InvalidFromReference { .. } => NodeDbError::from_wire(
             nodedb_types::error::ErrorCode::COLLECTION_NOT_FOUND,

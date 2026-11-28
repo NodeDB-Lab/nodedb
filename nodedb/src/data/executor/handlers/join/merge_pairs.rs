@@ -487,8 +487,10 @@ mod tests {
         let by_merge = merge_pairs(&left, &right, &spec(false, false));
         assert_eq!(sorted(by_hash.clone()), sorted(by_merge));
         // Right rows `11..` are the native twins of `values`. A plain row
-        // holds a decimal as text, so only the native twins carry decimals.
+        // holds a decimal as the decimal ext, so it matches like its twin.
         let native_right = |position: usize| values.len() + position;
+        assert!(by_hash.contains(&Pair::Matched(0, 2)));
+        assert!(by_hash.contains(&Pair::Matched(7, 8)));
         assert!(by_hash.contains(&Pair::Matched(0, native_right(2))));
         assert!(by_hash.contains(&Pair::Matched(1, native_right(0))));
         assert!(by_hash.contains(&Pair::Matched(3, native_right(4))));

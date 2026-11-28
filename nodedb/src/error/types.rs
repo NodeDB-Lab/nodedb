@@ -388,6 +388,13 @@ pub enum Error {
         secondary: Option<String>,
     },
 
+    /// A comparison of two typed operands whose types have no operator
+    /// between them, such as `integer = boolean`. Propagated from
+    /// `SqlError::UndefinedOperator`. The pgwire layer renders it as
+    /// SQLSTATE `42883` (undefined_function).
+    #[error("{detail}")]
+    UndefinedOperator { detail: String },
+
     /// A clause named a FROM-clause entry outside its scope. Propagated from
     /// `SqlError::InvalidFromReference`. The pgwire layer renders it as
     /// SQLSTATE `42P01` (undefined_table).

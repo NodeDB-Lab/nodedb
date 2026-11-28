@@ -14,7 +14,7 @@ use nodedb_types::Value;
 
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::strict_format::coerce_declared;
+use crate::data::executor::strict_format::{coerce_declared, stores_as};
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::kv::AtomicError;
 
@@ -37,7 +37,7 @@ pub(crate) fn coerce_kv_body<'a>(
             continue;
         };
         let coerced = coerce_declared(slot, column)?;
-        if coerced != *slot {
+        if !stores_as(slot, &coerced) {
             *slot = coerced;
             changed = true;
         }
@@ -45,7 +45,13 @@ pub(crate) fn coerce_kv_body<'a>(
     if !changed {
         return Ok(Cow::Borrowed(body));
     }
-    Ok(Cow::Owned(row_to_kv_body(&Value::Object(map), shape)?))
+    // A raw body holds text, so `"1.50"` re-typed to the decimal `1.50`
+    // writes the bytes it read.
+    let fitted = row_to_kv_body(&Value::Object(map), shape)?;
+    if fitted == body {
+        return Ok(Cow::Borrowed(body));
+    }
+    Ok(Cow::Owned(fitted))
 }
 
 /// The image a KV write stores for the image it computed: `None` when every
@@ -254,13 +260,16 @@ mod tests {
         let body = map_body(Value::String("1.005".into()));
         let coerced = coerce_kv_body(&body, &declared("DECIMAL(5,2)")).expect("fits");
         let row = nodedb_types::value_from_msgpack(&coerced).expect("map body");
-        assert_eq!(row.get("v"), Some(&Value::String("1.01".into())));
+        assert!(
+            matches!(row.get("v"), Some(Value::Decimal(d)) if d.to_string() == "1.01"),
+            "{row:?}"
+        );
         assert_eq!(row.get("note"), Some(&Value::String("x".into())));
     }
 
     #[test]
     fn unchanged_body_is_borrowed() {
-        let body = map_body(Value::String("1.50".into()));
+        let body = map_body(Value::Decimal("1.50".parse().expect("decimal")));
         assert!(matches!(
             coerce_kv_body(&body, &declared("DECIMAL(5,2)")).expect("fits"),
             Cow::Borrowed(_)

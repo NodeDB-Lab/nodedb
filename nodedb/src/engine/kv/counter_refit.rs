@@ -40,7 +40,8 @@ pub fn fitted_counter_f64(value: f64, computed: &[u8], fitted: &[u8]) -> f64 {
         .unwrap_or(value)
 }
 
-/// A stored numeric cell as `f64`. A decimal column stores its value as text.
+/// A stored numeric cell as `f64`. A decimal cell is the typed decimal or
+/// its text.
 fn cell_f64(cell: &Value) -> Option<f64> {
     match cell {
         Value::Float(f) => Some(*f),

@@ -19,6 +19,7 @@ pub(super) const INT16: u8 = 0xd1;
 pub(super) const INT32: u8 = 0xd2;
 pub(super) const INT64: u8 = 0xd3;
 pub(super) const FIXEXT8: u8 = 0xd7;
+pub(super) const FIXEXT16: u8 = 0xd8;
 pub(super) const STR8: u8 = 0xd9;
 pub(super) const STR16: u8 = 0xda;
 pub(super) const STR32: u8 = 0xdb;

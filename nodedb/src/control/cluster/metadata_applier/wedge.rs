@@ -122,6 +122,7 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::UngroupedColumn { .. }
         | crate::Error::AggregateInClause { .. }
         | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::UndefinedOperator { .. }
         | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
         | crate::Error::ReservedStrictField { .. }

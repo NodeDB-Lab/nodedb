@@ -24,7 +24,7 @@ use nodedb_types::columnar::{ColumnDef, ColumnType, FloatWidth, IntWidth};
 pub struct DeclaredColumn {
     /// The field name, as the catalog records it.
     pub name: String,
-    /// `Int64`, `Float64`, or `Decimal(Some(typmod))`.
+    /// `Int64`, `Float64`, or `Decimal` with or without a typmod.
     pub column_type: ColumnType,
     /// The declared integer width. `SMALLINT` and `INTEGER` bound the value.
     pub int_width: Option<IntWidth>,
@@ -37,8 +37,8 @@ impl DeclaredColumn {
     /// modifiers.
     ///
     /// `Some` only for a type that fixes the stored numeric value: an
-    /// integer, a float, or a `DECIMAL(p,s)`. Every other declared type is
-    /// stored as given and returns `None`.
+    /// integer, a float, or a decimal. Every other declared type is stored
+    /// as given and returns `None`.
     pub fn from_declared(name: &str, declared: &str) -> Option<Self> {
         let column_type = ColumnType::from_declared_type(declared)?;
         if !fixes_stored_value(&column_type) {
@@ -67,11 +67,12 @@ impl DeclaredColumn {
 }
 
 /// Whether a column of `column_type` fixes the numeric value it stores: an
-/// integer, a float, or a `DECIMAL(p,s)`.
+/// integer, a float, or a decimal. A plain `DECIMAL` fixes the value as a
+/// decimal at the scale it is given, and a `DECIMAL(p,s)` fits it to `s`.
 fn fixes_stored_value(column_type: &ColumnType) -> bool {
     matches!(
         column_type,
-        ColumnType::Int64 | ColumnType::Float64 | ColumnType::Decimal(Some(_))
+        ColumnType::Int64 | ColumnType::Float64 | ColumnType::Decimal(_)
     )
 }
 
@@ -94,6 +95,9 @@ mod tests {
         let typmod = DecimalTypmod::new(5, 2).expect("valid typmod");
         let dec = DeclaredColumn::from_declared("d", "DECIMAL(5, 2)").expect("decimal");
         assert_eq!(dec.column_type, ColumnType::Decimal(Some(typmod)));
+
+        let plain = DeclaredColumn::from_declared("d", "DECIMAL").expect("plain decimal");
+        assert_eq!(plain.column_type, ColumnType::Decimal(None));
     }
 
     #[test]
@@ -113,14 +117,7 @@ mod tests {
 
     #[test]
     fn other_declarations_are_not_retyped() {
-        for declared in [
-            "TEXT",
-            "DECIMAL",
-            "BOOL",
-            "TIMESTAMP",
-            "VECTOR(3)",
-            "unknown",
-        ] {
+        for declared in ["TEXT", "BOOL", "TIMESTAMP", "VECTOR(3)", "unknown"] {
             assert!(
                 DeclaredColumn::from_declared("c", declared).is_none(),
                 "{declared}"
