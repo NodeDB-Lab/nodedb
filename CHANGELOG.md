@@ -12,6 +12,7 @@ NodeDB uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### ⚠️ Breaking changes
 
 - **Long names:** long collection, field and array names no longer break checkpoints. The on-disk layout changed, so start on an empty data directory.
+- **`KV_INCR` and `KV_DECR` results:** over pgwire, HTTP and the native protocol, both functions now answer one `INT8` number. They answered the text `{"value":n}`.
 
 ### Fixed
 
