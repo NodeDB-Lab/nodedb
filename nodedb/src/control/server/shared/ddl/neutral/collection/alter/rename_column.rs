@@ -60,6 +60,14 @@ pub(super) async fn alter_collection_rename_column(
                 format!("column '{old_name}' does not exist on '{name}'"),
             )
         })?;
+    // Writes, point reads and the stored row keys bind the declared key name,
+    // which a column rename does not carry along.
+    if col.primary_key {
+        return Err(err(
+            "0A000",
+            format!("cannot rename primary key column '{old_name}' of '{name}'"),
+        ));
+    }
     col.name = new_name.to_string();
     schema.version = schema.version.saturating_add(1);
 
