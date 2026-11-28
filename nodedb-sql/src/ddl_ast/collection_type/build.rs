@@ -291,6 +291,14 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn bitemporal_kv_is_refused() {
+        let columns = cols(&[("k", "TEXT PRIMARY KEY"), ("v", "TEXT")]);
+        assert!(build_collection_type(Some("kv"), &columns, &[], false, false).is_ok());
+        let err = build_collection_type(Some("kv"), &columns, &[], true, false).unwrap_err();
+        assert!(err.to_string().contains("keeps no valid time"), "{err}");
+    }
+
     // ── bitemporal flag ───────────────────────────────────────────────────
 
     #[test]
