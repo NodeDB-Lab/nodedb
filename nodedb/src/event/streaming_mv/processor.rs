@@ -316,6 +316,21 @@ mod tests {
         );
     }
 
+    /// A stored definition keeps a `COUNT` literal as its input text.
+    #[test]
+    fn extract_agg_input_of_a_stored_count_literal_is_the_event() {
+        let event = make_event("INSERT", 99.0);
+        for literal in ["1", "'x'", "true"] {
+            let count = agg(AggFunction::Count, literal);
+            assert_eq!(
+                extract_agg_input(&event, &count),
+                AggInput::Event,
+                "{literal}"
+            );
+            assert_eq!(count.source_field(), None, "{literal}");
+        }
+    }
+
     #[test]
     fn extract_agg_input_sum() {
         let event = make_event("INSERT", 42.5);

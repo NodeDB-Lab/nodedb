@@ -406,6 +406,22 @@ mod tests {
     }
 
     #[test]
+    fn count_of_a_non_null_literal_counts_every_event() {
+        for call in ["COUNT(1)", "COUNT('x')", "COUNT(true)"] {
+            let spec = parse_streaming_mv_query(&format!("SELECT {call} AS c FROM s"))
+                .unwrap_or_else(|e| panic!("{call}: {e}"));
+            assert_eq!(spec.aggregates[0].input_expr, "", "{call}");
+        }
+        for call in ["COUNT(NULL)", "SUM(1)", "COUNT(\"1\")"] {
+            let result = parse_streaming_mv_query(&format!("SELECT {call} AS c FROM s"));
+            assert!(
+                matches!(result, Err(SqlError::Unsupported { .. })),
+                "{call}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_doc_get_without_splitting_on_comma() {
         let spec = parse_streaming_mv_query(
             "SELECT status, SUM(doc_get(new_value, '$.total')) AS s FROM orders_stream GROUP BY status",
