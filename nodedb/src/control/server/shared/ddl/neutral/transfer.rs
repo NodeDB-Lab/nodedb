@@ -57,6 +57,20 @@ pub async fn transfer(
     let field = unquote(&args[3]);
     let decimal_field =
         transfer_field_is_decimal(state, identity, database_id, &collection, &field)?;
+    // Asked after the grant check above, so a refused caller learns nothing.
+    if crate::control::planner::sql_plan_convert::kv_transfer_field::kv_transfer_target_is_not_kv(
+        state,
+        identity.tenant_id,
+        database_id,
+        &collection,
+    )
+    .map_err(|error| DdlError::from_error(&error))?
+    {
+        return Err(ddl_err(
+            "0A000",
+            format!("TRANSFER needs a key-value collection, and '{collection}' is not one"),
+        ));
+    }
     let amount = parse_amount(args[4].trim(), &field, decimal_field)?;
     if !amount.is_positive() {
         return Err(ddl_err("42601", "TRANSFER: amount must be positive"));
