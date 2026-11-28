@@ -239,6 +239,7 @@ fn collect_grouping_from_expr(
                     let canonical_idx = crate::planner::grouping_sets::resolve_grouping_col(
                         col_expr,
                         canonical_keys,
+                        scope,
                     )?;
                     // Encode index in the field name; alias is user-visible output name.
                     out.push(AggregateExpr {

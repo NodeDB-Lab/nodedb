@@ -13,9 +13,8 @@ use crate::planner::aggregate::{
     extract_aggregates_from_projection, function_args_exprs, normalize_function_name,
 };
 use crate::planner::group_by::{expr_column_name, key_column_name};
-use crate::resolver::ColumnScope;
+use crate::planner::group_key_bind::GroupKeyColumns;
 use crate::resolver::columns::TableScope;
-use crate::resolver::expr::convert_expr;
 use crate::types::query::AggOutputSlot;
 use crate::types_expr::SqlExpr;
 
@@ -60,6 +59,7 @@ pub fn compute_output_order_by_item(
     let mut by_item = Vec::with_capacity(projection.len());
     let mut agg_cursor = 0usize;
     let mut grouping_cursor = 0usize;
+    let keys = GroupKeyColumns::new(group_by, scope);
     for item in projection {
         let mut order = Vec::new();
         let expr = match item {
@@ -80,24 +80,14 @@ pub fn compute_output_order_by_item(
             by_item.push(order);
             continue;
         }
-        // Computed expression that structurally matches a GROUP BY key
-        // (e.g. `UPPER(label)` selected AND grouped). It is neither a bare
-        // column nor an aggregate, so it must be classified before the
-        // grouping / aggregate checks below. `SqlExpr` has no `PartialEq`
-        // (it can carry a subquery plan), so compare the canonical `Debug`
-        // rendering — both the projection expr and the GROUP BY key pass
-        // through the same `convert_expr`, so equal expressions render
-        // identically.
-        if let Ok(converted) = convert_expr(expr, &ColumnScope::Relations(scope)) {
-            let rendered = format!("{converted:?}");
-            if let Some(index) = group_by
-                .iter()
-                .position(|key| format!("{key:?}") == rendered)
-            {
-                order.push(AggOutputSlot::GroupKey(index));
-                by_item.push(order);
-                continue;
-            }
+        // Computed expression that matches a GROUP BY key (`UPPER(label)`
+        // selected AND grouped). It is neither a bare column nor an
+        // aggregate, so it is classified before the grouping and aggregate
+        // checks below.
+        if let Some(index) = keys.key_index(expr) {
+            order.push(AggOutputSlot::GroupKey(index));
+            by_item.push(order);
+            continue;
         }
         // `GROUPING(col)` pseudo-aggregates: not in the function registry, so
         // `contains_aggregate` misses them, and the planner appends them after

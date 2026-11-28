@@ -15,7 +15,7 @@
 use sqlparser::ast::{self, GroupByExpr};
 
 use crate::error::{Result, SqlError};
-use crate::parser::normalize::normalize_ident;
+use crate::planner::group_key_bind::GroupKeyColumns;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;
@@ -186,35 +186,22 @@ fn expand_cube(groups: &[Vec<ast::Expr>]) -> Vec<Vec<&ast::Expr>> {
     sets
 }
 
-/// Resolve the canonical index for a `GROUPING(col)` argument.
+/// The canonical key index a `GROUPING(col)` argument names.
 ///
-/// Matches by display string against `canonical_names`.
-pub fn resolve_grouping_col(col_expr: &ast::Expr, canonical_keys: &[SqlExpr]) -> Result<usize> {
-    let display = format!("{col_expr}");
-    // Find by rebuilding the display of each canonical key via its SqlExpr.
-    // Since canonical_keys are built from the same AST exprs, we can compare
-    // their SqlExpr display strings.
-    for (i, key) in canonical_keys.iter().enumerate() {
-        if format!("{key:?}").contains(&display) {
-            return Ok(i);
-        }
-    }
-    // Fallback: try normalized ident match.
-    if let ast::Expr::Identifier(ident) = col_expr {
-        let name = normalize_ident(ident);
-        for (i, key) in canonical_keys.iter().enumerate() {
-            if let SqlExpr::Column { name: col_name, .. } = key
-                && col_name.eq_ignore_ascii_case(&name)
-            {
-                return Ok(i);
-            }
-        }
-    }
-    Err(SqlError::Unsupported {
-        detail: format!(
-            "GROUPING({col_expr}) references a column not found in the canonical key list"
-        ),
-    })
+/// The argument matches a key by the grouped query's one key-matching rule.
+/// `scope` is the scope the canonical keys convert in.
+pub fn resolve_grouping_col(
+    col_expr: &ast::Expr,
+    canonical_keys: &[SqlExpr],
+    scope: &TableScope,
+) -> Result<usize> {
+    GroupKeyColumns::new(canonical_keys, scope)
+        .key_index(col_expr)
+        .ok_or_else(|| SqlError::Unsupported {
+            detail: format!(
+                "GROUPING({col_expr}) references a column not found in the canonical key list"
+            ),
+        })
 }
 
 #[cfg(test)]

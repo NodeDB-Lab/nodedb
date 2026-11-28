@@ -467,6 +467,49 @@ mod tests {
         }
     }
 
+    /// A computed key matches an item with or without the one relation's
+    /// qualifier, at any depth of the item.
+    #[test]
+    fn a_computed_key_binds_with_or_without_its_qualifier() {
+        for sql in [
+            "SELECT upper(lower(t.grp)) AS u, COUNT(*) FROM t GROUP BY lower(grp)",
+            "SELECT upper(lower(grp)) AS u, COUNT(*) FROM t GROUP BY lower(t.grp)",
+            "SELECT upper(LOWER(GRP)) AS u, COUNT(*) FROM t GROUP BY lower(grp)",
+        ] {
+            let plan = plan(sql);
+            let SqlPlan::Subquery { projection, .. } = plan else {
+                panic!("{sql}: expected a group-row tail, got {plan:?}");
+            };
+            let Some(Projection::Computed { expr, .. }) = projection.first() else {
+                panic!("{sql}: expected a computed item, got {projection:?}");
+            };
+            let rendered = format!("{expr:?}");
+            assert!(
+                rendered.contains("name: \"group_0\"") && !rendered.contains("name: \"grp\""),
+                "{sql}: the key is not bound: {rendered}"
+            );
+        }
+    }
+
+    /// An item equal to a computed key reads the key's slot, qualified or not.
+    #[test]
+    fn a_qualified_item_equal_to_a_computed_key_reads_its_slot() {
+        for sql in [
+            "SELECT lower(t.grp), COUNT(*) FROM t GROUP BY lower(grp)",
+            "SELECT lower(grp), COUNT(*) FROM t GROUP BY lower(t.grp)",
+        ] {
+            let plan = plan(sql);
+            let SqlPlan::Aggregate { output_order, .. } = &plan else {
+                panic!("{sql}: expected Aggregate, got {plan:?}");
+            };
+            assert_eq!(
+                output_order.first(),
+                Some(&crate::types::AggOutputSlot::GroupKey(0)),
+                "{sql}"
+            );
+        }
+    }
+
     #[test]
     fn a_from_less_select_still_folds_the_accessor_at_plan_time() {
         let plan = plan("SELECT 1 AS one");

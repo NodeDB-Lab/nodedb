@@ -12,6 +12,8 @@ mod distinct_on;
 mod fixtures;
 #[cfg(test)]
 mod having_alias;
+#[cfg(test)]
+mod having_group_key;
 mod index_prefilter;
 #[cfg(test)]
 mod join_columns;

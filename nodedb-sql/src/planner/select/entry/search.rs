@@ -13,8 +13,8 @@ use crate::planner::select::array_cell_geom::rewrite_cell_read_query;
 use crate::planner::select::grouped_distinct::distinct_over_groups;
 use crate::planner::select::limit::apply_limit;
 use crate::planner::select::order_by::{
-    StarColumns, apply_order_by, expand_grouped_stars, resolve_order_positions,
-    resolve_select_positions, try_hybrid_from_projection,
+    StarColumns, apply_order_by, expand_group_by_all, expand_grouped_stars,
+    resolve_order_positions, resolve_select_positions, try_hybrid_from_projection,
 };
 use crate::planner::select::query_tail::QueryTail;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
@@ -46,6 +46,9 @@ pub(super) fn plan_select_query(
     // A grouped SELECT lists a star's columns one by one, each a GROUP BY key.
     let expanded = expand_grouped_stars(select, functions, &mut stars)?;
     let select = &*expanded;
+    // `GROUP BY ALL` groups by every SELECT-list item that holds no aggregate.
+    let grouped_all = expand_group_by_all(select, functions, &mut stars)?;
+    let select = &*grouped_all;
     let select_positioned = resolve_select_positions(select, &mut stars)?;
     let positioned = resolve_order_positions(query_order_by, &select.projection, &mut stars)?;
     let select = &*select_positioned;

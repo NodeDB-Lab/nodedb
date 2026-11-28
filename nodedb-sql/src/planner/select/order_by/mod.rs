@@ -13,6 +13,7 @@
 //! - `positions` — `ORDER BY 2` rewritten to the SELECT-list column it names.
 //! - `star_columns` — the columns a `*` counts as for a positional key.
 //! - `computed_alias` — a sort key on a computed alias sorts by its expression.
+//! - `group_by_all` — `GROUP BY ALL` rewritten to the keys it names.
 //! - `group_keys` — ORDER BY and DISTINCT ON keys over finalized group rows.
 //! - `triggers` — generic `SearchTrigger` → `SqlPlan` detection.
 //! - `hybrid` — `rrf_score(...)` → `SqlPlan::HybridSearch` construction.
@@ -25,6 +26,7 @@ mod aliases;
 mod apply;
 mod computed_alias;
 mod graph_score;
+mod group_by_all;
 mod group_keys;
 mod hybrid;
 mod positions;
@@ -38,6 +40,7 @@ mod vector_join;
 pub(crate) use aliases::select_output_aliases;
 pub(super) use apply::apply_order_by;
 pub(crate) use computed_alias::sort_by_computed_expressions;
+pub(super) use group_by_all::expand_group_by_all;
 pub(super) use group_keys::group_row_exprs;
 pub(super) use positions::{resolve_order_positions, resolve_select_positions};
 pub(super) use projection::try_hybrid_from_projection;

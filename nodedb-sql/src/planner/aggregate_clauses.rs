@@ -65,9 +65,14 @@ pub fn plan_aggregate_clauses(
     // HAVING binds to the aggregates' computed output keys. An aggregate it
     // alone introduces is appended so it is computed.
     let having = match &select.having {
-        Some(expr) => {
-            super::having::plan_having(expr, &select.projection, &mut aggregates, functions, scope)?
-        }
+        Some(expr) => super::having::plan_having(
+            expr,
+            &select.projection,
+            &group_by,
+            &mut aggregates,
+            functions,
+            scope,
+        )?,
         None => Vec::new(),
     };
     let hidden_aggregates = aggregates.len() > projected

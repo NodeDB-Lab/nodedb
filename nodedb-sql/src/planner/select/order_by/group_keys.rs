@@ -5,13 +5,16 @@
 //! An ORDER BY or `DISTINCT ON` key after GROUP BY can name an aggregate,
 //! projected or not, or compute over one. Those values exist only once the
 //! groups are finalized. So each call binds to the column it lands in, and
-//! any aggregate the key alone introduces joins the computed list.
+//! any aggregate the key alone introduces joins the computed list. A
+//! sub-expression equal to a computed GROUP BY key reads the key's row
+//! column, at any depth.
 
 use sqlparser::ast;
 
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
+use crate::planner::group_key_bind::{GroupKeyColumns, computed_key_row_names};
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::resolver::expr::convert_expr;
@@ -63,46 +66,19 @@ pub(in crate::planner::select) fn group_row_exprs<'e>(
         .map(|a| a.alias.clone())
         .chain(select_output_aliases(select_items))
         .collect();
-    let row_scope = scope.with_output_names(output_names.iter().cloned());
     // The GROUP BY keys name the aggregate's input fields, so a key is
     // compared with them in that naming.
     let key_scope = input_scope.with_output_names(output_names.iter().cloned());
+    let keys = GroupKeyColumns::new(group_by, &key_scope);
+    // A bound computed key reads its `group_{index}` row column.
+    let row_scope = scope.with_output_names(
+        output_names
+            .iter()
+            .cloned()
+            .chain(computed_key_row_names(group_by)),
+    );
     bound
         .iter()
-        .map(|expr| {
-            let converted = convert_expr(expr, &ColumnScope::Relations(&row_scope))?;
-            let key_form = convert_expr(expr, &ColumnScope::Relations(&key_scope))?;
-            Ok(computed_group_key_ref(converted, &key_form, group_by))
-        })
+        .map(|expr| convert_expr(&keys.bind(expr), &ColumnScope::Relations(&row_scope)))
         .collect()
-}
-
-/// `expr` as a reference to the group-row column of the computed GROUP BY key
-/// it equals, else unchanged.
-///
-/// A finalized group row carries a computed key (`time_bucket('1 hour', ts)`)
-/// under its `group_{index}` row name, and none of the input columns the
-/// expression reads. Evaluating the expression over the group row reads
-/// NULL, so the key reads the key's column instead. `SqlExpr` has no
-/// `PartialEq`, so the match compares the `Debug` rendering. Both sides pass
-/// through `convert_expr`, so equal expressions render identically.
-///
-/// `key_form` is the same key converted in the naming of the aggregate's
-/// input rows, the naming the GROUP BY keys carry. Over a join that naming
-/// keeps each qualifier, while `expr` names the group row's bare fields.
-fn computed_group_key_ref(expr: SqlExpr, key_form: &SqlExpr, group_by: &[SqlExpr]) -> SqlExpr {
-    if matches!(key_form, SqlExpr::Column { .. }) {
-        return expr;
-    }
-    let rendered = format!("{key_form:?}");
-    match group_by
-        .iter()
-        .position(|key| format!("{key:?}") == rendered)
-    {
-        Some(index) => SqlExpr::Column {
-            table: None,
-            name: crate::planner::agg_naming::computed_group_key_name(index),
-        },
-        None => expr,
-    }
 }

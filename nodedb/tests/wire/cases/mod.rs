@@ -383,6 +383,7 @@ mod sql_geometry_accessors;
 mod sql_geometry_predicate_arguments;
 mod sql_group_by_duplicate_names;
 mod sql_grouping_sets;
+mod sql_having_group_key;
 mod sql_hybrid_search;
 mod sql_index_drop_ddl_forms;
 mod sql_index_lifecycle;
