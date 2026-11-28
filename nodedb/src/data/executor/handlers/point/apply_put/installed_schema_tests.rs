@@ -69,6 +69,18 @@ fn historical_layout_allows_later_add_drop_and_default_changes_without_filling_c
     assert!(compatible(&current_mode, &captured_mode, &bytes).is_ok());
 }
 #[test]
+fn a_layout_captured_before_a_rename_still_matches() {
+    let captured = schema();
+    let bytes = stored(&captured);
+    let mut renamed = captured.clone();
+    renamed.version = 2;
+    renamed.columns[1].name = "new".into();
+    let before = StorageMode::Strict { schema: captured };
+    let after = StorageMode::Strict { schema: renamed };
+    assert!(compatible(&before, &after, &bytes).is_ok());
+    assert!(compatible(&after, &before, &bytes).is_ok());
+}
+#[test]
 fn conflicting_historical_layouts_and_future_tuple_versions_are_rejected() {
     let captured = schema();
     let bytes = stored(&captured);
