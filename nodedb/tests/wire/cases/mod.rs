@@ -344,6 +344,7 @@ mod pgwire_txn_state_codes;
 mod point_get_after_miss_then_insert;
 mod positional_references;
 mod positional_star_aliases;
+mod point_get_offset_limit_window;
 mod predicate_write_sequence_http;
 mod predicate_write_two_statements_http;
 mod prepared_ddl_invalidation_553;
