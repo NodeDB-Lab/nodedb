@@ -145,10 +145,7 @@ mod tests {
 
     /// The marked name the planner gives outer column `relation.column`.
     fn outer(qualified: &str) -> SqlExpr {
-        SqlExpr::Column(format!(
-            "{}.{qualified}",
-            nodedb_query::working_field::LATERAL_OUTER_QUALIFIER
-        ))
+        SqlExpr::Column(nodedb_query::working_field::lateral_outer_name(qualified))
     }
 
     #[test]

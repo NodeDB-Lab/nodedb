@@ -9,7 +9,7 @@
 
 use core::ops::ControlFlow;
 
-use nodedb_query::working_field::{LATERAL_OUTER_QUALIFIER, lateral_outer_column};
+use nodedb_query::working_field::{lateral_outer_column, lateral_outer_name};
 use sqlparser::ast::{self, Visit, Visitor};
 
 use crate::error::Result;
@@ -18,7 +18,7 @@ use crate::resolver::columns::{ResolvedTable, TableScope};
 
 /// The marked qualifier of the outer relation `relation`.
 pub(super) fn marked_qualifier(relation: &str) -> String {
-    format!("{LATERAL_OUTER_QUALIFIER}.{relation}")
+    lateral_outer_name(relation)
 }
 
 /// The outer relation a marked qualifier names. `None` for any other

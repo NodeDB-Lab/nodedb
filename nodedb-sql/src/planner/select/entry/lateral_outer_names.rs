@@ -25,10 +25,7 @@ fn columns(names: &[&str]) -> Vec<String> {
 
 /// The name the plan gives outer column `relation.column`.
 fn outer(qualified: &str) -> String {
-    format!(
-        "{}.{qualified}",
-        nodedb_query::working_field::LATERAL_OUTER_QUALIFIER
-    )
+    nodedb_query::working_field::lateral_outer_name(qualified)
 }
 
 fn top_k(sql: &str) -> LateralTopKPlan {

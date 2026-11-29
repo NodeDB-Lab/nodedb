@@ -17,6 +17,14 @@ pub const WORKING_FIELD_MARK: &str = "\0\0";
 /// exactly these columns to the outer row.
 pub const LATERAL_OUTER_QUALIFIER: &str = "\0\0lateral_outer";
 
+/// The name a LATERAL plan gives the outer reference `qualified`.
+///
+/// `qualified` is `<relation>.<column>`, a bare `<relation>`, or the key of a
+/// merged outer row. [`lateral_outer_column`] splits the name back.
+pub fn lateral_outer_name(qualified: &str) -> String {
+    format!("{LATERAL_OUTER_QUALIFIER}.{qualified}")
+}
+
 /// The `<relation>.<column>` an outer column reference of a LATERAL plan
 /// names. `None` for every other column.
 pub fn lateral_outer_column(column: &str) -> Option<&str> {
@@ -48,7 +56,8 @@ mod tests {
 
     #[test]
     fn a_lateral_outer_column_names_its_relation_and_column() {
-        let marked = format!("{LATERAL_OUTER_QUALIFIER}.u.target");
+        let marked = lateral_outer_name("u.target");
+        assert_eq!(marked, format!("{LATERAL_OUTER_QUALIFIER}.u.target"));
         assert_eq!(lateral_outer_column(&marked), Some("u.target"));
         assert_eq!(lateral_outer_column("u.target"), None);
         assert_eq!(lateral_outer_column("target"), None);

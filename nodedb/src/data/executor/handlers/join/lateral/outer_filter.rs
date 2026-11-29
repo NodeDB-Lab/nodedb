@@ -193,7 +193,7 @@ fn inner_field(field: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nodedb_query::working_field::LATERAL_OUTER_QUALIFIER;
+    use nodedb_query::working_field::lateral_outer_name;
 
     fn outer_row(fields: &[(&str, Value)]) -> OuterRow {
         let fields = fields
@@ -207,7 +207,7 @@ mod tests {
     }
 
     fn marked(qualified: &str) -> String {
-        format!("{LATERAL_OUTER_QUALIFIER}.{qualified}")
+        lateral_outer_name(qualified)
     }
 
     fn column_filter(field: &str, op: FilterOp, column: &str) -> ScanFilter {

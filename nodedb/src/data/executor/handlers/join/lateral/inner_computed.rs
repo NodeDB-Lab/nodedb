@@ -9,7 +9,7 @@
 use crate::bridge::envelope::ErrorCode;
 use crate::bridge::expr_eval::ComputedColumn;
 use crate::data::executor::handlers::join::merge_join_docs_binary;
-use nodedb_query::working_field::LATERAL_OUTER_QUALIFIER;
+use nodedb_query::working_field::lateral_outer_name;
 
 /// The inner computed columns a LATERAL plan carries. Empty bytes hold none.
 pub(super) fn decode_inner_computed(bytes: &[u8]) -> Result<Vec<ComputedColumn>, ErrorCode> {
@@ -49,7 +49,7 @@ pub(super) fn extend_inner_row(
     };
     let mut scope_fields = fields.clone();
     for (key, value) in outer_fields {
-        scope_fields.insert(format!("{LATERAL_OUTER_QUALIFIER}.{key}"), value);
+        scope_fields.insert(lateral_outer_name(&key), value);
     }
     let scope = nodedb_types::Value::Object(scope_fields);
     for column in computed {

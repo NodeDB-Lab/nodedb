@@ -263,10 +263,7 @@ fn a_computed_sort_key_sorts_in_a_merged_row_tail() {
 
 /// The name the plan gives outer column `relation.column`.
 fn outer_column(qualified: &str) -> String {
-    format!(
-        "{}.{qualified}",
-        nodedb_query::working_field::LATERAL_OUTER_QUALIFIER
-    )
+    nodedb_query::working_field::lateral_outer_name(qualified)
 }
 
 /// An inner sort key names inner columns unqualified and each outer column
