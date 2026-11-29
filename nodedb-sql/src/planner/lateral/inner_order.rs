@@ -7,12 +7,14 @@
 //! that entry's expression.
 //!
 //! A key names inner columns unqualified, as the inner rows carry them. A key
-//! keeps the qualifier of each outer column it reads. The join binds those
-//! columns to the outer row's values before each inner scan sorts.
+//! names each outer column it reads by the column's marked qualifier. The
+//! join binds those columns to the outer row's values before each inner scan
+//! sorts.
 
 use sqlparser::ast;
 
 use super::inner_projection::{evaluated_alias, unqualify_inner_columns};
+use super::outer_ref::marked_qualifier;
 use crate::error::Result;
 use crate::planner::sort::{sort_ascending, sort_nulls_first};
 use crate::resolver::ColumnScope;
@@ -44,7 +46,7 @@ pub(super) fn inner_order_by(
         .map(|o| {
             // An evaluated entry's expression already names its columns this way.
             let expr = match evaluated_key(&o.expr, inner_projection) {
-                Some(expr) => expr.clone(),
+                Some(expr) => expr,
                 None => {
                     let mut expr = convert_expr(&o.expr, &ColumnScope::Relations(inner_scope))?;
                     unqualify_inner_columns(&mut expr, inner_names);
@@ -60,11 +62,34 @@ pub(super) fn inner_order_by(
         .collect()
 }
 
-/// The expression of the evaluated inner entry a bare ORDER BY key names.
-fn evaluated_key<'a>(key: &ast::Expr, inner_projection: &'a [Projection]) -> Option<&'a SqlExpr> {
+/// The expression of the aliased inner entry a bare ORDER BY key names. A
+/// renamed column sorts by the column it renames.
+fn evaluated_key(key: &ast::Expr, inner_projection: &[Projection]) -> Option<SqlExpr> {
     let ast::Expr::Identifier(ident) = key else {
         return None;
     };
     let name = crate::parser::normalize::normalize_ident(ident);
     evaluated_alias(inner_projection, &name)
+        .cloned()
+        .or_else(|| renamed_column(inner_projection, &name))
+}
+
+/// The column a renaming inner entry `alias` reads. The entry names an outer
+/// column by its relation's own name, so the key takes the marked qualifier
+/// the join binds.
+fn renamed_column(projection: &[Projection], alias: &str) -> Option<SqlExpr> {
+    projection.iter().find_map(|entry| match entry {
+        Projection::Computed {
+            expr: SqlExpr::Column { table, name },
+            alias: own,
+        } if own == alias => Some(SqlExpr::Column {
+            table: table.as_deref().map(marked_qualifier),
+            name: name.clone(),
+        }),
+        Projection::Computed { .. }
+        | Projection::CpComputed { .. }
+        | Projection::Column(_)
+        | Projection::Star
+        | Projection::QualifiedStar(_) => None,
+    })
 }

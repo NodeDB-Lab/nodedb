@@ -26,6 +26,8 @@ mod lateral_mixed_from;
 #[cfg(test)]
 mod lateral_on_subquery;
 #[cfg(test)]
+mod lateral_outer_names;
+#[cfg(test)]
 mod lateral_temporal;
 mod payload;
 mod pk_prefilter;

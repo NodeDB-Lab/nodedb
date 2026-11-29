@@ -13,7 +13,8 @@ use nodedb_physical::physical_plan::JoinProjection;
 use super::inner::{OuterRowJoin, encode_inner_filters};
 use super::inner_computed::decode_inner_computed;
 use super::inner_order::{bind_outer_sort_keys, sort_keys_read_outer};
-use super::shared::{bind_outer_values, build_scan_plan, correlation_value, outer_rows};
+use super::outer_filter::bind_outer_values;
+use super::shared::{build_scan_plan, correlation_value, outer_rows};
 use crate::bridge::scan_filter::{FilterOp, ScanFilter, decode_scan_filters};
 
 /// Parameters for `LateralLoop` execution.

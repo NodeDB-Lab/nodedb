@@ -251,3 +251,123 @@ async fn an_inner_sort_key_reads_the_outer_row() {
         vec![row(&["u1", "99"]), row(&["u2", "99"])]
     );
 }
+
+/// A bare name in the inner ORDER BY binds inner-first, as in PostgreSQL:
+/// to the inner relation when it declares the column, else to the outer
+/// relation. A bare key naming an inner alias sorts by the aliased column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_inner_sort_key_binds_inner_first() {
+    let srv = TestServer::start().await;
+    seed_targets(&srv).await;
+    exec_all(
+        &srv,
+        &[
+            "CREATE COLLECTION lio_items (k TEXT PRIMARY KEY, cust_id TEXT, amount INT) \
+             WITH (engine='document_strict')",
+            "INSERT INTO lio_items (k, cust_id, amount) VALUES ('i1', 'u1', 30)",
+            "INSERT INTO lio_items (k, cust_id, amount) VALUES ('i2', 'u1', 10)",
+            "INSERT INTO lio_items (k, cust_id, amount) VALUES ('i3', 'u1', 15)",
+            "INSERT INTO lio_items (k, cust_id, amount) VALUES ('i5', 'u2', 99)",
+            "INSERT INTO lio_items (k, cust_id, amount) VALUES ('i4', 'u2', 90)",
+        ],
+    )
+    .await;
+
+    // `lio_items` has no `target`, so the bare name reads the outer row.
+    for lateral in [
+        "WHERE i.cust_id = u.id ORDER BY abs(amount - target) LIMIT 1",
+        "WHERE i.amount > 0 AND i.cust_id = u.id ORDER BY abs(i.amount - target) LIMIT 1",
+    ] {
+        let sql = format!(
+            "SELECT u.id, x.amount FROM lio_users u, LATERAL (SELECT i.amount \
+             FROM lio_items i {lateral}) x ORDER BY u.id"
+        );
+        assert_eq!(
+            rows(&srv, &sql).await,
+            vec![row(&["u1", "10"]), row(&["u2", "90"])],
+            "{sql}"
+        );
+    }
+    let looped = "SELECT u.id, x.amount FROM lio_users u JOIN LATERAL (SELECT i.amount \
+                  FROM lio_items i WHERE i.amount > 0 ORDER BY abs(amount - target) \
+                  LIMIT 1) x ON true ORDER BY u.id";
+    assert_eq!(
+        rows(&srv, looped).await,
+        vec![row(&["u1", "10"]), row(&["u2", "90"])],
+        "{looped}"
+    );
+
+    // `lio_orders` declares `target`, so the bare name reads the inner row.
+    let inner = "SELECT u.id, x.amount FROM lio_users u, LATERAL (SELECT o.amount \
+                 FROM lio_orders o WHERE o.cust_id = u.id ORDER BY abs(amount - target) \
+                 LIMIT 1) x ORDER BY u.id";
+    assert_eq!(
+        rows(&srv, inner).await,
+        vec![row(&["u1", "30"]), row(&["u2", "99"])],
+        "{inner}"
+    );
+
+    // A bare key naming an inner alias sorts by the column it renames.
+    let alias = "SELECT u.id, x.a FROM lio_users u, LATERAL (SELECT o.amount AS a \
+                 FROM lio_orders o WHERE o.cust_id = u.id ORDER BY a LIMIT 1) x \
+                 ORDER BY u.id";
+    assert_eq!(
+        rows(&srv, alias).await,
+        vec![row(&["u1", "10"]), row(&["u2", "90"])],
+        "{alias}"
+    );
+}
+
+/// An inner relation with the outer relation's name hides it, as in
+/// PostgreSQL: its qualifier reads the inner rows. An inner relation under
+/// another alias leaves the outer name free, so that name reads the outer row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inner_relation_named_like_the_outer_one_reads_its_own_rows() {
+    let srv = TestServer::start().await;
+    exec_all(
+        &srv,
+        &[
+            "CREATE COLLECTION lio_shadow (id TEXT PRIMARY KEY, k INT) \
+             WITH (engine='document_strict')",
+            "INSERT INTO lio_shadow (id, k) VALUES ('b', 2)",
+            "INSERT INTO lio_shadow (id, k) VALUES ('c', 3)",
+            "INSERT INTO lio_shadow (id, k) VALUES ('a', 1)",
+        ],
+    )
+    .await;
+
+    // `lio_shadow.k` inside the subquery is the inner row's `k`, so every
+    // outer row joins the one inner row with k = 1.
+    let shadowed = "SELECT lio_shadow.id, s.id FROM lio_shadow, LATERAL (SELECT * \
+                    FROM lio_shadow WHERE lio_shadow.k = 1) s ORDER BY lio_shadow.id";
+    assert_eq!(
+        rows(&srv, shadowed).await,
+        vec![row(&["a", "a"]), row(&["b", "a"]), row(&["c", "a"])],
+        "{shadowed}"
+    );
+
+    // `t` names only the outer relation, so `t.k` reads each outer row.
+    let aliased = "SELECT t.id, s.id FROM lio_shadow t, LATERAL (SELECT u.id FROM \
+                   lio_shadow u WHERE u.k > t.k ORDER BY u.k LIMIT 1) s ORDER BY t.id";
+    assert_eq!(
+        rows(&srv, aliased).await,
+        vec![row(&["a", "b"]), row(&["b", "c"])],
+        "{aliased}"
+    );
+
+    // An expression over a qualified inner column next to an outer column
+    // filters each outer row's inner rows by the inner value.
+    let expression = "SELECT t.id, s.id FROM lio_shadow t, LATERAL (SELECT u.id FROM \
+                      lio_shadow u WHERE abs(u.k - 2) >= 1 AND u.k <> t.k) s \
+                      ORDER BY t.id, s.id";
+    assert_eq!(
+        rows(&srv, expression).await,
+        vec![
+            row(&["a", "c"]),
+            row(&["b", "a"]),
+            row(&["b", "c"]),
+            row(&["c", "a"]),
+        ],
+        "{expression}"
+    );
+}

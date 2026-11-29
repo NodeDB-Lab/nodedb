@@ -3,20 +3,20 @@
 //! The inner ORDER BY of a LATERAL join, bound to one outer row.
 //!
 //! A sort key names inner columns unqualified and outer columns by their
-//! qualifier. The inner scan reads only inner rows, so each outer column
-//! becomes the outer row's value before the scan sorts and cuts its rows.
+//! marked qualifier. The inner scan reads only inner rows, so each outer
+//! column becomes the outer row's value before the scan sorts and cuts its
+//! rows.
 
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_query::expr::SqlExpr;
 
-use super::shared::{OuterRow, extract_outer_field};
+use super::shared::{OuterRow, extract_outer_field, outer_field};
 
 /// `keys` with each outer column replaced by `outer`'s value.
 ///
-/// A qualified column names an outer field. A column qualified by
-/// `outer_alias` reads the outer row's bare field. Any other qualified column
-/// reads the outer row's field of that full name, as a merged outer row
-/// keys it. A field the outer row lacks reads NULL.
+/// A column under the marked outer qualifier names an outer field, and
+/// [`outer_field`] reads its key. Every other column is an inner column and
+/// stays. A field the outer row lacks reads NULL.
 pub(super) fn bind_outer_sort_keys(
     keys: &[SortKeySpec],
     outer: &OuterRow,
@@ -33,14 +33,14 @@ pub(super) fn bind_outer_sort_keys(
         .collect()
 }
 
-/// Whether any key reads an outer column, which a qualified name marks.
+/// Whether any key reads an outer column.
 pub(super) fn sort_keys_read_outer(keys: &[SortKeySpec]) -> bool {
     keys.iter().any(|key| reads_outer(&key.expr))
 }
 
 fn reads_outer(expr: &SqlExpr) -> bool {
     match expr {
-        SqlExpr::Column(name) => name.contains('.'),
+        SqlExpr::Column(name) => nodedb_query::working_field::lateral_outer_column(name).is_some(),
         SqlExpr::Literal(_) | SqlExpr::OldColumn(_) | SqlExpr::ExcludedColumn(_) => false,
         SqlExpr::BinaryOp { left, right, .. } => reads_outer(left) || reads_outer(right),
         SqlExpr::Negate(inner) | SqlExpr::Cast { expr: inner, .. } => reads_outer(inner),
@@ -61,7 +61,8 @@ fn reads_outer(expr: &SqlExpr) -> bool {
     }
 }
 
-fn bind_outer_columns(
+/// `expr` with each outer column replaced by `outer`'s value.
+pub(super) fn bind_outer_columns(
     expr: &SqlExpr,
     outer: &OuterRow,
     outer_alias: &str,
@@ -69,19 +70,13 @@ fn bind_outer_columns(
     let bind = |e: &SqlExpr| bind_outer_columns(e, outer, outer_alias);
     let bind_box = |e: &SqlExpr| bind(e).map(Box::new);
     Ok(match expr {
-        SqlExpr::Column(name) if name.contains('.') => {
-            let field = name
-                .strip_prefix(outer_alias)
-                .and_then(|rest| rest.strip_prefix('.'))
-                .unwrap_or(name);
-            SqlExpr::Literal(
+        SqlExpr::Column(name) => match outer_field(name, outer_alias) {
+            Some(field) => SqlExpr::Literal(
                 extract_outer_field(outer, field)?.unwrap_or(nodedb_types::Value::Null),
-            )
-        }
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::OldColumn(_)
-        | SqlExpr::ExcludedColumn(_) => expr.clone(),
+            ),
+            None => expr.clone(),
+        },
+        SqlExpr::Literal(_) | SqlExpr::OldColumn(_) | SqlExpr::ExcludedColumn(_) => expr.clone(),
         SqlExpr::BinaryOp { left, op, right } => SqlExpr::BinaryOp {
             left: bind_box(left)?,
             op: *op,
@@ -148,12 +143,20 @@ mod tests {
         }
     }
 
+    /// The marked name the planner gives outer column `relation.column`.
+    fn outer(qualified: &str) -> SqlExpr {
+        SqlExpr::Column(format!(
+            "{}.{qualified}",
+            nodedb_query::working_field::LATERAL_OUTER_QUALIFIER
+        ))
+    }
+
     #[test]
     fn an_outer_column_binds_to_the_outer_value() {
         let keys = [key(SqlExpr::BinaryOp {
             left: Box::new(SqlExpr::Column("amount".into())),
             op: nodedb_query::expr::BinaryOp::Sub,
-            right: Box::new(SqlExpr::Column("u.target".into())),
+            right: Box::new(outer("u.target")),
         })];
         assert!(sort_keys_read_outer(&keys));
         let bound = bind_outer_sort_keys(&keys, &outer_row(7), "u").expect("bind");
@@ -171,8 +174,31 @@ mod tests {
     fn an_inner_key_stays_and_a_missing_outer_field_is_null() {
         let inner = [key(SqlExpr::Column("amount".into()))];
         assert!(!sort_keys_read_outer(&inner));
-        let missing = [key(SqlExpr::Column("u.absent".into()))];
+        let missing = [key(outer("u.absent"))];
         let bound = bind_outer_sort_keys(&missing, &outer_row(7), "u").expect("bind");
         assert_eq!(bound[0].expr, SqlExpr::Literal(Value::Null));
+    }
+
+    /// An inner column qualified like the outer relation stays inner.
+    #[test]
+    fn an_inner_column_named_like_the_outer_relation_stays_inner() {
+        let keys = [key(SqlExpr::Column("u.target".into()))];
+        assert!(!sort_keys_read_outer(&keys));
+        let bound = bind_outer_sort_keys(&keys, &outer_row(7), "u").expect("bind");
+        assert_eq!(bound[0].expr, SqlExpr::Column("u.target".into()));
+    }
+
+    /// A merged outer row keys its fields `relation.column`.
+    #[test]
+    fn a_merged_outer_row_reads_the_qualified_field() {
+        let fields = [("g.target".to_string(), Value::Integer(3))]
+            .into_iter()
+            .collect();
+        let row = OuterRow {
+            body: zerompk::to_msgpack_vec(&Value::Object(fields)).expect("encode outer row"),
+            envelope_id: None,
+        };
+        let bound = bind_outer_sort_keys(&[key(outer("g.target"))], &row, "").expect("bind");
+        assert_eq!(bound[0].expr, SqlExpr::Literal(Value::Integer(3)));
     }
 }

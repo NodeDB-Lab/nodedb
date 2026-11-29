@@ -7,6 +7,9 @@
 //! inner field. It evaluates each evaluated inner entry per inner row and
 //! adds the value to that row under the entry's alias.
 
+use nodedb_query::working_field::lateral_outer_column;
+
+use super::outer_ref::marked_relation;
 use crate::error::{Result, SqlError};
 use crate::planner::select::convert_projection;
 use crate::resolver::columns::TableScope;
@@ -25,11 +28,13 @@ pub(super) fn inner_projection(
     inner_names: &[&str],
 ) -> Result<Vec<Projection>> {
     let converted = convert_projection(&select.projection, scope)?;
-    // The qualifier a column keeps: `None` for the inner relation's own.
+    // The qualifier a column keeps: `None` for the inner relation's own. A
+    // column entry passes a merged-row field through, and the merged row
+    // keys an outer field by its relation's own name.
     let qualifier = |table: Option<&str>| {
         table
             .filter(|table| !inner_names.contains(table))
-            .map(str::to_string)
+            .map(|table| marked_relation(table).unwrap_or(table).to_string())
     };
     converted
         .into_iter()
@@ -77,14 +82,14 @@ pub(super) fn unqualify_inner_columns(expr: &mut SqlExpr, inner_names: &[&str]) 
     crate::planner::column_qualifiers::unqualify_columns(expr, inner_names);
 }
 
-/// Whether an evaluated entry of `projection` reads an outer column. An
-/// inner column is unqualified, so a qualified one names an outer relation.
+/// Whether an evaluated entry of `projection` reads an outer column, which
+/// its marked qualifier names.
 pub(super) fn evaluated_reads_outer(projection: &[Projection]) -> bool {
     projection.iter().any(|entry| match entry {
         Projection::Computed { expr, .. } if !matches!(expr, SqlExpr::Column { .. }) => {
             crate::types::plan::referenced_columns(expr)
                 .iter()
-                .any(|column| column.contains('.'))
+                .any(|column| lateral_outer_column(column).is_some())
         }
         Projection::Computed { .. }
         | Projection::CpComputed { .. }

@@ -7,6 +7,7 @@ mod inner_computed;
 mod inner_order;
 mod loop_handler;
 mod on_subquery;
+mod outer_filter;
 mod shared;
 mod top_k;
 

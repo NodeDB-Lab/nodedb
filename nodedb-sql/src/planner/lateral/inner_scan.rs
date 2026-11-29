@@ -129,9 +129,9 @@ pub(super) fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<InnerScan> {
     temporal.require_bitemporal(&inner_collection, inner_info.bitemporal)?;
     // A correlated residual predicate names the outer relation, so the inner
     // scope nests inside it.
-    let names: Vec<&str> = std::iter::once(inner_collection.as_str())
-        .chain(inner_alias.as_deref())
-        .collect();
+    // An alias hides the collection name, so a reference by that name reads
+    // an outer relation.
+    let names = [inner_alias.as_deref().unwrap_or(inner_collection.as_str())];
     let inner_scope = TableScope::single(ResolvedTable {
         name: inner_collection.clone(),
         alias: inner_alias.clone(),

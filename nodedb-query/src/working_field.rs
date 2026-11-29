@@ -11,6 +11,20 @@
 /// The prefix every working key starts with.
 pub const WORKING_FIELD_MARK: &str = "\0\0";
 
+/// The qualifier prefix a LATERAL plan gives each outer column its inner
+/// side reads. `<prefix>.<relation>.<column>` names `column` of the outer
+/// relation `relation`. An inner column never carries it, so the join binds
+/// exactly these columns to the outer row.
+pub const LATERAL_OUTER_QUALIFIER: &str = "\0\0lateral_outer";
+
+/// The `<relation>.<column>` an outer column reference of a LATERAL plan
+/// names. `None` for every other column.
+pub fn lateral_outer_column(column: &str) -> Option<&str> {
+    column
+        .strip_prefix(LATERAL_OUTER_QUALIFIER)
+        .and_then(|rest| rest.strip_prefix('.'))
+}
+
 /// Whether the row key `key` is a working key. A join's merged row keys it
 /// `<qualifier>.<working key>`, which counts too.
 pub fn is_working_field(key: &str) -> bool {
@@ -30,5 +44,13 @@ mod tests {
         assert!(!is_working_field("s.\x000:alias"));
         assert!(!is_working_field("amount"));
         assert!(!is_working_field("u.amount"));
+    }
+
+    #[test]
+    fn a_lateral_outer_column_names_its_relation_and_column() {
+        let marked = format!("{LATERAL_OUTER_QUALIFIER}.u.target");
+        assert_eq!(lateral_outer_column(&marked), Some("u.target"));
+        assert_eq!(lateral_outer_column("u.target"), None);
+        assert_eq!(lateral_outer_column("target"), None);
     }
 }

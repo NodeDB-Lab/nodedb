@@ -3,7 +3,7 @@
 //! Shared helpers for LATERAL join handlers.
 
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan, describe_row_context};
-use crate::bridge::scan_filter::{FilterOp, ScanFilter};
+use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::handlers::join::{binary_row_project, merge_join_docs_binary};
 use crate::data::executor::response_codec::{RowContext, scan_rows_in_context};
 use nodedb_physical::physical_plan::{DocumentOp, JoinProjection};
@@ -81,6 +81,26 @@ pub(super) fn extract_outer_field(
     })
 }
 
+/// The outer-row field an outer column reference names. `None` for an inner
+/// column.
+///
+/// The planner names each outer column `<mark>.<relation>.<column>`. A row
+/// of the one relation `outer_alias` names keys its fields bare. A merged
+/// outer row, which `outer_alias` leaves empty, keys them
+/// `<relation>.<column>`.
+pub(super) fn outer_field<'a>(column: &'a str, outer_alias: &str) -> Option<&'a str> {
+    let qualified = nodedb_query::working_field::lateral_outer_column(column)?;
+    if outer_alias.is_empty() {
+        return Some(qualified);
+    }
+    Some(
+        qualified
+            .strip_prefix(outer_alias)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .unwrap_or(qualified),
+    )
+}
+
 /// The correlation value `outer_col` supplies for an equality with an inner
 /// column. `Ok(None)` when the outer value is missing or NULL: `inner = NULL`
 /// is never true, so no inner row matches.
@@ -89,27 +109,6 @@ pub(super) fn correlation_value(
     outer_col: &str,
 ) -> crate::Result<Option<nodedb_types::Value>> {
     Ok(extract_outer_field(outer, outer_col)?.filter(|v| !matches!(v, nodedb_types::Value::Null)))
-}
-
-/// Walk `filters` and substitute any `*Column` filter whose column reference
-/// names an outer-row field with a literal value from that row.
-///
-/// `*Column` ops (`EqColumn`, `GtColumn`, etc.) store the name of the column
-/// to compare against in their `value` field as a `Value::String`. When the
-/// referenced column belongs to the outer alias (e.g. `"u.created_at"` or
-/// `"created_at"`) we replace the filter with the equivalent literal op so the
-/// inner scan can evaluate it without knowledge of the outer table.
-/// Strip table-alias qualifiers from all filter field names and bind any
-/// `*Column` ops that reference the outer row.
-pub(super) fn bind_outer_values(
-    filters: Vec<ScanFilter>,
-    outer: &OuterRow,
-    outer_alias: &str,
-) -> crate::Result<Vec<ScanFilter>> {
-    filters
-        .into_iter()
-        .map(|f| bind_filter_outer(f, outer, outer_alias))
-        .collect()
 }
 
 /// Strip table-alias qualifiers from filter field names without binding
@@ -130,89 +129,6 @@ pub(super) fn strip_filter_qualifiers(filters: Vec<ScanFilter>) -> Vec<ScanFilte
             }
         })
         .collect()
-}
-
-pub(super) fn bind_filter_outer(
-    f: ScanFilter,
-    outer: &OuterRow,
-    outer_alias: &str,
-) -> crate::Result<ScanFilter> {
-    let literal_op = match f.op {
-        FilterOp::EqColumn => Some(FilterOp::Eq),
-        FilterOp::GtColumn => Some(FilterOp::Gt),
-        FilterOp::GteColumn => Some(FilterOp::Gte),
-        FilterOp::LtColumn => Some(FilterOp::Lt),
-        FilterOp::LteColumn => Some(FilterOp::Lte),
-        FilterOp::NeColumn => Some(FilterOp::Ne),
-        _ => None,
-    };
-    let Some(lit_op) = literal_op else {
-        // Not a column-comparison op.
-        // Strip any table-alias qualifier from the field name so the inner
-        // scan can resolve it (e.g. "i.ref_val" → "ref_val").
-        let unqualified = f
-            .field
-            .find('.')
-            .map_or(f.field.clone(), |dot| f.field[dot + 1..].to_string());
-        // Recurse into OR clauses if present.
-        if !f.clauses.is_empty() {
-            let bound_clauses = f
-                .clauses
-                .into_iter()
-                .map(|clause| {
-                    clause
-                        .into_iter()
-                        .map(|sf| bind_filter_outer(sf, outer, outer_alias))
-                        .collect::<crate::Result<Vec<_>>>()
-                })
-                .collect::<crate::Result<Vec<_>>>()?;
-            return Ok(ScanFilter {
-                field: unqualified,
-                clauses: bound_clauses,
-                ..f
-            });
-        }
-        return Ok(ScanFilter {
-            field: unqualified,
-            ..f
-        });
-    };
-
-    // The column reference is stored as a string in `value`.
-    let col_ref = match &f.value {
-        nodedb_types::Value::String(s) => s.clone(),
-        _ => return Ok(f),
-    };
-
-    // Resolve: strip the outer alias prefix if present (e.g. "u.created_at" → "created_at").
-    let bare = if let Some(rest) = col_ref
-        .strip_prefix(outer_alias)
-        .and_then(|s| s.strip_prefix('.'))
-    {
-        rest.to_string()
-    } else {
-        col_ref.clone()
-    };
-
-    if let Some(val) = extract_outer_field(outer, &bare)? {
-        // Also strip any table-alias qualifier from the left-side field name
-        // (e.g. "e.log_time" → "log_time") so the inner scan can find it.
-        let unqualified_field = f
-            .field
-            .find('.')
-            .map_or(f.field.as_str(), |dot| &f.field[dot + 1..])
-            .to_string();
-        Ok(ScanFilter {
-            field: unqualified_field,
-            op: lit_op,
-            value: val,
-            clauses: Vec::new(),
-            expr: None,
-        })
-    } else {
-        // Column not found in outer row — leave filter unchanged (will fail at scan time).
-        Ok(f)
-    }
 }
 
 /// Build a `DocumentOp::Scan` physical plan for the inner collection, read

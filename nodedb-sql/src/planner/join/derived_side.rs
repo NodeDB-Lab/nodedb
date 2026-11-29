@@ -84,8 +84,8 @@ pub(super) fn plan_right_lateral_side(
 /// passes through unchanged.
 ///
 /// A qualified reference fails as an unknown relation. A bare one fails as
-/// an unknown column of the subquery's own relation, and names the earlier
-/// relation that declares the column.
+/// an unknown column of the subquery's own relation. It names the earlier
+/// relation that declares the column, else the one that accepts any name.
 fn refuse_lateral_reference(
     error: SqlError,
     left_names: &[String],
@@ -100,6 +100,11 @@ fn refuse_lateral_reference(
         && let Some(name) = left_names
             .iter()
             .find(|name| scope.declared_column(Some(name.as_str()), column).is_some())
+            .or_else(|| {
+                left_names
+                    .iter()
+                    .find(|name| scope.relation_resolves(name, column))
+            })
     {
         return lateral_reference(name);
     }

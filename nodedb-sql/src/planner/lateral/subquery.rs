@@ -37,6 +37,16 @@ pub(super) fn extract_inner_collection(select: &sqlparser::ast::Select) -> Resul
         })
 }
 
+/// The name a qualified reference inside the subquery reaches the inner
+/// relation by: its alias, else its collection name. An alias hides the
+/// collection name, as in PostgreSQL.
+pub(super) fn inner_reference_name(select: &sqlparser::ast::Select) -> Result<String> {
+    match extract_inner_alias(select)? {
+        Some(alias) => Ok(alias),
+        None => extract_inner_collection(select),
+    }
+}
+
 /// Extract filters from the inner SELECT that reference none of
 /// `outer_relations`.
 pub(super) fn inner_non_correlated_filters(

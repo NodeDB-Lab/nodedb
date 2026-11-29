@@ -10,9 +10,11 @@ use super::correlation::{CorrelationEq, analyse_lateral_where};
 use super::inner_order::inner_order_by;
 use super::inner_projection::inner_projection;
 use super::inner_scan::{InnerScan, InnerScanArgs, build_inner_scan, check_by_name_inner_side};
+use super::outer_bare::{SubqueryNames, mark_outer_references};
+use super::outer_ref::{marked_outer_scope, marked_qualifier, marked_relation, reads_marked};
 use super::subquery::{
-    extract_inner_alias, extract_inner_collection, inner_non_correlated_filters, limit_from_query,
-    reject_lateral_offset,
+    extract_inner_alias, extract_inner_collection, inner_non_correlated_filters,
+    inner_reference_name, limit_from_query, reject_lateral_offset,
 };
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
@@ -106,7 +108,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         functions,
         temporal,
     } = args;
-    let select = match subquery.body.as_ref() {
+    let written = match subquery.body.as_ref() {
         sqlparser::ast::SetExpr::Select(s) => s,
         _ => {
             return Err(SqlError::Unsupported {
@@ -115,8 +117,44 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         }
     };
 
+    // Names resolve inner-first. Each outer reference takes its relation's
+    // marked qualifier, so an inner relation named like an outer one stays
+    // apart from it.
+    let inner_name = inner_reference_name(written)?;
     let outer_names = outer.names();
-    let analysis = analyse_lateral_where(subquery, &outer_names);
+    let own_scope = TableScope::resolve_from(catalog, functions, temporal, &written.from)?;
+    let marked = mark_outer_references(
+        subquery,
+        &SubqueryNames {
+            inner_scope: &own_scope,
+            inner_name: &inner_name,
+            outer_scope,
+            outer_names: &outer_names,
+        },
+    )?;
+    let subquery = &marked;
+    let sqlparser::ast::SetExpr::Select(select) = subquery.body.as_ref() else {
+        return Err(SqlError::Unsupported {
+            detail: "LATERAL subquery body must be a SELECT".into(),
+        });
+    };
+    let marked_scope = marked_outer_scope(outer_scope, &outer_names)?;
+    let outer_name_list: Vec<String> = outer_names.iter().copied().map(marked_qualifier).collect();
+    let marked_names: Vec<&str> = outer_name_list.iter().map(String::as_str).collect();
+
+    let mut analysis = analyse_lateral_where(subquery, &marked_names);
+    // A correlation names its outer relation by the relation's own name, the
+    // name its rows key the relation's fields by.
+    for outer_column in analysis
+        .equi_keys
+        .iter_mut()
+        .map(|key| &mut key.outer)
+        .chain(analysis.non_equi.iter_mut().map(|key| &mut key.outer))
+    {
+        if let Some(relation) = marked_relation(&outer_column.table) {
+            outer_column.table = relation.to_string();
+        }
+    }
 
     // The outer operand of a correlation predicate is stripped from the inner
     // WHERE before conversion, so it is checked here or nowhere. Each one is
@@ -130,8 +168,10 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
             &correlation.outer.column,
         )?;
     }
+    // A residual predicate that reads the outer row binds per outer row, so
+    // only the loop evaluates it.
+    let residual_reads_outer = analysis.remaining.as_ref().is_some_and(reads_marked);
     let merged = outer.merged();
-    let outer_name_list: Vec<String> = outer_names.iter().map(|n| n.to_string()).collect();
     let outer_alias = outer.plan_alias();
 
     // Determine if this is the equi-correlated + TopK shape:
@@ -141,7 +181,8 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
     let has_equi = !analysis.equi_keys.is_empty();
     let inner_limit = limit_from_query(subquery)?;
     reject_lateral_offset(subquery)?;
-    if let Some(inner_limit) = inner_limit.filter(|_| has_equi && analysis.non_equi.is_empty()) {
+    let equi_only = has_equi && analysis.non_equi.is_empty() && !residual_reads_outer;
+    if let Some(inner_limit) = inner_limit.filter(|_| equi_only) {
         plan_lateral_top_k(LateralTopKPlanArgs {
             outer_plan,
             outer_alias,
@@ -154,14 +195,13 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
             lateral_alias,
             left_join,
             outer_projection,
-            outer_scope,
+            outer_scope: &marked_scope,
             catalog,
             functions,
             temporal,
         })
-    } else if has_equi
+    } else if equi_only
         && !on_subqueries
-        && analysis.non_equi.is_empty()
         && let InnerScan {
             plan: inner_plan,
             reads_outer: false,
@@ -172,7 +212,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
             lateral_alias,
             catalog,
             temporal,
-            outer_scope,
+            outer_scope: &marked_scope,
             limit: None,
         })?
     {
@@ -233,7 +273,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
             lateral_alias,
             catalog,
             temporal,
-            outer_scope,
+            outer_scope: &marked_scope,
             limit: inner_limit,
         })?
         .plan;
@@ -261,7 +301,7 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
 struct LateralTopKPlanArgs<'a> {
     outer_plan: SqlPlan,
     outer_alias: Option<String>,
-    /// The names of the outer relations.
+    /// The marked qualifiers of the outer relations.
     outer_names: &'a [String],
     /// Whether the outer rows are merged rows.
     merged: bool,
@@ -311,8 +351,9 @@ fn plan_lateral_top_k(args: LateralTopKPlanArgs<'_>) -> Result<LateralBody> {
     let inner_alias = extract_inner_alias(select)?;
     let inner_scope = TableScope::resolve_from(catalog, functions, temporal, &select.from)?
         .nested_in(outer_scope.clone());
-    let mut names: Vec<&str> = vec![inner_collection.as_str()];
-    names.extend(inner_alias.as_deref());
+    // An alias hides the collection name, so a reference by that name reads
+    // an outer relation.
+    let names = [inner_alias.as_deref().unwrap_or(inner_collection.as_str())];
     let inner_projection = inner_projection(select, &inner_scope, &names)?;
     let outer_names: Vec<&str> = outer_names.iter().map(String::as_str).collect();
     let inner_filters = inner_non_correlated_filters(select, &outer_names, &inner_scope)?;

@@ -261,8 +261,16 @@ fn a_computed_sort_key_sorts_in_a_merged_row_tail() {
     assert!(top_k.projection.is_empty(), "{plan:?}");
 }
 
-/// An inner sort key names inner columns unqualified and keeps the qualifier
-/// of each outer column, so the join binds the outer row's value.
+/// The name the plan gives outer column `relation.column`.
+fn outer_column(qualified: &str) -> String {
+    format!(
+        "{}.{qualified}",
+        nodedb_query::working_field::LATERAL_OUTER_QUALIFIER
+    )
+}
+
+/// An inner sort key names inner columns unqualified and each outer column
+/// under the marked outer qualifier, so the join binds the outer row's value.
 #[test]
 fn an_inner_sort_key_keeps_its_outer_qualifier() {
     let plan = plan_select_sql(
@@ -280,8 +288,8 @@ fn an_inner_sort_key_keeps_its_outer_qualifier() {
     assert_eq!(
         keys,
         vec![
-            vec!["amount".to_string(), "u.target".to_string()],
-            vec!["u.target".to_string()],
+            vec!["amount".to_string(), outer_column("u.target")],
+            vec![outer_column("u.target")],
         ],
         "{plan:?}"
     );
@@ -307,8 +315,8 @@ fn a_loop_inner_sort_key_keeps_its_outer_qualifier() {
     assert_eq!(
         keys,
         vec![
-            vec!["amount".to_string(), "u.target".to_string()],
-            vec!["u.target".to_string()],
+            vec!["amount".to_string(), outer_column("u.target")],
+            vec![outer_column("u.target")],
         ],
         "{plan:?}"
     );
@@ -345,6 +353,56 @@ fn a_right_or_full_lateral_reference_is_an_invalid_column_reference() {
         let plan =
             try_plan_select_sql(&uncorrelated).unwrap_or_else(|e| panic!("{uncorrelated}: {e:?}"));
         // The subquery joins as a derived table: a CTE side of a plain join.
+        let rendered = format!("{plan:?}");
+        assert!(
+            rendered.contains("Join {") && rendered.contains("Cte("),
+            "{uncorrelated}: {plan:?}"
+        );
+    }
+}
+
+/// A RIGHT or FULL LATERAL reference to the left side is refused wherever
+/// the subquery reads it: WHERE, SELECT list or ORDER BY, qualified or
+/// bare. A bare name binds to the left side when the subquery's own strict
+/// relation lacks the column.
+#[test]
+fn every_right_or_full_lateral_reference_is_refused() {
+    for kind in ["RIGHT", "FULL"] {
+        for body in [
+            "SELECT * FROM articles b WHERE b.views = a.views",
+            "SELECT b.views, a.title FROM articles b",
+            "SELECT b.views FROM articles b ORDER BY a.views LIMIT 1",
+        ] {
+            let sql = format!("SELECT * FROM articles a {kind} JOIN LATERAL ({body}) s ON true");
+            let error = try_plan_select_sql(&sql);
+            assert!(
+                matches!(
+                    &error,
+                    Err(crate::error::SqlError::InvalidColumnReference { detail, .. })
+                        if detail == "invalid reference to FROM-clause entry for table \"a\""
+                ),
+                "{sql}: {error:?}"
+            );
+        }
+        let bare = format!(
+            "SELECT * FROM users u {kind} JOIN LATERAL (SELECT b.views FROM articles b \
+             WHERE b.title = name) s ON true"
+        );
+        let error = try_plan_select_sql(&bare);
+        assert!(
+            matches!(
+                &error,
+                Err(crate::error::SqlError::InvalidColumnReference { detail, .. })
+                    if detail == "invalid reference to FROM-clause entry for table \"u\""
+            ),
+            "{bare}: {error:?}"
+        );
+        let uncorrelated = format!(
+            "SELECT * FROM articles a {kind} JOIN LATERAL (SELECT * FROM articles b \
+             WHERE b.views > 1) s ON s.id = a.id"
+        );
+        let plan =
+            try_plan_select_sql(&uncorrelated).unwrap_or_else(|e| panic!("{uncorrelated}: {e:?}"));
         let rendered = format!("{plan:?}");
         assert!(
             rendered.contains("Join {") && rendered.contains("Cte("),
