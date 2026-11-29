@@ -24,7 +24,9 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
             constraint: constraint.clone(),
             detail: reason.clone(),
         },
-        crate::Error::RejectedAuthz { .. } => CompensationHint::PermissionDenied,
+        crate::Error::RejectedAuthz { .. } | crate::Error::PolicyUnenforceable { .. } => {
+            CompensationHint::PermissionDenied
+        }
         crate::Error::RateExceeded { retry_after_ms, .. } => CompensationHint::RateLimited {
             retry_after_ms: *retry_after_ms,
         },

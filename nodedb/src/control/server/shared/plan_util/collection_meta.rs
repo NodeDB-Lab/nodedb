@@ -70,6 +70,8 @@ pub(super) fn meta_collection(op: &MetaOp) -> Option<&str> {
         | MetaOp::QueryLastValues { collection, .. }
         | MetaOp::QueryLastValue { collection, .. }
         | MetaOp::RebuildIndex { collection, .. } => Some(collection.as_str()),
+        // A sync refusal moves the stream mark of the named collection.
+        MetaOp::SyncRefuse { collection, .. } => Some(collection.as_str()),
         // The staged plan is the write verbatim.
         MetaOp::StageWrite { plan } => extract_collection(plan),
         // Node-wide maintenance names no collection.

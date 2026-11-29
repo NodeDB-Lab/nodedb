@@ -7,7 +7,8 @@
 //! passes the checks a SQL `DELETE` or `TRUNCATE` passes:
 //! - the collection `Write` grant;
 //! - the permission tree's delete level;
-//! - for a truncate, refusal under a write policy.
+//! - for a truncate, refusal under a write policy;
+//! - for a truncate that erases history, `Admin` on the collection.
 //!
 //! It is proposed on the collection's home vShard. The Data Plane's sync
 //! gate answers the frame's ack.
@@ -19,10 +20,12 @@ use async_trait::async_trait;
 use tracing::{debug, error};
 
 use nodedb_physical::physical_plan::ColumnarOp;
+use nodedb_types::sync::violation::ViolationType;
 use nodedb_types::sync::wire::{EngineKind, stream_id_for};
 use nodedb_types::value::Value;
 use nodedb_types::{QualifiedCollection, RlsWriteCheck};
 
+use super::authz_refusal::SyncRefusalDispatcher;
 use super::session::SyncSession;
 use super::wire::*;
 use crate::bridge::envelope::PhysicalPlan;
@@ -35,8 +38,9 @@ pub enum ColumnarDeleteWrite {
     /// The rows with these keys. See [`ColumnarDeleteOp::Keys`] for the key
     /// shape.
     Keys(Vec<Value>),
-    /// Every row of the collection.
-    Truncate,
+    /// Every row of the collection. See [`ColumnarDeleteOp::Truncate`] for
+    /// `erase_history`.
+    Truncate { erase_history: bool },
 }
 
 /// Encapsulates async Data Plane dispatch for a decoded columnar delete.
@@ -44,7 +48,7 @@ pub enum ColumnarDeleteWrite {
 /// Returns the raw `Response.payload` bytes from the Data Plane so that the
 /// handler can decode the `SyncAckResult` for gate status propagation.
 #[async_trait]
-pub trait ColumnarDeleteDispatcher: Send + Sync {
+pub trait ColumnarDeleteDispatcher: SyncRefusalDispatcher {
     /// Dispatch `write` to the Data Plane of the collection's home vShard.
     async fn dispatch_delete(
         &self,
@@ -110,11 +114,13 @@ impl ColumnarDeleteDispatcher for SharedStateColumnarDeleteDispatcher<'_> {
                 rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
                 provenance: Some(provenance),
             },
-            ColumnarDeleteWrite::Truncate => ColumnarOp::Truncate {
+            // An erasing truncate requires `Admin`, which the task-set
+            // authorization below checks against `required_permission`.
+            ColumnarDeleteWrite::Truncate { erase_history } => ColumnarOp::Truncate {
                 collection: qualified,
                 restart_identity: false,
                 system_from: None,
-                erase_history: false,
+                erase_history,
                 provenance: Some(provenance),
             },
         };
@@ -157,6 +163,27 @@ impl ColumnarDeleteDispatcher for SharedStateColumnarDeleteDispatcher<'_> {
     }
 }
 
+#[async_trait]
+impl SyncRefusalDispatcher for SharedStateColumnarDeleteDispatcher<'_> {
+    async fn refuse(
+        &self,
+        tenant_id: TenantId,
+        collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::raft_dispatch::dispatch_sync_refusal(
+            self.shared,
+            tenant_id,
+            self.database_id,
+            collection,
+            provenance,
+            violation,
+        )
+        .await
+    }
+}
+
 // ── NoOp dispatcher (loud failure) ──────────────────────────────────────────
 
 /// Dispatcher used when `SharedState` is unavailable.
@@ -178,6 +205,21 @@ impl ColumnarDeleteDispatcher for NoOpColumnarDeleteDispatcher {
     }
 }
 
+#[async_trait]
+impl SyncRefusalDispatcher for NoOpColumnarDeleteDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        _provenance: SyncProvenance,
+        _violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        Err(super::raft_dispatch::noop_dispatch_error(
+            "columnar delete sync refusal",
+        ))
+    }
+}
+
 // ── Handler ──────────────────────────────────────────────────────────────────
 
 impl SyncSession {
@@ -185,6 +227,7 @@ impl SyncSession {
     /// the Data Plane, and return an ACK frame.
     ///
     /// Typed outcomes preserve the durable frontier. Unknown outcomes close the session.
+    /// An authorization refusal consumes the frame's sequence and rejects it.
     /// Unauthenticated sessions receive a fence without dispatch.
     pub async fn handle_columnar_delete<D: ColumnarDeleteDispatcher>(
         &mut self,
@@ -196,7 +239,7 @@ impl SyncSession {
         // A truncate counts as one item.
         let total = match &msg.op {
             ColumnarDeleteOp::Keys { pks } => pks.len() as u64,
-            ColumnarDeleteOp::Truncate => 1,
+            ColumnarDeleteOp::Truncate { .. } => 1,
         };
 
         if let Some(reason) = self.entry_refusal(&msg.collection) {
@@ -235,7 +278,9 @@ impl SyncSession {
                 }
                 ColumnarDeleteWrite::Keys(decoded)
             }
-            ColumnarDeleteOp::Truncate => ColumnarDeleteWrite::Truncate,
+            ColumnarDeleteOp::Truncate { erase_history } => ColumnarDeleteWrite::Truncate {
+                erase_history: *erase_history,
+            },
         };
 
         let tenant_id = self.tenant_id.unwrap_or(TenantId::new(0));
@@ -259,7 +304,13 @@ impl SyncSession {
         );
 
         let wire = match dispatcher
-            .dispatch_delete(tenant_id, vshard, msg.collection.clone(), write, provenance)
+            .dispatch_delete(
+                tenant_id,
+                vshard,
+                msg.collection.clone(),
+                write,
+                provenance.clone(),
+            )
             .await
         {
             Ok(payload_bytes) => super::ack_decode::decode_core_ack(&payload_bytes)?,
@@ -271,7 +322,14 @@ impl SyncSession {
                     error = %e,
                     "columnar delete dispatch returned an error"
                 );
-                super::ack_decode::decode_core_error(&e)?
+                super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?
             }
         };
 

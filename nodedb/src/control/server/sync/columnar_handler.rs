@@ -14,56 +14,15 @@
 use async_trait::async_trait;
 use tracing::{debug, error};
 
+use nodedb_types::sync::violation::ViolationType;
 use nodedb_types::value::Value;
 
+use super::authz_refusal::SyncRefusalDispatcher;
+use super::columnar_row_pk::{columnar_row_pk_bytes, composite_row_pk_bytes};
 use super::session::SyncSession;
 use super::wire::*;
 use crate::control::server::dispatch_utils::RecordOwner;
 use crate::types::{DatabaseId, TenantId, VShardId};
-
-// ── PK extraction helper ─────────────────────────────────────────────────────
-
-/// Extract the primary-key bytes for a decoded columnar row, mirroring the
-/// non-sync planner's key precedence (`id`, `document_id`, `key`). Returns an
-/// empty `Vec` for headless rows (no PK column found, or PK is null/empty),
-/// which the caller binds to a fresh anonymous surrogate.
-///
-/// String rendering matches `sql_value_to_string` in the non-sync path so
-/// that a numeric id such as `Value::Integer(5)` produces `b"5"`, not
-/// `b"Int(5)"`, giving identical surrogate assignments across both paths.
-fn columnar_row_pk_bytes(row: &Value) -> Vec<u8> {
-    let map = match row {
-        Value::Object(m) => m,
-        _ => return Vec::new(),
-    };
-    ["id", "document_id", "key"]
-        .iter()
-        .find_map(|k| map.get(*k))
-        .map(pk_part_string)
-        .unwrap_or_default()
-        .into_bytes()
-}
-
-/// The primary-key bytes of a decoded row of a collection with a composite
-/// key: the identity string the SQL insert path content-addresses the row
-/// by. Empty when the row leaves a key column NULL or omitted, which binds a
-/// fresh anonymous surrogate.
-fn composite_row_pk_bytes(row: &Value, key_columns: &[String]) -> Vec<u8> {
-    let Value::Object(map) = row else {
-        return Vec::new();
-    };
-    crate::control::planner::sql_plan_convert::dml::composite_identity_of(key_columns, |column| {
-        map.get(column).and_then(nodedb_types::value_to_pk_string)
-    })
-    .unwrap_or_default()
-    .into_bytes()
-}
-
-/// One key value rendered as `sql_value_to_string` renders it. A value
-/// with no key form renders empty, which binds an anonymous surrogate.
-fn pk_part_string(value: &Value) -> String {
-    nodedb_types::value_to_pk_string(value).unwrap_or_default()
-}
 
 // ── Dispatcher trait ─────────────────────────────────────────────────────────
 
@@ -72,7 +31,7 @@ fn pk_part_string(value: &Value) -> String {
 /// Returns the raw `Response.payload` bytes from the Data Plane so that the
 /// handler can decode the [`SyncAckResult`] for gate status propagation.
 #[async_trait]
-pub trait ColumnarDispatcher: Send + Sync {
+pub trait ColumnarDispatcher: SyncRefusalDispatcher {
     /// Dispatch a batch of rows to the Data Plane for columnar ingest.
     ///
     /// `rows` contains one element per accepted row, each a `Vec<Value>`
@@ -301,6 +260,27 @@ impl<'a> ColumnarDispatcher for SharedStateColumnarDispatcher<'a> {
     }
 }
 
+#[async_trait]
+impl SyncRefusalDispatcher for SharedStateColumnarDispatcher<'_> {
+    async fn refuse(
+        &self,
+        tenant_id: TenantId,
+        collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::raft_dispatch::dispatch_sync_refusal(
+            self.shared,
+            tenant_id,
+            self.database_id,
+            collection,
+            provenance,
+            violation,
+        )
+        .await
+    }
+}
+
 // ── NoOp dispatcher (loud failure) ──────────────────────────────────────────
 
 /// Dispatcher used when `SharedState` is unavailable.
@@ -323,6 +303,21 @@ impl ColumnarDispatcher for NoOpColumnarDispatcher {
     }
 }
 
+#[async_trait]
+impl SyncRefusalDispatcher for NoOpColumnarDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        _provenance: SyncProvenance,
+        _violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        Err(super::raft_dispatch::noop_dispatch_error(
+            "columnar sync refusal",
+        ))
+    }
+}
+
 // ── Handler ──────────────────────────────────────────────────────────────────
 
 impl SyncSession {
@@ -330,6 +325,7 @@ impl SyncSession {
     /// Plane, and return an ACK frame.
     ///
     /// Typed outcomes preserve the durable frontier. Unknown outcomes close the session.
+    /// An authorization refusal consumes the frame's sequence and rejects it.
     /// Unauthenticated sessions receive a fence without dispatch.
     pub async fn handle_columnar_insert<D: ColumnarDispatcher>(
         &mut self,
@@ -387,6 +383,15 @@ impl SyncSession {
             "columnar insert: dispatching to Data Plane"
         );
 
+        let provenance = SyncProvenance {
+            producer_id: self.producer_id,
+            epoch: self.accepted_epoch,
+            stream_id: nodedb_types::sync::wire::stream_id_for(
+                nodedb_types::sync::wire::EngineKind::Columnar,
+                &msg.collection,
+            ),
+            seq: msg.seq,
+        };
         match dispatcher
             .dispatch_insert(
                 tenant_id,
@@ -394,15 +399,7 @@ impl SyncSession {
                 msg.collection.clone(),
                 decoded_rows,
                 msg.schema_bytes.clone(),
-                nodedb_types::sync::wire::SyncProvenance {
-                    producer_id: self.producer_id,
-                    epoch: self.accepted_epoch,
-                    stream_id: nodedb_types::sync::wire::stream_id_for(
-                        nodedb_types::sync::wire::EngineKind::Columnar,
-                        &msg.collection,
-                    ),
-                    seq: msg.seq,
-                },
+                provenance.clone(),
             )
             .await
         {
@@ -438,7 +435,14 @@ impl SyncSession {
                     error = %e,
                     "columnar insert dispatch returned an error"
                 );
-                let wire = super::ack_decode::decode_core_error(&e)?;
+                let wire = super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?;
                 let ack = ColumnarInsertAckMsg {
                     collection: msg.collection.clone(),
                     batch_id: msg.batch_id,

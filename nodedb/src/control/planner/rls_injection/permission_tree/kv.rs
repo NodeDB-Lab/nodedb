@@ -196,10 +196,10 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
         });
         match apply(&mut plan, &cache) {
-            Err(crate::Error::PlanError { detail }) => {
+            Err(crate::Error::PolicyUnenforceable { detail }) => {
                 assert!(detail.contains("sorted-index"), "got {detail}")
             }
-            other => panic!("expected PlanError refusal, got {other:?}"),
+            other => panic!("expected PolicyUnenforceable refusal, got {other:?}"),
         }
     }
 

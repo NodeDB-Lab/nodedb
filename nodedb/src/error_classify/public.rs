@@ -168,7 +168,9 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         Error::QuotaOvercommit { field, detail } => {
             NodeDbError::quota_overcommit(field.clone(), detail)
         }
-        Error::PlanError { detail } => NodeDbError::plan_error(detail),
+        Error::PlanError { detail } | Error::PolicyUnenforceable { detail } => {
+            NodeDbError::plan_error(detail)
+        }
         // `0A000` on every surface, the class `Unsupported` has as a
         // Data-Plane code.
         Error::FeatureNotSupported { detail } => {

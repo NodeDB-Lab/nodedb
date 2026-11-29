@@ -146,7 +146,8 @@ pub(super) fn classify_write(write: &ReplicatedWrite) -> WriteClass<'_> {
         | ReplicatedWrite::RedoAbandon { .. }
         | ReplicatedWrite::TenantPurge { .. }
         | ReplicatedWrite::CollectionConvert { .. }
-        | ReplicatedWrite::RetentionDrop { .. } => WriteClass::Applies,
+        | ReplicatedWrite::RetentionDrop { .. }
+        | ReplicatedWrite::SyncRefuse { .. } => WriteClass::Applies,
     }
 }
 

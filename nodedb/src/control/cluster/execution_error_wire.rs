@@ -122,6 +122,7 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::BackupKeyMismatch
         | crate::Error::QuotaOvercommit { .. }
         | crate::Error::PlanError { .. }
+        | crate::Error::PolicyUnenforceable { .. }
         | crate::Error::FeatureNotSupported { .. }
         | crate::Error::UndefinedFunction { .. }
         | crate::Error::UndefinedObject { .. }

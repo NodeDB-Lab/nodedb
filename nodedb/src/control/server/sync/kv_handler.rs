@@ -16,9 +16,11 @@
 use async_trait::async_trait;
 
 use nodedb_physical::physical_plan::KvOp;
+use nodedb_types::sync::violation::ViolationType;
 use nodedb_types::sync::wire::SyncProvenance;
 use nodedb_types::{QualifiedCollection, RlsWriteCheck};
 
+use super::authz_refusal::SyncRefusalDispatcher;
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::server::shared::clone_write::{
     CloneCheckedOutcome, InterceptAndAuthorizeParams, intercept_and_authorize,
@@ -47,12 +49,14 @@ pub struct KvPushWrite {
 
 /// Encapsulates the dispatch of a KV push.
 #[async_trait]
-pub trait KvPushDispatcher: Send + Sync {
+pub trait KvPushDispatcher: SyncRefusalDispatcher {
     /// Apply `write` and return the Data Plane's `SyncAckResult` payload.
     async fn apply(&self, tenant_id: TenantId, write: KvPushWrite) -> crate::Result<Vec<u8>>;
 
-    /// Move the stream mark past a frame Origin refused before it reached
-    /// the Data Plane, so the producer's next frame is not a gap.
+    /// Move the stream mark past a frame whose content Origin refused, or one
+    /// the clone copy-up applied outside the gate, so the producer's next
+    /// frame is not a gap. A frame refused for a missing grant takes
+    /// [`SyncRefusalDispatcher::refuse`] instead.
     async fn skip(
         &self,
         tenant_id: TenantId,
@@ -81,6 +85,15 @@ impl KvPushDispatcher for SharedStateKvDispatcher<'_> {
             resource: "authenticated sync identity required".into(),
         })?;
         let database_id = self.database_id;
+        // A put binds its key's surrogate below. A binding is a write of the
+        // collection, so the grant is checked before it.
+        super::raft_dispatch::authorize_sync_collection(
+            self.shared,
+            self.identity,
+            tenant_id,
+            database_id,
+            &write.collection,
+        )?;
         let request = crate::control::security::request_scope::ClientRequestScope::for_database(
             identity,
             self.shared.auth_stores(),
@@ -210,6 +223,27 @@ impl KvPushDispatcher for SharedStateKvDispatcher<'_> {
     }
 }
 
+#[async_trait]
+impl SyncRefusalDispatcher for SharedStateKvDispatcher<'_> {
+    async fn refuse(
+        &self,
+        tenant_id: TenantId,
+        collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::raft_dispatch::dispatch_sync_refusal(
+            self.shared,
+            tenant_id,
+            self.database_id,
+            collection,
+            provenance,
+            violation,
+        )
+        .await
+    }
+}
+
 // ── NoOp dispatcher (loud failure) ──────────────────────────────────────────
 
 /// Dispatcher used when `SharedState` is unavailable.
@@ -228,5 +262,18 @@ impl KvPushDispatcher for NoOpKvDispatcher {
         _provenance: SyncProvenance,
     ) -> crate::Result<Vec<u8>> {
         Err(super::raft_dispatch::noop_dispatch_error("kv push skip"))
+    }
+}
+
+#[async_trait]
+impl SyncRefusalDispatcher for NoOpKvDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        _provenance: SyncProvenance,
+        _violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        Err(super::raft_dispatch::noop_dispatch_error("kv sync refusal"))
     }
 }

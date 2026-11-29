@@ -92,7 +92,8 @@
 //! autocommit `VectorParams` / `VectorIndexDrop` record, and a transaction's
 //! redo record carries no index DDL. `DocumentOp::{BackfillIndex, DropIndex}`
 //! take it too, with their `DocumentIndexBuild` / `DocumentIndexRetire`
-//! records.
+//! records. `MetaOp::SyncRefuse` takes it as well: a sync session proposes
+//! it on its own `SyncRefuse` entry, and no transaction carries it.
 //!
 //! `DocumentOp::Truncate`, `KvOp::Truncate`, `VectorOp::DirectTruncate`,
 //! `ColumnarOp::Truncate`, and `TimeseriesOp::Truncate` classify `true`: in a

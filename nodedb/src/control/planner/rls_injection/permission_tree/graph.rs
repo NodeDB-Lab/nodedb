@@ -225,7 +225,7 @@ mod tests {
         });
         assert!(matches!(
             apply(&mut plan, &cache),
-            Err(crate::Error::PlanError { .. })
+            Err(crate::Error::PolicyUnenforceable { .. })
         ));
     }
 }

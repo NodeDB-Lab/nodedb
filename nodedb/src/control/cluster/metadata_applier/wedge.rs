@@ -111,6 +111,7 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::BackupKeyMismatch
         | crate::Error::QuotaOvercommit { .. }
         | crate::Error::PlanError { .. }
+        | crate::Error::PolicyUnenforceable { .. }
         | crate::Error::FeatureNotSupported { .. }
         | crate::Error::UndefinedFunction { .. }
         | crate::Error::UndefinedObject { .. }

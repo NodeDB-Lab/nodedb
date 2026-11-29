@@ -394,6 +394,11 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | MetaOp::RestoreRedo(_),
         ) => false,
 
+        // ---- Meta: sync refusal — encoded, but autocommit-only ----
+        // A sync session proposes it on its own `SyncRefuse` entry. No
+        // transaction carries it.
+        PhysicalPlan::Meta(MetaOp::SyncRefuse { .. }) => false,
+
         // ---- Array reads / DDL / Flush: `to_replicated_entry` returns `None` — matches oracle.
         PhysicalPlan::Array(
             ArrayOp::OpenArray { .. }
@@ -2198,6 +2203,22 @@ mod tests {
         for p in &plans {
             assert_matches_oracle(p);
         }
+    }
+
+    /// A sync refusal replicates on its own entry and never rides a
+    /// transaction.
+    #[test]
+    fn a_sync_refusal_is_encoded_but_not_buffered() {
+        assert_encoded_but_not_buffered(&PhysicalPlan::Meta(MetaOp::SyncRefuse {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+            provenance: nodedb_types::sync::wire::SyncProvenance {
+                producer_id: 1,
+                epoch: 1,
+                stream_id: 2,
+                seq: 3,
+            },
+            violation: nodedb_types::sync::violation::ViolationType::PermissionDenied,
+        }));
     }
 
     #[test]

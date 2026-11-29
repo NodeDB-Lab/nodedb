@@ -99,7 +99,12 @@ pub enum ColumnarDeleteOp {
         pks: Vec<Vec<u8>>,
     },
     /// Remove every row of the collection.
-    Truncate,
+    Truncate {
+        /// Remove every row version of a bitemporal collection with its rows.
+        /// Without it, a bitemporal collection closes each current row and
+        /// keeps its versions. The truncate then requires `Admin`.
+        erase_history: bool,
+    },
 }
 
 /// Columnar delete or truncate (client → server, 0xB0).
@@ -177,7 +182,9 @@ mod tests {
         let msg = ColumnarDeleteMsg {
             lite_id: "lite-1".into(),
             collection: "metrics".into(),
-            op: ColumnarDeleteOp::Truncate,
+            op: ColumnarDeleteOp::Truncate {
+                erase_history: true,
+            },
             batch_id: 1,
             producer_id: 3,
             epoch: 2,
@@ -185,6 +192,11 @@ mod tests {
         };
         let bytes = zerompk::to_msgpack_vec(&msg).expect("encode");
         let back: ColumnarDeleteMsg = zerompk::from_msgpack(&bytes).expect("decode");
-        assert_eq!(back.op, ColumnarDeleteOp::Truncate);
+        assert_eq!(
+            back.op,
+            ColumnarDeleteOp::Truncate {
+                erase_history: true
+            }
+        );
     }
 }

@@ -128,6 +128,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::BackupKeyMismatch
         | crate::Error::QuotaOvercommit { .. }
         | crate::Error::PlanError { .. }
+        | crate::Error::PolicyUnenforceable { .. }
         | crate::Error::FeatureNotSupported { .. }
         | crate::Error::UndefinedFunction { .. }
         | crate::Error::UndefinedObject { .. }
@@ -306,6 +307,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::BackupKeyMismatch
         | crate::Error::QuotaOvercommit { .. }
         | crate::Error::PlanError { .. }
+        | crate::Error::PolicyUnenforceable { .. }
         | crate::Error::FeatureNotSupported { .. }
         | crate::Error::UndefinedFunction { .. }
         | crate::Error::UndefinedObject { .. }

@@ -234,6 +234,7 @@ mod sync_announce_create;
 mod sync_compat;
 mod sync_handshake_jwt_auth;
 mod sync_purge_catch_up;
+mod sync_push_authz_refusal;
 mod sync_push_gating;
 mod sync_row_push_authorization;
 mod sync_row_push_valid_time;

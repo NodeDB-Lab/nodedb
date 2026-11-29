@@ -351,7 +351,8 @@ fn meta_read_key(op: &MetaOp) -> ReadKey {
         | MetaOp::CalvinResolve { .. }
         | MetaOp::ReadRedoStreamPage { .. }
         | MetaOp::ApplyTransactionRedo { .. }
-        | MetaOp::RestoreRedo(_) => ReadKey::Predicate,
+        | MetaOp::RestoreRedo(_)
+        | MetaOp::SyncRefuse { .. } => ReadKey::Predicate,
     }
 }
 

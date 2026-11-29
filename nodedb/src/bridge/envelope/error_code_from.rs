@@ -187,9 +187,9 @@ impl From<crate::Error> for ErrorCode {
                 Self::InvalidArgumentForPowerFunction { detail }
             }
             // `42601` (syntax_error), as the Control Plane gives both.
-            crate::Error::BadRequest { detail } | crate::Error::PlanError { detail } => {
-                Self::BadRequest { detail }
-            }
+            crate::Error::BadRequest { detail }
+            | crate::Error::PlanError { detail }
+            | crate::Error::PolicyUnenforceable { detail } => Self::BadRequest { detail },
             // `0A000` (feature_not_supported), as the Control Plane gives both.
             crate::Error::FeatureNotSupported { detail } => Self::Unsupported { detail },
             unsupported @ crate::Error::CrossCollectionNotColocated { .. } => Self::Unsupported {

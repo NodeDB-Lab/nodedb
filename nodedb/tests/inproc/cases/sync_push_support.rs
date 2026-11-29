@@ -177,6 +177,36 @@ impl Harness {
         }
     }
 
+    /// A sync session of the Lite producer `lite_id` at `epoch`,
+    /// authenticated as `subject` with `roles`. The server registers a
+    /// producer, so the session's sequenced pushes pass the idempotency gate.
+    pub async fn lite_session(
+        &self,
+        subject: &str,
+        roles: &[&str],
+        lite_id: &str,
+        epoch: u64,
+    ) -> (Ws, HandshakeAckMsg) {
+        let mut ws = self.connect().await;
+        let msg = HandshakeMsg {
+            jwt_token: self.token(subject, roles),
+            vector_clock: HashMap::new(),
+            subscribed_shapes: Vec::new(),
+            client_version: "sync-refusal-test".into(),
+            lite_id: lite_id.into(),
+            epoch,
+            wire_version: nodedb_types::sync::wire::SYNC_WIRE_VERSION,
+            last_server_watermark: 0,
+        };
+        send(&mut ws, SyncMessageType::Handshake, &msg).await;
+        let frame = next_of(&mut ws, SyncMessageType::HandshakeAck)
+            .await
+            .expect("handshake must be answered");
+        let ack: HandshakeAckMsg = frame.decode_body().expect("handshake ack decodes");
+        assert!(ack.success, "handshake rejected: {:?}", ack.error);
+        (ws, ack)
+    }
+
     /// A sync session authenticated as `subject` with `roles`.
     pub async fn session(&self, subject: &str, roles: &[&str]) -> Ws {
         let (mut ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{}", self.addr))
@@ -218,6 +248,19 @@ pub async fn send<T: zerompk::ToMessagePack>(ws: &mut Ws, msg_type: SyncMessageT
     ws.send(Message::Binary(frame.to_bytes().into()))
         .await
         .expect("frame send");
+}
+
+/// The next frame of `msg_type`, skipping every other frame. `None` when none
+/// arrives within [`PUSH_WAIT`] or the socket closes.
+pub async fn next_of(ws: &mut Ws, msg_type: SyncMessageType) -> Option<SyncFrame> {
+    let deadline = tokio::time::Instant::now() + PUSH_WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = next_frame(ws, remaining).await?;
+        if frame.msg_type == msg_type {
+            return Some(frame);
+        }
+    }
 }
 
 async fn next_frame(ws: &mut Ws, wait: Duration) -> Option<SyncFrame> {

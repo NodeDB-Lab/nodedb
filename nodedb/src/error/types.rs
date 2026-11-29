@@ -305,6 +305,13 @@ pub enum Error {
     #[error("query plan error: {detail}")]
     PlanError { detail: String },
 
+    /// An RLS write policy or a permission tree governs the target, and
+    /// this operation cannot be judged against it. The same plan is refused
+    /// the same way every time, so the refusal is final. Clients see it as a
+    /// plan error.
+    #[error("query plan error: {detail}")]
+    PolicyUnenforceable { detail: String },
+
     /// A statement asked for a SQL feature this server does not implement.
     /// Propagated from a planner refusal such as
     /// `SqlError::SequencePerRowUnsupported`; the pgwire layer renders this

@@ -84,6 +84,7 @@ pub mod spatial;
 pub mod spatial_refine;
 pub mod spatial_sync;
 pub mod spill;
+pub mod sync_refuse;
 pub mod text_index;
 pub mod text_rebuild;
 pub mod text_rows;

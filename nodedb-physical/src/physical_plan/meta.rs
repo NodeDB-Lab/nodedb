@@ -791,4 +791,17 @@ pub enum MetaOp {
     /// `(vshard_id, database_id, tenant_id, bytes)`. Each row names the led
     /// vShard its bytes count under. Only the storage sampler sends it.
     QueryStorageBytes { led_vshards: Vec<u32> },
+
+    /// Refuse one sequenced sync frame for good. The Control Plane refused
+    /// it before any of it reached the core, for example on a missing grant.
+    ///
+    /// The core admits `provenance` as an ingest of the frame would. A fresh
+    /// in-order frame consumes its sequence and answers `SyncRejected` with
+    /// `violation`. A duplicate, gapped or fenced frame answers its gate
+    /// status. The frame's data never travels, so nothing of it applies.
+    SyncRefuse {
+        collection: QualifiedCollection,
+        provenance: nodedb_types::sync::wire::SyncProvenance,
+        violation: nodedb_types::sync::violation::ViolationType,
+    },
 }

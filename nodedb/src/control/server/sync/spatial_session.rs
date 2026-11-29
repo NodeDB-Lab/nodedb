@@ -4,12 +4,17 @@
 //!
 //! Contains `SyncSession::handle_spatial_insert` and
 //! `SyncSession::handle_spatial_delete`.
+//!
+//! Typed core verdicts carry the durable frontier. Unknown outcomes close the
+//! session. An authorization refusal consumes the frame's sequence and
+//! rejects it, whether the surrogate step or the dispatch refused it.
 
 use tracing::{debug, error};
 
 use nodedb_types::geometry::SridGeometry;
 use nodedb_types::sync::wire::AckStatus;
 
+use super::ack_decode::EngineAckWire;
 use super::session::SyncSession;
 use super::spatial_handler::{SpatialDispatcher, SpatialInsertTarget};
 use super::wire::*;
@@ -57,13 +62,11 @@ impl SyncSession {
             }
         };
 
+        let tenant_id = self.tenant_id.unwrap_or(TenantId::new(0));
+        let provenance = self.spatial_provenance(&msg.collection, msg.seq);
+
         let surrogate = match dispatcher
-            .assign_surrogate(
-                self.database_id(),
-                self.tenant_id.unwrap_or(TenantId::new(0)),
-                &msg.collection,
-                &msg.doc_id,
-            )
+            .assign_surrogate(self.database_id(), tenant_id, &msg.collection, &msg.doc_id)
             .await
         {
             Ok(s) => s,
@@ -76,22 +79,18 @@ impl SyncSession {
                     error = %e,
                     "spatial sync: surrogate assignment failed"
                 );
-                let wire = spatial_ack_from_error(&e)?;
-                let ack = SpatialInsertAckMsg {
-                    collection: msg.collection.clone(),
-                    field: msg.field.clone(),
-                    doc_id: msg.doc_id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: false,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                return SyncFrame::try_encode(SyncMessageType::SpatialInsertAck, &ack);
+                let wire = super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?;
+                return insert_ack(msg, wire.refused());
             }
         };
 
-        let tenant_id = self.tenant_id.unwrap_or(TenantId::new(0));
         let vshard =
             nodedb_types::CollectionKey::from_bare(self.database_id(), &msg.collection).vshard();
 
@@ -115,32 +114,14 @@ impl SyncSession {
                     surrogate,
                     geometry,
                 },
-                nodedb_types::sync::wire::SyncProvenance {
-                    producer_id: self.producer_id,
-                    epoch: self.accepted_epoch,
-                    stream_id: nodedb_types::sync::wire::stream_id_for(
-                        nodedb_types::sync::wire::EngineKind::Spatial,
-                        &msg.collection,
-                    ),
-                    seq: msg.seq,
-                },
+                provenance.clone(),
             )
             .await
         {
             Ok(payload_bytes) => {
                 let wire = super::ack_decode::decode_core_ack(&payload_bytes)?;
                 self.mutations_processed += 1;
-                let ack = SpatialInsertAckMsg {
-                    collection: msg.collection.clone(),
-                    field: msg.field.clone(),
-                    doc_id: msg.doc_id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: wire.accepted,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                SyncFrame::try_encode(SyncMessageType::SpatialInsertAck, &ack)
+                insert_ack(msg, wire)
             }
             Err(e) => {
                 error!(
@@ -152,18 +133,15 @@ impl SyncSession {
                     error = %e,
                     "spatial insert dispatch failed"
                 );
-                let wire = spatial_ack_from_error(&e)?;
-                let ack = SpatialInsertAckMsg {
-                    collection: msg.collection.clone(),
-                    field: msg.field.clone(),
-                    doc_id: msg.doc_id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: false,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                SyncFrame::try_encode(SyncMessageType::SpatialInsertAck, &ack)
+                let wire = super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?;
+                insert_ack(msg, wire.refused())
             }
         }
     }
@@ -191,17 +169,15 @@ impl SyncSession {
             return SyncFrame::try_encode(SyncMessageType::SpatialDeleteAck, &ack);
         }
 
+        let tenant_id = self.tenant_id.unwrap_or(TenantId::new(0));
+        let provenance = self.spatial_provenance(&msg.collection, msg.seq);
+
         // A delete only reads the key's binding at the collection's home. A key
         // the home never bound names no row: the delete dispatches `None`,
         // which removes nothing and still advances the producer's sequence
         // through the idempotency gate.
         let surrogate = match dispatcher
-            .lookup_surrogate(
-                self.database_id(),
-                self.tenant_id.unwrap_or(TenantId::new(0)),
-                &msg.collection,
-                &msg.doc_id,
-            )
+            .lookup_surrogate(self.database_id(), tenant_id, &msg.collection, &msg.doc_id)
             .await
         {
             Ok(found) => found,
@@ -214,22 +190,18 @@ impl SyncSession {
                     error = %e,
                     "spatial sync: surrogate lookup failed for delete"
                 );
-                let wire = spatial_ack_from_error(&e)?;
-                let ack = SpatialDeleteAckMsg {
-                    collection: msg.collection.clone(),
-                    field: msg.field.clone(),
-                    doc_id: msg.doc_id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: false,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                return SyncFrame::try_encode(SyncMessageType::SpatialDeleteAck, &ack);
+                let wire = super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?;
+                return delete_ack(msg, wire.refused());
             }
         };
 
-        let tenant_id = self.tenant_id.unwrap_or(TenantId::new(0));
         let vshard =
             nodedb_types::CollectionKey::from_bare(self.database_id(), &msg.collection).vshard();
 
@@ -250,32 +222,14 @@ impl SyncSession {
                 msg.collection.clone(),
                 msg.field.clone(),
                 surrogate,
-                nodedb_types::sync::wire::SyncProvenance {
-                    producer_id: self.producer_id,
-                    epoch: self.accepted_epoch,
-                    stream_id: nodedb_types::sync::wire::stream_id_for(
-                        nodedb_types::sync::wire::EngineKind::Spatial,
-                        &msg.collection,
-                    ),
-                    seq: msg.seq,
-                },
+                provenance.clone(),
             )
             .await
         {
             Ok(payload_bytes) => {
                 let wire = super::ack_decode::decode_core_ack(&payload_bytes)?;
                 self.mutations_processed += 1;
-                let ack = SpatialDeleteAckMsg {
-                    collection: msg.collection.clone(),
-                    field: msg.field.clone(),
-                    doc_id: msg.doc_id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: wire.accepted,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                SyncFrame::try_encode(SyncMessageType::SpatialDeleteAck, &ack)
+                delete_ack(msg, wire)
             }
             Err(e) => {
                 error!(
@@ -287,36 +241,57 @@ impl SyncSession {
                     error = %e,
                     "spatial delete dispatch failed"
                 );
-                let wire = spatial_ack_from_error(&e)?;
-                let ack = SpatialDeleteAckMsg {
-                    collection: msg.collection.clone(),
-                    field: msg.field.clone(),
-                    doc_id: msg.doc_id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: false,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                SyncFrame::try_encode(SyncMessageType::SpatialDeleteAck, &ack)
+                let wire = super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?;
+                delete_ack(msg, wire.refused())
             }
+        }
+    }
+
+    /// The provenance of the frame at `seq` on `collection`'s spatial stream.
+    fn spatial_provenance(&self, collection: &str, seq: u64) -> SyncProvenance {
+        SyncProvenance {
+            producer_id: self.producer_id,
+            epoch: self.accepted_epoch,
+            stream_id: nodedb_types::sync::wire::stream_id_for(
+                nodedb_types::sync::wire::EngineKind::Spatial,
+                collection,
+            ),
+            seq,
         }
     }
 }
 
-/// Authorization cannot consume a producer's sequence before core admission.
-fn spatial_ack_from_error(error: &crate::Error) -> Option<super::ack_decode::EngineAckWire> {
-    if matches!(
-        error,
-        crate::Error::RejectedAuthz { .. }
-            | crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::RejectedAuthz { .. })
-    ) {
-        return Some(super::ack_decode::EngineAckWire {
-            accepted: false,
-            reject_reason: Some(error.to_string()),
-            applied_seq: 0,
-            status: AckStatus::Fenced,
-        });
-    }
-    super::ack_decode::decode_core_error(error)
+fn insert_ack(msg: &SpatialInsertMsg, wire: EngineAckWire) -> Option<SyncFrame> {
+    let ack = SpatialInsertAckMsg {
+        collection: msg.collection.clone(),
+        field: msg.field.clone(),
+        doc_id: msg.doc_id.clone(),
+        batch_id: msg.batch_id,
+        accepted: wire.accepted,
+        reject_reason: wire.reject_reason,
+        applied_seq: wire.applied_seq,
+        status: wire.status,
+    };
+    SyncFrame::try_encode(SyncMessageType::SpatialInsertAck, &ack)
+}
+
+fn delete_ack(msg: &SpatialDeleteMsg, wire: EngineAckWire) -> Option<SyncFrame> {
+    let ack = SpatialDeleteAckMsg {
+        collection: msg.collection.clone(),
+        field: msg.field.clone(),
+        doc_id: msg.doc_id.clone(),
+        batch_id: msg.batch_id,
+        accepted: wire.accepted,
+        reject_reason: wire.reject_reason,
+        applied_seq: wire.applied_seq,
+        status: wire.status,
+    };
+    SyncFrame::try_encode(SyncMessageType::SpatialDeleteAck, &ack)
 }

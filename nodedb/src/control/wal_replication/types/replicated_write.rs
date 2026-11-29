@@ -1171,6 +1171,15 @@ pub enum ReplicatedWrite {
         owner: nodedb_physical::physical_plan::DocIndexOwner,
         fence: nodedb_physical::physical_plan::DocIndexFence,
     },
+    /// A sync frame the proposer's Control Plane refused before any of it
+    /// applied. Carries every field of `MetaOp::SyncRefuse`. Every replica
+    /// consumes the frame's sequence at this log position, so the stream
+    /// mark agrees on every replica.
+    SyncRefuse {
+        collection: String,
+        provenance: nodedb_types::sync::wire::SyncProvenance,
+        violation: nodedb_types::sync::violation::ViolationType,
+    },
 }
 
 #[cfg(test)]
@@ -1411,6 +1420,16 @@ mod tests {
                 field: "$.email".into(),
                 owner: nodedb_physical::physical_plan::DocIndexOwner::Declared,
                 fence: nodedb_physical::physical_plan::DocIndexFence::default(),
+            },
+            ReplicatedWrite::SyncRefuse {
+                collection: "orders".into(),
+                provenance: nodedb_types::sync::wire::SyncProvenance {
+                    producer_id: 9,
+                    epoch: 2,
+                    stream_id: 4,
+                    seq: 11,
+                },
+                violation: nodedb_types::sync::violation::ViolationType::PermissionDenied,
             },
         ];
 

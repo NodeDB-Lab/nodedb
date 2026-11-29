@@ -182,6 +182,12 @@ pub(crate) async fn execute_plan_all_local_cores(
                          sends it to every core itself"
                     .into(),
             }),
+            // One stream mark lives on the core of the collection's vShard.
+            MetaOp::SyncRefuse { .. } => Err(crate::Error::Internal {
+                detail: "SyncRefuse reached the all-core fan; a sync session proposes it \
+                         on the collection's vShard"
+                    .into(),
+            }),
             // One image per core, kept apart by core id. A merged payload
             // loses which core each image belongs to.
             MetaOp::CreateSnapshot => Err(crate::Error::Internal {

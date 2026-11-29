@@ -4,11 +4,16 @@
 //!
 //! Contains the `SyncSession::handle_vector_insert` and
 //! `SyncSession::handle_vector_delete` methods.
+//!
+//! Typed core verdicts carry the durable frontier. Unknown outcomes close the
+//! session. An authorization refusal consumes the frame's sequence and
+//! rejects it, whether the surrogate step or the dispatch refused it.
 
 use tracing::{debug, error};
 
 use nodedb_types::sync::wire::AckStatus;
 
+use super::ack_decode::EngineAckWire;
 use super::session::SyncSession;
 use super::vector_handler::{VectorDispatcher, VectorInsertParams};
 use super::wire::*;
@@ -39,13 +44,11 @@ impl SyncSession {
             return SyncFrame::try_encode(SyncMessageType::VectorInsertAck, &ack);
         }
 
+        let tenant_id = self.tenant_id.unwrap_or(TenantId::new(0));
+        let provenance = self.vector_provenance(&msg.collection, msg.seq);
+
         let surrogate = match dispatcher
-            .assign_surrogate(
-                self.database_id(),
-                self.tenant_id.unwrap_or(TenantId::new(0)),
-                &msg.collection,
-                &msg.id,
-            )
+            .assign_surrogate(self.database_id(), tenant_id, &msg.collection, &msg.id)
             .await
         {
             Ok(s) => s,
@@ -58,11 +61,18 @@ impl SyncSession {
                     error = %e,
                     "vector sync: surrogate assignment failed"
                 );
-                return None;
+                let wire = super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?;
+                return insert_ack(msg, wire.refused());
             }
         };
 
-        let tenant_id = self.tenant_id.unwrap_or(TenantId::new(0));
         let vshard =
             nodedb_types::CollectionKey::from_bare(self.database_id(), &msg.collection).vshard();
 
@@ -88,31 +98,14 @@ impl SyncSession {
                     surrogate,
                     pk_bytes: Some(msg.id.as_bytes().to_vec()),
                 },
-                nodedb_types::sync::wire::SyncProvenance {
-                    producer_id: self.producer_id,
-                    epoch: self.accepted_epoch,
-                    stream_id: nodedb_types::sync::wire::stream_id_for(
-                        nodedb_types::sync::wire::EngineKind::Vector,
-                        &msg.collection,
-                    ),
-                    seq: msg.seq,
-                },
+                provenance.clone(),
             )
             .await
         {
             Ok(payload_bytes) => {
-                let wire = vector_ack_from_payload(&payload_bytes)?;
+                let wire = super::ack_decode::decode_core_ack(&payload_bytes)?;
                 self.mutations_processed += 1;
-                let ack = VectorInsertAckMsg {
-                    collection: msg.collection.clone(),
-                    id: msg.id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: wire.accepted,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                SyncFrame::try_encode(SyncMessageType::VectorInsertAck, &ack)
+                insert_ack(msg, wire)
             }
             Err(e) => {
                 error!(
@@ -123,17 +116,15 @@ impl SyncSession {
                     error = %e,
                     "vector insert dispatch failed"
                 );
-                let wire = vector_ack_from_error(&e)?;
-                let ack = VectorInsertAckMsg {
-                    collection: msg.collection.clone(),
-                    id: msg.id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: false,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                SyncFrame::try_encode(SyncMessageType::VectorInsertAck, &ack)
+                let wire = super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?;
+                insert_ack(msg, wire.refused())
             }
         }
     }
@@ -160,17 +151,15 @@ impl SyncSession {
             return SyncFrame::try_encode(SyncMessageType::VectorDeleteAck, &ack);
         }
 
+        let tenant_id = self.tenant_id.unwrap_or(TenantId::new(0));
+        let provenance = self.vector_provenance(&msg.collection, msg.seq);
+
         // A delete only reads the key's binding at the collection's home. A key
         // the home never bound names no row: the delete dispatches `None`,
         // which removes nothing and still advances the producer's sequence
         // through the idempotency gate.
         let surrogate = match dispatcher
-            .lookup_surrogate(
-                self.database_id(),
-                self.tenant_id.unwrap_or(TenantId::new(0)),
-                &msg.collection,
-                &msg.id,
-            )
+            .lookup_surrogate(self.database_id(), tenant_id, &msg.collection, &msg.id)
             .await
         {
             Ok(found) => found,
@@ -183,11 +172,18 @@ impl SyncSession {
                     error = %e,
                     "vector sync: surrogate lookup failed for delete"
                 );
-                return None;
+                let wire = super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?;
+                return delete_ack(msg, wire.refused());
             }
         };
 
-        let tenant_id = self.tenant_id.unwrap_or(TenantId::new(0));
         let vshard =
             nodedb_types::CollectionKey::from_bare(self.database_id(), &msg.collection).vshard();
 
@@ -207,31 +203,14 @@ impl SyncSession {
                 msg.collection.clone(),
                 surrogate,
                 msg.field_name.clone(),
-                nodedb_types::sync::wire::SyncProvenance {
-                    producer_id: self.producer_id,
-                    epoch: self.accepted_epoch,
-                    stream_id: nodedb_types::sync::wire::stream_id_for(
-                        nodedb_types::sync::wire::EngineKind::Vector,
-                        &msg.collection,
-                    ),
-                    seq: msg.seq,
-                },
+                provenance.clone(),
             )
             .await
         {
             Ok(payload_bytes) => {
-                let wire = vector_ack_from_payload(&payload_bytes)?;
+                let wire = super::ack_decode::decode_core_ack(&payload_bytes)?;
                 self.mutations_processed += 1;
-                let ack = VectorDeleteAckMsg {
-                    collection: msg.collection.clone(),
-                    id: msg.id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: wire.accepted,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                SyncFrame::try_encode(SyncMessageType::VectorDeleteAck, &ack)
+                delete_ack(msg, wire)
             }
             Err(e) => {
                 error!(
@@ -242,106 +221,55 @@ impl SyncSession {
                     error = %e,
                     "vector delete dispatch failed"
                 );
-                let wire = vector_ack_from_error(&e)?;
-                let ack = VectorDeleteAckMsg {
-                    collection: msg.collection.clone(),
-                    id: msg.id.clone(),
-                    batch_id: msg.batch_id,
-                    accepted: false,
-                    reject_reason: wire.reject_reason,
-                    applied_seq: wire.applied_seq,
-                    status: wire.status,
-                };
-                SyncFrame::try_encode(SyncMessageType::VectorDeleteAck, &ack)
+                let wire = super::authz_refusal::settle_dispatch_error(
+                    dispatcher,
+                    tenant_id,
+                    &msg.collection,
+                    provenance,
+                    &e,
+                )
+                .await?;
+                delete_ack(msg, wire.refused())
             }
+        }
+    }
+
+    /// The provenance of the frame at `seq` on `collection`'s vector stream.
+    fn vector_provenance(&self, collection: &str, seq: u64) -> SyncProvenance {
+        SyncProvenance {
+            producer_id: self.producer_id,
+            epoch: self.accepted_epoch,
+            stream_id: nodedb_types::sync::wire::stream_id_for(
+                nodedb_types::sync::wire::EngineKind::Vector,
+                collection,
+            ),
+            seq,
         }
     }
 }
 
-/// Only a decoded core verdict names a durable stream frontier.
-fn vector_ack_from_payload(payload: &[u8]) -> Option<super::ack_decode::EngineAckWire> {
-    let result: nodedb_types::sync::wire::SyncAckResult = zerompk::from_msgpack(payload).ok()?;
-    Some(super::ack_decode::EngineAck::from_result(result).into_wire())
+fn insert_ack(msg: &VectorInsertMsg, wire: EngineAckWire) -> Option<SyncFrame> {
+    let ack = VectorInsertAckMsg {
+        collection: msg.collection.clone(),
+        id: msg.id.clone(),
+        batch_id: msg.batch_id,
+        accepted: wire.accepted,
+        reject_reason: wire.reject_reason,
+        applied_seq: wire.applied_seq,
+        status: wire.status,
+    };
+    SyncFrame::try_encode(SyncMessageType::VectorInsertAck, &ack)
 }
 
-/// Unknown outcomes close the connection so the same sequence is retried.
-fn vector_ack_from_error(error: &crate::Error) -> Option<super::ack_decode::EngineAckWire> {
-    use crate::bridge::envelope::ErrorCode;
-    let crate::Error::DataPlane(code) = error else {
-        return None;
+fn delete_ack(msg: &VectorDeleteMsg, wire: EngineAckWire) -> Option<SyncFrame> {
+    let ack = VectorDeleteAckMsg {
+        collection: msg.collection.clone(),
+        id: msg.id.clone(),
+        batch_id: msg.batch_id,
+        accepted: wire.accepted,
+        reject_reason: wire.reject_reason,
+        applied_seq: wire.applied_seq,
+        status: wire.status,
     };
-    let ack = match code {
-        ErrorCode::SyncRejected {
-            violation,
-            applied_seq,
-            ..
-        } => super::ack_decode::EngineAck::Rejected {
-            violation: violation.clone(),
-            applied_seq: *applied_seq,
-        },
-        ErrorCode::SyncNotApplied { hold, applied_seq } => super::ack_decode::EngineAck::Status {
-            status: hold.ack_status(),
-            applied_seq: *applied_seq,
-        },
-        _ => return None,
-    };
-    Some(ack.into_wire())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nodedb_types::sync::violation::ViolationType;
-    use nodedb_types::sync::wire::{SyncAckResult, SyncProvenance};
-
-    #[test]
-    fn an_unreadable_vector_outcome_closes_without_claiming_a_frontier() {
-        assert!(vector_ack_from_payload(b"invalid msgpack").is_none());
-        assert!(
-            vector_ack_from_error(&crate::Error::Internal {
-                detail: "storage unavailable".into()
-            })
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn vector_terminal_payload_preserves_the_consumed_sequence() {
-        let bytes =
-            zerompk::to_msgpack_vec(&SyncAckResult::rejected(ViolationType::PermissionDenied, 7))
-                .unwrap();
-        let ack = vector_ack_from_payload(&bytes).unwrap();
-        assert_eq!(ack.applied_seq, 7);
-        assert!(!ack.accepted);
-        assert!(matches!(ack.status, AckStatus::Rejected { .. }));
-    }
-
-    #[test]
-    fn a_typed_gate_rejection_preserves_its_actual_frontier() {
-        let error = crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::SyncRejected {
-            violation: ViolationType::PermissionDenied,
-            applied_seq: 7,
-            provenance: SyncProvenance {
-                producer_id: 2,
-                epoch: 1,
-                stream_id: 3,
-                seq: 7,
-            },
-        });
-        let ack = vector_ack_from_error(&error).unwrap();
-        assert_eq!(ack.applied_seq, 7);
-        assert!(!ack.accepted);
-        assert!(matches!(ack.status, AckStatus::Rejected { .. }));
-    }
-
-    #[test]
-    fn a_typed_gap_preserves_the_actual_expected_sequence() {
-        let error = crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::SyncNotApplied {
-            hold: crate::bridge::envelope::SyncHold::Gap { expected: 5 },
-            applied_seq: 4,
-        });
-        let ack = vector_ack_from_error(&error).unwrap();
-        assert_eq!(ack.applied_seq, 4);
-        assert_eq!(ack.status, AckStatus::Gap { expected: 5 });
-    }
+    SyncFrame::try_encode(SyncMessageType::VectorDeleteAck, &ack)
 }

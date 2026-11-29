@@ -134,7 +134,9 @@ impl ReplicatedWrite {
             // a purge removes entries. Neither stamps a version.
             | Self::DocIndexBuild { .. }
             | Self::DocIndexRetire { .. }
-            | Self::ConstraintChange { .. } => None,
+            | Self::ConstraintChange { .. }
+            // A sync refusal moves a stream mark and lands no version.
+            | Self::SyncRefuse { .. } => None,
         }
     }
 }

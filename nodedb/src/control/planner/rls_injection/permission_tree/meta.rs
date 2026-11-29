@@ -120,6 +120,10 @@ pub(super) fn apply_meta(ctx: &PermCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         | MetaOp::ReadRedoStreamPage { .. }
         | MetaOp::ApplyTransactionRedo { .. }
         | MetaOp::RestoreRedo(_) => Ok(()),
+
+        // A sync refusal carries no row. It consumes the sequence of a frame
+        // the Control Plane already refused.
+        MetaOp::SyncRefuse { .. } => Ok(()),
     }
 }
 
@@ -161,7 +165,7 @@ mod tests {
         });
         assert!(matches!(
             apply(&mut plan, &cache),
-            Err(crate::Error::PlanError { .. })
+            Err(crate::Error::PolicyUnenforceable { .. })
         ));
     }
 }

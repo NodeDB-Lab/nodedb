@@ -157,6 +157,12 @@ impl CoreLoop {
                 self.execute_query_storage_bytes(task, led_vshards)
             }
 
+            MetaOp::SyncRefuse {
+                provenance,
+                violation,
+                ..
+            } => self.execute_sync_refuse(task, provenance, violation),
+
             MetaOp::ConvertCollection {
                 collection,
                 target_type,

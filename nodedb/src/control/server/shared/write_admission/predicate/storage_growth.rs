@@ -84,7 +84,7 @@ fn removes_data(plan: &PhysicalPlan) -> bool {
 }
 
 /// A write-class plan that stores no new row: a schema install, an index
-/// drop, a TTL change, a guard read, or a derived-state fold.
+/// drop, a TTL change, a guard read, a derived-state fold, or a sync refusal.
 fn adds_no_row(plan: &PhysicalPlan) -> bool {
     matches!(
         plan,
@@ -103,6 +103,7 @@ fn adds_no_row(plan: &PhysicalPlan) -> bool {
             | PhysicalPlan::Columnar(ColumnarOp::ResolveDml { .. })
             | PhysicalPlan::Document(DocumentOp::ApplyBalanceDelta { .. })
             | PhysicalPlan::Timeseries(TimeseriesOp::RefreshAggregate { .. })
+            | PhysicalPlan::Meta(MetaOp::SyncRefuse { .. })
     )
 }
 

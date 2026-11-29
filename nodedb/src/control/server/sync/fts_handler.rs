@@ -16,7 +16,10 @@
 use async_trait::async_trait;
 
 use nodedb_types::Surrogate;
+use nodedb_types::sync::violation::ViolationType;
+use nodedb_types::sync::wire::SyncProvenance;
 
+use super::authz_refusal::SyncRefusalDispatcher;
 use crate::control::server::dispatch_utils::RecordOwner;
 use crate::types::{DatabaseId, TenantId, VShardId};
 
@@ -27,7 +30,7 @@ use crate::types::{DatabaseId, TenantId, VShardId};
 /// Returns the raw `Response.payload` bytes so the handler can decode the
 /// [`SyncAckResult`] for gate status propagation to the Lite client.
 #[async_trait]
-pub trait FtsDispatcher: Send + Sync {
+pub trait FtsDispatcher: SyncRefusalDispatcher {
     /// Index a document's `(field, text)` pairs on the Data Plane. Empty
     /// `fields` remove the document from every index.
     async fn dispatch_index(
@@ -162,6 +165,14 @@ impl<'a> FtsDispatcher for SharedStateFtsDispatcher<'a> {
         collection: &str,
         doc_id: &str,
     ) -> crate::Result<Surrogate> {
+        // A binding is a write of the collection: no grant, no binding.
+        super::raft_dispatch::authorize_sync_collection(
+            self.shared,
+            self.identity,
+            tenant_id,
+            database_id,
+            collection,
+        )?;
         crate::control::server::surrogate_exchange::assign_surrogate_routed(
             self.shared,
             nodedb_types::CollectionKey::from_bare(database_id, collection),
@@ -179,12 +190,40 @@ impl<'a> FtsDispatcher for SharedStateFtsDispatcher<'a> {
         collection: &str,
         doc_id: &str,
     ) -> crate::Result<Option<Surrogate>> {
+        super::raft_dispatch::authorize_sync_collection(
+            self.shared,
+            self.identity,
+            tenant_id,
+            database_id,
+            collection,
+        )?;
         crate::control::server::surrogate_exchange::lookup_surrogate_routed(
             self.shared,
             nodedb_types::CollectionKey::from_bare(database_id, collection),
             tenant_id,
             doc_id.as_bytes(),
             crate::types::TraceId::ZERO,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl SyncRefusalDispatcher for SharedStateFtsDispatcher<'_> {
+    async fn refuse(
+        &self,
+        tenant_id: TenantId,
+        collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::raft_dispatch::dispatch_sync_refusal(
+            self.shared,
+            tenant_id,
+            self.database_id,
+            collection,
+            provenance,
+            violation,
         )
         .await
     }
@@ -241,6 +280,21 @@ impl FtsDispatcher for NoOpFtsDispatcher {
     ) -> crate::Result<Option<Surrogate>> {
         Err(super::raft_dispatch::noop_dispatch_error(
             "fts surrogate lookup",
+        ))
+    }
+}
+
+#[async_trait]
+impl SyncRefusalDispatcher for NoOpFtsDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        _provenance: SyncProvenance,
+        _violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        Err(super::raft_dispatch::noop_dispatch_error(
+            "fts sync refusal",
         ))
     }
 }

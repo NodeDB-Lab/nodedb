@@ -4,6 +4,7 @@ use nodedb_types::sync::wire::AckStatus;
 
 use std::sync::{Arc, Mutex};
 
+use super::super::authz_refusal::SyncRefusalDispatcher;
 use super::super::session::SyncSession;
 use super::super::wire::*;
 use super::*;
@@ -20,6 +21,8 @@ struct MockDispatcher {
     assigned: Arc<Mutex<Vec<String>>>,
     /// The target each `dispatch_delete` carried.
     deleted: Arc<Mutex<Vec<Option<Surrogate>>>>,
+    /// Every surrogate step refuses for a missing grant.
+    refuse_surrogates: bool,
 }
 
 impl MockDispatcher {
@@ -34,6 +37,7 @@ impl MockDispatcher {
                 bound: None,
                 assigned: Arc::default(),
                 deleted: Arc::default(),
+                refuse_surrogates: false,
             },
             inserts,
             deletes,
@@ -50,7 +54,19 @@ impl MockDispatcher {
             bound: None,
             assigned: Arc::default(),
             deleted: Arc::default(),
+            refuse_surrogates: false,
         }
+    }
+
+    /// The refusal a surrogate step meets when the identity lacks the grant.
+    fn surrogate_refusal(&self) -> crate::Result<()> {
+        if self.refuse_surrogates {
+            return Err(crate::Error::RejectedAuthz {
+                tenant_id: TenantId::new(0),
+                resource: "collection 'vecs'".into(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -108,6 +124,7 @@ impl VectorDispatcher for MockDispatcher {
         _collection: &str,
         doc_id: &str,
     ) -> crate::Result<Surrogate> {
+        self.surrogate_refusal()?;
         self.assigned.lock().unwrap().push(doc_id.to_string());
         Ok(Surrogate::new(1))
     }
@@ -119,7 +136,21 @@ impl VectorDispatcher for MockDispatcher {
         _collection: &str,
         _doc_id: &str,
     ) -> crate::Result<Option<Surrogate>> {
+        self.surrogate_refusal()?;
         Ok(self.bound)
+    }
+}
+
+#[async_trait]
+impl SyncRefusalDispatcher for MockDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::super::test_support::mock_refused(provenance, violation)
     }
 }
 
@@ -313,4 +344,40 @@ async fn an_invalid_collection_qualifier_is_fenced_without_surrogate_assignment(
     assert_eq!(ack.applied_seq, 0);
     assert!(mock.assigned.lock().unwrap().is_empty());
     assert!(inserts.lock().unwrap().is_empty());
+}
+
+/// A surrogate step refused for a missing grant consumes the frame's
+/// sequence. Each frame is rejected at its own seq, and nothing dispatches.
+#[tokio::test]
+async fn a_refused_surrogate_step_rejects_at_the_frame_sequence() {
+    let mut session = make_session();
+    session.authenticated = true;
+    let (mut mock, inserts, deletes) = MockDispatcher::ok();
+    mock.refuse_surrogates = true;
+    let mut insert = make_insert_msg("vecs", "v1", vec![1.0]);
+    insert.seq = 3;
+
+    let ack: VectorInsertAckMsg = session
+        .handle_vector_insert(&insert, &mock)
+        .await
+        .expect("a refusal is a verdict")
+        .decode_body()
+        .unwrap();
+    assert!(!ack.accepted);
+    assert_eq!(ack.applied_seq, 3);
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+
+    let mut delete = make_delete_msg("vecs", "v1");
+    delete.seq = 4;
+    let ack: VectorDeleteAckMsg = session
+        .handle_vector_delete(&delete, &mock)
+        .await
+        .expect("a refusal is a verdict")
+        .decode_body()
+        .unwrap();
+    assert!(!ack.accepted);
+    assert_eq!(ack.applied_seq, 4);
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+    assert!(inserts.lock().unwrap().is_empty());
+    assert!(deletes.lock().unwrap().is_empty());
 }

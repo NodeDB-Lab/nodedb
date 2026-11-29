@@ -81,6 +81,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::BackupKeyMismatch
         | Error::QuotaOvercommit { .. }
         | Error::PlanError { .. }
+        | Error::PolicyUnenforceable { .. }
         | Error::FeatureNotSupported { .. }
         | Error::UndefinedFunction { .. }
         | Error::UndefinedObject { .. }

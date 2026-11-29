@@ -108,6 +108,14 @@ impl SharedState {
             // restart never raises its marks again.
             s.tenant_marks =
                 crate::control::state::tenant_marks::TenantMarks::load(credentials.catalog())?;
+            // The sync producer registry lives on the durable catalog, as in
+            // production boot. A Lite handshake then registers a producer, and
+            // the gate sequences that producer's pushes.
+            s.producer_registry = Some(Arc::new(
+                crate::control::sync_producer::SyncProducerRegistry::open(Arc::new(
+                    credentials.catalog().clone(),
+                ))?,
+            ));
             // The new store replaces the one `new_inner` connected.
             super::buses_init::connect_credential_store(
                 &credentials,

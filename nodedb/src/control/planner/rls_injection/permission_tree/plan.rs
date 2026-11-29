@@ -15,7 +15,7 @@
 //!   narrow.
 //! - **Refuse** — the op touches a governed collection through a result shape
 //!   that cannot carry the subtree filter, so the plan is rejected with
-//!   `Error::PlanError`.
+//!   `Error::PolicyUnenforceable`.
 //! - **No-op** — the op is DDL, maintenance, a control action, or an operation
 //!   whose plan carries no resolvable collection.
 //!
@@ -212,17 +212,18 @@ pub(super) mod test_support {
         apply(plan, &PermissionCache::new())
     }
 
-    /// Assert the pass refused with a typed plan error naming `collection`.
+    /// Assert the pass refused with a typed policy refusal naming
+    /// `collection`.
     pub(in crate::control::planner::rls_injection::permission_tree) fn assert_refused(
         result: crate::Result<()>,
         collection: &str,
     ) {
         match result {
-            Err(crate::Error::PlanError { detail }) => assert!(
+            Err(crate::Error::PolicyUnenforceable { detail }) => assert!(
                 detail.contains(collection),
                 "refusal must name the collection; got {detail}"
             ),
-            other => panic!("expected PlanError refusal, got {other:?}"),
+            other => panic!("expected PolicyUnenforceable refusal, got {other:?}"),
         }
     }
 

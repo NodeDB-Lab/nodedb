@@ -21,9 +21,9 @@ impl GatewayErrorMap {
                 format!("NOTFOUND collection \"{collection}\" does not exist")
             }
             Error::RejectedAuthz { .. } => format!("NOPERM {}", err),
-            Error::BadRequest { detail } | Error::PlanError { detail } => {
-                format!("ERR {detail}")
-            }
+            Error::BadRequest { detail }
+            | Error::PlanError { detail }
+            | Error::PolicyUnenforceable { detail } => format!("ERR {detail}"),
             Error::RejectedConstraint { detail, .. } => format!("CONSTRAINT {detail}"),
             Error::TypeMismatch { detail, .. } => format!("WRONGTYPE {detail}"),
             Error::RetryableSchemaChanged { .. } => format!("ERR {err}"),

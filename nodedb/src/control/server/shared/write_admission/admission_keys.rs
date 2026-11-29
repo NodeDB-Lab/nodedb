@@ -35,6 +35,7 @@
 //! - A resolved write locks the rows it names, as a row write does.
 //! - A CRDT sync delta locks its document's id key, as a CRDT row write does.
 //! - A text or spatial index write locks its collection `Intent`.
+//! - A sync refusal locks its collection `Intent`. It writes no row.
 //! - A transaction batch takes the keys of every plan it carries.
 //! - Any other write locks every collection it writes `Exclusive`.
 //!
@@ -170,6 +171,11 @@ fn plan_key_sets(plan: &PhysicalPlan) -> crate::Result<(Vec<EngineKeySet>, bool)
             collection.as_str(),
             surrogates.iter().map(|surrogate| surrogate.as_u32()),
         ),
+        // A sync refusal writes no row. Its collection `Intent` orders it as
+        // an append of its stream orders.
+        PhysicalPlan::Meta(MetaOp::SyncRefuse { collection, .. }) => {
+            keys.rows(collection.as_str(), []);
+        }
         PhysicalPlan::Meta(MetaOp::TransactionBatch { plans, .. }) => {
             let mut sets = Vec::new();
             for inner in plans.iter().filter(|inner| is_write_plan(inner)) {

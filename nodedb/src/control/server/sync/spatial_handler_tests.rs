@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::super::authz_refusal::SyncRefusalDispatcher;
 use super::super::session::SyncSession;
 use super::super::wire::*;
 use super::*;
@@ -125,6 +126,19 @@ impl SpatialDispatcher for MockDispatcher {
         _doc_id: &str,
     ) -> crate::Result<Option<Surrogate>> {
         Ok(self.bound)
+    }
+}
+
+#[async_trait]
+impl SyncRefusalDispatcher for MockDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::super::test_support::mock_refused(provenance, violation)
     }
 }
 
@@ -392,28 +406,28 @@ async fn typed_core_payloads_and_errors_preserve_exact_spatial_frontiers() {
     }
 }
 
+/// A pre-admission authorization refusal consumes the frame's sequence, so
+/// each frame is rejected at its own seq. A fence stalls the stream.
 #[tokio::test]
-async fn pre_admission_authorization_refusals_are_fenced_without_a_frontier() {
+async fn pre_admission_authorization_refusals_reject_at_the_frame_sequence() {
     let mut session = make_session();
     session.authenticated = true;
     let (mut mock, _, _) = MockDispatcher::ok();
     mock.error_code = Some(crate::bridge::envelope::ErrorCode::RejectedAuthz {
         resource: "not authorized".to_owned(),
     });
-    let frame = session
-        .handle_spatial_insert(&make_insert_msg("places", "loc", "a"), &mock)
-        .await
-        .unwrap();
+    let mut insert = make_insert_msg("places", "loc", "a");
+    insert.seq = 3;
+    let frame = session.handle_spatial_insert(&insert, &mock).await.unwrap();
     let ack: SpatialInsertAckMsg = frame.decode_body().unwrap();
-    assert_eq!(ack.status, AckStatus::Fenced);
-    assert_eq!(ack.applied_seq, 0);
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+    assert_eq!(ack.applied_seq, 3);
     assert!(!ack.accepted);
-    let frame = session
-        .handle_spatial_delete(&make_delete_msg("places", "loc", "a"), &mock)
-        .await
-        .unwrap();
+    let mut delete = make_delete_msg("places", "loc", "a");
+    delete.seq = 4;
+    let frame = session.handle_spatial_delete(&delete, &mock).await.unwrap();
     let ack: SpatialDeleteAckMsg = frame.decode_body().unwrap();
-    assert_eq!(ack.status, AckStatus::Fenced);
-    assert_eq!(ack.applied_seq, 0);
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+    assert_eq!(ack.applied_seq, 4);
     assert!(!ack.accepted);
 }

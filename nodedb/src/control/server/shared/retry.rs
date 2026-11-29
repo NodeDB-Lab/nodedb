@@ -156,6 +156,7 @@ impl RetryableSchemaChange for Error {
             | Error::BackupKeyMismatch
             | Error::QuotaOvercommit { .. }
             | Error::PlanError { .. }
+            | Error::PolicyUnenforceable { .. }
             | Error::FeatureNotSupported { .. }
             | Error::UndefinedFunction { .. }
             | Error::UndefinedObject { .. }

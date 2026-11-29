@@ -97,6 +97,19 @@ impl TimeseriesDispatcher for MockDispatcher {
     }
 }
 
+#[async_trait]
+impl SyncRefusalDispatcher for MockDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::super::test_support::mock_refused(provenance, violation)
+    }
+}
+
 fn make_session() -> SyncSession {
     SyncSession::new("test-session".to_string())
 }
@@ -403,4 +416,32 @@ async fn inconsistent_sample_count_closes_before_dispatch() {
     msg.sample_count = 2;
     assert!(session.handle_timeseries_push(&msg, &mock).await.is_none());
     assert!(calls.lock().expect("calls").is_empty());
+}
+
+/// A push refused for a missing grant consumes its sequence: the ack rejects
+/// it at that sequence and accepts no sample.
+#[tokio::test]
+async fn an_authorization_refusal_rejects_at_the_push_sequence() {
+    let mut session = make_session();
+    authenticate(&mut session);
+    let (mock, _) = MockDispatcher::with(|| {
+        Err(crate::Error::RejectedAuthz {
+            tenant_id: TenantId::new(1),
+            resource: "collection 'metrics'".into(),
+        })
+    });
+    let mut msg = make_push_msg("metrics");
+    msg.seq = 9;
+
+    let ack: TimeseriesAckMsg = session
+        .handle_timeseries_push(&msg, &mock)
+        .await
+        .expect("a refusal is a verdict")
+        .decode_body()
+        .expect("ack body");
+
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+    assert_eq!(ack.applied_seq, 9);
+    assert_eq!(ack.accepted, 0);
+    assert_eq!(ack.rejected, msg.sample_count);
 }

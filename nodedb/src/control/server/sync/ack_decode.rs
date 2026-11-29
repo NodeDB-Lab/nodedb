@@ -76,6 +76,17 @@ impl EngineAck {
     }
 }
 
+impl EngineAckWire {
+    /// This verdict for a failed dispatch: the frame wrote nothing, so it is
+    /// never reported as accepted.
+    pub(super) fn refused(self) -> Self {
+        Self {
+            accepted: false,
+            ..self
+        }
+    }
+}
+
 /// Only a typed core verdict supplies a stream frontier.
 pub(super) fn decode_core_ack(payload: &[u8]) -> Option<EngineAckWire> {
     let result: SyncAckResult = zerompk::from_msgpack(payload).ok()?;

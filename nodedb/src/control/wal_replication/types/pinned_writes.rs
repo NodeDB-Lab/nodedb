@@ -253,7 +253,9 @@ impl ReplicatedWrite {
             | ReplicatedWrite::RetentionDrop { .. }
             | ReplicatedWrite::TimeseriesAggregateImage { .. }
             | ReplicatedWrite::CalvinFrozenReply { .. }
-            | ReplicatedWrite::CalvinSequenceEffects { .. } => {}
+            | ReplicatedWrite::CalvinSequenceEffects { .. }
+            // A sync refusal writes no row, so no config shapes it.
+            | ReplicatedWrite::SyncRefuse { .. } => {}
         }
         names
     }

@@ -11,6 +11,7 @@ pub mod field;
 pub mod numeric_sqlstate;
 pub mod parse;
 pub mod privilege;
+mod sqlstate_table;
 pub mod status_sqlstate;
 pub mod wire_type;
 

@@ -53,10 +53,35 @@ impl ColumnarDeleteDispatcher for MockDispatcher {
         match &self.result {
             Ok(b) => Ok(b.clone()),
             Err(crate::Error::DataPlane(code)) => Err(crate::Error::DataPlane(code.clone())),
+            Err(crate::Error::RejectedAuthz {
+                tenant_id,
+                resource,
+            }) => Err(crate::Error::RejectedAuthz {
+                tenant_id: *tenant_id,
+                resource: resource.clone(),
+            }),
+            Err(crate::Error::PolicyUnenforceable { detail }) => {
+                Err(crate::Error::PolicyUnenforceable {
+                    detail: detail.clone(),
+                })
+            }
             Err(e) => Err(crate::Error::Internal {
                 detail: e.to_string(),
             }),
         }
+    }
+}
+
+#[async_trait]
+impl SyncRefusalDispatcher for MockDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::super::test_support::mock_refused(provenance, violation)
     }
 }
 
@@ -86,7 +111,9 @@ fn truncate_msg(collection: &str) -> ColumnarDeleteMsg {
     ColumnarDeleteMsg {
         lite_id: "lite-test".to_string(),
         collection: collection.to_string(),
-        op: ColumnarDeleteOp::Truncate,
+        op: ColumnarDeleteOp::Truncate {
+            erase_history: false,
+        },
         batch_id: 2,
         producer_id: 0,
         epoch: 0,
@@ -169,7 +196,33 @@ async fn truncate_frame_dispatches_and_acks() {
 
     let log = calls.lock().unwrap();
     assert_eq!(log.len(), 1);
-    assert_eq!(log[0].2, ColumnarDeleteWrite::Truncate);
+    assert_eq!(
+        log[0].2,
+        ColumnarDeleteWrite::Truncate {
+            erase_history: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn an_erasing_truncate_carries_its_flag_to_the_dispatch() {
+    let mut session = make_session();
+    session.authenticated = true;
+    let (mock, calls) = MockDispatcher::ok(1);
+    let mut msg = truncate_msg("metrics");
+    msg.op = ColumnarDeleteOp::Truncate {
+        erase_history: true,
+    };
+
+    session.handle_columnar_delete(&msg, &mock).await;
+
+    let log = calls.lock().unwrap();
+    assert_eq!(
+        log[0].2,
+        ColumnarDeleteWrite::Truncate {
+            erase_history: true
+        }
+    );
 }
 
 #[tokio::test]
@@ -249,4 +302,49 @@ async fn typed_refusal_and_hold_preserve_actual_frontiers() {
     assert_eq!(ack.status, AckStatus::Gap { expected: 3 });
     assert_eq!(ack.applied_seq, 2);
     assert_eq!(ack.accepted, 0);
+}
+
+/// An erasing truncate from a writer without `Admin` is refused for good: its
+/// sequence is consumed, and the ack rejects it at that sequence.
+#[tokio::test]
+async fn a_refused_erasing_truncate_rejects_at_the_frame_sequence() {
+    let mut session = make_session();
+    session.authenticated = true;
+    let (mut mock, _) = MockDispatcher::ok(1);
+    mock.result = Err(crate::Error::RejectedAuthz {
+        tenant_id: TenantId::new(0),
+        resource: "collection 'metrics' requires Admin".into(),
+    });
+    let mut msg = truncate_msg("metrics");
+    msg.op = ColumnarDeleteOp::Truncate {
+        erase_history: true,
+    };
+    msg.seq = 6;
+
+    let ack = decode_ack(session.handle_columnar_delete(&msg, &mock).await);
+
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+    assert_eq!(ack.applied_seq, 6);
+    assert_eq!(ack.accepted, 0);
+    assert_eq!(ack.rejected, 1);
+}
+
+/// A truncate under a write policy is refused the same way on every resend,
+/// so it consumes its sequence instead of closing the session.
+#[tokio::test]
+async fn a_truncate_under_a_write_policy_rejects_at_the_frame_sequence() {
+    let mut session = make_session();
+    session.authenticated = true;
+    let (mut mock, _) = MockDispatcher::ok(1);
+    mock.result = Err(crate::Error::PolicyUnenforceable {
+        detail: "RLS write policy on 'metrics' cannot be enforced for this operation".into(),
+    });
+    let mut msg = truncate_msg("metrics");
+    msg.seq = 9;
+
+    let ack = decode_ack(session.handle_columnar_delete(&msg, &mock).await);
+
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+    assert_eq!(ack.applied_seq, 9);
+    assert_eq!(ack.reject_reason.as_deref(), Some("permission_denied"));
 }

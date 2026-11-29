@@ -501,4 +501,62 @@ mod tests {
             .is_err()
         );
     }
+
+    fn truncate_task(erase_history: bool) -> PhysicalTask {
+        PhysicalTask {
+            plan: PhysicalPlan::Columnar(nodedb_physical::physical_plan::ColumnarOp::Truncate {
+                collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "orders"),
+                restart_identity: false,
+                system_from: None,
+                erase_history,
+                provenance: None,
+            }),
+            ..read_task()
+        }
+    }
+
+    /// A write grant covers a truncate that keeps history. A truncate that
+    /// erases history requires `Admin`, so the same grant is refused. Only
+    /// the sync truncate plans the erasing shape.
+    #[test]
+    fn erasing_history_on_truncate_requires_admin_beyond_a_write_grant() {
+        let permissions = PermissionStore::new();
+        let roles = RoleStore::new();
+        permissions
+            .grant(
+                "collection:0:9:orders",
+                "user:reader",
+                Permission::Write,
+                "admin",
+                None,
+            )
+            .expect("in-memory grant must succeed");
+        let id = identity(
+            Vec::new(),
+            DatabaseSet::Some(smallvec::smallvec![DatabaseId::DEFAULT]),
+        );
+
+        assert!(
+            authorize_task_set(
+                &id,
+                &[truncate_task(false)],
+                &permissions,
+                &roles,
+                &NoopAuditEmitter,
+            )
+            .is_ok(),
+            "a write grant authorizes a truncate that keeps history"
+        );
+        let refused = authorize_task_set(
+            &id,
+            &[truncate_task(true)],
+            &permissions,
+            &roles,
+            &NoopAuditEmitter,
+        );
+        assert!(
+            refused.is_err(),
+            "a write grant must not authorize a truncate that erases history"
+        );
+    }
 }

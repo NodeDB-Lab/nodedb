@@ -92,7 +92,8 @@ impl PhysicalPlan {
             | PhysicalPlan::Document(DocumentOp::Register { collection, .. })
             | PhysicalPlan::Document(DocumentOp::IndexLookup { collection, .. })
             | PhysicalPlan::Document(DocumentOp::IndexedFetch { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::DropIndex { collection, .. }) => {
+            | PhysicalPlan::Document(DocumentOp::DropIndex { collection, .. })
+            | PhysicalPlan::Meta(MetaOp::SyncRefuse { collection, .. }) => {
                 Some(collection.as_str())
             }
             // Read-only resolve wrapper: it reports the wrapped ingest's

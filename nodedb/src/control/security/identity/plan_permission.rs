@@ -232,8 +232,18 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
             // Requires the same Write the predicate it resolves requires, though it isn't
             // itself write-class for admission/replication (see `write_class::columnar_is_write`).
             | ColumnarOp::ResolveDml { .. }
-            | ColumnarOp::Truncate { .. },
+            | ColumnarOp::Truncate {
+                erase_history: false,
+                ..
+            },
         ) => Permission::Write,
+
+        // A truncate that erases history removes the audit record of every
+        // version, which only an administrator can do.
+        PhysicalPlan::Columnar(ColumnarOp::Truncate {
+            erase_history: true,
+            ..
+        }) => Permission::Admin,
 
         PhysicalPlan::Timeseries(TimeseriesOp::Ingest { .. } | TimeseriesOp::Truncate { .. }) => {
             Permission::Write
@@ -318,6 +328,11 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
 
         // Installs a RESTORE's rows and edge versions into base state.
         PhysicalPlan::Meta(MetaOp::RestoreRedo(_)) => Permission::Write,
+
+        // Never client-issued: a sync session builds it once it refused a
+        // frame, and dispatches it trusted, with no grant check. It writes
+        // the frame's stream mark, so it is write-class for admission.
+        PhysicalPlan::Meta(MetaOp::SyncRefuse { .. }) => Permission::Write,
 
         // KV engine: read operations.
         PhysicalPlan::Kv(

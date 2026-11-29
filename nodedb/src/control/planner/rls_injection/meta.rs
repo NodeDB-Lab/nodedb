@@ -121,6 +121,10 @@ pub(super) fn inject_meta(ctx: &RlsCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         | MetaOp::ReadRedoStreamPage { .. }
         | MetaOp::ApplyTransactionRedo { .. }
         | MetaOp::RestoreRedo(_) => Ok(()),
+
+        // A sync refusal carries no row. It consumes the sequence of a frame
+        // the Control Plane already refused.
+        MetaOp::SyncRefuse { .. } => Ok(()),
     }
 }
 

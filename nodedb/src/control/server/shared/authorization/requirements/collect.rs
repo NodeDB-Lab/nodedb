@@ -132,6 +132,10 @@ fn collect_requirements(plan: &PhysicalPlan, out: &mut Vec<AuthorizationRequirem
             PhysicalPlan::Meta(MetaOp::StageWrite { plan: nested }) => {
                 pending.push(nested);
             }
+            // A sync refusal records that the session already refused a
+            // frame. It needs no grant: the identity holds none, and the
+            // session dispatches it trusted under its own tenant.
+            PhysicalPlan::Meta(MetaOp::SyncRefuse { .. }) => {}
             PhysicalPlan::Kv(KvOp::Transfer { collection, .. }) => {
                 out.push(AuthorizationRequirement::collection(
                     collection.as_str(),
@@ -282,6 +286,8 @@ fn requires_tenant_fallback(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::Query(QueryOp::Aggregate { input: Some(_), .. })
         | PhysicalPlan::Query(QueryOp::PartialAggregateState { input: Some(_), .. })
         | PhysicalPlan::Meta(MetaOp::StageWrite { .. }) => false,
+        // See the `SyncRefuse` arm of `collect_requirements`.
+        PhysicalPlan::Meta(MetaOp::SyncRefuse { .. }) => false,
         PhysicalPlan::Query(QueryOp::SetOp { inputs, .. }) => inputs.is_empty(),
         PhysicalPlan::Meta(
             MetaOp::TransactionBatch { plans, .. }

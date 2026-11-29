@@ -8,6 +8,7 @@
 //! delete: the entry is gone on the Lite that wrote it.
 //!
 //! Typed core verdicts carry the durable frontier. Unknown outcomes close the session.
+//! An authorization refusal consumes the push's sequence and rejects it.
 //! Invalid content retires only after its sequence consumption completes durably.
 
 use tracing::{debug, error};
@@ -53,27 +54,30 @@ impl SyncSession {
         let wire = match push_write(msg, provenance.clone()) {
             Ok(write) => match dispatcher.apply(tenant_id, write).await {
                 Ok(payload) => super::ack_decode::decode_core_ack(&payload)?,
-                Err(error) => super::ack_decode::decode_core_error(&error)?,
+                Err(error) => {
+                    super::authz_refusal::settle_dispatch_error(
+                        dispatcher,
+                        tenant_id,
+                        &msg.collection,
+                        provenance,
+                        &error,
+                    )
+                    .await?
+                }
             },
             Err(error) => {
                 let reason = error.to_string();
                 error!(collection = %msg.collection, seq = msg.seq, %reason,
                     "kv content refused; dispatching durable sequence consumption");
-                let mut wire = match dispatcher
+                // The skip is trusted, so it meets no grant to refuse it.
+                let wire = match dispatcher
                     .skip(tenant_id, &msg.collection, provenance)
                     .await
                 {
                     Ok(payload) => super::ack_decode::decode_core_ack(&payload)?,
                     Err(error) => super::ack_decode::decode_core_error(&error)?,
                 };
-                if matches!(wire.status, AckStatus::Applied | AckStatus::Duplicate)
-                    && wire.applied_seq >= msg.seq
-                {
-                    wire.accepted = false;
-                    wire.reject_reason = Some(reason.clone());
-                    wire.status = AckStatus::Rejected { reason };
-                }
-                wire
+                refused_content_verdict(wire, msg.seq, reason)
             }
         };
         match &wire.status {
@@ -125,6 +129,25 @@ fn push_write(msg: &KvPushMsg, provenance: SyncProvenance) -> Result<KvPushWrite
         op,
         provenance,
     })
+}
+
+/// The verdict of a push Origin refused on its content, from its skip's
+/// `wire`.
+///
+/// A skip that applied at `seq` consumed the frame, so the push is rejected
+/// with `reason`. A duplicate names a frame the stream consumed earlier, so it
+/// stays a duplicate. Any other status holds the frame, and passes unchanged.
+fn refused_content_verdict(
+    mut wire: super::ack_decode::EngineAckWire,
+    seq: u64,
+    reason: String,
+) -> super::ack_decode::EngineAckWire {
+    if matches!(wire.status, AckStatus::Applied) && wire.applied_seq >= seq {
+        wire.accepted = false;
+        wire.reject_reason = Some(reason.clone());
+        wire.status = AckStatus::Rejected { reason };
+    }
+    wire
 }
 
 /// Encode only a checked durable verdict or a session fence.

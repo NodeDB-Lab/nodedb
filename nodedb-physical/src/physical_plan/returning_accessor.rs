@@ -294,7 +294,8 @@ macro_rules! match_returning_slot {
                 | MetaOp::CalvinResolve { .. }
                 | MetaOp::ReadRedoStreamPage { .. }
                 | MetaOp::ApplyTransactionRedo { .. }
-                | MetaOp::RestoreRedo(_),
+                | MetaOp::RestoreRedo(_)
+                | MetaOp::SyncRefuse { .. },
             )
             | PhysicalPlan::Array(
                 ArrayOp::OpenArray { .. }

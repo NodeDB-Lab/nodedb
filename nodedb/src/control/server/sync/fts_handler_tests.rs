@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::super::authz_refusal::SyncRefusalDispatcher;
 use super::super::session::SyncSession;
 use super::super::wire::*;
 use super::*;
@@ -126,6 +127,19 @@ impl FtsDispatcher for MockDispatcher {
         _doc_id: &str,
     ) -> crate::Result<Option<Surrogate>> {
         Ok(self.bound)
+    }
+}
+
+#[async_trait]
+impl SyncRefusalDispatcher for MockDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::super::test_support::mock_refused(provenance, violation)
     }
 }
 
@@ -405,4 +419,39 @@ async fn unknown_delete_dispatch_outcome_requires_reconnect() {
             .await
             .is_none()
     );
+}
+
+/// A dispatch refused for a missing grant consumes the frame's sequence, so
+/// each frame is rejected at its own seq.
+#[tokio::test]
+async fn authorization_refusals_reject_at_the_frame_sequence() {
+    let mut session = make_session();
+    session.authenticated = true;
+    let (mut mock, _, _) = MockDispatcher::ok();
+    mock.error_code = Some(crate::bridge::envelope::ErrorCode::RejectedAuthz {
+        resource: "collection 'docs'".into(),
+    });
+    let mut index = make_index_msg("docs", "d1", "hello");
+    index.seq = 4;
+    let ack: FtsIndexAckMsg = session
+        .handle_fts_index(&index, &mock)
+        .await
+        .expect("a refusal is a verdict")
+        .decode_body()
+        .unwrap();
+    assert_eq!(ack.applied_seq, 4);
+    assert!(!ack.accepted);
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+
+    let mut delete = make_delete_msg("docs", "d1");
+    delete.seq = 5;
+    let ack: FtsDeleteAckMsg = session
+        .handle_fts_delete(&delete, &mock)
+        .await
+        .expect("a refusal is a verdict")
+        .decode_body()
+        .unwrap();
+    assert_eq!(ack.applied_seq, 5);
+    assert!(!ack.accepted);
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
 }

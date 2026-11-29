@@ -167,6 +167,7 @@ pub(super) fn entry_scope(
         | ReplicatedWrite::VectorDirectUpdate { .. }
         | ReplicatedWrite::VectorResolvedDirectWrite { .. }
         | ReplicatedWrite::MergeApply { .. }
-        | ReplicatedWrite::UpdateFromJoinApply { .. } => EntryScope::Plan,
+        | ReplicatedWrite::UpdateFromJoinApply { .. }
+        | ReplicatedWrite::SyncRefuse { .. } => EntryScope::Plan,
     }
 }

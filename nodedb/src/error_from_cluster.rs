@@ -210,6 +210,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::BackupKeyMismatch
             | Error::QuotaOvercommit { .. }
             | Error::PlanError { .. }
+            | Error::PolicyUnenforceable { .. }
             | Error::FeatureNotSupported { .. }
             | Error::UndefinedFunction { .. }
             | Error::UndefinedObject { .. }

@@ -5,8 +5,9 @@
 //! A meta op that drops, converts, purges or reindexes one named collection
 //! keys that collection, and the graph of its tenant when it clears edges.
 //! A read of a named collection's size, hash chain or last values keys that
-//! collection. An aggregate op keys the aggregate and the root collection
-//! of its chain, which the core's aggregate graph names. A transaction's
+//! collection. A sync refusal keys its collection and its stream mark, as
+//! the frame's ingest does. An aggregate op keys the aggregate and the
+//! root collection of its chain, which the core's aggregate graph names. A transaction's
 //! staging, resolve, savepoint and overlay drop key its overlay (see
 //! `txn`). A list of a tenant's collections or aggregates is an unkeyed
 //! read: a client's holds its own stream, internal work holds the core.
@@ -86,6 +87,16 @@ pub(super) fn meta_footprint(op: &MetaOp, scope: &Scope) -> Footprint {
             }
         }
         MetaOp::QueryCollectionSize { name, .. } => KeySet::new(scope).requested(name).read(),
+        // A sync refusal writes its collection's stream mark, as an ingest
+        // of the frame does.
+        MetaOp::SyncRefuse {
+            collection,
+            provenance,
+            ..
+        } => KeySet::new(scope)
+            .collection(collection)
+            .sync(Some(provenance))
+            .write(),
         MetaOp::VerifyHashChain { collection }
         | MetaOp::QueryLastValues { collection, .. }
         | MetaOp::QueryLastValue { collection, .. } => read_of(collection, scope),
