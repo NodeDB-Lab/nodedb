@@ -8,7 +8,7 @@
 //! `COUNT` is an `Integer`, SUM is exact (`Integer`, `Decimal`, or `Float`),
 //! AVG is [`nodedb_query::ExactSum::avg_value`] (a `Float` over float input,
 //! else a `Decimal` at PostgreSQL's division scale), and MIN / MAX / FIRST / LAST are
-//! the original cells.
+//! the original cells. A distinct count over no value is `0`.
 
 use nodedb_query::EvalError;
 use nodedb_types::Value;
@@ -71,8 +71,10 @@ impl PartialAggregate {
     }
 
     /// The final value of `expr` over this bucket. `layout` is the layout
-    /// this bucket was built with. A column the bucket has no numeric cell
-    /// for finalizes to NULL, except `COUNT`, which counts rows.
+    /// this bucket was built with. `COUNT` counts rows.
+    /// A distinct count and a top-K count text cells too, and answer for a
+    /// column with no numeric cell. Every other aggregate of such a column is
+    /// NULL.
     pub fn finalize(
         &self,
         expr: &AggregateExpr,
@@ -98,11 +100,11 @@ impl PartialAggregate {
             AggFunction::First => cell(column.first.as_ref().map(|f| &f.value)),
             AggFunction::Last => cell(column.last.as_ref().map(|l| &l.value)),
             // A distinct count is a whole number: the estimate rounds, as
-            // the ad-hoc `approx_count_distinct` rounds it.
+            // the ad-hoc `approx_count_distinct` rounds it. An empty sketch
+            // estimates 0.
             AggFunction::CountDistinct => column
                 .hll
                 .as_ref()
-                .filter(|_| column.sum.count() > 0)
                 .map_or(Value::Null, |h| Value::Integer(h.estimate().round() as i64)),
             AggFunction::Percentile(q) => column
                 .tdigest

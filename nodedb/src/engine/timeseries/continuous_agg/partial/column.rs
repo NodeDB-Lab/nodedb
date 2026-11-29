@@ -20,6 +20,7 @@ use nodedb_types::Value;
 use nodedb_types::approx::{HyperLogLog, SpaceSaving, TDigest};
 
 use super::super::definition::AggFunction;
+use super::group::GroupCell;
 use crate::util::fnv1a_hash;
 
 /// A cell at its timestamp, for FIRST / LAST.
@@ -109,17 +110,43 @@ impl ColumnPartial {
         );
     }
 
-    /// Feed the sketches and the extremes with a cell already added to the
-    /// sum. `hash` is its sketch identity, `reading` its `f64` reading.
-    fn add_cell(&mut self, ts: i64, cell: Value, hash: u64, reading: f64) {
+    /// Whether a sketch counts cells by identity: HLL or top-K.
+    pub fn counts_identities(&self) -> bool {
+        self.hll.is_some() || self.topk.is_some()
+    }
+
+    /// Feed the identity sketches with a cell that has no numeric reading:
+    /// text, UUID or boolean. It takes no part in the sum, the extremes, or
+    /// the t-digest. A NULL cell feeds nothing, and a numeric cell goes
+    /// through its typed `add_*`.
+    pub fn add_identity(&mut self, cell: &GroupCell) {
+        let hash = match cell {
+            GroupCell::Text(text) => fnv1a_hash(text.as_bytes()),
+            GroupCell::Uuid(bytes) => fnv1a_hash(bytes),
+            GroupCell::Bool(b) => fnv1a_hash(&[u8::from(*b)]),
+            GroupCell::Null | GroupCell::Int(_) | GroupCell::Float(_) | GroupCell::Decimal(_) => {
+                return;
+            }
+        };
+        self.add_hash(hash);
+    }
+
+    /// Feed one cell's sketch identity to HLL and top-K.
+    fn add_hash(&mut self, hash: u64) {
         if let Some(hll) = &mut self.hll {
             hll.add(hash);
         }
-        if let Some(td) = &mut self.tdigest {
-            td.add(reading);
-        }
         if let Some(ss) = &mut self.topk {
             ss.add(hash);
+        }
+    }
+
+    /// Feed the sketches and the extremes with a cell already added to the
+    /// sum. `hash` is its sketch identity, `reading` its `f64` reading.
+    fn add_cell(&mut self, ts: i64, cell: Value, hash: u64, reading: f64) {
+        self.add_hash(hash);
+        if let Some(td) = &mut self.tdigest {
+            td.add(reading);
         }
         if value_replaces(&cell, self.min.as_ref(), false) {
             self.min = Some(cell.clone());

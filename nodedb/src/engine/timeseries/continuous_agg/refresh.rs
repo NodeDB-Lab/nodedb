@@ -9,9 +9,10 @@
 //! downstream tiers.
 //!
 //! Cells feed the partial state exactly as the ad-hoc aggregate scan feeds
-//! its accumulator: an `Int64` or `Timestamp` cell as an exact integer, a
-//! `Float64` cell as a float, and a symbol cell not at all. A GROUP BY cell
-//! keys by its value (see [`GroupCell`]).
+//! its accumulator: an `Int64` or `Timestamp` cell as an exact integer, and a
+//! `Float64` cell as a float. A symbol, UUID or boolean cell feeds only the
+//! identity sketches (distinct count and top-K). A GROUP BY cell keys by its
+//! value (see [`GroupCell`]).
 
 use std::collections::HashMap;
 
@@ -149,11 +150,14 @@ fn refresh_rows_where(
             .position(|(column, _)| column == name)
     };
 
-    // Source column of each layout slot.
-    let slot_columns: Vec<Option<&ColumnData>> = layout
+    // Source column and dictionary of each layout slot.
+    let slot_columns: Vec<(Option<&ColumnData>, Option<&SymbolDictionary>)> = layout
         .columns()
         .iter()
-        .map(|name| column_index(name).and_then(|idx| src.columns.get(idx)))
+        .map(|name| match column_index(name) {
+            Some(idx) => (src.columns.get(idx), src.symbol_dicts.get(&idx)),
+            None => (None, None),
+        })
         .collect();
 
     // Source column and dictionary of each GROUP BY column.
@@ -196,7 +200,7 @@ fn refresh_rows_where(
         if let Some(&ordinal) = ordinals.get(row) {
             partial.max_ordinal = partial.max_ordinal.max(ordinal);
         }
-        for (slot, column) in slot_columns.iter().enumerate() {
+        for (slot, &(column, dict)) in slot_columns.iter().enumerate() {
             let Some(state) = partial.columns.get_mut(slot) else {
                 continue;
             };
@@ -215,6 +219,16 @@ fn refresh_rows_where(
                     if let Some(Some(d)) = v.get(row) {
                         state.add_decimal(ts, *d);
                     }
+                }
+                // Reading the cell copies its text, so only a column some
+                // sketch counts reads it.
+                Some(ColumnData::Symbol(_))
+                | Some(ColumnData::DictEncoded { .. })
+                | Some(ColumnData::Uuid(_))
+                | Some(ColumnData::Bool(_))
+                    if state.counts_identities() =>
+                {
+                    state.add_identity(&GroupCell::of(column, dict, row));
                 }
                 Some(ColumnData::Symbol(_))
                 | Some(ColumnData::DictEncoded { .. })
