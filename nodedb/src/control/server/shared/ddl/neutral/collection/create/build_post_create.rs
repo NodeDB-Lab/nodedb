@@ -28,7 +28,7 @@ pub(super) fn log_vector_fields(collection_name: &str, fields: &[(String, String
 /// Materialise one `StoredSequence` per `SERIAL` column, via the same
 /// propose path as `CREATE SEQUENCE`. A `Buffered` outcome installs nothing
 /// in the shared registry until COMMIT.
-pub(super) async fn create_serial_sequences(
+pub(in crate::control::server::shared::ddl::neutral::collection) async fn create_serial_sequences(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,

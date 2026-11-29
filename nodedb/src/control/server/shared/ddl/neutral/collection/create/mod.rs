@@ -12,14 +12,14 @@
 //! - [`table`] — the `create_table` entry point
 //! - [`request`] — `CreateCollectionRequest`
 //!
-//! `build_flags`, `build_primary_engine`, and `build_post_create` are
-//! internal to [`build`] — declared here (siblings must be declared by the
-//! parent module, not by `build` itself) but scoped no wider than `build`
-//! needs them.
+//! `build_flags` and `build_primary_engine` are internal to [`build`].
+//! `build_post_create` also serves `ALTER ... ADD COLUMN`, which creates a
+//! `SERIAL` column's sequence the way CREATE does. Each is scoped no wider
+//! than its callers.
 
 pub mod build;
 pub(in crate::control::server::shared::ddl::neutral::collection::create) mod build_flags;
-pub(in crate::control::server::shared::ddl::neutral::collection::create) mod build_post_create;
+pub(in crate::control::server::shared::ddl::neutral::collection) mod build_post_create;
 pub(in crate::control::server::shared::ddl::neutral::collection::create) mod build_primary_engine;
 pub mod engine_option;
 pub mod handler;

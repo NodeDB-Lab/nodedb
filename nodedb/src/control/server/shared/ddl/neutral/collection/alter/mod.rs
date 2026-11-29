@@ -4,6 +4,8 @@
 //! plus the total dispatcher over `AlterCollectionOp`.
 
 mod add_column;
+mod add_column_schemaless;
+mod add_column_typed;
 mod alter_type;
 mod dispatch;
 mod drop_column;

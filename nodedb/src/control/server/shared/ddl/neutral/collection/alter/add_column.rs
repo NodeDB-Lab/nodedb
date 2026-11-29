@@ -1,27 +1,40 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! `ALTER {TABLE,COLLECTION} <name> ADD [COLUMN] <def>` — append a column
-//! to a strict-document / columnar collection's schema.
+//! `ALTER {TABLE,COLLECTION} <name> ADD [COLUMN] <def>` — add a column to a
+//! collection's declared shape.
 //!
-//! The result type is the protocol-neutral [`DdlResult`] / [`DdlError`]. The
-//! multi-version add (`added_at_version` stamp + `schema.version` bump),
-//! duplicate-column check, propose + register, and audit run here, and the
-//! command tag is `ALTER TABLE`.
+//! The result type is the protocol-neutral [`DdlResult`] / [`DdlError`], and
+//! the command tag is `ALTER TABLE`. This file holds the steps every engine
+//! shares:
+//! - parse and gate the definition
+//! - pick the engine's handler by an exhaustive match on the collection type
+//! - propose, register, recompile RLS, and bump the plan-cache version
+//! - create a `SERIAL` column's sequence, then audit
+//!
+//! Per engine:
+//! - schemaless document: `add_column_schemaless`
+//! - strict document and key-value: `add_column_typed`
+//! - columnar, timeseries, spatial: refused with `0A000`
 
-use nodedb_types::DatabaseId;
+use nodedb_types::{CollectionType, ColumnarProfile, DatabaseId, DocumentMode};
 
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::collection::crdt_generated::refuse_crdt_generated_field;
+use crate::control::server::shared::ddl::neutral::collection::create::build_post_create::create_serial_sequences;
 use crate::control::server::shared::ddl::neutral::collection::helpers::parse_origin_column_def;
 use crate::control::server::shared::ddl::neutral::column_default::{
     DeclaredColumn, validate_column_default,
 };
 use crate::control::server::shared::ddl::neutral::declared_typmod::validate_declared_typmod;
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
+use crate::control::server::shared::ddl::schema_validation::parse_fields_clause_from_pairs;
 use crate::control::state::SharedState;
 
-use super::support::{err, status};
+use super::add_column_schemaless::add_schemaless_column;
+use super::add_column_typed::{add_kv_column, add_strict_column};
+use super::strict_schema::persist_schema_change;
+use super::support::{err, load_active_collection, status};
 
 /// ALTER TABLE/COLLECTION <name> ADD [COLUMN] <name> <type> [NOT NULL] [DEFAULT ...]
 pub(super) async fn alter_table_add_column(
@@ -47,12 +60,33 @@ pub(super) async fn alter_table_add_column(
     if let Some((name, declared)) = written_type {
         validate_declared_typmod(name, declared)?;
     }
-    let column = parse_origin_column_def(col_def_str).map_err(|e| err("42601", e.to_string()))?;
+    // `SERIAL` / `BIGSERIAL` expand to the backing type plus a `nextval`
+    // DEFAULT naming the sequence created below, as CREATE expands them.
+    let (written_type, serial_fields) = match written_type {
+        Some((name, declared)) => {
+            let (expanded, serial_fields) = parse_fields_clause_from_pairs(
+                table_name,
+                &[(name.to_string(), declared.to_string())],
+            );
+            let declared = expanded
+                .into_iter()
+                .next()
+                .map(|(_, declared)| declared)
+                .unwrap_or_else(|| declared.to_string());
+            (Some((name.to_string(), declared)), serial_fields)
+        }
+        None => (None, Vec::new()),
+    };
+    let column = match &written_type {
+        Some((name, declared)) => parse_origin_column_def(&format!("{name} {declared}")),
+        None => parse_origin_column_def(col_def_str),
+    }
+    .map_err(|e| err("42601", e.to_string()))?;
     let column_name = column.name.clone();
     // Falls back to the resolved type's own name when the definition has no
     // separate type text to quote.
     let declared_type = written_type
-        .map(|(_, declared)| declared.to_string())
+        .map(|(_, declared)| declared)
         .unwrap_or_else(|| column.column_type.to_string());
 
     // Validate: new column must be nullable or have a default.
@@ -78,70 +112,38 @@ pub(super) async fn alter_table_add_column(
         )?;
     }
 
-    let updated = {
-        let catalog = state.credentials.catalog();
-        match catalog.get_collection(database_id, tenant_id.as_u64(), table_name) {
-            Ok(Some(coll)) if coll.is_active => {
-                refuse_crdt_generated_field(
-                    coll.crdt,
-                    &column.name,
-                    column.generated_expr.is_some(),
-                )?;
-                if coll.collection_type.is_strict()
-                    && let Some(config_json) = &coll.timeseries_config
-                    && let Ok(mut schema) =
-                        sonic_rs::from_str::<nodedb_types::columnar::StrictSchema>(config_json)
-                {
-                    if schema.columns.iter().any(|c| c.name == column.name) {
-                        return Err(err(
-                            "42P07",
-                            format!("column '{}' already exists", column.name),
-                        ));
-                    }
-                    let new_version = schema.version.saturating_add(1);
-                    let mut col = column;
-                    col.added_at_version = new_version;
-                    schema.columns.push(col);
-                    schema.version = new_version;
+    let coll = load_active_collection(state, database_id, tenant_id.as_u64(), table_name)?;
+    refuse_crdt_generated_field(coll.crdt, &column.name, column.generated_expr.is_some())?;
 
-                    let mut updated = coll;
-                    updated.collection_type = nodedb_types::CollectionType::strict(schema.clone());
-                    updated.timeseries_config = sonic_rs::to_string(&schema).ok();
-                    // Record the column's *declared* type alongside the schema
-                    // column — see `strict_schema::retype_field`. Catalog
-                    // introspection reads the width from this spelling.
-                    super::strict_schema::add_field(
-                        &mut updated,
-                        &column_name,
-                        declared_type.as_str(),
-                    );
-                    let entry = crate::control::catalog_entry::CatalogEntry::PutCollection(
-                        Box::new(updated.clone()),
-                    );
-                    // Offload the durable catalog commit (redb `fsync`) off the
-                    // Tokio worker so this online ALTER never stalls concurrent
-                    // INSERTs on the same runtime.
-                    let outcome = super::support::propose_and_apply_async(state, entry).await?;
-                    Some((updated, outcome))
-                } else {
-                    None
-                }
-            }
-            _ => {
-                return Err(err(
-                    "42P01",
-                    format!("collection '{table_name}' does not exist"),
-                ));
-            }
+    // Exhaustive, so a new collection type is a compile error here.
+    let updated = match coll.collection_type.clone() {
+        CollectionType::Document(DocumentMode::Strict(_)) => {
+            add_strict_column(coll, column, &declared_type)?
         }
+        CollectionType::Document(DocumentMode::Schemaless) => {
+            add_schemaless_column(coll, &column, &declared_type)?
+        }
+        CollectionType::KeyValue(config) => add_kv_column(coll, config, column)?,
+        CollectionType::Columnar(profile) => return Err(refuse_columnar_family(&profile)),
     };
 
-    if let Some((ref coll, outcome)) = updated {
-        super::super::register::register_proposed_collection(state, outcome, coll)
-            .await
-            .map_err(|e| DdlError::from_error(&e))?;
-        super::strict_schema::recompile_rls_policies(state, coll)?;
-    }
+    // The entry replicates through the metadata raft group and registers on
+    // every core in its post-apply, exactly as a CREATE's entry does.
+    persist_schema_change(state, &updated).await?;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    create_serial_sequences(
+        state,
+        identity,
+        database_id,
+        table_name,
+        &serial_fields,
+        now,
+    )
+    .await?;
 
     state.audit_record(
         AuditEvent::AdminAction,
@@ -151,4 +153,25 @@ pub(super) async fn alter_table_add_column(
     );
 
     Ok(status("ALTER TABLE"))
+}
+
+/// The refusal of ADD COLUMN on a columnar-family collection.
+///
+/// - Columnar and spatial: a live `MutationEngine` keeps the schema it was
+///   created with. A segment holds only the columns it was written with, and
+///   a read past them is an error.
+/// - Timeseries: a live memtable keeps its creation schema. A column a later
+///   write carries gets a type inferred from the value, never the declared
+///   type. A partition written before the column existed never reads its
+///   DEFAULT.
+fn refuse_columnar_family(profile: &ColumnarProfile) -> DdlError {
+    let engine = match profile {
+        ColumnarProfile::Plain => "columnar",
+        ColumnarProfile::Timeseries { .. } => "timeseries",
+        ColumnarProfile::Spatial { .. } => "spatial",
+    };
+    err(
+        "0A000",
+        format!("ALTER ADD COLUMN is not supported on a {engine} collection"),
+    )
 }

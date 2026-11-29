@@ -93,7 +93,7 @@ pub(super) async fn alter_collection_alter_column_type(
     schema.version = schema.version.saturating_add(1);
 
     let mut updated = coll;
-    write_schema_back(&mut updated, schema);
+    write_schema_back(&mut updated, schema)?;
     // The catalog keeps the declared spelling the schema width came from.
     retype_field(&mut updated, column_name, new_type_str);
     persist_schema_change(state, &updated).await?;

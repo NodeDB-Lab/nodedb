@@ -64,7 +64,7 @@ pub(super) async fn alter_collection_rename_column(
     schema.version = schema.version.saturating_add(1);
 
     let mut updated = coll;
-    write_schema_back(&mut updated, schema);
+    write_schema_back(&mut updated, schema)?;
     rename_field(&mut updated, old_name, new_name);
     persist_schema_change(state, &updated).await?;
 

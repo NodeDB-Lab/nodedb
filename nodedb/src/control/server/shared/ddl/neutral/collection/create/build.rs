@@ -385,7 +385,8 @@ pub async fn build_and_persist(
 /// The generated fields of a schemaless collection: one field definition per
 /// `GENERATED ALWAYS AS (expr)` column, computed on every write. A strict
 /// collection keeps its generated columns on its schema, so it has none.
-fn schemaless_generated_fields(
+/// `ALTER ... ADD COLUMN` derives an added column's definition here too.
+pub(in crate::control::server::shared::ddl::neutral::collection) fn schemaless_generated_fields(
     collection_type: &nodedb_types::CollectionType,
     columns: &[(String, String)],
 ) -> Result<Vec<crate::control::security::catalog::FieldDefinition>, DdlError> {

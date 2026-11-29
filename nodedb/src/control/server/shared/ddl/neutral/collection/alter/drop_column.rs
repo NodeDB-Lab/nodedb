@@ -64,7 +64,7 @@ pub(super) async fn alter_collection_drop_column(
     schema.version = new_version;
 
     let mut updated = coll;
-    write_schema_back(&mut updated, schema);
+    write_schema_back(&mut updated, schema)?;
     remove_field(&mut updated, column_name);
     persist_schema_change(state, &updated).await?;
 
