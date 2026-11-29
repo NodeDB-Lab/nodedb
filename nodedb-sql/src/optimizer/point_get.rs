@@ -26,6 +26,12 @@ use crate::types::*;
 /// computed SELECT item over it becomes [`Projection::CpComputed`]: the
 /// Control Plane evaluates it once on the returned row. `SELECT to_jsonb(*)
 /// ... WHERE <key> = $1` stays a point lookup that way.
+///
+/// `PointGet` has no field for `offset`, `limit`, or a window function, so a
+/// `Scan` carrying any of those stays a `Scan`: a non-zero `offset` or
+/// `LIMIT 0` must answer zero rows, which an always-one-row point lookup
+/// cannot express, and a window function needs the window evaluator the
+/// point-lookup path never runs.
 pub fn optimize(plan: SqlPlan, catalog: &dyn SqlCatalog) -> crate::Result<SqlPlan> {
     match plan {
         SqlPlan::Scan {
@@ -35,8 +41,17 @@ pub fn optimize(plan: SqlPlan, catalog: &dyn SqlCatalog) -> crate::Result<SqlPla
             ref filters,
             ref projection,
             ref temporal,
+            limit,
+            offset,
+            ref window_functions,
             ..
-        } if filters.len() == 1 && !temporal.is_temporal() && has_point_lookup(engine) => {
+        } if filters.len() == 1
+            && !temporal.is_temporal()
+            && has_point_lookup(engine)
+            && window_functions.is_empty()
+            && offset == 0
+            && limit != Some(0) =>
+        {
             let info = catalog.get_collection(DatabaseId::DEFAULT, collection)?;
             // A composite-key collection carries multiple `is_primary_key`
             // columns; a single-column equality never identifies one row.
@@ -238,6 +253,126 @@ mod tests {
                     && alias == "document"
             )),
             other => panic!("expected a point lookup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_nonzero_offset_stays_a_scan() {
+        let SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit,
+            distinct,
+            window_functions,
+            temporal,
+            ..
+        } = id_scan()
+        else {
+            unreachable!()
+        };
+        let scan = SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit,
+            offset: 1,
+            distinct,
+            window_functions,
+            temporal,
+        };
+        match optimize(scan, &UsersCatalog).unwrap() {
+            SqlPlan::Scan { offset, .. } => assert_eq!(offset, 1),
+            other => panic!("offset 1 cannot become a point lookup: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_zero_limit_stays_a_scan() {
+        let SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            offset,
+            distinct,
+            window_functions,
+            temporal,
+            ..
+        } = id_scan()
+        else {
+            unreachable!()
+        };
+        let scan = SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit: Some(0),
+            offset,
+            distinct,
+            window_functions,
+            temporal,
+        };
+        match optimize(scan, &UsersCatalog).unwrap() {
+            SqlPlan::Scan { limit, .. } => assert_eq!(limit, Some(0)),
+            other => panic!("LIMIT 0 cannot become a point lookup: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_window_function_stays_a_scan() {
+        let SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit,
+            offset,
+            distinct,
+            temporal,
+            ..
+        } = id_scan()
+        else {
+            unreachable!()
+        };
+        let scan = SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters,
+            projection,
+            sort_keys,
+            limit,
+            offset,
+            distinct,
+            window_functions: vec![WindowSpec {
+                function: "row_number".into(),
+                args: Vec::new(),
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                alias: "rn".into(),
+                frame: nodedb_query::WindowFrame::default(),
+            }],
+            temporal,
+        };
+        match optimize(scan, &UsersCatalog).unwrap() {
+            SqlPlan::Scan {
+                window_functions, ..
+            } => assert_eq!(window_functions.len(), 1),
+            other => panic!("a window function cannot become a point lookup: {other:?}"),
         }
     }
 
