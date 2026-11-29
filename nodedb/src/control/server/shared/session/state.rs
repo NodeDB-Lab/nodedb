@@ -86,8 +86,9 @@ pub struct PendingFieldInference {
 
 /// Server-side cursor state.
 pub struct CursorState {
-    /// Pre-fetched result rows as JSON strings.
-    pub rows: Vec<String>,
+    /// The declaring SELECT's result set, shaped as the plain SELECT shapes
+    /// it. FETCH reads its columns and a slice of its rows.
+    pub result: crate::control::server::response_shape::types::ShapedRows,
     /// Current position (next row to return).
     pub position: usize,
     /// Whether this cursor supports backward fetching (SCROLL).

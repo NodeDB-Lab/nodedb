@@ -478,7 +478,13 @@ mod tests {
         store.declare_cursor(
             session,
             "previous_database_cursor".into(),
-            vec!["old row".into()],
+            crate::control::server::response_shape::types::ShapedRows::text_rows(
+                vec!["v".to_string()],
+                vec![serde_json::Map::from_iter([(
+                    "v".to_string(),
+                    serde_json::Value::from("old row"),
+                )])],
+            ),
             false,
             true,
         );

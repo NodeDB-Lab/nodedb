@@ -144,18 +144,16 @@ pub(super) async fn execute_search_with_facets_sql(
         })?;
 
     // Step 3: Assemble combined response.
+    // The search rows are shaped SELECT rows, rendered as wire JSON objects.
     let results_json: Vec<serde_json::Value> = search_results
+        .rows
         .iter()
-        .map(|s| {
-            sonic_rs::from_str(s).map_err(|e| {
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
-                    nodedb_types::error::sqlstate::INTERNAL_ERROR.to_owned(),
-                    format!("search results do not decode as JSON: {e}"),
-                )))
-            })
+        .map(|row| {
+            serde_json::Value::Object(
+                crate::control::server::response_shape::cell::row_to_wire_json(row),
+            )
         })
-        .collect::<PgWireResult<_>>()?;
+        .collect();
 
     let facets_json: serde_json::Value = if facet_resp.payload.is_empty() {
         serde_json::json!({})

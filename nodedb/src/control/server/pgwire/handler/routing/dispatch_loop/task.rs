@@ -10,9 +10,7 @@ use pgwire::error::PgWireResult;
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::sequence::{SessionSequenceAccess, SessionSequenceValues};
-use crate::control::server::response_shape::compose::{self, ShapeOutcome};
-use crate::control::server::response_shape::redaction::QueryRedaction;
-use crate::control::server::response_shape::request::MaterializedShapeRequest;
+use crate::control::server::response_shape::compose::{ShapeOutcome, StatementShaper};
 use crate::control::server::response_shape::schema::OutputSchema;
 use crate::control::server::response_shape::types::{
     ShapedRows, StatementTag, TaskTagRole, payload_to_dml_outcome,
@@ -73,26 +71,23 @@ impl NodeDbPgHandler {
             auth_ctx,
             session_sequences,
         } = params;
-        let redaction = QueryRedaction::for_plan(tenant_id, database_id, auth_ctx, plan);
         let sequences = SessionSequenceAccess::for_session(
             &self.state,
             session_sequences,
             database_id,
             tenant_id,
         );
-        match compose::shape_response_materialized(MaterializedShapeRequest {
-            payload: &response.payload,
-            plan,
-            plan_kind,
-            projection,
+        let shaper = StatementShaper {
             state: &self.state,
-            database_id,
+            auth: auth_ctx,
             tenant_id,
-            redaction: Some(redaction.ctx(&self.state.redaction)),
-            sequences: Some(&sequences),
-        })
-        .await
-        .map_err(|e| shape_error_to_pg(&e))?
+            projection,
+            sequences: &sequences,
+        };
+        match shaper
+            .shape(plan, plan_kind, database_id, &response.payload)
+            .await
+            .map_err(|e| shape_error_to_pg(&e))?
         {
             ShapeOutcome::Rows(shaped) => {
                 let task_rows = shaped.rows.len() as u64;

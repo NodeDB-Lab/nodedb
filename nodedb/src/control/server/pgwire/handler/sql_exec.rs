@@ -139,12 +139,12 @@ impl NodeDbPgHandler {
                     .execute_query_for_cursor(session_id, inner_sql, identity)
                     .await
                 {
-                    Ok(rows) => {
+                    Ok(mut result) => {
                         let spill_config =
                             crate::control::server::shared::session::cursor_spill::CursorSpillConfig::default();
-                        let rows =
+                        result.rows =
                             crate::control::server::shared::session::cursor_spill::enforce_cursor_limit(
-                                rows,
+                                result.rows,
                                 &spill_config,
                             )
                             .map_err(|e| {
@@ -157,7 +157,7 @@ impl NodeDbPgHandler {
                         self.sessions.declare_cursor(
                             session_id,
                             cursor_name,
-                            rows,
+                            result,
                             scrollable,
                             with_hold,
                         );

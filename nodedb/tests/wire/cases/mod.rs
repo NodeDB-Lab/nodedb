@@ -364,6 +364,7 @@ mod sql_copy_to;
 mod sql_create_collection_type_clause;
 mod sql_cte_join_body;
 mod sql_cte_star_aliased_columns;
+mod sql_cursor_copy_shaping;
 mod sql_cursors;
 mod sql_decimal_typmod;
 mod sql_declared_column_types;

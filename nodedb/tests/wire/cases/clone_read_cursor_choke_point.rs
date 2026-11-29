@@ -9,12 +9,8 @@
 //! clone's target holds none until a write copies one up, and nothing on
 //! this path merged in the source.
 //!
-//! `execute_query_for_cursor` stores each dispatched task's decoded payload
-//! verbatim as one cursor row — cursors carry no column-shaping step at all,
-//! for a clone read or a plain one — so `FETCH` returns the raw scan blob in
-//! a single `result` column, not a projected scalar. The assertion below
-//! matches that real (unrelated-to-clone) shape and checks the row's content
-//! by substring.
+//! A cursor's rows shape as the plain SELECT's rows shape, so `FETCH`
+//! returns the projected `v` column.
 
 use crate::harness::TestServer;
 
@@ -72,8 +68,9 @@ async fn declare_cursor_on_shadowed_clone_reads_source_row() {
         1,
         "the cursor must materialize exactly the source-only row through the clone: {rows:?}"
     );
-    assert!(
-        rows[0][0].contains("\"v\":1"),
+    assert_eq!(
+        rows[0],
+        vec!["1".to_string()],
         "the materialized row must carry the source's value: {rows:?}"
     );
 }

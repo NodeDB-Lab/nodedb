@@ -1,26 +1,32 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! `DECLARE CURSOR` materialisation: plan a SELECT, dispatch it to the
-//! Data Plane, and collect JSON-encoded rows for cursor storage.
+//! Data Plane, and shape its rows as the plain SELECT shapes them.
 
 use pgwire::error::{PgWireError, PgWireResult};
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::sequence::SessionSequenceAccess;
+use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::server::shared::retry::{DrainWait, retry_on_schema_change};
 use crate::control::server::shared::session::SessionId;
-use crate::types::TraceId;
+use crate::control::server::shared::statement_exec::{
+    ReadStatement, StatementError, collect_read_rows,
+};
 
+use super::super::types::{error_to_pg, shape_error_to_pg};
 use super::core::NodeDbPgHandler;
 use super::routing::setup_error::StatementSetupError;
 
 impl NodeDbPgHandler {
-    /// Execute a SELECT query and return results as JSON strings for cursor storage.
+    /// Execute a SELECT query and return its whole result set for cursor
+    /// storage. The rows carry the plain SELECT's columns and cells.
     pub(super) async fn execute_query_for_cursor(
         &self,
         session_id: SessionId,
         sql: &str,
         identity: &AuthenticatedIdentity,
-    ) -> PgWireResult<Vec<String>> {
+    ) -> PgWireResult<ShapedRows> {
         let tenant_id = identity.tenant_id;
         let query_ctx =
             crate::control::planner::context::QueryContext::for_state_with_lease(&self.state);
@@ -36,7 +42,7 @@ impl NodeDbPgHandler {
             &self.state,
         )
         .await
-        .map_err(|e| crate::control::server::pgwire::types::error_map::error_to_pg(&e))?;
+        .map_err(|e| error_to_pg(&e))?;
         query_ctx.set_txn_snapshot(txn_snapshot);
 
         let database_id = self
@@ -47,14 +53,14 @@ impl NodeDbPgHandler {
         // Cursor plans must resolve RLS variables in the selected database
         // context — `for_database` builds the identity-derived `AuthContext`
         // and stamps `database_id` through the single lockstep path, plus
-        // (new here) runs scope-grant enrichment so a cursor's
+        // runs scope-grant enrichment so a cursor's
         // `$auth.scope_status(...)` resolves like every other query path.
         let scope = crate::control::security::request_scope::RequestAuthScope::for_database(
             identity,
             self.state.auth_stores(),
             database_id,
         )
-        .map_err(|e| crate::control::server::pgwire::types::error_map::error_to_pg(&e))?;
+        .map_err(|e| error_to_pg(&e))?;
 
         // Borrowed so each retry attempt re-reads permission state without
         // moving the planning context out of the retried closure.
@@ -67,7 +73,7 @@ impl NodeDbPgHandler {
         // Admission still follows the explicit authorization boundary, so a
         // rejected cursor declaration consumes no descriptor lease. The scope
         // remains live while every cursor-materialization task is dispatched.
-        let (tasks, _lease_scope) =
+        let (tasks, output_schema, _lease_scope) =
             retry_on_schema_change(DrainWait::of_statement(&self.state), move || async move {
                 crate::control::security::auth_fence::admit_permission_view(&self.state, tenant_id)
                     .await
@@ -83,7 +89,7 @@ impl NodeDbPgHandler {
                         &self.state.permission_cache,
                     ),
                 };
-                let (tasks, _output_schema, versions, _) = query_ctx
+                let (tasks, output_schema, versions, _) = query_ctx
                     .plan_sql_with_rls_and_versions(sql, tenant_id, database_id, &sec)
                     .await
                     .map_err(StatementSetupError::from)?;
@@ -100,174 +106,36 @@ impl NodeDbPgHandler {
                     .acquire_plan_lease_scope(&versions)
                     .await
                     .map_err(StatementSetupError::from)?;
-                Ok::<_, StatementSetupError>((tasks, lease_scope))
+                Ok::<_, StatementSetupError>((tasks, output_schema, lease_scope))
             })
             .await
             .map_err(PgWireError::from)?;
 
-        // The cursor's rows are a SELECT's result rows, so the same column
-        // redaction applies. They never reach the response shaper, so the
-        // mask applies here, once per payload, as `COPY ... TO` applies it.
-        let redaction =
-            crate::control::server::response_shape::redaction::QueryRedaction::for_plans(
-                tenant_id,
-                auth_ctx,
-                tasks.iter().map(|task| (&task.plan, task.database_id)),
-            );
-
-        let mut rows = Vec::new();
-        for task in tasks {
-            let tenant_id = task.tenant_id;
-            let row_context = crate::bridge::envelope::describe_row_context(&task.plan);
-            let emitter = crate::control::security::audit::ArcAuditEmitter(std::sync::Arc::clone(
-                &self.state.audit,
-            ));
-            let resp =
-                crate::control::server::shared::clone_write::intercept_authorize_and_dispatch(
-                    crate::control::server::shared::clone_write::InterceptAndAuthorizeParams {
-                        state: &self.state,
-                        task,
-                        identity,
-                        tenant_id,
-                        permissions: &self.state.permissions,
-                        roles: &self.state.roles,
-                        emitter: &emitter,
-                    },
-                    TraceId::ZERO,
-                )
-                .await
-                .map_err(|e| super::super::types::error_to_pg(&e))?;
-
-            if !resp.payload.is_empty() {
-                let json = crate::data::executor::response_codec::decode_row_payload_to_json(
-                    &resp.payload,
-                    row_context,
-                )
-                .map_err(|e| super::super::types::error_to_pg(&e))?;
-                rows.extend(
-                    cursor_rows(&json, row_context, &redaction, &self.state.redaction)
-                        .map_err(|e| super::super::types::error_to_pg(&e))?,
-                );
-            }
-        }
-        Ok(rows)
-    }
-}
-
-/// The cursor rows of `json`, one decoded payload, each as its own JSON
-/// text. The statement's column redaction applies to every row.
-///
-/// A payload that holds an array of rows gives one cursor row per element,
-/// so FETCH and MOVE count result rows. Any other payload is one row.
-/// `context` is the row shape of the producing plan.
-fn cursor_rows(
-    json: &str,
-    context: crate::data::executor::response_codec::RowContext,
-    redaction: &crate::control::server::response_shape::redaction::QueryRedaction,
-    store: &crate::control::security::redaction::RedactionStore,
-) -> crate::Result<Vec<String>> {
-    if json.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut parsed: serde_json::Value =
-        sonic_rs::from_str(json).map_err(|e| crate::Error::Codec {
-            detail: format!("cursor rows do not decode: {e}"),
-        })?;
-    if redaction.has_any_rule(store) {
-        crate::control::server::response_shape::redaction::redact_decoded_value(
-            Some(redaction),
-            store,
-            context,
-            &mut parsed,
+        // The cursor's rows are the SELECT's result rows, so they shape
+        // through the plain SELECT's shaper: projection, masks and
+        // Control-Plane values all apply.
+        let sequences = SessionSequenceAccess::for_session(
+            &self.state,
+            self.sessions.sequence_values(session_id),
+            database_id,
+            tenant_id,
         );
-    }
-    let rows = match parsed {
-        serde_json::Value::Array(rows) => rows,
-        row => vec![row],
-    };
-    rows.iter()
-        .map(|row| {
-            sonic_rs::to_string(row).map_err(|e| crate::Error::Serialization {
-                format: "json".into(),
-                detail: format!("cursor row: {e}"),
-            })
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::security::redaction::{
-        RedactionMode, RedactionPolicy, RedactionRule, RedactionStore,
-    };
-    use crate::control::server::response_shape::redaction::QueryRedaction;
-    use crate::data::executor::response_codec::RowContext;
-    use crate::types::TenantId;
-
-    fn store_masking_ssn() -> RedactionStore {
-        let store = RedactionStore::new();
-        store.create_policy(RedactionPolicy {
-            name: "users_support_ssn".to_string(),
-            tenant_id: 1,
-            collection: "users".to_string(),
-            display_collection: "users".to_string(),
-            for_role: "support".to_string(),
-            rules: vec![RedactionRule {
-                field: "ssn".to_string(),
-                mode: RedactionMode::Mask("***".to_string()),
-            }],
-        });
-        store
-    }
-
-    fn redaction(role: &str) -> QueryRedaction {
-        QueryRedaction::new(
-            TenantId::new(1),
-            vec![role.to_string()],
-            vec![(String::new(), "users".to_string())],
-        )
-    }
-
-    #[test]
-    fn cursor_rows_are_masked_for_the_policy_role() {
-        let store = store_masking_ssn();
-        let masked = cursor_rows(
-            r#"[{"id":1,"ssn":"123-45-6789"}]"#,
-            RowContext::Flat,
-            &redaction("support"),
-            &store,
-        )
-        .expect("redact");
-        assert_eq!(masked.len(), 1, "{masked:?}");
-        assert!(masked[0].contains("***"), "{masked:?}");
-        assert!(!masked[0].contains("123-45-6789"), "{masked:?}");
-    }
-
-    #[test]
-    fn cursor_rows_pass_unchanged_for_an_unruled_role() {
-        let store = store_masking_ssn();
-        let kept = cursor_rows(
-            r#"[{"id":1,"ssn":"123-45-6789"}]"#,
-            RowContext::Flat,
-            &redaction("analyst"),
-            &store,
-        )
-        .expect("redact");
-        assert_eq!(kept, vec![r#"{"id":1,"ssn":"123-45-6789"}"#.to_string()]);
-    }
-
-    /// A payload of several rows gives one cursor row per result row.
-    #[test]
-    fn a_payload_of_rows_gives_one_cursor_row_each() {
-        let store = store_masking_ssn();
-        let rows = cursor_rows(
-            r#"[{"id":1},{"id":2},{"id":3}]"#,
-            RowContext::Flat,
-            &redaction("analyst"),
-            &store,
-        )
-        .expect("split");
-        assert_eq!(rows, vec![r#"{"id":1}"#, r#"{"id":2}"#, r#"{"id":3}"#]);
+        let read = ReadStatement {
+            state: &self.state,
+            identity,
+            auth: auth_ctx,
+            projection: Some(&output_schema),
+            sequences: &sequences,
+        };
+        let collected = collect_read_rows(&read, tasks)
+            .await
+            .map_err(|error| match error {
+                StatementError::Shape(error) => shape_error_to_pg(&error),
+                other => error_to_pg(&other.into_error(tenant_id)),
+            })?;
+        for notice in collected.notices {
+            self.sessions.push_notice(session_id, notice);
+        }
+        Ok(collected.rows)
     }
 }
