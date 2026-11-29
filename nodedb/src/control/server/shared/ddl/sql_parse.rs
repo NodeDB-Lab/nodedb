@@ -89,15 +89,18 @@ pub(crate) fn parse_sql_value_with_session(
     if let Ok(i) = trimmed.parse::<i64>() {
         return Ok(nodedb_types::Value::Integer(i));
     }
-    // A bare `nan` or `inf` is a column name, not a number.
-    let numeric_start = trimmed.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c));
+    // A bare `nan` or `inf`, signed or not, is a column name, not a number.
+    let numeric_start = trimmed
+        .trim_start_matches(['+', '-'])
+        .starts_with(|c: char| c.is_ascii_digit() || c == '.');
     if numeric_start && let Ok(f) = trimmed.parse::<f64>() {
         return Ok(nodedb_types::Value::Float(f));
     }
-    // Scalar function call like `now()` or `date_add(now(), '1h')`, or a
-    // bare identifier like `current_timestamp` that SQL treats as a
-    // zero-arg function. Route through the shared evaluator so the
-    // UPSERT fast-path stays aligned with the SQL planner's VALUES path.
+    // A bare identifier like `current_timestamp` that SQL treats as a
+    // zero-arg function with no parentheses. Route through the shared
+    // evaluator so the UPSERT fast-path stays aligned with the SQL
+    // planner's VALUES path. A parenthesized call such as `now()` is not a
+    // constant and falls through to the refusal below.
     if let Some(v) = try_eval_scalar_function(trimmed, crs, session) {
         return Ok(v);
     }
@@ -496,12 +499,27 @@ mod tests {
             "gen_random_uuid()",
             "DEFAULT",
             "1 + other_col",
+            "'a' || other_col || 'b'",
+            "nan",
+            "inf",
+            "-inf",
+            "+nan",
+            "-NaN",
         ] {
             assert!(
                 parse_sql_value(cell, &crs).is_err(),
                 "a cell no rule reads as a constant must be refused, not stored as text: {cell}"
             );
         }
+    }
+
+    #[test]
+    fn parse_sql_value_unescapes_a_doubled_quote() {
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        assert_eq!(
+            parse_sql_value("'it''s'", &crs),
+            Ok(nodedb_types::Value::String("it's".to_string()))
+        );
     }
 
     #[test]
