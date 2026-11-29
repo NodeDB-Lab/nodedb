@@ -693,6 +693,7 @@ mod txn_snapshot_reads;
 mod unbounded_reads;
 mod unified_request_runner;
 mod upsert_missing_column_list;
+mod upsert_value_expressions_refused;
 mod user_connection_limits;
 mod user_transaction;
 mod vector_dimension_errors;
