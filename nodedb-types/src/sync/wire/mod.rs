@@ -44,6 +44,7 @@
 //! - `0x97` ArrayCatchupRequest (client → server)
 //! - `0x98` ArrayOpResults (server → client)
 //! - `0x99` ArrayAdvisoryRefused (server → client)
+//! - `0x9A` ArrayCatchupComplete (server → client)
 //! - `0xA0` ColumnarInsert (client → server)
 //! - `0xA1` ColumnarInsertAck (server → client)
 //! - `0xA2` VectorInsert (client → server)
@@ -90,10 +91,10 @@ pub mod vector;
 pub use ack_result::{SyncAckResult, SyncOutcome};
 pub use ack_status::AckStatus;
 pub use array::{
-    ArrayAckMsg, ArrayAdvisoryKind, ArrayAdvisoryRefusedMsg, ArrayCatchupRequestMsg,
-    ArrayDeltaBatchMsg, ArrayDeltaMsg, ArrayOpOutcome, ArrayOpResult, ArrayOpResultsMsg,
-    ArrayRejectClass, ArrayRejectMsg, ArrayRejectReason, ArraySchemaSyncMsg, ArraySnapshotChunkMsg,
-    ArraySnapshotMsg,
+    ArrayAckMsg, ArrayAdvisoryKind, ArrayAdvisoryRefusedMsg, ArrayCatchupCompleteMsg,
+    ArrayCatchupRequestMsg, ArrayDeltaBatchMsg, ArrayDeltaMsg, ArrayOpOutcome, ArrayOpResult,
+    ArrayOpResultsMsg, ArrayRejectClass, ArrayRejectMsg, ArrayRejectReason, ArraySchemaSyncMsg,
+    ArraySnapshotChunkMsg, ArraySnapshotMsg,
 };
 pub use collection_schema::{CollectionDescriptor, CollectionSchemaSyncMsg};
 pub use collection_schema_reject::{CollectionSchemaRefusal, CollectionSchemaRejectMsg};
@@ -120,7 +121,7 @@ pub use shape::{
     CollectionResyncMsg, RowValidInterval, ShapeDeltaMsg, ShapeSnapshotMsg, ShapeSubscribeMsg,
     ShapeUnsubscribeMsg, VectorClockSyncMsg,
 };
-pub use shape_snapshot_reject::{ShapeSnapshotRefusal, ShapeSnapshotRejectMsg};
+pub use shape_snapshot_reject::{ShapeRefusalClass, ShapeSnapshotRefusal, ShapeSnapshotRejectMsg};
 pub use spatial::{SpatialDeleteAckMsg, SpatialDeleteMsg, SpatialInsertAckMsg, SpatialInsertMsg};
 pub use stream_id::{EngineKind, stream_id_for};
 pub use timeseries::{DefinitionSyncMsg, TimeseriesAckMsg, TimeseriesPushMsg};

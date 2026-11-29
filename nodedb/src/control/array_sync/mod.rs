@@ -9,6 +9,7 @@ pub mod inbound;
 pub mod inbound_advisory;
 pub mod inbound_batch;
 pub mod inbound_propose;
+pub mod lag_recovery;
 pub mod op_log;
 pub mod outbound;
 pub mod raft_apply;
@@ -23,6 +24,7 @@ pub use apply::OriginApplyEngine;
 pub use catchup::OriginCatchupServer;
 pub use gc_task::spawn as spawn_gc_task;
 pub use inbound::{InboundOutcome, OriginArrayInbound};
+pub use lag_recovery::{ArrayLagRecovery, ArrayRecovery, LagCollection};
 pub use op_log::OriginOpLog;
 pub use outbound::{
     ArrayApplyObserver, ArrayDeliveryRegistry, ArrayFanout, MergerRegistry, MultiShardMerger,

@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! The full current set of one definition family, for an admin session whose
-//! queue dropped a notice of it.
+//! The full current set of one definition family, for an admin session that
+//! lost a notice of it.
 //!
-//! A reconnect replays no definition notice: a client that missed one stays
-//! diverged until the definition changes again. So a dropped notice marks
-//! its family, and the session sends a collection resync of the family's
-//! pseudo-collection with every definition of its tenant and database. The
-//! client replaces its rows of the family with it, so a definition dropped
-//! while the notice was lost leaves the client too.
+//! Origin keeps no notice after it is queued. The catalog is the durable
+//! source, so a lost notice marks its family. The session then sends a
+//! collection resync of the family's pseudo-collection with every definition
+//! of its tenant and database. The client replaces its rows of the family
+//! with it, so a definition dropped while the notice was lost leaves the
+//! client too.
+//!
+//! A family is owed in three cases:
+//! - the session's full admin queue dropped a notice of it. Only this
+//!   case counts toward the slow-consumer limit.
+//! - the client refused a row push of it with a `RowPushReject`
+//! - the admin registration of a new connection requests every family, so
+//!   a notice lost across a reconnect is recovered
 //!
 //! Each row is the notice's own encoding: the definition under the document
 //! ID its notice carries.

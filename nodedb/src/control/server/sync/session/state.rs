@@ -170,6 +170,15 @@ impl SyncSession {
             .unwrap_or(crate::types::DatabaseId::DEFAULT)
     }
 
+    /// Whether the session's principal is a superuser or tenant admin, as of
+    /// its last refresh. Only such a principal receives definition notices.
+    pub fn is_tenant_admin(&self) -> bool {
+        self.identity.as_ref().is_some_and(|identity| {
+            identity.is_superuser
+                || identity.has_role(&crate::control::security::identity::Role::TenantAdmin)
+        })
+    }
+
     /// Session uptime in seconds.
     pub fn uptime_secs(&self) -> u64 {
         self.created_at.elapsed().as_secs()

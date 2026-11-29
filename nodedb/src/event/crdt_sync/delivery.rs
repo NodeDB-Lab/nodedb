@@ -171,6 +171,7 @@ impl CrdtSyncDelivery {
             subscriptions: Arc::new(SharedSubscriptions::default()),
             resync: Arc::new(Mutex::new(std::collections::HashSet::new())),
             admin_resync: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            admin_requested: Arc::new(Mutex::new(std::collections::HashSet::new())),
             sender: tx,
             control_sender: control_tx,
             admin_sender: None,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
+mod admission;
 mod authorize;
 mod collection_resync;
 mod limits;

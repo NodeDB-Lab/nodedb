@@ -33,11 +33,7 @@ impl SnapshotFailure {
     /// The `ShapeSnapshotReject` frame that tells the subscriber of `shape_id`
     /// its snapshot failed.
     pub(super) fn reject_frame(self, shape_id: &str) -> Option<SyncFrame> {
-        let reject = ShapeSnapshotRejectMsg {
-            shape_id: shape_id.to_string(),
-            refusal: self.refusal,
-            detail: self.detail,
-        };
+        let reject = ShapeSnapshotRejectMsg::new(shape_id, self.refusal, self.detail);
         SyncFrame::try_encode(SyncMessageType::ShapeSnapshotReject, &reject)
     }
 }

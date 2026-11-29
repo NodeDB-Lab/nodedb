@@ -136,6 +136,11 @@ pub struct LiteSessionHandle {
     /// Definition families whose notices the session's full admin queue
     /// dropped. The session sends the family's full current set.
     pub admin_resync: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Definition families whose full current set the session owes for a
+    /// cause other than a drop: a new admin registration, or a notice the
+    /// client refused. One entry per family, so it holds at most three.
+    pub admin_requested:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<DefinitionFamily>>>,
     /// Channel for pushing deltas to the session writer task.
     pub sender: tokio::sync::mpsc::Sender<OutboundDelta>,
     /// Channel for pushing control frames (`CollectionPurged`,

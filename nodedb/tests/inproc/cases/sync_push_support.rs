@@ -20,9 +20,9 @@ use nodedb_test_support::pgwire_harness::TestServer;
 use nodedb_types::filter::MetadataFilter;
 use nodedb_types::sync::shape::{ShapeDefinition, ShapeType};
 use nodedb_types::sync::wire::{
-    CollectionPurgedMsg, DefinitionSyncMsg, HandshakeAckMsg, HandshakeMsg, PresenceBroadcastMsg,
-    PresenceLeaveMsg, RowOp, RowPushMsg, ShapeSnapshotRefusal, ShapeSnapshotRejectMsg, SyncFrame,
-    SyncMessageType,
+    CollectionPurgedMsg, CollectionResyncMsg, DefinitionSyncMsg, HandshakeAckMsg, HandshakeMsg,
+    PresenceBroadcastMsg, PresenceLeaveMsg, RowOp, RowPushMsg, ShapeSnapshotRefusal,
+    ShapeSnapshotRejectMsg, SyncFrame, SyncMessageType,
 };
 
 /// Sync sessions authenticate into tenant 1, the tenant the pgwire harness
@@ -327,6 +327,7 @@ pub struct Feed {
     pub purges: Vec<CollectionPurgedMsg>,
     pub definitions: Vec<DefinitionSyncMsg>,
     pub rejects: Vec<ShapeSnapshotRejectMsg>,
+    pub resyncs: Vec<CollectionResyncMsg>,
     pub presence_broadcasts: Vec<PresenceBroadcastMsg>,
     pub presence_leaves: Vec<PresenceLeaveMsg>,
 }
@@ -397,6 +398,10 @@ pub async fn collect(ws: &mut Ws, done: impl Fn(&Feed) -> bool) -> Feed {
                 SyncMessageType::ShapeSnapshotReject => {
                     feed.rejects
                         .push(frame.decode_body().expect("snapshot reject decodes"));
+                }
+                SyncMessageType::CollectionResync => {
+                    feed.resyncs
+                        .push(frame.decode_body().expect("collection resync decodes"));
                 }
                 SyncMessageType::PresenceBroadcast => {
                     feed.presence_broadcasts

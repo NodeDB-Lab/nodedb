@@ -81,6 +81,7 @@ pub(super) fn is_array_frame(msg_type: SyncMessageType) -> bool {
             | SyncMessageType::ArrayCatchupRequest
             | SyncMessageType::ArrayOpResults
             | SyncMessageType::ArrayAdvisoryRefused
+            | SyncMessageType::ArrayCatchupComplete
     )
 }
 
@@ -318,6 +319,13 @@ pub(super) async fn dispatch_array_frame(
             warn!(
                 session = %session_id,
                 "sync: received ArrayAdvisoryRefused (outbound-only); ignoring"
+            );
+            None
+        }
+        SyncMessageType::ArrayCatchupComplete => {
+            warn!(
+                session = %session_id,
+                "sync: received ArrayCatchupComplete (outbound-only); ignoring"
             );
             None
         }

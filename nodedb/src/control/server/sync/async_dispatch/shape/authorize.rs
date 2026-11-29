@@ -18,9 +18,8 @@ use crate::control::state::SharedState;
 
 /// Why a shape subscription was refused.
 ///
-/// Refusals are not reported to the client in any more detail than "no
-/// snapshot": distinguishing "no such collection" from "not permitted" over an
-/// unauthenticated socket would disclose which collections exist.
+/// The client gets one refusal for an absent collection and for a missing
+/// grant. Telling the two apart discloses which collections exist.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ShapeAuthorizationFailure {
     /// The session never completed a handshake, so there is no principal to

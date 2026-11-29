@@ -131,6 +131,9 @@ pub enum SyncMessageType {
     /// Refusal of an `ArrayAck` or `ArrayCatchupRequest` (server → client,
     /// 0x99). Names no local op.
     ArrayAdvisoryRefused = 0x99,
+    /// End marker of an array catch-up, after its last frame (server →
+    /// client, 0x9A).
+    ArrayCatchupComplete = 0x9A,
     /// Columnar batch insert (client → server, 0xA0).
     ColumnarInsert = 0xA0,
     /// Columnar insert acknowledgment (server → client, 0xA1).
@@ -212,6 +215,7 @@ impl SyncMessageType {
             0x97 => Some(Self::ArrayCatchupRequest),
             0x98 => Some(Self::ArrayOpResults),
             0x99 => Some(Self::ArrayAdvisoryRefused),
+            0x9A => Some(Self::ArrayCatchupComplete),
             0xA0 => Some(Self::ColumnarInsert),
             0xA1 => Some(Self::ColumnarInsertAck),
             0xA2 => Some(Self::VectorInsert),
@@ -524,11 +528,15 @@ mod tests {
 
     #[test]
     fn try_from_bytes_names_an_unknown_message_type() {
+        // The first byte no message type claims.
+        let unknown = (0..=u8::MAX)
+            .find(|byte| SyncMessageType::from_u8(*byte).is_none())
+            .expect("an unassigned message type byte");
         let mut wire = ping_wire();
-        wire[1] = 0x9A;
+        wire[1] = unknown;
         assert_eq!(
             SyncFrame::try_from_bytes(&wire).err(),
-            Some(FrameDecodeError::UnknownMessageType { byte: 0x9A })
+            Some(FrameDecodeError::UnknownMessageType { byte: unknown })
         );
     }
 
@@ -580,12 +588,12 @@ mod tests {
         for v in [
             0x01, 0x02, 0x10, 0x11, 0x12, 0x14, 0x17, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
             0x30, 0x40, 0x41, 0x50, 0x52, 0x60, 0x61, 0x70, 0x80, 0x81, 0x82, 0x90, 0x91, 0x92,
-            0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0xA0, 0xA1, 0xAF, 0xB0, 0xB1, 0xFF,
+            0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA0, 0xA1, 0xAF, 0xB0, 0xB1, 0xFF,
         ] {
             let mt = SyncMessageType::from_u8(v).unwrap();
             assert_eq!(mt as u8, v);
         }
-        assert!(SyncMessageType::from_u8(0x9A).is_none());
+        assert!(SyncMessageType::from_u8(0x9B).is_none());
         assert!(SyncMessageType::from_u8(0xB2).is_none());
     }
 }

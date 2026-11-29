@@ -12,10 +12,12 @@ use crate::control::state::SharedState;
 use super::super::array::{build_array_inbound, dispatch_array_frame, is_array_frame};
 use super::super::engine_dispatch::{EngineOutcome, dispatch_engine_frame};
 use super::channels::{Flow, SessionChannels};
+use super::shape_reject::{requested_shape_id, send_shape_reject};
 use crate::control::server::sync::inbound_body::decode_inbound;
 use crate::control::server::sync::wire::{
     DeltaPushMsg, PresenceUpdateMsg, SyncFrame, SyncMessageType,
 };
+use nodedb_types::sync::wire::ShapeSnapshotRefusal;
 
 type Ws = WebSocketStream<tokio::net::TcpStream>;
 
@@ -43,13 +45,22 @@ pub(super) async fn handle_frame(ws: &mut Ws, ctx: InboundCtx<'_>, frame: &SyncF
     // Shape frames read collection data, so they require an authenticated
     // session exactly as the engine and CRDT frames below do.
     // `handle_shape_subscribe_async` refuses without an identity too, but the
-    // gate keeps unauthenticated traffic from reaching dispatch at all.
+    // gate keeps unauthenticated traffic from reaching dispatch at all. The
+    // refusal is a reject naming the shape, so the client does not wait.
     if matches!(
         frame.msg_type,
         SyncMessageType::ResyncRequest | SyncMessageType::ShapeSubscribe
     ) {
         if !session.authenticated {
-            return Flow::Continue;
+            let shape_id = requested_shape_id(session_id, frame);
+            return send_shape_reject(
+                ws,
+                session,
+                shape_id,
+                ShapeSnapshotRefusal::Unauthenticated,
+                "the session has not authenticated".into(),
+            )
+            .await;
         }
         let Some(shared) = shared.as_ref() else {
             return Flow::Continue;
@@ -133,12 +144,7 @@ async fn handle_resync(
     // draws from the same bucket. A refused one gets a retryable reject.
     if let Err(retry_after_ms) = session.snapshot_limiter.try_acquire() {
         // An undecodable request names no shape, so its reject carries none.
-        let shape_id = decode_inbound::<nodedb_types::sync::wire::ResyncRequestMsg>(
-            &session.session_id,
-            frame,
-        )
-        .map(|msg| msg.shape_id)
-        .unwrap_or_default();
+        let shape_id = requested_shape_id(&session.session_id, frame);
         return send_rate_limited(ws, session, shape_id, retry_after_ms).await;
     }
     let response = crate::control::server::sync::async_dispatch::handle_resync_request_async(
@@ -158,15 +164,14 @@ async fn send_rate_limited(
     shape_id: String,
     retry_after_ms: u64,
 ) -> Flow {
-    let reject = nodedb_types::sync::wire::ShapeSnapshotRejectMsg {
+    send_shape_reject(
+        ws,
+        session,
         shape_id,
-        refusal: nodedb_types::sync::wire::ShapeSnapshotRefusal::RateLimited,
-        detail: format!("snapshot reads are rate limited; retry in {retry_after_ms} ms"),
-    };
-    match SyncFrame::try_encode(SyncMessageType::ShapeSnapshotReject, &reject) {
-        Some(frame) => Flow::from_send(send(ws, session, &frame).await),
-        None => Flow::Continue,
-    }
+        ShapeSnapshotRefusal::RateLimited,
+        format!("snapshot reads are rate limited; retry in {retry_after_ms} ms"),
+    )
+    .await
 }
 
 async fn handle_shape_subscribe(
@@ -178,12 +183,19 @@ async fn handle_shape_subscribe(
     frame: &SyncFrame,
 ) -> Flow {
     // Decoded here for the rate-limit refusal, the presence join and the
-    // schema announce below. An undecodable subscribe names no shape, so no
-    // reject can answer it. It is logged and recorded here, then dropped.
+    // schema announce below. An undecodable subscribe names no shape, so its
+    // reject carries an empty shape ID.
     let Some(shape_sub_msg) =
         decode_inbound::<crate::control::server::sync::wire::ShapeSubscribeMsg>(session_id, frame)
     else {
-        return Flow::Continue;
+        return send_shape_reject(
+            ws,
+            session,
+            String::new(),
+            ShapeSnapshotRefusal::MalformedRequest,
+            "the request body does not decode".into(),
+        )
+        .await;
     };
 
     // Each subscribe costs a snapshot read, so a session sends them at a

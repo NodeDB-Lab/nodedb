@@ -18,6 +18,10 @@
 //!
 //! After each delivered op the subscriber cursor is advanced via
 //! `SubscriberMap::mark_sent`.
+//!
+//! Both paths end with one `ArrayCatchupCompleteMsg` after the last frame,
+//! an empty catch-up too. It names the highest op HLC sent, or this
+//! replica's current HLC when no op was sent.
 
 use std::sync::Arc;
 
@@ -26,7 +30,8 @@ use nodedb_array::sync::op_codec;
 use nodedb_array::sync::snapshot::split_into_chunks;
 use nodedb_types::sync::wire::SyncMessageType;
 use nodedb_types::sync::wire::array::{
-    ArrayCatchupRequestMsg, ArrayDeltaBatchMsg, ArraySnapshotChunkMsg, ArraySnapshotMsg,
+    ArrayCatchupCompleteMsg, ArrayCatchupRequestMsg, ArrayDeltaBatchMsg, ArraySnapshotChunkMsg,
+    ArraySnapshotMsg,
 };
 use tracing::{debug, warn};
 
@@ -42,6 +47,17 @@ const BATCH_SIZE: usize = 256;
 
 /// Max bytes per `ArraySnapshotChunkMsg` payload.
 const CHUNK_BYTES: usize = 256 * 1024; // 256 KiB
+
+/// How an op stream of a catch-up ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamEnd {
+    /// Every op went out. `last_op` is the highest op HLC sent, or `None`
+    /// when the stream held no op.
+    Streamed { last_op: Option<Hlc> },
+    /// The session's delivery channel refused a frame. No later frame goes
+    /// out on it.
+    Stopped,
+}
 
 /// Catch-up server: turns an `ArrayCatchupRequestMsg` into a sequence of
 /// outbound frames sent via `ArrayDeliveryRegistry`.
@@ -86,8 +102,9 @@ impl OriginCatchupServer {
     ///
     /// Validates the array, selects the delivery path (op-stream vs snapshot +
     /// op-stream), and enqueues all resulting frames into the session's delivery
-    /// channel. Delivery stops at the first encoding or enqueue failure; the
-    /// subscriber cursor remains at the last successfully queued frontier.
+    /// channel, then the `ArrayCatchupComplete` end marker. An op that does not
+    /// encode is an error. Delivery stops at the first enqueue refusal, with no
+    /// end marker. The subscriber cursor remains at the last queued frontier.
     pub fn serve(&self, req: &ArrayCatchupRequestMsg, session_id: &str) -> crate::Result<()> {
         // 1. Validate the array exists.
         if self
@@ -178,18 +195,55 @@ impl OriginCatchupServer {
 
             // Continue with ops from snapshot_hlc onward (the subscriber
             // is now caught up to snap_hlc; needs ops above it).
-            self.stream_ops(session_id, &req.array, snap_hlc)?;
+            let end = self.stream_ops(session_id, &req.array, snap_hlc)?;
+            self.complete(session_id, &req.array, end)
         } else {
             // Op-stream path: subscriber still has all ops.
-            self.stream_ops(session_id, &req.array, from_hlc)?;
+            let end = self.stream_ops(session_id, &req.array, from_hlc)?;
+            self.complete(session_id, &req.array, end)
         }
+    }
 
+    /// Send the `ArrayCatchupComplete` frame after the catch-up's last frame.
+    ///
+    /// It names the highest op HLC sent, or this replica's current HLC when
+    /// no op was sent. A stopped stream sends no end marker: the session's
+    /// delivery channel accepts no later frame.
+    fn complete(&self, session_id: &str, array: &str, end: StreamEnd) -> crate::Result<()> {
+        let last_op = match end {
+            StreamEnd::Streamed { last_op } => last_op,
+            StreamEnd::Stopped => return Ok(()),
+        };
+        let through_hlc = match last_op {
+            Some(hlc) => hlc,
+            None => self.schemas.current_hlc()?,
+        };
+        let msg = ArrayCatchupCompleteMsg {
+            array: array.to_owned(),
+            through_hlc_bytes: through_hlc.to_bytes(),
+        };
+        if self.send_frame(
+            session_id,
+            array,
+            SyncMessageType::ArrayCatchupComplete,
+            &msg,
+        ) {
+            debug!(
+                session = %session_id,
+                array = %array,
+                through_hlc = ?through_hlc,
+                "catchup_server: catch-up complete"
+            );
+        }
         Ok(())
     }
 
     /// Stream all ops for `array` with `hlc >= from_hlc` as batched delta
     /// frames, advancing the subscriber cursor after each batch.
-    fn stream_ops(&self, session_id: &str, array: &str, from_hlc: Hlc) -> crate::Result<bool> {
+    ///
+    /// An op that does not encode is an error: the client learns of it from
+    /// the catch-up refusal, never from a stream that stops without word.
+    fn stream_ops(&self, session_id: &str, array: &str, from_hlc: Hlc) -> crate::Result<StreamEnd> {
         let ops_all = self
             .op_log
             .scan_range_in_database(
@@ -210,27 +264,27 @@ impl OriginCatchupServer {
 
         let mut batch_payloads: Vec<Vec<u8>> = Vec::with_capacity(BATCH_SIZE);
         let mut last_hlc = from_hlc;
+        let mut sent_any = false;
 
         for op_result in ops_all {
             let op = op_result.map_err(|e| crate::Error::Storage {
                 engine: "array_sync".into(),
                 detail: format!("catchup_server scan_range iter: {e}"),
             })?;
-            match op_codec::encode_op(&op) {
-                Ok(payload) => {
-                    last_hlc = op.header.hlc;
-                    batch_payloads.push(payload);
+            let payload = op_codec::encode_op(&op).map_err(|e| {
+                warn!(
+                    session = %session_id,
+                    array = %array,
+                    error = %e,
+                    "catchup_server: encode_op failed, catch-up refused"
+                );
+                crate::Error::Storage {
+                    engine: "array_sync".into(),
+                    detail: format!("catchup_server encode_op: {e}"),
                 }
-                Err(e) => {
-                    warn!(
-                        session = %session_id,
-                        array = %array,
-                        error = %e,
-                        "catchup_server: encode_op failed — stopping catch-up"
-                    );
-                    return Ok(false);
-                }
-            }
+            })?;
+            last_hlc = op.header.hlc;
+            batch_payloads.push(payload);
 
             if batch_payloads.len() >= BATCH_SIZE {
                 let batch = ArrayDeltaBatchMsg {
@@ -238,8 +292,9 @@ impl OriginCatchupServer {
                     op_payloads: std::mem::take(&mut batch_payloads),
                 };
                 if !self.send_frame(session_id, array, SyncMessageType::ArrayDeltaBatch, &batch) {
-                    return Ok(false);
+                    return Ok(StreamEnd::Stopped);
                 }
+                sent_any = true;
                 self.cursors.mark_sent_in_database(
                     session_id,
                     self.database_id,
@@ -263,8 +318,9 @@ impl OriginCatchupServer {
                 op_payloads: batch_payloads,
             };
             if !self.send_frame(session_id, array, SyncMessageType::ArrayDeltaBatch, &batch) {
-                return Ok(false);
+                return Ok(StreamEnd::Stopped);
             }
+            sent_any = true;
             self.cursors.mark_sent_in_database(
                 session_id,
                 self.database_id,
@@ -274,7 +330,9 @@ impl OriginCatchupServer {
             );
         }
 
-        Ok(true)
+        Ok(StreamEnd::Streamed {
+            last_op: sent_any.then_some(last_hlc),
+        })
     }
 
     /// Encode `msg` and enqueue to the session's delivery channel.

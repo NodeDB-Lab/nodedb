@@ -225,8 +225,8 @@ impl MultiShardMerger {
     /// Deliver one op to the session's delivery channel.
     ///
     /// A cursor is advanced only after both encoding and channel enqueue have
-    /// succeeded. A rejected enqueue leaves the cursor behind the op so the
-    /// lagged session must catch up after it reconnects.
+    /// succeeded. A rejected enqueue leaves the cursor behind the op, so the
+    /// lagged session's catch-up from the cursor sends the op again.
     fn deliver_op(&self, op: &ArrayOp, delivery: &ArrayDeliveryRegistry) -> bool {
         let op_payload = match op_codec::encode_op(op) {
             Ok(b) => b,

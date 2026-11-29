@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use super::delivery::CrdtSyncDelivery;
-use super::types::{ControlFrame, OutboundDelta};
+use super::types::{ControlFrame, DefinitionFamily, OutboundDelta};
 use crate::types::DatabaseId;
 
 /// The most definition notices one admin session queues. Notices follow
@@ -54,6 +54,32 @@ impl CrdtSyncDelivery {
         if let Some(handle) = sessions.get(session_id) {
             super::delivery::mark(&handle.admin_resync, family);
         }
+    }
+
+    /// Owe the session the full current set of `family` for a cause other
+    /// than a drop. Such a resync does not count as a slow-consumer resync.
+    pub fn request_admin_resync(&self, session_id: &str, family: DefinitionFamily) {
+        let sessions = self.sessions_read();
+        if let Some(handle) = sessions.get(session_id) {
+            handle
+                .admin_requested
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(family);
+        }
+    }
+
+    /// Take the families [`Self::request_admin_resync`] owes the session.
+    pub fn take_admin_requested(&self, session_id: &str) -> Vec<DefinitionFamily> {
+        let sessions = self.sessions_read();
+        let Some(handle) = sessions.get(session_id) else {
+            return Vec::new();
+        };
+        let mut requested = handle
+            .admin_requested
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        requested.drain().collect()
     }
 
     /// Broadcast a `CollectionPurged` control frame to every session of
