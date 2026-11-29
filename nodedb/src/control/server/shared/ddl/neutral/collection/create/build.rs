@@ -27,6 +27,7 @@ use crate::control::state::SharedState;
 
 use super::super::super::super::catalog::propose_and_apply_async;
 use super::super::super::super::result::{DdlError, DdlResult};
+use super::super::crdt_generated::refuse_crdt_generated_field;
 use super::super::enforcement::{
     parse_and_validate_balanced_clause, resolve_custom_type_columns, validate_hash_chain_flags,
     validate_hash_chain_storage,
@@ -276,6 +277,9 @@ pub async fn build_and_persist(
         .map_err(|e| err(e.sqlstate(), e.to_string()))?;
 
     let crdt = resolve_crdt_flag(options, &collection_type)?;
+    for field_def in &field_defs {
+        refuse_crdt_generated_field(crdt, &field_def.name, field_def.is_generated)?;
+    }
     validate_hash_chain_storage(hash_chain, crdt).map_err(|e| err(e.sqlstate(), e.to_string()))?;
     validate_crdt_signing_storage(
         crdt_signing_required,

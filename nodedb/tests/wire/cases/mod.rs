@@ -97,6 +97,7 @@ mod continuous_aggregate_snapshot;
 mod correlated_subquery;
 mod crdt_apply_named_database;
 mod crdt_delta_state_transition;
+mod crdt_generated_refusal;
 mod crdt_restore_non_default_database;
 mod crdt_write_rls_database_scope;
 mod credential_ddl;

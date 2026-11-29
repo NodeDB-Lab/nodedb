@@ -8,6 +8,7 @@
 pub mod alter;
 pub mod copy_from;
 pub mod copy_to;
+pub(crate) mod crdt_generated;
 pub mod create;
 pub mod describe;
 mod describe_array;

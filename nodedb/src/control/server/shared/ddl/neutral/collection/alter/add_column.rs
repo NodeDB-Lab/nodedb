@@ -12,6 +12,7 @@ use nodedb_types::DatabaseId;
 
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::ddl::neutral::collection::crdt_generated::refuse_crdt_generated_field;
 use crate::control::server::shared::ddl::neutral::collection::helpers::parse_origin_column_def;
 use crate::control::server::shared::ddl::neutral::column_default::{
     DeclaredColumn, validate_column_default,
@@ -81,6 +82,11 @@ pub(super) async fn alter_table_add_column(
         let catalog = state.credentials.catalog();
         match catalog.get_collection(database_id, tenant_id.as_u64(), table_name) {
             Ok(Some(coll)) if coll.is_active => {
+                refuse_crdt_generated_field(
+                    coll.crdt,
+                    &column.name,
+                    column.generated_expr.is_some(),
+                )?;
                 if coll.collection_type.is_strict()
                     && let Some(config_json) = &coll.timeseries_config
                     && let Ok(mut schema) =
