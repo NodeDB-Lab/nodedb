@@ -508,6 +508,7 @@ mod tests {
             ),
             ("SELECT a, * FROM t ORDER BY 3", vec!["\"t\".\"b\""]),
             ("SELECT *, a + 1 FROM t ORDER BY 4", vec!["a + 1"]),
+            ("SELECT *, a + 1 FROM t ORDER BY 2", vec!["\"t\".\"b\""]),
             (
                 "SELECT * FROM t JOIN u ON t.a = u.x ORDER BY 4",
                 vec!["\"u\".\"x\""],

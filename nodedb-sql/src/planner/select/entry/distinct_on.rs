@@ -337,3 +337,21 @@ fn a_window_over_a_where_subquery_reads_the_joined_rows() {
         );
     }
 }
+
+/// A strict collection keeps one row per key too: the scan reads every
+/// stored row, never a plain DISTINCT over the SELECT list.
+#[test]
+fn a_strict_single_table_distinct_on_ranks_instead_of_deduplicating() {
+    let plan = plan_select_sql(
+        "SELECT DISTINCT ON (title) title, views FROM articles ORDER BY title, views DESC",
+    );
+    let (_, ranked_input) = kept_and_ranked_input(&plan);
+    let SqlPlan::Scan { distinct, .. } = ranked_input else {
+        panic!("expected a scan of every stored field, got {plan:?}");
+    };
+    assert!(!distinct, "{plan:?}");
+    let spec = rank_window(&plan).expect("rank window");
+    assert_eq!(spec.partition_by.len(), 1, "{plan:?}");
+    assert_eq!(spec.order_by.len(), 2, "{plan:?}");
+    assert!(!spec.order_by[1].ascending, "{plan:?}");
+}

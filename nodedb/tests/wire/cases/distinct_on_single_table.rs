@@ -442,3 +442,33 @@ async fn a_window_order_reads_its_null_placement() {
         "{default}"
     );
 }
+
+/// One row per key, the first by ORDER BY, on a strict and a schemaless
+/// collection alike. Plain DISTINCT over every column would keep three rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distinct_on_keeps_one_row_per_key_on_every_document_engine() {
+    let srv = TestServer::start().await;
+    exec_all(
+        &srv,
+        &[
+            "CREATE COLLECTION dos_strict (id TEXT PRIMARY KEY, k INT, v INT) \
+             WITH (engine='document_strict')",
+            "CREATE COLLECTION dos_loose (id STRING NOT NULL PRIMARY KEY)",
+        ],
+    )
+    .await;
+    for table in ["dos_strict", "dos_loose"] {
+        for (id, k, v) in [("r1", 1, 1), ("r2", 1, 2), ("r3", 2, 3)] {
+            let insert = format!("INSERT INTO {table} (id, k, v) VALUES ('{id}', {k}, {v})");
+            srv.exec(&insert)
+                .await
+                .unwrap_or_else(|e| panic!("{insert}: {e}"));
+        }
+        let sql = format!("SELECT DISTINCT ON (k) k, v FROM {table} ORDER BY k, v DESC");
+        assert_eq!(
+            rows(&srv, &sql).await,
+            vec![row(&["1", "2"]), row(&["2", "3"])],
+            "{sql}"
+        );
+    }
+}

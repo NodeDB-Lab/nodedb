@@ -177,6 +177,34 @@ async fn a_position_counts_a_single_relation_star() {
         .await,
         vec![row(&["i1", "a", "20"]), row(&["i3", "b", "30"])]
     );
+    // A star beside an evaluated entry: 2 is the star's `grp`, 4 the entry.
+    assert_eq!(
+        rows(&srv, "SELECT *, qty + 1 FROM pr_items ORDER BY 2, 3").await,
+        vec![
+            row(&["i4", "a", "5", "6"]),
+            row(&["i1", "a", "20", "21"]),
+            row(&["i5", "b", "1", "2"]),
+            row(&["i2", "b", "10", "11"]),
+            row(&["i3", "b", "30", "31"]),
+        ]
+    );
+    assert_eq!(
+        rows(&srv, "SELECT *, qty + 1 FROM pr_items ORDER BY 4 DESC").await,
+        vec![
+            row(&["i3", "b", "30", "31"]),
+            row(&["i1", "a", "20", "21"]),
+            row(&["i2", "b", "10", "11"]),
+            row(&["i4", "a", "5", "6"]),
+            row(&["i5", "b", "1", "2"]),
+        ]
+    );
+    assert_eq!(
+        refusal(&srv, "SELECT *, qty + 1 FROM pr_items ORDER BY 5").await,
+        (
+            "42P10".to_string(),
+            "ORDER BY position 5 is not in select list".to_string()
+        )
+    );
 }
 
 /// A star over a join counts the left relation's columns, then the right
