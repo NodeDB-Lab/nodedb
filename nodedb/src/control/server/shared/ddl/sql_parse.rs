@@ -76,9 +76,12 @@ pub(crate) fn parse_sql_value_with_session(
     if trimmed.eq_ignore_ascii_case("FALSE") {
         return Ok(nodedb_types::Value::Bool(false));
     }
+    // One literal only: an unpaired quote inside means an expression such as
+    // `'a' || b || 'c'`.
     if let Some(inner) = trimmed
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
+        && !inner.replace("''", "").contains('\'')
     {
         let unescaped = inner.replace("''", "'");
         return Ok(nodedb_types::Value::String(unescaped));
@@ -86,7 +89,9 @@ pub(crate) fn parse_sql_value_with_session(
     if let Ok(i) = trimmed.parse::<i64>() {
         return Ok(nodedb_types::Value::Integer(i));
     }
-    if let Ok(f) = trimmed.parse::<f64>() {
+    // A bare `nan` or `inf` is a column name, not a number.
+    let numeric_start = trimmed.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c));
+    if numeric_start && let Ok(f) = trimmed.parse::<f64>() {
         return Ok(nodedb_types::Value::Float(f));
     }
     // Scalar function call like `now()` or `date_add(now(), '1h')`, or a
