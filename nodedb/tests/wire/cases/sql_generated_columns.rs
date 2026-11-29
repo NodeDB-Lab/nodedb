@@ -70,6 +70,31 @@ async fn insert_select_naming_a_generated_column_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_not_null_generated_column_refuses_a_null_computed_value() {
+    let server = TestServer::start().await;
+    server
+        .exec(
+            "CREATE COLLECTION gen_nn (\
+                 id TEXT PRIMARY KEY, price FLOAT, \
+                 tax FLOAT NOT NULL GENERATED ALWAYS AS (price * 0.1)) \
+             WITH (engine='document_strict')",
+        )
+        .await
+        .unwrap();
+
+    let error = server
+        .exec("INSERT INTO gen_nn (id) VALUES ('a')")
+        .await
+        .expect_err("a NULL price computes a NULL tax, which NOT NULL must refuse");
+    assert!(error.contains("23502"), "{error}");
+
+    server
+        .exec("INSERT INTO gen_nn (id, price) VALUES ('b', 10)")
+        .await
+        .expect("a non-NULL price computes a non-NULL tax");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_omitted_generated_column_is_computed() {
     let server = TestServer::start().await;
     generated(&server, "gen_ok").await;
