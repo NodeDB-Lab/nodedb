@@ -12,6 +12,7 @@ use super::super::super::convert::ConvertContext;
 use super::super::super::value::{document_row_body, rows_to_msgpack_array};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
+use super::composite_identity::{composite_key_columns, schema_key_columns};
 use super::identity::{
     columnar_row_surrogates, declared_primary_key_name, is_auto_rowid_pk,
     resolve_doc_identity_with_declared,
@@ -237,9 +238,11 @@ pub(in super::super::super) fn convert_insert(
         // `PRIMARY KEY` means uniqueness on every column: refuse a duplicate.
         // With no declared key, rows are minted, so there is no key to
         // enforce.
+        // A composite key is declared too, on every key column.
+        let composite_key = composite_key_columns(ctx, key)?;
         let intent = if if_absent {
             ColumnarInsertIntent::InsertIfAbsent
-        } else if declared_pk.is_some() {
+        } else if declared_pk.is_some() || !composite_key.is_empty() {
             ColumnarInsertIntent::InsertUnique
         } else {
             ColumnarInsertIntent::Insert
@@ -250,9 +253,13 @@ pub(in super::super::super) fn convert_insert(
             &columnar_rows,
             primary_key,
             declared_pk.as_deref(),
+            &composite_key,
         )?;
-        let schema_bytes =
-            build_schema_bytes(column_schema, declared_pk.as_deref().unwrap_or(primary_key));
+        let schema_bytes = build_schema_bytes(
+            column_schema,
+            &schema_key_columns(declared_pk.as_deref(), &composite_key),
+            primary_key,
+        );
         tasks.push(PhysicalTask {
             tenant_id,
             vshard_id: vshard,

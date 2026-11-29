@@ -20,7 +20,8 @@ use super::super::convert::ConvertContext;
 use super::super::value::{sql_value_to_bytes, sql_value_to_string};
 use super::crdt_gate::document_collection_is_crdt;
 use super::insert::{
-    declared_primary_key_name, doc_identity_keys, fresh_identity_count, is_auto_rowid_pk,
+    composite_identity_keys, composite_key_columns, declared_primary_key_name, doc_identity_keys,
+    fresh_identity_count, is_auto_rowid_pk,
 };
 
 /// The keys of one collection that one plan resolves.
@@ -278,6 +279,22 @@ fn row_identity_batch<'p>(
     } else {
         declared_primary_key_name(ctx, ctx.collection_key(collection))?
     };
+    // A composite columnar key content-addresses each row by every key
+    // column, as `columnar_row_surrogates` mints it.
+    let composite_key = composite_key_columns(ctx, ctx.collection_key(collection))?;
+    if !composite_key.is_empty() {
+        return Ok(KeyBatch {
+            collection,
+            pks: composite_identity_keys(&composite_key, rows)
+                .into_iter()
+                .map(String::into_bytes)
+                .collect(),
+            binds: true,
+            // A row that leaves a key column NULL is refused, never minted.
+            fresh: 0,
+            array_rows: None,
+        });
+    }
     Ok(KeyBatch {
         collection,
         pks: doc_identity_keys(primary_key, declared.as_deref(), rows)

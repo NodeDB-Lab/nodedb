@@ -68,17 +68,24 @@ use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 
-/// The client identity of a columnar row: the schema's primary-key value
-/// when the row carries one that stringifies, else the decimal surrogate.
+/// The client identity of a columnar row: the value of a single-column
+/// primary key when it stringifies, else the decimal surrogate. A composite
+/// key has no one-value string form, so its row takes the surrogate.
 pub(super) fn columnar_row_identity(
     schema: &ColumnarSchema,
     row: &[Value],
     surrogate: u32,
 ) -> RowIdentity {
-    schema
+    let mut key_columns = schema
         .columns
         .iter()
-        .position(|c| c.primary_key)
+        .enumerate()
+        .filter(|(_, c)| c.primary_key);
+    let single = match (key_columns.next(), key_columns.next()) {
+        (Some((idx, _)), None) => Some(idx),
+        _ => None,
+    };
+    single
         .and_then(|idx| row.get(idx))
         .and_then(value_to_pk_string)
         .map(RowIdentity::from_user_key)

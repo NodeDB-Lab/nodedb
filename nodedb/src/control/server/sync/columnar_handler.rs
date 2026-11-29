@@ -36,18 +36,33 @@ fn columnar_row_pk_bytes(row: &Value) -> Vec<u8> {
         Value::Object(m) => m,
         _ => return Vec::new(),
     };
-    let pk_str = ["id", "document_id", "key"]
+    ["id", "document_id", "key"]
         .iter()
         .find_map(|k| map.get(*k))
-        .map(|v| match v {
-            Value::String(s) => s.clone(),
-            Value::Integer(i) => i.to_string(),
-            Value::Float(f) => f.to_string(),
-            Value::Bool(b) => b.to_string(),
-            _ => String::new(),
-        })
-        .unwrap_or_default();
-    pk_str.into_bytes()
+        .map(pk_part_string)
+        .unwrap_or_default()
+        .into_bytes()
+}
+
+/// The primary-key bytes of a decoded row of a collection with a composite
+/// key: the identity string the SQL insert path content-addresses the row
+/// by. Empty when the row leaves a key column NULL or omitted, which binds a
+/// fresh anonymous surrogate.
+fn composite_row_pk_bytes(row: &Value, key_columns: &[String]) -> Vec<u8> {
+    let Value::Object(map) = row else {
+        return Vec::new();
+    };
+    crate::control::planner::sql_plan_convert::dml::composite_identity_of(key_columns, |column| {
+        map.get(column).and_then(nodedb_types::value_to_pk_string)
+    })
+    .unwrap_or_default()
+    .into_bytes()
+}
+
+/// One key value rendered as `sql_value_to_string` renders it. A value
+/// with no key form renders empty, which binds an anonymous surrogate.
+fn pk_part_string(value: &Value) -> String {
+    nodedb_types::value_to_pk_string(value).unwrap_or_default()
 }
 
 // ── Dispatcher trait ─────────────────────────────────────────────────────────
@@ -140,11 +155,18 @@ impl<'a> ColumnarDispatcher for SharedStateColumnarDispatcher<'a> {
         // names its cells by the schema it carries. A row with no schema lists
         // them in the collection's declared column order, as an INSERT with no
         // column list does.
+        let stored = self.shared.credentials.catalog().get_collection(
+            database_id,
+            tenant_id.as_u64(),
+            &collection,
+        )?;
+        // A composite key names a row by every key column, as SQL names it.
+        let composite_key: Vec<String> = stored
+            .as_ref()
+            .map(|stored| stored.composite_declared_key().to_vec())
+            .unwrap_or_default();
         let column_names: Vec<String> = if schema_bytes.is_empty() {
-            self.shared
-                .credentials
-                .catalog()
-                .get_collection(database_id, tenant_id.as_u64(), &collection)?
+            stored
                 .ok_or_else(|| crate::Error::CollectionNotFound {
                     tenant_id,
                     collection: collection.clone(),
@@ -188,7 +210,14 @@ impl<'a> ColumnarDispatcher for SharedStateColumnarDispatcher<'a> {
         // coordinator assigns once, in one batch at the collection's home.
         // Followers replay from the WAL record. A row with no key gets a fresh
         // anonymous surrogate.
-        let pks: Vec<Vec<u8>> = object_rows.iter().map(columnar_row_pk_bytes).collect();
+        let pks: Vec<Vec<u8>> = if composite_key.is_empty() {
+            object_rows.iter().map(columnar_row_pk_bytes).collect()
+        } else {
+            object_rows
+                .iter()
+                .map(|row| composite_row_pk_bytes(row, &composite_key))
+                .collect()
+        };
         let keyed: Vec<&[u8]> = pks
             .iter()
             .filter(|pk| !pk.is_empty())

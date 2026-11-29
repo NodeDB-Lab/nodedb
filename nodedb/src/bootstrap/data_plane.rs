@@ -214,9 +214,8 @@ fn load_columnar_schema_seed_at(
         .filter_map(|(database_id, coll)| {
             let schema = crate::control::planner::sql_plan_convert::dml::build_columnar_schema(
                 &coll.fields,
-                coll.declared_primary_key.as_deref().unwrap_or(
-                    crate::control::planner::sql_plan_convert::dml::DEFAULT_IDENTITY_COLUMN,
-                ),
+                &coll.declared_primary_key,
+                crate::control::planner::sql_plan_convert::dml::DEFAULT_IDENTITY_COLUMN,
             );
             // Empty fields are a schemaless collection. Other fields that build no schema are a bad catalog row.
             if schema.is_none() && !coll.fields.is_empty() {

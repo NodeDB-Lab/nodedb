@@ -2,8 +2,8 @@
 
 //! Per-engine sync-message dispatch for the session loop.
 //!
-//! Every engine sync message (timeseries / columnar / vector / FTS / spatial /
-//! KV) follows the same shape: decode the typed body, pick the production
+//! Every engine sync message (timeseries / columnar insert and delete /
+//! vector / FTS / spatial / KV) follows the same shape: decode the typed body, pick the production
 //! (`SharedState`) or no-op dispatcher, invoke the session handler, and forward
 //! the ACK frame. [`dispatch_engine_frame`] factors that boilerplate into one
 //! place so adding an engine is a single match arm.
@@ -15,8 +15,8 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::super::session::SyncSession;
 use super::super::wire::{
-    ColumnarInsertMsg, FtsDeleteMsg, FtsIndexMsg, KvPushMsg, SpatialDeleteMsg, SpatialInsertMsg,
-    SyncMessageType, TimeseriesPushMsg, VectorDeleteMsg, VectorInsertMsg,
+    ColumnarDeleteMsg, ColumnarInsertMsg, FtsDeleteMsg, FtsIndexMsg, KvPushMsg, SpatialDeleteMsg,
+    SpatialInsertMsg, SyncMessageType, TimeseriesPushMsg, VectorDeleteMsg, VectorInsertMsg,
 };
 use crate::control::state::SharedState;
 
@@ -68,8 +68,8 @@ pub(super) async fn dispatch_engine_frame(
     shared: &Option<Arc<SharedState>>,
 ) -> EngineOutcome {
     use super::super::{
-        columnar_handler, fts_handler, kv_handler, spatial_handler, timeseries_handler,
-        vector_handler,
+        columnar_delete_handler, columnar_handler, fts_handler, kv_handler, spatial_handler,
+        timeseries_handler, vector_handler,
     };
 
     let dispatcher_identity = session.identity.clone();
@@ -106,6 +106,21 @@ pub(super) async fn dispatch_engine_frame(
                 )
             },
             columnar_handler::NoOpColumnarDispatcher
+        ),
+        SyncMessageType::ColumnarDelete => dispatch!(
+            ws,
+            session,
+            frame,
+            shared,
+            ColumnarDeleteMsg,
+            handle_columnar_delete,
+            |s| columnar_delete_handler::SharedStateColumnarDeleteDispatcher {
+                shared: s,
+                identity: dispatcher_identity.as_ref(),
+                database_id: dispatcher_database,
+                peer_addr: &dispatcher_peer,
+            },
+            columnar_delete_handler::NoOpColumnarDeleteDispatcher
         ),
         SyncMessageType::VectorInsert => dispatch!(
             ws,
@@ -216,6 +231,7 @@ fn ordered_outcome_requires_close(kind: SyncMessageType, has_ack: bool) -> bool 
         && matches!(
             kind,
             SyncMessageType::ColumnarInsert
+                | SyncMessageType::ColumnarDelete
                 | SyncMessageType::TimeseriesPush
                 | SyncMessageType::KvPush
                 | SyncMessageType::VectorInsert
@@ -235,6 +251,7 @@ mod tests {
     fn ordered_engines_close_without_an_ack_and_keep_valid_outcomes() {
         for kind in [
             SyncMessageType::ColumnarInsert,
+            SyncMessageType::ColumnarDelete,
             SyncMessageType::TimeseriesPush,
             SyncMessageType::KvPush,
             SyncMessageType::VectorInsert,
@@ -269,6 +286,7 @@ mod tests {
         session.authenticated = true;
         for kind in [
             SyncMessageType::ColumnarInsert,
+            SyncMessageType::ColumnarDelete,
             SyncMessageType::TimeseriesPush,
             SyncMessageType::KvPush,
             SyncMessageType::FtsIndex,
@@ -293,6 +311,22 @@ mod tests {
             seq: 1,
         };
         let frame = SyncFrame::try_encode(SyncMessageType::ColumnarInsert, &columnar).unwrap();
+        assert!(matches!(
+            dispatch_engine_frame(&mut ws, &mut session, &frame, &None).await,
+            EngineOutcome::Break
+        ));
+        let delete = ColumnarDeleteMsg {
+            lite_id: "lite".to_owned(),
+            collection: "metrics".to_owned(),
+            op: nodedb_types::sync::wire::ColumnarDeleteOp::Keys {
+                pks: vec![zerompk::to_msgpack_vec(&nodedb_types::Value::Integer(1)).unwrap()],
+            },
+            batch_id: 1,
+            producer_id: 1,
+            epoch: 1,
+            seq: 1,
+        };
+        let frame = SyncFrame::try_encode(SyncMessageType::ColumnarDelete, &delete).unwrap();
         assert!(matches!(
             dispatch_engine_frame(&mut ws, &mut session, &frame, &None).await,
             EngineOutcome::Break

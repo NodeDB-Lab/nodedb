@@ -314,6 +314,32 @@ impl MutationEngine {
         self.extract_pk_bytes(values)
     }
 
+    /// Encode a row key as index bytes.
+    ///
+    /// A single-column key is that column's value. A composite key is a
+    /// `Value::Array` of every key column, in schema order. Both encode to
+    /// the bytes [`Self::encode_pk_from_row`] gives the row.
+    ///
+    /// `SchemaMismatch` when a composite key is not an array of one value
+    /// per key column.
+    pub fn encode_key(&self, key: &Value) -> Result<Vec<u8>, ColumnarError> {
+        self.require_primary_key()?;
+        let key_columns = self.pk_col_indices.len();
+        if key_columns > 1 {
+            let parts = match key {
+                Value::Array(parts) => parts.len(),
+                _ => 1,
+            };
+            if parts != key_columns {
+                return Err(ColumnarError::SchemaMismatch {
+                    expected: key_columns,
+                    got: parts,
+                });
+            }
+        }
+        Ok(encode_pk(key))
+    }
+
     // -- Internal helpers --
 
     /// Require a schema key before indexed row operations.

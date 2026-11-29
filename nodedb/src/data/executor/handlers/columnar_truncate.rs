@@ -28,9 +28,8 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_mutation_apply::{
     ColumnarDeleteMode, ColumnarEngineKey,
 };
-use crate::data::executor::handlers::columnar_resolve::{
-    ResolveDeleteRowsParams, require_pk_column_index,
-};
+use crate::data::executor::handlers::columnar_resolve::ResolveDeleteRowsParams;
+use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
 use crate::data::executor::handlers::transaction::undo::{ColumnarTruncateUndo, UndoEntry};
 use crate::data::executor::task::ExecutionTask;
 use crate::storage::quarantine::QuarantineEngine;
@@ -150,14 +149,14 @@ impl CoreLoop {
         let Some(schema) = self.columnar_engines.get(key).map(|e| e.schema().clone()) else {
             return self.truncate_response(task, 0);
         };
-        let pk_col_idx = match require_pk_column_index(&schema, "TRUNCATE") {
-            Ok(idx) => idx,
+        let key_columns = match ColumnarKeyColumns::require(&schema, "TRUNCATE") {
+            Ok(cols) => cols,
             Err(e) => return self.response_error(task, e),
         };
         let pks = match self.resolve_columnar_delete_rows(ResolveDeleteRowsParams {
             key,
             schema: &schema,
-            pk_col_idx,
+            key_columns: &key_columns,
             filter_predicates: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::already_decided_elsewhere(),
             tid: key.1.as_u64(),
@@ -213,6 +212,7 @@ mod tests {
                 restart_identity: false,
                 system_from: None,
                 erase_history: false,
+                provenance: None,
             }),
             None,
         )

@@ -214,7 +214,7 @@ impl CoreLoop {
                 restart_identity: _,
             } => {
                 let sub_payload =
-                    encode_columnar_truncate_payload(collection.as_str(), None, false)?;
+                    encode_columnar_truncate_payload(collection.as_str(), None, false, None)?;
                 kept.ops.push(RedoSubRecord {
                     record_type: RecordType::TimeseriesTruncate as u32,
                     payload: sub_payload,

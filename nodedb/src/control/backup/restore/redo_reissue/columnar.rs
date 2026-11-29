@@ -51,10 +51,24 @@ type KeyVersions = BTreeMap<Surrogate, KeyRows>;
 /// The value a row holds in its identity column, as INSERT reads it: the
 /// declared primary key, else [`DEFAULT_IDENTITY_COLUMN`]. A row keyed by
 /// `_rowid` alone names no key.
-fn row_key(row: &Value, declared_primary_key: Option<&str>) -> Option<String> {
+///
+/// `composite_key` lists the key columns of a composite key, empty for a
+/// single-column key. A composite key renders the identity string INSERT
+/// binds, and a row that leaves a key column unset names no key.
+fn row_key(
+    row: &Value,
+    declared_primary_key: Option<&str>,
+    composite_key: &[String],
+) -> Option<String> {
     let Value::Object(columns) = row else {
         return None;
     };
+    if !composite_key.is_empty() {
+        return crate::control::planner::sql_plan_convert::dml::composite_identity_of(
+            composite_key,
+            |column| columns.get(column).and_then(value_to_pk_string),
+        );
+    }
     columns
         .get(declared_primary_key.unwrap_or(DEFAULT_IDENTITY_COLUMN))
         .and_then(value_to_pk_string)
@@ -66,6 +80,7 @@ fn key_versions(
     collection: &str,
     decoded: DecodedColumnarRows,
     declared_primary_key: Option<&str>,
+    composite_key: &[String],
 ) -> crate::Result<KeyVersions> {
     let mut keys: KeyVersions = BTreeMap::new();
     let DecodedColumnarRows {
@@ -77,7 +92,7 @@ fn key_versions(
     for ((row, surrogate), version) in rows.iter().zip(surrogates).zip(versions) {
         let entry = keys.entry(surrogate).or_default();
         if entry.row_key.is_none() {
-            entry.row_key = row_key(row, declared_primary_key);
+            entry.row_key = row_key(row, declared_primary_key, composite_key);
         }
         let row = nodedb_types::value_to_msgpack(row).map_err(|e| Error::Serialization {
             format: "msgpack".into(),
@@ -183,12 +198,23 @@ pub(in crate::control::backup::restore) async fn reissue_columnar_keys(
             continue;
         }
         let schema_bytes = decoded.schema_bytes.clone();
-        let declared_primary_key = state
-            .credentials
-            .catalog()
-            .get_collection(target.dest, tenant_id, &name.bare)?
-            .and_then(|stored| stored.declared_primary_key);
-        let keys = key_versions(&name.bare, decoded, declared_primary_key.as_deref())?;
+        let stored =
+            state
+                .credentials
+                .catalog()
+                .get_collection(target.dest, tenant_id, &name.bare)?;
+        let composite_key = stored
+            .as_ref()
+            .map_or(&[][..], |stored| stored.composite_declared_key());
+        let declared_primary_key = stored
+            .as_ref()
+            .and_then(|stored| stored.single_declared_key().map(str::to_string));
+        let keys = key_versions(
+            &name.bare,
+            decoded,
+            declared_primary_key.as_deref(),
+            composite_key,
+        )?;
 
         // The key of each restored key, and the destination's surrogate of
         // each.
@@ -246,7 +272,7 @@ mod tests {
     /// Each key keeps every version, ascending by `sys_from`.
     #[test]
     fn versions_group_by_key_in_order() {
-        let keys = key_versions("m", decoded(), None).expect("group");
+        let keys = key_versions("m", decoded(), None, &[]).expect("group");
         assert_eq!(keys.len(), 2);
         let first = &keys[&Surrogate::new(5)];
         assert_eq!(first.row_key.as_deref(), Some("1"));
@@ -272,7 +298,7 @@ mod tests {
             event_source: crate::event::EventSource::Restore,
         };
         let name = target.bare("metrics");
-        let mut keys = key_versions("metrics", decoded(), None).expect("group");
+        let mut keys = key_versions("metrics", decoded(), None, &[]).expect("group");
         let versions = keys.remove(&Surrogate::new(5)).expect("key 5").versions;
         let unit = key_unit(&name, &[], Surrogate::new(9), b"1", versions).expect("unit");
         let redo = ColumnarRestoreRedo::decode(&unit.ops[0].payload).expect("columnar_restore");
@@ -286,13 +312,13 @@ mod tests {
     /// its rows name, else none, and then it takes a fresh surrogate.
     #[test]
     fn a_key_binds_its_bind_then_its_row_key() {
-        let mut keys = key_versions("m", decoded(), None).expect("group");
+        let mut keys = key_versions("m", decoded(), None, &[]).expect("group");
         let keyless = Value::Object([("v".to_string(), Value::Integer(1))].into_iter().collect());
         keys.insert(
             Surrogate::new(7),
             KeyRows {
                 versions: Vec::new(),
-                row_key: row_key(&keyless, None),
+                row_key: row_key(&keyless, None, &[]),
             },
         );
         let pks: HashMap<u32, &[u8]> = [(6, b"bound".as_slice())].into_iter().collect();
@@ -321,7 +347,31 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        assert_eq!(row_key(&row, Some("sensor")).as_deref(), Some("s-9"));
-        assert_eq!(row_key(&row, None).as_deref(), Some("1"));
+        assert_eq!(row_key(&row, Some("sensor"), &[]).as_deref(), Some("s-9"));
+        assert_eq!(row_key(&row, None, &[]).as_deref(), Some("1"));
+    }
+
+    /// A composite key names a row by every key column, as INSERT binds it.
+    #[test]
+    fn a_composite_key_names_the_row_key_by_every_key_column() {
+        let row = Value::Object(
+            [
+                ("region".to_string(), Value::String("eu".into())),
+                ("id".to_string(), Value::Integer(2)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let columns = vec!["region".to_string(), "id".to_string()];
+        assert_eq!(
+            row_key(&row, Some("region"), &columns),
+            Some("2:eu1:2".to_string())
+        );
+        let partial = Value::Object(
+            [("region".to_string(), Value::String("eu".into()))]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(row_key(&partial, Some("region"), &columns), None);
     }
 }

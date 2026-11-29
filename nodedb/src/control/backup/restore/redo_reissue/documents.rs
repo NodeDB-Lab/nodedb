@@ -142,6 +142,9 @@ fn collection_shape(
             ),
         })?;
     let vector_primary = matches!(stored.primary, PrimaryEngine::Vector);
+    // A document row names its identity by one key column. A document
+    // collection declares at most one: CREATE refuses a composite key.
+    let declared_primary_key = stored.single_declared_key().map(str::to_string);
     // The storage mode the Data Plane registers for the collection, so a row
     // decodes with the schema it was encoded with.
     let strict = match stored.collection_type {
@@ -151,7 +154,7 @@ fn collection_shape(
     };
     Ok(CollectionShape {
         strict,
-        declared_primary_key: stored.declared_primary_key,
+        declared_primary_key,
         hash_chain: stored.hash_chain,
         vector_primary,
     })

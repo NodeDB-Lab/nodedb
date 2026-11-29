@@ -60,6 +60,8 @@
 //! - `0xAD` SpatialDeleteAck (server → client)
 //! - `0xAE` KvPush (client → server)
 //! - `0xAF` KvPushAck (server → client)
+//! - `0xB0` ColumnarDelete (client → server)
+//! - `0xB1` ColumnarDeleteAck (server → client)
 //! - `0xFF` Ping/Pong (bidirectional)
 
 pub mod ack_result;
@@ -94,7 +96,10 @@ pub use array::{
 };
 pub use collection_schema::{CollectionDescriptor, CollectionSchemaSyncMsg};
 pub use collection_schema_reject::{CollectionSchemaRefusal, CollectionSchemaRejectMsg};
-pub use columnar::{ColumnarInsertAckMsg, ColumnarInsertMsg};
+pub use columnar::{
+    ColumnarDeleteAckMsg, ColumnarDeleteMsg, ColumnarDeleteOp, ColumnarInsertAckMsg,
+    ColumnarInsertMsg,
+};
 pub use database_resync::{DatabaseResyncMsg, DatabaseResyncReason};
 pub use delta::{
     CollectionPurgedMsg, DeltaAckMsg, DeltaPushMsg, DeltaRejectMsg, RowOp, RowPushMsg,

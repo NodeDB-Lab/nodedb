@@ -124,9 +124,9 @@ pub(crate) fn declared_columns(coll: &StoredCollection) -> Vec<DeclaredColumn> {
             if coll.vector_primary.is_some() || coll.crdt {
                 return Vec::new();
             }
+            // A schemaless collection declares at most one key column.
             let primary_key = coll
-                .declared_primary_key
-                .as_deref()
+                .single_declared_key()
                 .unwrap_or(nodedb_types::DEFAULT_IDENTITY_COLUMN);
             coll.fields
                 .iter()

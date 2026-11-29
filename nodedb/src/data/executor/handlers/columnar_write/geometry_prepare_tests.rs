@@ -25,6 +25,7 @@ fn task() -> ExecutionTask {
             restart_identity: false,
             system_from: None,
             erase_history: false,
+            provenance: None,
         }),
         None,
     )

@@ -209,19 +209,32 @@ impl CoreLoop {
                 restart_identity: false,
                 system_from: record.system_from,
                 erase_history: record.erase_history,
+                provenance: record.provenance.clone(),
             }),
             Some(Lsn::new(record_lsn)),
         );
-        let mut undo = Vec::new();
-        let recording = self.recording_redo_undo();
         // The stamp the live truncate's tombstones took.
-        let response = self.execute_columnar_truncate(
-            &task,
-            &record.collection,
-            TruncateHistory::of(record.erase_history, record.system_from),
-            recording.then_some(&mut undo),
-        );
-        self.record_redo_undo(undo);
+        let history = TruncateHistory::of(record.erase_history, record.system_from);
+        let response = match &record.provenance {
+            // A sync truncate replays through the gate, which restores the
+            // stream's mark as the live apply set it. It never rides a
+            // committed transaction, so it records no redo undo.
+            Some(prov) => {
+                self.execute_columnar_sync_truncate(&task, &record.collection, history, prov)
+            }
+            None => {
+                let mut undo = Vec::new();
+                let recording = self.recording_redo_undo();
+                let response = self.execute_columnar_truncate(
+                    &task,
+                    &record.collection,
+                    history,
+                    recording.then_some(&mut undo),
+                );
+                self.record_redo_undo(undo);
+                response
+            }
+        };
         if response.status != Status::Ok {
             self.replay_record_rejected(
                 "columnar",
@@ -370,6 +383,7 @@ mod tests {
             collection: coll.to_string(),
             system_from: None,
             erase_history,
+            provenance: None,
         })
         .expect("encode");
         WalRecord::new(WalRecordArgs {
@@ -491,6 +505,7 @@ mod tests {
                 collection: "c".to_string(),
                 system_from: Some(200),
                 erase_history: false,
+                provenance: None,
             })
             .expect("encode");
             WalRecord::new(WalRecordArgs {

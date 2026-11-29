@@ -44,8 +44,10 @@ pub struct CollectionDescriptor {
     pub vector_primary: Option<VectorPrimaryConfig>,
     /// How rows are distributed across vShards.
     pub partition_strategy: PartitionStrategy,
-    /// Explicitly declared primary key field, if any.
-    pub declared_primary_key: Option<String>,
+    /// Every declared primary-key column, in schema order. Empty when none
+    /// is declared. Two or more columns form a composite key, which names a
+    /// row by all of them.
+    pub declared_primary_key: Vec<String>,
     /// Monotonic version of this descriptor, bumped on schema-affecting change.
     pub descriptor_version: u64,
 }
@@ -93,7 +95,7 @@ mod tests {
             primary: PrimaryEngine::Document,
             vector_primary: None,
             partition_strategy: PartitionStrategy::CollectionHomed,
-            declared_primary_key: Some("id".into()),
+            declared_primary_key: vec!["id".into()],
             descriptor_version: 3,
         };
         let msg = CollectionSchemaSyncMsg {
@@ -113,6 +115,32 @@ mod tests {
         assert!(decoded_msg.descriptor.bitemporal);
         assert!(decoded_msg.descriptor.crdt);
         assert_eq!(decoded_msg.descriptor.primary, PrimaryEngine::Document);
+        assert_eq!(decoded_msg.descriptor.declared_primary_key, vec!["id"]);
+    }
+
+    /// A composite key crosses the wire as every key column, in order.
+    #[test]
+    fn composite_declared_key_roundtrips_in_order() {
+        let descriptor = CollectionDescriptor {
+            tenant_id: 7,
+            database_id: DatabaseId::new(1024),
+            name: "metrics".into(),
+            collection_type: CollectionType::columnar(),
+            bitemporal: false,
+            crdt: false,
+            fields: vec![
+                ("region".into(), "TEXT PRIMARY KEY".into()),
+                ("id".into(), "INT PRIMARY KEY".into()),
+            ],
+            primary: PrimaryEngine::Columnar,
+            vector_primary: None,
+            partition_strategy: PartitionStrategy::CollectionHomed,
+            declared_primary_key: vec!["region".into(), "id".into()],
+            descriptor_version: 1,
+        };
+        let bytes = zerompk::to_msgpack_vec(&descriptor).expect("encode");
+        let back: CollectionDescriptor = zerompk::from_msgpack(&bytes).expect("decode");
+        assert_eq!(back.declared_primary_key, vec!["region", "id"]);
     }
 
     #[test]

@@ -14,10 +14,11 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
 use crate::types::{DatabaseId, TenantId, TxnId};
 
 impl CoreLoop {
-    /// Record the primary key of `row` as the base key of `surrogate` when
+    /// Record the key of `row` as the base key of `surrogate` when
     /// the transaction has staged nothing for `surrogate` yet. Call it before
     /// staging the statement's put or tombstone for that surrogate.
     pub(super) fn stage_note_columnar_base_row(
@@ -28,18 +29,8 @@ impl CoreLoop {
         surrogate: u32,
         row: &[Value],
     ) -> crate::Result<()> {
-        let pk = schema
-            .columns
-            .iter()
-            .position(|c| c.primary_key)
-            .and_then(|idx| row.get(idx))
-            .ok_or_else(|| crate::Error::Internal {
-                detail: format!(
-                    "columnar staging on '{}': matched row carries no primary-key value",
-                    coll_key.2
-                ),
-            })?;
-        self.stage_note_columnar_base_pk(txn_id, coll_key, surrogate, pk)
+        let pk = ColumnarKeyColumns::require(schema, "staging")?.key_of(row, &coll_key.2)?;
+        self.stage_note_columnar_base_pk(txn_id, coll_key, surrogate, &pk)
     }
 
     /// Record `pk` as the base key of `surrogate` when the transaction has

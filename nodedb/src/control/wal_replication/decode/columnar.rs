@@ -9,11 +9,15 @@ use nodedb_types::RlsWriteCheck;
 
 /// Reconstruct a `ColumnarOp::Truncate` plan. Same idempotent-replay
 /// contract as `kv::truncate`: whole-collection clear, no surrogate binding.
+///
+/// `provenance` is a sync truncate's frame provenance. Every replica gates
+/// the truncate on it.
 pub(super) fn truncate(
     database_id: DatabaseId,
     collection: &str,
     restart_identity: bool,
     erase_history: bool,
+    provenance: Option<nodedb_types::sync::wire::SyncProvenance>,
 ) -> crate::Result<PhysicalPlan> {
     Ok(PhysicalPlan::Columnar(ColumnarOp::Truncate {
         collection: nodedb_types::QualifiedCollection::from_stored(
@@ -26,6 +30,7 @@ pub(super) fn truncate(
         // stamps it.
         system_from: None,
         erase_history,
+        provenance,
     }))
 }
 
@@ -112,11 +117,15 @@ pub(super) fn bulk_dml(
 /// tag for "a live identity already decided this row image"; every replica
 /// applying this entry, including the leader that proposed it, is in that
 /// same position.
+///
+/// `provenance` is a sync delete's frame provenance. Every replica gates the
+/// delete on it. An update never carries one.
 pub(super) fn bulk_dml_resolved(
     database_id: DatabaseId,
     collection: &str,
     is_update: bool,
     rows: &[super::super::types::ColumnarResolvedRow],
+    provenance: Option<nodedb_types::sync::wire::SyncProvenance>,
 ) -> crate::Result<PhysicalPlan> {
     let decode_value = |bytes: &[u8]| -> crate::Result<nodedb_types::Value> {
         nodedb_types::value_from_msgpack(bytes).map_err(|e| crate::Error::Internal {
@@ -124,6 +133,14 @@ pub(super) fn bulk_dml_resolved(
         })
     };
     if is_update {
+        if provenance.is_some() {
+            return Err(crate::Error::Internal {
+                detail: format!(
+                    "columnar resolved update of '{collection}' carries sync provenance; \
+                     only a sync delete does"
+                ),
+            });
+        }
         let mut decoded = Vec::with_capacity(rows.len());
         for row in rows {
             let pk = decode_value(&row.pk_msgpack)?;
@@ -161,6 +178,7 @@ pub(super) fn bulk_dml_resolved(
             pks,
             system_from: None,
             rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
+            provenance,
         }))
     }
 }
@@ -203,6 +221,7 @@ mod tests {
             restart_identity: true,
             system_from: None,
             erase_history: false,
+            provenance: None,
         });
         let PhysicalPlan::Columnar(ColumnarOp::Truncate {
             collection,
@@ -251,5 +270,60 @@ mod tests {
         };
         assert_eq!(collection.as_str(), "ts");
         assert_eq!(cut, sent);
+    }
+
+    fn sync_provenance() -> nodedb_types::sync::wire::SyncProvenance {
+        nodedb_types::sync::wire::SyncProvenance {
+            producer_id: 5,
+            epoch: 2,
+            stream_id: 77,
+            seq: 13,
+        }
+    }
+
+    /// A sync delete replicates its keys and its provenance, so every
+    /// replica gates it on the same stream mark.
+    #[test]
+    fn sync_resolved_delete_round_trips_with_provenance() {
+        let pks = vec![
+            nodedb_types::Value::Integer(1),
+            nodedb_types::Value::Array(vec![
+                nodedb_types::Value::String("eu".into()),
+                nodedb_types::Value::Integer(2),
+            ]),
+        ];
+        let plan = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cols"),
+            pks: pks.clone(),
+            system_from: None,
+            rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+            provenance: Some(sync_provenance()),
+        });
+        let PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+            pks: decoded_pks,
+            provenance,
+            ..
+        }) = round_trip(&plan)
+        else {
+            panic!("decoded to the wrong shape");
+        };
+        assert_eq!(decoded_pks, pks);
+        assert_eq!(provenance, Some(sync_provenance()));
+    }
+
+    #[test]
+    fn sync_truncate_round_trips_with_provenance() {
+        let plan = PhysicalPlan::Columnar(ColumnarOp::Truncate {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cols"),
+            restart_identity: false,
+            system_from: None,
+            erase_history: false,
+            provenance: Some(sync_provenance()),
+        });
+        let PhysicalPlan::Columnar(ColumnarOp::Truncate { provenance, .. }) = round_trip(&plan)
+        else {
+            panic!("decoded to the wrong shape");
+        };
+        assert_eq!(provenance, Some(sync_provenance()));
     }
 }

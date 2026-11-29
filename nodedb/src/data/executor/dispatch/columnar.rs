@@ -172,18 +172,28 @@ impl CoreLoop {
                 pks,
                 system_from,
                 rls_write_check,
+                provenance,
             } => {
                 if let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Columnar) {
                     return r;
                 }
-                self.execute_columnar_resolved_delete(
-                    task,
-                    collection.as_str(),
-                    pks,
-                    *system_from,
-                    rls_write_check,
-                    None,
-                )
+                match provenance {
+                    Some(prov) => self.execute_columnar_sync_delete(
+                        task,
+                        collection.as_str(),
+                        pks,
+                        *system_from,
+                        prov,
+                    ),
+                    None => self.execute_columnar_resolved_delete(
+                        task,
+                        collection.as_str(),
+                        pks,
+                        *system_from,
+                        rls_write_check,
+                        None,
+                    ),
+                }
             }
 
             ColumnarOp::ResolveDml {
@@ -206,12 +216,21 @@ impl CoreLoop {
                 restart_identity: _,
                 system_from,
                 erase_history,
-            } => self.execute_columnar_truncate(
-                task,
-                collection.as_str(),
-                TruncateHistory::of(*erase_history, *system_from),
-                None,
-            ),
+                provenance,
+            } => {
+                let history = TruncateHistory::of(*erase_history, *system_from);
+                match provenance {
+                    Some(prov) => self.execute_columnar_sync_truncate(
+                        task,
+                        collection.as_str(),
+                        history,
+                        prov,
+                    ),
+                    None => {
+                        self.execute_columnar_truncate(task, collection.as_str(), history, None)
+                    }
+                }
+            }
         }
     }
 }

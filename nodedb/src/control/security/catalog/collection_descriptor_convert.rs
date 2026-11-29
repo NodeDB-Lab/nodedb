@@ -91,7 +91,7 @@ mod tests {
         stored.collection_type = collection_type;
         stored.bitemporal = true;
         stored.crdt = true;
-        stored.declared_primary_key = Some("id".to_string());
+        stored.declared_primary_key = vec!["id".to_string()];
         stored.descriptor_version = 5;
         stored
     }
@@ -148,6 +148,17 @@ mod tests {
     fn columnar_plain_round_trips() {
         let stored = base_stored("events", CollectionType::columnar());
         let descriptor = CollectionDescriptor::from(&stored);
+        let back = stored_from_descriptor(&descriptor, "sync");
+        assert_mapped_fields_match(&stored, &back);
+    }
+
+    /// A composite key crosses the descriptor as every key column, in order.
+    #[test]
+    fn composite_declared_key_round_trips() {
+        let mut stored = base_stored("readings", CollectionType::columnar());
+        stored.declared_primary_key = vec!["region".to_string(), "id".to_string()];
+        let descriptor = CollectionDescriptor::from(&stored);
+        assert_eq!(descriptor.declared_primary_key, vec!["region", "id"]);
         let back = stored_from_descriptor(&descriptor, "sync");
         assert_mapped_fields_match(&stored, &back);
     }

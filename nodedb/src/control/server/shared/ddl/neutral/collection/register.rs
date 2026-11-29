@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn a_declared_key_reaches_the_doc_config() {
         let mut coll = StoredCollection::new(1, "items", "owner");
-        coll.declared_primary_key = Some("sku".to_string());
+        coll.declared_primary_key = vec!["sku".to_string()];
         let config = build_doc_config_from_stored(
             &EmptyCatalog,
             crate::types::TenantId::new(coll.tenant_id),

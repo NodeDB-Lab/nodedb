@@ -16,8 +16,9 @@ use nodedb_physical::physical_plan::*;
 use super::super::convert::ConvertContext;
 use super::super::value::{assignments_to_update_values, document_row_body, rows_to_msgpack_array};
 use super::insert::{
-    build_schema_bytes, columnar_row_surrogates, declared_primary_key_name, doc_identity_keys,
-    is_auto_rowid_pk, resolve_doc_identity_with_declared,
+    KeyParts, build_schema_bytes, columnar_row_surrogates, composite_key_columns,
+    declared_primary_key_name, doc_identity_keys, is_auto_rowid_pk, key_parts,
+    resolve_doc_identity_with_declared, schema_key_columns,
 };
 use super::key_assignment::check_assignments_keep_key;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
@@ -247,9 +248,21 @@ pub(in super::super) fn convert_upsert(
         // under the conflicting row's surrogate. An assignment to the key
         // column must name the key it keeps. A row that names no key mints a
         // fresh one, so it never conflicts.
-        let key_column = declared_pk.as_deref().unwrap_or(primary_key);
-        for doc_id in doc_identity_keys(primary_key, declared_pk.as_deref(), &columnar_rows) {
-            check_assignments_keep_key(collection, key_column, on_conflict_updates, &doc_id)?;
+        let composite_key = composite_key_columns(ctx, key)?;
+        if composite_key.is_empty() {
+            let key_column = declared_pk.as_deref().unwrap_or(primary_key);
+            for doc_id in doc_identity_keys(primary_key, declared_pk.as_deref(), &columnar_rows) {
+                check_assignments_keep_key(collection, key_column, on_conflict_updates, &doc_id)?;
+            }
+        } else {
+            // A composite key is kept only when every key column keeps its part.
+            for row in &columnar_rows {
+                if let KeyParts::Present(parts) = key_parts(row, &composite_key) {
+                    for (column, part) in composite_key.iter().zip(&parts) {
+                        check_assignments_keep_key(collection, column, on_conflict_updates, part)?;
+                    }
+                }
+            }
         }
         let payload = rows_to_msgpack_array(&columnar_rows)?;
         let surrogates = columnar_row_surrogates(
@@ -258,9 +271,13 @@ pub(in super::super) fn convert_upsert(
             &columnar_rows,
             primary_key,
             declared_pk.as_deref(),
+            &composite_key,
         )?;
-        let schema_bytes =
-            build_schema_bytes(column_schema, declared_pk.as_deref().unwrap_or(primary_key));
+        let schema_bytes = build_schema_bytes(
+            column_schema,
+            &schema_key_columns(declared_pk.as_deref(), &composite_key),
+            primary_key,
+        );
         tasks.push(PhysicalTask {
             tenant_id,
             vshard_id: vshard,

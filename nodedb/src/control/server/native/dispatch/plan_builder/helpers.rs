@@ -40,18 +40,26 @@ pub(in crate::control::server::native::dispatch) fn collection_is_edge_bearing(
         .is_some_and(|coll| coll.has_implicit_edges))
 }
 
-/// `collection`'s DDL-declared `PRIMARY KEY` column name, for the apply-time
-/// NOT NULL guard on `PointUpdate` / `BulkUpdate`. `None` means no `PRIMARY
-/// KEY` was declared, so the guard has nothing to enforce.
+/// `collection`'s single DDL-declared `PRIMARY KEY` column name, for the
+/// apply-time NOT NULL guard on `PointUpdate` / `BulkUpdate`. `None` means no
+/// single `PRIMARY KEY` was declared, so the guard has nothing to enforce.
+///
+/// Every caller builds a document plan. A document collection declares at
+/// most one key column: `CREATE COLLECTION` refuses a composite key on it.
 pub(in crate::control::server::native::dispatch) fn declared_primary_key(
     ctx: &DispatchCtx<'_>,
     collection: &str,
 ) -> crate::Result<Option<String>> {
-    ctx.state.credentials.catalog().declared_primary_key(
+    let mut columns = ctx.state.credentials.catalog().declared_primary_key(
         ctx.database_id(),
         ctx.identity.tenant_id.as_u64(),
         collection,
-    )
+    )?;
+    Ok(if columns.len() == 1 {
+        columns.pop()
+    } else {
+        None
+    })
 }
 
 /// The row limit a native read requests. No `limit` field reads every

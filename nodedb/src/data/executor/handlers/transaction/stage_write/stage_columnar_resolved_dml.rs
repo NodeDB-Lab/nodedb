@@ -12,9 +12,10 @@
 //! predicate evaluation of its own: it locates each shipped PK in the CURRENT
 //! in-transaction view — committed memtable rows folded with this
 //! transaction's own staged overlay — by reusing
-//! [`CoreLoop::columnar_txn_matching_rows`] with a synthetic `PK IN (...)`
-//! filter over exactly the shipped PK set, then records the overlay entry the
-//! same way [`super::stage_columnar_dml`]'s predicate staging does.
+//! [`CoreLoop::columnar_txn_matching_rows`] with a synthetic filter over
+//! exactly the shipped key set (`ColumnarKeyColumns::key_filter`), then
+//! records the overlay entry the same way [`super::stage_columnar_dml`]'s
+//! predicate staging does.
 //!
 //! ## Drift check
 //!
@@ -37,14 +38,14 @@
 use std::collections::HashMap;
 
 use nodedb_columnar::pk_index::encode_pk;
-use nodedb_query::scan_filter::FilterOp;
 use nodedb_types::value::Value;
-use nodedb_types::{RowIdentity, value_to_pk_string};
+use nodedb_types::{RowIdentity, Surrogate, value_to_pk_string};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::bitemporal_time::raised_above;
+use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
 use crate::data::executor::handlers::columnar_write::coerce_columnar_row;
 use crate::data::executor::handlers::columnar_write::system_stamp::stored_stamp;
 use crate::data::executor::task::ExecutionTask;
@@ -52,8 +53,16 @@ use crate::types::{TenantId, TxnId};
 
 /// The client identity of a resolved columnar row: its shipped primary-key
 /// value. The PK is mandatory on the resolved variants, so a value with no
-/// primary-key string form is a plan error, never a fallback.
-fn resolved_pk_identity(collection: &str, pk: &Value) -> crate::Result<RowIdentity> {
+/// primary-key string form is a plan error, never a fallback. A composite
+/// key takes the row's surrogate, as `columnar_row_identity` gives it.
+fn resolved_pk_identity(
+    collection: &str,
+    pk: &Value,
+    surrogate: u32,
+) -> crate::Result<RowIdentity> {
+    if matches!(pk, Value::Array(_)) {
+        return Ok(RowIdentity::for_surrogate(Surrogate::new(surrogate)));
+    }
     value_to_pk_string(pk)
         .map(RowIdentity::from_user_key)
         .ok_or_else(|| crate::Error::PlanError {
@@ -118,25 +127,17 @@ impl CoreLoop {
             Ok(s) => s,
             Err(resp) => return resp,
         };
-        let Some(pk_idx) = schema.columns.iter().position(|c| c.primary_key) else {
-            return self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: "columnar UPDATE requires a PRIMARY KEY column".into(),
-                },
-            );
+        let key_columns = match ColumnarKeyColumns::require(&schema, "UPDATE") {
+            Ok(cols) => cols,
+            Err(e) => return self.response_error(task, e),
         };
-        let pk_col_name = schema.columns[pk_idx].name.clone();
 
         let shipped_pks: Vec<Value> = rows.iter().map(|(pk, _)| pk.clone()).collect();
-        let matched = match self.columnar_txn_matched_by_pk(
-            task,
-            tid,
-            txn_id,
-            collection,
-            &pk_col_name,
-            &shipped_pks,
-        ) {
+        let filter = match key_columns.key_filter(&schema, &shipped_pks, collection) {
+            Ok(filter) => filter,
+            Err(e) => return self.response_error(task, e),
+        };
+        let matched = match self.columnar_txn_matched_by_pk(task, tid, txn_id, collection, filter) {
             Ok(m) => m,
             Err(resp) => return resp,
         };
@@ -148,21 +149,25 @@ impl CoreLoop {
         // version's stamp rises above.
         let mut current_stamps: HashMap<Vec<u8>, i64> = HashMap::new();
         for (surrogate, row) in &matched {
-            by_pk.insert(encode_pk(&row[pk_idx]), *surrogate);
+            let key = match key_columns.key_of(row, collection) {
+                Ok(key) => encode_pk(&key),
+                Err(e) => return self.response_error(task, e),
+            };
             if let Some(stamp) = stored_stamp(&schema, row) {
-                current_stamps.insert(encode_pk(&row[pk_idx]), stamp);
+                current_stamps.insert(key.clone(), stamp);
             }
+            by_pk.insert(key, *surrogate);
         }
         let mut resolved: Vec<(u32, RowIdentity, Vec<Value>)> = Vec::with_capacity(rows.len());
         for (pk, new_row) in rows {
-            let identity = match resolved_pk_identity(collection, pk) {
+            let Some(surrogate) = by_pk.get(&encode_pk(pk)).copied() else {
+                return self.response_error(task, ErrorCode::OllpRetryRequired);
+            };
+            let identity = match resolved_pk_identity(collection, pk, surrogate) {
                 Ok(identity) => identity,
                 Err(e) => return self.response_error(task, e),
             };
-            match by_pk.get(&encode_pk(pk)) {
-                Some(surrogate) => resolved.push((*surrogate, identity, new_row.clone())),
-                None => return self.response_error(task, ErrorCode::OllpRetryRequired),
-            }
+            resolved.push((surrogate, identity, new_row.clone()));
         }
 
         // A bitemporal row's new version takes the statement's system time,
@@ -269,40 +274,40 @@ impl CoreLoop {
             Ok(s) => s,
             Err(resp) => return resp,
         };
-        let Some(pk_idx) = schema.columns.iter().position(|c| c.primary_key) else {
-            return self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: "columnar DELETE requires a PRIMARY KEY column".into(),
-                },
-            );
+        let key_columns = match ColumnarKeyColumns::require(&schema, "DELETE") {
+            Ok(cols) => cols,
+            Err(e) => return self.response_error(task, e),
         };
-        let pk_col_name = schema.columns[pk_idx].name.clone();
 
-        let matched =
-            match self.columnar_txn_matched_by_pk(task, tid, txn_id, collection, &pk_col_name, pks)
-            {
-                Ok(m) => m,
-                Err(resp) => return resp,
-            };
+        let filter = match key_columns.key_filter(&schema, pks, collection) {
+            Ok(filter) => filter,
+            Err(e) => return self.response_error(task, e),
+        };
+        let matched = match self.columnar_txn_matched_by_pk(task, tid, txn_id, collection, filter) {
+            Ok(m) => m,
+            Err(resp) => return resp,
+        };
 
         let mut by_pk: HashMap<Vec<u8>, u32> = HashMap::with_capacity(matched.len());
         for (surrogate, row) in &matched {
-            by_pk.insert(encode_pk(&row[pk_idx]), *surrogate);
+            match key_columns.key_of(row, collection) {
+                Ok(key) => by_pk.insert(encode_pk(&key), *surrogate),
+                Err(e) => return self.response_error(task, e),
+            };
         }
 
         // Drift check BEFORE tombstoning anything: every shipped PK must
         // resolve to a surrogate in the current in-transaction view.
         let mut surrogates: Vec<(u32, RowIdentity)> = Vec::with_capacity(pks.len());
         for pk in pks {
-            let identity = match resolved_pk_identity(collection, pk) {
+            let Some(surrogate) = by_pk.get(&encode_pk(pk)).copied() else {
+                return self.response_error(task, ErrorCode::OllpRetryRequired);
+            };
+            let identity = match resolved_pk_identity(collection, pk, surrogate) {
                 Ok(identity) => identity,
                 Err(e) => return self.response_error(task, e),
             };
-            match by_pk.get(&encode_pk(pk)) {
-                Some(surrogate) => surrogates.push((*surrogate, identity)),
-                None => return self.response_error(task, ErrorCode::OllpRetryRequired),
-            }
+            surrogates.push((surrogate, identity));
         }
 
         let affected = surrogates.len();
@@ -325,25 +330,19 @@ impl CoreLoop {
     }
 
     /// Resolve the CURRENT in-transaction view (BASE ∪ OVERLAY, via
-    /// [`Self::columnar_txn_matching_rows`]) restricted to exactly the given
-    /// PK set, via a synthetic `pk_col IN (...)` filter. Shared by the
-    /// resolved-update and resolved-delete staging paths above.
+    /// [`Self::columnar_txn_matching_rows`]) restricted to the rows `filter`
+    /// names: the [`ColumnarKeyColumns::key_filter`] of exactly the shipped
+    /// key set. Shared by the resolved-update and resolved-delete staging
+    /// paths above.
     fn columnar_txn_matched_by_pk(
         &self,
         task: &ExecutionTask,
         tid: u64,
         txn_id: TxnId,
         collection: &str,
-        pk_col_name: &str,
-        pks: &[Value],
+        filter: ScanFilter,
     ) -> Result<Vec<(u32, Vec<Value>)>, Response> {
-        let filter_bytes = match zerompk::to_msgpack_vec(&vec![ScanFilter {
-            field: pk_col_name.to_string(),
-            op: FilterOp::In,
-            value: Value::Array(pks.to_vec()),
-            clauses: Vec::new(),
-            expr: None,
-        }]) {
+        let filter_bytes = match zerompk::to_msgpack_vec(&vec![filter]) {
             Ok(b) => b,
             Err(e) => {
                 return Err(self.response_error(

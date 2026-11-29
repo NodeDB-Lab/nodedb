@@ -276,7 +276,8 @@ fn collection_primary_key(
         .credentials
         .catalog()
         .get_collection(task.database_id, task.tenant_id.as_u64(), key.name())?
-        .and_then(|coll| coll.declared_primary_key))
+        // A document collection declares at most one key column.
+        .and_then(|coll| coll.single_declared_key().map(str::to_string)))
 }
 
 /// The source surrogate a rewritten document point-read fetches.

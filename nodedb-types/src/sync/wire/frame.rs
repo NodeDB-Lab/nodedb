@@ -17,6 +17,8 @@
 //! - `0xAD` SpatialDeleteAck (server → client)
 //! - `0xAE` KvPush (client → server)
 //! - `0xAF` KvPushAck (server → client)
+//! - `0xB0` ColumnarDelete (client → server)
+//! - `0xB1` ColumnarDeleteAck (server → client)
 //! - `0x16` RowPushReject (client → server)
 
 /// Sync message type identifiers.
@@ -159,6 +161,10 @@ pub enum SyncMessageType {
     KvPush = 0xAE,
     /// KV push acknowledgment (server → client, 0xAF).
     KvPushAck = 0xAF,
+    /// Columnar delete or truncate (client → server, 0xB0).
+    ColumnarDelete = 0xB0,
+    /// Columnar delete acknowledgment (server → client, 0xB1).
+    ColumnarDeleteAck = 0xB1,
     PingPong = 0xFF,
 }
 
@@ -220,6 +226,8 @@ impl SyncMessageType {
             0xAD => Some(Self::SpatialDeleteAck),
             0xAE => Some(Self::KvPush),
             0xAF => Some(Self::KvPushAck),
+            0xB0 => Some(Self::ColumnarDelete),
+            0xB1 => Some(Self::ColumnarDeleteAck),
             0xFF => Some(Self::PingPong),
             _ => None,
         }
@@ -444,11 +452,12 @@ mod tests {
         for v in [
             0x01, 0x02, 0x10, 0x11, 0x12, 0x14, 0x17, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
             0x30, 0x40, 0x41, 0x50, 0x52, 0x60, 0x61, 0x70, 0x80, 0x81, 0x82, 0x90, 0x91, 0x92,
-            0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0xFF,
+            0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0xA0, 0xA1, 0xAF, 0xB0, 0xB1, 0xFF,
         ] {
             let mt = SyncMessageType::from_u8(v).unwrap();
             assert_eq!(mt as u8, v);
         }
         assert!(SyncMessageType::from_u8(0x9A).is_none());
+        assert!(SyncMessageType::from_u8(0xB2).is_none());
     }
 }

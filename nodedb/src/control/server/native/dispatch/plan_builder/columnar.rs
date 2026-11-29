@@ -87,15 +87,19 @@ pub(crate) async fn build_insert(
 /// each row (`id` / `document_id` / `key`), and resolve a per-row
 /// surrogate through the async routed exchange. A row with no PK column gets
 /// a fresh anonymous surrogate.
+///
+/// A collection with a composite key names each row by every key column,
+/// through the identity string the SQL insert path binds.
 async fn derive_surrogates(
     ctx: &DispatchCtx<'_>,
     collection: &str,
     payload: &[u8],
     format: &str,
 ) -> crate::Result<Vec<Surrogate>> {
+    let composite_key = composite_key_columns(ctx, collection)?;
     let pks: Vec<Vec<u8>> = match format {
-        "json" => extract_pks_json(payload)?,
-        "msgpack" => extract_pks_msgpack(payload)?,
+        "json" => extract_pks_json(payload, &composite_key)?,
+        "msgpack" => extract_pks_msgpack(payload, &composite_key)?,
         // ILP and other engine-internal formats route to the timeseries
         // ingest path; for unknown formats, decline to enumerate rows
         // and let the engine integration re-derive identity.
@@ -153,7 +157,35 @@ fn json_payload_to_msgpack(collection: &str, bytes: &[u8]) -> crate::Result<Vec<
     })
 }
 
-fn extract_pks_json(bytes: &[u8]) -> crate::Result<Vec<Vec<u8>>> {
+/// The composite key columns of the collection `collection`, from its
+/// catalog `declared_primary_key`. Empty for a single-column key or a
+/// collection the catalog does not hold.
+fn composite_key_columns(ctx: &DispatchCtx<'_>, collection: &str) -> crate::Result<Vec<String>> {
+    let Some(stored) = ctx.state.credentials.catalog().get_collection(
+        ctx.database_id(),
+        ctx.tenant_id().as_u64(),
+        collection,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(stored.composite_declared_key().to_vec())
+}
+
+/// The composite key bytes of a row whose part for each of `columns` renders
+/// as `part`. Empty, a keyless row, when a part is absent, NULL, or not text.
+fn composite_pk_bytes(
+    columns: &[String],
+    mut part: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Vec<u8> {
+    crate::control::planner::sql_plan_convert::dml::composite_identity_of(columns, |column| {
+        part(column).and_then(|bytes| String::from_utf8(bytes).ok())
+    })
+    .unwrap_or_default()
+    .into_bytes()
+}
+
+fn extract_pks_json(bytes: &[u8], composite_key: &[String]) -> crate::Result<Vec<Vec<u8>>> {
     let value: sonic_rs::Value =
         crate::util::bounded_json::from_slice(bytes).map_err(|e| crate::Error::Serialization {
             format: "json".into(),
@@ -165,6 +197,11 @@ fn extract_pks_json(bytes: &[u8]) -> crate::Result<Vec<Vec<u8>>> {
     let mut out = Vec::with_capacity(arr.len());
     for row in arr.iter() {
         let pk = match row.as_object() {
+            Some(map) if !composite_key.is_empty() => composite_pk_bytes(composite_key, |column| {
+                map.get(&column)
+                    .filter(|value| !value.is_null())
+                    .map(json_value_to_pk_bytes)
+            }),
             Some(map) => ["id", "document_id", "key"]
                 .iter()
                 .find_map(|k| map.get(&k))
@@ -193,7 +230,7 @@ fn json_value_to_pk_bytes(v: &sonic_rs::Value) -> Vec<u8> {
     }
 }
 
-fn extract_pks_msgpack(bytes: &[u8]) -> crate::Result<Vec<Vec<u8>>> {
+fn extract_pks_msgpack(bytes: &[u8], composite_key: &[String]) -> crate::Result<Vec<Vec<u8>>> {
     // Decode as Vec<HashMap<String, nodedb_types::Value>> to recover
     // each row's conventional PK column.
     use std::collections::HashMap;
@@ -204,38 +241,70 @@ fn extract_pks_msgpack(bytes: &[u8]) -> crate::Result<Vec<Vec<u8>>> {
         })?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let pk = ["id", "document_id", "key"]
-            .iter()
-            .find_map(|k| row.get(*k))
-            .map(value_to_pk_bytes)
-            .unwrap_or_default();
+        let pk = if composite_key.is_empty() {
+            ["id", "document_id", "key"]
+                .iter()
+                .find_map(|k| row.get(*k))
+                .map(value_to_pk_bytes)
+                .unwrap_or_default()
+        } else {
+            composite_pk_bytes(composite_key, |column| {
+                row.get(column)
+                    .and_then(nodedb_types::value_to_pk_string)
+                    .map(String::into_bytes)
+            })
+        };
         out.push(pk);
     }
     Ok(out)
 }
 
+/// One key value's bytes: its text as `sql_value_to_string` renders it.
+/// A value with no key form is empty, which callers treat as a null key.
 fn value_to_pk_bytes(v: &nodedb_types::Value) -> Vec<u8> {
-    use nodedb_types::Value as V;
-    match v {
-        V::String(s) | V::Uuid(s) | V::Ulid(s) | V::Regex(s) => s.as_bytes().to_vec(),
-        V::Integer(n) => n.to_string().into_bytes(),
-        V::Float(f) => f.to_string().into_bytes(),
-        V::Bool(b) => b.to_string().into_bytes(),
-        V::Bytes(b) => b.clone(),
-        V::Null
-        | V::Object(_)
-        | V::Array(_)
-        | V::DateTime(_)
-        | V::NaiveDateTime(_)
-        | V::Duration(_)
-        | V::Decimal(_)
-        | V::Geometry(_)
-        | V::Set(_)
-        | V::Range { .. }
-        | V::Record { .. }
-        | V::ArrayCell(_) => Vec::new(),
-        // Value is #[non_exhaustive]; future variants with no PK representation
-        // yield empty bytes (treated as null key by callers).
-        _ => Vec::new(),
+    nodedb_types::value_to_pk_string(v)
+        .map(String::into_bytes)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use nodedb_types::Value;
+
+    use super::*;
+
+    fn rows(rows: Vec<Vec<(&str, Value)>>) -> Vec<u8> {
+        let rows: Vec<HashMap<String, Value>> = rows
+            .into_iter()
+            .map(|row| row.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+            .collect();
+        zerompk::to_msgpack_vec(&rows).expect("encode rows")
+    }
+
+    /// A composite key names each row by every key column, so rows sharing
+    /// `id` keep distinct identities.
+    #[test]
+    fn composite_key_rows_get_distinct_identities() {
+        let payload = rows(vec![
+            vec![
+                ("region", Value::String("eu".into())),
+                ("id", Value::Integer(1)),
+            ],
+            vec![
+                ("region", Value::String("us".into())),
+                ("id", Value::Integer(1)),
+            ],
+            vec![("region", Value::Null), ("id", Value::Integer(1))],
+        ]);
+        let columns = vec!["region".to_string(), "id".to_string()];
+        let pks = extract_pks_msgpack(&payload, &columns).expect("extract");
+        assert_eq!(pks[0], b"2:eu1:1".to_vec());
+        assert_ne!(pks[0], pks[1]);
+        assert!(pks[2].is_empty(), "a NULL key part names no key");
+
+        let single = extract_pks_msgpack(&payload, &[]).expect("extract");
+        assert_eq!(single[0], b"1".to_vec(), "a single key keeps the id rule");
     }
 }

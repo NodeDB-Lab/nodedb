@@ -298,15 +298,13 @@ pub async fn build_and_persist(
     let partition_strategy =
         nodedb_types::PartitionStrategy::default_for_collection_type(&collection_type);
 
-    // Extract the declared PRIMARY KEY column name (if any) from the raw
-    // column list. Recorded on every engine so schemaless collections can
+    // Record every declared PRIMARY KEY column of the raw column list, in
+    // schema order. Recorded on every engine so schemaless collections can
     // key their document id off it instead of the hardcoded `id` field;
     // harmless for strict/KV, which already track the PK on their schema.
-    let declared_primary_key = expanded_columns.iter().find_map(|(col_name, type_str)| {
-        let (_, is_pk, _, _) =
-            nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_str);
-        is_pk.then(|| col_name.clone())
-    });
+    let declared_primary_key =
+        crate::control::planner::sql_plan_convert::dml::declared_key_columns(&expanded_columns);
+    refuse_unsupported_composite_key(&collection_type, &declared_primary_key)?;
 
     let coll = StoredCollection {
         tenant_id: tenant_id.as_u64(),
@@ -412,4 +410,47 @@ fn schemaless_generated_fields(
         }
     }
     Ok(defs)
+}
+
+/// Refuse a composite PRIMARY KEY on an engine that keys a row by one value.
+///
+/// Only a plain columnar or spatial collection keys its rows by every key
+/// column. A document, key-value, or timeseries collection would key by one
+/// column and silently merge rows that share it.
+fn refuse_unsupported_composite_key(
+    collection_type: &nodedb_types::CollectionType,
+    declared_primary_key: &[String],
+) -> Result<(), DdlError> {
+    if declared_primary_key.len() < 2
+        || collection_type.is_plain_columnar()
+        || collection_type.is_spatial()
+    {
+        return Ok(());
+    }
+    Err(err(
+        "0A000",
+        format!(
+            "a composite PRIMARY KEY ({}) is supported only on columnar and spatial \
+             collections; declare one PRIMARY KEY column on this engine",
+            declared_primary_key.join(", ")
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod composite_key_tests {
+    use super::*;
+
+    fn key(columns: &[&str]) -> Vec<String> {
+        columns.iter().map(|c| c.to_string()).collect()
+    }
+
+    #[test]
+    fn a_composite_key_is_refused_off_the_columnar_engines() {
+        let document = nodedb_types::CollectionType::document();
+        assert!(refuse_unsupported_composite_key(&document, &key(&["a", "b"])).is_err());
+        assert!(refuse_unsupported_composite_key(&document, &key(&["a"])).is_ok());
+        let columnar = nodedb_types::CollectionType::columnar();
+        assert!(refuse_unsupported_composite_key(&columnar, &key(&["a", "b"])).is_ok());
+    }
 }

@@ -179,14 +179,17 @@ pub(super) fn bulk_resolved_update(
                 })
             })
             .collect::<crate::Result<_>>()?,
+        provenance: None,
     })
 }
 
-/// Columnar resolved-row-set DELETE (governed by an RLS write policy): see
-/// [`bulk_resolved_update`].
+/// Columnar resolved-row-set DELETE: a governed SQL delete (see
+/// [`bulk_resolved_update`]) or a Lite sync delete. `provenance` is the sync
+/// frame's encoded provenance, `None` for a SQL delete.
 pub(super) fn bulk_resolved_delete(
     collection: &str,
     pks: &[nodedb_types::Value],
+    provenance: Option<Vec<u8>>,
 ) -> crate::Result<ReplicatedWrite> {
     Ok(ReplicatedWrite::ColumnarBulkDmlResolved {
         collection: collection.to_owned(),
@@ -200,6 +203,7 @@ pub(super) fn bulk_resolved_delete(
                 })
             })
             .collect::<crate::Result<_>>()?,
+        provenance,
     })
 }
 
@@ -213,16 +217,19 @@ fn encode_resolved_value(collection: &str, value: &nodedb_types::Value) -> crate
 }
 
 /// `ColumnarOp::Truncate` replicates as a plain `ColumnarTruncate` entry:
-/// same idempotent-replay contract as `kv::truncate`.
+/// same idempotent-replay contract as `kv::truncate`. `provenance` is a sync
+/// truncate's encoded frame provenance.
 pub(super) fn truncate(
     collection: &str,
     restart_identity: bool,
     erase_history: bool,
+    provenance: Option<Vec<u8>>,
 ) -> ReplicatedWrite {
     ReplicatedWrite::ColumnarTruncate {
         collection: collection.to_owned(),
         restart_identity,
         erase_history,
+        provenance,
     }
 }
 

@@ -109,13 +109,21 @@ pub(super) fn columnar_footprint(op: &ColumnarOp, scope: &Scope) -> Footprint {
             collection,
             provenance,
             ..
+        }
+        | ColumnarOp::ResolvedDelete {
+            collection,
+            provenance,
+            ..
+        }
+        | ColumnarOp::Truncate {
+            collection,
+            provenance,
+            ..
         } => sync_write(collection, provenance, scope),
         ColumnarOp::Update { collection, .. }
         | ColumnarOp::Delete { collection, .. }
         | ColumnarOp::ResolvedUpdate { collection, .. }
-        | ColumnarOp::ResolvedDelete { collection, .. }
-        | ColumnarOp::ResolveDml { collection, .. }
-        | ColumnarOp::Truncate { collection, .. } => write_of(collection, scope),
+        | ColumnarOp::ResolveDml { collection, .. } => write_of(collection, scope),
     }
 }
 

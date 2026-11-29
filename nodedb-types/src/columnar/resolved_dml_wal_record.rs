@@ -63,6 +63,10 @@ pub struct ColumnarResolvedDmlWalRecord {
     /// live write stamped. `None` for a writer that leaves the stamp to the
     /// apply.
     pub system_from: Option<i64>,
+    /// Sync provenance of a Lite delete frame. Replay passes it through the
+    /// idempotency gate, which restores the stream's high-water mark.
+    /// `None` for every other resolved DML.
+    pub provenance: Option<crate::sync::wire::SyncProvenance>,
 }
 
 #[cfg(test)]
@@ -81,6 +85,7 @@ mod tests {
                 new_row_msgpack: vec![4, 5, 6],
             }],
             system_from: None,
+            provenance: None,
         };
         let bytes = zerompk::to_msgpack_vec(&rec).expect("encode");
         let decoded: ColumnarResolvedDmlWalRecord = zerompk::from_msgpack(&bytes).expect("decode");
@@ -98,6 +103,12 @@ mod tests {
                 new_row_msgpack: Vec::new(),
             }],
             system_from: None,
+            provenance: Some(crate::sync::wire::SyncProvenance {
+                producer_id: 4,
+                epoch: 2,
+                stream_id: 6,
+                seq: 9,
+            }),
         };
         let bytes = zerompk::to_msgpack_vec(&rec).expect("encode");
         let decoded: ColumnarResolvedDmlWalRecord = zerompk::from_msgpack(&bytes).expect("decode");
@@ -115,6 +126,7 @@ mod tests {
                 new_row_msgpack: Vec::new(),
             }],
             system_from: None,
+            provenance: None,
         };
         let bytes = zerompk::to_msgpack_vec(&rec).expect("encode");
         assert!(zerompk::from_msgpack::<ColumnarDmlWalRecord>(&bytes).is_err());

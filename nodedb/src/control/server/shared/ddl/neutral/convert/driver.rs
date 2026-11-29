@@ -87,7 +87,19 @@ pub async fn convert_collection(
     // Build columns before dispatch — needed for both Data Plane and catalog.
     // The converted schema keeps the source's key column, and each guard's
     // DEFAULT / VALUE is carried onto the column it names.
-    let key = source_key(&coll.collection_type, coll.declared_primary_key.as_deref());
+    // Every CONVERT target keys a row by one column, which a composite key
+    // has no form for.
+    if !coll.composite_declared_key().is_empty() {
+        return Err(err(
+            "0A000",
+            format!(
+                "cannot CONVERT '{collection}': its composite PRIMARY KEY ({}) has no \
+                 one-column key on the target engine",
+                coll.composite_declared_key().join(", ")
+            ),
+        ));
+    }
+    let key = source_key(&coll.collection_type, coll.single_declared_key());
     let (columns, generated_sources): (Option<Vec<nodedb_types::columnar::ColumnDef>>, _) =
         match target_type.as_str() {
             "document_strict" | "kv" => {
@@ -240,7 +252,11 @@ pub async fn convert_collection(
     };
     // The key column the converted rows are keyed by. A system row id is no
     // declared key.
-    coll.declared_primary_key = (key != nodedb_types::ROWID_COLUMN).then(|| key.clone());
+    coll.declared_primary_key = if key != nodedb_types::ROWID_COLUMN {
+        vec![key.clone()]
+    } else {
+        Vec::new()
+    };
 
     // A strict or KV schema subsumes type checking: carry each guard's CHECK
     // onto a CHECK constraint, then drop the guards. Their DEFAULT / VALUE

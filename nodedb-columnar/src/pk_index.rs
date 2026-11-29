@@ -180,13 +180,21 @@ impl Default for PkIndex {
     }
 }
 
-/// Encode a PK value into sortable bytes.
+/// Encode a row key into sortable index bytes.
 ///
 /// Uses big-endian XOR encoding for signed integers (preserves sort order),
 /// raw UTF-8 for strings, raw bytes for UUIDs.
+///
+/// A `Value::Array` is a composite key: its parts are the key columns in
+/// schema order, encoded by [`encode_composite_pk`]. These are the bytes the
+/// insert path binds for a composite-key row.
 pub fn encode_pk(value: &nodedb_types::value::Value) -> Vec<u8> {
     use nodedb_types::value::Value;
     match value {
+        Value::Array(parts) => {
+            let parts: Vec<&Value> = parts.iter().collect();
+            encode_composite_pk(&parts)
+        }
         Value::Integer(v) => {
             let sortable = (*v as u64) ^ (1u64 << 63);
             sortable.to_be_bytes().to_vec()
@@ -202,7 +210,9 @@ pub fn encode_pk(value: &nodedb_types::value::Value) -> Vec<u8> {
     }
 }
 
-/// Encode a composite PK from multiple values.
+/// Encode a composite PK from its key-column values, in schema order.
+///
+/// One value encodes as [`encode_pk`] of that value, with no separator.
 pub fn encode_composite_pk(values: &[&nodedb_types::value::Value]) -> Vec<u8> {
     let mut key = Vec::new();
     for (i, val) in values.iter().enumerate() {
@@ -398,5 +408,14 @@ mod tests {
 
         assert!(pk1 < pk2); // Same first part, "a" < "b".
         assert!(pk2 < pk3); // 1 < 2 in first part.
+    }
+
+    #[test]
+    fn composite_key_array_encodes_as_the_composite_bytes() {
+        let a = Value::Integer(7);
+        let b = Value::String("eu".into());
+        let composite = encode_composite_pk(&[&a, &b]);
+        assert_eq!(encode_pk(&Value::Array(vec![a.clone(), b])), composite);
+        assert_eq!(encode_composite_pk(&[&a]), encode_pk(&a));
     }
 }

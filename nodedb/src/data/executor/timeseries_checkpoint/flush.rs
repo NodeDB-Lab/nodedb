@@ -479,6 +479,7 @@ mod tests {
             collection: COLL.to_string(),
             system_from: None,
             erase_history: false,
+            provenance: None,
         })
         .expect("encode truncate");
         wal_record(

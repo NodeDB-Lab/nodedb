@@ -55,9 +55,11 @@ pub(crate) fn convert_collection_type(
             // built-in `id` field, but `CREATE COLLECTION` may have
             // declared an explicit `PRIMARY KEY` column instead (e.g.
             // `sku STRING PRIMARY KEY`); fall back to `id` when absent.
+            // A schemaless collection declares at most one key column:
+            // CREATE refuses a composite key on it.
             let pk_name = stored
-                .declared_primary_key
-                .clone()
+                .single_declared_key()
+                .map(str::to_string)
                 .unwrap_or_else(|| "id".to_string());
             // `stored.fields` carries every declared column by name, the pk
             // included, so its DEFAULT clause is recovered the same way the
@@ -130,11 +132,19 @@ pub(crate) fn convert_collection_type(
             // names one. A declared `sku` key stores no `id` column, so none
             // is synthesized here.
             let keyed = !profile.is_timeseries();
-            let identity = stored.declared_primary_key.as_deref().unwrap_or(pk_name);
-            let declared_pk = stored
-                .fields
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(identity));
+            // A declared key, one column or a composite, is stored as the
+            // declared columns. With none, the key is `id`.
+            let listed = |identity: &str| {
+                stored
+                    .fields
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(identity))
+            };
+            let declared_pk = if stored.declared_primary_key.is_empty() {
+                listed(pk_name)
+            } else {
+                stored.declared_primary_key.iter().all(|key| listed(key))
+            };
             let mut columns = Vec::with_capacity(stored.fields.len() + 1);
             if keyed && !declared_pk {
                 columns.push(columnar_key_column(pk_name, None));
@@ -530,7 +540,7 @@ mod tests {
     fn declared_non_id_key_lists_no_synthetic_id() {
         let mut stored = StoredCollection::new(1, "coll", "owner");
         stored.collection_type = CollectionType::columnar();
-        stored.declared_primary_key = Some("sku".to_string());
+        stored.declared_primary_key = vec!["sku".to_string()];
         stored.fields = vec![
             ("qty".to_string(), "INT".to_string()),
             ("sku".to_string(), "TEXT PRIMARY KEY".to_string()),

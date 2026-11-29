@@ -159,7 +159,7 @@ pub async fn create_materialized_view(
         cloned_from: None,
         clone_status: nodedb_types::CloneStatus::default(),
         has_implicit_edges: false,
-        declared_primary_key: None,
+        declared_primary_key: Vec::new(),
     };
     let coll_entry =
         crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(target.clone()));

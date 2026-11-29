@@ -135,6 +135,26 @@ fn pk_bytes_deterministic() {
     assert_eq!(columnar_row_pk_bytes(&row), columnar_row_pk_bytes(&row));
 }
 
+#[test]
+fn composite_pk_bytes_name_every_key_column() {
+    let columns = vec!["region".to_string(), "id".to_string()];
+    let eu1 = obj(&[
+        ("region", Value::String("eu".to_string())),
+        ("id", Value::Integer(1)),
+    ]);
+    let eu2 = obj(&[
+        ("region", Value::String("eu".to_string())),
+        ("id", Value::Integer(2)),
+    ]);
+    assert_ne!(
+        composite_row_pk_bytes(&eu1, &columns),
+        composite_row_pk_bytes(&eu2, &columns)
+    );
+    assert_eq!(composite_row_pk_bytes(&eu1, &columns), b"2:eu1:1".to_vec());
+    let missing = obj(&[("region", Value::String("eu".to_string()))]);
+    assert!(composite_row_pk_bytes(&missing, &columns).is_empty());
+}
+
 fn make_insert_msg(collection: &str, rows: Vec<Vec<Value>>) -> ColumnarInsertMsg {
     ColumnarInsertMsg {
         lite_id: "lite-test".to_string(),

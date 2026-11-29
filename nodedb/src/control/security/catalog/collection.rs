@@ -194,13 +194,14 @@ pub struct StoredCollection {
     /// non-edge collections on the fast path.
     pub has_implicit_edges: bool,
 
-    /// Declared `PRIMARY KEY` column name from the `CREATE COLLECTION` /
-    /// `CREATE TABLE` column list, when one was present. Can differ from
-    /// the built-in `id` field on schemaless document collections (which
-    /// otherwise always uses `id` as its document key). `None` means no
-    /// PRIMARY KEY was declared and the engine falls back to its default
-    /// (`id` for schemaless documents).
-    pub declared_primary_key: Option<String>,
+    /// Every declared `PRIMARY KEY` column of the `CREATE COLLECTION` /
+    /// `CREATE TABLE` column list, in schema order. One column can differ
+    /// from the built-in `id` field on schemaless document collections
+    /// (which otherwise always uses `id` as its document key). Two or more
+    /// columns form a composite key, which only a plain columnar or spatial
+    /// collection carries. Empty means no PRIMARY KEY was declared and the
+    /// engine falls back to its default (`id` for schemaless documents).
+    pub declared_primary_key: Vec<String>,
 
     /// Wall-clock nanoseconds when this collection was soft-deleted
     /// (`DROP COLLECTION`), stamped from the same `modification_hlc.wall_ns`
@@ -273,7 +274,7 @@ impl StoredCollection {
             cloned_from: None,
             clone_status: CloneStatus::default(),
             has_implicit_edges: false,
-            declared_primary_key: None,
+            declared_primary_key: Vec::new(),
             deactivated_at_ns: 0,
             storage_conversion: None,
         }
@@ -291,6 +292,24 @@ impl StoredCollection {
             modification_hlc: hlc,
             incarnation: hlc,
             ..Self::new(tenant_id, name, owner)
+        }
+    }
+
+    /// The declared key column of a single-column key. `None` when the DDL
+    /// declares no key or a composite key.
+    pub fn single_declared_key(&self) -> Option<&str> {
+        match self.declared_primary_key.as_slice() {
+            [single] => Some(single.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The declared key columns of a composite key, in schema order. Empty
+    /// for a single-column key or none.
+    pub fn composite_declared_key(&self) -> &[String] {
+        match self.declared_primary_key.as_slice() {
+            [] | [_] => &[],
+            many => many,
         }
     }
 

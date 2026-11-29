@@ -162,6 +162,10 @@ impl SyncSession {
             // ColumnarInsertAck is server→client; receiving it here means a mis-wired
             // client — ignore silently.
             SyncMessageType::ColumnarInsert | SyncMessageType::ColumnarInsertAck => None,
+            // ColumnarDelete is intercepted in session_handler before reaching
+            // here. ColumnarDeleteAck is server→client; receiving it here means
+            // a mis-wired client — ignore silently.
+            SyncMessageType::ColumnarDelete | SyncMessageType::ColumnarDeleteAck => None,
             // VectorInsert / VectorDelete are intercepted in session_handler before
             // reaching here. VectorInsertAck / VectorDeleteAck are server→client;
             // receiving them here means a mis-wired client — ignore silently.

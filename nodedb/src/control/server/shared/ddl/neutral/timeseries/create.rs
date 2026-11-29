@@ -125,7 +125,7 @@ pub async fn create_timeseries(
         cloned_from: None,
         clone_status: nodedb_types::CloneStatus::default(),
         has_implicit_edges: false,
-        declared_primary_key: None,
+        declared_primary_key: Vec::new(),
     };
 
     crate::control::catalog_entry::persist_collection_replicated(state, &coll)

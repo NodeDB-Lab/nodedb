@@ -128,6 +128,7 @@ pub(super) fn wal_append_columnar_op(
                 rows,
                 &[],
                 *system_from,
+                None,
             )?;
             Some(wal.append_timeseries_batch(tenant_id, vshard_id, database_id, &wal_payload)?)
         }
@@ -136,13 +137,17 @@ pub(super) fn wal_append_columnar_op(
             pks,
             system_from,
             rls_write_check: _,
+            provenance,
         } => {
+            // A sync delete's record carries its provenance, so replay passes
+            // the frame through the gate and restores the stream's mark.
             let wal_payload = super::timeseries::encode_columnar_resolved_dml_payload(
                 collection.as_str(),
                 false,
                 &[],
                 pks,
                 *system_from,
+                provenance.as_ref(),
             )?;
             Some(wal.append_timeseries_batch(tenant_id, vshard_id, database_id, &wal_payload)?)
         }
@@ -154,11 +159,13 @@ pub(super) fn wal_append_columnar_op(
             restart_identity: _,
             system_from,
             erase_history,
+            provenance,
         } => {
             let wal_payload = super::timeseries::encode_columnar_truncate_payload(
                 collection.as_str(),
                 *system_from,
                 *erase_history,
+                provenance.as_ref(),
             )?;
             Some(wal.append_columnar_truncate(tenant_id, vshard_id, database_id, &wal_payload)?)
         }
@@ -265,6 +272,7 @@ mod tests {
             restart_identity: true,
             system_from: None,
             erase_history: false,
+            provenance: None,
         });
 
         let outcome = super::super::wal_append_if_write(

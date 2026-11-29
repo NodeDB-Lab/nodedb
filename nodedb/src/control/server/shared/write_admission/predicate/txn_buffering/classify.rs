@@ -1637,6 +1637,7 @@ mod tests {
                 pks: Vec::new(),
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+                provenance: None,
             }),
             PhysicalPlan::Columnar(ColumnarOp::MaterializeScan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -2434,6 +2435,7 @@ mod tests {
                 restart_identity: false,
                 system_from: None,
                 erase_history: false,
+                provenance: None,
             }),
             PhysicalPlan::Timeseries(TimeseriesOp::Truncate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

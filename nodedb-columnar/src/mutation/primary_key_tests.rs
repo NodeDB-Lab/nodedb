@@ -168,3 +168,56 @@ fn full_row_delete_preserves_composite_boundaries_and_exact_numeric_cells() {
         Err(ColumnarError::SchemaMismatch { .. })
     ));
 }
+
+#[test]
+fn composite_key_delete_by_key_value_removes_only_that_row() {
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("region", ColumnType::String).with_primary_key(),
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ColumnDef::nullable("v", ColumnType::Int64),
+    ])
+    .expect("schema");
+    let row = |region: &str, id: i64| {
+        vec![
+            Value::String(region.into()),
+            Value::Integer(id),
+            Value::Integer(id * 10),
+        ]
+    };
+    let mut engine = MutationEngine::new("rows".into(), schema);
+    engine.insert(&row("eu", 1), 10).expect("insert");
+    engine.insert(&row("us", 1), 10).expect("insert");
+
+    let key = Value::Array(vec![Value::String("eu".into()), Value::Integer(1)]);
+    assert_eq!(
+        engine.encode_key(&key).expect("key"),
+        engine.encode_pk_from_row(&row("eu", 1)).expect("row key")
+    );
+    engine.delete(&key, 20).expect("delete composite key");
+    assert_eq!(engine.pk_index().len(), 1);
+    let kept = engine.encode_pk_from_row(&row("us", 1)).expect("row key");
+    assert!(engine.pk_index().contains(&kept));
+
+    // A bare component is not a composite key.
+    assert!(matches!(
+        engine.delete(&Value::Integer(1), 30),
+        Err(ColumnarError::SchemaMismatch {
+            expected: 2,
+            got: 1
+        })
+    ));
+}
+
+#[test]
+fn single_column_key_encodes_as_the_column_value() {
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ColumnDef::nullable("v", ColumnType::Int64),
+    ])
+    .expect("schema");
+    let engine = MutationEngine::new("rows".into(), schema);
+    assert_eq!(
+        engine.encode_key(&Value::Integer(5)).expect("key"),
+        crate::pk_index::encode_pk(&Value::Integer(5))
+    );
+}

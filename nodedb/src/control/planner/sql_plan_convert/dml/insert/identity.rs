@@ -5,6 +5,7 @@ use nodedb_types::{CollectionKey, Surrogate};
 
 use super::super::super::convert::ConvertContext;
 use super::super::super::value::sql_value_to_string;
+use super::composite_identity::{KeyParts, composite_identity, key_parts, missing_key_error};
 
 /// A row's primary-key column as found during identity derivation.
 ///
@@ -24,19 +25,35 @@ pub(super) fn extract_doc_id(row: &[(String, SqlValue)], primary_key: &str) -> D
     }
 }
 
-/// `collection`'s DDL-declared `PRIMARY KEY` column name, if any.
+/// `collection`'s single DDL-declared `PRIMARY KEY` column name, if any.
 ///
 /// `primary_key` cannot answer this: schemaless, columnar, and spatial
 /// collections resolve it to `id` by convention with nothing declared. The
 /// catalog's `declared_primary_key` is set only by the keyword itself, and
-/// names the column the keyword applied `NOT NULL` to. A catalog miss reads
+/// names the columns the keyword applied `NOT NULL` to. A catalog miss reads
 /// as not declared — nothing to enforce.
+///
+/// `None` for a composite key: read [`declared_key_columns_of`] for it.
 pub(in super::super::super) fn declared_primary_key_name(
     ctx: &ConvertContext,
     key: CollectionKey<'_>,
 ) -> crate::Result<Option<String>> {
+    let mut columns = declared_key_columns_of(ctx, key)?;
+    Ok(if columns.len() == 1 {
+        columns.pop()
+    } else {
+        None
+    })
+}
+
+/// Every DDL-declared `PRIMARY KEY` column of `collection`, in schema order.
+/// Empty when none is declared or the catalog does not hold the collection.
+pub(in super::super::super) fn declared_key_columns_of(
+    ctx: &ConvertContext,
+    key: CollectionKey<'_>,
+) -> crate::Result<Vec<String>> {
     let Some(credentials) = ctx.credentials.as_ref() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     credentials.catalog().declared_primary_key(
         key.database_id(),
@@ -176,13 +193,33 @@ pub(in super::super) fn is_auto_rowid_pk(primary_key: &str) -> bool {
 ///
 /// `declared_pk` is the catalog's declared PK name, resolved once by the
 /// caller for the whole statement — not re-read here per row.
+///
+/// `composite_key` is the collection's composite key columns
+/// (`composite_key_columns`), empty for a single-column key. A composite
+/// key content-addresses each row's surrogate by all of its parts.
 pub(in super::super) fn columnar_row_surrogates(
     ctx: &ConvertContext,
     key: CollectionKey<'_>,
     columnar_rows: &[&Vec<(String, SqlValue)>],
     primary_key: &str,
     declared_pk: Option<&str>,
+    composite_key: &[String],
 ) -> crate::Result<Vec<Surrogate>> {
+    if !composite_key.is_empty() {
+        let mut out = Vec::with_capacity(columnar_rows.len());
+        for row in columnar_rows {
+            match key_parts(row, composite_key) {
+                KeyParts::Present(parts) => {
+                    let identity = composite_identity(&parts);
+                    out.push(assign_for_pk(ctx, key, identity.as_bytes())?);
+                }
+                KeyParts::Missing(column) => {
+                    return Err(missing_key_error(key.name(), &column));
+                }
+            }
+        }
+        return Ok(out);
+    }
     // `_rowid` carries no declaration.
     let declared = if is_auto_rowid_pk(primary_key) {
         None

@@ -58,9 +58,9 @@ use crate::wal::RedoSubRecord;
 pub(super) type ColumnarCollections = BTreeMap<String, Vec<u8>>;
 
 /// Collect the collection of every columnar write in `op`. Reads contribute
-/// nothing. A sync-provenance INSERT is refused: the sync ingest path applies
-/// it outside any transaction, and a transaction's image record carries no
-/// sync high-water mark.
+/// nothing. A sync-provenance INSERT, DELETE or TRUNCATE is refused: the sync
+/// path applies it outside any transaction, and a transaction's image record
+/// carries no sync high-water mark.
 pub(super) fn classify_columnar_op(
     op: &ColumnarOp,
     collections: &mut ColumnarCollections,
@@ -86,11 +86,35 @@ pub(super) fn classify_columnar_op(
             }
             Ok(())
         }
+        // A sync delete or truncate, as a sync insert above.
+        ColumnarOp::ResolvedDelete {
+            collection,
+            provenance: Some(_),
+            ..
+        }
+        | ColumnarOp::Truncate {
+            collection,
+            provenance: Some(_),
+            ..
+        } => Err(crate::Error::PlanError {
+            detail: format!(
+                "columnar delete on '{collection}' carries sync provenance, which the sync \
+                 delete path applies outside any transaction"
+            ),
+        }),
         ColumnarOp::Update { collection, .. }
         | ColumnarOp::Delete { collection, .. }
         | ColumnarOp::ResolvedUpdate { collection, .. }
-        | ColumnarOp::ResolvedDelete { collection, .. }
-        | ColumnarOp::Truncate { collection, .. } => {
+        | ColumnarOp::ResolvedDelete {
+            collection,
+            provenance: None,
+            ..
+        }
+        | ColumnarOp::Truncate {
+            collection,
+            provenance: None,
+            ..
+        } => {
             collections.entry(collection.to_string()).or_default();
             Ok(())
         }
@@ -136,7 +160,7 @@ pub(super) fn serialize_columnar_collection(
     if truncated {
         ops.push(RedoSubRecord {
             record_type: RecordType::ColumnarTruncate as u32,
-            payload: encode_columnar_truncate_payload(collection, txn_ordinal, false)?,
+            payload: encode_columnar_truncate_payload(collection, txn_ordinal, false, None)?,
         });
     }
 

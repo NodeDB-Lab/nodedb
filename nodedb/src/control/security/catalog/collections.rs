@@ -302,22 +302,24 @@ impl SystemCatalog {
         ))
     }
 
-    /// `collection`'s DDL-declared `PRIMARY KEY` column name, if any.
+    /// `collection`'s DDL-declared `PRIMARY KEY` columns, in schema order.
+    /// Empty when none is declared. Two or more form a composite key.
     ///
     /// The resolved `primary_key` a plan carries cannot answer this:
     /// schemaless, columnar, and spatial collections resolve it to `id` by
     /// convention with nothing declared. This reads `declared_primary_key`,
-    /// set only by the `PRIMARY KEY` keyword itself, naming the column it
+    /// set only by the `PRIMARY KEY` keyword itself, naming the columns it
     /// applied `NOT NULL` to. A catalog miss reads as not declared.
     pub fn declared_primary_key(
         &self,
         database_id: DatabaseId,
         tenant_id: u64,
         name: &str,
-    ) -> crate::Result<Option<String>> {
+    ) -> crate::Result<Vec<String>> {
         Ok(self
             .get_collection(database_id, tenant_id, name)?
-            .and_then(|c| c.declared_primary_key))
+            .map(|c| c.declared_primary_key)
+            .unwrap_or_default())
     }
 
     /// Committed-only read, bypassing the transaction DDL overlay. The

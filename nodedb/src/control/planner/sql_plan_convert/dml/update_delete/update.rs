@@ -60,20 +60,14 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     let filter_bytes = serialize_filters(filters)?;
     let updates = assignments_to_update_values(assignments)?;
 
-    // A declared PRIMARY KEY implies NOT NULL. Check before any engine
-    // dispatch so every engine is covered by one gate.
-    let declared_primary_key = super::super::declared_primary_key_name(ctx, collection_key)?;
-    if let Some(declared) = declared_primary_key.as_deref()
-        && assignments.iter().any(|(field, expr)| {
-            field == declared && matches!(expr, SqlExpr::Literal(SqlValue::Null))
-        })
-    {
-        return Err(crate::Error::RejectedConstraint {
-            collection: collection.to_string(),
-            constraint: "not_null".to_string(),
-            detail: format!("primary key '{declared}' cannot be set to NULL"),
-        });
-    }
+    // A declared PRIMARY KEY implies NOT NULL on every key column. Check
+    // before any engine dispatch so every engine is covered by one gate.
+    let declared_key = super::super::declared_key_columns_of(ctx, collection_key)?;
+    refuse_null_key_assignment(collection, &declared_key, assignments)?;
+    let declared_primary_key = match declared_key.as_slice() {
+        [single] => Some(single.clone()),
+        _ => None,
+    };
 
     if matches!(engine, EngineType::KeyValue) {
         if let Some((field, _)) = assignments
@@ -379,6 +373,26 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     }
 }
 
+/// Refuse an assignment of `NULL` to any declared key column.
+fn refuse_null_key_assignment(
+    collection: &str,
+    declared_key: &[String],
+    assignments: &[(String, SqlExpr)],
+) -> crate::Result<()> {
+    let nulled = assignments.iter().find(|(field, expr)| {
+        declared_key.iter().any(|column| column == field)
+            && matches!(expr, SqlExpr::Literal(SqlValue::Null))
+    });
+    match nulled {
+        Some((field, _)) => Err(crate::Error::RejectedConstraint {
+            collection: collection.to_string(),
+            constraint: "not_null".to_string(),
+            detail: format!("primary key '{field}' cannot be set to NULL"),
+        }),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +594,36 @@ mod tests {
             }
             other => panic!("expected partial CrdtOp::DocUpsert, got {other:?}"),
         }
+    }
+    #[test]
+    fn a_null_assignment_to_any_composite_key_column_is_refused() {
+        let declared = vec!["region".to_string(), "id".to_string()];
+        let set = |field: &str, expr: SqlExpr| vec![(field.to_string(), expr)];
+        let refused = refuse_null_key_assignment(
+            "c",
+            &declared,
+            &set("id", SqlExpr::Literal(SqlValue::Null)),
+        );
+        assert!(matches!(
+            refused,
+            Err(crate::Error::RejectedConstraint { ref constraint, ref detail, .. })
+                if constraint == "not_null" && detail.contains("'id'")
+        ));
+        assert!(
+            refuse_null_key_assignment(
+                "c",
+                &declared,
+                &set("x", SqlExpr::Literal(SqlValue::Null)),
+            )
+            .is_ok()
+        );
+        assert!(
+            refuse_null_key_assignment(
+                "c",
+                &declared,
+                &set("id", SqlExpr::Literal(SqlValue::Int(2)))
+            )
+            .is_ok()
+        );
     }
 }

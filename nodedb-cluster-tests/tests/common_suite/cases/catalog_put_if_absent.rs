@@ -34,7 +34,7 @@ const COLL: &str = "if_absent_coll";
 fn coll_fields(
     node: &common::cluster_harness::TestClusterNode,
     name: &str,
-) -> Option<(bool, Option<String>)> {
+) -> Option<(bool, Vec<String>)> {
     node.shared
         .credentials
         .catalog()
@@ -68,7 +68,7 @@ async fn put_if_absent_creates_then_no_clobbers_then_idempotent() {
     // A: the winning definition — bitemporal + a distinct PRIMARY KEY.
     let mut a = StoredCollection::new(TENANT, COLL, "tester");
     a.bitemporal = true;
-    a.declared_primary_key = Some("a_key".to_string());
+    a.declared_primary_key = vec!["a_key".to_string()];
 
     // 1. Create via PutCollectionIfAbsent (collection is absent).
     propose_if_absent(&cluster, a.clone())
@@ -84,7 +84,7 @@ async fn put_if_absent_creates_then_no_clobbers_then_idempotent() {
             cluster
                 .nodes
                 .iter()
-                .all(|n| coll_fields(n, COLL) == Some((true, Some("a_key".to_string()))))
+                .all(|n| coll_fields(n, COLL) == Some((true, vec!["a_key".to_string()])))
         },
     )
     .await;
@@ -93,7 +93,7 @@ async fn put_if_absent_creates_then_no_clobbers_then_idempotent() {
     //    Because the collection already exists, this must be a no-op.
     let mut b = StoredCollection::new(TENANT, COLL, "tester");
     b.bitemporal = false;
-    b.declared_primary_key = Some("b_key".to_string());
+    b.declared_primary_key = vec!["b_key".to_string()];
     propose_if_absent(&cluster, b).await.expect("propose B");
 
     // Wait for B's proposal to have applied cluster-wide, then assert
@@ -106,14 +106,14 @@ async fn put_if_absent_creates_then_no_clobbers_then_idempotent() {
             cluster
                 .nodes
                 .iter()
-                .all(|n| coll_fields(n, COLL) == Some((true, Some("a_key".to_string()))))
+                .all(|n| coll_fields(n, COLL) == Some((true, vec!["a_key".to_string()])))
         },
     )
     .await;
     for node in &cluster.nodes {
         assert_eq!(
             coll_fields(node, COLL),
-            Some((true, Some("a_key".to_string()))),
+            Some((true, vec!["a_key".to_string()])),
             "B must not clobber A on node {}",
             node.node_id
         );
@@ -129,7 +129,7 @@ async fn put_if_absent_creates_then_no_clobbers_then_idempotent() {
         || {
             cluster.nodes.iter().all(|n| {
                 n.cached_collection_count() == 1
-                    && coll_fields(n, COLL) == Some((true, Some("a_key".to_string())))
+                    && coll_fields(n, COLL) == Some((true, vec!["a_key".to_string()]))
             })
         },
     )
@@ -143,7 +143,7 @@ async fn put_if_absent_creates_then_no_clobbers_then_idempotent() {
         );
         assert_eq!(
             coll_fields(node, COLL),
-            Some((true, Some("a_key".to_string()))),
+            Some((true, vec!["a_key".to_string()])),
             "A unchanged on node {}",
             node.node_id
         );

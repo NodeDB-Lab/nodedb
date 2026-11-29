@@ -223,7 +223,8 @@ pub fn extract_pk_value(body: &[u8], field: &str) -> Option<String> {
 /// Stringify a scalar value into its primary-key form.
 ///
 /// Matches the `sql_value_to_string` convention of the INSERT identity
-/// path. Non-scalar values have no primary-key form and yield `None`.
+/// path, so SQL, native and sync writes of one key bind one surrogate.
+/// Non-scalar values have no primary-key form and yield `None`.
 pub fn value_to_pk_string(v: &Value) -> Option<String> {
     match v {
         // A UUID / ULID is its text, as its plain msgpack form reads.
@@ -232,6 +233,9 @@ pub fn value_to_pk_string(v: &Value) -> Option<String> {
         Value::Float(f) => Some(f.to_string()),
         Value::Bool(b) => Some(b.to_string()),
         Value::Decimal(d) => Some(d.to_string()),
+        Value::DateTime(dt) | Value::NaiveDateTime(dt) => Some(dt.to_iso8601()),
+        Value::Bytes(b) => Some(format!("\\x{}", hex::encode(b))),
+        Value::Duration(d) => Some(d.to_string()),
         _ => None,
     }
 }

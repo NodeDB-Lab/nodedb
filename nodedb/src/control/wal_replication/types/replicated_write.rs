@@ -808,6 +808,9 @@ pub enum ReplicatedWrite {
         collection: String,
         is_update: bool,
         rows: Vec<ColumnarResolvedRow>,
+        /// Sync provenance of a Lite delete frame, encoded as zerompk bytes.
+        /// Every replica gates the delete on it. `None` for any other write.
+        provenance: Option<Vec<u8>>,
     },
 
     /// Columnar or spatial `TRUNCATE`: every replica clears the collection's
@@ -821,6 +824,9 @@ pub enum ReplicatedWrite {
         restart_identity: bool,
         /// See `ColumnarOp::Truncate::erase_history`.
         erase_history: bool,
+        /// Sync provenance of a Lite truncate frame, encoded as zerompk
+        /// bytes. Every replica gates the truncate on it.
+        provenance: Option<Vec<u8>>,
     },
 
     /// Timeseries `TRUNCATE`: every replica clears the collection's memtable

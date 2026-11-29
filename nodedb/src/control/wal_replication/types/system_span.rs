@@ -254,6 +254,7 @@ mod tests {
             collection: "c".into(),
             is_update: false,
             rows: Vec::new(),
+            provenance: None,
         };
         assert_eq!(resolved.system_ordinal_span(), Some(1));
     }

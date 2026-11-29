@@ -511,6 +511,7 @@ mod tests {
                 restart_identity: false,
                 system_from: None,
                 erase_history: false,
+                provenance: None,
             }),
             None,
         )
@@ -784,5 +785,62 @@ mod tests {
             1,
             "the refused batch mutates nothing"
         );
+    }
+
+    /// A composite key decides uniqueness on every key column: rows that
+    /// share one key column are distinct, and only the full key repeats.
+    #[test]
+    fn a_unique_insert_keys_on_every_column_of_a_composite_key() {
+        use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("region", ColumnType::String).with_primary_key(),
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ])
+        .expect("valid schema");
+        let schema = zerompk::to_msgpack_vec(&schema).expect("encode schema");
+        let composite = |region: &str, id: i64| {
+            Value::Object(std::collections::HashMap::from([
+                ("region".to_string(), Value::String(region.into())),
+                ("id".to_string(), Value::Integer(id)),
+            ]))
+        };
+        let mut unique = |rows: Vec<Value>| {
+            let payload = nodedb_types::value_to_msgpack(&Value::Array(rows)).expect("encode rows");
+            core.execute_columnar_insert(
+                &task(),
+                ColumnarInsertParams {
+                    collection: COLLECTION,
+                    payload: &payload,
+                    format: "msgpack",
+                    intent: ColumnarInsertIntent::InsertUnique,
+                    on_conflict_updates: &[],
+                    surrogates: &[],
+                    schema_bytes: &schema,
+                    provenance: None,
+                    system_from: None,
+                    restored_versions: &[],
+                    rls_write_check: &RlsWriteCheck::already_decided_elsewhere(),
+                    returning: None,
+                    rls_filters: &[],
+                    spatial_undo: None,
+                },
+            )
+        };
+
+        let shared_region = unique(vec![composite("eu", 1), composite("eu", 2)]);
+        assert_eq!(
+            shared_region.status,
+            Status::Ok,
+            "{:?}",
+            shared_region.error_code
+        );
+        let repeated = unique(vec![composite("eu", 1)]);
+        assert!(matches!(
+            repeated.error_code.as_deref(),
+            Some(ErrorCode::RejectedConstraint { .. })
+        ));
+        assert_eq!(live_rows(&core), 2);
     }
 }

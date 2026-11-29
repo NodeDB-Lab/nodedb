@@ -3438,6 +3438,7 @@ mod tests {
             restart_identity: true,
             system_from: None,
             erase_history: false,
+            provenance: None,
         });
         // A columnar truncate resolves from the overlay marker its statement
         // staged.

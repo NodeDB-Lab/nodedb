@@ -130,6 +130,7 @@ pub(super) fn convert_truncate(
                 restart_identity,
                 system_from: None,
                 erase_history: false,
+                provenance: None,
             })
         }
         EngineType::Timeseries => PhysicalPlan::Timeseries(TimeseriesOp::Truncate {

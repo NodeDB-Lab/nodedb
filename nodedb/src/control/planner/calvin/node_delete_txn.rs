@@ -129,7 +129,9 @@ pub async fn txn_node_delete_tasks(
     if !coll.has_implicit_edges {
         return Ok(Vec::new());
     }
-    let declared_primary_key = coll.declared_primary_key;
+    // A graph node collection is a document collection, which declares at
+    // most one key column.
+    let declared_primary_key = coll.single_declared_key().map(str::to_string);
 
     // The rows as this transaction sees them, read before the delete stages.
     let (identities, scanned_edges) = match (target, prediction) {

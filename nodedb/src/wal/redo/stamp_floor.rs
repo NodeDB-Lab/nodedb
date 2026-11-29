@@ -533,6 +533,7 @@ mod tests {
             collection: "m".into(),
             system_from: Some(20),
             erase_history: false,
+            provenance: None,
         };
         let mut redo = record(vec![
             sub(

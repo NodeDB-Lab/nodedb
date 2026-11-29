@@ -19,7 +19,7 @@ use crate::control::security::catalog::StoredCollection;
 /// `body` as the clone target of `coll` stores it, for the row whose identity
 /// is `identity`.
 pub(crate) fn carry_identity(coll: &StoredCollection, body: Vec<u8>, identity: &str) -> Vec<u8> {
-    if coll.declared_primary_key.is_some()
+    if !coll.declared_primary_key.is_empty()
         || !coll.collection_type.is_schemaless()
         || msgpack_scan::map_header(&body, 0).is_none()
     {
