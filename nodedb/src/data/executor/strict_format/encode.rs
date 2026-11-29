@@ -2,6 +2,7 @@
 
 //! Strict document encoding: Value/bytes → Binary Tuple.
 
+use nodedb_types::columnar::ColumnDef;
 use nodedb_types::columnar::StrictSchema;
 use nodedb_types::value::Value;
 
@@ -56,9 +57,7 @@ pub fn value_to_binary_tuple(
         let typed = match field_val {
             None | Some(Value::Null) => {
                 if !col.nullable {
-                    return Err(crate::Error::BadRequest {
-                        detail: format!("column '{}' is NOT NULL but no value provided", col.name),
-                    });
+                    return Err(missing_required(collection, col));
                 }
                 Value::Null
             }
@@ -191,9 +190,7 @@ pub fn value_to_binary_tuple_bitemporal(
         let typed = match field_val {
             None | Some(Value::Null) => {
                 if !col.nullable {
-                    return Err(crate::Error::BadRequest {
-                        detail: format!("column '{}' is NOT NULL but no value provided", col.name),
-                    });
+                    return Err(missing_required(collection, col));
                 }
                 Value::Null
             }
@@ -206,4 +203,22 @@ pub fn value_to_binary_tuple_bitemporal(
     encoder
         .encode_bitemporal(system_from, valid_from_ms, valid_until_ms, &user_values)
         .map_err(|e| tuple_encode_error(e, map))
+}
+/// The refusal of a `NOT NULL` column that holds no value. The server computes
+/// a generated column, so its NULL is a constraint violation. For any other
+/// column the request left the value out.
+fn missing_required(collection: &str, col: &ColumnDef) -> crate::Error {
+    if col.generated_expr.is_some() {
+        return crate::Error::RejectedConstraint {
+            collection: collection.to_string(),
+            constraint: "not_null".to_string(),
+            detail: format!(
+                "null value in column '{}' violates not-null constraint",
+                col.name
+            ),
+        };
+    }
+    crate::Error::BadRequest {
+        detail: format!("column '{}' is NOT NULL but no value provided", col.name),
+    }
 }

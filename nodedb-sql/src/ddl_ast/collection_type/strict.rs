@@ -50,8 +50,11 @@ pub(crate) fn build_strict_schema(
         if let Some(clause) = super::generated::parse_generated_clause(type_str)? {
             col.generated_expr = Some(clause.expr_json);
             col.generated_deps = clause.deps;
-            // Generated columns are nullable (computed value may be null).
-            col.nullable = true;
+            // A generated column defaults to nullable (the computed value may be
+            // null). An explicit NOT NULL on the column still refuses one.
+            if !is_not_null {
+                col.nullable = true;
+            }
         }
 
         col_defs.push(col);
