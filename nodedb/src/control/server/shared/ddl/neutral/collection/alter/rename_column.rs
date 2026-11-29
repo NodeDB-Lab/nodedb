@@ -62,7 +62,13 @@ pub(super) async fn alter_collection_rename_column(
         })?;
     // Writes, point reads and the stored row keys bind the declared key name,
     // which a column rename does not carry along.
-    if col.primary_key {
+    // Renaming a key column back to the declared key name repairs a
+    // collection whose two names already differ.
+    let restores_declared_key = coll
+        .declared_primary_key
+        .as_deref()
+        .is_some_and(|key| key.eq_ignore_ascii_case(new_name));
+    if col.primary_key && !restores_declared_key {
         return Err(err(
             "0A000",
             format!("cannot rename primary key column '{old_name}' of '{name}'"),
