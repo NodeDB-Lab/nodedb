@@ -17,7 +17,9 @@ pub(crate) use super::sql_split::{split_value_tuples, split_values};
 /// and a fractional literal (an exact `Decimal`) keep the type the SQL
 /// `INSERT` path gives them. Text that spells no value of its type is
 /// refused with the planner's error. A cell the rule cannot read as a
-/// constant falls back to the forms below, and finally to its own text.
+/// constant falls back to the forms below. A cell none of them reads is
+/// refused with the planner's error, as the SQL `INSERT` path refuses it:
+/// storing its text would turn `now()` or a column reference into a string.
 #[cfg(test)]
 pub(crate) fn parse_sql_value(
     val: &str,
@@ -34,18 +36,20 @@ pub(crate) fn parse_sql_value_with_session(
     session: &nodedb_sql::SessionEvalContext,
 ) -> Result<nodedb_types::Value, nodedb_sql::SqlError> {
     let trimmed = val.trim();
-    match nodedb_sql::planner::dml_helpers::parse_values_cell_with_session(trimmed, crs, session) {
+    let unread = match nodedb_sql::planner::dml_helpers::parse_values_cell_with_session(
+        trimmed, crs, session,
+    ) {
         Ok((value, _)) => return Ok(sql_value_to_ndb_value(value)),
         Err(error) if is_data_error(&error) => return Err(error),
-        Err(_) => {}
-    }
+        Err(error) => error,
+    };
     if nodedb_types::starts_with_ascii_case_insensitive(trimmed, "ARRAY[") && trimmed.ends_with(']')
     {
         let inner = trimmed
             .get("ARRAY[".len()..trimmed.len().saturating_sub(1))
             .unwrap_or_default();
-        // An inner list the tokenizer refuses stays the cell's text, as any
-        // other cell this reader cannot read.
+        // An inner list the tokenizer refuses is refused below, as any other
+        // cell this reader cannot read.
         let items = if inner.trim().is_empty() {
             Some(Vec::new())
         } else {
@@ -89,11 +93,10 @@ pub(crate) fn parse_sql_value_with_session(
     // bare identifier like `current_timestamp` that SQL treats as a
     // zero-arg function. Route through the shared evaluator so the
     // UPSERT fast-path stays aligned with the SQL planner's VALUES path.
-    // Unknown names fall through to the cell's text.
     if let Some(v) = try_eval_scalar_function(trimmed, crs, session) {
         return Ok(v);
     }
-    Ok(nodedb_types::Value::String(trimmed.to_string()))
+    Err(unread)
 }
 
 /// Parse a single SQL argument as a constant value with no raw-identifier
@@ -482,10 +485,18 @@ mod tests {
             parse_sql_value("'nope'::uuid", &crs),
             Err(nodedb_sql::SqlError::InvalidTextRepresentation { .. })
         ));
-        assert_eq!(
-            parse_sql_value("some_identifier", &crs),
-            Ok(nodedb_types::Value::String("some_identifier".into()))
-        );
+        for cell in [
+            "some_identifier",
+            "now()",
+            "gen_random_uuid()",
+            "DEFAULT",
+            "1 + other_col",
+        ] {
+            assert!(
+                parse_sql_value(cell, &crs).is_err(),
+                "a cell no rule reads as a constant must be refused, not stored as text: {cell}"
+            );
+        }
     }
 
     #[test]
