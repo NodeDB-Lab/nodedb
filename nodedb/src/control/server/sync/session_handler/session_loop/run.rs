@@ -18,6 +18,7 @@ use crate::control::server::sync::wire::SyncFrame;
 use crate::control::state::SharedState;
 
 use super::channels::{Flow, SessionChannels};
+use super::frame_header::reject_undecodable_frame;
 use super::inbound::{InboundCtx, handle_frame, reset_session_bindings};
 use super::outbound::pump_deliveries;
 use super::outbound_queue::QueueWake;
@@ -152,7 +153,13 @@ async fn run_sync_session(
         if let Some(msg_result) = msg_result {
             match msg_result {
                 Ok(Message::Binary(data)) => {
-                    if let Some(frame) = SyncFrame::from_bytes(&data) {
+                    let decoded = SyncFrame::try_from_bytes(&data);
+                    if let Err(error) = &decoded
+                        && reject_undecodable_frame(&session_id, data.len(), error) == Flow::Break
+                    {
+                        break;
+                    }
+                    if let Ok(frame) = decoded {
                         let before = push_scope(&session);
                         if let Err(error) =
                             refresh_binding(&mut session, &shared, data.len() as u64)

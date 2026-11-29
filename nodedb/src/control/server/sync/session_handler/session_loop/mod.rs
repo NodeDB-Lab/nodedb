@@ -2,6 +2,7 @@
 
 mod admin_resync;
 mod channels;
+mod frame_header;
 mod inbound;
 mod outbound;
 mod outbound_queue;

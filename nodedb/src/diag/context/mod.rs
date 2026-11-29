@@ -36,6 +36,7 @@ mod redo_stream;
 mod retention;
 mod spill;
 mod storage_bytes;
+mod sync_frame;
 mod vector;
 mod vector_build;
 mod version_cleanup;
@@ -109,6 +110,7 @@ pub(in crate::diag) use spill::SpillCleanupFailed;
 pub(in crate::diag) use storage_bytes::{
     StorageBytesResidue, StorageBytesSampleFailed, StorageBytesUnderflow, StorageSharePeerSkipped,
 };
+pub(in crate::diag) use sync_frame::{SyncFrameBodyUndecodable, SyncFrameUndecodable};
 pub(in crate::diag) use vector::VectorIndexNotApplied;
 pub(in crate::diag) use vector_build::{
     VectorBuildNotInstalled, VectorBuilderUnavailable, VectorCodecNotBuilt,

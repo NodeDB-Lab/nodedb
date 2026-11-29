@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
 
+use super::super::inbound_body::decode_inbound;
 use super::super::session::SyncSession;
 use super::super::wire::{
     ColumnarDeleteMsg, ColumnarInsertMsg, FtsDeleteMsg, FtsIndexMsg, KvPushMsg, SpatialDeleteMsg,
@@ -39,7 +40,9 @@ pub(super) enum EngineOutcome {
 macro_rules! dispatch {
     ($ws:ident, $session:ident, $frame:ident, $shared:ident,
      $msg_ty:ty, $method:ident, $make_shared:expr, $noop:expr) => {{
-        if let Some(mut msg) = $frame.decode_body::<$msg_ty>() {
+        // An undecodable body is logged and recorded here, then closes the
+        // session without a verdict: Origin cannot name what it refused.
+        if let Some(mut msg) = decode_inbound::<$msg_ty>(&$session.session_id, $frame) {
             $session.normalize_collection(&mut msg.collection);
             let ack = if let Some(shared) = $shared.as_ref() {
                 $session.$method(&msg, &$make_shared(shared)).await

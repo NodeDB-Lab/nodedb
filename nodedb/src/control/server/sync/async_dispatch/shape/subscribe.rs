@@ -9,6 +9,7 @@ use nodedb_types::sync::wire::ShapeSnapshotRefusal;
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::ClientRequestScope;
+use crate::control::server::sync::inbound_body::decode_inbound;
 use crate::control::server::sync::session::SyncSession;
 use crate::control::state::SharedState;
 use crate::event::crdt_sync::SubscribedShape;
@@ -59,7 +60,8 @@ pub(in crate::control::server::sync) async fn handle_shape_subscribe_async(
     session: &SyncSession,
     frame: &SyncFrame,
 ) -> Option<SyncFrame> {
-    let mut msg: super::super::super::shape::handler::ShapeSubscribeMsg = frame.decode_body()?;
+    let mut msg: super::super::super::shape::handler::ShapeSubscribeMsg =
+        decode_inbound(&session.session_id, frame)?;
     if let Err(error) = normalize_shape_collection(session.database_id(), &mut msg.shape) {
         warn!(
             session = %session.session_id,
@@ -251,7 +253,7 @@ pub(in crate::control::server::sync) async fn handle_resync_request_async(
 ) -> Option<SyncFrame> {
     use nodedb_types::sync::wire::ResyncRequestMsg;
 
-    let msg: ResyncRequestMsg = frame.decode_body()?;
+    let msg: ResyncRequestMsg = decode_inbound(&session.session_id, frame)?;
 
     if msg.shape_id.is_empty() {
         warn!(

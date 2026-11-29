@@ -73,6 +73,7 @@ pub mod columnar;
 pub mod database_resync;
 pub mod delta;
 pub mod frame;
+pub mod frame_error;
 pub mod fts;
 pub mod kv;
 pub mod presence;
@@ -105,6 +106,7 @@ pub use delta::{
     CollectionPurgedMsg, DeltaAckMsg, DeltaPushMsg, DeltaRejectMsg, RowOp, RowPushMsg,
 };
 pub use frame::{SyncFrame, SyncMessageType};
+pub use frame_error::FrameDecodeError;
 pub use fts::{FtsDeleteAckMsg, FtsDeleteMsg, FtsIndexAckMsg, FtsIndexMsg};
 pub use kv::{KvPushAckMsg, KvPushMsg, KvPushOp, RowPushRefusal, RowPushRejectMsg};
 pub use presence::{PeerPresence, PresenceBroadcastMsg, PresenceLeaveMsg, PresenceUpdateMsg};

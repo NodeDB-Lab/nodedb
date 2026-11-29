@@ -118,6 +118,36 @@ mod tests {
         assert_eq!(decoded_msg.descriptor.declared_primary_key, vec!["id"]);
     }
 
+    /// The announce a Lite client sends for a fresh CRDT document collection
+    /// decodes through the frame path Origin's session dispatch reads.
+    #[test]
+    fn lite_document_announce_decodes_through_the_frame() {
+        let msg = CollectionSchemaSyncMsg {
+            descriptor: CollectionDescriptor {
+                tenant_id: 1,
+                database_id: DatabaseId::DEFAULT,
+                name: "interop_test".into(),
+                collection_type: CollectionType::document(),
+                bitemporal: false,
+                crdt: true,
+                fields: Vec::new(),
+                primary: PrimaryEngine::Document,
+                vector_primary: None,
+                partition_strategy: PartitionStrategy::default(),
+                declared_primary_key: Vec::new(),
+                descriptor_version: 1,
+            },
+            creation_hlc: Hlc::ZERO,
+        };
+        let bytes = SyncFrame::try_encode(SyncMessageType::CollectionSchema, &msg)
+            .expect("encode")
+            .to_bytes();
+        let frame = SyncFrame::from_bytes(&bytes).expect("frame");
+        let decoded = zerompk::from_msgpack::<CollectionSchemaSyncMsg>(&frame.body)
+            .unwrap_or_else(|e| panic!("announce body does not decode: {e}"));
+        assert_eq!(decoded, msg);
+    }
+
     /// A composite key crosses the wire as every key column, in order.
     #[test]
     fn composite_declared_key_roundtrips_in_order() {

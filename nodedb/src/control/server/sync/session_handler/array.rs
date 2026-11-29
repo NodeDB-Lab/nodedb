@@ -17,6 +17,7 @@ use nodedb_types::sync::wire::array::{
     ArraySnapshotChunkMsg, ArraySnapshotMsg,
 };
 
+use super::super::inbound_body::decode_inbound;
 use super::super::session::SyncSession;
 use super::super::wire::{SyncFrame, SyncMessageType};
 use crate::control::array_sync::InboundOutcome;
@@ -217,7 +218,7 @@ pub(super) async fn dispatch_array_frame(
 ) -> Option<SyncFrame> {
     let session_id = session.session_id.as_str();
     match frame.msg_type {
-        SyncMessageType::ArrayDelta => match frame.decode_body::<ArrayDeltaMsg>() {
+        SyncMessageType::ArrayDelta => match decode_inbound::<ArrayDeltaMsg>(session_id, frame) {
             Some(msg) => {
                 if let Some(detail) = array_entry_refusal(session, &msg.array) {
                     return refused_name_reject(&msg.array, detail);
@@ -229,53 +230,61 @@ pub(super) async fn dispatch_array_frame(
             }
             None => undecodable_frame_reject(frame.msg_type),
         },
-        SyncMessageType::ArrayDeltaBatch => match frame.decode_body::<ArrayDeltaBatchMsg>() {
-            Some(msg) => {
-                if let Some(detail) = array_entry_refusal(session, &msg.array) {
-                    return refused_name_reject(&msg.array, detail);
+        SyncMessageType::ArrayDeltaBatch => {
+            match decode_inbound::<ArrayDeltaBatchMsg>(session_id, frame) {
+                Some(msg) => {
+                    if let Some(detail) = array_entry_refusal(session, &msg.array) {
+                        return refused_name_reject(&msg.array, detail);
+                    }
+                    let results = inbound.handle_delta_batch(&msg).await;
+                    SyncFrame::try_encode(SyncMessageType::ArrayOpResults, &results)
                 }
-                let results = inbound.handle_delta_batch(&msg).await;
-                SyncFrame::try_encode(SyncMessageType::ArrayOpResults, &results)
+                None => undecodable_frame_reject(frame.msg_type),
             }
-            None => undecodable_frame_reject(frame.msg_type),
-        },
-        SyncMessageType::ArraySnapshot => match frame.decode_body::<ArraySnapshotMsg>() {
-            Some(msg) => {
-                if let Some(detail) = array_entry_refusal(session, &msg.array) {
-                    return refused_name_reject(&msg.array, detail);
+        }
+        SyncMessageType::ArraySnapshot => {
+            match decode_inbound::<ArraySnapshotMsg>(session_id, frame) {
+                Some(msg) => {
+                    if let Some(detail) = array_entry_refusal(session, &msg.array) {
+                        return refused_name_reject(&msg.array, detail);
+                    }
+                    match inbound.handle_snapshot_header(&msg) {
+                        Ok(_) => None,
+                        Err(reject) => reject_frame(&reject),
+                    }
                 }
-                match inbound.handle_snapshot_header(&msg) {
-                    Ok(_) => None,
-                    Err(reject) => reject_frame(&reject),
-                }
+                None => undecodable_frame_reject(frame.msg_type),
             }
-            None => undecodable_frame_reject(frame.msg_type),
-        },
-        SyncMessageType::ArraySnapshotChunk => match frame.decode_body::<ArraySnapshotChunkMsg>() {
-            Some(msg) => {
-                if let Some(detail) = array_entry_refusal(session, &msg.array) {
-                    return refused_name_reject(&msg.array, detail);
+        }
+        SyncMessageType::ArraySnapshotChunk => {
+            match decode_inbound::<ArraySnapshotChunkMsg>(session_id, frame) {
+                Some(msg) => {
+                    if let Some(detail) = array_entry_refusal(session, &msg.array) {
+                        return refused_name_reject(&msg.array, detail);
+                    }
+                    match inbound.handle_snapshot_chunk(&msg).await {
+                        Ok(outcome) => snapshot_outcome_frame(outcome),
+                        Err(reject) => reject_frame(&reject),
+                    }
                 }
-                match inbound.handle_snapshot_chunk(&msg).await {
-                    Ok(outcome) => snapshot_outcome_frame(outcome),
-                    Err(reject) => reject_frame(&reject),
-                }
+                None => undecodable_frame_reject(frame.msg_type),
             }
-            None => undecodable_frame_reject(frame.msg_type),
-        },
-        SyncMessageType::ArraySchema => match frame.decode_body::<ArraySchemaSyncMsg>() {
-            Some(msg) => {
-                if let Some(detail) = array_entry_refusal(session, &msg.array) {
-                    return refused_name_reject(&msg.array, detail);
+        }
+        SyncMessageType::ArraySchema => {
+            match decode_inbound::<ArraySchemaSyncMsg>(session_id, frame) {
+                Some(msg) => {
+                    if let Some(detail) = array_entry_refusal(session, &msg.array) {
+                        return refused_name_reject(&msg.array, detail);
+                    }
+                    match inbound.handle_schema(&msg).await {
+                        Ok(_) => None,
+                        Err(reject) => reject_frame(&reject),
+                    }
                 }
-                match inbound.handle_schema(&msg).await {
-                    Ok(_) => None,
-                    Err(reject) => reject_frame(&reject),
-                }
+                None => undecodable_frame_reject(frame.msg_type),
             }
-            None => undecodable_frame_reject(frame.msg_type),
-        },
-        SyncMessageType::ArrayAck => match frame.decode_body::<ArrayAckMsg>() {
+        }
+        SyncMessageType::ArrayAck => match decode_inbound::<ArrayAckMsg>(session_id, frame) {
             Some(msg) => {
                 if let Some(detail) = array_entry_refusal(session, &msg.array) {
                     return refused_name_advisory(ArrayAdvisoryKind::Ack, &msg.array, detail);
@@ -288,7 +297,7 @@ pub(super) async fn dispatch_array_frame(
             None => undecodable_advisory_refusal(ArrayAdvisoryKind::Ack),
         },
         SyncMessageType::ArrayCatchupRequest => {
-            match frame.decode_body::<ArrayCatchupRequestMsg>() {
+            match decode_inbound::<ArrayCatchupRequestMsg>(session_id, frame) {
                 Some(msg) => {
                     if let Some(detail) = array_entry_refusal(session, &msg.array) {
                         return refused_name_advisory(
@@ -313,7 +322,7 @@ pub(super) async fn dispatch_array_frame(
             None
         }
         SyncMessageType::ArrayReject => {
-            if let Some(msg) = frame.decode_body::<ArrayRejectMsg>() {
+            if let Some(msg) = decode_inbound::<ArrayRejectMsg>(session_id, frame) {
                 warn!(
                     session = %session_id,
                     array = %msg.array,

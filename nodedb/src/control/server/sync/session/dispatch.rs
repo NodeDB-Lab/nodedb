@@ -12,6 +12,7 @@ use crate::control::security::rls::RlsPolicyStore;
 use crate::control::state::SharedState;
 
 use super::super::dlq::SyncDlq;
+use super::super::inbound_body::decode_inbound;
 use super::super::wire::*;
 use super::state::SyncSession;
 
@@ -51,21 +52,25 @@ impl SyncSession {
         shared: Option<&Arc<SharedState>>,
     ) -> Option<SyncFrame> {
         match frame.msg_type {
-            SyncMessageType::Handshake => match frame.decode_body::<HandshakeMsg>() {
-                Some(msg) => {
-                    self.handle_handshake(&msg, self.server_clock.clone(), shared)
-                        .await
+            SyncMessageType::Handshake => {
+                match decode_inbound::<HandshakeMsg>(&self.session_id, frame) {
+                    Some(msg) => {
+                        self.handle_handshake(&msg, self.server_clock.clone(), shared)
+                            .await
+                    }
+                    None => {
+                        // A malformed handshake is an authentication-boundary
+                        // failure. It must revoke any prior identity before the
+                        // terminal failure ack is returned to the listener.
+                        self.clear_handshake_binding();
+                        self.malformed_handshake_reject_frame()
+                    }
                 }
-                None => {
-                    // A malformed handshake is an authentication-boundary
-                    // failure. It must revoke any prior identity before the
-                    // terminal failure ack is returned to the listener.
-                    self.clear_handshake_binding();
-                    self.malformed_handshake_reject_frame()
-                }
-            },
+            }
             SyncMessageType::DeltaPush => {
-                let mut msg: DeltaPushMsg = frame.decode_body()?;
+                // An undecodable push names no mutation id, so no DeltaReject
+                // can answer it. The session loop closes the session first.
+                let mut msg: DeltaPushMsg = decode_inbound(&self.session_id, frame)?;
                 if let Some(refusal) = self.refuse_delta_collection(&mut msg) {
                     return Some(refusal);
                 }
@@ -96,7 +101,7 @@ impl SyncSession {
                 }
             }
             SyncMessageType::VectorClockSync => {
-                let msg: VectorClockSyncMsg = frame.decode_body()?;
+                let msg: VectorClockSyncMsg = decode_inbound(&self.session_id, frame)?;
                 self.handle_vector_clock_sync(&msg)
             }
             // Shape subscriptions are authorized and dispatched exclusively by
@@ -104,7 +109,8 @@ impl SyncSession {
             // synchronous fallback intentionally has no authority.
             SyncMessageType::ShapeSubscribe => None,
             SyncMessageType::ShapeUnsubscribe => {
-                let msg: super::super::shape::handler::ShapeUnsubscribeMsg = frame.decode_body()?;
+                let msg: super::super::shape::handler::ShapeUnsubscribeMsg =
+                    decode_inbound(&self.session_id, frame)?;
                 if let Some(s) = shared {
                     super::super::shape::handler::handle_unsubscribe(
                         &self.session_id,
@@ -132,7 +138,7 @@ impl SyncSession {
                 // listener interception is broken — emit a rejection
                 // ACK and a loud error log instead of silently dropping
                 // data.
-                let msg: TimeseriesPushMsg = frame.decode_body()?;
+                let msg: TimeseriesPushMsg = decode_inbound(&self.session_id, frame)?;
                 error!(
                     session = %self.session_id,
                     collection = %msg.collection,
@@ -192,7 +198,7 @@ impl SyncSession {
             // client — ignore silently.
             SyncMessageType::KvPush | SyncMessageType::KvPushAck => None,
             SyncMessageType::RowPushReject => {
-                let msg: RowPushRejectMsg = frame.decode_body()?;
+                let msg: RowPushRejectMsg = decode_inbound(&self.session_id, frame)?;
                 self.handle_row_push_reject(&msg, shared);
                 None
             }
@@ -201,7 +207,7 @@ impl SyncSession {
                 // intercepts ResyncRequest before process_frame and dispatches
                 // handle_resync_request_async. This arm is reached only when
                 // shared is None (permissive/test path) — log and drop.
-                if let Some(msg) = frame.decode_body::<ResyncRequestMsg>() {
+                if let Some(msg) = decode_inbound::<ResyncRequestMsg>(&self.session_id, frame) {
                     warn!(
                         session = %self.session_id,
                         reason = ?msg.reason,
@@ -214,11 +220,13 @@ impl SyncSession {
                 None
             }
             SyncMessageType::TokenRefresh => {
-                let msg: TokenRefreshMsg = frame.decode_body()?;
-                self.handle_token_refresh(&msg, shared).await
+                match decode_inbound::<TokenRefreshMsg>(&self.session_id, frame) {
+                    Some(msg) => self.handle_token_refresh(&msg, shared).await,
+                    None => super::token::refusal_ack("TokenRefresh body did not decode"),
+                }
             }
             SyncMessageType::Throttle => {
-                if let Some(msg) = frame.decode_body::<ThrottleMsg>() {
+                if let Some(msg) = decode_inbound::<ThrottleMsg>(&self.session_id, frame) {
                     info!(
                         session = %self.session_id,
                         throttle = msg.throttle,
@@ -230,7 +238,7 @@ impl SyncSession {
                 None
             }
             SyncMessageType::PingPong => {
-                let msg: PingPongMsg = frame.decode_body()?;
+                let msg: PingPongMsg = decode_inbound(&self.session_id, frame)?;
                 if msg.is_pong {
                     None
                 } else {
@@ -251,8 +259,10 @@ impl SyncSession {
                 // A peer announces a collection descriptor. The handler
                 // materializes it create-only and answers with the held
                 // collection's incarnation, or with a typed refusal.
-                let msg: CollectionSchemaSyncMsg = frame.decode_body()?;
-                self.handle_collection_schema(&msg, shared).await
+                match decode_inbound::<CollectionSchemaSyncMsg>(&self.session_id, frame) {
+                    Some(msg) => self.handle_collection_schema(&msg, shared).await,
+                    None => super::collection_schema::undecodable_announce_reject(),
+                }
             }
             _ => {
                 warn!(
@@ -276,6 +286,74 @@ mod tests {
 
     fn make_session() -> SyncSession {
         SyncSession::new("test-session-1".into())
+    }
+
+    /// A frame whose body is a MessagePack string, which decodes as no
+    /// message struct.
+    fn garbage_frame(msg_type: SyncMessageType) -> SyncFrame {
+        SyncFrame::try_encode(msg_type, &"not a message".to_string()).expect("encode")
+    }
+
+    #[tokio::test]
+    async fn undecodable_collection_schema_answers_a_failed_reject() {
+        let mut session = make_session();
+        let response = session
+            .process_frame(
+                &garbage_frame(SyncMessageType::CollectionSchema),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("an undecodable announce is answered");
+
+        assert_eq!(response.msg_type, SyncMessageType::CollectionSchemaReject);
+        let reject: CollectionSchemaRejectMsg = response
+            .try_decode_body()
+            .expect("decode CollectionSchemaRejectMsg");
+        assert_eq!(reject.name, "");
+        assert_eq!(reject.refusal, CollectionSchemaRefusal::Failed);
+        assert!(!reject.refusal.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn undecodable_token_refresh_answers_a_failed_ack() {
+        let mut session = make_session();
+        let response = session
+            .process_frame(
+                &garbage_frame(SyncMessageType::TokenRefresh),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("an undecodable token refresh is answered");
+
+        assert_eq!(response.msg_type, SyncMessageType::TokenRefreshAck);
+        let ack: TokenRefreshAckMsg = response
+            .try_decode_body()
+            .expect("decode TokenRefreshAckMsg");
+        assert!(!ack.success);
+    }
+
+    #[tokio::test]
+    async fn undecodable_delta_push_draws_no_ack_and_counts_no_mutation() {
+        let mut session = make_session();
+        session.authenticated = true;
+        let response = session
+            .process_frame(
+                &garbage_frame(SyncMessageType::DeltaPush),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        assert!(response.is_none());
+        assert_eq!(session.mutations_processed, 0);
     }
 
     #[tokio::test]

@@ -230,6 +230,7 @@ mod storage_quota_admission;
 mod surrogate_pk;
 mod surrogate_round_trip;
 mod surrogate_wal_recovery;
+mod sync_announce_create;
 mod sync_compat;
 mod sync_handshake_jwt_auth;
 mod sync_purge_catch_up;

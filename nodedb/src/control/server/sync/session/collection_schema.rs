@@ -66,6 +66,19 @@ impl AnnounceRefused {
     }
 }
 
+/// The refusal for a `CollectionSchema` frame whose body does not decode.
+///
+/// The announced name is unknown, so the reject carries an empty name. A
+/// re-send of the same bytes fails the same way, so the refusal is `Failed`.
+pub(super) fn undecodable_announce_reject() -> Option<SyncFrame> {
+    let reject = CollectionSchemaRejectMsg {
+        name: String::new(),
+        refusal: CollectionSchemaRefusal::Failed,
+        detail: "CollectionSchema body did not decode".into(),
+    };
+    SyncFrame::try_encode(SyncMessageType::CollectionSchemaReject, &reject)
+}
+
 impl SyncSession {
     /// Materialize a peer-announced collection descriptor into the local
     /// catalog, then answer with the collection Origin holds.

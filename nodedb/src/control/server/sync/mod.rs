@@ -9,6 +9,7 @@ pub mod definition_fanout;
 pub mod dlq;
 pub mod fts_handler;
 mod fts_session;
+pub(crate) mod inbound_body;
 pub mod kv_handler;
 pub(crate) mod kv_session;
 pub mod listener;

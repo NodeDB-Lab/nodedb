@@ -38,6 +38,7 @@ mod retention;
 mod shared;
 mod spill;
 mod storage_bytes;
+mod sync_frame;
 mod vector;
 mod vector_build;
 mod version_cleanup;
@@ -113,6 +114,7 @@ pub use storage_bytes::{
     storage_bytes_residue, storage_bytes_sample_failed, storage_bytes_underflow,
     storage_share_peer_skipped,
 };
+pub use sync_frame::{sync_frame_body_undecodable, sync_frame_undecodable};
 pub use vector::vector_index_not_applied;
 pub use vector_build::{
     VectorBuildTarget, vector_build_failed, vector_builder_disconnected,
