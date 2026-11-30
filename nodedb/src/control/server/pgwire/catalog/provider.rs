@@ -42,6 +42,20 @@ pub async fn catalog_rows(
         Some("pg_index") => tables::pg_index(state, identity, database_id),
         Some("pg_range") => tables::pg_range(),
         Some("pg_authid") => tables::pg_authid(state, identity),
+        Some("pg_proc") => tables::pg_proc(state, identity, database_id),
+        Some("pg_constraint") => tables::pg_constraint(state, identity, database_id),
+        Some("information_schema.schemata") => {
+            tables::information_schema::schemata(state, database_id)
+        }
+        Some("information_schema.tables") => {
+            tables::information_schema::tables(state, identity, database_id)
+        }
+        Some("information_schema.columns") => {
+            tables::information_schema::columns(state, identity, database_id)
+        }
+        Some("information_schema.table_constraints") => {
+            tables::information_schema::table_constraints(state, identity, database_id)
+        }
         Some("_system.audit_log") => audit_log::audit_log(state, identity),
         Some("_system.dropped_collections") => {
             dropped_collections::dropped_collections(state, identity, database_id).await

@@ -240,6 +240,7 @@ mod permission_tree_database_scope;
 mod permission_tree_fence;
 mod permission_tree_restart;
 mod permission_tree_support;
+mod pg_catalog_info_schema;
 mod pg_catalog_oid_stability;
 mod pg_catalog_reflection;
 mod pg_catalog_regclass;
