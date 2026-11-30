@@ -11,7 +11,7 @@ use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::metering::{PlanMeteringInfo, meter_dispatch};
 use crate::control::server::shared::session::StatementDeadline;
-use crate::control::server::shared::write_admission::check_mirror_writable;
+use crate::control::server::shared::write_admission::{check_mirror_writable, check_wal_writable};
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -166,6 +166,9 @@ pub(crate) async fn apply_delta_and_finalize(
             e.to_string(),
             compensation_hint_for_dispatch_error(&e),
         );
+    }
+    if let Err(e) = check_wal_writable(shared) {
+        return DeltaDispatchOutcome::refused(frame_for_dispatch(delta_msg, &ack_frame, Err(e)));
     }
 
     let audit = ArcAuditEmitter(std::sync::Arc::clone(&shared.audit));
@@ -665,5 +668,32 @@ mod tests {
         let reason = reject_reason(&outcome);
         assert!(reason.contains("read-only mirror"), "{reason}");
         assert!(reason.contains("mirror_db"), "{reason}");
+    }
+
+    /// A read-only WAL answers with a retryable `Gap` ack rather than a
+    /// terminal `DeltaReject`, so sync clients retain their sequence.
+    #[tokio::test]
+    async fn a_delta_on_a_read_only_wal_returns_a_retryable_gap_ack() {
+        let (state, _dir) = state_with_risk(RiskConfig::default());
+        grant_write(&state);
+        state.wal.trip_read_only_for_testing("device full");
+        let identity = pusher();
+
+        let outcome = apply_delta_and_finalize(&state, &delta(), ack(), session(&identity)).await;
+
+        let frame = outcome
+            .frame
+            .as_ref()
+            .expect("read-only WAL answers with a DeltaAck frame");
+        assert_eq!(frame.msg_type, SyncMessageType::DeltaAck);
+        let decoded = frame
+            .decode_body::<nodedb_types::sync::wire::DeltaAckMsg>()
+            .expect("decode DeltaAckMsg");
+        assert_eq!(
+            decoded.status,
+            nodedb_types::sync::wire::AckStatus::Gap {
+                expected: delta().seq
+            }
+        );
     }
 }

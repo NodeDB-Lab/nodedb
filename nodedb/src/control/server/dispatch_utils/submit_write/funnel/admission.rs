@@ -8,7 +8,7 @@ use crate::bridge::envelope::PhysicalPlan;
 use crate::control::server::shared::write_admission::gate::admit_routed;
 use crate::control::server::shared::write_admission::{
     AdmissionTicket, WriteAdmission, WriteAdmissionGuard, WriteTarget, check_mirror_writable,
-    check_storage_quota, plan_adds_storage, plan_is_write,
+    check_storage_quota, check_wal_writable, plan_adds_storage, plan_is_write,
 };
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, VShardId};
@@ -71,6 +71,9 @@ pub(super) async fn admit_write(
         check_mirror_writable(shared, target.database_id, target.event_source, || {
             Ok(plan_is_write(target.plan))
         })?;
+        if plan_is_write(target.plan) {
+            check_wal_writable(shared)?;
+        }
         check_storage_quota(
             shared,
             target.database_id,

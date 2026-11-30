@@ -109,6 +109,8 @@ pub async fn crdt_apply(
         || Ok(true),
     )
     .map_err(ApiError::from)?;
+    crate::control::server::shared::write_admission::check_wal_writable(&state.shared)
+        .map_err(ApiError::from)?;
 
     // Decode and bound the external delta before allocating identity state.
     let delta = decode_bounded_delta(&body.delta)?;

@@ -50,6 +50,11 @@ pub async fn metrics(
     output.push_str("# TYPE nodedb_wal_next_lsn gauge\n");
     output.push_str(&format!("nodedb_wal_next_lsn {wal_lsn}\n\n"));
 
+    let wal_read_only = u8::from(state.shared.wal.is_read_only());
+    output.push_str("# HELP nodedb_wal_read_only Whether the WAL is latched read-only until restart (1 = read-only, 0 = writable).\n");
+    output.push_str("# TYPE nodedb_wal_read_only gauge\n");
+    output.push_str(&format!("nodedb_wal_read_only {wal_read_only}\n\n"));
+
     // Outcome floor: every engine watermark and WAL truncation stays at or
     // below it.
     let outcome_floor = &state.shared.outcome_floor;

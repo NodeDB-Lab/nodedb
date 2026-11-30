@@ -80,6 +80,7 @@ pub(crate) async fn flush_authenticated_ilp_batch(
         crate::event::EventSource::User,
         || Ok(true),
     )?;
+    crate::control::server::shared::write_admission::check_wal_writable(state)?;
 
     let audit = ArcAuditEmitter(Arc::clone(&state.audit));
     let groups = preflight_ilp_batch(

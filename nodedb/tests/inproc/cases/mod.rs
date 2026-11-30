@@ -261,6 +261,7 @@ mod vector_index_post_apply_dispatch;
 mod vector_index_prefilter;
 mod vector_metadata_replication_apply;
 mod wal_catchup;
+mod wal_out_of_space_read_only;
 mod warm_storage_object_store;
 mod wire_server_version;
 mod write_admission_fence;

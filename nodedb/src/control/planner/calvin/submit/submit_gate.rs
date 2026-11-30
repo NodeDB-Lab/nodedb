@@ -12,7 +12,7 @@
 use nodedb_cluster::calvin::types::TxClass;
 
 use crate::control::server::shared::write_admission::{
-    check_mirror_writable, check_storage_quota, plan_adds_storage,
+    check_mirror_writable, check_storage_quota, check_wal_writable, plan_adds_storage,
 };
 use crate::control::state::SharedState;
 use crate::event::EventSource;
@@ -24,6 +24,7 @@ pub(super) fn admit_submit(state: &SharedState, tx_class: &TxClass) -> crate::Re
     // Code `0` is the client default.
     let source = EventSource::from_wal_code(tx_class.event_source).unwrap_or(EventSource::User);
     check_mirror_writable(state, tx_class.database_id, source, || Ok(true))?;
+    check_wal_writable(state)?;
     if tx_class.is_multi_part() {
         return Ok(());
     }
@@ -133,6 +134,20 @@ mod tests {
         assert!(matches!(
             result,
             Err(crate::Error::StorageQuotaExceeded { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn both_calvin_submits_refuse_a_read_only_wal() {
+        let (state, _directory) = state();
+        state.wal.trip_read_only_for_testing("device full");
+        assert!(matches!(
+            submit_calvin_routed(&state, tx_class()).await,
+            Err(crate::Error::WalReadOnly { .. })
+        ));
+        assert!(matches!(
+            submit_calvin_routed_assign(&state, tx_class()).await,
+            Err(crate::Error::WalReadOnly { .. })
         ));
     }
 }

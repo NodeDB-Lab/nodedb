@@ -10,7 +10,9 @@ use crate::control::server::shared::response_payload::payload_or_typed_error;
 use crate::control::server::shared::session::{
     StatementDeadline, connection_stream, statement_deadline,
 };
-use crate::control::server::shared::write_admission::{check_mirror_writable, plan_is_write};
+use crate::control::server::shared::write_admission::{
+    check_mirror_writable, check_wal_writable, plan_is_write,
+};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, ReadConsistency, TenantId, TraceId, VShardId};
 
@@ -128,6 +130,7 @@ pub(crate) async fn dispatch_authorized(
             crate::event::EventSource::User,
             || Ok(true),
         )?;
+        check_wal_writable(state)?;
         task.plan
     } else {
         use crate::control::server::dispatch_utils::{OwnedRead, OwnedReadScope, route_owned_read};
