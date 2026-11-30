@@ -33,7 +33,9 @@ pub use join_key::{
 pub use kv_body::{
     KvBodyError, KvBodyShape, kv_body_shape, kv_body_to_row, kv_row_to_body_fields, row_to_kv_body,
 };
-pub use kv_row::kv_row_msgpack;
+pub use kv_row::{
+    KvRowShape, kv_row_msgpack, kv_row_msgpack_with_shape, kv_row_shape_from_schema, reshape_kv_row,
+};
 pub use reader::{
     array_header, map_header, read_bin_advance, read_bool, read_f64, read_i64, read_integer,
     read_null, read_str, read_str_advance, read_u32_advance, read_value, skip_value,

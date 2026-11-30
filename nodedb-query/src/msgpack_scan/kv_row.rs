@@ -16,6 +16,35 @@
 use crate::msgpack_scan::kv_body::{ClassifiedBody, classify_body};
 use crate::msgpack_scan::{KvBodyError, inject_str_field, write_map_header, write_str};
 
+/// Declared primary-key and single-value column names for shaping a KV row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KvRowShape<'a> {
+    /// Declared primary-key column name when it differs from `"key"`.
+    pub declared_pk: Option<&'a str>,
+    /// Single non-PK column name when a raw body maps to a declared column
+    /// other than `"value"` or `"key"`.
+    pub single_value_col: Option<&'a str>,
+}
+
+/// Derive a [`KvRowShape`] from a KV collection's declared [`StrictSchema`].
+pub fn kv_row_shape_from_schema(schema: &nodedb_types::columnar::StrictSchema) -> KvRowShape<'_> {
+    let declared_pk = schema
+        .columns
+        .iter()
+        .find(|c| c.primary_key)
+        .map(|c| c.name.as_str())
+        .filter(|name| *name != "key");
+    let mut non_pk = schema.columns.iter().filter(|c| !c.primary_key);
+    let single_value_col = match (non_pk.next(), non_pk.next()) {
+        (Some(col), None) if col.name != "value" && col.name != "key" => Some(col.name.as_str()),
+        _ => None,
+    };
+    KvRowShape {
+        declared_pk,
+        single_value_col,
+    }
+}
+
 /// Shape a KV entry into the canonical `{key, value…}` msgpack row.
 ///
 /// Three storage shapes coexist by design:
@@ -50,24 +79,139 @@ use crate::msgpack_scan::{KvBodyError, inject_str_field, write_map_header, write
 ///
 /// [`KvBodyError::Encode`] when a native row does not encode back.
 pub fn kv_row_msgpack(key: &str, value: &[u8]) -> Result<Vec<u8>, KvBodyError> {
+    kv_row_msgpack_with_shape(key, value, KvRowShape::default())
+}
+
+/// Shape a KV entry into a msgpack row using `shape` to expose a declared
+/// primary-key alias and single-value column name alongside `"key"`.
+///
+/// Preserves `"key"` on every row so RESP `KEYS`/`SCAN` and existing callers
+/// remain unchanged, and preserves any explicit field already stored in a
+/// map or native body.
+///
+/// # Errors
+///
+/// [`KvBodyError::Encode`] when a native row does not encode back.
+pub fn kv_row_msgpack_with_shape(
+    key: &str,
+    value: &[u8],
+    shape: KvRowShape<'_>,
+) -> Result<Vec<u8>, KvBodyError> {
+    let declared_pk = shape.declared_pk.filter(|pk| *pk != "key");
     match classify_body(value) {
-        ClassifiedBody::Map => Ok(inject_str_field(value, "key", key)),
+        ClassifiedBody::Map => {
+            let need_key = crate::msgpack_scan::extract_field(value, 0, "key").is_none();
+            let need_pk =
+                declared_pk.filter(|pk| crate::msgpack_scan::extract_field(value, 0, pk).is_none());
+            match (need_key, need_pk) {
+                (false, None) => Ok(value.to_vec()),
+                (true, None) => Ok(inject_str_field(value, "key", key)),
+                (false, Some(pk)) => Ok(inject_str_field(value, pk, key)),
+                (true, Some(pk)) => {
+                    if let Some((count, body_start)) = crate::msgpack_scan::map_header(value, 0) {
+                        let mut buf =
+                            Vec::with_capacity(value.len() + pk.len() + key.len() * 2 + 24);
+                        write_map_header(&mut buf, count + 2);
+                        crate::msgpack_scan::write_kv_str(&mut buf, pk, key);
+                        crate::msgpack_scan::write_kv_str(&mut buf, "key", key);
+                        buf.extend_from_slice(&value[body_start..]);
+                        Ok(buf)
+                    } else {
+                        let row = inject_str_field(value, "key", key);
+                        Ok(inject_str_field(&row, pk, key))
+                    }
+                }
+            }
+        }
         ClassifiedBody::Native(mut fields) => {
             fields
                 .entry("key".to_owned())
                 .or_insert_with(|| nodedb_types::Value::String(key.to_owned()));
+            if let Some(pk) = declared_pk {
+                fields
+                    .entry(pk.to_owned())
+                    .or_insert_with(|| nodedb_types::Value::String(key.to_owned()));
+            }
             zerompk::to_msgpack_vec(&nodedb_types::Value::Object(fields))
                 .map_err(KvBodyError::Encode)
         }
         ClassifiedBody::Raw => {
-            let mut buf = Vec::with_capacity(value.len() + key.len() + 16);
-            write_map_header(&mut buf, 2);
+            let value_field = shape.single_value_col.unwrap_or("value");
+            let emit_pk = declared_pk.filter(|pk| *pk != value_field);
+            let extra = usize::from(emit_pk.is_some());
+            let mut buf = Vec::with_capacity(value.len() + key.len() * (1 + extra) + 32);
+            write_map_header(&mut buf, 2 + extra);
             write_str(&mut buf, "key");
             write_str(&mut buf, key);
-            write_str(&mut buf, "value");
+            if let Some(pk) = emit_pk {
+                write_str(&mut buf, pk);
+                write_str(&mut buf, key);
+            }
+            write_str(&mut buf, value_field);
             write_str(&mut buf, &String::from_utf8_lossy(value));
             Ok(buf)
         }
+    }
+}
+
+/// Apply `shape` to an already-shaped `{key, value…}` KV row (such as an
+/// unwrapped sync envelope whose inner bytes were produced by
+/// [`kv_row_msgpack`]).
+///
+/// # Errors
+///
+/// [`KvBodyError::Encode`] when a native row does not encode back.
+pub fn reshape_kv_row(
+    key: &str,
+    row: &[u8],
+    shape: KvRowShape<'_>,
+) -> Result<Vec<u8>, KvBodyError> {
+    let declared_pk = shape.declared_pk.filter(|pk| *pk != "key");
+    let single_value_col = shape
+        .single_value_col
+        .filter(|col| *col != "value" && *col != "key");
+    if declared_pk.is_none() && single_value_col.is_none() {
+        return Ok(row.to_vec());
+    }
+    match classify_body(row) {
+        ClassifiedBody::Map => {
+            if let Some(val_col) = single_value_col
+                && let Some((2, _)) = crate::msgpack_scan::map_header(row, 0)
+                && crate::msgpack_scan::extract_field(row, 0, val_col).is_none()
+                && let Some((key_start, key_end)) =
+                    crate::msgpack_scan::extract_field(row, 0, "key")
+                && let Some((val_start, val_end)) =
+                    crate::msgpack_scan::extract_field(row, 0, "value")
+            {
+                let emit_pk = declared_pk.filter(|pk| *pk != val_col);
+                let extra = usize::from(emit_pk.is_some());
+                let mut buf = Vec::with_capacity(row.len() + key.len() + val_col.len() + 24);
+                write_map_header(&mut buf, 2 + extra);
+                write_str(&mut buf, "key");
+                buf.extend_from_slice(&row[key_start..key_end]);
+                if let Some(pk) = emit_pk {
+                    write_str(&mut buf, pk);
+                    write_str(&mut buf, key);
+                }
+                write_str(&mut buf, val_col);
+                buf.extend_from_slice(&row[val_start..val_end]);
+                return Ok(buf);
+            }
+            Ok(match declared_pk {
+                Some(pk) => inject_str_field(row, pk, key),
+                None => row.to_vec(),
+            })
+        }
+        ClassifiedBody::Native(mut fields) => {
+            if let Some(pk) = declared_pk {
+                fields
+                    .entry(pk.to_owned())
+                    .or_insert_with(|| nodedb_types::Value::String(key.to_owned()));
+            }
+            zerompk::to_msgpack_vec(&nodedb_types::Value::Object(fields))
+                .map_err(KvBodyError::Encode)
+        }
+        ClassifiedBody::Raw => kv_row_msgpack_with_shape(key, row, shape),
     }
 }
 
@@ -218,5 +362,62 @@ mod tests {
             row_to_kv_body(&Value::Object(fields), shape).expect("encode"),
             body
         );
+    }
+
+    #[test]
+    fn declared_shape_aliases_raw_map_and_native_rows() {
+        use super::{KvRowShape, kv_row_msgpack_with_shape, kv_row_shape_from_schema};
+        use nodedb_types::Value;
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("k", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("v", ColumnType::String),
+        ])
+        .expect("schema");
+        let shape = kv_row_shape_from_schema(&schema);
+        assert_eq!(
+            shape,
+            KvRowShape {
+                declared_pk: Some("k"),
+                single_value_col: Some("v"),
+            }
+        );
+
+        let raw_row = kv_row_msgpack_with_shape("foo", b"bar", shape).expect("raw row");
+        assert_eq!(field_str(&raw_row, "key").as_deref(), Some("foo"));
+        assert_eq!(field_str(&raw_row, "k").as_deref(), Some("foo"));
+        assert_eq!(field_str(&raw_row, "v").as_deref(), Some("bar"));
+        assert_eq!(field_str(&raw_row, "value"), None);
+
+        // Map body with decoy `key` keeps `key` and gains `k`.
+        let mut map_body = Vec::new();
+        crate::msgpack_scan::write_map_header(&mut map_body, 2);
+        crate::msgpack_scan::write_str(&mut map_body, "key");
+        crate::msgpack_scan::write_str(&mut map_body, "decoy");
+        crate::msgpack_scan::write_str(&mut map_body, "v");
+        crate::msgpack_scan::write_str(&mut map_body, "val");
+        let map_row = kv_row_msgpack_with_shape("real", &map_body, shape).expect("map row");
+        assert_eq!(field_str(&map_row, "key").as_deref(), Some("decoy"));
+        assert_eq!(field_str(&map_row, "k").as_deref(), Some("real"));
+        assert_eq!(field_str(&map_row, "v").as_deref(), Some("val"));
+
+        // Native body gains `k` alongside `key` and keeps native types.
+        let native_body = zerompk::to_msgpack_vec(&Value::Object(
+            [(
+                "amount".to_owned(),
+                Value::Decimal("2.50".parse().expect("decimal")),
+            )]
+            .into_iter()
+            .collect(),
+        ))
+        .expect("native body");
+        let native_row = kv_row_msgpack_with_shape("n1", &native_body, shape).expect("native row");
+        let view = nodedb_types::ObjectView::new(&native_row).expect("object view");
+        assert_eq!(
+            view.get("key").expect("key"),
+            Some(Value::String("n1".into()))
+        );
+        assert_eq!(view.get("k").expect("k"), Some(Value::String("n1".into())));
     }
 }
