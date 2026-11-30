@@ -223,7 +223,7 @@ pub(super) fn digest(core: &CoreLoop) -> Digest {
 }
 
 /// The batched install left no fold ledger or target row of the record.
-fn assert_no_install_rows(core: &CoreLoop) {
+pub(super) fn assert_no_install_rows(core: &CoreLoop) {
     assert!(
         core.sparse
             .load_fold_ledgers()

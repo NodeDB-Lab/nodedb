@@ -58,11 +58,12 @@
 //! puts on replay, but `SetParams` is rejected here, so ordering reduces to the
 //! given plan order.
 
-use nodedb_physical::physical_plan::VectorOp;
+use nodedb_physical::physical_plan::{VectorOp, VectorResolvedMutation};
 use nodedb_wal::record::RecordType;
 
 use super::sink::OpSink;
 use super::vector_primary::{VectorPrimaryCollections, VectorPrimarySpec, note_direct_write};
+use super::vector_primary_chunk::{VectorResolvedChunkWriter, VectorResolvedTarget};
 use crate::control::server::wal_dispatch::{
     VectorResolvedDirectWritePayload, encode_multi_vector_delete_payload,
     encode_multi_vector_put_payload, encode_sparse_vector_delete_payload,
@@ -83,6 +84,7 @@ pub(super) fn serialize_vector_op(
     op: &VectorOp,
     ops: &mut dyn OpSink,
     direct_writes: &mut VectorPrimaryCollections,
+    budget: Option<usize>,
 ) -> crate::Result<()> {
     match op {
         VectorOp::Insert {
@@ -278,20 +280,44 @@ pub(super) fn serialize_vector_op(
             response_payload: _,
             rls_write_check: _,
         } => {
-            let payload =
-                encode_vector_resolved_direct_write_payload(VectorResolvedDirectWritePayload {
+            if budget.is_none() || mutations.is_empty() {
+                let payload = encode_vector_resolved_direct_write_payload(
+                    VectorResolvedDirectWritePayload {
+                        collection: collection.as_str(),
+                        field,
+                        quantization: *quantization,
+                        storage_dtype: *storage_dtype,
+                        payload_indexes,
+                        mutations,
+                    },
+                )?;
+                ops.push(RedoSubRecord {
+                    record_type: RecordType::VectorResolvedDirectWrite as u32,
+                    payload,
+                });
+                return Ok(());
+            }
+            let mut writer = VectorResolvedChunkWriter::new(
+                VectorResolvedTarget {
                     collection: collection.as_str(),
                     field,
                     quantization: *quantization,
                     storage_dtype: *storage_dtype,
                     payload_indexes,
-                    mutations,
-                })?;
-            ops.push(RedoSubRecord {
-                record_type: RecordType::VectorResolvedDirectWrite as u32,
-                payload,
-            });
-            Ok(())
+                },
+                budget,
+            )?;
+            for mutation in mutations {
+                if matches!(mutation, VectorResolvedMutation::Delete { .. }) {
+                    writer.push(mutation.clone(), ops)?;
+                }
+            }
+            for mutation in mutations {
+                if !matches!(mutation, VectorResolvedMutation::Delete { .. }) {
+                    writer.push(mutation.clone(), ops)?;
+                }
+            }
+            writer.flush(ops)
         }
         // The resolve pass writes nothing; the mutations it decides are
         // proposed separately by the write-resolve orchestrator.

@@ -18,8 +18,10 @@ use crate::data::executor::handlers::transaction::stage_write::GRAPH_LABEL_COLL_
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 
-use super::classify::{classify_document_op, classify_kv_op};
-use super::columnar_image::{ColumnarCollectionImages, ColumnarCollections};
+use super::classify::{
+    ColumnarCollections, classify_columnar_op, classify_document_op, classify_kv_op,
+};
+use super::columnar_image::ColumnarCollectionImages;
 use super::doc_ordinal::DocOrdinals;
 use super::edge_ordinal::{EdgeOrdinals, StoredEdges};
 use super::graph::EdgeIdentityKey;
@@ -129,6 +131,7 @@ impl CoreLoop {
         plans: &[PhysicalPlan],
         ops: &mut RedoSink,
     ) -> crate::Result<()> {
+        let sub_record_budget = ops.sub_record_budget();
         let mut kv_collections: BTreeSet<String> = BTreeSet::new();
         let mut doc_collections: BTreeSet<String> = BTreeSet::new();
         let mut graph_collections: BTreeSet<String> = BTreeSet::new();
@@ -179,9 +182,12 @@ impl CoreLoop {
                 // Plan-driven: each op serializes from the plan node, skips, or
                 // errors. A vector-primary direct write only registers its
                 // collection; its staged row is serialized from the overlay.
-                PhysicalPlan::Vector(op) => {
-                    vector::serialize_vector_op(op, ops, &mut vector_primary_collections)?
-                }
+                PhysicalPlan::Vector(op) => vector::serialize_vector_op(
+                    op,
+                    ops,
+                    &mut vector_primary_collections,
+                    sub_record_budget,
+                )?,
                 PhysicalPlan::Array(op) => array::serialize_array_op(op, ops)?,
                 PhysicalPlan::Timeseries(op) => {
                     self.serialize_timeseries_op(task, tid, txn_id, op, &mut timeseries_state, ops)?
@@ -189,9 +195,7 @@ impl CoreLoop {
 
                 // Columnar: every write is staged per surrogate, so the image
                 // the transaction was shown is serialized from the overlay.
-                PhysicalPlan::Columnar(op) => {
-                    columnar_image::classify_columnar_op(op, &mut columnar_collections)?
-                }
+                PhysicalPlan::Columnar(op) => classify_columnar_op(op, &mut columnar_collections)?,
 
                 // Spatial `Insert`/`Delete` plan nodes carry the complete absolute
                 // post-image, so they serialize from the plan node, not an overlay.
@@ -290,10 +294,11 @@ impl CoreLoop {
         }
         self.serialize_staged_image_collections(
             task,
-            tid,
             ResolvingTxn {
                 id: txn_id,
+                tid,
                 ordinal: txn_ordinal,
+                sub_record_budget,
             },
             &columnar_collections,
             &vector_primary_collections,
@@ -398,7 +403,6 @@ impl CoreLoop {
     fn serialize_staged_image_collections(
         &self,
         task: &ExecutionTask,
-        tid: u64,
         txn: ResolvingTxn,
         columnar: &ColumnarCollections,
         vector_primary: &VectorPrimaryCollections,
@@ -406,7 +410,9 @@ impl CoreLoop {
     ) -> crate::Result<()> {
         let ResolvingTxn {
             id: txn_id,
+            tid,
             ordinal: txn_ordinal,
+            sub_record_budget: budget,
         } = txn;
         let Some(overlay) = self.txn_overlays.get(&txn_id) else {
             return Ok(());
@@ -434,10 +440,17 @@ impl CoreLoop {
                     txn_ordinal: stamps.as_ref().map(|_| txn_ordinal),
                 },
                 ops,
+                budget,
             )?;
         }
         for (collection, writes) in vector_primary {
-            self.serialize_vector_primary_collection(overlay, &coll_key(collection), writes, ops)?;
+            self.serialize_vector_primary_collection(
+                overlay,
+                &coll_key(collection),
+                writes,
+                ops,
+                budget,
+            )?;
         }
         Ok(())
     }
@@ -452,12 +465,15 @@ pub(super) struct ResolvedLists {
     pub(super) row_sources: Vec<crate::wal::RedoRowSource>,
 }
 
-/// The transaction a resolve serializes, and the system-time ordinal its
-/// bitemporal versions take (`txn_system_ordinal`).
+/// The transaction a resolve serializes, the system-time ordinal its
+/// bitemporal versions take (`txn_system_ordinal`), and the bounded
+/// sub-record payload budget.
 #[derive(Clone, Copy)]
 struct ResolvingTxn {
     id: TxnId,
+    tid: u64,
     ordinal: i64,
+    sub_record_budget: Option<usize>,
 }
 
 #[cfg(test)]

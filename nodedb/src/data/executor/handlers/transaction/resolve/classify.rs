@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Plan classification for transaction resolve: which KV and document
-//! collections a transaction wrote. Those two engines serialize from the
-//! overlay, so the plan walk only collects collections and rejects the ops
-//! that leave no staged post-image.
+//! Plan classification for transaction resolve: which KV, document and
+//! columnar collections a transaction wrote. Those engines serialize from
+//! the overlay, so the plan walk only collects collections and rejects the
+//! ops that leave no staged post-image.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use nodedb_physical::physical_plan::{DocumentOp, KvOp};
+use nodedb_physical::physical_plan::{ColumnarOp, DocumentOp, KvOp};
+
+/// The columnar collections a transaction wrote, each with the catalog schema
+/// its INSERT plans carried (empty when none carried one).
+pub(super) type ColumnarCollections = BTreeMap<String, Vec<u8>>;
 
 /// Classify a KV op for transaction resolve: collect the collection of a
 /// row-level write into `collections`, skip read-only ops, and reject the ops
@@ -175,6 +179,73 @@ pub(super) fn classify_document_op(
         | DocumentOp::BackfillIndex { .. } => Err(crate::Error::PlanError {
             detail: "document index/DDL op is not supported in transaction resolve".to_string(),
         }),
+    }
+}
+
+/// Collect the collection of every columnar write in `op`. Reads contribute
+/// nothing. A sync-provenance INSERT, DELETE or TRUNCATE is refused: the sync
+/// path applies it outside any transaction, and a transaction's image record
+/// carries no sync high-water mark.
+pub(super) fn classify_columnar_op(
+    op: &ColumnarOp,
+    collections: &mut ColumnarCollections,
+) -> crate::Result<()> {
+    match op {
+        ColumnarOp::Insert {
+            collection,
+            schema_bytes,
+            provenance,
+            ..
+        } => {
+            if provenance.is_some() {
+                return Err(crate::Error::PlanError {
+                    detail: format!(
+                        "columnar insert into '{collection}' carries sync provenance, which \
+                         the sync ingest path applies outside any transaction"
+                    ),
+                });
+            }
+            let entry = collections.entry(collection.to_string()).or_default();
+            if entry.is_empty() {
+                entry.clone_from(schema_bytes);
+            }
+            Ok(())
+        }
+        // A sync delete or truncate, as a sync insert above.
+        ColumnarOp::ResolvedDelete {
+            collection,
+            provenance: Some(_),
+            ..
+        }
+        | ColumnarOp::Truncate {
+            collection,
+            provenance: Some(_),
+            ..
+        } => Err(crate::Error::PlanError {
+            detail: format!(
+                "columnar delete on '{collection}' carries sync provenance, which the sync \
+                 delete path applies outside any transaction"
+            ),
+        }),
+        ColumnarOp::Update { collection, .. }
+        | ColumnarOp::Delete { collection, .. }
+        | ColumnarOp::ResolvedUpdate { collection, .. }
+        | ColumnarOp::ResolvedDelete {
+            collection,
+            provenance: None,
+            ..
+        }
+        | ColumnarOp::Truncate {
+            collection,
+            provenance: None,
+            ..
+        } => {
+            collections.entry(collection.to_string()).or_default();
+            Ok(())
+        }
+        ColumnarOp::Scan { .. }
+        | ColumnarOp::MaterializeScan { .. }
+        | ColumnarOp::ResolveDml { .. } => Ok(()),
     }
 }
 

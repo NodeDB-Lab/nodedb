@@ -55,6 +55,11 @@ impl<O: PartOut> RedoPartWriter<O> {
         }
     }
 
+    /// Maximum byte length of a single packed part.
+    pub fn max_part_bytes(&self) -> usize {
+        self.max_part_bytes
+    }
+
     /// Append the record of `item` under `tag`.
     pub fn push<T: zerompk::ToMessagePack>(
         &mut self,

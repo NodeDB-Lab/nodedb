@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use nodedb_array::types::ArrayId;
 use nodedb_physical::physical_plan::{ArrayOp, PhysicalPlan, TimeseriesOp};
 
-use super::super::columnar_image::ColumnarCollections;
+use super::super::classify::ColumnarCollections;
 use super::super::sink::ChangeSink;
 use super::entry::ResolveScope;
 use super::keyed::push_truncate;

@@ -5,6 +5,7 @@ mod array;
 mod boundary;
 mod classify;
 mod columnar_image;
+mod columnar_image_chunk;
 mod columnar_ordinal;
 mod crdt;
 mod cursor;
@@ -34,6 +35,7 @@ mod text;
 mod timeseries;
 mod vector;
 mod vector_primary;
+mod vector_primary_chunk;
 
 pub(in crate::data::executor) use admit::check_calvin_resolvable;
 pub(in crate::data::executor) use cursor::ResolveCursors;

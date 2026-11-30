@@ -169,6 +169,14 @@ impl TxnOverlay {
             .map(|pk| pk.into_owned().0))
     }
 
+    /// Whether the transaction noted any displaced base primary key for
+    /// `coll_key`.
+    pub fn has_base_pks(&self, coll_key: &CollKey) -> bool {
+        self.collections
+            .get(coll_key)
+            .is_some_and(|overlay| !overlay.base_pk_by_surrogate.is_empty())
+    }
+
     /// Record the instant a staged timeseries ingest read as its default row
     /// timestamp, under the batch's first surrogate. Surrogates are fresh per
     /// staged row, so no later statement records the same key and no undo

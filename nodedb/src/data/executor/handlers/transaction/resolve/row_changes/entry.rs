@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 
 use nodedb_physical::physical_plan::PhysicalPlan;
 
-use super::super::columnar_image::ColumnarCollections;
+use super::super::classify::ColumnarCollections;
 use super::super::sink::ChangeSink;
 use super::super::vector_primary::VectorPrimaryCollections;
 use crate::data::executor::core_loop::CoreLoop;

@@ -37,6 +37,8 @@ mod partial_flush_tests;
 #[cfg(test)]
 mod rollback_tests;
 #[cfg(test)]
+mod spilled_image_equivalence_tests;
+#[cfg(test)]
 mod spool_tests;
 #[cfg(test)]
 mod yield_tests;

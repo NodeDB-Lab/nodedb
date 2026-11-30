@@ -20,8 +20,13 @@ use super::cursor::PartSource;
 use crate::data::executor::handlers::join::SpillPartitionWriter;
 use crate::data::executor::handlers::spill::error::SpillError;
 use crate::engine::timeseries::resolved_rejections::resolved_rejection;
-use crate::wal::redo::frame::{PartOut, RedoFrameTag, RedoPartWriter};
+use crate::wal::redo::frame::{FRAME_HEAD_BYTES, PartOut, RedoFrameTag, RedoPartWriter};
 use crate::wal::{RedoRowChange, RedoRowSource, RedoSubRecord};
+
+/// Worst-case byte overhead wrapping one `RedoSubRecord` payload inside a
+/// framed part: 5-byte frame header, 1-byte map2 header, `"record_type"` (12)
+/// + max `u32` (5), and `"payload"` (8) + max `bin32` header (5).
+const FRAME_OVERHEAD: usize = FRAME_HEAD_BYTES + 31;
 
 #[cfg(test)]
 use super::entry::ResolvedLists;
@@ -160,6 +165,16 @@ impl RedoSink {
         }
     }
 
+    /// Maximum `RedoSubRecord::payload` bytes that stay within one part of a
+    /// spilled resolve, or `None` for an unbounded in-memory resolve.
+    pub(super) fn sub_record_budget(&self) -> Option<usize> {
+        match &self.target {
+            #[cfg(test)]
+            Target::Memory(_) => None,
+            Target::Spill(writer) => Some(writer.max_part_bytes().saturating_sub(FRAME_OVERHEAD)),
+        }
+    }
+
     fn record(&mut self, write: impl FnOnce(&mut Target) -> crate::Result<()>) {
         if self.error.is_some() {
             return;
@@ -239,6 +254,117 @@ impl ChangeSink for RedoSink {
     }
 }
 
+/// Exact byte-budget tracker for chunking items into a MessagePack record whose
+/// item list encodes as a 1-byte empty array (`0x90`) when empty.
+pub(super) struct MsgpackArrayBudget {
+    fixed_bytes: usize,
+    max_bytes: usize,
+    items_bytes: usize,
+}
+
+impl MsgpackArrayBudget {
+    /// Start tracking chunks bounded by `max_bytes` around a fixed wrapper of
+    /// `empty_record_bytes` bytes (measured with an empty item slice).
+    pub(super) fn new(empty_record_bytes: usize, max_bytes: usize) -> Self {
+        Self {
+            fixed_bytes: empty_record_bytes.saturating_sub(1),
+            max_bytes,
+            items_bytes: 0,
+        }
+    }
+
+    /// Whether appending an item of `item_bytes` to `current_len` queued items
+    /// keeps the encoded payload at or below `max_bytes`.
+    pub(super) fn fits_next(&self, current_len: usize, item_bytes: usize) -> bool {
+        let next_total = self
+            .fixed_bytes
+            .saturating_add(array_header_bytes(current_len + 1))
+            .saturating_add(self.items_bytes)
+            .saturating_add(item_bytes);
+        next_total <= self.max_bytes
+    }
+
+    pub(super) fn add(&mut self, item_bytes: usize) {
+        self.items_bytes = self.items_bytes.saturating_add(item_bytes);
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.items_bytes = 0;
+    }
+}
+
+fn array_header_bytes(len: usize) -> usize {
+    if len < 16 {
+        1
+    } else if len <= u16::MAX as usize {
+        3
+    } else {
+        5
+    }
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Byte length of `value` encoded as MessagePack, without heap allocation.
+pub(super) fn msgpack_encoded_len<T: zerompk::ToMessagePack>(
+    value: &T,
+    label: &str,
+    collection: &str,
+) -> crate::Result<usize> {
+    let mut counter = CountingWriter(0);
+    zerompk::write_msgpack(&mut counter, value).map_err(|e| crate::Error::Serialization {
+        format: "msgpack".into(),
+        detail: format!("{label} for '{collection}': {e}"),
+    })?;
+    Ok(counter.0)
+}
+
+#[cfg(test)]
+pub(super) fn drain_spill_ops(sink: RedoSink, max_part_bytes: usize) -> Vec<RedoSubRecord> {
+    use crate::data::executor::handlers::join::FrameStreamReader;
+    use crate::wal::redo::frame::{RedoFrameTag, RedoFrames, decode_frame};
+
+    let SinkOutput::Spill { source, .. } = sink.finish().expect("finish").output else {
+        panic!("expected spill sink output");
+    };
+    let mut parts = Vec::new();
+    match source {
+        PartSource::Memory(Some(part)) => parts.push(part),
+        PartSource::Memory(None) => {}
+        PartSource::File(p) => {
+            let mut reader = FrameStreamReader::open(&p).expect("open spill");
+            while let Some(part) = reader.next_row().expect("read part") {
+                parts.push(part);
+            }
+        }
+    }
+    let mut ops = Vec::new();
+    for part in parts {
+        assert!(
+            part.len() <= max_part_bytes,
+            "part {} exceeds bound {max_part_bytes}",
+            part.len()
+        );
+        for frame in RedoFrames::new(&part) {
+            let (tag, body) = frame.expect("frame");
+            assert_eq!(tag, RedoFrameTag::Op);
+            ops.push(decode_frame(tag, body).expect("decode op"));
+        }
+    }
+    ops
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +435,45 @@ mod tests {
         };
         assert_eq!(part.len() as u64, len);
         assert!(!path.parent().expect("dir").exists(), "no spill directory");
+    }
+
+    #[test]
+    fn sub_record_budget_tracks_spill_bound_within_frame_limit() {
+        assert_eq!(RedoSink::memory().sub_record_budget(), None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("resolve");
+        let mut sink = RedoSink::spill(&path, 512);
+        let budget = sink.sub_record_budget().expect("spill sink has budget");
+        assert_eq!(budget, 512 - FRAME_OVERHEAD);
+
+        OpSink::push(
+            &mut sink,
+            RedoSubRecord {
+                record_type: u32::MAX,
+                payload: vec![0xab; budget],
+            },
+        );
+        let SinkOutput::Spill {
+            source: PartSource::Memory(Some(part)),
+            parts: 1,
+            ..
+        } = sink.finish().expect("finish").output
+        else {
+            panic!("a budget-sized sub-record fits in one part");
+        };
+        assert!(part.len() <= 512, "framed part was {} bytes", part.len());
+    }
+
+    #[test]
+    fn array_budget_accounts_for_array_header_growth() {
+        let mut budget = MsgpackArrayBudget::new(10, 29);
+        for count in 0..15 {
+            assert!(budget.fits_next(count, 1));
+            budget.add(1);
+        }
+        // Item 16 grows array header from 1 byte to 3 bytes: 9 + 3 + 15 + 1 = 28 <= 29.
+        assert!(budget.fits_next(15, 1));
+        assert!(!budget.fits_next(15, 3));
     }
 }
