@@ -282,9 +282,6 @@ impl CoreLoop {
                         collection,
                         &self.crs_context(),
                     )?;
-                    if self.vector_direct_node(&index_key, *surrogate).is_some() {
-                        self.remove_vector_direct_row(&index_key, tid, collection, *surrogate)?;
-                    }
                     self.write_vector_direct_row(VectorDirectRowWrite {
                         index_key: &index_key,
                         tid,

@@ -245,9 +245,12 @@ impl CoreLoop {
     }
 
     /// Store one row: HNSW node bound to `surrogate`, bitmap entries for
-    /// `fields`, and `sidecar` in the sparse store. A failed sidecar write
-    /// rolls the node and its bitmap entries back, so no phantom node can
-    /// answer a search with no row behind it.
+    /// `fields`, and `sidecar` in the sparse store. When `surrogate` already
+    /// holds a node, ends that node at the same ordinal and replaces its
+    /// bitmap entries so the sidecar takes one new version with no
+    /// intermediate tombstone. A failed sidecar write rolls the new node,
+    /// its bitmap entries, and any displaced row back, so no phantom node
+    /// can answer a search with no row behind it.
     pub(in crate::data::executor) fn write_vector_direct_row(
         &mut self,
         row: VectorDirectRowWrite<'_>,
@@ -263,6 +266,18 @@ impl CoreLoop {
         } = row;
         let database_id = index_key.0.as_u64();
         let key = StorageKey::for_surrogate(surrogate);
+        let Some(coll) = self.vector_collections.get(index_key) else {
+            return Err(ErrorCode::Internal {
+                detail: format!("vector index for '{collection}' vanished during a direct write"),
+            });
+        };
+        let displaced = coll.local_for_surrogate(surrogate);
+        let displaced_fields = match displaced {
+            Some(_) if !coll.payload.is_empty() => self
+                .vector_sidecar_row(database_id, tid, collection, surrogate)?
+                .map(|row| row.fields),
+            _ => None,
+        };
         // The node starts at the row version's system time, so a read at an
         // earlier cut does not see it.
         let sys_from = self
@@ -273,10 +288,14 @@ impl CoreLoop {
                 detail: format!("vector index for '{collection}' vanished during a direct write"),
             });
         };
-        let displaced = coll.local_for_surrogate(surrogate);
         let node_id = coll
             .insert_at(vector.to_vec(), surrogate, sys_from)
             .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
+        if let Some(old_node) = displaced
+            && let Some(old_fields) = &displaced_fields
+        {
+            coll.payload.delete_row(old_node, old_fields);
+        }
         coll.payload.insert_row(node_id, fields);
 
         let written = self
@@ -286,8 +305,11 @@ impl CoreLoop {
             if let Some(coll) = self.vector_collections.get_mut(index_key) {
                 coll.payload.delete_row(node_id, fields);
                 coll.delete(node_id);
-                if let Some(displaced) = displaced {
-                    coll.undelete_bound(displaced, surrogate);
+                if let Some(old_node) = displaced {
+                    coll.undelete_bound(old_node, surrogate);
+                    if let Some(old_fields) = &displaced_fields {
+                        coll.payload.insert_row(old_node, old_fields);
+                    }
                 }
             }
             return Err(ErrorCode::Internal {
