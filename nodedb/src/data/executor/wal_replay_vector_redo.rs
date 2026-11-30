@@ -39,27 +39,48 @@ impl CoreLoop {
         provenance: Option<&SyncProvenance>,
         record_lsn: u64,
     ) -> bool {
+        self.prepare_vector_redo_prelude(write.index_key, write.collection, write.dim, record_lsn)
+            && self.capture_vector_redo_undo(write, provenance)
+    }
+
+    /// Validate `dim` against any existing index at `index_key` and claim the
+    /// sub-record during the validate pass. Returns `false` when the caller
+    /// must not write.
+    pub(in crate::data::executor) fn prepare_vector_redo_prelude(
+        &mut self,
+        index_key: &VectorIndexKey,
+        collection: &str,
+        dim: usize,
+        record_lsn: u64,
+    ) -> bool {
         if !self.applying_committed_redo() {
             return true;
         }
-        if write.dim != 0
-            && let Some(existing) = self.vector_collections.get(write.index_key)
-            && existing.dim() != write.dim
+        if dim != 0
+            && let Some(existing) = self.vector_collections.get(index_key)
+            && existing.dim() != dim
         {
             let index_dim = existing.dim();
             self.replay_record_unapplied(
                 "vector",
                 "dim",
                 record_lsn,
-                &format!(
-                    "record for '{}' has dim {}, the index has dim {index_dim}",
-                    write.collection, write.dim
-                ),
+                &format!("record for '{collection}' has dim {dim}, the index has dim {index_dim}"),
             );
             return false;
         }
-        if self.claim_for_validation() {
-            return false;
+        !self.claim_for_validation()
+    }
+
+    /// Record the pre-image undo of `write` during a committed-redo install
+    /// pass. Returns `false` when capturing the pre-image failed.
+    pub(in crate::data::executor) fn capture_vector_redo_undo(
+        &mut self,
+        write: RedoVectorWrite<'_>,
+        provenance: Option<&SyncProvenance>,
+    ) -> bool {
+        if !self.recording_redo_undo() {
+            return true;
         }
         let captured = self
             .capture_vector_write_undo(VectorWriteTarget {

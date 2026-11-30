@@ -4,12 +4,24 @@
 //! wrote, through an undo log that spilled, and leaves each engine as it
 //! was before the install.
 
-use nodedb_physical::physical_plan::RedoOrigin;
-use nodedb_types::{DatabaseId, TenantId};
+use std::collections::HashMap;
+
+use nodedb_physical::physical_plan::{RedoOrigin, VectorDirectWriteIntent, VectorResolvedMutation};
+use nodedb_types::{
+    DatabaseId, PayloadIndexKind, RlsWriteCheck, Surrogate, TenantId, Value, VectorQuantization,
+    VectorStorageDtype,
+};
+use nodedb_vector::collection::FilterPredicate;
+use nodedb_wal::record::RecordType;
 
 use crate::bridge::envelope::{ErrorCode, Response, Status};
+use crate::control::server::wal_dispatch::{
+    VectorResolvedDirectWritePayload, encode_vector_resolved_direct_write_payload,
+};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::tests::make_default_task;
 use crate::data::executor::enforcement::retention::judged_instant_ms;
+use crate::data::executor::handlers::vector_upsert::VectorDirectUpsertParams;
 use crate::types::Lsn;
 use crate::wal::redo::replay_arm::RedoArm;
 use crate::wal::{RedoRecord, RedoSubRecord};
@@ -371,4 +383,116 @@ fn a_spilled_undo_log_of_a_successful_install_changes_nothing() {
     let response = install_batched_at(&mut kept, &redo, &[], &collections, usize::MAX);
     assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
     assert_eq!(digest(&spilled.core), digest(&kept.core));
+}
+
+/// Multiple `VectorResolvedDirectWrite` sub-records on one collection roll
+/// back alike across whole and spilled batched installs.
+#[test]
+fn multiple_vector_resolved_direct_writes_roll_back_alike() {
+    let sidecar = |tag: &str| {
+        zerompk::to_msgpack_vec(&HashMap::from([(
+            "tag".to_string(),
+            Value::String(tag.into()),
+        )]))
+        .expect("encode")
+    };
+    let indexes = vec![("tag".to_string(), PayloadIndexKind::Equality)];
+    let seed = |core: &mut CoreLoop| {
+        let task = make_default_task();
+        for s in 101..=105u32 {
+            let resp = core.execute_vector_direct_upsert(VectorDirectUpsertParams {
+                task: &task,
+                tid: TID,
+                collection: "vp_batched",
+                field: "emb",
+                surrogate: Surrogate::new(s),
+                vector: &[s as f32, 0.5],
+                payload: &sidecar(&format!("base_{s}")),
+                quantization: VectorQuantization::None,
+                storage_dtype: VectorStorageDtype::F32,
+                payload_indexes: &indexes,
+                intent: VectorDirectWriteIntent::Upsert,
+                on_conflict_updates: &[],
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                returning: None,
+                rls_filters: &[],
+            });
+            assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        }
+    };
+    let sub = |mutations: Vec<VectorResolvedMutation>| RedoSubRecord {
+        record_type: RecordType::VectorResolvedDirectWrite as u32,
+        payload: encode_vector_resolved_direct_write_payload(VectorResolvedDirectWritePayload {
+            collection: "vp_batched",
+            field: "emb",
+            quantization: VectorQuantization::None,
+            storage_dtype: VectorStorageDtype::F32,
+            payload_indexes: &indexes,
+            mutations: &mutations,
+        })
+        .expect("encode"),
+    };
+    let del = |s: u32, tag: &str| VectorResolvedMutation::Delete {
+        surrogate: Surrogate::new(s),
+        old_payload: sidecar(tag),
+    };
+    let ups = |s: u32, tag: &str, old: Option<&str>| VectorResolvedMutation::Upsert {
+        surrogate: Surrogate::new(s),
+        pk_bytes: format!("k{s}").into_bytes(),
+        vector: vec![s as f32, 1.5],
+        payload: sidecar(tag),
+        old_payload: old.map(sidecar),
+    };
+    let snapshot = |core: &CoreLoop| {
+        let key = CoreLoop::vector_index_key(0, TID, "vp_batched", "emb");
+        let coll = core.vector_collections.get(&key);
+        (101..=107u32)
+            .map(|s| {
+                let sur = Surrogate::new(s);
+                let v = coll.and_then(|c| c.vector_for_surrogate(sur));
+                let sc = core
+                    .vector_sidecar_bytes(0, TID, "vp_batched", sur)
+                    .expect("sidecar");
+                let bm = coll
+                    .and_then(|c| {
+                        c.payload.pre_filter(&FilterPredicate::Eq {
+                            field: "tag".into(),
+                            value: Value::String(format!("base_{s}")),
+                        })
+                    })
+                    .map_or(0, |b| b.len());
+                (s, v, sc, bm)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut ops = fill(FILL_FROM, FILL_EACH);
+    ops.push(sub(vec![del(101, "base_101"), del(102, "base_102")]));
+    ops.push(sub(vec![del(103, "base_103"), del(104, "base_104")]));
+    ops.push(sub(vec![
+        ups(105, "next_105", Some("base_105")),
+        ups(106, "new_106", None),
+    ]));
+    ops.push(sub(vec![
+        ups(105, "final_105", Some("next_105")),
+        ups(107, "new_107", None),
+    ]));
+    ops.push(failing_install_sub_record());
+    let redo = record(ops);
+    let collections = vec!["vp_batched".into(), "refusal_probe".into(), FILL.into()];
+
+    let mut whole = hold(plain_core);
+    seed(&mut whole.core);
+    let before = snapshot(&whole.core);
+    let whole_resp = install_whole(&mut whole.core, &redo, &[], &collections);
+    assert_rolled_back(&whole.core, &whole_resp, "whole");
+    assert_eq!(snapshot(&whole.core), before);
+
+    let mut batched = hold(plain_core);
+    seed(&mut batched.core);
+    let batched_resp =
+        install_batched_at(&mut batched, &redo, &[], &collections, SPILL_EVERY_BATCH);
+    assert_rolled_back(&batched.core, &batched_resp, "batched");
+    assert_eq!(batched_resp.error_code, whole_resp.error_code);
+    assert_eq!(snapshot(&batched.core), before);
 }
