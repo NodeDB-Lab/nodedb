@@ -20,7 +20,6 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::batch_plan::{merge_batch_verb, plan_kv_batch};
 use crate::data::executor::handlers::kv::batch_put::stored_rows;
 use crate::data::executor::handlers::kv::rls::admit_kv_row;
-use crate::data::executor::handlers::returning_rows::kv_stored_rows_payload;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 
@@ -153,9 +152,14 @@ impl CoreLoop {
         }
 
         let response_payload = match returning {
-            Some(spec) => {
-                kv_stored_rows_payload(spec, rls_filters, &stored_rows(&rows), &self.crs_context())?
-            }
+            Some(spec) => self.kv_stored_rows_payload(
+                did,
+                tid,
+                collection,
+                spec,
+                rls_filters,
+                &stored_rows(&rows),
+            )?,
             None => match intent {
                 KvBatchIntent::Merge { .. } => response_codec::encode_affected_with_op(
                     rows.len() as u64,

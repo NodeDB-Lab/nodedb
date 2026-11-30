@@ -25,7 +25,7 @@ use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::transaction::overlay::KvBaseRow;
-use crate::data::executor::row_shape::kv_row_to_doc;
+use crate::data::executor::kv_row_shape::{OwnedKvRowShape, kv_row_to_doc_with_shape};
 use crate::engine::kv::scan::matches_pattern_pub;
 use crate::engine::kv::{KvScanParams, KvVersionedScan};
 use crate::types::{DatabaseId, TenantId, TxnId};
@@ -65,6 +65,7 @@ pub(super) struct KeptRows {
 struct RowSink<'a> {
     filters: &'a [ScanFilter],
     crs: &'a CrsContext<'static>,
+    shape: OwnedKvRowShape,
     keep: usize,
     /// The kept-byte bound. A limit of `0` means none.
     budget: RowBudget,
@@ -81,7 +82,7 @@ impl RowSink<'_> {
         value: &[u8],
         sys_from: Option<i64>,
     ) -> Result<bool, ErrorCode> {
-        let (key_str, mut doc) = kv_row_to_doc(key, value)?;
+        let (key_str, mut doc) = kv_row_to_doc_with_shape(key, value, self.shape.as_shape())?;
         // An all-versions row carries the millisecond of the write that set
         // it, and a filter can name that column.
         if let Some(sys_from) = sys_from {
@@ -93,9 +94,23 @@ impl RowSink<'_> {
         }
         self.budget.charge(key.len().saturating_add(value.len()))?;
         if self.keep_keys {
+            // Sync envelope snapshots keep the canonical {key, value} shape
+            // expected by downstream row decoders.
+            let plain = if self.shape.is_default() {
+                doc
+            } else {
+                let mut plain = nodedb_query::msgpack_scan::kv_row_msgpack(&key_str, value)
+                    .map_err(crate::Error::from)?;
+                if let Some(sys_from) = sys_from {
+                    plain = with_ts_system(&plain, sys_from)?;
+                }
+                plain
+            };
             self.out.keys.push(key_str);
+            self.out.rows.push(plain);
+        } else {
+            self.out.rows.push(doc);
         }
-        self.out.rows.push(doc);
         Ok(true)
     }
 
@@ -128,9 +143,11 @@ impl CoreLoop {
             budget_bytes,
         } = read;
         let crs = self.crs_context();
+        let shape = self.kv_row_shape_of(did, tid, collection);
         let mut sink = RowSink {
             filters,
             crs: &crs,
+            shape,
             keep,
             budget: RowBudget::new(if keep == usize::MAX { budget_bytes } else { 0 }),
             keep_keys,

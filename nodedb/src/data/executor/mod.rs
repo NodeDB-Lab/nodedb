@@ -22,6 +22,7 @@ pub mod handlers;
 mod identity_column;
 pub(crate) mod ingest_valid_time;
 pub(crate) mod kv_checkpoint;
+pub(in crate::data::executor) mod kv_row_shape;
 pub(super) mod msgpack_utils;
 #[cfg(test)]
 mod record_ordinal_tests;

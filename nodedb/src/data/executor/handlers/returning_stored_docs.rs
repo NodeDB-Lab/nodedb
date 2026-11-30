@@ -7,8 +7,9 @@
 use super::returning_doc;
 use super::returning_rows::{KvStoredRow, StoredRow, VectorRowColumns, VectorStoredRow};
 use crate::data::executor::doc_format;
-use crate::data::executor::scan_normalize::{kv_row_to_doc, sparse_row_to_doc};
+use crate::data::executor::scan_normalize::{kv_row_to_doc_with_shape, sparse_row_to_doc};
 use crate::data::executor::sparse_body_format::SparseBodyFormatRef;
+use nodedb_query::msgpack_scan::KvRowShape;
 use nodedb_types::Value;
 use nodedb_types::columnar::StrictSchema;
 
@@ -27,14 +28,15 @@ pub(in crate::data::executor) fn stored_docs(
         .collect::<crate::Result<Vec<_>>>()
 }
 
-/// The documents of stored KV rows, via [`kv_row_to_doc`], the helper KV
-/// scans use. A body that fails to decode fails the statement.
+/// The documents of stored KV rows, via [`kv_row_to_doc_with_shape`], the
+/// helper KV scans use. A body that fails to decode fails the statement.
 pub(in crate::data::executor) fn kv_stored_docs(
     rows: &[KvStoredRow<'_>],
+    shape: KvRowShape<'_>,
 ) -> crate::Result<Vec<Value>> {
     rows.iter()
         .map(|(key, value)| {
-            let (_key_str, body) = kv_row_to_doc(key, value)?;
+            let (_key_str, body) = kv_row_to_doc_with_shape(key, value, shape)?;
             doc_format::decode_document_value(&body)
         })
         .collect::<crate::Result<Vec<_>>>()

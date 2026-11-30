@@ -109,6 +109,9 @@ impl CoreLoop {
             // gate was decided against.
             return self.kv_stored_returning_response(
                 task,
+                did,
+                tid,
+                collection,
                 spec,
                 rls_filters,
                 &[(key, stored_bytes.as_slice())],

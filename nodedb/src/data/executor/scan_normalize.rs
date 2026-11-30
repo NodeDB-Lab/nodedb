@@ -163,6 +163,7 @@ impl CoreLoop {
         //    Mirrors the materializing path's `if !kv_docs.is_empty()`
         //    early-return: a KV collection with zero live rows falls through.
         let now_ms = crate::engine::kv::current_ms();
+        let kv_shape = self.kv_row_shape_of(did, tid, collection);
         let mut found = false;
         self.kv_engine.scan_for_each(
             KvScanParams {
@@ -179,7 +180,7 @@ impl CoreLoop {
             },
             |key, value| {
                 found = true;
-                let (key_str, mp) = kv_row_to_doc(key, value)?;
+                let (key_str, mp) = kv_row_to_doc_with_shape(key, value, kv_shape.as_shape())?;
                 f(&key_str, &mp)
             },
         )?;
@@ -223,7 +224,7 @@ impl CoreLoop {
     }
 
     /// Scan KV engine entries as object rows, each carrying its `key`
-    /// ([`kv_row_to_doc`]).
+    /// ([`kv_row_to_doc_with_shape`]).
     fn scan_kv(
         &self,
         did: u64,
@@ -232,6 +233,7 @@ impl CoreLoop {
         limit: usize,
     ) -> crate::Result<Vec<(String, Vec<u8>)>> {
         let now_ms = crate::engine::kv::current_ms();
+        let kv_shape = self.kv_row_shape_of(did, tid, collection);
         let (entries, _next_cursor) = self.kv_engine.scan(KvScanParams {
             database_id: did,
             tenant_id: tid,
@@ -246,7 +248,7 @@ impl CoreLoop {
         });
         entries
             .iter()
-            .map(|(key, value)| kv_row_to_doc(key, value))
+            .map(|(key, value)| kv_row_to_doc_with_shape(key, value, kv_shape.as_shape()))
             .collect()
     }
 
@@ -391,9 +393,10 @@ fn columnar_row_to_doc(
 // away from the scan orchestration above. Re-exported here because every
 // caller in this directory reaches them through `scan_normalize::` and the
 // split must not be visible to them.
+pub(in crate::data::executor) use super::kv_row_shape::kv_row_to_doc_with_shape;
 pub(in crate::data::executor) use super::row_shape::{
-    decoded_col_to_value, kv_row_to_doc, sparse_body_to_msgpack, sparse_row_to_doc,
-    sparse_row_to_native_doc, sparse_row_to_relational_doc,
+    decoded_col_to_value, sparse_body_to_msgpack, sparse_row_to_doc, sparse_row_to_native_doc,
+    sparse_row_to_relational_doc,
 };
 
 #[cfg(test)]

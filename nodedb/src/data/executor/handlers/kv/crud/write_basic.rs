@@ -104,6 +104,9 @@ impl CoreLoop {
             // stored post-image, not an echo of the request.
             return self.kv_stored_returning_response(
                 task,
+                params.did,
+                params.tid,
+                params.collection,
                 spec,
                 params.rls_filters,
                 &[(params.key, params.value)],
@@ -186,7 +189,15 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
         if let Some(spec) = returning {
-            return self.kv_stored_returning_response(task, spec, rls_filters, &[(key, value)]);
+            return self.kv_stored_returning_response(
+                task,
+                did,
+                tid,
+                collection,
+                spec,
+                rls_filters,
+                &[(key, value)],
+            );
         }
         self.response_affected(task, 1)
     }
@@ -236,7 +247,15 @@ impl CoreLoop {
             // post-image to project, and a count payload would be decoded as a
             // row set of the wrong shape by the RETURNING renderer.
             if let Some(spec) = returning {
-                return self.kv_stored_returning_response(task, spec, rls_filters, &[]);
+                return self.kv_stored_returning_response(
+                    task,
+                    did,
+                    tid,
+                    collection,
+                    spec,
+                    rls_filters,
+                    &[],
+                );
             }
             return self.response_affected(task, 0);
         }
@@ -270,7 +289,15 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
         if let Some(spec) = returning {
-            return self.kv_stored_returning_response(task, spec, rls_filters, &[(key, value)]);
+            return self.kv_stored_returning_response(
+                task,
+                did,
+                tid,
+                collection,
+                spec,
+                rls_filters,
+                &[(key, value)],
+            );
         }
         self.response_affected(task, 1)
     }

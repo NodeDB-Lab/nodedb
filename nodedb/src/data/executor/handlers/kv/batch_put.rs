@@ -174,7 +174,15 @@ impl CoreLoop {
             // statement listed them, which is the order PostgreSQL returns
             // them in. Each projects the body it stored.
             let projected = stored_rows(&rows);
-            return self.kv_stored_returning_response(task, spec, rls_filters, &projected);
+            return self.kv_stored_returning_response(
+                task,
+                did,
+                tid,
+                collection,
+                spec,
+                rls_filters,
+                &projected,
+            );
         }
         match intent {
             KvBatchIntent::Put => match response_codec::encode_count("inserted", new_count) {

@@ -159,7 +159,15 @@ impl CoreLoop {
         // may create a row from nothing.
         if if_present && current.is_none() {
             if let Some(spec) = returning {
-                return self.kv_stored_returning_response(task, spec, rls_filters, &[]);
+                return self.kv_stored_returning_response(
+                    task,
+                    did,
+                    tid,
+                    collection,
+                    spec,
+                    rls_filters,
+                    &[],
+                );
             }
             return match response_codec::encode_json_as_msgpack(
                 &serde_json::json!({ "affected": 0, "fields_added": 0 }),
@@ -229,6 +237,9 @@ impl CoreLoop {
             // verbatim, so projecting it is projecting the post-image.
             return self.kv_stored_returning_response(
                 task,
+                did,
+                tid,
+                collection,
                 spec,
                 rls_filters,
                 &[(key, computed.new_value.as_slice())],

@@ -26,7 +26,7 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::filter_match::HeldEvalError;
 use crate::data::executor::handlers::kv::field_compute::merge_field_updates;
 use crate::data::executor::response_codec;
-use crate::data::executor::scan_normalize::kv_row_to_doc;
+use crate::data::executor::scan_normalize::kv_row_to_doc_with_shape;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{DatabaseId, TenantId, TxnId};
 
@@ -244,14 +244,15 @@ impl CoreLoop {
 
         // `merge_kv_overlay_into_scan` takes an infallible predicate, so a
         // division/modulo-by-zero is held and returned once the merge ends.
+        let kv_shape = self.kv_row_shape_of(did, tid, collection);
         let held = HeldEvalError::default();
         let matches = |key: &[u8], value: &[u8]| {
             if filters.is_empty() {
                 return true;
             }
             held.check(|| {
-                let (_key, row) =
-                    kv_row_to_doc(key, value).map_err(|e| EvalError::ArgumentValue {
+                let (_key, row) = kv_row_to_doc_with_shape(key, value, kv_shape.as_shape())
+                    .map_err(|e| EvalError::ArgumentValue {
                         function: "kv_row",
                         position: 1,
                         reason: format!("cannot present KV row: {e}"),
