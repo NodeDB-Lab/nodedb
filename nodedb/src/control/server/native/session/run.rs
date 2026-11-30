@@ -148,20 +148,26 @@ impl NativeTxnCleanup {
             let dp = NativeTxnDp {
                 state: self.state.as_ref(),
             };
-            lifecycle::run_rollback(
+            // The connection is gone, so the log is the only place to report.
+            if let Err(e) = lifecycle::run_rollback(
                 self.sessions.as_ref(),
                 self.session_id,
                 &identity,
                 self.state.as_ref(),
                 &dp,
             )
-            .await;
+            .await
+            {
+                tracing::error!(error = %e, "rollback of a closed native session's transaction");
+            }
         }
         // Runs on every teardown path, including the ones that have no session
         // to roll back: a connection that dropped after a buffered CREATE still
         // moved this node's Data Plane.
-        if let Some(discarded) = discarded {
-            ddl_rollback::restore_data_plane(self.state.as_ref(), &discarded).await;
+        if let Some(discarded) = discarded
+            && let Err(e) = ddl_rollback::restore_data_plane(self.state.as_ref(), &discarded).await
+        {
+            tracing::error!(error = %e, "rollback of a closed native session's DDL");
         }
     }
 }

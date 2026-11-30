@@ -35,8 +35,16 @@ pub async fn run_commit(
     dp: &impl TxnDataPlane,
 ) -> CommitOutcome {
     if sessions.transaction_state(session_id) == TransactionState::Failed {
-        super::super::lifecycle::run_rollback(sessions, session_id, identity, state, dp).await;
-        return CommitOutcome::RolledBack;
+        return match super::super::lifecycle::run_rollback(
+            sessions, session_id, identity, state, dp,
+        )
+        .await
+        {
+            Ok(()) => CommitOutcome::RolledBack,
+            Err(e) => CommitOutcome::Aborted {
+                reason: AbortReason::Dispatch(e),
+            },
+        };
     }
     // A cross-shard read made earlier in the same request as this COMMIT is
     // still pending in the connection scope. It joins the read-set first.

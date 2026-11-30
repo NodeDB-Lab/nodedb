@@ -128,15 +128,20 @@ pub(crate) async fn handle_commit(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResp
 
 pub(crate) async fn handle_rollback(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResponse {
     let dp = NativeTxnDp { state: ctx.state };
-    lifecycle::run_rollback(
+    // The session left the block either way. An error is reported: this
+    // node can still hold part of the rolled-back state.
+    match lifecycle::run_rollback(
         ctx.sessions,
         ctx.peer_addr.into(),
         ctx.identity,
         ctx.state,
         &dp,
     )
-    .await;
-    NativeResponse::status_row(seq, "ROLLBACK")
+    .await
+    {
+        Ok(()) => NativeResponse::status_row(seq, "ROLLBACK"),
+        Err(e) => super::error_to_native(seq, &e),
+    }
 }
 
 /// Map a neutral commit abort reason to the native error frame. A batch

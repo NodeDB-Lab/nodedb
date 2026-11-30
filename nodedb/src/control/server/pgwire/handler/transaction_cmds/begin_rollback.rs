@@ -54,7 +54,11 @@ impl NodeDbPgHandler {
         session_id: SessionId,
     ) -> PgWireResult<Vec<Response>> {
         let dp = PgwireTxnDp { handler: self };
-        lifecycle::run_rollback(&self.sessions, session_id, identity, &self.state, &dp).await;
+        // The session left the block either way. An error is reported: this
+        // node can still hold part of the rolled-back state.
+        lifecycle::run_rollback(&self.sessions, session_id, identity, &self.state, &dp)
+            .await
+            .map_err(|e| error_to_pg(&e))?;
         Ok(vec![Response::Execution(Tag::new("ROLLBACK"))])
     }
 
@@ -74,6 +78,11 @@ impl NodeDbPgHandler {
             return;
         };
         let dp = PgwireTxnDp { handler: self };
-        lifecycle::run_rollback(&self.sessions, session_id, &identity, &self.state, &dp).await;
+        // The connection is gone, so the log is the only place to report.
+        if let Err(e) =
+            lifecycle::run_rollback(&self.sessions, session_id, &identity, &self.state, &dp).await
+        {
+            tracing::error!(error = %e, "rollback of an abandoned pgwire transaction");
+        }
     }
 }

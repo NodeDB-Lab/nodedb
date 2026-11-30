@@ -363,14 +363,19 @@ impl<'s> OpenSystemTxn<'s> {
             None => return,
         };
         let dp = self.dp();
-        lifecycle::run_rollback(
+        // The caller fails with the error that made it roll back, so the
+        // rollback's own error goes to the log, as `rollback_joined` does.
+        if let Err(error) = lifecycle::run_rollback(
             scope.sessions(),
             scope.session_id(),
             &self.identity,
             self.state,
             &dp,
         )
-        .await;
+        .await
+        {
+            tracing::error!(%error, "rollback of a system transaction");
+        }
     }
 }
 
@@ -402,8 +407,17 @@ impl Drop for OpenSystemTxn<'_> {
                 event_source,
                 applied_key: None,
             };
-            lifecycle::run_rollback(scope.sessions(), scope.session_id(), &identity, &state, &dp)
-                .await;
+            if let Err(error) = lifecycle::run_rollback(
+                scope.sessions(),
+                scope.session_id(),
+                &identity,
+                &state,
+                &dp,
+            )
+            .await
+            {
+                tracing::error!(%error, "rollback of a system transaction dropped open");
+            }
         });
     }
 }
