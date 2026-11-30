@@ -271,6 +271,10 @@ async fn write_all(
         );
     }
     seed_wal(&mut writer, applied_high)?;
+    writer.write(
+        Path::new(crate::bootstrap::data_plane_cores::DATA_PLANE_CORES_FILE),
+        format!("{}\n", manifest.num_cores).as_bytes(),
+    )?;
     writer.finish()
 }
 
@@ -869,5 +873,41 @@ mod tests {
         assert!(set.add(PathBuf::from("a/b/c")).is_err());
         assert!(set.add(PathBuf::from("a")).is_err());
         set.add(PathBuf::from("a/c")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_persists_data_plane_cores_marker_and_guard_enforces_it() {
+        use crate::bootstrap::data_plane_cores::{
+            DATA_PLANE_CORES_FILE, check_or_record_data_plane_cores,
+        };
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (_, prefix) = write_snapshot(
+            &store,
+            vec![
+                core_snapshot(0, 10),
+                core_snapshot(1, 20),
+                core_snapshot(2, 30),
+            ],
+            &[],
+        )
+        .await;
+        let k = key();
+        let manifest = load_manifest(&store, &prefix, &k).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        execute_restore(dir.path(), &source(&prefix, &store, None, &k))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(DATA_PLANE_CORES_FILE)).unwrap(),
+            format!("{}\n", manifest.num_cores)
+        );
+        check_or_record_data_plane_cores(dir.path(), manifest.num_cores).unwrap();
+        assert!(matches!(
+            check_or_record_data_plane_cores(dir.path(), manifest.num_cores + 1),
+            Err(crate::Error::Config { .. })
+        ));
     }
 }
