@@ -127,6 +127,7 @@ impl<B: FtsBackend> FtsIndex<B> {
         if index_visible {
             let heap = bmw_score(&BmwInput {
                 terms: &resolved.blocks,
+                term_dfs: Some(&resolved.dfs),
                 term_groups: &resolved.term_groups,
                 groups: resolved.groups,
                 total_docs: resolved.total_docs,

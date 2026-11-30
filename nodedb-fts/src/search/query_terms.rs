@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use nodedb_types::SurrogateBitmap;
+use nodedb_types::{Surrogate, SurrogateBitmap};
 
 use crate::backend::FtsBackend;
 use crate::block::{CompactPosting, into_blocks};
@@ -36,13 +36,15 @@ pub struct TextQuery<'a> {
     pub mode: QueryMode,
 }
 
-/// A query resolved against one index. `texts`, `blocks`, and `term_groups`
-/// are parallel: one entry per positive query term.
+/// A query resolved against one index. `texts`, `blocks`, `dfs`, and
+/// `term_groups` are parallel: one entry per positive query term.
 pub(crate) struct ResolvedQuery {
     /// Each term looked up: the analyzed token, or its fuzzy replacement.
     pub(crate) texts: Vec<String>,
     /// Posting blocks of each term.
     pub(crate) blocks: Vec<TermBlocks>,
+    /// Snapshot document frequency of each term.
+    pub(crate) dfs: Vec<u32>,
     /// Query word of each term.
     pub(crate) term_groups: Vec<usize>,
     /// Whether any term is a fuzzy replacement.
@@ -130,12 +132,12 @@ impl<B: FtsBackend> FtsIndex<B> {
 
         let (negative_terms, negated) =
             self.negative_terms(database_id, tid, index, &parsed.negative)?;
-        let (total_docs, avg_doc_len) = self
-            .index_stats(database_id, tid, index)
-            .map_err(FtsIndexError::backend)?;
+        let (total_docs, avg_doc_len, dfs) =
+            self.snapshot_stats(database_id, tid, index, &texts, &blocks, staged)?;
         Ok(Some(ResolvedQuery {
             texts,
             blocks,
+            dfs,
             term_groups,
             fuzzy,
             groups,
@@ -145,6 +147,63 @@ impl<B: FtsBackend> FtsIndex<B> {
             total_docs,
             avg_doc_len,
         }))
+    }
+
+    /// Snapshot corpus stats and per-term document frequencies as `staged`
+    /// sees the index.
+    fn snapshot_stats(
+        &self,
+        database_id: u64,
+        tid: u64,
+        index: IndexScope<'_>,
+        texts: &[String],
+        blocks: &[TermBlocks],
+        staged: Option<&StagedView>,
+    ) -> Result<(u32, f32, Vec<u32>), FtsIndexError<B::Error>> {
+        let Some(view) = staged else {
+            let (total_docs, avg_doc_len) = self
+                .index_stats(database_id, tid, index)
+                .map_err(FtsIndexError::backend)?;
+            let dfs = blocks.iter().map(|b| b.df).collect();
+            return Ok((total_docs, avg_doc_len, dfs));
+        };
+        let (base_docs, base_len) = if view.hides_all() {
+            (0u32, 0u64)
+        } else {
+            let (mut count, mut len_sum) = self
+                .backend
+                .collection_stats(database_id, tid, index)
+                .map_err(FtsIndexError::backend)?;
+            if !view.hidden().is_empty() {
+                let hidden_ids: Vec<Surrogate> = view.hidden().iter().collect();
+                let lengths = self
+                    .backend
+                    .read_doc_lengths(database_id, tid, index, &hidden_ids)
+                    .map_err(FtsIndexError::backend)?;
+                for doc_len in lengths.into_iter().flatten() {
+                    count = count.saturating_sub(1);
+                    len_sum = len_sum.saturating_sub(u64::from(doc_len));
+                }
+            }
+            (count, len_sum)
+        };
+        let (delta_docs, delta_len) = view.corpus_delta();
+        let total_docs = base_docs.saturating_add(delta_docs);
+        let total_len = base_len.saturating_add(delta_len);
+        let avg_doc_len = if total_docs > 0 && total_len > 0 {
+            total_len as f32 / total_docs as f32
+        } else {
+            1.0
+        };
+        let staged_dfs = view.term_dfs(texts);
+        let dfs = blocks
+            .iter()
+            .zip(staged_dfs)
+            .map(|(term_blocks, staged_df)| {
+                base_visible_df(term_blocks, view).saturating_add(staged_df)
+            })
+            .collect();
+        Ok((total_docs, avg_doc_len, dfs))
     }
 
     /// The closest fuzzy term that matches a live document, with its blocks.
@@ -269,6 +328,28 @@ impl<B: FtsBackend> FtsIndex<B> {
         }
         Ok(compact)
     }
+}
+
+/// Document frequency of `blocks` excluding documents hidden by `view`.
+fn base_visible_df(blocks: &TermBlocks, view: &StagedView) -> u32 {
+    if view.hides_all() || blocks.df == 0 {
+        return 0;
+    }
+    let hidden = view.hidden();
+    if hidden.is_empty() {
+        return blocks.df;
+    }
+    if hidden.len().saturating_mul(16) < u64::from(blocks.df) {
+        let hidden_hits = hidden
+            .iter()
+            .filter(|&id| blocks.lookup(id).is_some())
+            .count();
+        return blocks
+            .df
+            .saturating_sub(u32::try_from(hidden_hits).unwrap_or(u32::MAX));
+    }
+    let visible = blocks.doc_ids().filter(|&id| !hidden.contains(id)).count();
+    u32::try_from(visible).unwrap_or(u32::MAX)
 }
 
 /// Whether `term` matches a document the reader sees: an indexed document

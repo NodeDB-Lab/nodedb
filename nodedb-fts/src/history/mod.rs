@@ -8,7 +8,7 @@
 //! index as a transaction sees its staged writes. The live documents
 //! indexed after the cut are hidden. The ended versions visible at the cut
 //! compete in the ranking from their tokens. Membership is exact at the
-//! cut. BM25 scores use the current corpus statistics. A backend stores the
+//! cut. BM25 scores use snapshot corpus statistics at the cut. A backend stores the
 //! rows through [`crate::backend::FtsHistoryWrite`].
 
 pub mod cut;

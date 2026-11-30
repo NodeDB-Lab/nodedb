@@ -139,10 +139,11 @@ impl<B: FtsBackend> DocScorer<'_, B> {
         let contributions: Vec<Option<f32>> = query
             .blocks
             .iter()
-            .map(|blocks| {
+            .zip(&query.dfs)
+            .map(|(blocks, &df)| {
                 blocks.lookup(doc_id).map(|(tf, fieldnorm)| {
                     term_score(
-                        crate::bm25::idf(blocks.df, query.total_docs),
+                        crate::bm25::idf(df, query.total_docs),
                         tf,
                         fieldnorm,
                         query.avg_doc_len,
@@ -267,5 +268,102 @@ mod tests {
         let scores = scorer.score(&[Surrogate(1), Surrogate(2)]).unwrap();
         assert_eq!(scores[0], DocScore::Absent);
         assert!(matches!(scores[1], DocScore::Match(_)));
+    }
+
+    #[test]
+    fn staged_doc_scorer_matches_committed_index_parity() {
+        let staged_idx = FtsIndex::new(MemoryBackend::new(), test_governor());
+        let committed_idx = FtsIndex::new(MemoryBackend::new(), test_governor());
+
+        let base_docs = [
+            (1u32, "rust kernel safety"),
+            (2, "rust old obsolete"),
+            (3, "rust web router"),
+            (4, "python scripting guide"),
+        ];
+        for (id, text) in base_docs {
+            staged_idx
+                .index_document(DB, T, "docs", Surrogate(id), text)
+                .unwrap();
+        }
+
+        // Committed index reflects: D1 kept, D2 deleted, D3 updated, D4 kept, D5 inserted.
+        let final_docs = [
+            (1u32, "rust kernel safety"),
+            (3, "rust tokio async server"),
+            (4, "python scripting guide"),
+            (5, "rust compiler memory"),
+        ];
+        for (id, text) in final_docs {
+            committed_idx
+                .index_document(DB, T, "docs", Surrogate(id), text)
+                .unwrap();
+        }
+
+        let mut hidden = SurrogateBitmap::new();
+        hidden.insert(Surrogate(2));
+        hidden.insert(Surrogate(3));
+        let staged_docs = vec![
+            StagedDoc {
+                doc_id: Surrogate(3),
+                tokens: staged_idx
+                    .analyze_for_collection(DB, T, "docs", "rust tokio async server")
+                    .unwrap(),
+            },
+            StagedDoc {
+                doc_id: Surrogate(5),
+                tokens: staged_idx
+                    .analyze_for_collection(DB, T, "docs", "rust compiler memory")
+                    .unwrap(),
+            },
+        ];
+        let view = StagedView::new(hidden, false, staged_docs);
+
+        let staged_scorer = staged_idx
+            .doc_scorer(DB, T, "docs", query("rust"), None, Some(view.clone()))
+            .unwrap();
+        let committed_scorer = committed_idx
+            .doc_scorer(DB, T, "docs", query("rust"), None, None)
+            .unwrap();
+
+        let probe = [
+            Surrogate(1),
+            Surrogate(2),
+            Surrogate(3),
+            Surrogate(4),
+            Surrogate(5),
+            Surrogate(99),
+        ];
+        let staged_scores = staged_scorer.score(&probe).unwrap();
+        let committed_scores = committed_scorer.score(&probe).unwrap();
+        for (staged, committed) in staged_scores.iter().zip(&committed_scores) {
+            match (staged, committed) {
+                (DocScore::Match(a), DocScore::Match(b)) => {
+                    assert!((a - b).abs() < 1e-6, "staged={a} committed={b}");
+                }
+                _ => assert_eq!(staged, committed),
+            }
+        }
+
+        // Search and DocScorer stay identical under the same staged view.
+        let hits = staged_idx
+            .search_staged(
+                DB,
+                T,
+                "docs",
+                FtsSearchParams {
+                    query: "rust",
+                    top_k: 10,
+                    fuzzy_enabled: false,
+                    mode: QueryMode::And,
+                    prefilter: None,
+                },
+                Some(&view),
+            )
+            .unwrap();
+        let hit_ids: Vec<Surrogate> = hits.iter().map(|h| h.doc_id).collect();
+        for (hit, score) in hits.iter().zip(staged_scorer.score(&hit_ids).unwrap()) {
+            assert_eq!(score, DocScore::Match(hit.score));
+        }
     }
 }

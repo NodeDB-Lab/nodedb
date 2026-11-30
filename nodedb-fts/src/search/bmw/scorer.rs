@@ -27,6 +27,9 @@ const EXHAUSTED: Surrogate = Surrogate(u32::MAX);
 pub struct BmwInput<'a> {
     /// Posting blocks of each query term.
     pub terms: &'a [TermBlocks],
+    /// Snapshot document frequency of each term, parallel to `terms`.
+    /// `None` uses each term's own `TermBlocks::df`.
+    pub term_dfs: Option<&'a [u32]>,
     /// Query word of each term, parallel to `terms`.
     pub term_groups: &'a [usize],
     /// Number of query words.
@@ -48,6 +51,8 @@ pub struct BmwInput<'a> {
 struct TermCursor<'a> {
     /// The term's posting blocks + skip index.
     term: &'a TermBlocks,
+    /// Snapshot document frequency used for IDF and upper bounds.
+    df: u32,
     /// Position of the term in the query's term list.
     term_idx: usize,
     /// Current block index within `term.blocks`.
@@ -63,22 +68,24 @@ struct TermCursor<'a> {
 impl<'a> TermCursor<'a> {
     fn new(
         term: &'a TermBlocks,
+        df: u32,
         term_idx: usize,
         total_docs: u32,
         avg_doc_len: f32,
         params: &Bm25Params,
     ) -> Self {
-        let idf = bm25::idf(term.df, total_docs);
+        let idf = bm25::idf(df, total_docs);
         let max_score = bm25::term_max_score(
             term.global_max_tf,
             term.global_min_fieldnorm,
-            term.df,
+            df,
             total_docs,
             avg_doc_len,
             params,
         );
         Self {
             term,
+            df,
             term_idx,
             block_idx: 0,
             pos_in_block: 0,
@@ -158,7 +165,7 @@ impl<'a> TermCursor<'a> {
         bm25::bm25_block_upper_bound(
             meta.block_max_tf,
             meta.block_min_fieldnorm,
-            self.term.df,
+            self.df,
             total_docs,
             avg_doc_len,
             params,
@@ -209,8 +216,14 @@ pub fn bmw_score(input: &BmwInput<'_>) -> TopKHeap {
     let mut cursors: Vec<TermCursor> = terms
         .iter()
         .enumerate()
-        .filter(|(_, tb)| tb.df > 0)
-        .map(|(idx, tb)| TermCursor::new(tb, idx, total_docs, avg_doc_len, params))
+        .filter_map(|(idx, tb)| {
+            let df = input
+                .term_dfs
+                .and_then(|d| d.get(idx).copied())
+                .unwrap_or(tb.df);
+            (tb.df > 0 && df > 0)
+                .then(|| TermCursor::new(tb, df, idx, total_docs, avg_doc_len, params))
+        })
         .collect();
 
     if cursors.is_empty() {
@@ -333,6 +346,7 @@ mod tests {
         let term_groups: Vec<usize> = (0..terms.len()).collect();
         bmw_score(&BmwInput {
             terms,
+            term_dfs: None,
             term_groups: &term_groups,
             groups: terms.len(),
             total_docs,
@@ -426,5 +440,53 @@ mod tests {
         let a = make_term(&common, 1);
         let b = make_term(&[150], 1);
         assert_eq!(run(&[a, b], 300, 1, None, None), vec![Surrogate(150)]);
+    }
+
+    #[test]
+    fn term_dfs_override_filters_zero_df_and_scores_with_snapshot_df() {
+        let params = Bm25Params::default();
+        let term = make_term(&[1, 2], 2);
+        let terms = [term];
+        let term_groups = [0usize];
+
+        let zero_df = bmw_score(&BmwInput {
+            terms: &terms,
+            term_dfs: Some(&[0]),
+            term_groups: &term_groups,
+            groups: 1,
+            total_docs: 10,
+            avg_doc_len: 100.0,
+            params: &params,
+            top_k: 5,
+            allow: None,
+            deny: None,
+            combine: Combine::Sum,
+        });
+        assert!(zero_df.into_sorted().is_empty());
+
+        let snapshot_df = bmw_score(&BmwInput {
+            terms: &terms,
+            term_dfs: Some(&[5]),
+            term_groups: &term_groups,
+            groups: 1,
+            total_docs: 10,
+            avg_doc_len: 100.0,
+            params: &params,
+            top_k: 5,
+            allow: None,
+            deny: None,
+            combine: Combine::Sum,
+        })
+        .into_sorted();
+        let expected = bm25::bm25_score(
+            2,
+            5,
+            smallfloat::decode(smallfloat::encode(100)),
+            10,
+            100.0,
+            &params,
+        );
+        assert_eq!(snapshot_df.len(), 2);
+        assert!((snapshot_df[0].score - expected).abs() < 1e-6);
     }
 }
