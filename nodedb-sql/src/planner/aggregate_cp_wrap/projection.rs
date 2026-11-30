@@ -13,7 +13,9 @@ use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
 use crate::planner::agg_naming::group_key_row_name;
 use crate::planner::aggregate_order::compute_output_order_by_item;
 use crate::planner::cp_projection::ast_calls_sequence_accessor;
-use crate::planner::group_key_bind::GroupKeyColumns;
+use crate::planner::group_key_bind::{
+    GroupKeyColumns, computed_key_row_names, require_grouped_columns,
+};
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;
@@ -200,6 +202,16 @@ pub(super) fn aggregate_cp_projection(
             .cloned()
             .chain(row.aggregates.iter().map(|a| a.alias.clone())),
     );
+    // Over joins, validate column qualifiers against `row.group_by` before
+    // `group_row_columns` drops qualifiers, so `o.id` never matches a group
+    // key `u.id` merely because their bare column name matches.
+    let multi_table = scope.tables.len() > 1;
+    let pre_rename_readable: Vec<String> = computed_key_row_names(row.group_by)
+        .into_iter()
+        .chain(row.aggregates.iter().map(|a| a.alias.clone()))
+        .collect();
+    let multi_row_scope = multi_table.then(|| scope.with_output_names(pre_rename_readable.clone()));
+    let eval_scope = multi_row_scope.as_ref().unwrap_or(&row_scope);
     let readable: Vec<&str> = row
         .row_names
         .iter()
@@ -207,7 +219,7 @@ pub(super) fn aggregate_cp_projection(
         .chain(row.aggregates.iter().map(|a| a.alias.as_str()))
         .collect();
     // A sub-expression equal to a computed key reads the key's row column.
-    let keys = GroupKeyColumns::new(row.group_by, &row_scope);
+    let keys = GroupKeyColumns::new(row.group_by, eval_scope);
 
     let mut projection = Vec::with_capacity(items.len());
     for (item, slots) in items.iter().zip(by_item) {
@@ -219,13 +231,21 @@ pub(super) fn aggregate_cp_projection(
             | ast::SelectItem::QualifiedWildcard(..) => continue,
         };
         if ast_calls_sequence_accessor(expr) {
-            let cp_scope = row_scope.clone().allowing_cp_functions();
+            let cp_scope = eval_scope.clone().allowing_cp_functions();
             let converted = convert_expr(&keys.bind(expr), &ColumnScope::Relations(&cp_scope))?;
             if let Some(name) = first_sequence_accessor(&converted) {
                 if contains_aggregate(expr, functions) {
                     return Err(SqlError::SequencePerRowUnsupported {
                         name: name.to_string(),
                     });
+                }
+                if multi_table {
+                    require_grouped_columns(
+                        &converted,
+                        row.group_by,
+                        &pre_rename_readable,
+                        &cp_scope,
+                    )?;
                 }
                 let expr = group_row_columns(converted, &names);
                 require_group_row_columns(&expr, &readable)?;
@@ -239,7 +259,10 @@ pub(super) fn aggregate_cp_projection(
             }
             continue;
         }
-        let expr = computed_over_group_row(expr, &row, &keys, &row_scope, functions)?;
+        let expr = computed_over_group_row(expr, &row, &keys, eval_scope, functions)?;
+        if multi_table {
+            require_grouped_columns(&expr, row.group_by, &pre_rename_readable, eval_scope)?;
+        }
         let expr = group_row_columns(expr, &names);
         require_group_row_columns(&expr, &readable)?;
         projection.push(Projection::Computed { expr, alias });

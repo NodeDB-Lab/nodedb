@@ -12,7 +12,6 @@ use crate::parser::normalize::normalize_ident;
 use crate::planner::aggregate::{
     extract_aggregates_from_projection, function_args_exprs, normalize_function_name,
 };
-use crate::planner::group_by::{expr_column_name, key_column_name};
 use crate::planner::group_key_bind::GroupKeyColumns;
 use crate::resolver::columns::TableScope;
 use crate::types::query::AggOutputSlot;
@@ -70,20 +69,9 @@ pub fn compute_output_order_by_item(
                 continue;
             }
         };
-        // Bare column that names one of the GROUP BY keys.
-        if let Some(name) = expr_column_name(expr)
-            && let Some(index) = group_by
-                .iter()
-                .position(|key| key_column_name(key) == Some(name.as_str()))
-        {
-            order.push(AggOutputSlot::GroupKey(index));
-            by_item.push(order);
-            continue;
-        }
-        // Computed expression that matches a GROUP BY key (`UPPER(label)`
-        // selected AND grouped). It is neither a bare column nor an
-        // aggregate, so it is classified before the grouping and aggregate
-        // checks below.
+        // GROUP BY key (`u.id`, `title`, or `UPPER(label)` selected AND grouped).
+        // `GroupKeyColumns::key_index` preserves relation qualifiers over joins
+        // while matching unqualified single-table references uniformly.
         if let Some(index) = keys.key_index(expr) {
             order.push(AggOutputSlot::GroupKey(index));
             by_item.push(order);

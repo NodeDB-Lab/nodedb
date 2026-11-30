@@ -173,13 +173,8 @@ pub fn group_by_output_aliases(
     scope: &TableScope,
 ) -> Vec<Option<String>> {
     let keys = GroupKeyColumns::new(group_by, scope);
-    group_by
-        .iter()
-        .enumerate()
-        .map(|(index, key)| match key_column_name(key) {
-            Some(name) => projection_alias_for_column(projection, name),
-            None => projection_alias_for_key(projection, &keys, index),
-        })
+    (0..group_by.len())
+        .map(|index| projection_alias_for_key(projection, &keys, index))
         .collect()
 }
 
@@ -208,20 +203,6 @@ pub fn key_column_name(key: &SqlExpr) -> Option<&str> {
         SqlExpr::Column { name, .. } => Some(name.as_str()),
         _ => None,
     }
-}
-
-/// The explicit alias of the projection item that references bare column
-/// `col`, if any. Only `expr AS alias` items where `expr` is that column
-/// (bare or qualified) qualify; unaliased items yield `None`.
-fn projection_alias_for_column(projection: &[ast::SelectItem], col: &str) -> Option<String> {
-    for item in projection {
-        if let ast::SelectItem::ExprWithAlias { expr, alias } = item
-            && expr_column_name(expr).is_some_and(|n| n == col)
-        {
-            return Some(normalize_ident(alias));
-        }
-    }
-    None
 }
 
 /// The bare column name referenced by an `ast::Expr`, when it is a simple or

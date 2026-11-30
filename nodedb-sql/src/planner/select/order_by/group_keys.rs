@@ -14,7 +14,9 @@ use sqlparser::ast;
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
-use crate::planner::group_key_bind::{GroupKeyColumns, computed_key_row_names};
+use crate::planner::group_key_bind::{
+    GroupKeyColumns, computed_key_row_names, require_grouped_columns,
+};
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::resolver::expr::convert_expr;
@@ -67,18 +69,23 @@ pub(in crate::planner::select) fn group_row_exprs<'e>(
         .chain(select_output_aliases(select_items))
         .collect();
     // The GROUP BY keys name the aggregate's input fields, so a key is
-    // compared with them in that naming.
+    // compared with them and checked against them in that naming.
     let key_scope = input_scope.with_output_names(output_names.iter().cloned());
     let keys = GroupKeyColumns::new(group_by, &key_scope);
-    // A bound computed key reads its `group_{index}` row column.
-    let row_scope = scope.with_output_names(
-        output_names
-            .iter()
-            .cloned()
-            .chain(computed_key_row_names(group_by)),
-    );
-    bound
+    let check_names: Vec<String> = output_names
         .iter()
-        .map(|expr| convert_expr(&keys.bind(expr), &ColumnScope::Relations(&row_scope)))
-        .collect()
+        .cloned()
+        .chain(computed_key_row_names(group_by))
+        .collect();
+    let check_scope = input_scope.with_output_names(check_names.iter().cloned());
+    // A bound computed key reads its `group_{index}` row column.
+    let row_scope = scope.with_output_names(check_names.iter().cloned());
+    let mut out = Vec::with_capacity(bound.len());
+    for expr in &bound {
+        let keyed = keys.bind(expr);
+        let checked = convert_expr(&keyed, &ColumnScope::Relations(&check_scope))?;
+        require_grouped_columns(&checked, group_by, &check_names, &check_scope)?;
+        out.push(convert_expr(&keyed, &ColumnScope::Relations(&row_scope))?);
+    }
+    Ok(out)
 }
