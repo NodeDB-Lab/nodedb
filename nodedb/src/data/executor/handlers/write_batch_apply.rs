@@ -2,7 +2,8 @@
 
 //! Actual per-request policy and UNIQUE proofs inside shared-IO transactions.
 
-use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response};
+use crate::bridge::dispatch::JournalGroup;
+use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::enforcement::unique::{PostImage, UniqueJudge};
 use crate::data::executor::handlers::point::apply_put::{PointPutOutcome, PointPutParams};
@@ -241,5 +242,127 @@ impl CoreLoop {
             &rows,
         )?;
         Ok(Some(document))
+    }
+
+    /// Reverse the in-memory side effects of batched puts whose shared
+    /// transaction drops uncommitted: the cache entry each put wrote and the
+    /// R-tree, vector and sparse entries of each applied put, last put first.
+    ///
+    /// Returns `Some(RollbackFailed)` when an entry did not reverse. The
+    /// core's state is then unknown, so this fail-stops it, and every task
+    /// of the batch reports that code.
+    pub(super) fn abandon_batched_puts(
+        &mut self,
+        batch: &[ExecutionTask],
+        results: &mut [Result<PointPutOutcome, Response>],
+    ) -> Option<ErrorCode> {
+        let mut undone: crate::Result<()> = Ok(());
+        for (task, result) in batch.iter().zip(results.iter_mut()).rev() {
+            let PhysicalPlan::Document(DocumentOp::PointPut {
+                collection,
+                surrogate,
+                ..
+            }) = task.plan()
+            else {
+                continue;
+            };
+            let database_id = task.request.database_id.as_u64();
+            let tid = task.request.tenant_id.as_u64();
+            let key = crate::engine::document::store::StorageKey::for_surrogate(*surrogate);
+            // A failed put can have cached its row before it failed.
+            self.doc_cache
+                .invalidate(database_id, tid, collection.as_str(), &key);
+            if let Ok(outcome) = result {
+                let memory_undo = std::mem::take(&mut outcome.memory_undo);
+                let row = self.undo_memory_effects(database_id, tid, memory_undo);
+                undone = undone.and(row);
+            }
+        }
+        let fatal = ErrorCode::from(undone.err()?);
+        self.fail_stop_on_rollback_code(&fatal);
+        Some(fatal)
+    }
+
+    /// Whether a put requires the canonical row-image hooks and statement boundary.
+    /// Shared batches bypass these hooks, so these puts run through `poll_one`.
+    ///
+    /// A pinned put judges by its pinned config, so the hooks come from its
+    /// pin: the current config when the digests match, else the pin's wire
+    /// form. A put that carries no pin of its collection, or whose pin does
+    /// not decode, needs no hook: the batch refuses it before any write.
+    pub(super) fn requires_point_put_hooks(&self, task: &ExecutionTask) -> bool {
+        let PhysicalPlan::Document(DocumentOp::PointPut { collection, .. }) = task.plan() else {
+            return false;
+        };
+        let key = (
+            task.request.database_id,
+            task.request.tenant_id,
+            collection.as_str().to_string(),
+        );
+        let current = self.doc_configs.get(&key);
+        let hooks = |enforcement: &nodedb_physical::physical_plan::EnforcementOptions| {
+            enforcement.hash_chain || enforcement.has_image_enforcement()
+        };
+        let Some(pins) = task.request.config_pins.as_deref() else {
+            return current.is_some_and(|config| hooks(&config.enforcement));
+        };
+        let Some(pin) = pins.config_named(
+            task.request.database_id,
+            task.request.tenant_id,
+            collection.as_str(),
+        ) else {
+            return false;
+        };
+        if let Some(config) = current
+            && config.digest != 0
+            && config.digest == pin.digest
+        {
+            return hooks(&config.enforcement);
+        }
+        match zerompk::from_msgpack::<nodedb_physical::physical_plan::DocConfigWire>(
+            pin.wire.as_slice(),
+        ) {
+            Ok(wire) => hooks(&wire.enforcement),
+            Err(_) => false,
+        }
+    }
+
+    /// Store the write sets of the journalled tasks of `batch`, finish the
+    /// journalled run, then send every response.
+    pub(super) fn finish_journalled_batch(
+        &mut self,
+        batch: &[ExecutionTask],
+        groups: Vec<Option<JournalGroup>>,
+        mut responses: Vec<(Response, crate::diag::LostResponseWrite)>,
+    ) {
+        if groups.iter().any(Option::is_some) {
+            let mut captures = Vec::new();
+            let mut unstored = None;
+            for ((task, group), (response, _)) in batch.iter().zip(groups).zip(&responses) {
+                let Some(group) = group else {
+                    continue;
+                };
+                match self.write_set_capture(task, group, response) {
+                    Ok(capture) => captures.push(capture),
+                    Err(error) => unstored = Some(error),
+                }
+            }
+            let stored = if let Some(error) = unstored {
+                self.abandon_journalled(&error);
+                Err(error)
+            } else {
+                self.finish_journalled(&captures)
+            };
+            if let Err(error) = stored {
+                let code = ErrorCode::from(error);
+                for (response, _) in &mut responses {
+                    response.status = Status::Error;
+                    response.error_code = Some(Box::new(code.clone()));
+                }
+            }
+        }
+        for (response, write) in responses {
+            self.send_response(response, write);
+        }
     }
 }

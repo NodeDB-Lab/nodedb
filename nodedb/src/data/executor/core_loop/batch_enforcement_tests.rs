@@ -187,7 +187,7 @@ fn a_hooked_put_stops_batch_collection_without_reordering_the_plain_prefix() {
     assert_eq!(core.pending_count(), 3);
     assert_eq!(
         core.task_queue
-            .front()
+            .peek_next(core.drain_cycle)
             .expect("front")
             .request_id()
             .as_u64(),
@@ -196,7 +196,7 @@ fn a_hooked_put_stops_batch_collection_without_reordering_the_plain_prefix() {
     assert!(core.poll_one());
     assert_eq!(
         core.task_queue
-            .front()
+            .peek_next(core.drain_cycle)
             .expect("front")
             .request_id()
             .as_u64(),
@@ -207,7 +207,7 @@ fn a_hooked_put_stops_batch_collection_without_reordering_the_plain_prefix() {
     assert_eq!(balance(&core).as_deref(), Some("125"));
     assert_eq!(
         core.task_queue
-            .front()
+            .peek_next(core.drain_cycle)
             .expect("front")
             .request_id()
             .as_u64(),

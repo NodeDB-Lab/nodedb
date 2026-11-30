@@ -2,29 +2,14 @@
 
 //! Three-tier priority task queue for the Data Plane core loop.
 //!
-//! Replaces the single `VecDeque<ExecutionTask>` with three queues:
+//! Tiers and 14-slot drain budgets: Critical (`Critical`, 8), High (`High`, 4),
+//! Low (`Normal` / `Background`, 2). Empty or barrier-blocked tiers donate
+//! unused slots to the next tier in `tier_order(cycle)` so lower-priority work
+//! never starves under sustained Critical load.
 //!
-//! | Tier     | Priorities          | Drain budget per cycle |
-//! |----------|---------------------|------------------------|
-//! | Critical | `Critical`          | 8 slots                |
-//! | High     | `High`              | 4 slots                |
-//! | Low      | `Normal`,`Background`| 2 slots               |
-//!
-//! **Drain algorithm.** Each call to [`PriorityQueues::pop_next`] pulls one
-//! task using the 8:4:2 ratio. Empty tiers donate their unused slots to the
-//! next lower tier so no cycle is wasted when, e.g., Critical is empty.
-//!
-//! **Starvation prevention.** Because lower-priority work always gets at least
-//! 2 slots *and* inherits unused upper-tier slots, it can never be permanently
-//! starved even under sustained Critical load.
-//!
-//! **Snapshot barriers.** Every task carries its arrival sequence on this
-//! core. A tenant snapshot is a barrier: it runs only after every task that
-//! arrived before it, in any tier, and every task that arrived after it waits,
-//! in any tier, until it has run. The dispatcher keeps each database's
-//! requests in dispatch order on the ring, and a snapshot reads only its own
-//! database, so the snapshot sees exactly the writes of its database
-//! dispatched before it.
+//! **Snapshot barriers.** Each task carries a monotonic arrival sequence on
+//! this core. A tenant snapshot barrier runs only after every earlier task
+//! across all tiers, and later tasks in all tiers wait until it runs.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -39,20 +24,15 @@ const BUDGET_CRITICAL: usize = 8;
 const BUDGET_HIGH: usize = 4;
 const BUDGET_LOW: usize = 2;
 
-/// The first arrival sequence. A task put back at the front of the queue
-/// takes a sequence below every queued one, so the sequence starts high.
+/// Initial arrival sequence; tasks pushed to the front decrement below this.
 const FIRST_SEQUENCE: u64 = 1 << 62;
 
 /// A task held in the priority queue alongside its enqueue timestamp.
-///
-/// The timestamp is used to record IO wait latency in `IoMetrics`.
 pub struct QueuedTask {
     pub task: ExecutionTask,
-    /// Nanosecond timestamp (from `Instant`) captured when the task was
-    /// pushed.  Used by the IO metrics path to compute wait time.
+    /// Enqueue timestamp for `IoMetrics` wait-latency accounting.
     pub enqueued_at: Instant,
-    /// Arrival sequence on this core. Each tier holds its tasks in rising
-    /// sequence.
+    /// Arrival sequence on this core; each tier holds rising sequences.
     seq: u64,
 }
 
@@ -66,7 +46,6 @@ impl QueuedTask {
     }
 }
 
-/// Whether `task` is a barrier: a tenant snapshot.
 fn is_barrier(task: &ExecutionTask) -> bool {
     matches!(
         task.request.plan,
@@ -91,19 +70,12 @@ impl Tier {
     }
 }
 
-/// Three-tier bounded-ratio priority queue.
-///
-/// `!Send` — lives on a single Data Plane core alongside `CoreLoop`.
+/// Three-tier bounded-ratio priority queue (`!Send`, single Data Plane core).
 pub struct PriorityQueues {
-    /// `Critical` priority tasks.
     critical: VecDeque<QueuedTask>,
-    /// `High` priority tasks.
     high: VecDeque<QueuedTask>,
-    /// `Normal` and `Background` priority tasks (merged low tier).
     low: VecDeque<QueuedTask>,
-    /// The sequence the next pushed task takes.
     next_seq: u64,
-    /// The sequences of queued barriers, rising.
     barriers: VecDeque<u64>,
 }
 
@@ -166,17 +138,36 @@ impl PriorityQueues {
         Some(queued)
     }
 
-    /// Queue `task` at `seq` on its tier: at the back when `front` is false.
-    fn insert(&mut self, task: ExecutionTask, seq: u64, front: bool) {
-        let tier = Tier::of(&task);
-        if is_barrier(&task) {
+    fn lowest_seq(&self) -> u64 {
+        [Tier::Critical, Tier::High, Tier::Low]
+            .into_iter()
+            .filter_map(|tier| self.tier(tier).front().map(|t| t.seq))
+            .min()
+            .unwrap_or(self.next_seq)
+    }
+
+    fn tier_order(cycle: usize) -> [Tier; 3] {
+        const CYCLE_LEN: usize = BUDGET_CRITICAL + BUDGET_HIGH + BUDGET_LOW;
+        let pos = cycle % CYCLE_LEN;
+        if pos < BUDGET_CRITICAL {
+            [Tier::Critical, Tier::High, Tier::Low]
+        } else if pos < BUDGET_CRITICAL + BUDGET_HIGH {
+            [Tier::High, Tier::Critical, Tier::Low]
+        } else {
+            [Tier::Low, Tier::High, Tier::Critical]
+        }
+    }
+
+    /// Queue `queued` on its tier: at the back when `front` is false.
+    fn insert_queued(&mut self, queued: QueuedTask, front: bool) {
+        let tier = Tier::of(&queued.task);
+        if is_barrier(&queued.task) {
             if front {
-                self.barriers.push_front(seq);
+                self.barriers.push_front(queued.seq);
             } else {
-                self.barriers.push_back(seq);
+                self.barriers.push_back(queued.seq);
             }
         }
-        let queued = QueuedTask::new(task, seq);
         if front {
             self.tier_mut(tier).push_front(queued);
         } else {
@@ -188,7 +179,7 @@ impl PriorityQueues {
     pub fn push(&mut self, task: ExecutionTask) {
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.insert(task, seq, false);
+        self.insert_queued(QueuedTask::new(task, seq), false);
     }
 
     /// Total tasks across all tiers.
@@ -216,12 +207,10 @@ impl PriorityQueues {
         self.low.len()
     }
 
-    /// Peek at the front task that can run, without removing it.
-    ///
-    /// Returns the highest-priority task that can run (Critical → High →
-    /// Low). Used by `poll_write_batch` to decide whether to start a batch.
-    pub fn front(&self) -> Option<&ExecutionTask> {
-        [Tier::Critical, Tier::High, Tier::Low]
+    /// Peek at the next runnable task according to the 8:4:2 drain ratio at
+    /// `cycle`, without removing it or advancing `cycle`.
+    pub fn peek_next(&self, cycle: usize) -> Option<&ExecutionTask> {
+        Self::tier_order(cycle)
             .into_iter()
             .find(|&tier| self.front_runs(tier))
             .and_then(|tier| self.tier(tier).front())
@@ -231,7 +220,7 @@ impl PriorityQueues {
     /// Remove and return the highest-priority task that can run, without
     /// applying the drain ratio.
     ///
-    /// Used by `poll_write_batch` when collecting a write-coalesce batch.
+    /// Used only by fail-stop drain when refusing all queued tasks.
     pub fn pop_front(&mut self) -> Option<ExecutionTask> {
         self.pop_tier(Tier::Critical)
             .or_else(|| self.pop_tier(Tier::High))
@@ -268,50 +257,27 @@ impl PriorityQueues {
         }
     }
 
-    /// Push a task back to the front of the queue.
-    ///
-    /// Used by `poll_write_batch` to return tasks that could not be batched.
-    /// The task takes a sequence below every queued task, so it is the next
-    /// candidate for its tier and stays ahead of every barrier.
+    /// Push a task back to the front of its tier ahead of every queued task and barrier.
     pub fn push_front(&mut self, task: ExecutionTask) {
-        let lowest = [Tier::Critical, Tier::High, Tier::Low]
-            .into_iter()
-            .filter_map(|tier| self.tier(tier).front().map(|t| t.seq))
-            .min()
-            .unwrap_or(self.next_seq);
-        self.insert(task, lowest - 1, true);
+        let seq = self.lowest_seq() - 1;
+        self.insert_queued(QueuedTask::new(task, seq), true);
     }
 
-    /// Pop the next task according to the 8:4:2 drain ratio.
+    /// Push a previously popped `QueuedTask` back to the front of its tier,
+    /// preserving its original `enqueued_at` timestamp.
+    pub fn push_front_queued(&mut self, mut queued: QueuedTask) {
+        queued.seq = self.lowest_seq() - 1;
+        self.insert_queued(queued, true);
+    }
+
+    /// Pop the next runnable task according to the 8:4:2 drain ratio.
     ///
-    /// Each call to `pop_next` pulls one task from whichever tier has
-    /// remaining budget in the current cycle.  Once a tier's budget for the
-    /// cycle is exhausted the next lower tier is tried; if *that* is also
-    /// exhausted or empty the remaining budget cascades further down. A tier
-    /// whose front task waits behind a barrier counts as empty.
-    ///
-    /// Cycle state is maintained via the mutable `cycle` counter passed by
-    /// the caller (reset to 0 to start a new cycle).  The cycle counter
-    /// counts tasks already dequeued in the current 14-slot window
-    /// (8 + 4 + 2 = 14).
-    ///
-    /// Returns `None` when all tiers are empty.
+    /// Empty tiers and tiers blocked behind a barrier donate their slots to the
+    /// next tier in `tier_order(*cycle)`. Advances `cycle` when a task is popped.
     pub fn pop_next(&mut self, cycle: &mut usize) -> Option<QueuedTask> {
-        // Within a 14-slot window: slots 0–7 = Critical, 8–11 = High, 12–13 = Low.
-        // When a preferred tier is empty its slots go to the next lower tier.
-
-        const CYCLE_LEN: usize = BUDGET_CRITICAL + BUDGET_HIGH + BUDGET_LOW; // 14
-
-        let pos = *cycle % CYCLE_LEN;
-
-        let order = if pos < BUDGET_CRITICAL {
-            [Tier::Critical, Tier::High, Tier::Low]
-        } else if pos < BUDGET_CRITICAL + BUDGET_HIGH {
-            [Tier::High, Tier::Critical, Tier::Low]
-        } else {
-            [Tier::Low, Tier::High, Tier::Critical]
-        };
-        let task = order.into_iter().find_map(|tier| self.pop_tier(tier));
+        let task = Self::tier_order(*cycle)
+            .into_iter()
+            .find_map(|tier| self.pop_tier(tier));
 
         if task.is_some() {
             *cycle = cycle.wrapping_add(1);
@@ -329,52 +295,20 @@ impl Default for PriorityQueues {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
-    use crate::bridge::envelope::{Priority, Request};
-    use crate::data::executor::task::ExecutionTask;
-    use crate::event::EventSource;
-    use crate::types::{DatabaseId, ReadConsistency, RequestId, TenantId, TraceId, VShardId};
-    use nodedb_physical::physical_plan::PhysicalPlan;
-    use nodedb_physical::physical_plan::meta::MetaOp;
+    use crate::data::executor::core_loop::tests::make_request;
+    use crate::types::RequestId;
 
     fn make_task(priority: Priority) -> ExecutionTask {
-        ExecutionTask::new(Request {
-            request_id: RequestId::new(1),
-            tenant_id: TenantId::new(1),
-            database_id: DatabaseId::DEFAULT,
-            vshard_id: VShardId::new(0),
-            stream: crate::bridge::envelope::RequestStream::Internal,
-            plan: PhysicalPlan::Meta(MetaOp::Compact),
-            deadline: Instant::now() + Duration::from_secs(60),
-            priority,
-            trace_id: TraceId::ZERO,
-            consistency: ReadConsistency::Eventual,
-            idempotency_key: None,
-            event_source: EventSource::User,
-            user_roles: vec![],
-            user_id: None,
-            statement_digest: None,
-            txn_id: None,
-            wal_lsn: None,
-            resolved_now_ms: None,
-            commit_hlc: None,
-            system_ordinal: None,
-            config_pins: None,
-            admission: crate::bridge::envelope::Admission::Exempt(
-                crate::bridge::envelope::ExemptReason::Read,
-            ),
-        })
+        let mut req = make_request(PhysicalPlan::Meta(MetaOp::Compact));
+        req.priority = priority;
+        ExecutionTask::new(req)
     }
 
-    /// Feed equal numbers of all three tiers; verify drain order reflects
-    /// the 8:4:2 ratio within each 14-slot cycle.
+    /// Feed one cycle's worth of all three tiers; verify drain counts match 8:4:2.
     #[test]
     fn drain_respects_ratio() {
         let mut q = PriorityQueues::new();
-
-        // Push 8 Critical, 4 High, 2 Low (exactly one cycle's worth).
         for _ in 0..8 {
             q.push(make_task(Priority::Critical));
         }
@@ -384,42 +318,26 @@ mod tests {
         for _ in 0..2 {
             q.push(make_task(Priority::Normal));
         }
-
-        let mut cycle = 0usize;
-        let mut critical_count = 0usize;
-        let mut high_count = 0usize;
-        let mut low_count = 0usize;
-
+        let (mut cycle, mut critical, mut high, mut low) = (0usize, 0usize, 0usize, 0usize);
         while let Some(qt) = q.pop_next(&mut cycle) {
             match qt.task.request.priority {
-                Priority::Critical => critical_count += 1,
-                Priority::High => high_count += 1,
-                Priority::Normal | Priority::Background => low_count += 1,
+                Priority::Critical => critical += 1,
+                Priority::High => high += 1,
+                Priority::Normal | Priority::Background => low += 1,
             }
         }
-
-        assert_eq!(critical_count, 8);
-        assert_eq!(high_count, 4);
-        assert_eq!(low_count, 2);
+        assert_eq!((critical, high, low), (8, 4, 2));
     }
 
-    /// Push 100 Critical + 100 Normal; verify that all Normal tasks eventually
-    /// drain (no permanent starvation).
+    /// Push 100 Critical + 100 Normal; verify all Normal tasks drain (no starvation).
     #[test]
     fn no_permanent_starvation() {
         let mut q = PriorityQueues::new();
-
         for _ in 0..100 {
             q.push(make_task(Priority::Critical));
-        }
-        for _ in 0..100 {
             q.push(make_task(Priority::Normal));
         }
-
-        let mut cycle = 0usize;
-        let mut normal_drained = 0usize;
-        let mut total = 0usize;
-
+        let (mut cycle, mut normal_drained, mut total) = (0usize, 0usize, 0usize);
         while let Some(qt) = q.pop_next(&mut cycle) {
             total += 1;
             if matches!(
@@ -429,31 +347,26 @@ mod tests {
                 normal_drained += 1;
             }
         }
-
-        assert_eq!(total, 200, "all 200 tasks must drain");
-        assert_eq!(normal_drained, 100, "all 100 Normal tasks must drain");
+        assert_eq!((total, normal_drained), (200, 100));
     }
 
-    /// Verify empty-tier slot donation: 8 Critical-only tasks drain without
-    /// stalling when High and Low tiers are empty.
+    /// Verify empty-tier slot donation: Critical-only tasks drain without stalling.
     #[test]
     fn empty_tier_slot_donation() {
         let mut q = PriorityQueues::new();
-
         for _ in 0..16 {
             q.push(make_task(Priority::Critical));
         }
-
-        let mut cycle = 0usize;
-        let mut drained = 0usize;
+        let (mut cycle, mut drained) = (0usize, 0usize);
         while q.pop_next(&mut cycle).is_some() {
             drained += 1;
         }
         assert_eq!(drained, 16);
     }
 
-    fn snapshot_task() -> ExecutionTask {
+    fn snapshot_task(id: u64) -> ExecutionTask {
         let mut task = make_task(Priority::Normal);
+        task.request.request_id = RequestId::new(id);
         task.request.plan = PhysicalPlan::Meta(MetaOp::CreateTenantSnapshot {
             tenant_id: 1,
             cut_watermark: None,
@@ -470,53 +383,45 @@ mod tests {
     }
 
     fn drain_ids(q: &mut PriorityQueues) -> Vec<u64> {
-        let mut cycle = 0usize;
-        let mut ids = Vec::new();
+        let (mut cycle, mut ids) = (0usize, Vec::new());
         while let Some(qt) = q.pop_next(&mut cycle) {
             ids.push(qt.task.request_id().as_u64());
         }
         ids
     }
 
-    /// A High write that arrived before a tenant snapshot runs before it, and
-    /// one that arrived after it runs after it, whatever the tier ratio does.
+    /// Writes before a tenant snapshot run before it; writes after run after it.
     #[test]
     fn a_snapshot_is_a_barrier_across_tiers() {
         let mut q = PriorityQueues::new();
         q.push(tagged(Priority::High, 1));
         q.push(tagged(Priority::Normal, 2));
-        let mut snapshot = snapshot_task();
-        snapshot.request.request_id = RequestId::new(3);
-        q.push(snapshot);
+        q.push(snapshot_task(3));
         q.push(tagged(Priority::High, 4));
         q.push(tagged(Priority::Critical, 5));
         q.push(tagged(Priority::Normal, 6));
 
         let ids = drain_ids(&mut q);
         let at = |id: u64| ids.iter().position(|&x| x == id).expect("drained");
-        assert!(at(1) < at(3), "the earlier High write is visible: {ids:?}");
         assert!(
-            at(2) < at(3),
-            "the earlier Normal write is visible: {ids:?}"
+            at(1) < at(3) && at(2) < at(3),
+            "earlier writes first: {ids:?}"
         );
         for later in [4, 5, 6] {
-            assert!(at(3) < at(later), "a later write waits: {ids:?}");
+            assert!(at(3) < at(later), "later write waits: {ids:?}");
         }
         assert_eq!(ids.len(), 6);
     }
 
-    /// `pop_front` and `front` honor the barrier, and a task put back stays
-    /// ahead of it.
+    /// `pop_front` and `peek_next` honor barriers, and `push_front` stays ahead.
     #[test]
     fn pop_front_honors_the_barrier_and_push_front_stays_ahead() {
         let mut q = PriorityQueues::new();
         q.push(tagged(Priority::Normal, 1));
-        let mut snapshot = snapshot_task();
-        snapshot.request.request_id = RequestId::new(2);
-        q.push(snapshot);
+        q.push(snapshot_task(2));
         q.push(tagged(Priority::Critical, 3));
 
-        assert_eq!(q.front().map(|t| t.request_id().as_u64()), Some(1));
+        assert_eq!(q.peek_next(0).map(|t| t.request_id().as_u64()), Some(1));
         let first = q.pop_front().expect("the earlier write");
         assert_eq!(first.request_id().as_u64(), 1);
         q.push_front(first);
@@ -530,9 +435,7 @@ mod tests {
     #[test]
     fn a_removed_barrier_releases_later_tasks() {
         let mut q = PriorityQueues::new();
-        let mut snapshot = snapshot_task();
-        snapshot.request.request_id = RequestId::new(1);
-        q.push(snapshot);
+        q.push(snapshot_task(1));
         q.push(tagged(Priority::High, 2));
         let pos = q
             .iter()
@@ -540,5 +443,58 @@ mod tests {
             .expect("queued");
         q.remove(pos);
         assert_eq!(drain_ids(&mut q), [2]);
+    }
+
+    /// `peek_next(cycle)` matches `pop_next(&mut cycle)` across all 14 slots of
+    /// the 8:4:2 cycle and after wrapping back to slot 0.
+    #[test]
+    fn peek_next_matches_pop_next_across_full_cycle() {
+        let mut q = PriorityQueues::new();
+        for id in 1..=10 {
+            q.push(tagged(Priority::Critical, id));
+        }
+        for id in 101..=106 {
+            q.push(tagged(Priority::High, id));
+        }
+        for id in 201..=204 {
+            q.push(tagged(Priority::Normal, id));
+        }
+
+        let expected: [u64; 15] = [
+            1, 2, 3, 4, 5, 6, 7, 8, // slots 0..8: Critical
+            101, 102, 103, 104, // slots 8..12: High
+            201, 202, // slots 12..14: Low
+            9,   // slot 14 wraps to Critical
+        ];
+        let mut cycle = 0usize;
+        for want in expected {
+            let peeked = q.peek_next(cycle).map(|t| t.request_id().as_u64());
+            let popped = q
+                .pop_next(&mut cycle)
+                .map(|qt| qt.task.request_id().as_u64());
+            assert_eq!(peeked, Some(want));
+            assert_eq!(popped, Some(want));
+        }
+    }
+
+    /// `peek_next` respects snapshot barriers regardless of `cycle` slot preference.
+    #[test]
+    fn peek_next_respects_barriers() {
+        let mut q = PriorityQueues::new();
+        q.push(tagged(Priority::Normal, 1));
+        q.push(snapshot_task(2));
+        q.push(tagged(Priority::Critical, 3));
+
+        let mut cycle = 0usize;
+        for want in [1, 2, 3] {
+            // Even at Critical-preferred cycle slots, tasks behind the barrier wait.
+            assert_eq!(
+                q.peek_next(cycle).map(|t| t.request_id().as_u64()),
+                Some(want)
+            );
+            let popped = q.pop_next(&mut cycle).expect("task");
+            assert_eq!(popped.task.request_id().as_u64(), want);
+        }
+        assert!(q.peek_next(cycle).is_none());
     }
 }
