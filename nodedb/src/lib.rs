@@ -32,6 +32,7 @@ mod error_from_graph;
 mod error_from_spatial;
 mod error_from_valid_time;
 pub mod event;
+pub(crate) mod sync_refusal_classify;
 // The fail-point framework lives in `nodedb-types` so crates below this one
 // (`nodedb-wal` in particular) inject into the same process-wide registry.
 // `nodedb_types::fail_point` resolves in both the type namespace (the module,

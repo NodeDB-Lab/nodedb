@@ -217,6 +217,64 @@ impl CoreLoop {
         )
     }
 
+    /// Classify a pre-mutation `ErrorCode` for a sync frame, returning
+    /// [`Self::sync_reject_response`] on deterministic refusal or
+    /// [`Self::response_error`] otherwise.
+    pub(in crate::data::executor) fn sync_or_error_response(
+        &mut self,
+        task: &ExecutionTask,
+        code: ErrorCode,
+        field: &str,
+        provenance: Option<&SyncProvenance>,
+    ) -> Response {
+        if let Some(prov) = provenance.filter(|p| p.producer_id != 0)
+            && let Some(violation) =
+                crate::sync_refusal_classify::classify_sync_refusal(&code, field)
+        {
+            return self.sync_reject_response(task, violation, prov);
+        }
+        self.response_error(task, code)
+    }
+
+    /// Convert an error [`Response`] into [`Self::sync_reject_response`] when
+    /// `provenance` carries a non-zero producer and its error code classifies
+    /// as a deterministic refusal; otherwise return `response` unchanged.
+    pub(in crate::data::executor) fn sync_refuse_or_response(
+        &mut self,
+        task: &ExecutionTask,
+        response: Response,
+        field: &str,
+        provenance: Option<&SyncProvenance>,
+    ) -> Response {
+        if response.status != crate::bridge::envelope::Status::Ok
+            && let Some(prov) = provenance.filter(|p| p.producer_id != 0)
+            && let Some(code) = response.error_code.as_deref()
+            && let Some(violation) =
+                crate::sync_refusal_classify::classify_sync_refusal(code, field)
+        {
+            return self.sync_reject_response(task, violation, prov);
+        }
+        response
+    }
+
+    /// Reject a malformed sync payload terminally for a non-zero producer, or
+    /// return [`ErrorCode::Internal`] for local / producer-zero callers.
+    pub(in crate::data::executor) fn sync_malformed_or_internal(
+        &mut self,
+        task: &ExecutionTask,
+        detail: String,
+        provenance: Option<&SyncProvenance>,
+    ) -> Response {
+        if let Some(prov) = provenance.filter(|p| p.producer_id != 0) {
+            return self.sync_reject_response(
+                task,
+                nodedb_types::sync::violation::ViolationType::MalformedDelta { detail },
+                prov,
+            );
+        }
+        self.response_error(task, ErrorCode::Internal { detail })
+    }
+
     fn sync_outcome_response(&self, task: &ExecutionTask, gate_result: SyncAckResult) -> Response {
         match zerompk::to_msgpack_vec(&gate_result) {
             Ok(bytes) => self.response_with_payload(task, bytes),
