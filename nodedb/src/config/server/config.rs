@@ -287,7 +287,15 @@ mod tests {
         assert!(cfg.server.ports.resp.is_none());
         assert!(cfg.server.ports.ilp.is_none());
         assert!(cfg.server.data_plane_cores >= 1);
-        assert_eq!(cfg.server.memory_limit, 1024 * 1024 * 1024);
+        assert_eq!(
+            cfg.server.memory_limit,
+            super::super::memory_detect::default_memory_limit()
+        );
+        assert!(cfg.server.memory_limit >= super::super::memory_detect::MIN_MEMORY_LIMIT);
+        let budgets = cfg.engines.to_byte_budgets(cfg.server.memory_limit);
+        for &engine in nodedb_mem::EngineId::ALL {
+            assert!(budgets.get(engine) > 0, "{engine} has a zero byte budget");
+        }
     }
 
     #[test]

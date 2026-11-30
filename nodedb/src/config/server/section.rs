@@ -123,7 +123,7 @@ fn default_data_plane_cores() -> usize {
 }
 
 fn default_memory_limit() -> usize {
-    1024 * 1024 * 1024 // 1 GiB
+    super::memory_detect::default_memory_limit()
 }
 
 fn default_max_connections() -> usize {
@@ -177,7 +177,11 @@ mod tests {
     fn defaults_match_documented_values() {
         let s = ServerSection::default();
         assert_eq!(s.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
-        assert_eq!(s.memory_limit, 1024 * 1024 * 1024);
+        assert_eq!(
+            s.memory_limit,
+            super::super::memory_detect::default_memory_limit()
+        );
+        assert!(s.memory_limit >= super::super::memory_detect::MIN_MEMORY_LIMIT);
         assert!(s.data_plane_cores >= 1);
         assert_eq!(s.max_connections, 4096);
         assert_eq!(s.log_format, LogFormat::Text);
