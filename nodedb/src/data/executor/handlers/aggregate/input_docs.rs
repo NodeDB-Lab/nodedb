@@ -5,6 +5,7 @@
 
 use crate::bridge::envelope::{ErrorCode, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget_rows::BudgetedScan;
 use crate::data::executor::task::ExecutionTask;
 
@@ -61,12 +62,14 @@ impl CoreLoop {
         if let Err(e) = self.prepare_collection_scan(did, tid, collection) {
             return Err(Box::new(self.response_error(task, ErrorCode::from(e))));
         }
+        let deadline = DeadlineCheck::for_task(task);
         let scanned = self.scan_collection_within_budget(BudgetedScan {
             database_id: did,
             tenant_id: tid,
             collection,
             filters: &[],
             budget_bytes: self.query_tuning.max_scan_result_bytes,
+            deadline: &deadline,
         });
         scanned.map_err(|e| Box::new(self.response_error(task, ErrorCode::from(e))))
     }

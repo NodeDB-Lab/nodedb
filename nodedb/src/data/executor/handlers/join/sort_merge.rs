@@ -13,6 +13,7 @@ use super::support::row_qualifier;
 use super::{SortMergeJoinParams, merge_join_docs_binary};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 
 impl CoreLoop {
@@ -47,6 +48,7 @@ impl CoreLoop {
 
         // Each side reads every row under the per-query byte budget. A side
         // past it fails with `ResourcesExhausted` before the next side reads.
+        let deadline = DeadlineCheck::for_task(task);
         let budget = self.query_tuning.max_scan_result_bytes;
 
         let left_docs = match self.join_side_rows(
@@ -64,6 +66,10 @@ impl CoreLoop {
             Err(resp) => return *resp,
         };
 
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
+
         let right_docs = match self.join_side_rows(
             task,
             tid,
@@ -79,6 +85,10 @@ impl CoreLoop {
             Err(resp) => return *resp,
         };
 
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
+
         let left_keys: Vec<&str> = on.iter().map(|(l, _)| l.as_str()).collect();
         let right_keys: Vec<&str> = on.iter().map(|(_, r)| r.as_str()).collect();
 
@@ -88,10 +98,16 @@ impl CoreLoop {
             Ok(keys) => keys,
             Err(error) => return self.response_error(task, ErrorCode::from(error)),
         };
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
         let right_match_keys = match rows_match_keys(&right_docs, &right_keys) {
             Ok(keys) => keys,
             Err(error) => return self.response_error(task, ErrorCode::from(error)),
         };
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
 
         let is_left = join_type == "left" || join_type == "full";
         let is_right = join_type == "right" || join_type == "full";
@@ -145,6 +161,9 @@ impl CoreLoop {
         };
         let mut results: Vec<Vec<u8>> = Vec::with_capacity(pairs.len());
         for pair in pairs {
+            if deadline.expired() {
+                return self.response_error(task, ErrorCode::DeadlineExceeded);
+            }
             let merged = match pair {
                 Pair::Matched(l, r) => merge_join_docs_binary(
                     &left_docs[l].1,

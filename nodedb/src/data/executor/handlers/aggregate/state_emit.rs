@@ -20,6 +20,7 @@
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::accum::GroupState;
 use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::{AggregateSpec, GroupKeySpec};
@@ -91,6 +92,7 @@ impl CoreLoop {
         };
 
         // Plain GROUP BY: no sub-groups for the shuffle producer.
+        let deadline = DeadlineCheck::for_task(task);
         let (groups, _sub) =
             match self.accumulate_groups(super::streaming::accumulate::AccumulateGroupsParams {
                 docs: &docs,
@@ -101,12 +103,17 @@ impl CoreLoop {
                 sub_aggregates: &[],
                 database_id: task.request.database_id,
                 tenant_id: task.request.tenant_id,
+                deadline: &deadline,
             }) {
                 Ok(g) => g,
                 Err(e) => {
                     return self.response_error(task, ErrorCode::from(e));
                 }
             };
+
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
 
         let rows = match Self::partial_state_rows(groups, group_by) {
             Ok(r) => r,

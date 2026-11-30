@@ -23,6 +23,7 @@ use super::scan_versioned::with_ts_system;
 use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::transaction::overlay::KvBaseRow;
 use crate::data::executor::kv_row_shape::{OwnedKvRowShape, kv_row_to_doc_with_shape};
@@ -50,6 +51,7 @@ pub(super) struct KvScanRead<'a> {
     pub keep_keys: bool,
     /// `QueryTuning::max_scan_result_bytes`. `0` disables the bound.
     pub budget_bytes: usize,
+    pub deadline: &'a DeadlineCheck,
 }
 
 /// The rows a KV scan read keeps, in read order.
@@ -70,6 +72,7 @@ struct RowSink<'a> {
     /// The kept-byte bound. A limit of `0` means none.
     budget: RowBudget,
     keep_keys: bool,
+    deadline: &'a DeadlineCheck,
     out: KeptRows,
 }
 
@@ -82,6 +85,9 @@ impl RowSink<'_> {
         value: &[u8],
         sys_from: Option<i64>,
     ) -> Result<bool, ErrorCode> {
+        if self.deadline.expired() {
+            return Err(ErrorCode::DeadlineExceeded);
+        }
         let (key_str, mut doc) = kv_row_to_doc_with_shape(key, value, self.shape.as_shape())?;
         // An all-versions row carries the millisecond of the write that set
         // it, and a filter can name that column.
@@ -141,6 +147,7 @@ impl CoreLoop {
             overlay_txn,
             keep_keys,
             budget_bytes,
+            deadline,
         } = read;
         let crs = self.crs_context();
         let shape = self.kv_row_shape_of(did, tid, collection);
@@ -151,6 +158,7 @@ impl CoreLoop {
             keep,
             budget: RowBudget::new(if keep == usize::MAX { budget_bytes } else { 0 }),
             keep_keys,
+            deadline,
             out: KeptRows {
                 rows: Vec::new(),
                 keys: Vec::new(),
@@ -220,6 +228,9 @@ impl CoreLoop {
             && !sink.full()
         {
             view.for_each_addition(|key, value| -> Result<bool, ErrorCode> {
+                if sink.deadline.expired() {
+                    return Err(ErrorCode::DeadlineExceeded);
+                }
                 if matches_pattern_pub(&key, match_pattern) {
                     sink.offer(&key, &value, None)?;
                 }

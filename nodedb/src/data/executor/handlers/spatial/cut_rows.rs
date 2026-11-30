@@ -12,7 +12,9 @@ use std::collections::HashMap;
 
 use nodedb_columnar::VersionCut;
 
+use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::scan_budget_rows::BudgetedScan;
 use crate::data::executor::row_shape::sparse_row_to_native_doc;
@@ -49,6 +51,7 @@ impl CoreLoop {
         collection: &str,
         budget_bytes: usize,
         at: Option<i64>,
+        deadline: &DeadlineCheck,
     ) -> crate::Result<Vec<(String, Vec<u8>)>> {
         let Some(at) = at else {
             return self.scan_collection_within_budget(BudgetedScan {
@@ -57,6 +60,7 @@ impl CoreLoop {
                 collection,
                 filters: &[],
                 budget_bytes,
+                deadline,
             });
         };
         let mut budget = RowBudget::new(budget_bytes);
@@ -101,6 +105,9 @@ impl CoreLoop {
             None,
             &|| false,
             |key, raw| {
+                if deadline.expired() {
+                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                }
                 let row =
                     sparse_row_to_native_doc(key, raw, format.as_format_ref(), &identity_column)?;
                 budget

@@ -29,6 +29,8 @@ pub(super) enum JoinProbeFault {
     Eval(EvalError),
     /// A probe row matched two or more rows of a scalar side.
     TooManyScalarRows,
+    /// The statement's execution deadline passed while probing.
+    DeadlineExceeded,
 }
 
 impl From<EvalError> for JoinProbeFault {
@@ -44,6 +46,7 @@ impl From<JoinProbeFault> for ErrorCode {
             JoinProbeFault::TooManyScalarRows => ErrorCode::CardinalityViolation {
                 detail: TOO_MANY_SCALAR_ROWS.into(),
             },
+            JoinProbeFault::DeadlineExceeded => ErrorCode::DeadlineExceeded,
         }
     }
 }
@@ -55,6 +58,9 @@ impl From<JoinProbeFault> for crate::Error {
             JoinProbeFault::TooManyScalarRows => crate::Error::CardinalityViolation {
                 detail: TOO_MANY_SCALAR_ROWS.into(),
             },
+            JoinProbeFault::DeadlineExceeded => {
+                crate::Error::DataPlane(ErrorCode::DeadlineExceeded)
+            }
         }
     }
 }
@@ -82,6 +88,9 @@ pub(super) fn probe_scalar_left(p: &ProbeParams<'_>) -> Result<Vec<Vec<u8>>, Joi
     let mut results = Vec::new();
     let mut scratch = ProbeScratch::default();
     for (_, value) in p.probe_docs {
+        if p.deadline.expired() {
+            return Err(JoinProbeFault::DeadlineExceeded);
+        }
         let matched = scalar_match(p.index, value, p.probe_keys, p.index_docs, &mut scratch)?;
         if !p.has_room(&results) {
             continue;
@@ -118,6 +127,7 @@ mod tests {
         limit: usize,
     ) -> Result<Vec<Vec<u8>>, JoinProbeFault> {
         let index = HashIndex::build(side, &["c"]).expect("build");
+        let deadline = crate::data::executor::deadline::DeadlineCheck::none();
         probe_scalar_left(&ProbeParams {
             probe_docs: outer,
             index: &index,
@@ -130,6 +140,7 @@ mod tests {
             join_filters: None,
             emit_unmatched_right: false,
             output_budget: None,
+            deadline: &deadline,
         })
     }
 

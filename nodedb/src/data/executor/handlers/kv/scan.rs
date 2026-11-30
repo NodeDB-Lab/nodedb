@@ -8,6 +8,7 @@ use super::scan_read::{KeptRows, KvScanRead};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::{FilterOp, ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::kv::current_ms;
 
@@ -107,6 +108,7 @@ impl CoreLoop {
         } else {
             usize::MAX
         };
+        let deadline = DeadlineCheck::for_task(task);
         let kept = match self.kv_scan_read(KvScanRead {
             did,
             tid,
@@ -121,6 +123,7 @@ impl CoreLoop {
             overlay_txn,
             keep_keys: sync_envelopes,
             budget_bytes: self.query_tuning.max_scan_result_bytes,
+            deadline: &deadline,
         }) {
             Ok(kept) => kept,
             Err(e) => return self.response_error(task, e),
@@ -129,6 +132,10 @@ impl CoreLoop {
             rows: mut result_entries,
             keys: result_keys,
         } = kept;
+
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
 
         // An envelope scan carries no sort, so the read kept at most `count`
         // rows, already in their final order.
@@ -145,6 +152,10 @@ impl CoreLoop {
             Ok(rows) => rows,
             Err(resp) => return resp,
         };
+
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
 
         if !sort_keys.is_empty()
             && let Err(e) =

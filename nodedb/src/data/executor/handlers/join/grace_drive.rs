@@ -251,8 +251,15 @@ impl CoreLoop {
         } else {
             0
         }));
-        let driven =
-            self.drive_grace_build(sources, spec, budget, unique_join_id, Some(&output_budget));
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(join.task);
+        let driven = self.drive_grace_build(
+            sources,
+            spec,
+            budget,
+            unique_join_id,
+            Some(&output_budget),
+            &deadline,
+        );
         let mut results = match driven {
             Ok(rows) => rows,
             // A depth-cap skew error is "over budget" semantics — identical to
@@ -315,6 +322,7 @@ impl CoreLoop {
         budget: usize,
         unique_join_id: u64,
         output_budget: Option<&Cell<RowBudget>>,
+        deadline: &crate::data::executor::deadline::DeadlineCheck,
     ) -> crate::Result<Vec<Vec<u8>>> {
         let spill_dir = self
             .data_dir
@@ -350,6 +358,9 @@ impl CoreLoop {
         // total crosses `budget` (matching `scan_bytes_exceeded`: id + value
         // bytes, strict `>`).
         build_source.for_each(self, |id, bytes| {
+            if deadline.expired() {
+                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            }
             // Append this row to the active side. When a buffering side crosses
             // budget, `mem::take` the buffered rows out (leaving the buffer empty)
             // and return them so we transition Buffering → Spilling exactly once.
@@ -415,7 +426,14 @@ impl CoreLoop {
                 // in-memory path: same build row set/order, same `probe_rows_into`
                 // emission, same global limit / index_matched accumulation; only
                 // WHEN each probe row is processed differs, never the order.
-                self.stream_probe_against_index(&probe_source, &docs, spec, budget, output_budget)
+                self.stream_probe_against_index(
+                    &probe_source,
+                    &docs,
+                    spec,
+                    budget,
+                    output_budget,
+                    deadline,
+                )
             }
             BuildState::Spilling(mut spiller) => {
                 // Stream the PROBE (left) side directly into the spiller — never
@@ -423,8 +441,13 @@ impl CoreLoop {
                 // error we still remove the spill dir below by routing through the
                 // shared cleanup tail.
                 let probe_result = (|| -> crate::Result<Vec<Vec<u8>>> {
-                    probe_source.for_each(self, |_id, bytes| spiller.push_probe(bytes))?;
-                    spiller.finish_and_probe(output_budget)
+                    probe_source.for_each(self, |_id, bytes| {
+                        if deadline.expired() {
+                            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                        }
+                        spiller.push_probe(bytes)
+                    })?;
+                    spiller.finish_and_probe(output_budget, deadline)
                 })();
 
                 // Remove the per-join spill directory regardless of outcome.

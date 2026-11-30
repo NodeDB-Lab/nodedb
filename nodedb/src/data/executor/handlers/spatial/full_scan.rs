@@ -5,6 +5,7 @@ use tracing::debug;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::doc_format;
 use crate::data::executor::handlers::spatial_refine::{
     SpatialHit, apply_predicate, extract_geometry, hit_rows, mixed_srid_error, project_doc,
@@ -63,6 +64,8 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, crate::Error::from(e)),
         };
 
+        let deadline = DeadlineCheck::for_task(task);
+
         // The predicate is evaluated after the read, so the read cannot stop
         // at a multiple of the limit: a match past that prefix would be
         // silently missed. Every row is read under the scan byte budget, and
@@ -73,6 +76,7 @@ impl CoreLoop {
             collection,
             self.query_tuning.max_scan_result_bytes,
             cut.at,
+            &deadline,
         ) {
             Ok(e) => e,
             Err(e) => {
@@ -84,6 +88,9 @@ impl CoreLoop {
             self.identity_column(task.request.database_id.as_u64(), tid, collection);
         let mut results = Vec::new();
         for (doc_id, doc_bytes) in &entries {
+            if deadline.expired() {
+                return self.response_error(task, ErrorCode::DeadlineExceeded);
+            }
             if results.len() >= limit {
                 break;
             }

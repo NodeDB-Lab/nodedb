@@ -21,6 +21,7 @@ use super::aggregate::rows::{apply_user_aliases_to_rows, retain_having, sort_agg
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::{AggregateSpec, GroupKeySpec, SortKeySpec};
 use nodedb_query::msgpack_scan;
@@ -61,7 +62,7 @@ fn grouping_set_rows(
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Vec<u8>> {
     let GroupingSetsParams {
-        task: _,
+        task,
         docs,
         group_by,
         aggregates,
@@ -72,6 +73,7 @@ fn grouping_set_rows(
         sort_keys,
     } = params;
 
+    let deadline = DeadlineCheck::for_task(task);
     let filter_predicates = decode_scan_filters(filters, "grouping sets WHERE filter")?;
     let having_predicates = decode_scan_filters(having, "grouping sets HAVING")?;
 
@@ -86,10 +88,13 @@ fn grouping_set_rows(
         .map(|agg| grouping_column(agg, group_by.len()))
         .collect::<crate::Result<Vec<u32>>>()?;
 
-    let rows = matching_rows(&docs, &filter_predicates, crs)?;
+    let rows = matching_rows(&docs, &filter_predicates, crs, &deadline)?;
 
     let mut all_rows: Vec<Value> = Vec::new();
     for set in grouping_sets {
+        if deadline.expired_now() {
+            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+        }
         let grouping_id = grouping_bitmask(set, group_by.len())?;
         // The active keys in GROUP BY order, so the group key's slots follow
         // the canonical key order whatever order the set lists them in.
@@ -100,6 +105,9 @@ fn grouping_set_rows(
 
         let mut groups: HashMap<String, GroupState> = HashMap::new();
         for (seq, raw) in rows.iter().enumerate() {
+            if deadline.expired() {
+                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            }
             let (key, values) = msgpack_scan::build_group_key_values(raw, &active_specs, crs)?;
             let state = match groups.entry(key) {
                 std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
@@ -157,9 +165,13 @@ fn matching_rows<'d>(
     docs: &'d [(String, Vec<u8>)],
     filters: &[ScanFilter],
     crs: &nodedb_crs::CrsContext<'_>,
+    deadline: &DeadlineCheck,
 ) -> crate::Result<Vec<&'d [u8]>> {
     let mut rows = Vec::with_capacity(docs.len());
     for (_, raw) in docs {
+        if deadline.expired() {
+            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+        }
         if ScanFilter::all_match_binary(filters, raw, crs)? {
             rows.push(raw.as_slice());
         }

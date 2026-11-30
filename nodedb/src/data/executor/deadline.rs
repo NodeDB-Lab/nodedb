@@ -69,6 +69,17 @@ impl DeadlineCheck {
         }
     }
 
+    /// A deadline check that never trips, for internal reference helpers and
+    /// tests that have no request envelope.
+    #[allow(dead_code)]
+    pub(in crate::data::executor) fn none() -> Self {
+        Self {
+            deadline: None,
+            countdown: Cell::new(1),
+            tripped: Cell::new(false),
+        }
+    }
+
     /// Strided check for a row loop. Reads the clock once per [`STRIDE`] calls.
     pub(in crate::data::executor) fn expired(&self) -> bool {
         if self.tripped.get() {

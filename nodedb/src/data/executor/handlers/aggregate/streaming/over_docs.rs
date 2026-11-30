@@ -7,6 +7,7 @@ use super::super::cache_entry::AggregateCacheEntry;
 use super::super::cache_key::{AggregateCacheKeyInputs, aggregate_cache_key};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::{AggregateSpec, GroupKeySpec};
 
@@ -69,6 +70,7 @@ impl CoreLoop {
             sort_keys,
         } = params;
 
+        let deadline = DeadlineCheck::for_task(task);
         let (groups, sub_groups) =
             match self.accumulate_groups(super::accumulate::AccumulateGroupsParams {
                 docs: &docs,
@@ -79,6 +81,7 @@ impl CoreLoop {
                 sub_aggregates,
                 database_id: task.request.database_id,
                 tenant_id: task.request.tenant_id,
+                deadline: &deadline,
             }) {
                 Ok(g) => g,
                 // Map through `From<crate::Error> for ErrorCode` rather than a
@@ -88,6 +91,10 @@ impl CoreLoop {
                 // degrading to a generic internal error (XX000).
                 Err(e) => return self.response_error(task, ErrorCode::from(e)),
             };
+
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
 
         match self.finalize_groups(super::finalize::FinalizeGroupsParams {
             groups,

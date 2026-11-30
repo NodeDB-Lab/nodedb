@@ -22,6 +22,8 @@ pub mod compact;
 pub mod control;
 pub mod convert;
 pub mod convert_versions;
+#[cfg(test)]
+mod deadline_scan_join_tests;
 pub mod document;
 pub mod facet;
 pub mod fts_analyzer;

@@ -13,8 +13,10 @@ use std::collections::HashMap;
 
 use nodedb_mem::{EngineId, ScopedMemory};
 
+use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::accum::GroupState;
 use crate::data::executor::handlers::spill::groupby::GroupBySpiller;
 use crate::types::{DatabaseId, TenantId};
@@ -43,6 +45,7 @@ pub(in crate::data::executor) struct AccumulateGroupsParams<'a> {
     pub database_id: DatabaseId,
     /// Tenant this accumulation charges memory reservations against.
     pub tenant_id: TenantId,
+    pub deadline: &'a DeadlineCheck,
 }
 
 impl CoreLoop {
@@ -71,6 +74,7 @@ impl CoreLoop {
             sub_aggregates,
             database_id,
             tenant_id,
+            deadline,
         } = params;
         let filter_predicates =
             crate::bridge::scan_filter::decode_scan_filters(filters, "aggregate WHERE filter")?;
@@ -118,6 +122,9 @@ impl CoreLoop {
         for chunk in docs.chunks(chunk_size) {
             if spill_err.is_some() {
                 break;
+            }
+            if deadline.expired_now() {
+                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
             }
             for (_, value) in chunk {
                 // WHERE-filter evaluation is fatal to the whole accumulation

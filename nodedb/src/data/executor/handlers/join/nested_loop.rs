@@ -6,6 +6,7 @@ use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 
 use super::NestedLoopJoinParams;
@@ -48,6 +49,7 @@ impl CoreLoop {
 
         // Each side reads every row under the per-query byte budget. A side
         // past it fails with `ResourcesExhausted` before the next side reads.
+        let deadline = DeadlineCheck::for_task(task);
         let budget = self.query_tuning.max_scan_result_bytes;
 
         let left_docs = match self.join_side_rows(
@@ -65,6 +67,10 @@ impl CoreLoop {
             Err(resp) => return *resp,
         };
 
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
+
         let right_docs = match self.join_side_rows(
             task,
             tid,
@@ -79,6 +85,10 @@ impl CoreLoop {
             Ok(d) => d,
             Err(resp) => return *resp,
         };
+
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
 
         // Parse join condition predicates.
         let predicates: Vec<crate::bridge::scan_filter::ScanFilter> = if condition.is_empty() {
@@ -117,12 +127,18 @@ impl CoreLoop {
         let mut results = Vec::new();
 
         for (_, left_bytes) in &left_docs {
+            if deadline.expired() {
+                return self.response_error(task, ErrorCode::DeadlineExceeded);
+            }
             if results.len() >= probe_limit {
                 break;
             }
 
             let mut left_matched = false;
             for (ri, (_, right_bytes)) in right_docs.iter().enumerate() {
+                if deadline.expired() {
+                    return self.response_error(task, ErrorCode::DeadlineExceeded);
+                }
                 if results.len() >= probe_limit {
                     break;
                 }
@@ -191,6 +207,9 @@ impl CoreLoop {
         // RIGHT/FULL: emit unmatched right rows.
         if is_right {
             for (ri, (_, right_bytes)) in right_docs.iter().enumerate() {
+                if deadline.expired() {
+                    return self.response_error(task, ErrorCode::DeadlineExceeded);
+                }
                 if results.len() >= probe_limit {
                     break;
                 }

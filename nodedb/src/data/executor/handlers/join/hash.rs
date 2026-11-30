@@ -7,7 +7,9 @@ use std::cell::Cell;
 use nodedb_query::join_match::ProbeScratch;
 
 pub(super) use super::hash_index::HashIndex;
+use super::scalar_left::JoinProbeFault;
 use super::{binary_row_matches_filters, merge_join_docs_binary};
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 
 /// The physical join type of a null-aware anti join: SQL `NOT IN
@@ -78,6 +80,7 @@ pub(super) struct ProbeParams<'a> {
     /// the limit no row is emitted, and the caller fails the join with
     /// `ResourcesExhausted`. `None` charges nothing.
     pub(super) output_budget: Option<&'a Cell<RowBudget>>,
+    pub(super) deadline: &'a DeadlineCheck,
 }
 
 impl ProbeParams<'_> {
@@ -119,9 +122,7 @@ impl ProbeParams<'_> {
 /// as an `EvalError` (surfaced to the client as SQLSTATE 22012) rather than
 /// folding to "no match": this fn is fallible and threads the error up to
 /// the bridge Response boundary.
-pub(super) fn probe_hash_index(
-    p: &ProbeParams<'_>,
-) -> Result<Vec<Vec<u8>>, nodedb_query::EvalError> {
+pub(super) fn probe_hash_index(p: &ProbeParams<'_>) -> Result<Vec<Vec<u8>>, JoinProbeFault> {
     let is_right = p.join_type == "right" || p.join_type == "full";
     let is_cross = is_cross_product(p.join_type);
 
@@ -131,6 +132,9 @@ pub(super) fn probe_hash_index(
     if p.join_type == nodedb_physical::physical_plan::SCALAR_CROSS_JOIN && p.index_docs.is_empty() {
         let mut results = Vec::new();
         for (_, left_val) in p.probe_docs {
+            if p.deadline.expired() {
+                return Err(JoinProbeFault::DeadlineExceeded);
+            }
             if !p.has_room(&results) {
                 return Ok(results);
             }
@@ -146,7 +150,13 @@ pub(super) fn probe_hash_index(
     if is_cross {
         let mut results = Vec::new();
         for (_, left_val) in p.probe_docs {
+            if p.deadline.expired() {
+                return Err(JoinProbeFault::DeadlineExceeded);
+            }
             for (_, right_val) in p.index_docs {
+                if p.deadline.expired() {
+                    return Err(JoinProbeFault::DeadlineExceeded);
+                }
                 if !p.has_room(&results) {
                     return Ok(results);
                 }
@@ -212,7 +222,7 @@ pub(super) fn probe_rows_into(
     p: &ProbeParams<'_>,
     results: &mut Vec<Vec<u8>>,
     index_matched: &mut [bool],
-) -> Result<(), nodedb_query::EvalError> {
+) -> Result<(), JoinProbeFault> {
     let is_left = p.join_type == "left" || p.join_type == "full";
     let is_right = p.join_type == "right" || p.join_type == "full";
     let is_semi = p.join_type == "semi";
@@ -228,6 +238,9 @@ pub(super) fn probe_rows_into(
     let mut scratch = ProbeScratch::default();
     let mut filtered: Vec<usize> = Vec::new();
     for (_, value) in p.probe_docs {
+        if p.deadline.expired() {
+            return Err(JoinProbeFault::DeadlineExceeded);
+        }
         // For RIGHT/FULL joins, we must complete the full probe to populate
         // index_matched, even after we have enough result rows.
         if !is_right && !p.has_room(results) {
@@ -292,6 +305,9 @@ pub(super) fn probe_rows_into(
                 // Skip — has match.
             } else {
                 for &mi in matched_indices {
+                    if p.deadline.expired() {
+                        return Err(JoinProbeFault::DeadlineExceeded);
+                    }
                     if is_right {
                         index_matched[mi] = true;
                     }
@@ -334,8 +350,11 @@ pub(super) fn emit_unmatched_right_into(
     p: &ProbeParams<'_>,
     results: &mut Vec<Vec<u8>>,
     index_matched: &[bool],
-) -> Result<(), nodedb_query::EvalError> {
+) -> Result<(), JoinProbeFault> {
     for (i, (_, bytes)) in p.index_docs.iter().enumerate() {
+        if p.deadline.expired() {
+            return Err(JoinProbeFault::DeadlineExceeded);
+        }
         if !p.has_room(results) {
             break;
         }
@@ -379,6 +398,7 @@ mod tests {
         join_type: &str,
     ) -> usize {
         let index = HashIndex::build(build, &["k"]).expect("build");
+        let deadline = DeadlineCheck::none();
         probe_hash_index(&ProbeParams {
             probe_docs: probe,
             index: &index,
@@ -391,6 +411,7 @@ mod tests {
             join_filters: None,
             emit_unmatched_right: true,
             output_budget: None,
+            deadline: &deadline,
         })
         .expect("probe")
         .len()
@@ -404,6 +425,7 @@ mod tests {
             .map(|i| (String::new(), native(&[("k", Value::Integer(i))])))
             .collect();
         let index = HashIndex::build(&docs, &["k"]).expect("build");
+        let deadline = DeadlineCheck::none();
         let probe = |budget: &Cell<RowBudget>| {
             probe_hash_index(&ProbeParams {
                 probe_docs: &docs,
@@ -417,6 +439,7 @@ mod tests {
                 join_filters: None,
                 emit_unmatched_right: true,
                 output_budget: Some(budget),
+                deadline: &deadline,
             })
             .expect("probe")
         };
@@ -506,6 +529,7 @@ mod tests {
         };
         let count = |outer: &[(String, Vec<u8>)], sub: &[(String, Vec<u8>)]| {
             let index = HashIndex::build(sub, &["a", "b"]).expect("build");
+            let deadline = DeadlineCheck::none();
             probe_hash_index(&ProbeParams {
                 probe_docs: outer,
                 index: &index,
@@ -518,6 +542,7 @@ mod tests {
                 join_filters: None,
                 emit_unmatched_right: true,
                 output_budget: None,
+                deadline: &deadline,
             })
             .expect("probe")
             .len()

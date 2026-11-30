@@ -6,6 +6,7 @@ use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::scan_budget_rows::{BudgetedScan, FilterSet};
 use nodedb_query::msgpack_scan;
@@ -13,7 +14,7 @@ use nodedb_query::msgpack_scan;
 use super::hash::{HashIndex, JoinResidual, ProbeParams, probe_hash_index};
 use super::null_aware_correlated::probe_null_aware_correlated;
 use super::params::HashJoinParams;
-use super::scalar_left::{JoinProbeFault, probe_scalar_left};
+use super::scalar_left::probe_scalar_left;
 use super::support::row_qualifier;
 use nodedb_physical::physical_plan::{ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_LEFT_JOIN};
 
@@ -30,6 +31,7 @@ pub(super) struct JoinSideScan<'a> {
     pub(super) rls_filters: &'a [u8],
     /// This side's own `WHERE` predicates.
     pub(super) scan_filters: &'a [u8],
+    pub(super) deadline: &'a DeadlineCheck,
 }
 
 impl CoreLoop {
@@ -58,6 +60,7 @@ impl CoreLoop {
                 },
             ],
             budget_bytes: side.budget_bytes,
+            deadline: side.deadline,
         })
     }
 
@@ -110,6 +113,7 @@ impl CoreLoop {
 
         // Each locally scanned side reads every row under the per-query byte
         // budget, and a side past it fails with `ResourcesExhausted`.
+        let deadline = DeadlineCheck::for_task(join.task);
         let budget = self.query_tuning.max_scan_result_bytes;
         let join_filters: Vec<crate::bridge::scan_filter::ScanFilter> =
             if join.join_filter_bytes.is_empty() {
@@ -283,6 +287,7 @@ impl CoreLoop {
                 budget_bytes: budget,
                 rls_filters: left_rls_filters,
                 scan_filters: left_scan_filters,
+                deadline: &deadline,
             }) {
                 Ok(d) => d,
                 Err(e) => {
@@ -292,6 +297,10 @@ impl CoreLoop {
             let keys = join.on.iter().map(|(l, _)| l.clone()).collect();
             (docs, keys)
         };
+
+        if deadline.expired_now() {
+            return self.response_error(join.task, ErrorCode::DeadlineExceeded);
+        }
 
         // Memory-budget guard on the hash-join probe side (left).
         //
@@ -346,6 +355,7 @@ impl CoreLoop {
                 budget_bytes: budget,
                 rls_filters: right_rls_filters,
                 scan_filters: right_scan_filters,
+                deadline: &deadline,
             }) {
                 Ok(d) => d,
                 Err(e) => {
@@ -353,6 +363,10 @@ impl CoreLoop {
                 }
             }
         };
+
+        if deadline.expired_now() {
+            return self.response_error(join.task, ErrorCode::DeadlineExceeded);
+        }
 
         let database_id = join.task.request.database_id;
         let left_prefix = left_alias.unwrap_or_else(|| row_qualifier(left_collection, database_id));
@@ -433,13 +447,14 @@ impl CoreLoop {
             }),
             emit_unmatched_right: true,
             output_budget: Some(&output_budget),
+            deadline: &deadline,
         };
         let probed = if join.join_type == SCALAR_LEFT_JOIN {
             probe_scalar_left(&probe)
         } else if null_aware_correlated {
-            probe_null_aware_correlated(&probe, &right_keys).map_err(JoinProbeFault::from)
+            probe_null_aware_correlated(&probe, &right_keys)
         } else {
-            probe_hash_index(&probe).map_err(JoinProbeFault::from)
+            probe_hash_index(&probe)
         };
         let mut results = match probed {
             Ok(r) => r,

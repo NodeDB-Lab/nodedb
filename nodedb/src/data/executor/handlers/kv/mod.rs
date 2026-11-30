@@ -33,3 +33,6 @@ pub(in crate::data::executor) mod unbound;
 
 pub(in crate::data::executor) mod field_compute;
 pub(in crate::data::executor) mod transfer_compute;
+
+#[cfg(test)]
+pub(in crate::data::executor) use scan::KvScanHandlerParams;

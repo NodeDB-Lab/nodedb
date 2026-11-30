@@ -57,6 +57,8 @@ use super::grace_repartition::{PartitionSource, repartition_side};
 use super::grace_side::{SideState, for_each_source_row, push_row, side_source};
 use super::hash::{HashIndex, NULL_AWARE_ANTI, ProbeParams, probe_hash_index};
 use super::merge_join_docs_binary;
+use crate::bridge::envelope::ErrorCode;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 
 /// Maximum recursive re-partition depth before a skewed partition is declared
@@ -245,6 +247,7 @@ impl PartitionedSpiller {
     pub(super) fn finish_and_probe(
         self,
         output_budget: Option<&Cell<RowBudget>>,
+        deadline: &DeadlineCheck,
     ) -> crate::Result<Vec<Vec<u8>>> {
         let budget_passed = || output_budget.is_some_and(|b| b.get().exceeded());
         // `x NOT IN (s)` with a NULL in a non-empty `s` is never true.
@@ -339,6 +342,9 @@ impl PartitionedSpiller {
         let mut next_repartition_id: u64 = 0;
 
         while let Some(item) = queue.pop() {
+            if deadline.expired_now() {
+                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            }
             if budget_passed() {
                 break;
             }
@@ -375,6 +381,7 @@ impl PartitionedSpiller {
                     join_filters: None,
                     emit_unmatched_right,
                     output_budget,
+                    deadline,
                 })?;
                 results.append(&mut part);
                 continue;
@@ -557,7 +564,8 @@ mod tests {
         for (_, v) in probe {
             spiller.push_probe(v).unwrap();
         }
-        spiller.finish_and_probe(None).unwrap()
+        let no_deadline = DeadlineCheck::none();
+        spiller.finish_and_probe(None, &no_deadline).unwrap()
     }
 
     /// Like [`run_spiller`] but returns the raw `Result` so tests can assert the
@@ -584,7 +592,8 @@ mod tests {
         for (_, v) in probe {
             spiller.push_probe(v)?;
         }
-        spiller.finish_and_probe(None)
+        let no_deadline = DeadlineCheck::none();
+        spiller.finish_and_probe(None, &no_deadline)
     }
 
     // Round-trip and spill tests, run on Linux where the io_uring backend

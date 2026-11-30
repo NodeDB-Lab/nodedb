@@ -20,6 +20,8 @@
 //! confirms each pair exactly as the un-partitioned path does.
 
 use super::hash::{HashIndex, ProbeParams, probe_hash_index};
+use super::scalar_left::JoinProbeFault;
+use crate::data::executor::deadline::DeadlineCheck;
 
 /// Immutable configuration for a grace-hash join — the join-key fields on each
 /// side, the join type, the output limit, the collection/alias prefixes used to
@@ -133,7 +135,7 @@ pub(super) fn grace_join_in_memory(
     probe_docs: Vec<(String, Vec<u8>)>,
     partitions: usize,
     spec: &GraceSpec,
-) -> Result<Vec<Vec<u8>>, nodedb_query::EvalError> {
+) -> Result<Vec<Vec<u8>>, JoinProbeFault> {
     let build_keys = spec.build_keys;
     let probe_keys = spec.probe_keys;
     let join_type = spec.join_type;
@@ -141,6 +143,7 @@ pub(super) fn grace_join_in_memory(
     let probe_collection = spec.probe_collection;
     let index_collection = spec.index_collection;
     let emit_unmatched_right = spec.emit_unmatched_right;
+    let no_deadline = DeadlineCheck::none();
 
     // Degenerate / cross → single partition. Partitioning a cross/keyless join
     // by hash would break the cartesian product (every left row must see every
@@ -165,6 +168,7 @@ pub(super) fn grace_join_in_memory(
             join_filters: None,
             emit_unmatched_right,
             output_budget: None,
+            deadline: &no_deadline,
         });
     }
 
@@ -199,6 +203,7 @@ pub(super) fn grace_join_in_memory(
             join_filters: None,
             emit_unmatched_right,
             output_budget: None,
+            deadline: &no_deadline,
         })?;
         results.append(&mut part_results);
     }
@@ -240,6 +245,7 @@ mod tests {
         spec: &GraceSpec,
     ) -> Vec<Vec<u8>> {
         let index = HashIndex::build(build_docs, spec.build_keys).unwrap();
+        let no_deadline = DeadlineCheck::none();
         probe_hash_index(&ProbeParams {
             probe_docs,
             index: &index,
@@ -252,6 +258,7 @@ mod tests {
             join_filters: None,
             emit_unmatched_right: spec.emit_unmatched_right,
             output_budget: None,
+            deadline: &no_deadline,
         })
         .unwrap()
     }

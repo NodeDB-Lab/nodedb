@@ -7,8 +7,10 @@
 //! that passes the budget fails the read with `ResourcesExhausted`. So the
 //! read returns every row that passes, or it fails.
 
+use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 
 /// One MessagePack `Vec<ScanFilter>` set a kept row passes, and the name an
@@ -27,6 +29,7 @@ pub(in crate::data::executor) struct BudgetedScan<'a> {
     pub filters: &'a [FilterSet<'a>],
     /// `QueryTuning::max_scan_result_bytes`. `0` disables the bound.
     pub budget_bytes: usize,
+    pub deadline: &'a DeadlineCheck,
 }
 
 impl CoreLoop {
@@ -52,6 +55,9 @@ impl CoreLoop {
             scan.tenant_id,
             scan.collection,
             |id, bytes| {
+                if scan.deadline.expired() {
+                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                }
                 if !filters.is_empty() && !ScanFilter::all_match_binary(&filters, bytes, &crs)? {
                     return Ok(());
                 }

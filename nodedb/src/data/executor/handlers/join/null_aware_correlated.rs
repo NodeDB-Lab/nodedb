@@ -24,6 +24,7 @@ use nodedb_types::Value;
 
 use super::hash::ProbeParams;
 use super::merge_join_docs_binary;
+use super::scalar_left::JoinProbeFault;
 
 /// Probe `p.probe_docs` against `p.index_docs` as a correlated `NOT IN`.
 ///
@@ -33,11 +34,14 @@ use super::merge_join_docs_binary;
 pub(super) fn probe_null_aware_correlated(
     p: &ProbeParams<'_>,
     build_keys: &[&str],
-) -> Result<Vec<Vec<u8>>, EvalError> {
+) -> Result<Vec<Vec<u8>>, JoinProbeFault> {
     let groups = CorrelatedNotIn::build(p.index_docs, build_keys)?;
     let mut results = Vec::new();
     let mut scratch = ProbeScratch::default();
     for (_, row) in p.probe_docs {
+        if p.deadline.expired() {
+            return Err(JoinProbeFault::DeadlineExceeded);
+        }
         if !p.has_room(&results) {
             break;
         }
@@ -169,6 +173,7 @@ mod tests {
     /// `(user_id, tag)` rows.
     fn kept(outer: &[(String, Vec<u8>)], side: &[(String, Vec<u8>)]) -> usize {
         let index = HashIndex::build(side, &[]).expect("build");
+        let deadline = crate::data::executor::deadline::DeadlineCheck::none();
         probe_null_aware_correlated(
             &ProbeParams {
                 probe_docs: outer,
@@ -182,6 +187,7 @@ mod tests {
                 join_filters: None,
                 emit_unmatched_right: false,
                 output_budget: None,
+                deadline: &deadline,
             },
             &["user_id", "tag"],
         )
