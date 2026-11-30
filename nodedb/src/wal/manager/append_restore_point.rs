@@ -27,7 +27,8 @@ impl WalManager {
     /// archived.
     pub fn seal_active_segment(&self) -> crate::Result<()> {
         let mut wal = self.wal.lock().unwrap_or_else(|p| p.into_inner());
-        wal.seal_active_segment().map_err(crate::Error::Wal)
+        wal.seal_active_segment()
+            .map_err(|e| self.map_wal_write_error(e))
     }
 }
 

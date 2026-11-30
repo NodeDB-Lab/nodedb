@@ -234,10 +234,13 @@ impl WalAppender<'_> {
         run_bytes: u64,
         build: impl FnOnce(u64) -> crate::Result<Vec<(RecordType, bool, Vec<u8>)>>,
     ) -> crate::Result<Vec<Lsn>> {
+        self.wal.check_writable()?;
         let mut wal = self.wal.wal.lock().unwrap_or_else(|p| p.into_inner());
+        self.wal.check_writable()?;
         // A roll inside the run would put the roll's time anchor between its
         // records. It runs first, so the run's LSNs follow `next_lsn`.
-        wal.roll_for_run(run_bytes).map_err(crate::Error::Wal)?;
+        wal.roll_for_run(run_bytes)
+            .map_err(|e| self.wal.map_wal_write_error(e))?;
         let items = build(wal.next_lsn())?;
         // A refused item refuses the whole run before any record lands.
         if let Some((record_type, _, _)) = items
@@ -272,7 +275,7 @@ impl WalAppender<'_> {
                     &payload,
                     if row { self.apply_key } else { NO_APPLY_KEY },
                 )
-                .map_err(crate::Error::Wal)?,
+                .map_err(|e| self.wal.map_wal_write_error(e))?,
             );
             if let Some(sink) = self.sink {
                 sink.record(RecordedAppend {
@@ -301,10 +304,12 @@ impl WalAppender<'_> {
         database_id: DatabaseId,
         payload: &[u8],
     ) -> crate::Result<Lsn> {
+        self.wal.check_writable()?;
         let mut wal = self.wal.wal.lock().unwrap_or_else(|p| p.into_inner());
+        self.wal.check_writable()?;
         let lsn = wal
             .append_keyed(target, payload, self.apply_key)
-            .map_err(crate::Error::Wal)?;
+            .map_err(|e| self.wal.map_wal_write_error(e))?;
         let lsn = Lsn::new(lsn);
         if let Some(sink) = self.sink {
             sink.record(RecordedAppend {

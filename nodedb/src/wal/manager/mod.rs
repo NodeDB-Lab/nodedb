@@ -17,6 +17,7 @@ pub mod effect_stamp;
 pub mod encryption;
 pub mod floor_holds;
 pub mod ops;
+pub mod read_only;
 pub mod replay;
 pub mod stream_read;
 

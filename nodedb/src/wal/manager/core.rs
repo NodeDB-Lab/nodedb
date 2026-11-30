@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing::info;
 
@@ -60,7 +60,15 @@ pub struct WalManager {
     /// Floors truncation keeps for holders that read records back at boot.
     pub(super) floor_holds: super::floor_holds::WalFloorHolds,
     /// Receives the duration of every group-commit fsync once installed.
-    pub(super) fsync_metrics: std::sync::OnceLock<Arc<crate::control::metrics::SystemMetrics>>,
+    pub(super) fsync_metrics: OnceLock<Arc<crate::control::metrics::SystemMetrics>>,
+    /// Latched `true` once a WAL write, flush, sync, or roll encounters a
+    /// terminal error (`OutOfSpace`, `DurabilityLost`, `Sealed`, or `ENOSPC`),
+    /// preventing any subsequent append until restart. `Arc` so
+    /// [`WalManager::wait_durable`] can trip it inside `spawn_blocking` while
+    /// still holding `wal`.
+    pub(super) read_only: Arc<AtomicBool>,
+    /// First error detail that tripped `read_only`.
+    pub(super) read_only_detail: Arc<OnceLock<String>>,
 }
 
 impl WalManager {
@@ -239,7 +247,9 @@ impl WalManager {
             time_anchors,
             ordinal_clock: Arc::new(nodedb_types::OrdinalClock::new()),
             floor_holds: super::floor_holds::WalFloorHolds::default(),
-            fsync_metrics: std::sync::OnceLock::new(),
+            fsync_metrics: OnceLock::new(),
+            read_only: Arc::new(AtomicBool::new(false)),
+            read_only_detail: Arc::new(OnceLock::new()),
         })
     }
 

@@ -85,7 +85,7 @@ impl WalManager {
                 nodedb_wal::crypto::KeyRing::new(new_key.clone())
             };
             wal.rotate_encryption_ring(new_ring.clone())
-                .map_err(crate::Error::Wal)?;
+                .map_err(|e| self.map_wal_write_error(e))?;
             new_ring
         };
         if let Some(root) = self.crdt_signing_root {

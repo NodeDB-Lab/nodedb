@@ -44,7 +44,7 @@ impl WalManager {
     /// Flush all buffered records to disk (group commit / fsync).
     pub fn sync(&self) -> crate::Result<()> {
         let mut wal = self.wal.lock().unwrap_or_else(|p| p.into_inner());
-        wal.sync().map_err(crate::Error::Wal)
+        wal.sync().map_err(|e| self.map_wal_write_error(e))
     }
 
     /// Next LSN that will be assigned.
@@ -184,5 +184,29 @@ mod tests {
 
         let segments = wal.list_segments().unwrap();
         assert_eq!(segments.len(), 1);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn sync_out_of_space_flips_wal_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalManager::open_for_testing(&dir.path().join("wal_dir")).unwrap();
+        wal.appender(NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User)
+            .append_put(
+                TenantId::new(1),
+                VShardId::new(0),
+                DatabaseId::DEFAULT,
+                b"data",
+            )
+            .unwrap();
+
+        let _fail = crate::fail_point::FailGuard::fail("wal::flush_out_of_space", "device full");
+        let err = wal.sync().expect_err("sync must surface OutOfSpace");
+        assert!(matches!(
+            err,
+            crate::Error::Wal(nodedb_wal::WalError::OutOfSpace { .. })
+        ));
+        assert!(wal.is_read_only());
     }
 }
