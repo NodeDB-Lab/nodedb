@@ -33,6 +33,7 @@ pub mod fold_value;
 pub mod geometry_expr;
 pub mod group_by;
 pub mod group_key_bind;
+pub mod group_pk_dep;
 pub mod grouping_sets;
 pub mod having;
 pub mod index_ddl;

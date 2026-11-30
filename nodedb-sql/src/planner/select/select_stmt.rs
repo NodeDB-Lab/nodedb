@@ -270,14 +270,22 @@ pub(super) fn plan_select(
             **input = wrap_subquery_joins(*base_input, subquery_joins);
         }
         let plan = match select_scalars {
-            Some(scalars) => plan_grouped_scalars(GroupedScalars {
-                grouped: plan,
-                scalars,
-                order_by: tail.order_by,
-                distinct: select_distinct(select)?,
-                functions,
-                scope: &scope,
-            })?,
+            Some(scalars) => {
+                crate::planner::group_pk_dep::expand_scalar_outer_deps(
+                    &mut plan,
+                    &scalars.joins,
+                    &input_scope,
+                    &temporal,
+                );
+                plan_grouped_scalars(GroupedScalars {
+                    grouped: plan,
+                    scalars,
+                    order_by: tail.order_by,
+                    distinct: select_distinct(select)?,
+                    functions,
+                    scope: &scope,
+                })?
+            }
             None => plan,
         };
         return Ok(PlannedSelect { plan, scope });

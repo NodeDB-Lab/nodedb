@@ -40,6 +40,7 @@ pub(crate) struct LateralClauses<'a> {
     /// The FROM scope, which holds the outer relations and the lateral one.
     pub scope: &'a TableScope,
     pub functions: &'a FunctionRegistry,
+    pub temporal: crate::TemporalScope,
     /// The alias of the lateral relation.
     pub lateral_alias: &'a str,
     /// The query's ORDER BY, which DISTINCT ON ranks each group's rows by.
@@ -100,9 +101,10 @@ impl LateralClauses<'_> {
             let input = body.into_plan(Vec::new(), joined);
             let clauses = crate::planner::aggregate_clauses::plan_aggregate_clauses(
                 self.select,
-                None,
+                self.order_by,
                 &[],
                 &joined_scope,
+                &self.temporal,
                 self.functions,
             )?;
             return Ok(SqlPlan::Aggregate {

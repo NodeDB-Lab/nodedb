@@ -98,9 +98,8 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         crate::planner::select::wrap_subquery_joins_filtered(plan, subquery_joins, Vec::new());
 
     if crate::planner::select::has_aggregation(select, functions) {
-        // The WHERE predicates filter the joined rows before grouping. A join
-        // aggregate is always the generic aggregate, so ORDER BY need not be
-        // inspected for aggregates of its own.
+        // The WHERE predicates filter the joined rows before grouping. Pass
+        // `order_by` so PK-dependent ORDER BY columns expand `group_by`.
         let input = with_filters(plan, filters);
         // The groups plan with NULL in each scalar's place. The scalars join
         // above the groups.
@@ -115,12 +114,13 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         };
         let clauses = crate::planner::aggregate_clauses::plan_aggregate_clauses(
             agg_select,
-            None,
+            order_by,
             &[],
             scope,
+            &temporal,
             functions,
         )?;
-        let aggregate = SqlPlan::Aggregate {
+        let mut aggregate = SqlPlan::Aggregate {
             input: Box::new(input),
             group_by: clauses.group_by,
             group_by_aliases: clauses.group_by_aliases,
@@ -133,16 +133,24 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         };
         return match select_scalars {
             // The group rows key each field by bare column name.
-            Some(scalars) => crate::planner::select::plan_grouped_scalars(
-                crate::planner::select::GroupedScalars {
-                    grouped: aggregate,
-                    scalars,
-                    order_by,
-                    distinct: select_distinct(select)?,
-                    functions,
-                    scope: &scope.clone().with_column_naming(ColumnNaming::OutputRow),
-                },
-            ),
+            Some(scalars) => {
+                crate::planner::group_pk_dep::expand_scalar_outer_deps(
+                    &mut aggregate,
+                    &scalars.joins,
+                    scope,
+                    &temporal,
+                );
+                crate::planner::select::plan_grouped_scalars(
+                    crate::planner::select::GroupedScalars {
+                        grouped: aggregate,
+                        scalars,
+                        order_by,
+                        distinct: select_distinct(select)?,
+                        functions,
+                        scope: &scope.clone().with_column_naming(ColumnNaming::OutputRow),
+                    },
+                )
+            }
             None => Ok(aggregate),
         };
     }

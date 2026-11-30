@@ -50,6 +50,9 @@ pub fn infer_subquery_relation_and_star(
     temporal: TemporalScope,
 ) -> Result<(CollectionInfo, Vec<ColumnInfo>)> {
     let (mut columns, open_schema) = infer_projection(catalog, query, functions, temporal)?;
+    for col in &mut columns {
+        col.is_primary_key = false;
+    }
     let star = columns.clone();
     // A search-shaped plan answers with the source columns plus two synthetic
     // cells: `distance` (Float64) and `_surrogate`, the internal row id

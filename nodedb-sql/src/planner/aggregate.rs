@@ -49,7 +49,14 @@ pub fn plan_aggregate(query: AggregateQuery<'_>, functions: &FunctionRegistry) -
         input_joins,
         time_key,
     } = query;
-    let clauses = plan_aggregate_clauses(select, order_by, &table.info.columns, scope, functions)?;
+    let clauses = plan_aggregate_clauses(
+        select,
+        order_by,
+        &table.info.columns,
+        scope,
+        temporal,
+        functions,
+    )?;
     let time_bucket = time_bucket_key(&clauses.group_by, functions);
     let group_keys = clauses.group_by.clone();
 

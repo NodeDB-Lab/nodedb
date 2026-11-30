@@ -41,6 +41,7 @@ impl LateralItem<'_> {
             select: self.select,
             scope: self.scope,
             functions: self.functions,
+            temporal: self.temporal,
             lateral_alias,
             order_by: self.order_by,
         }
