@@ -118,8 +118,8 @@ pub use session::{
     TokenRefreshAckMsg, TokenRefreshMsg, TokenRefreshRequiredMsg,
 };
 pub use shape::{
-    CollectionResyncMsg, RowValidInterval, ShapeDeltaMsg, ShapeSnapshotMsg, ShapeSubscribeMsg,
-    ShapeUnsubscribeMsg, VectorClockSyncMsg,
+    CollectionResyncMsg, DEFINITION_FAMILIES, RowValidInterval, ShapeDeltaMsg, ShapeSnapshotMsg,
+    ShapeSubscribeMsg, ShapeUnsubscribeMsg, VectorClockSyncMsg,
 };
 pub use shape_snapshot_reject::{ShapeRefusalClass, ShapeSnapshotRefusal, ShapeSnapshotRejectMsg};
 pub use spatial::{SpatialDeleteAckMsg, SpatialDeleteMsg, SpatialInsertAckMsg, SpatialInsertMsg};

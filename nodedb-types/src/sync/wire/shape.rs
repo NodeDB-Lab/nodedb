@@ -36,6 +36,10 @@ pub struct ShapeSnapshotMsg {
     pub doc_count: usize,
 }
 
+/// Pseudo-collection names of the DDL-managed definition families synced
+/// through [`CollectionResyncMsg`] and admin row notices.
+pub const DEFINITION_FAMILIES: [&str; 3] = ["_alert_rules", "_retention_policies", "_schedules"];
+
 /// Collection replace (server → client, 0x25).
 ///
 /// One snapshot of a collection that covers every shape the session holds

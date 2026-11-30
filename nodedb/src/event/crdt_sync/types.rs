@@ -83,14 +83,15 @@ pub enum DefinitionFamily {
 
 impl DefinitionFamily {
     /// Every family.
-    pub const ALL: [Self; 3] = [Self::AlertRules, Self::RetentionPolicies, Self::Schedules];
+    pub const ALL: [Self; nodedb_types::sync::wire::DEFINITION_FAMILIES.len()] =
+        [Self::AlertRules, Self::RetentionPolicies, Self::Schedules];
 
     /// The pseudo-collection name the family's notices carry.
     pub const fn collection(self) -> &'static str {
         match self {
-            Self::AlertRules => "_alert_rules",
-            Self::RetentionPolicies => "_retention_policies",
-            Self::Schedules => "_schedules",
+            Self::AlertRules => nodedb_types::sync::wire::DEFINITION_FAMILIES[0],
+            Self::RetentionPolicies => nodedb_types::sync::wire::DEFINITION_FAMILIES[1],
+            Self::Schedules => nodedb_types::sync::wire::DEFINITION_FAMILIES[2],
         }
     }
 
@@ -216,5 +217,24 @@ mod tests {
         let config = DeliveryConfig::default();
         assert_eq!(config.max_queue_per_session, 10_000);
         assert_eq!(config.drain_interval_ms, 50);
+    }
+
+    #[test]
+    fn definition_families_match_wire_constant() {
+        let names: Vec<&str> = DefinitionFamily::ALL
+            .into_iter()
+            .map(DefinitionFamily::collection)
+            .collect();
+        assert_eq!(
+            names.as_slice(),
+            &nodedb_types::sync::wire::DEFINITION_FAMILIES
+        );
+        for (name, family) in nodedb_types::sync::wire::DEFINITION_FAMILIES
+            .into_iter()
+            .zip(DefinitionFamily::ALL)
+        {
+            assert_eq!(DefinitionFamily::from_collection(name), Some(family));
+        }
+        assert_eq!(DefinitionFamily::from_collection("unknown"), None);
     }
 }
