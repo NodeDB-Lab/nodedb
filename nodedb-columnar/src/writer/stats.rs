@@ -4,6 +4,7 @@
 
 use crate::error::ColumnarError;
 use crate::format::{BlockStats, BloomFilter};
+use crate::memtable::ColumnData;
 use crate::predicate::{BLOOM_BITS_DEFAULT, BLOOM_K_DEFAULT, bloom_insert};
 
 /// Maximum byte length for string zone-map bounds (truncation threshold).
@@ -193,6 +194,58 @@ pub(super) fn numeric_min_max_f64(values: &[f64], valid: &[bool]) -> (f64, f64) 
     } else {
         (min, max)
     }
+}
+
+/// The statistics the writer records for a block of `row_count` rows that
+/// each hold row 0 of `cell`.
+///
+/// The bounds come from the same rules a written block takes, so a predicate
+/// prunes the block exactly as it prunes a written block of that one value.
+pub(crate) fn constant_block_stats(
+    column: &str,
+    cell: &ColumnData,
+    row_count: u32,
+) -> Result<BlockStats, ColumnarError> {
+    let full_valid = cell.validity_or_all_true();
+    let valid = &full_valid[..full_valid.len().min(1)];
+    let null_count = if valid.first().copied().unwrap_or(false) {
+        0
+    } else {
+        row_count
+    };
+    let stats = match cell {
+        ColumnData::Int64 { values, .. } | ColumnData::Timestamp { values, .. } => {
+            let (min, max) = numeric_min_max_i64(&values[..values.len().min(1)], valid);
+            BlockStats::integer(min, max, null_count, row_count)
+        }
+        ColumnData::Float64 { values, .. } => {
+            let (min, max) = numeric_min_max_f64(&values[..values.len().min(1)], valid);
+            BlockStats::numeric(min, max, null_count, row_count)
+        }
+        ColumnData::String { data, offsets, .. } => {
+            let mut stats = compute_string_block_stats(StringBlock {
+                column,
+                data,
+                offsets,
+                valid_slice: valid,
+                start: 0,
+                end: valid.len(),
+                null_count,
+                block_row_count: valid.len(),
+            })?;
+            stats.row_count = row_count;
+            stats
+        }
+        ColumnData::Bool { .. }
+        | ColumnData::Decimal { .. }
+        | ColumnData::Uuid { .. }
+        | ColumnData::Bytes { .. }
+        | ColumnData::Json { .. }
+        | ColumnData::Geometry { .. }
+        | ColumnData::Vector { .. }
+        | ColumnData::DictEncoded { .. } => BlockStats::non_numeric(null_count, row_count),
+    };
+    Ok(stats)
 }
 
 #[cfg(test)]

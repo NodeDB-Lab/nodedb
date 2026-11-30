@@ -14,6 +14,7 @@ pub mod flush;
 pub mod history;
 pub mod install;
 pub mod purge;
+pub mod schema_adopt;
 pub mod snapshot;
 pub mod truncate;
 pub mod versioning;

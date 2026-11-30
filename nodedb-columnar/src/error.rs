@@ -37,6 +37,12 @@ pub enum ColumnarError {
     #[error("memtable is empty — nothing to flush")]
     EmptyMemtable,
 
+    /// A schema an engine adopts that does not extend the engine's schema:
+    /// it reorders, retypes, or drops a column the engine holds, or adds a
+    /// column the engine already holds.
+    #[error("schema of '{collection}' does not extend the engine schema: {reason}")]
+    SchemaNotExtended { collection: String, reason: String },
+
     #[error("serialization error: {0}")]
     Serialization(String),
 

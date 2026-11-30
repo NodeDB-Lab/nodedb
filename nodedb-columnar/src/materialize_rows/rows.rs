@@ -35,6 +35,8 @@ pub struct SegmentRow {
 /// - `blob` is a raw `NDBS` (plaintext) or `SEGC` (encrypted) segment.
 ///   Encryption is detected from the blob magic: a `SEGC` blob is decrypted
 ///   with `kek` (an error if `kek` is `None`). An `NDBS` blob is read directly.
+/// - `schema` is the collection's current schema. A column it holds that the
+///   segment predates reads the column's backfill.
 /// - `skip` marks the rows to leave out. It is empty to read every row.
 /// - `row_surrogates` is the per-row surrogate sidecar for this segment
 ///   (parallel to segment row order). It can be empty or shorter than the
@@ -76,7 +78,8 @@ pub fn materialize_segment_rows(
             _ => true,
         }
     });
-    let decoded_cols = reader.read_columns_selected(&col_indices, &selection)?;
+    // A column added after the segment was written reads its backfill.
+    let decoded_cols = reader.read_schema_columns_selected(schema, &col_indices, &selection)?;
 
     let kept = (total_rows as usize).saturating_sub(skip.deleted_count() as usize);
     let mut out = Vec::with_capacity(kept);
