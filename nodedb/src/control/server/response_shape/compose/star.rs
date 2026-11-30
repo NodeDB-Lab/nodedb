@@ -6,6 +6,7 @@
 //! column, in order. A named entry keeps its SELECT-list place. Each `*`
 //! fills the place its span marks.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::super::schema::OutputSchema;
@@ -24,12 +25,15 @@ pub(super) fn expanded_star_columns(
 ) -> (Vec<String>, Vec<String>) {
     // `project_row` reads a column under its lookup key, its bare name or
     // its display name, so a row key that matches any of them is covered.
-    let mut covered: HashSet<&str> = HashSet::new();
+    let mut covered: HashSet<Cow<'_, str>> = HashSet::new();
     for column in &schema.columns {
         let lookup = column.lookup_key.as_str();
-        covered.insert(lookup);
-        covered.insert(lookup.rsplit('.').next().unwrap_or(lookup));
-        covered.insert(column.display_name.as_str());
+        covered.insert(Cow::Borrowed(lookup));
+        covered.insert(Cow::Borrowed(lookup.rsplit('.').next().unwrap_or(lookup)));
+        if let Some((prefix, _)) = lookup.rsplit_once('.') {
+            covered.insert(Cow::Owned(format!("{prefix}.{}", column.display_name)));
+        }
+        covered.insert(Cow::Borrowed(column.display_name.as_str()));
     }
     let mut lookup_keys = Vec::with_capacity(schema.columns.len());
     let mut display_names = Vec::with_capacity(schema.columns.len());
@@ -44,8 +48,9 @@ pub(super) fn expanded_star_columns(
                 for key in row.keys() {
                     if !super::kernel::is_hidden_row_key(key)
                         && span.reach.reaches(key)
-                        && covered.insert(key.as_str())
+                        && !covered.contains(key.as_str())
                     {
+                        covered.insert(Cow::Borrowed(key.as_str()));
                         lookup_keys.push(key.clone());
                         display_names.push(shown(span.reach.display_name(key)));
                     }
@@ -231,5 +236,27 @@ mod tests {
         let (lookup_keys, display_names) = row_star_columns(&schema, &rows, "id");
         assert_eq!(lookup_keys, ["l.id", "r.k", "r.y"]);
         assert_eq!(display_names, ["id", "k", "y"]);
+    }
+
+    /// A qualified KV join side whose key column reads `a.key` also covers
+    /// the injected declared PK alias `a.k`.
+    #[test]
+    fn a_qualified_kv_join_star_covers_declared_pk_alias() {
+        let schema = schema(
+            vec![column("a.key", "k"), column("a.v", "v")],
+            StarLayout {
+                expanded: true,
+                spans: vec![StarSpan {
+                    columns: 0..2,
+                    reach: StarReach::Sides(vec!["a".into()]),
+                }],
+                computed_keys: Vec::new(),
+            },
+        );
+        let rows = vec![row_of(&["a.key", "a.k", "a.v"])];
+
+        let (lookup_keys, display_names) = expanded_star_columns(&schema, &rows);
+        assert_eq!(lookup_keys, ["a.key", "a.v"]);
+        assert_eq!(display_names, ["k", "v"]);
     }
 }
