@@ -411,6 +411,10 @@ pub fn spawn_data_plane_cores(
     dispatcher: &mut Dispatcher,
     resources: CoreSharedResources,
 ) -> anyhow::Result<SpawnedDataPlaneCores> {
+    crate::bootstrap::data_plane_cores::check_or_record_data_plane_cores(
+        &config.server.data_dir,
+        config.server.data_plane_cores,
+    )?;
     let CoreSharedResources {
         governor,
         quiesce,

@@ -53,6 +53,11 @@ pub(crate) async fn bootstrap_data_plane(
     config: &ServerConfig,
     wal_gate: &nodedb::control::startup::ReadyGate,
 ) -> anyhow::Result<DataPlaneBootstrap> {
+    bootstrap::data_plane_cores::check_or_record_data_plane_cores(
+        &config.server.data_dir,
+        config.server.data_plane_cores,
+    )?;
+
     // Initialize memory governor (per-engine budgets + global ceiling).
     let byte_budgets = config.engines.to_byte_budgets(config.server.memory_limit);
     let governor = nodedb::memory::init_governor(config.server.memory_limit, &byte_budgets)?;
