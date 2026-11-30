@@ -38,7 +38,7 @@ pub mod window;
 pub mod working_field;
 
 pub use chunk_text::{ChunkError, ChunkStrategy, TextChunk, chunk_text};
-pub use expr::{BinaryOp, CastType, ComputedColumn, EvalError, SqlExpr};
+pub use expr::{BinaryOp, CastType, ComputedColumn, EvalError, RowLookup, SqlExpr};
 pub use fusion::{
     DEFAULT_RRF_K, FusedResult, RankedResult, reciprocal_rank_fusion,
     reciprocal_rank_fusion_linear, reciprocal_rank_fusion_weighted,
