@@ -20,6 +20,7 @@ use super::kv_read::{KvRead, PlainKvScan, kv_read};
 
 /// The relational tail a plain KV scan read applies to its merged rows.
 pub(super) struct KvScanTail {
+    pub(super) collection: nodedb_types::QualifiedCollection,
     computed_columns: Vec<u8>,
     projection: Vec<String>,
     sort_keys: Vec<SortKeySpec>,
@@ -160,6 +161,7 @@ fn is_exchange(plan: &PhysicalPlan) -> bool {
 /// The envelope scan for one plain KV scan, and the tail it leaves.
 fn envelope_leaf(scan: PlainKvScan<'_>) -> crate::Result<(PhysicalPlan, KvScanTail)> {
     let tail = KvScanTail {
+        collection: scan.collection.clone(),
         computed_columns: scan.computed_columns.to_vec(),
         projection: tail_projection(scan.projection, scan.computed_columns)?,
         sort_keys: scan.sort_keys.to_vec(),
@@ -257,15 +259,35 @@ impl KvScanTail {
 /// # Errors
 ///
 /// A payload that is not envelope arrays.
+#[cfg(test)]
 pub(super) fn unwrap_envelopes(payload: &[u8]) -> crate::Result<Vec<u8>> {
+    unwrap_envelopes_with_shape(payload, msgpack_scan::KvRowShape::default())
+}
+
+/// Unwrap stamped KV envelopes and apply `shape` (declared PK alias and
+/// single-value column mapping) to each inner row.
+///
+/// # Errors
+///
+/// A payload that is not envelope arrays, or a native row that fails to encode.
+pub(super) fn unwrap_envelopes_with_shape(
+    payload: &[u8],
+    shape: msgpack_scan::KvRowShape<'_>,
+) -> crate::Result<Vec<u8>> {
     if payload.is_empty() {
         return Ok(Vec::new());
     }
     let rows = crate::data::executor::response_codec::scan_stamped_rows(payload)?;
     let mut buf = Vec::with_capacity(payload.len());
     msgpack_scan::write_array_header(&mut buf, rows.len());
+    let is_default = shape == msgpack_scan::KvRowShape::default();
     for row in rows {
-        buf.extend_from_slice(&row.data);
+        if is_default {
+            buf.extend_from_slice(&row.data);
+        } else {
+            let shaped = msgpack_scan::reshape_kv_row(&row.id, &row.data, shape)?;
+            buf.extend_from_slice(&shaped);
+        }
     }
     Ok(buf)
 }

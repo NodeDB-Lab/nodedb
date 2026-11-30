@@ -31,7 +31,7 @@ use crate::data::executor::response_codec::{
 use nodedb_types::NodeDbError;
 
 use super::super::frozen_answer::{framed_reply, shape_frozen_answer};
-use super::super::kv::apply_kv_wrap;
+use super::super::kv::apply_kv_wrap_for_state;
 use super::super::redaction::RedactionCtx;
 use super::super::request::MaterializedShapeRequest;
 use super::super::returning::shape_returning_rows;
@@ -99,7 +99,10 @@ pub async fn shape_response_materialized(
 
     // The plan-dependent transforms run before any decode or shape step:
     // KV wrap, then walk wrap, then search naming.
-    let wrapped = apply_walk_wrap(plan, &apply_kv_wrap(plan, payload)?)?;
+    let wrapped = apply_walk_wrap(
+        plan,
+        &apply_kv_wrap_for_state(state, tenant_id, plan, payload)?,
+    )?;
     let translated =
         translate_search_response(&wrapped, plan, state, database_id, tenant_id).await?;
     shape_translated(
@@ -125,6 +128,7 @@ pub fn shape_returning_materialized(
         plan_kind,
         projection,
         state,
+        tenant_id,
         redaction,
         sequences,
         ..
@@ -145,7 +149,10 @@ pub fn shape_returning_materialized(
     ) {
         return rows;
     }
-    let wrapped = apply_walk_wrap(plan, &apply_kv_wrap(plan, payload)?)?;
+    let wrapped = apply_walk_wrap(
+        plan,
+        &apply_kv_wrap_for_state(state, tenant_id, plan, payload)?,
+    )?;
     shape_returning_rows(
         &wrapped,
         projection,

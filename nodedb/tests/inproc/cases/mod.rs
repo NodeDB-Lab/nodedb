@@ -153,6 +153,7 @@ mod intake_throttle;
 mod kv_atomic_autocommit_wal;
 mod kv_atomic_surrogate_identity;
 mod kv_field_transfer_surrogate_identity;
+mod kv_named_pk_resp_sql;
 mod maintenance_does_not_starve_interactive;
 mod memory_accounting_balance;
 mod mirror;

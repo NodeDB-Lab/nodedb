@@ -16,7 +16,9 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::permission::PermissionStore;
 use crate::control::security::role::RoleStore;
 use crate::control::server::dispatch_utils::dispatch_to_data_plane_with_txn;
-use crate::control::server::response_shape::kv::apply_kv_wrap;
+use crate::control::server::response_shape::kv::{
+    apply_kv_wrap_for_state, kv_schema_for_collection,
+};
 use crate::control::server::response_shape::types::{PlanKind, describe_plan};
 use crate::control::server::shared::authorization::authorize_task_set;
 use crate::control::server::shared::plan_util::extract_collection;
@@ -26,7 +28,7 @@ use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 use super::kv_read::{SourceRows, source_rows};
-use super::kv_scan::{KvScanTail, read_kv_scans_as_envelopes, unwrap_envelopes};
+use super::kv_scan::{KvScanTail, read_kv_scans_as_envelopes, unwrap_envelopes_with_shape};
 use super::merge::{
     filter_source_rows, merge_msgpack_arrays, unwrap_single_row, wrap_single_map_as_array,
 };
@@ -147,7 +149,12 @@ pub(super) async fn dispatch_augmented(
         reject_data_plane_error(&source_resp)?;
 
         // KvOp::Get: inject the primary key field for projection/column checks.
-        let normalized_payload = apply_kv_wrap(&source_task.plan, source_resp.payload.as_ref())?;
+        let normalized_payload = apply_kv_wrap_for_state(
+            state,
+            source_task.tenant_id,
+            &source_task.plan,
+            source_resp.payload.as_ref(),
+        )?;
         // KvOp::Get responses arrive as a single map; normalize to a
         // 1-element array so tombstone filters and merge work uniformly.
         let normalized_payload = wrap_single_map_as_array(normalized_payload);
@@ -181,7 +188,12 @@ pub(super) async fn dispatch_augmented(
     }
 
     if let Some(tail) = kv_tail {
-        let rows = unwrap_envelopes(&merged_payload)?;
+        let schema = kv_schema_for_collection(state, tenant_id, &tail.collection);
+        let shape = schema
+            .as_ref()
+            .map(nodedb_query::msgpack_scan::kv_row_shape_from_schema)
+            .unwrap_or_default();
+        let rows = unwrap_envelopes_with_shape(&merged_payload, shape)?;
         merged_payload = apply_kv_tail(state, tenant_id, database_id, tail, rows).await?;
     }
 

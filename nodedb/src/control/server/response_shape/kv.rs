@@ -7,13 +7,36 @@
 use std::collections::HashMap;
 
 use crate::bridge::envelope::PhysicalPlan;
+use crate::control::state::SharedState;
 use crate::data::executor::response_codec::decode_payload_value;
+use crate::types::TenantId;
 use nodedb_physical::physical_plan::KvOp;
 use nodedb_query::msgpack_scan;
-use nodedb_types::Value;
+use nodedb_types::{CollectionType, QualifiedCollection, Value, columnar::StrictSchema};
+
+/// Resolve a KV collection's declared schema from `state`, when registered.
+pub(crate) fn kv_schema_for_collection(
+    state: &SharedState,
+    tenant_id: TenantId,
+    collection: &QualifiedCollection,
+) -> Option<StrictSchema> {
+    let raw = collection.as_str();
+    let database_id = QualifiedCollection::database_of_stored(raw).ok()?;
+    let bare = QualifiedCollection::bare_of_stored(raw);
+    let stored = state
+        .credentials
+        .catalog()
+        .get_collection(database_id, tenant_id.as_u64(), bare)
+        .ok()??;
+    match stored.collection_type {
+        CollectionType::KeyValue(config) => Some(config.schema),
+        _ => None,
+    }
+}
 
 /// When `plan` is a KV point-get or batch-get, turn the engine's stored
-/// bytes into row-shaped msgpack.
+/// bytes into row-shaped msgpack without catalog lookup (uses the default
+/// `{key, value}` shape).
 ///
 /// The single-key rule is `msgpack_scan::kv_row_msgpack` — the same function
 /// the Data Plane's scan and `RETURNING` paths call, deliberately not a
@@ -37,15 +60,60 @@ use nodedb_types::Value;
 ///
 /// A native point-get body whose row does not encode.
 pub fn apply_kv_wrap(plan: &PhysicalPlan, payload: &[u8]) -> crate::Result<Vec<u8>> {
+    apply_kv_wrap_with(plan, payload, |_| None)
+}
+
+/// Schema-aware variant of [`apply_kv_wrap`] that looks up declared primary-key
+/// and single-value column names from `state` so `KvOp::Get` and `KvOp::BatchGet`
+/// expose the collection's declared columns alongside `"key"`.
+///
+/// # Errors
+///
+/// A native point-get body whose row does not encode.
+pub fn apply_kv_wrap_for_state(
+    state: &SharedState,
+    tenant_id: TenantId,
+    plan: &PhysicalPlan,
+    payload: &[u8],
+) -> crate::Result<Vec<u8>> {
+    apply_kv_wrap_with(plan, payload, |collection| {
+        kv_schema_for_collection(state, tenant_id, collection)
+    })
+}
+
+fn apply_kv_wrap_with(
+    plan: &PhysicalPlan,
+    payload: &[u8],
+    schema_for: impl FnOnce(&QualifiedCollection) -> Option<StrictSchema>,
+) -> crate::Result<Vec<u8>> {
     if payload.is_empty() {
         return Ok(payload.to_vec());
     }
     match plan {
-        PhysicalPlan::Kv(KvOp::Get { key, .. }) => Ok(msgpack_scan::kv_row_msgpack(
-            &String::from_utf8_lossy(key),
-            payload,
-        )?),
-        PhysicalPlan::Kv(KvOp::BatchGet { keys, .. }) => Ok(wrap_batch_get(keys, payload)),
+        PhysicalPlan::Kv(KvOp::Get {
+            collection, key, ..
+        }) => {
+            let schema = schema_for(collection);
+            let shape = schema
+                .as_ref()
+                .map(msgpack_scan::kv_row_shape_from_schema)
+                .unwrap_or_default();
+            Ok(msgpack_scan::kv_row_msgpack_with_shape(
+                &String::from_utf8_lossy(key),
+                payload,
+                shape,
+            )?)
+        }
+        PhysicalPlan::Kv(KvOp::BatchGet {
+            collection, keys, ..
+        }) => {
+            let schema = schema_for(collection);
+            let shape = schema
+                .as_ref()
+                .map(msgpack_scan::kv_row_shape_from_schema)
+                .unwrap_or_default();
+            Ok(wrap_batch_get(keys, payload, shape.declared_pk))
+        }
         _ => Ok(payload.to_vec()),
     }
 }
@@ -60,20 +128,23 @@ pub fn apply_kv_wrap(plan: &PhysicalPlan, payload: &[u8]) -> crate::Result<Vec<u
 /// Plane payload is not the expected JSON/msgpack array — a malformed
 /// upstream payload degrades to an empty-looking shape instead of taking
 /// down the connection.
-fn wrap_batch_get(keys: &[Vec<u8>], payload: &[u8]) -> Vec<u8> {
+fn wrap_batch_get(keys: &[Vec<u8>], payload: &[u8], declared_pk: Option<&str>) -> Vec<u8> {
     let Ok(Value::Array(values)) = decode_payload_value(payload) else {
         return payload.to_vec();
     };
 
+    let declared_pk = declared_pk.filter(|pk| *pk != "key" && *pk != "value");
+    let cap = 2 + usize::from(declared_pk.is_some());
     let rows: Vec<Value> = keys
         .iter()
         .zip(values)
         .map(|(key, value)| {
-            let mut row = HashMap::with_capacity(2);
-            row.insert(
-                "key".to_string(),
-                Value::String(String::from_utf8_lossy(key).into_owned()),
-            );
+            let key_str = String::from_utf8_lossy(key).into_owned();
+            let mut row = HashMap::with_capacity(cap);
+            if let Some(pk) = declared_pk {
+                row.insert(pk.to_string(), Value::String(key_str.clone()));
+            }
+            row.insert("key".to_string(), Value::String(key_str));
             row.insert("value".to_string(), value);
             Value::Object(row)
         })
@@ -97,7 +168,7 @@ mod tests {
         ]))
         .expect("encode");
 
-        let wrapped = wrap_batch_get(&keys, &payload);
+        let wrapped = wrap_batch_get(&keys, &payload, None);
         let Value::Array(rows) = decode_payload_value(&wrapped).expect("decode") else {
             panic!("wrapped payload must be an array");
         };
@@ -113,10 +184,30 @@ mod tests {
         assert_eq!(second["value"], Value::Null);
     }
 
+    /// Declared primary-key name is injected alongside `key` in BatchGet.
+    #[test]
+    fn wrap_batch_get_injects_declared_pk_alias() {
+        let keys = vec![b"foo".to_vec()];
+        let payload =
+            nodedb_types::value_to_msgpack(&Value::Array(vec![Value::String("YmFy".into())]))
+                .expect("encode");
+
+        let wrapped = wrap_batch_get(&keys, &payload, Some("k"));
+        let Value::Array(rows) = decode_payload_value(&wrapped).expect("decode") else {
+            panic!("wrapped payload must be an array");
+        };
+        let Value::Object(first) = &rows[0] else {
+            panic!("row must be an object");
+        };
+        assert_eq!(first["key"], Value::String("foo".into()));
+        assert_eq!(first["k"], Value::String("foo".into()));
+        assert_eq!(first["value"], Value::String("YmFy".into()));
+    }
+
     /// A payload that is not an array passes through unchanged.
     #[test]
     fn wrap_batch_get_passes_a_non_array_payload_through() {
         let payload = nodedb_types::value_to_msgpack(&Value::Integer(1)).expect("encode");
-        assert_eq!(wrap_batch_get(&[b"k".to_vec()], &payload), payload);
+        assert_eq!(wrap_batch_get(&[b"k".to_vec()], &payload, None), payload);
     }
 }
