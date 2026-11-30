@@ -136,8 +136,7 @@ impl<'a> ColumnarDispatcher for SharedStateColumnarDispatcher<'a> {
                 .collect()
         } else {
             zerompk::from_msgpack::<ColumnarSchema>(&schema_bytes)
-                .map_err(|e| crate::Error::Serialization {
-                    format: "msgpack".into(),
+                .map_err(|e| crate::Error::BadRequest {
                     detail: format!("columnar sync into '{collection}': the row schema: {e}"),
                 })?
                 .columns
