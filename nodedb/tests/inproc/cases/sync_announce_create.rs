@@ -36,6 +36,7 @@ fn lite_descriptor(name: &str) -> CollectionDescriptor {
         partition_strategy: PartitionStrategy::default(),
         declared_primary_key: Vec::new(),
         descriptor_version: 1,
+        added_columns: Vec::new(),
     }
 }
 

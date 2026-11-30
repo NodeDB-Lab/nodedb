@@ -317,6 +317,7 @@ pub async fn build_and_persist(
         created_at: now,
         deactivated_at_ns: 0,
         storage_conversion: None,
+        added_columns: Vec::new(),
         descriptor_version: 0,
         constraint_version: 0,
         crdt_signing_required,

@@ -79,13 +79,15 @@ impl CoreLoop {
             .unwrap_or_default();
 
         let mut scan = LastValueScan::new();
+        let added = self.ts_added_columns(key)?;
         for dir in dirs {
             let part_dir = base.join(&dir);
-            let part = read_ts_partition(
+            let mut part = read_ts_partition(
                 &part_dir,
                 REBUILD_SITE,
                 self.segment_keks.ts_segment_kek.as_ref(),
             )?;
+            part.widen(&added)?;
             let columns: Vec<_> = part
                 .columns
                 .into_iter()

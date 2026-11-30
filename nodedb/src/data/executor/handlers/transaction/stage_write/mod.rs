@@ -26,6 +26,7 @@ mod stage_columnar_base_key;
 mod stage_columnar_dml;
 mod stage_columnar_family;
 mod stage_columnar_resolved_dml;
+mod stage_columnar_schema;
 mod stage_crdt;
 mod stage_current_body;
 mod stage_document_batch;

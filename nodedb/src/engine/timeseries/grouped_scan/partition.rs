@@ -13,6 +13,7 @@ use nodedb_query::simd_filter;
 use super::super::columnar_memtable::{ColumnData, ColumnarMemtable};
 use super::super::columnar_segment::{ColumnarSegmentReader, column_file_name, symbol_file_name};
 use super::super::grouped_filter::{self, UnsupportedPredicate};
+use super::super::schema_evolution;
 use super::exact_keys::{intern_exact_group_columns, point_group_columns_at_codes};
 use super::strategies::dispatch_grouping;
 use super::types::{GroupedAggResult, resolve_schema};
@@ -125,6 +126,9 @@ pub struct PartitionAggParams<'a> {
     /// The core's timeseries segment key, the key every partition write
     /// uses. `None` reads plaintext partitions.
     pub kek: Option<&'a nodedb_wal::crypto::WalEncryptionKey>,
+    /// The columns `ALTER ... ADD COLUMN` added. A partition that predates
+    /// one aggregates it as its backfill in every row.
+    pub added: &'a [crate::engine::timeseries::schema_evolution::AddedTsColumn],
 }
 
 /// Aggregate from a sealed disk partition with GROUP BY + optional time_bucket.
@@ -144,8 +148,15 @@ pub fn aggregate_partition(p: PartitionAggParams<'_>) -> crate::Result<Option<Gr
 
     require_partition_dir(dir, SITE)?;
     let kek = p.kek;
-    let schema = ColumnarSegmentReader::read_schema(dir, kek)
+    let mut schema = ColumnarSegmentReader::read_schema(dir, kek)
         .map_err(|e| partition_corrupt(dir, "schema", SITE, e))?;
+    // The columns the partition predates follow its stored ones. They read
+    // no file: each is filled with its backfill once the row count is known.
+    let held = schema.columns.len();
+    let lacking = schema_evolution::added_lacking(&schema, p.added);
+    for column in &lacking {
+        schema.columns.push((column.name.clone(), column.col_type));
+    }
     let meta = ColumnarSegmentReader::read_meta(dir, kek)
         .map_err(|e| partition_corrupt(dir, "meta", SITE, e))?;
     let row_count = meta.row_count as usize;
@@ -178,19 +189,20 @@ pub fn aggregate_partition(p: PartitionAggParams<'_>) -> crate::Result<Option<Gr
     // named in `needed_columns` or not.
     let time_column = (has_time_range || p.bucket_interval_ms > 0).then_some(resolved.ts_idx);
 
-    let col_data: Vec<Option<ColumnData>> = read_partition_columns(ReadPartitionColumnsParams {
-        partition_dir: dir,
-        schema_columns: &schema.columns,
-        needed_columns: p.needed_columns,
-        time_column,
-        meta: &meta,
-        use_block_read,
-        surviving_blocks: &surviving_blocks,
-        uring_reader: p.uring_reader,
-        io_priority: p.io_priority,
-        io_metrics: p.io_metrics,
-        kek,
-    })?;
+    let mut col_data: Vec<Option<ColumnData>> =
+        read_partition_columns(ReadPartitionColumnsParams {
+            partition_dir: dir,
+            schema_columns: &schema.columns[..held],
+            needed_columns: p.needed_columns,
+            time_column,
+            meta: &meta,
+            use_block_read,
+            surviving_blocks: &surviving_blocks,
+            uring_reader: p.uring_reader,
+            io_priority: p.io_priority,
+            io_metrics: p.io_metrics,
+            kek,
+        })?;
 
     // When block-level read was used, row_count is the number of
     // decoded rows (only surviving blocks), not the partition total.
@@ -202,6 +214,8 @@ pub fn aggregate_partition(p: PartitionAggParams<'_>) -> crate::Result<Option<Gr
     } else {
         row_count
     };
+    let mut sym_dicts: HashMap<usize, nodedb_types::timeseries::SymbolDictionary> = HashMap::new();
+    schema_evolution::push_filled(&mut col_data, &mut sym_dicts, effective_row_count, &lacking)?;
     // The strategies index every decoded column by row. A column of another
     // length is corruption.
     if let Some((i, column)) = col_data.iter().enumerate().find_map(|(i, c)| {
@@ -224,8 +238,7 @@ pub fn aggregate_partition(p: PartitionAggParams<'_>) -> crate::Result<Option<Gr
     // A `.sym` file is written only for a symbol or text column that has a
     // dictionary, so an absent one is no dictionary. A present one that does
     // not read is corruption.
-    let mut sym_dicts: HashMap<usize, nodedb_types::timeseries::SymbolDictionary> = HashMap::new();
-    for (i, (name, ty)) in schema.columns.iter().enumerate() {
+    for (i, (name, ty)) in schema.columns[..held].iter().enumerate() {
         let needed = p.needed_columns.is_empty() || p.needed_columns.iter().any(|n| n == name);
         if !ty.is_dictionary() || !needed || !dir.join(symbol_file_name(name)).exists() {
             continue;
@@ -491,6 +504,7 @@ mod tests {
             io_priority: None,
             io_metrics: None,
             kek: None,
+            added: &[],
         })
     }
 

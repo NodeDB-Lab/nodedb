@@ -290,6 +290,8 @@ fn a_register_of_another_collection_runs() {
             text_fields: TextFieldSet::default(),
             incarnation: nodedb_types::Hlc::ZERO,
             digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
         })
     });
 }

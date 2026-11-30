@@ -49,6 +49,13 @@ pub(in crate::data::executor) struct RegisterDocumentCollectionParams<'a> {
     pub incarnation: nodedb_types::Hlc,
     /// Content digest of the config, computed on the Control Plane.
     pub digest: u64,
+    /// Every column `ALTER ... ADD COLUMN` added to a columnar, timeseries
+    /// or spatial collection. Empty for every other collection.
+    pub added_columns: &'a [nodedb_types::columnar::ColumnDef],
+    /// Columns an open transaction added and has not committed. Stored on
+    /// the config for that transaction's staged writes and reads, never
+    /// adopted.
+    pub pending: Option<&'a nodedb_physical::physical_plan::PendingColumns>,
 }
 
 impl CoreLoop {
@@ -79,6 +86,8 @@ impl CoreLoop {
             text_fields,
             incarnation,
             digest,
+            added_columns,
+            pending,
         } = params;
         let mode_label = match storage_mode {
             nodedb_physical::physical_plan::StorageMode::Schemaless => "document_schemaless",
@@ -155,6 +164,8 @@ impl CoreLoop {
             type_guards,
             incarnation,
             digest,
+            added_columns: added_columns.to_vec(),
+            pending: pending.cloned(),
         };
 
         // The analyzer and fuzzy default the collection's full-text records
@@ -222,6 +233,23 @@ impl CoreLoop {
                 %collection,
                 error = %e,
                 "last-value cache did not build on register"
+            );
+            self.undo_register(config_key, previous_config, replaced_policy);
+            return self.response_error(task, ErrorCode::from(e));
+        }
+
+        // A column `ALTER ... ADD COLUMN` added joins the live engine of a
+        // columnar, spatial or timeseries collection, so a read or write
+        // after the ALTER sees it. Each adopt checks before it changes
+        // anything, so a refused one leaves the engines as they were.
+        if !added_columns.is_empty()
+            && let Err(e) = self.adopt_added_columns(&config_key, timeseries, added_columns)
+        {
+            warn!(
+                core = self.core_id,
+                %collection,
+                error = %e,
+                "added columns did not join the live engine on register"
             );
             self.undo_register(config_key, previous_config, replaced_policy);
             return self.response_error(task, ErrorCode::from(e));
@@ -329,6 +357,8 @@ mod tests {
                 text_fields: &nodedb_physical::physical_plan::TextFieldSet::default(),
                 incarnation: nodedb_types::Hlc::new(hlc, 0),
                 digest: 0,
+                added_columns: &[],
+                pending: None,
             },
         )
         .status
@@ -460,6 +490,8 @@ mod tests {
                 text_fields: &nodedb_physical::physical_plan::TextFieldSet::default(),
                 incarnation: nodedb_types::Hlc::new(1, 0),
                 digest: 0,
+                added_columns: &[],
+                pending: None,
             },
         )
         .status

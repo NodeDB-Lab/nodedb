@@ -111,7 +111,7 @@ impl CoreLoop {
             engine_key,
             loc.segment_id,
             seg_bytes,
-            schema.columns.len(),
+            schema,
             SegmentBlocks::Row(loc.row_index as usize),
             "columnar_prior_row",
         )?;

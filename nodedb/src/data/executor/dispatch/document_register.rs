@@ -34,6 +34,8 @@ impl CoreLoop {
             text_fields,
             incarnation,
             digest,
+            added_columns,
+            pending,
         } = op
         else {
             return self.response_error(
@@ -73,6 +75,8 @@ impl CoreLoop {
                 text_fields,
                 incarnation: *incarnation,
                 digest: *digest,
+                added_columns,
+                pending: pending.as_ref(),
             },
         )
     }

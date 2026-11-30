@@ -1716,6 +1716,8 @@ fn a_register_between_validate_slices_changes_nothing() {
                 text_fields: &nodedb_physical::physical_plan::TextFieldSet::default(),
                 incarnation: nodedb_types::Hlc::ZERO,
                 digest,
+                added_columns: &[],
+                pending: None,
             },
         );
         assert_ok(&response);

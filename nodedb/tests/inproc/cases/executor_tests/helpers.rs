@@ -281,6 +281,8 @@ pub fn register_text_fields(
             text_fields: nodedb_physical::physical_plan::TextFieldSet::all_readable(fields),
             incarnation: nodedb_types::Hlc::ZERO,
             digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
         }),
     );
 }

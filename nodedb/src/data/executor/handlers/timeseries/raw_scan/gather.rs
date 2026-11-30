@@ -87,9 +87,15 @@ impl CoreLoop {
         let has_filters = !filter_predicates.is_empty();
         let key = (database_id, tid, collection.to_string());
         let mut results: Vec<R> = Vec::new();
+        // A transaction that added a column reads it on every committed row
+        // as its backfill. Every other read sees the committed columns only.
+        let txn = task.and_then(|task| task.request.txn_id);
+        let widened = self.ts_txn_memtable(&key, txn)?;
 
         // 1. Live memtable.
-        if let Some(mt) = self.columnar_memtables.get(&key)
+        if let Some(mt) = widened
+            .as_ref()
+            .or_else(|| self.columnar_memtables.get(&key))
             && !mt.is_empty()
         {
             let schema = mt.schema();
@@ -189,6 +195,7 @@ impl CoreLoop {
             let remaining = limit.saturating_sub(results.len());
             if remaining > 0 && !partition_dirs.is_empty() {
                 let quarantine = self.ts_partition_quarantine(database_id, tid, collection);
+                let added = self.ts_read_columns(&key, txn)?;
                 let partition_rows = scan_partitions(
                     &partition_dirs,
                     &PartitionScan {
@@ -206,6 +213,7 @@ impl CoreLoop {
                         }),
                         deadline,
                         budget,
+                        added: &added,
                     },
                     &crs,
                 )?;

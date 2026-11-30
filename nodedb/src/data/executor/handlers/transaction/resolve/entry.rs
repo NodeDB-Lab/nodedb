@@ -421,11 +421,14 @@ impl CoreLoop {
         for (collection, schema_bytes) in columnar {
             let key = coll_key(collection);
             let stamps = self.columnar_txn_stamps(overlay, &key, txn_ordinal)?;
+            // The layout the staged rows were written in: the engine's
+            // columns, then each column the transaction added.
+            let txn_schema = self.columnar_txn_schema(&key, Some(txn_id))?;
             columnar_image::serialize_columnar_collection(
                 ColumnarCollectionImages {
                     overlay,
                     coll_key: &key,
-                    schema: self.columnar_engines.get(&key).map(|e| e.schema()),
+                    schema: txn_schema.as_ref(),
                     schema_bytes,
                     stamps: stamps.as_ref(),
                     txn_ordinal: stamps.as_ref().map(|_| txn_ordinal),

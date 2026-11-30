@@ -8,6 +8,7 @@ mod aggregate_non_finite_float;
 mod aggregate_over_join;
 mod aggregate_routing_multicore;
 mod alert_webhook_egress;
+mod alter_add_column_columnar_family;
 mod alter_add_column_engines;
 mod array_agg_group_types;
 mod array_agg_relation;

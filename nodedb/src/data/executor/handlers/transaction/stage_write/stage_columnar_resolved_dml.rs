@@ -123,7 +123,7 @@ impl CoreLoop {
             collection.to_string(),
         );
 
-        let schema = match self.columnar_engine_schema(task, tid, collection) {
+        let schema = match self.columnar_engine_schema(task, tid, txn_id, collection) {
             Ok(s) => s,
             Err(resp) => return resp,
         };
@@ -270,7 +270,7 @@ impl CoreLoop {
             collection.to_string(),
         );
 
-        let schema = match self.columnar_engine_schema(task, tid, collection) {
+        let schema = match self.columnar_engine_schema(task, tid, txn_id, collection) {
             Ok(s) => s,
             Err(resp) => return resp,
         };

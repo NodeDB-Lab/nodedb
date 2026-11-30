@@ -285,6 +285,8 @@ mod tests {
                 text_fields: &TextFieldSet::default(),
                 incarnation: nodedb_types::Hlc::ZERO,
                 digest: pin.digest,
+                added_columns: &[],
+                pending: None,
             },
         );
         assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);

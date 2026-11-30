@@ -208,17 +208,19 @@ fn load_columnar_schema_seed_at(
     let all = crate::bootstrap::constraint_reconcile::load_collections(&catalog)
         .map_err(|source| CatalogSeedError::load(SEED, catalog_path, source))?;
 
-    Ok(all
-        .into_iter()
-        .filter(|(_, coll)| coll.is_active && coll.collection_type.is_columnar_family())
-        .filter_map(|(database_id, coll)| {
-            let schema = crate::control::planner::sql_plan_convert::dml::build_columnar_schema(
-                &coll.fields,
-                &coll.declared_primary_key,
-                crate::control::planner::sql_plan_convert::dml::DEFAULT_IDENTITY_COLUMN,
-            );
-            // Empty fields are a schemaless collection. Other fields that build no schema are a bad catalog row.
-            if schema.is_none() && !coll.fields.is_empty() {
+    let mut seed = Vec::new();
+    for (database_id, coll) in all {
+        if !coll.is_active || !coll.collection_type.is_columnar_family() {
+            continue;
+        }
+        let schema = crate::control::planner::sql_plan_convert::dml::build_columnar_schema(
+            &coll.fields,
+            &coll.declared_primary_key,
+            crate::control::planner::sql_plan_convert::dml::DEFAULT_IDENTITY_COLUMN,
+        );
+        // Empty fields are a schemaless collection. Other fields that build no schema are a bad catalog row.
+        let Some(schema) = schema else {
+            if !coll.fields.is_empty() {
                 tracing::error!(
                     collection = %coll.name,
                     tenant_id = coll.tenant_id,
@@ -226,15 +228,39 @@ fn load_columnar_schema_seed_at(
                      the collection has no seeded schema, so check its column names and types"
                 );
             }
-            let schema = schema?;
-            Some((
-                database_id,
-                TenantId::new(coll.tenant_id),
-                coll.name.clone(),
-                schema,
-            ))
-        })
-        .collect())
+            continue;
+        };
+        // The added columns carry the version and backfill a segment written
+        // before each one reads. A seed without them reads such a segment's
+        // added column as an error.
+        let schema = schema
+            .with_added_columns(&coll.added_columns)
+            .map_err(|e| {
+                CatalogSeedError::load(
+                    SEED,
+                    catalog_path,
+                    crate::Error::Internal {
+                        detail: format!(
+                            "columnar collection '{}' of tenant {}: its added columns do not fit \
+                         its declared fields: {e}",
+                            coll.name, coll.tenant_id
+                        ),
+                    },
+                )
+            })?;
+        // A core keys its engines and configs by the qualified name a plan
+        // carries, so a collection outside the default database seeds under
+        // `{database}/{name}`.
+        seed.push((
+            database_id,
+            TenantId::new(coll.tenant_id),
+            nodedb_types::QualifiedCollection::new(database_id, &coll.name)
+                .as_str()
+                .to_string(),
+            schema,
+        ));
+    }
+    Ok(seed)
 }
 
 /// Why boot refuses to seed the cores from the catalog.

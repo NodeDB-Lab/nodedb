@@ -152,14 +152,16 @@ pub fn spawn_core(
             // doc comment states the constraint it rests on.
             load_boot_checkpoints(&mut core)
                 .expect("boot checkpoint load failed: corrupt or unreadable checkpoint");
-            seed_catalog_state(
+            let seeded = seed_catalog_state(
                 &mut core,
                 &doc_config_seed,
                 &vector_index_param_seed,
                 &columnar_schema_seed,
                 &crs_set_seed,
             );
-            let replayed = fold_gate.and_then(|()| {
+            // A seed that does not install fails the boot as a failed replay
+            // does: the core answers every request with a refusal.
+            let replayed = seeded.and(fold_gate).and_then(|()| {
                 replay_wal_and_rebuild_indexes(
                     &mut core,
                     &wal_records,

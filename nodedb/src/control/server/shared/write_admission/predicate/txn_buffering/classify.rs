@@ -684,6 +684,8 @@ mod tests {
                 text_fields: nodedb_physical::physical_plan::TextFieldSet::default(),
                 incarnation: nodedb_types::Hlc::ZERO,
                 digest: 0,
+                added_columns: Vec::new(),
+                pending: None,
             }),
             PhysicalPlan::Document(DocumentOp::IndexLookup {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

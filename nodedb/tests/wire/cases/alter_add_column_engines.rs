@@ -7,10 +7,14 @@
 //!   computes its generated value. DESCRIBE lists it.
 //! - Key-value: the column joins the typed value schema. An entry written
 //!   before it reads NULL.
-//! - Columnar, timeseries, spatial: refused with `0A000` naming the engine.
+//! - Strict document: the DEFAULT is evaluated once, so `now()` reads the
+//!   ALTER's instant in every older row. A DEFAULT that mints a value per
+//!   row is refused with `0A000`.
 //!
-//! Strict document coverage lives in `sql_transactions.rs`,
-//! `schema_visibility_barrier.rs`, and `online_alter_add_column.rs`.
+//! Columnar, timeseries and spatial coverage lives in
+//! `alter_add_column_columnar_family.rs`. Strict document coverage lives in
+//! `sql_transactions.rs`, `schema_visibility_barrier.rs`, and
+//! `online_alter_add_column.rs`.
 
 use crate::harness::TestServer;
 
@@ -201,56 +205,55 @@ async fn kv_add_column_extends_the_value_schema() {
         .await;
 }
 
+/// A strict ADD COLUMN evaluates its DEFAULT once: every row stored before
+/// it reads the ALTER's instant for `DEFAULT now()`, never NULL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn columnar_add_column_is_refused() {
-    let server = TestServer::start().await;
-    server
-        .exec("CREATE COLLECTION ac_col (id TEXT PRIMARY KEY, v INT) WITH (engine='columnar')")
-        .await
-        .unwrap();
-    server
-        .expect_error("ALTER COLLECTION ac_col ADD COLUMN extra INT", "0A000")
-        .await;
-    server
-        .expect_error(
-            "ALTER COLLECTION ac_col ADD COLUMN extra INT",
-            "not supported on a columnar collection",
-        )
-        .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn timeseries_add_column_is_refused() {
+async fn strict_add_column_default_now_reads_the_alter_instant() {
     let server = TestServer::start().await;
     server
         .exec(
-            "CREATE COLLECTION ac_ts COLUMNS (id TEXT, ts BIGINT TIME_KEY, v INT) \
-             WITH (engine='timeseries')",
+            "CREATE COLLECTION ac_st_now (id TEXT PRIMARY KEY, name TEXT) \
+             WITH (engine='document_strict')",
         )
         .await
         .unwrap();
     server
-        .expect_error(
-            "ALTER COLLECTION ac_ts ADD COLUMN extra INT",
-            "not supported on a timeseries collection",
-        )
-        .await;
+        .exec("INSERT INTO ac_st_now (id, name) VALUES ('a', 'x'), ('b', 'y')")
+        .await
+        .unwrap();
+    server
+        .exec("ALTER COLLECTION ac_st_now ADD COLUMN at TIMESTAMP DEFAULT now()")
+        .await
+        .unwrap();
+
+    let at = server
+        .query_text("SELECT at FROM ac_st_now ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(at.len(), 2);
+    assert!(!at[0].is_empty(), "an older row reads the ALTER's instant");
+    assert_eq!(
+        at[0], at[1],
+        "every older row reads the one evaluated value"
+    );
 }
 
+/// One value fills every stored row, so a strict DEFAULT that mints a value
+/// per row is refused for an ADD COLUMN.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn spatial_add_column_is_refused() {
+async fn strict_add_column_minting_default_is_refused() {
     let server = TestServer::start().await;
     server
         .exec(
-            "CREATE COLLECTION ac_spa COLUMNS (id TEXT, loc GEOMETRY) \
-             WITH (engine='spatial')",
+            "CREATE COLLECTION ac_st_mint (id TEXT PRIMARY KEY, name TEXT) \
+             WITH (engine='document_strict')",
         )
         .await
         .unwrap();
     server
         .expect_error(
-            "ALTER COLLECTION ac_spa ADD COLUMN extra INT",
-            "not supported on a spatial collection",
+            "ALTER COLLECTION ac_st_mint ADD COLUMN u TEXT DEFAULT UUID_V7",
+            "0A000",
         )
         .await;
 }

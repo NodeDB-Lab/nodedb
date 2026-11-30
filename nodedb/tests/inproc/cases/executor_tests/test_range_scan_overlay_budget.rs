@@ -60,6 +60,8 @@ fn register_schemaless(ctx: &mut TestCtx, collection: &str) {
             text_fields: nodedb_physical::physical_plan::TextFieldSet::default(),
             incarnation: nodedb_types::Hlc::ZERO,
             digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
         }),
     );
 }

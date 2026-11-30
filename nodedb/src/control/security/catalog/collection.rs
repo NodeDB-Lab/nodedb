@@ -216,6 +216,14 @@ pub struct StoredCollection {
     /// `None` when no conversion did. The rows of a replica whose data group
     /// has not applied it stay in its `source` mode until the entry applies.
     pub storage_conversion: Option<nodedb_physical::physical_plan::StorageConversion>,
+
+    /// Every column `ALTER ... ADD COLUMN` added to a columnar, timeseries
+    /// or spatial collection, in the order added. Each carries the schema
+    /// version it was added at and its backfill: the DEFAULT the ALTER
+    /// evaluated once, which every row stored before the column reads.
+    /// `fields` lists the same columns with their declared types. Empty for
+    /// every other collection.
+    pub added_columns: Vec<nodedb_types::columnar::ColumnDef>,
 }
 
 impl StoredCollection {
@@ -277,7 +285,19 @@ impl StoredCollection {
             declared_primary_key: Vec::new(),
             deactivated_at_ns: 0,
             storage_conversion: None,
+            added_columns: Vec::new(),
         }
+    }
+
+    /// The schema version of a columnar, timeseries or spatial collection:
+    /// the version its newest added column was added at, else 1.
+    pub fn columnar_schema_version(&self) -> u32 {
+        self.added_columns
+            .iter()
+            .map(|c| c.added_at_version)
+            .max()
+            .unwrap_or(1)
+            .max(1)
     }
 
     /// A collection a test fixture writes straight to the catalog, stamped as

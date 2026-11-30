@@ -339,6 +339,16 @@ pub enum DocumentOp {
         /// Content digest of the validate-relevant config this Register
         /// installs. The core stores it on the collection's config.
         digest: u64,
+        /// Every column `ALTER ... ADD COLUMN` added to a columnar,
+        /// timeseries or spatial collection, with its `added_at_version` and
+        /// backfill. A core widens the collection's live engine with each
+        /// one it lacks. Empty for every other collection.
+        #[serde(default)]
+        added_columns: Vec<nodedb_types::columnar::ColumnDef>,
+        /// Columns an open transaction added and has not committed, with the
+        /// transaction that owns them. `None` outside an open transaction.
+        #[serde(default)]
+        pending: Option<super::pending_columns::PendingColumns>,
     },
 
     /// Lookup documents by secondary index value.

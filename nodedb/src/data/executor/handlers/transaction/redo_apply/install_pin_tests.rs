@@ -141,6 +141,8 @@ pub(super) fn register_as(
             text_fields: &TextFieldSet::default(),
             incarnation: nodedb_types::Hlc::ZERO,
             digest,
+            added_columns: &[],
+            pending: None,
         },
     );
     assert_ok(&response);

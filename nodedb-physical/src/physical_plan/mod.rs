@@ -65,12 +65,12 @@ pub use doc_config_wire::{DocConfigWire, DocConfigWireError};
 pub use document::{
     BalancedDef, DeclaredColumn, DocIndexFence, DocIndexOwner, DocumentOp, DocumentPageSource,
     DocumentResolveOutcome, DocumentResolvedMutation, EmptyValidTime, EnforcementOptions,
-    GeneratedColumnSpec, IndexProbe, MaterializedSumBinding, OllpPredictedEdge, PeriodLockConfig,
-    QuerySource, RedoSumTargets, RegisteredIndex, RegisteredIndexState, ResolvedSumTarget,
-    ReturningColumns, ReturningItem, ReturningSpec, RowSource, StorageConversion, StorageMode,
-    SumTargetKey, TOP_LEVEL_BUILD_PATH, TextFieldSet, TimeseriesSchema, UpdateValue,
-    UpsertValidTime, ValidTimeBounds, ValidTimeChange, ValidTimeRowMissing, resolved_sum_surrogate,
-    row_valid_time,
+    GeneratedColumnSpec, IndexProbe, MaterializedSumBinding, OllpPredictedEdge, PendingColumns,
+    PeriodLockConfig, QuerySource, RedoSumTargets, RegisteredIndex, RegisteredIndexState,
+    ResolvedSumTarget, ReturningColumns, ReturningItem, ReturningSpec, RowSource,
+    StorageConversion, StorageMode, SumTargetKey, TOP_LEVEL_BUILD_PATH, TextFieldSet,
+    TimeseriesSchema, UpdateValue, UpsertValidTime, ValidTimeBounds, ValidTimeChange,
+    ValidTimeRowMissing, resolved_sum_surrogate, row_valid_time,
 };
 pub use document_pin_needs::{DocumentPinNeeds, document_pin_needs};
 pub use exchange::{ExchangeMode, ExchangeOp};

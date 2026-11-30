@@ -428,12 +428,14 @@ mod tests {
             .load_columnar_checkpoints()
             .expect("checkpoint load must succeed");
         // Exactly the boot order in `data/runtime.rs`: load, then seed.
-        restored.seed_columnar_schemas(&[(
-            nodedb_types::DatabaseId::DEFAULT,
-            TenantId::new(1),
-            coll.to_string(),
-            schema(),
-        )]);
+        restored
+            .seed_columnar_schemas(&[(
+                nodedb_types::DatabaseId::DEFAULT,
+                TenantId::new(1),
+                coll.to_string(),
+                schema(),
+            )])
+            .expect("the seeded schema is the restored one");
 
         assert_eq!(
             ids(&scan(&mut restored, coll, None)),

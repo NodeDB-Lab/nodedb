@@ -33,10 +33,21 @@ pub async fn dispatch_register_from_stored(
     state: &SharedState,
     coll: &StoredCollection,
 ) -> crate::Result<()> {
+    dispatch_register_with_pending(state, coll, None).await
+}
+
+/// [`dispatch_register_from_stored`] for a shape an open transaction holds:
+/// `pending` names the transaction and the columns it added and has not
+/// committed.
+async fn dispatch_register_with_pending(
+    state: &SharedState,
+    coll: &StoredCollection,
+    pending: Option<nodedb_physical::physical_plan::PendingColumns>,
+) -> crate::Result<()> {
     let tenant_id = crate::types::TenantId::new(coll.tenant_id);
     let mut indexes = derive_auto_indexes(coll.fields.iter().map(|(n, _)| n.as_str()));
     extend_with_catalog_indexes(&mut indexes, coll);
-    dispatch_register_from_stored_inner(state, tenant_id, coll, indexes).await
+    dispatch_register_from_stored_inner(state, tenant_id, coll, indexes, pending).await
 }
 
 /// Register `coll` on this node's Data Plane after a handler proposed its
@@ -49,6 +60,16 @@ pub async fn dispatch_register_from_stored(
 /// - A buffered outcome ran no post-apply. The open transaction's later
 ///   statements read the new shape, so this call registers it. ROLLBACK
 ///   registers the stored shape again.
+///
+/// A buffered register carries the committed `added_columns`, and the
+/// columns the transaction added in `pending`, named by the transaction.
+/// Only that transaction reads and writes them. A core widens a live
+/// columnar engine or timeseries memtable with each added column, and no
+/// ROLLBACK can narrow one again. So it never widens one with a pending
+/// column, and never builds an engine that holds one: the transaction's
+/// staged writes store a pending column in its overlay. The column joins
+/// the live engines through the post-apply of the COMMIT, and a ROLLBACK
+/// leaves no trace of it on any core.
 pub async fn register_proposed_collection(
     state: &SharedState,
     outcome: crate::control::propose_outcome::ProposeOutcome,
@@ -57,7 +78,35 @@ pub async fn register_proposed_collection(
     if outcome.is_durable() {
         return Ok(());
     }
-    dispatch_register_from_stored(state, coll).await
+    let committed_added = state
+        .credentials
+        .catalog()
+        .get_committed_collection(coll.database_id, coll.tenant_id, &coll.name)?
+        .map(|committed| committed.added_columns)
+        .unwrap_or_default();
+    let columns: Vec<_> = coll
+        .added_columns
+        .iter()
+        .filter(|def| !committed_added.iter().any(|c| c.name == def.name))
+        .cloned()
+        .collect();
+    let pending = if columns.is_empty() {
+        None
+    } else {
+        // A buffered outcome comes from a statement inside a transaction
+        // block, so the session holds the transaction that owns the columns.
+        let txn = crate::control::server::shared::session::read_scope::current_txn_id()
+            .ok_or_else(|| crate::Error::Internal {
+                detail: format!(
+                    "collection '{}': a buffered ADD COLUMN ran outside a transaction block",
+                    coll.name
+                ),
+            })?;
+        Some(nodedb_physical::physical_plan::PendingColumns { txn, columns })
+    };
+    let mut staged = coll.clone();
+    staged.added_columns = committed_added;
+    dispatch_register_with_pending(state, &staged, pending).await
 }
 
 /// Re-register every collection that DRIVES a materialized-sum binding `coll`
@@ -265,6 +314,8 @@ pub(crate) fn build_doc_config_from_stored<S: CollectionSource + ?Sized>(
         text_fields,
         incarnation: coll.incarnation,
         digest,
+        added_columns: coll.added_columns.clone(),
+        pending: None,
     })
 }
 
@@ -273,6 +324,7 @@ async fn dispatch_register_from_stored_inner(
     tenant_id: crate::types::TenantId,
     coll: &StoredCollection,
     indexes: Vec<nodedb_physical::physical_plan::RegisteredIndex>,
+    pending: Option<nodedb_physical::physical_plan::PendingColumns>,
 ) -> crate::Result<()> {
     let catalog = state.credentials.catalog();
     let text_fields = super::text_fields::text_field_set(catalog, coll)?;
@@ -298,6 +350,8 @@ async fn dispatch_register_from_stored_inner(
             text_fields: config.text_fields.clone(),
             incarnation: config.incarnation,
             digest: config.digest,
+            added_columns: config.added_columns.clone(),
+            pending,
         },
     );
 

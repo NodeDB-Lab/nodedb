@@ -129,8 +129,10 @@ impl CoreLoop {
         // A staged columnar-row body needs the collection's columnar schema
         // to decode its positional column order — the same schema
         // `execute_columnar_scan` / `stage_columnar_insert` use, obtained
-        // via `ensure_columnar_engine_schema` at insert time.
-        let schema = self.columnar_engines.get(coll_key).map(|e| e.schema());
+        // via `ensure_columnar_engine_schema` at insert time, plus each column
+        // the transaction added and has not committed.
+        let txn_schema = self.columnar_txn_schema(coll_key, Some(txn_id))?;
+        let schema = txn_schema.as_ref();
 
         // A division/modulo-by-zero in an attribute or row-level filter is
         // WHERE-shaped: it fails the whole scan, same as

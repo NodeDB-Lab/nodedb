@@ -55,6 +55,7 @@ mod resolve_rows;
 mod returning_preview;
 mod rls_gate;
 mod scan;
+mod schema_adopt;
 mod series_catalog_install;
 mod sort;
 mod staged_fold;

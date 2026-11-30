@@ -350,6 +350,7 @@ mod tests {
                 partition_strategy: PartitionStrategy::CollectionHomed,
                 declared_primary_key: Vec::new(),
                 descriptor_version: 1,
+                added_columns: Vec::new(),
             },
             creation_hlc: Hlc::ZERO,
         }

@@ -44,6 +44,7 @@ use std::collections::HashSet;
 
 use nodedb_physical::physical_plan::{ColumnarInsertIntent, UpdateValue};
 use nodedb_types::Surrogate;
+use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
 
 use super::context::StageCtx;
@@ -146,14 +147,27 @@ impl CoreLoop {
         // hitting the scan's "missing engine -> empty result" branch. See
         // `ensure_columnar_engine_schema` doc comment.
         let engine_preexisted = self.columnar_engines.contains_key(&engine_key);
-        let schema = match self.ensure_columnar_engine_schema(
+        if let Err(e) = self.ensure_columnar_engine_schema(
             &engine_key,
             collection,
             bitemporal,
             &ndb_rows[0],
             schema_bytes,
         ) {
-            Ok(schema) => schema,
+            return self.response_error(task, ErrorCode::from(e));
+        }
+        // The engine holds only committed columns. A staged row also carries
+        // each column this transaction added, laid out after them.
+        let schema = match self.columnar_txn_schema(&engine_key, Some(txn_id)) {
+            Ok(Some(schema)) => schema,
+            Ok(None) => {
+                return self.response_error(
+                    task,
+                    ErrorCode::Internal {
+                        detail: format!("columnar engine of '{collection}' vanished while staging"),
+                    },
+                );
+            }
             Err(e) => return self.response_error(task, ErrorCode::from(e)),
         };
         // Track engines THIS transaction newly auto-created (never engines
@@ -235,6 +249,7 @@ impl CoreLoop {
                     || match self.staged_columnar_row_exists(
                         txn_id,
                         &engine_key,
+                        &schema,
                         surrogate,
                         &values,
                     ) {
@@ -331,6 +346,7 @@ impl CoreLoop {
         &self,
         txn_id: TxnId,
         engine_key: &(nodedb_types::DatabaseId, TenantId, String),
+        schema: &ColumnarSchema,
         surrogate: Surrogate,
         values: &[Value],
     ) -> Result<bool, ErrorCode> {
@@ -349,11 +365,7 @@ impl CoreLoop {
         let Some(engine) = self.columnar_engines.get(engine_key) else {
             return Ok(false);
         };
-        let pk_bytes = engine
-            .encode_pk_from_row(values)
-            .map_err(|e| ErrorCode::Internal {
-                detail: format!("columnar insert: pk encode failed: {e}"),
-            })?;
+        let pk_bytes = super::stage_columnar_schema::staged_row_pk(engine, schema, values)?;
         Ok(engine.pk_index().contains(&pk_bytes))
     }
 }

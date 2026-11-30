@@ -104,7 +104,7 @@ impl CoreLoop {
                 key,
                 segment_id,
                 seg_bytes,
-                schema.columns.len(),
+                schema,
                 SegmentBlocks::Visible {
                     engine,
                     cut: VersionCut::Current,

@@ -129,7 +129,7 @@ impl CoreLoop {
                 &columnar_key,
                 u64::from(seg_id),
                 seg_bytes,
-                schema.columns.len(),
+                &schema,
                 SegmentBlocks::Visible {
                     engine,
                     cut,

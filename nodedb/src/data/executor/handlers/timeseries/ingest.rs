@@ -253,6 +253,11 @@ impl CoreLoop {
         } else {
             0
         };
+        // A column `ALTER ... ADD COLUMN` declared joins with its declared
+        // type before evolution would type it from a line's value.
+        if !is_new_memtable && let Err(e) = self.adopt_ts_added_columns_for_ingest(&key) {
+            return self.response_error(task, ErrorCode::from(e));
+        }
         if !is_new_memtable && let Some(mt) = self.columnar_memtables.get_mut(&key) {
             ilp_ingest::evolve_schema(mt, &lines);
             if mt.schema().ts_system_idx().is_none() {

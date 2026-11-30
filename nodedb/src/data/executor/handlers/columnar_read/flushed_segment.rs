@@ -48,8 +48,13 @@ pub(in crate::data::executor) struct DecodedFlushedSegment<'a> {
 }
 
 impl CoreLoop {
-    /// Open flushed segment `segment_id` of collection `key` and decode its
-    /// first `column_count` columns in the blocks `blocks` selects.
+    /// Open flushed segment `segment_id` of collection `key` and decode every
+    /// column of `schema` in the blocks `blocks` selects.
+    ///
+    /// `schema` is the engine's current schema. A column `ALTER ... ADD
+    /// COLUMN` added after the segment was written reads its backfill, or
+    /// NULL, in every row, and a predicate on it is decided against that one
+    /// value.
     ///
     /// The open goes through the quarantine registry when one is wired, so a
     /// repeated CRC failure quarantines the segment. The quarantine record is
@@ -60,7 +65,7 @@ impl CoreLoop {
         key: &'a ColumnarEngineKey,
         segment_id: u64,
         seg_bytes: &[u8],
-        column_count: usize,
+        schema: &ColumnarSchema,
         blocks: SegmentBlocks<'_>,
         site: &'static str,
     ) -> crate::Result<DecodedFlushedSegment<'a>> {
@@ -99,14 +104,24 @@ impl CoreLoop {
                 engine,
                 cut,
                 predicates,
-            } => engine
-                .visible_blocks(segment_id, row_count, cut)
-                .intersect(&reader.select_blocks(predicates)),
+            } => {
+                let matching = reader
+                    .select_schema_blocks(schema, predicates)
+                    .map_err(|e| {
+                        report(
+                            segment_error(collection, segment_id, crate::Error::from(e)),
+                            "column",
+                        )
+                    })?;
+                engine
+                    .visible_blocks(segment_id, row_count, cut)
+                    .intersect(&matching)
+            }
             SegmentBlocks::Row(row) => BlockSelection::only_row(block_count, row),
         };
-        let col_indices: Vec<usize> = (0..column_count).collect();
+        let col_indices: Vec<usize> = (0..schema.columns.len()).collect();
         let columns = reader
-            .read_columns_selected(&col_indices, &selection)
+            .read_schema_columns_selected(schema, &col_indices, &selection)
             .map_err(|e| {
                 report(
                     segment_error(collection, segment_id, crate::Error::from(e)),
@@ -261,7 +276,7 @@ mod tests {
                 &key,
                 1,
                 &blob,
-                schema.columns.len(),
+                &schema,
                 SegmentBlocks::Visible {
                     engine: &engine,
                     cut,
@@ -303,14 +318,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (core, _tx, _rx) = make_core_with_dir(dir.path());
         let key = engine_key("m");
-        let result = core.decode_flushed_segment(
-            &key,
-            1,
-            &[],
-            schema().columns.len(),
-            SegmentBlocks::Row(0),
-            "test",
-        );
+        let result =
+            core.decode_flushed_segment(&key, 1, &[], &schema(), SegmentBlocks::Row(0), "test");
         assert!(
             matches!(result, Err(crate::Error::SegmentCorrupted { ref detail }) if detail.contains("segment 1 of 'm'"))
         );

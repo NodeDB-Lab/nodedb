@@ -57,6 +57,8 @@ fn register(ctx: &mut TestCtx, collection: &str, conflict_policy: Option<String>
             text_fields: nodedb_physical::physical_plan::TextFieldSet::default(),
             incarnation: nodedb_types::Hlc::ZERO,
             digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
         }),
     );
     assert_eq!(resp.status, Status::Ok, "register document collection");

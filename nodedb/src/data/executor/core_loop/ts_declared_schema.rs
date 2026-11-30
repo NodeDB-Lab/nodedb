@@ -20,10 +20,9 @@
 use nodedb_physical::physical_plan::TimeseriesSchema;
 use nodedb_types::InstantKind;
 
-use crate::engine::timeseries::columnar_memtable::{
-    ColumnType, ColumnarSchema, TimeKind, TsDecimalTypmod,
-};
+use crate::engine::timeseries::columnar_memtable::{ColumnType, ColumnarSchema, TimeKind};
 use crate::engine::timeseries::declared_cell::{declared_cell, is_declared_exact};
+use crate::engine::timeseries::declared_type::memtable_column_type;
 use crate::engine::timeseries::ilp::IlpLine;
 use crate::types::{DatabaseId, TenantId};
 
@@ -104,10 +103,16 @@ impl CoreLoop {
     ) -> Option<ColumnarSchema> {
         let declared = self.declared_timeseries(database_id, tid, collection)?;
         let timestamp_idx = declared.time_key_index()?;
+        // A column an open transaction added is not part of the memtable
+        // until its COMMIT: a ROLLBACK cannot take it out of one. The ALTER
+        // appends it after the time key, so the time key keeps its index.
+        let key = (database_id, tid, collection.to_string());
+        let pending = self.doc_configs.get(&key).and_then(|c| c.pending.as_ref());
         let columns: Vec<(String, ColumnType)> = declared
             .columns
             .iter()
             .enumerate()
+            .filter(|(_, (name, _))| !pending.is_some_and(|p| p.holds(name)))
             .map(|(i, (name, type_str))| {
                 (
                     name.clone(),
@@ -156,6 +161,9 @@ impl CoreLoop {
         collection: &str,
         group_by: &[String],
     ) -> Vec<TsGroupKeyKind> {
+        // A column an open transaction added is in no memtable schema. Its
+        // declaration gives the type it renders with.
+        let declared = self.declared_timeseries(database_id, tid, collection);
         self.with_ts_schema(database_id, tid, collection, |schema| {
             group_by
                 .iter()
@@ -164,7 +172,15 @@ impl CoreLoop {
                         .columns
                         .iter()
                         .find(|(c, _)| c == name)
-                        .map(|(_, ty)| kind_of_storage(*ty))
+                        .map(|(_, ty)| *ty)
+                        .or_else(|| {
+                            declared?
+                                .columns
+                                .iter()
+                                .find(|(c, _)| c == name)
+                                .map(|(_, type_str)| memtable_column_type(type_str, false))
+                        })
+                        .map(kind_of_storage)
                         .unwrap_or(TsGroupKeyKind::Text)
                 })
                 .collect()
@@ -304,58 +320,10 @@ fn kind_of_storage(storage: ColumnType) -> TsGroupKeyKind {
     }
 }
 
-/// The declared type keyword that makes a timeseries column a series
-/// dimension.
-const SYMBOL_KEYWORD: &str = "SYMBOL";
-
-/// Whether the declared type text names the `SYMBOL` keyword. Modifiers
-/// after the keyword, such as `NOT NULL`, do not change the answer.
-fn declares_symbol(declared_type: &str) -> bool {
-    declared_type
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ',')
-        .find(|token| !token.is_empty())
-        .is_some_and(|token| token.eq_ignore_ascii_case(SYMBOL_KEYWORD))
-}
-
-/// Map a declared SQL type onto the memtable's storage type.
-///
-/// The designated time key is always a memtable `Timestamp` column. Its
-/// kind comes from the declared type: `TIMESTAMP` and `TIMESTAMPTZ` are
-/// instants, while a `BIGINT` time key (or any other spelling) is `Millis`.
-/// The engine-assigned system-time column is `Millis` too.
-///
-/// A `SYMBOL` column is a series dimension. `TEXT`, `VARCHAR`, `STRING` and
-/// every other string-shaped type is a text field, never part of the series
-/// key.
-fn memtable_column_type(declared_type: &str, is_time_key: bool) -> ColumnType {
-    use nodedb_types::columnar::ColumnType as DeclaredType;
-
-    match DeclaredType::from_declared_type(declared_type) {
-        Some(DeclaredType::Timestamp) => {
-            ColumnType::Timestamp(TimeKind::Instant(InstantKind::Naive))
-        }
-        Some(DeclaredType::Timestamptz) => {
-            ColumnType::Timestamp(TimeKind::Instant(InstantKind::Utc))
-        }
-        Some(DeclaredType::SystemTimestamp) => ColumnType::Timestamp(TimeKind::Millis),
-        _ if is_time_key => ColumnType::Timestamp(TimeKind::Millis),
-        _ if declares_symbol(declared_type) => ColumnType::Symbol,
-        Some(DeclaredType::Int64) => ColumnType::Int64,
-        Some(DeclaredType::Float64) => ColumnType::Float64,
-        // DECIMAL stores the exact decimal, UUID its 16 bytes, BOOLEAN a
-        // bool. None of them rounds through a float or a string.
-        Some(DeclaredType::Decimal(typmod)) => ColumnType::Decimal(typmod.map(TsDecimalTypmod::of)),
-        Some(DeclaredType::Uuid) => ColumnType::Uuid,
-        Some(DeclaredType::Bool) => ColumnType::Bool,
-        // Everything else (TEXT, JSON, and any type the memtable cannot
-        // represent natively) is a text field.
-        _ => ColumnType::Text,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::timeseries::columnar_memtable::TsDecimalTypmod;
 
     const MILLIS: ColumnType = ColumnType::Timestamp(TimeKind::Millis);
     const NAIVE: ColumnType = ColumnType::Timestamp(TimeKind::Instant(InstantKind::Naive));

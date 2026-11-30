@@ -93,6 +93,13 @@ impl CoreLoop {
             FOLD_SITE,
             self.segment_keks.ts_segment_kek.as_ref(),
         )?;
+        // A root partition that predates an added column folds the column's
+        // backfill, as a raw read of it returns.
+        part.widen(&self.ts_added_columns(&(
+            crate::types::DatabaseId::new(target.database_id),
+            crate::types::TenantId::new(target.tenant_id),
+            target.root.to_string(),
+        ))?)?;
         let columns: Vec<ColumnData> = std::mem::take(&mut part.columns)
             .into_iter()
             .collect::<Option<Vec<_>>>()

@@ -14,9 +14,9 @@
 //! Per engine:
 //! - schemaless document: `add_column_schemaless`
 //! - strict document and key-value: `add_column_typed`
-//! - columnar, timeseries, spatial: refused with `0A000`
+//! - columnar, timeseries, spatial: `add_column_columnar`
 
-use nodedb_types::{CollectionType, ColumnarProfile, DatabaseId, DocumentMode};
+use nodedb_types::{CollectionType, DatabaseId, DocumentMode};
 
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -31,6 +31,7 @@ use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::server::shared::ddl::schema_validation::parse_fields_clause_from_pairs;
 use crate::control::state::SharedState;
 
+use super::add_column_columnar::add_columnar_column;
 use super::add_column_schemaless::add_schemaless_column;
 use super::add_column_typed::{add_kv_column, add_strict_column};
 use super::strict_schema::persist_schema_change;
@@ -118,13 +119,15 @@ pub(super) async fn alter_table_add_column(
     // Exhaustive, so a new collection type is a compile error here.
     let updated = match coll.collection_type.clone() {
         CollectionType::Document(DocumentMode::Strict(_)) => {
-            add_strict_column(coll, column, &declared_type)?
+            add_strict_column(state, coll, column, &declared_type)?
         }
         CollectionType::Document(DocumentMode::Schemaless) => {
             add_schemaless_column(coll, &column, &declared_type)?
         }
         CollectionType::KeyValue(config) => add_kv_column(coll, config, column)?,
-        CollectionType::Columnar(profile) => return Err(refuse_columnar_family(&profile)),
+        CollectionType::Columnar(profile) => {
+            add_columnar_column(state, coll, &profile, column, &declared_type)?
+        }
     };
 
     // The entry replicates through the metadata raft group and registers on
@@ -153,25 +156,4 @@ pub(super) async fn alter_table_add_column(
     );
 
     Ok(status("ALTER TABLE"))
-}
-
-/// The refusal of ADD COLUMN on a columnar-family collection.
-///
-/// - Columnar and spatial: a live `MutationEngine` keeps the schema it was
-///   created with. A segment holds only the columns it was written with, and
-///   a read past them is an error.
-/// - Timeseries: a live memtable keeps its creation schema. A column a later
-///   write carries gets a type inferred from the value, never the declared
-///   type. A partition written before the column existed never reads its
-///   DEFAULT.
-fn refuse_columnar_family(profile: &ColumnarProfile) -> DdlError {
-    let engine = match profile {
-        ColumnarProfile::Plain => "columnar",
-        ColumnarProfile::Timeseries { .. } => "timeseries",
-        ColumnarProfile::Spatial { .. } => "spatial",
-    };
-    err(
-        "0A000",
-        format!("ALTER ADD COLUMN is not supported on a {engine} collection"),
-    )
 }

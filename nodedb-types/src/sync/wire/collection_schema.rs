@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::collection::CollectionType;
 use crate::collection_config::{PartitionStrategy, PrimaryEngine, VectorPrimaryConfig};
+use crate::columnar::ColumnDef;
 use crate::hlc::Hlc;
 use crate::id::DatabaseId;
 
@@ -50,6 +51,12 @@ pub struct CollectionDescriptor {
     pub declared_primary_key: Vec<String>,
     /// Monotonic version of this descriptor, bumped on schema-affecting change.
     pub descriptor_version: u64,
+    /// Every column `ALTER ... ADD COLUMN` added to a columnar, timeseries or
+    /// spatial collection, with its `added_at_version` and its backfill. A
+    /// row stored before a column existed reads that column's backfill.
+    /// Empty for every other collection.
+    #[serde(default)]
+    pub added_columns: Vec<ColumnDef>,
 }
 
 /// Wire envelope announcing a collection's descriptor to a sync peer (opcode 0x13).
@@ -97,6 +104,7 @@ mod tests {
             partition_strategy: PartitionStrategy::CollectionHomed,
             declared_primary_key: vec!["id".into()],
             descriptor_version: 3,
+            added_columns: Vec::new(),
         };
         let msg = CollectionSchemaSyncMsg {
             descriptor,
@@ -136,6 +144,7 @@ mod tests {
                 partition_strategy: PartitionStrategy::default(),
                 declared_primary_key: Vec::new(),
                 descriptor_version: 1,
+                added_columns: Vec::new(),
             },
             creation_hlc: Hlc::ZERO,
         };
@@ -167,6 +176,7 @@ mod tests {
             partition_strategy: PartitionStrategy::CollectionHomed,
             declared_primary_key: vec!["region".into(), "id".into()],
             descriptor_version: 1,
+            added_columns: Vec::new(),
         };
         let bytes = zerompk::to_msgpack_vec(&descriptor).expect("encode");
         let back: CollectionDescriptor = zerompk::from_msgpack(&bytes).expect("decode");

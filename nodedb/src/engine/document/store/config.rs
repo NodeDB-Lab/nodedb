@@ -70,6 +70,16 @@ pub struct CollectionConfig {
     /// carried it. `0` for a config built outside a Register or the boot
     /// seed.
     pub digest: u64,
+    /// Every column `ALTER ... ADD COLUMN` added to a columnar, timeseries
+    /// or spatial collection, with its `added_at_version` and backfill. A
+    /// row stored before a column existed reads the column's backfill.
+    /// Empty for every other collection.
+    pub added_columns: Vec<nodedb_types::columnar::ColumnDef>,
+    /// Columns an open transaction added and has not committed, as its
+    /// buffered register carried them. Only that transaction's staged
+    /// writes and reads use them. No live engine takes them until the
+    /// COMMIT's register.
+    pub pending: Option<nodedb_physical::physical_plan::PendingColumns>,
 }
 
 impl CollectionConfig {
@@ -91,6 +101,8 @@ impl CollectionConfig {
             type_guards: Vec::new(),
             incarnation: nodedb_types::Hlc::ZERO,
             digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
         }
     }
 

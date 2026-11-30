@@ -134,7 +134,17 @@ impl CoreLoop {
             }
         };
 
-        let schema = engine.schema();
+        // A transaction that added a column reads it on every row. A stored
+        // row reads the column's backfill, a staged row carries its own value.
+        // Only the transaction that added the column sees it.
+        let pending = match self.columnar_pending_layout(&engine_key, txn_id) {
+            Ok(pending) => pending,
+            Err(e) => return self.response_error(task, e),
+        };
+        let schema = pending.as_ref().map_or(engine.schema(), |(wide, _)| wide);
+        let pending_cells: &[Value] = pending
+            .as_ref()
+            .map_or(&[][..], |(_, cells)| cells.as_slice());
 
         let filter_predicates: Vec<ScanFilter> = if !filters.is_empty() {
             match zerompk::from_msgpack(filters) {
@@ -231,10 +241,11 @@ impl CoreLoop {
         // loop stops at the limit or the deadline, like the flushed pass.
         if !block_skipped && (!sort_keys.is_empty() || matched.len() < limit) {
             for scanned in engine.scan_memtable_versions(cut) {
-                let (_, row_surrogate, row) = match scanned {
+                let (_, row_surrogate, mut row) = match scanned {
                     Ok(scanned) => scanned,
                     Err(e) => return self.response_error(task, crate::Error::from(e)),
                 };
+                row.extend_from_slice(pending_cells);
                 // Row-boundary prefilter: skip this row when its surrogate is
                 // absent from the bitmap. Rows without a recorded surrogate
                 // are always included when no prefilter is active; when a

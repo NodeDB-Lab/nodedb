@@ -65,6 +65,7 @@ fn descriptor(
         vector_primary: None,
         declared_primary_key: Vec::new(),
         descriptor_version: 0,
+        added_columns: Vec::new(),
     }
 }
 
