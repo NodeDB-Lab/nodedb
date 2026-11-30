@@ -83,6 +83,7 @@ impl CoreLoop {
             rls_filters,
             spatial_undo,
         } = params;
+        let sync_prov = provenance.filter(|p| p.producer_id != 0);
         // ── Sync idempotency gate (Data-Plane side) ──────────────────────────
         if let Some(prov) = provenance {
             let admit = self.sync_admit(prov);
@@ -101,35 +102,10 @@ impl CoreLoop {
             }
         }
         // Parse payload: msgpack-encoded nodedb_types::Value (array or object).
-        let ndb_rows: Vec<nodedb_types::Value> = match nodedb_types::value_from_msgpack(payload) {
-            Ok(nodedb_types::Value::Array(arr)) => arr,
-            Ok(v @ nodedb_types::Value::Object(_)) => vec![v],
-            Ok(_) => {
-                return self.response_error(
-                    task,
-                    ErrorCode::Internal {
-                        detail: "columnar insert: payload must be array or object".into(),
-                    },
-                );
-            }
-            Err(e) => {
-                return self.response_error(
-                    task,
-                    ErrorCode::Internal {
-                        detail: format!("columnar insert: invalid payload: {e}"),
-                    },
-                );
-            }
+        let ndb_rows = match decode_columnar_rows(payload) {
+            Ok(rows) => rows,
+            Err(detail) => return self.sync_malformed_or_internal(task, detail, sync_prov),
         };
-
-        if ndb_rows.is_empty() {
-            return self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: "empty payload".into(),
-                },
-            );
-        }
 
         let engine_key = (
             task.request.database_id,
@@ -153,7 +129,14 @@ impl CoreLoop {
             schema_bytes,
         ) {
             Ok(schema) => schema,
-            Err(e) => return self.response_error(task, ErrorCode::from(e)),
+            Err(e) => {
+                return self.sync_or_error_response(
+                    task,
+                    ErrorCode::from(e),
+                    collection,
+                    sync_prov,
+                );
+            }
         };
 
         let outcome = match self.insert_columnar_rows(
@@ -175,20 +158,7 @@ impl CoreLoop {
         ) {
             Ok(outcome) => outcome,
             Err(response) => {
-                // Row resolution checks every policy before inserting the atomic batch.
-                if let Some(prov) = provenance
-                    && let Some(ErrorCode::RejectedAuthz { resource }) =
-                        response.error_code.as_deref()
-                {
-                    return self.sync_reject_response(
-                        task,
-                        nodedb_types::sync::violation::ViolationType::RlsPolicyViolation {
-                            policy_name: resource.clone(),
-                        },
-                        prov,
-                    );
-                }
-                return response;
+                return self.sync_refuse_or_response(task, response, collection, sync_prov);
             }
         };
         let accepted = outcome.accepted;
@@ -277,6 +247,19 @@ impl CoreLoop {
             write_set: Vec::new(),
         }
     }
+}
+
+fn decode_columnar_rows(payload: &[u8]) -> Result<Vec<nodedb_types::Value>, String> {
+    let rows = match nodedb_types::value_from_msgpack(payload) {
+        Ok(nodedb_types::Value::Array(arr)) => arr,
+        Ok(v @ nodedb_types::Value::Object(_)) => vec![v],
+        Ok(_) => return Err("columnar insert: payload must be array or object".into()),
+        Err(e) => return Err(format!("columnar insert: invalid payload: {e}")),
+    };
+    if rows.is_empty() {
+        return Err("empty payload".into());
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

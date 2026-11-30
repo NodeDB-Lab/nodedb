@@ -48,8 +48,7 @@ impl CoreLoop {
             infer_schema_from_value(first_row)
         } else {
             zerompk::from_msgpack::<ColumnarSchema>(schema_bytes).map_err(|e| {
-                crate::Error::Serialization {
-                    format: "msgpack".to_string(),
+                crate::Error::BadRequest {
                     detail: format!("columnar schema of '{collection}' does not decode: {e}"),
                 }
             })?

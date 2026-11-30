@@ -96,19 +96,9 @@ impl CoreLoop {
     fn timeseries_input_refusal(
         &mut self,
         task: &crate::data::executor::task::ExecutionTask,
-        provenance: Option<&nodedb_types::sync::wire::SyncProvenance>,
         reason: String,
     ) -> Response {
-        match provenance {
-            Some(prov) => self.sync_reject_response(
-                task,
-                nodedb_types::sync::violation::ViolationType::ConstraintViolation {
-                    detail: reason,
-                },
-                prov,
-            ),
-            None => self.response_error(task, ErrorCode::RejectedPrevalidation { reason }),
-        }
+        self.response_error(task, ErrorCode::RejectedPrevalidation { reason })
     }
 
     pub(super) fn execute_ilp_ingest(&mut self, params: TimeseriesIngestParams<'_>) -> Response {
@@ -118,7 +108,7 @@ impl CoreLoop {
             collection,
             payload,
             wal_lsn,
-            provenance,
+            provenance: _,
             now_ms,
             mode,
             rls_write_check,
@@ -129,25 +119,18 @@ impl CoreLoop {
         let input = match std::str::from_utf8(payload) {
             Ok(input) => input,
             Err(_) => {
-                return self.timeseries_input_refusal(
-                    task,
-                    provenance,
-                    "ILP payload is not valid UTF-8".into(),
-                );
+                return self
+                    .timeseries_input_refusal(task, "ILP payload is not valid UTF-8".into());
             }
         };
         let lines = match ilp::parse_batch(input) {
             Ok(batch) => batch.into_lines(),
             Err(error) => {
-                return self.timeseries_input_refusal(task, provenance, error.to_string());
+                return self.timeseries_input_refusal(task, error.to_string());
             }
         };
         if lines.is_empty() {
-            return self.timeseries_input_refusal(
-                task,
-                provenance,
-                "no ILP data lines in payload".into(),
-            );
+            return self.timeseries_input_refusal(task, "no ILP data lines in payload".into());
         }
         if lines
             .iter()
@@ -155,7 +138,6 @@ impl CoreLoop {
         {
             return self.timeseries_input_refusal(
                 task,
-                provenance,
                 "ILP measurements must match the routed collection".into(),
             );
         }
