@@ -4,6 +4,7 @@
 //! object, and timeseries columnar cell → raw msgpack for the timeseries scan
 //! path.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use nodedb_types::value::Value;
@@ -42,7 +43,7 @@ pub(in crate::data::executor) fn row_to_projected_value(
     all_versions: bool,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Value> {
-    let keep_every_column = projection.is_empty() || !computed_cols.is_empty();
+    let keep_every_column = projection.is_empty();
     let mut obj: HashMap<String, Value> = HashMap::with_capacity(schema.columns.len());
     for (i, col_def) in schema.columns.iter().enumerate() {
         let force_system_col =
@@ -56,7 +57,18 @@ pub(in crate::data::executor) fn row_to_projected_value(
         }
     }
     if !computed_cols.is_empty() {
-        let doc_val = Value::Object(obj.clone());
+        let lookup = |field: &str| {
+            if field == nodedb_query::expr::WHOLE_ROW_COLUMN {
+                return Some(Cow::Owned(row_to_value(row, schema)));
+            }
+            let idx = schema.columns.iter().rposition(|c| c.name == field)?;
+            let cell = row.get(idx)?;
+            if field == nodedb_types::columnar::schema::TS_SYSTEM {
+                Some(Cow::Owned(render_system_ms(field, cell)))
+            } else {
+                Some(Cow::Borrowed(cell))
+            }
+        };
         for cc in computed_cols {
             if projection.iter().any(|p| p == &cc.alias) {
                 continue;
@@ -64,15 +76,8 @@ pub(in crate::data::executor) fn row_to_projected_value(
             // A computed column is projection-shaped: a division/modulo-by-
             // zero fails the whole scan rather than silently materializing
             // NULL into the response row.
-            let v = cc.expr.eval(&doc_val, crs)?;
+            let v = cc.expr.eval_with(&lookup, crs)?;
             obj.insert(cc.alias.clone(), v);
-        }
-        if !projection.is_empty() {
-            obj.retain(|k, _| {
-                projection.iter().any(|p| p == k)
-                    || computed_cols.iter().any(|cc| &cc.alias == k)
-                    || (all_versions && k == nodedb_types::columnar::schema::TS_SYSTEM)
-            });
         }
     }
     Ok(Value::Object(obj))

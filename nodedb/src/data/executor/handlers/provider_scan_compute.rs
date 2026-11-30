@@ -67,26 +67,31 @@ pub(in crate::data::executor) fn apply_windows_and_computed(
             .map_err(crate::Error::from)?;
     }
 
-    for (_, row) in &mut value_rows {
-        if computed_cols.is_empty() {
-            continue;
-        }
-        // Every computed column evaluates against the row as it stood before
-        // this loop, matching `apply_projection_msgpack`'s semantics: later computed
-        // columns never observe earlier ones' results.
-        let before = row.clone();
-        for cc in &computed_cols {
-            // A value under an internal computed key is that entry's value,
-            // computed below this scan. Any other name can be a stored
-            // column, which the entry's own value replaces.
-            let computed_below =
-                cc.writes_internal_key() && matches!(row.get(&cc.alias), Some(v) if !v.is_null());
-            if computed_below {
-                continue;
+    if !computed_cols.is_empty() {
+        let mut updates: Vec<(usize, nodedb_types::Value)> =
+            Vec::with_capacity(computed_cols.len());
+        for (_, row) in &mut value_rows {
+            // Every computed column evaluates against the row as it stood before
+            // this loop, matching `apply_projection_msgpack`'s semantics: later computed
+            // columns never observe earlier ones' results.
+            updates.clear();
+            for (idx, cc) in computed_cols.iter().enumerate() {
+                // A value under an internal computed key is that entry's value,
+                // computed below this scan. Any other name can be a stored
+                // column, which the entry's own value replaces.
+                let computed_below = cc.writes_internal_key()
+                    && matches!(row.get(&cc.alias), Some(v) if !v.is_null());
+                if computed_below {
+                    continue;
+                }
+                updates.push((idx, cc.expr.eval(row, crs)?));
             }
-            let v = cc.expr.eval(&before, crs)?;
             if let nodedb_types::Value::Object(obj) = row {
-                obj.insert(cc.alias.clone(), v);
+                for (idx, v) in updates.drain(..) {
+                    if let Some(cc) = computed_cols.get(idx) {
+                        obj.insert(cc.alias.clone(), v);
+                    }
+                }
             }
         }
     }

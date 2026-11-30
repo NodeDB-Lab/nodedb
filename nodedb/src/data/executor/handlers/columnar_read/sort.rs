@@ -19,7 +19,17 @@ pub(in crate::data::executor) fn eval_row_sort_values(
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Vec<Value>> {
     let mut out = Vec::with_capacity(sort_keys.len());
-    let mut row_object: Option<Value> = None;
+    let lookup = |field: &str| {
+        if field == nodedb_query::expr::WHOLE_ROW_COLUMN {
+            return Some(std::borrow::Cow::Owned(row_to_object(row, schema)));
+        }
+        schema
+            .columns
+            .iter()
+            .rposition(|c| c.name == field)
+            .and_then(|idx| row.get(idx))
+            .map(std::borrow::Cow::Borrowed)
+    };
 
     for key in sort_keys {
         if let Some(field) = key.as_column() {
@@ -33,12 +43,11 @@ pub(in crate::data::executor) fn eval_row_sort_values(
             continue;
         }
 
-        // Build the row object once, and only when a computed key needs it.
-        let object = match row_object {
-            Some(ref o) => o,
-            None => row_object.insert(row_to_object(row, schema)),
-        };
-        out.push(key.expr.eval(object, crs).map_err(crate::Error::from)?);
+        out.push(
+            key.expr
+                .eval_with(&lookup, crs)
+                .map_err(crate::Error::from)?,
+        );
     }
     Ok(out)
 }
