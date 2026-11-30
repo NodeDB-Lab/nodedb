@@ -112,6 +112,7 @@ pub(super) fn unauthenticated_array_reject(
             request,
             reason: ArrayRejectReason::Unauthenticated,
             detail: "unauthenticated array frame".into(),
+            request_id: None,
         });
     }
 
@@ -153,6 +154,7 @@ fn undecodable_advisory_refusal(request: ArrayAdvisoryKind) -> Option<SyncFrame>
         request,
         reason: ArrayRejectReason::ShapeInvalid,
         detail: "advisory array frame body did not decode".into(),
+        request_id: None,
     })
 }
 
@@ -199,6 +201,7 @@ fn refused_name_reject(array: &str, detail: String) -> Option<SyncFrame> {
 /// The refusal of an advisory frame whose array name is refused.
 fn refused_name_advisory(
     request: ArrayAdvisoryKind,
+    request_id: Option<u64>,
     array: &str,
     detail: String,
 ) -> Option<SyncFrame> {
@@ -207,6 +210,7 @@ fn refused_name_advisory(
         request,
         reason: ArrayRejectReason::ShapeInvalid,
         detail,
+        request_id,
     })
 }
 
@@ -288,7 +292,7 @@ pub(super) async fn dispatch_array_frame(
         SyncMessageType::ArrayAck => match decode_inbound::<ArrayAckMsg>(session_id, frame) {
             Some(msg) => {
                 if let Some(detail) = array_entry_refusal(session, &msg.array) {
-                    return refused_name_advisory(ArrayAdvisoryKind::Ack, &msg.array, detail);
+                    return refused_name_advisory(ArrayAdvisoryKind::Ack, None, &msg.array, detail);
                 }
                 match inbound.handle_ack(&msg) {
                     Ok(_) => None,
@@ -303,6 +307,7 @@ pub(super) async fn dispatch_array_frame(
                     if let Some(detail) = array_entry_refusal(session, &msg.array) {
                         return refused_name_advisory(
                             ArrayAdvisoryKind::CatchupRequest,
+                            Some(msg.request_id),
                             &msg.array,
                             detail,
                         );
@@ -407,6 +412,26 @@ mod tests {
                 .await
                 .expect("a refused name must be answered");
             assert_eq!(reply.msg_type, SyncMessageType::ArrayAdvisoryRefused);
+            let body: ArrayAdvisoryRefusedMsg = reply.decode_body().expect("decode refusal");
+            assert_eq!(body.request, ArrayAdvisoryKind::Ack);
+            assert_eq!(body.request_id, None);
+
+            let catchup = SyncFrame::try_encode(
+                SyncMessageType::ArrayCatchupRequest,
+                &ArrayCatchupRequestMsg {
+                    array: array.into(),
+                    from_hlc_bytes: [0; 18],
+                    request_id: 12,
+                },
+            )
+            .expect("encode catch-up");
+            let reply = dispatch_array_frame(&catchup, &inbound, &array_session())
+                .await
+                .expect("a refused name must be answered");
+            assert_eq!(reply.msg_type, SyncMessageType::ArrayAdvisoryRefused);
+            let body: ArrayAdvisoryRefusedMsg = reply.decode_body().expect("decode refusal");
+            assert_eq!(body.request, ArrayAdvisoryKind::CatchupRequest);
+            assert_eq!(body.request_id, Some(12));
         }
 
         let unauthenticated = SyncSession::new("s".into());
@@ -676,13 +701,14 @@ mod tests {
             &ArrayCatchupRequestMsg {
                 array: reject_fixture::ARRAY.into(),
                 from_hlc_bytes: [0; 18],
+                request_id: 55,
             },
         )
         .expect("encode catch-up");
 
-        for (frame, request) in [
-            (&ack, ArrayAdvisoryKind::Ack),
-            (&catch_up, ArrayAdvisoryKind::CatchupRequest),
+        for (frame, request, expected_request_id) in [
+            (&ack, ArrayAdvisoryKind::Ack, None),
+            (&catch_up, ArrayAdvisoryKind::CatchupRequest, Some(55)),
         ] {
             let reply = dispatch_array_frame(frame, &inbound, &array_session())
                 .await
@@ -696,6 +722,7 @@ mod tests {
             assert_eq!(body.request, request);
             assert_eq!(body.array, reject_fixture::ARRAY);
             assert_eq!(body.reason, ArrayRejectReason::PermissionDenied);
+            assert_eq!(body.request_id, expected_request_id);
             assert_eq!(body.class(), ArrayRejectClass::Permanent);
         }
     }
@@ -709,6 +736,7 @@ mod tests {
             &ArrayCatchupRequestMsg {
                 array: "no-such-array".into(),
                 from_hlc_bytes: [0; 18],
+                request_id: 88,
             },
         )
         .expect("encode catch-up");
@@ -719,6 +747,7 @@ mod tests {
         let body: ArrayAdvisoryRefusedMsg = reply.decode_body().expect("decode refusal");
         assert_eq!(body.request, ArrayAdvisoryKind::CatchupRequest);
         assert_eq!(body.reason, ArrayRejectReason::ArrayUnknown);
+        assert_eq!(body.request_id, Some(88));
     }
 
     #[test]
@@ -739,6 +768,7 @@ mod tests {
         let body: ArrayAdvisoryRefusedMsg = reply.decode_body().expect("decode refusal");
         assert_eq!(body.reason, ArrayRejectReason::Unauthenticated);
         assert_eq!(body.request, ArrayAdvisoryKind::Ack);
+        assert_eq!(body.request_id, None);
     }
 
     #[tokio::test]

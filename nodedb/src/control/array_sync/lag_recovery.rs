@@ -16,7 +16,6 @@
 use std::sync::Arc;
 
 use nodedb_array::sync::hlc::Hlc;
-use nodedb_types::sync::wire::array::ArrayCatchupRequestMsg;
 
 use crate::control::state::SharedState;
 
@@ -35,12 +34,10 @@ pub struct ArrayRecovery {
 }
 
 impl ArrayRecovery {
-    /// The catch-up request this recovery serves.
-    pub fn request(&self) -> ArrayCatchupRequestMsg {
-        ArrayCatchupRequestMsg {
-            array: self.array.clone(),
-            from_hlc_bytes: self.from_hlc.to_bytes(),
-        }
+    /// Serve this Origin-initiated recovery catch-up without a client request
+    /// identifier, so its completion frame carries `request_id: None`.
+    pub fn serve(&self, server: &OriginCatchupServer, session_id: &str) -> crate::Result<()> {
+        server.serve_recovery(&self.array, self.from_hlc, session_id)
     }
 }
 

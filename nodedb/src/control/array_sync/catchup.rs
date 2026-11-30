@@ -30,8 +30,8 @@ use nodedb_array::sync::op_codec;
 use nodedb_array::sync::snapshot::split_into_chunks;
 use nodedb_types::sync::wire::SyncMessageType;
 use nodedb_types::sync::wire::array::{
-    ArrayCatchupCompleteMsg, ArrayCatchupRequestMsg, ArrayDeltaBatchMsg, ArraySnapshotChunkMsg,
-    ArraySnapshotMsg,
+    ArrayAdvisoryKind, ArrayAdvisoryRefusedMsg, ArrayCatchupCompleteMsg, ArrayCatchupRequestMsg,
+    ArrayDeltaBatchMsg, ArrayRejectReason, ArraySnapshotChunkMsg, ArraySnapshotMsg,
 };
 use tracing::{debug, warn};
 
@@ -100,38 +100,73 @@ impl OriginCatchupServer {
 
     /// Serve a catch-up request from `session_id`.
     ///
-    /// Validates the array, selects the delivery path (op-stream vs snapshot +
-    /// op-stream), and enqueues all resulting frames into the session's delivery
-    /// channel, then the `ArrayCatchupComplete` end marker. An op that does not
-    /// encode is an error. Delivery stops at the first enqueue refusal, with no
-    /// end marker. The subscriber cursor remains at the last queued frontier.
+    /// Checks the array schema, emits `ArrayAdvisoryRefused` carrying
+    /// `Some(req.request_id)` if absent, otherwise selects the delivery path
+    /// (op-stream vs snapshot + op-stream) and enqueues all resulting frames
+    /// into the session's delivery channel followed by `ArrayCatchupComplete`
+    /// carrying `Some(req.request_id)`. An op that does not encode is an error.
+    /// Delivery stops at the first enqueue refusal, with no end marker. The
+    /// subscriber cursor remains at the last queued frontier.
     pub fn serve(&self, req: &ArrayCatchupRequestMsg, session_id: &str) -> crate::Result<()> {
+        let from_hlc = Hlc::from_bytes(&req.from_hlc_bytes);
+        self.serve_range(&req.array, from_hlc, Some(req.request_id), session_id)
+    }
+
+    /// Serve an Origin-initiated lag recovery for `array` from `from_hlc`.
+    ///
+    /// Mirrors [`Self::serve`], tagging completion and absence refusals with
+    /// `request_id: None`.
+    pub fn serve_recovery(
+        &self,
+        array: &str,
+        from_hlc: Hlc,
+        session_id: &str,
+    ) -> crate::Result<()> {
+        self.serve_range(array, from_hlc, None, session_id)
+    }
+
+    fn serve_range(
+        &self,
+        array: &str,
+        from_hlc: Hlc,
+        request_id: Option<u64>,
+        session_id: &str,
+    ) -> crate::Result<()> {
         // 1. Validate the array exists.
         if self
             .schemas
-            .schema_hlc_in_database(self.database_id, self.tenant_id, &req.array)
+            .schema_hlc_in_database(self.database_id, self.tenant_id, array)
             .is_none()
         {
             warn!(
                 session = %session_id,
-                array = %req.array,
-                "catchup_server: array not found in schema registry — ignoring request"
+                array = %array,
+                request_id = ?request_id,
+                "catchup_server: array not found in schema registry — refusing request"
+            );
+            let refusal = ArrayAdvisoryRefusedMsg {
+                array: array.to_owned(),
+                request: ArrayAdvisoryKind::CatchupRequest,
+                reason: ArrayRejectReason::ArrayUnknown,
+                detail: format!("array '{array}' not known to this replica"),
+                request_id,
+            };
+            let _ = self.send_frame(
+                session_id,
+                array,
+                SyncMessageType::ArrayAdvisoryRefused,
+                &refusal,
             );
             return Ok(());
         }
 
-        let from_hlc = Hlc::from_bytes(&req.from_hlc_bytes);
-
         // 2. Determine whether the request falls below the GC boundary.
         let gc_boundary =
             self.ack_registry
-                .min_ack_hlc_in_database(self.database_id, self.tenant_id, &req.array);
+                .min_ack_hlc_in_database(self.database_id, self.tenant_id, array);
         let snapshot_hlc_opt = gc_boundary.filter(|gc| from_hlc < *gc).and_then(|_| {
-            self.snapshots.latest_for_array_in_database(
-                self.database_id,
-                self.tenant_id,
-                &req.array,
-            )
+            self.snapshots
+                .latest_for_array_in_database(self.database_id, self.tenant_id, array)
         });
 
         if let Some(snapshot) = snapshot_hlc_opt {
@@ -152,30 +187,25 @@ impl OriginCatchupServer {
                 })?;
 
             let snap_msg = ArraySnapshotMsg {
-                array: req.array.clone(),
+                array: array.to_owned(),
                 header_payload,
             };
 
-            if !self.send_frame(
-                session_id,
-                &req.array,
-                SyncMessageType::ArraySnapshot,
-                &snap_msg,
-            ) {
+            if !self.send_frame(session_id, array, SyncMessageType::ArraySnapshot, &snap_msg) {
                 return Ok(());
             }
 
-            for chunk in &chunks {
+            for chunk in chunks {
                 let chunk_msg = ArraySnapshotChunkMsg {
-                    array: req.array.clone(),
+                    array: array.to_owned(),
                     chunk_index: chunk.chunk_index,
                     total_chunks: chunk.total_chunks,
-                    payload: chunk.payload.clone(),
+                    payload: chunk.payload,
                     snapshot_hlc_bytes: chunk.snapshot_hlc.to_bytes(),
                 };
                 if !self.send_frame(
                     session_id,
-                    &req.array,
+                    array,
                     SyncMessageType::ArraySnapshotChunk,
                     &chunk_msg,
                 ) {
@@ -189,18 +219,18 @@ impl OriginCatchupServer {
                 session_id,
                 self.database_id,
                 self.tenant_id,
-                &req.array,
+                array,
                 snap_hlc,
             );
 
             // Continue with ops from snapshot_hlc onward (the subscriber
             // is now caught up to snap_hlc; needs ops above it).
-            let end = self.stream_ops(session_id, &req.array, snap_hlc)?;
-            self.complete(session_id, &req.array, end)
+            let end = self.stream_ops(session_id, array, snap_hlc)?;
+            self.complete(session_id, array, request_id, end)
         } else {
             // Op-stream path: subscriber still has all ops.
-            let end = self.stream_ops(session_id, &req.array, from_hlc)?;
-            self.complete(session_id, &req.array, end)
+            let end = self.stream_ops(session_id, array, from_hlc)?;
+            self.complete(session_id, array, request_id, end)
         }
     }
 
@@ -209,7 +239,13 @@ impl OriginCatchupServer {
     /// It names the highest op HLC sent, or this replica's current HLC when
     /// no op was sent. A stopped stream sends no end marker: the session's
     /// delivery channel accepts no later frame.
-    fn complete(&self, session_id: &str, array: &str, end: StreamEnd) -> crate::Result<()> {
+    fn complete(
+        &self,
+        session_id: &str,
+        array: &str,
+        request_id: Option<u64>,
+        end: StreamEnd,
+    ) -> crate::Result<()> {
         let last_op = match end {
             StreamEnd::Streamed { last_op } => last_op,
             StreamEnd::Stopped => return Ok(()),
@@ -221,6 +257,7 @@ impl OriginCatchupServer {
         let msg = ArrayCatchupCompleteMsg {
             array: array.to_owned(),
             through_hlc_bytes: through_hlc.to_bytes(),
+            request_id,
         };
         if self.send_frame(
             session_id,
@@ -231,6 +268,7 @@ impl OriginCatchupServer {
             debug!(
                 session = %session_id,
                 array = %array,
+                request_id = ?request_id,
                 through_hlc = ?through_hlc,
                 "catchup_server: catch-up complete"
             );
@@ -407,24 +445,46 @@ mod tests {
             ack_registry,
         );
 
-        // Register a schema for "arr" so schema_hlc check passes.
-        // schema_registry's import_snapshot or register will be used; here
-        // we use the internal map — schemas.schema_hlc("arr") returns None
-        // unless we register. For tests, just test that unknown arrays are
-        // gracefully ignored and known ones stream ops.
-        // We skip schema registration and verify op-stream path doesn't crash.
         (server, delivery, cursors)
     }
 
+    fn assert_single_unknown_refusal(
+        rx: &mut tokio::sync::mpsc::Receiver<ArrayFrame>,
+        expected_request_id: Option<u64>,
+    ) {
+        let frame = rx.try_recv().expect("advisory refusal frame queued");
+        let sync_frame =
+            nodedb_types::sync::wire::SyncFrame::from_bytes(&frame.bytes).expect("decode frame");
+        assert_eq!(sync_frame.msg_type, SyncMessageType::ArrayAdvisoryRefused);
+        let refusal: ArrayAdvisoryRefusedMsg =
+            sync_frame.decode_body().expect("decode advisory refusal");
+        assert_eq!(refusal.array, "nonexistent");
+        assert_eq!(refusal.request, ArrayAdvisoryKind::CatchupRequest);
+        assert_eq!(refusal.reason, ArrayRejectReason::ArrayUnknown);
+        assert_eq!(refusal.request_id, expected_request_id);
+        assert!(rx.try_recv().is_err(), "no extra frames queued");
+    }
+
     #[test]
-    fn unknown_array_is_ignored() {
+    fn unknown_array_emits_advisory_refusal_with_request_id() {
         let (server, delivery, _) = make_server();
-        let _ = delivery.register("s1".into());
+        let mut rx = delivery.register("s1".into());
         let req = ArrayCatchupRequestMsg {
             array: "nonexistent".into(),
             from_hlc_bytes: Hlc::ZERO.to_bytes(),
+            request_id: 99,
         };
-        // Should not error — just log and return Ok.
         server.serve(&req, "s1").unwrap();
+        assert_single_unknown_refusal(&mut rx, Some(99));
+    }
+
+    #[test]
+    fn unknown_array_recovery_emits_advisory_refusal_without_request_id() {
+        let (server, delivery, _) = make_server();
+        let mut rx = delivery.register("s1".into());
+        server
+            .serve_recovery("nonexistent", Hlc::ZERO, "s1")
+            .unwrap();
+        assert_single_unknown_refusal(&mut rx, None);
     }
 }

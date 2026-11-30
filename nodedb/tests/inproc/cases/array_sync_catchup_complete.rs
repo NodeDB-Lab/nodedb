@@ -32,7 +32,8 @@ use nodedb_test_support::array_sync::{build_schema_snapshot, hlc, import_schema_
 use nodedb_test_support::pgwire_harness::TestServer;
 use nodedb_types::DatabaseId;
 use nodedb_types::sync::wire::array::{
-    ArrayCatchupCompleteMsg, ArrayCatchupRequestMsg, ArrayDeltaBatchMsg,
+    ArrayAdvisoryKind, ArrayAdvisoryRefusedMsg, ArrayCatchupCompleteMsg, ArrayCatchupRequestMsg,
+    ArrayDeltaBatchMsg, ArrayRejectReason,
 };
 use nodedb_types::sync::wire::{SyncFrame, SyncMessageType};
 
@@ -86,11 +87,13 @@ fn serve(
     array: &str,
     session_id: &str,
     from_hlc: Hlc,
+    request_id: u64,
 ) -> Vec<SyncFrame> {
     let mut delivery = shared.array_delivery.register(session_id.to_string());
     let request = ArrayCatchupRequestMsg {
         array: array.into(),
         from_hlc_bytes: from_hlc.to_bytes(),
+        request_id,
     };
     catchup_server(shared)
         .serve(&request, session_id)
@@ -114,7 +117,13 @@ async fn a_catchup_past_every_op_sends_only_the_end_marker() {
     seed(&shared, "catchup_empty", &[10, 20]);
 
     let from_hlc = hlc(1_000, 1);
-    let frames = serve(&shared, "catchup_empty", "catchup-empty-session", from_hlc);
+    let frames = serve(
+        &shared,
+        "catchup_empty",
+        "catchup-empty-session",
+        from_hlc,
+        101,
+    );
 
     assert_eq!(
         frames.len(),
@@ -124,6 +133,7 @@ async fn a_catchup_past_every_op_sends_only_the_end_marker() {
     );
     let complete = complete_of(&frames[0]);
     assert_eq!(complete.array, "catchup_empty");
+    assert_eq!(complete.request_id, Some(101));
     let through = Hlc::from_bytes(&complete.through_hlc_bytes);
     assert!(
         through > from_hlc,
@@ -137,7 +147,13 @@ async fn a_catchup_with_ops_ends_at_the_highest_op_hlc() {
     let shared = Arc::clone(&server.shared);
     seed(&shared, "catchup_ops", &[10, 20, 30]);
 
-    let frames = serve(&shared, "catchup_ops", "catchup-ops-session", Hlc::ZERO);
+    let frames = serve(
+        &shared,
+        "catchup_ops",
+        "catchup-ops-session",
+        Hlc::ZERO,
+        202,
+    );
 
     let (last, ops) = frames.split_last().expect("the catch-up queued frames");
     let mut sent = Vec::new();
@@ -156,11 +172,40 @@ async fn a_catchup_with_ops_ends_at_the_highest_op_hlc() {
 
     let complete = complete_of(last);
     assert_eq!(complete.array, "catchup_ops");
+    assert_eq!(complete.request_id, Some(202));
     assert_eq!(
         Hlc::from_bytes(&complete.through_hlc_bytes),
         hlc(30, 1),
         "the end marker names the highest op HLC sent"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_absent_array_catchup_emits_advisory_refusal_with_request_id() {
+    let server = TestServer::start().await;
+    let shared = Arc::clone(&server.shared);
+
+    let frames = serve(
+        &shared,
+        "absent_array",
+        "absent-array-session",
+        Hlc::ZERO,
+        303,
+    );
+
+    assert_eq!(
+        frames.len(),
+        1,
+        "an absent-array catch-up sends exactly one advisory refusal frame: {:?}",
+        frames.iter().map(|f| f.msg_type).collect::<Vec<_>>()
+    );
+    assert_eq!(frames[0].msg_type, SyncMessageType::ArrayAdvisoryRefused);
+    let refusal: ArrayAdvisoryRefusedMsg =
+        frames[0].decode_body().expect("advisory refusal decodes");
+    assert_eq!(refusal.array, "absent_array");
+    assert_eq!(refusal.request, ArrayAdvisoryKind::CatchupRequest);
+    assert_eq!(refusal.reason, ArrayRejectReason::ArrayUnknown);
+    assert_eq!(refusal.request_id, Some(303));
 }
 
 /// The most frames a fill loop queues before the channel must refuse one.
@@ -222,8 +267,8 @@ async fn a_lagged_session_recovers_every_op_in_session() {
         "the collected array is released"
     );
 
-    shared_catchup_server(&shared, scope)
-        .serve(&recoveries[0].request(), session_id)
+    recoveries[0]
+        .serve(&shared_catchup_server(&shared, scope), session_id)
         .expect("serve the recovery catch-up");
     let frames: Vec<SyncFrame> = drain(&mut rx)
         .iter()
@@ -247,6 +292,7 @@ async fn a_lagged_session_recovers_every_op_in_session() {
     let complete = complete_of(last);
     assert_eq!(complete.array, "lagged_array");
     assert_eq!(Hlc::from_bytes(&complete.through_hlc_bytes), hlc(30, 1));
+    assert_eq!(complete.request_id, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

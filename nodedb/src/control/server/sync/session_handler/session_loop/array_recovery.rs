@@ -100,7 +100,7 @@ pub(super) async fn recover_arrays(
             return Step::Deferred(retry_at);
         }
         let recovery = channels.array_recoveries.swap_remove(0);
-        if let Err(error) = server.serve(&recovery.request(), &session_id) {
+        if let Err(error) = recovery.serve(&server, &session_id) {
             warn!(
                 session = %session_id,
                 array = %recovery.array,
@@ -149,6 +149,7 @@ async fn send_refusal(
         request: ArrayAdvisoryKind::CatchupRequest,
         reason: reason_for_engine_error(error),
         detail: format!("in-session catch-up: {error}"),
+        request_id: None,
     };
     match SyncFrame::try_encode(SyncMessageType::ArrayAdvisoryRefused, &refusal) {
         Some(frame) => send_frame(ws, session, &frame).await,
