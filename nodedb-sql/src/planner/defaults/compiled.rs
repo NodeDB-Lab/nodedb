@@ -96,6 +96,48 @@ impl CompiledDefault {
         self.volatile
     }
 
+    /// Whether every evaluation mints a value meant to differ per row: an
+    /// identifier generator or a sequence accessor. A clock read such as
+    /// `NOW()` is volatile and mints nothing.
+    pub fn mints_row_identity(&self) -> bool {
+        match &self.kind {
+            DefaultKind::Generator(generator) => generator.mints_identity(),
+            DefaultKind::Literal(_) => false,
+            DefaultKind::Expr(parsed) => crate::types::plan::expr_calls(parsed, &|name| {
+                crate::planner::const_fold::default_registry().is_volatile(name)
+                    && !is_clock_function(name)
+            }),
+        }
+    }
+
+    /// Evaluate this DEFAULT once, as the value every row stored before
+    /// `column` existed reads for it.
+    ///
+    /// The value is coerced and range-checked for `column` as an INSERT
+    /// coerces a materialized DEFAULT. One value serves every old row, so a
+    /// DEFAULT that mints a per-row value is refused with
+    /// `FeatureNotSupported`.
+    pub fn evaluate_backfill(
+        &self,
+        column: &ColumnInfo,
+        catalog: &dyn SqlCatalog,
+    ) -> crate::Result<nodedb_types::Value> {
+        if self.mints_row_identity() {
+            return Err(SqlError::FeatureNotSupported {
+                detail: format!(
+                    "DEFAULT {} of added column '{}' mints a distinct value per row, and \
+                     one value fills every existing row; add the column without that \
+                     DEFAULT, then UPDATE the existing rows",
+                    self.text, self.column
+                ),
+            });
+        }
+        let evaluated = default_value_to_sql(&self.column, self.evaluate(catalog)?)?;
+        let coerced =
+            crate::planner::declared_type_coerce::coerce_write_literal(column, evaluated)?;
+        Ok(sql_value_to_ndb(coerced))
+    }
+
     /// Evaluate to one value. `catalog` resolves `nextval` and `currval`.
     ///
     /// Takes no expression text, so the per-row path cannot re-parse.
@@ -241,6 +283,12 @@ fn reject_setval_default(expr: &SqlExpr, column: &str) -> crate::Result<()> {
     Ok(())
 }
 
+/// Whether `name` is a volatile function that reads the clock: one call
+/// gives the statement's instant, a value every row can share.
+fn is_clock_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("now") || name.eq_ignore_ascii_case("current_timestamp")
+}
+
 fn unevaluable(column: &str, expr: &str) -> SqlError {
     SqlError::UnevaluableDefault {
         column: column.to_string(),
@@ -313,6 +361,31 @@ mod tests {
         assert_eq!(first[0].1, SqlValue::Int(1));
         assert_eq!(second[0].1, SqlValue::Int(2));
         assert_eq!(catalog.nextval_calls.get(), 2);
+    }
+
+    #[test]
+    fn identity_generators_and_sequences_mint_and_the_clock_does_not() {
+        for minting in [
+            "UUID_V7",
+            "ULID()",
+            "NANOID(8)",
+            "nextval('s')",
+            "gen_random_uuid()",
+        ] {
+            let compiled = CompiledDefault::declare("c", minting).expect("declares");
+            assert!(compiled.mints_row_identity(), "{minting}");
+        }
+        for shared in [
+            "NOW()",
+            "now()",
+            "current_timestamp()",
+            "'north'",
+            "7",
+            "1 + 2",
+        ] {
+            let compiled = CompiledDefault::declare("c", shared).expect("declares");
+            assert!(!compiled.mints_row_identity(), "{shared}");
+        }
     }
 
     #[test]

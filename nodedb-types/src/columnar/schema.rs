@@ -160,6 +160,8 @@ pub enum SchemaError {
     NullablePrimaryKey(String),
     #[error("column name '{0}' is reserved for bitemporal collections")]
     ReservedColumnName(String),
+    #[error("added column '{0}' has a different type than the schema column of that name")]
+    AddedColumnTypeMismatch(String),
 }
 
 fn validate_columns(columns: &[ColumnDef]) -> Result<(), SchemaError> {
@@ -374,109 +376,33 @@ impl ColumnarSchema {
     fn column_idx(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::columnar::ColumnType;
-
-    #[test]
-    fn strict_schema_validation() {
-        let schema = StrictSchema::new(vec![
-            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
-            ColumnDef::nullable("name", ColumnType::String),
-        ]);
-        assert!(schema.is_ok());
-        assert!(StrictSchema::new(vec![]).is_err());
-    }
-
-    #[test]
-    fn schema_ops_trait() {
-        let schema = StrictSchema::new(vec![
-            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
-            ColumnDef::nullable("name", ColumnType::String),
-            ColumnDef::nullable("balance", ColumnType::Decimal(None)),
-        ])
-        .unwrap();
-        assert_eq!(schema.len(), 3);
-        assert_eq!(schema.column_index("balance"), Some(2));
-        assert!(schema.column("nonexistent").is_none());
-        assert_eq!(schema.primary_key_columns().len(), 1);
-    }
-
-    #[test]
-    fn strict_layout_helpers() {
-        let schema = StrictSchema::new(vec![
-            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
-            ColumnDef::nullable("name", ColumnType::String),
-            ColumnDef::nullable("balance", ColumnType::Decimal(None)),
-            ColumnDef::nullable("bio", ColumnType::String),
-        ])
-        .unwrap();
-        assert_eq!(schema.null_bitmap_size(), 1);
-        assert_eq!(schema.fixed_fields_size(), 8 + 16);
-        assert_eq!(schema.variable_column_count(), 2);
-    }
-
-    #[test]
-    fn columnar_schema_validation() {
-        let schema = ColumnarSchema::new(vec![
-            ColumnDef::required("time", ColumnType::Timestamp),
-            ColumnDef::nullable("cpu", ColumnType::Float64),
-        ]);
-        assert!(schema.is_ok());
-        assert_eq!(schema.unwrap().len(), 2);
-    }
-
-    #[test]
-    fn nullable_pk_rejected() {
-        let cols = vec![ColumnDef {
-            name: "id".into(),
-            column_type: ColumnType::Int64,
-            nullable: true,
-            default: None,
-            primary_key: true,
-            modifiers: Vec::new(),
-            generated_expr: None,
-            generated_deps: Vec::new(),
-            added_at_version: 1,
-            int_width: None,
-            float_width: None,
-        }];
-        assert!(matches!(
-            StrictSchema::new(cols),
-            Err(SchemaError::NullablePrimaryKey(_))
-        ));
-    }
-
-    #[test]
-    fn zero_vector_dim_rejected() {
-        let cols = vec![ColumnDef::required("emb", ColumnType::Vector(0))];
-        assert!(matches!(
-            StrictSchema::new(cols),
-            Err(SchemaError::ZeroVectorDim(_))
-        ));
-    }
-
-    #[test]
-    fn bitemporal_columns_resolve_by_reserved_name() {
-        let schema = ColumnarSchema::new(vec![
-            ColumnDef::required(TS_SYSTEM, ColumnType::Int64),
-            ColumnDef::required(TS_VALID_FROM, ColumnType::Int64),
-            ColumnDef::required(TS_VALID_UNTIL, ColumnType::Int64),
-            ColumnDef::required("v", ColumnType::Int64),
-        ])
-        .unwrap();
-        assert!(schema.is_bitemporal());
-        assert_eq!(schema.ts_system_idx(), Some(0));
-        assert_eq!(schema.ts_valid_from_idx(), Some(1));
-        assert_eq!(schema.ts_valid_until_idx(), Some(2));
-
-        let plain = ColumnarSchema::new(vec![ColumnDef::required("v", ColumnType::Int64)]).unwrap();
-        assert!(!plain.is_bitemporal());
-        assert_eq!(plain.ts_system_idx(), None);
-        assert_eq!(plain.ts_valid_from_idx(), None);
-        assert_eq!(plain.ts_valid_until_idx(), None);
+    /// This schema with every column `ALTER ... ADD COLUMN` added.
+    ///
+    /// `added` holds each added column with its `added_at_version` and its
+    /// backfill. A column of the same name keeps its position and takes both.
+    /// Any other added column is appended, in `added_at_version` order. The
+    /// schema version is the newest `added_at_version`.
+    ///
+    /// `AddedColumnTypeMismatch` when a column of the same name has another
+    /// type: the schema and the catalog disagree.
+    pub fn with_added_columns(&self, added: &[ColumnDef]) -> Result<Self, SchemaError> {
+        let mut ordered: Vec<&ColumnDef> = added.iter().collect();
+        ordered.sort_by_key(|def| def.added_at_version);
+        let mut schema = self.clone();
+        for def in ordered {
+            match schema.columns.iter_mut().find(|c| c.name == def.name) {
+                Some(existing) if existing.column_type != def.column_type => {
+                    return Err(SchemaError::AddedColumnTypeMismatch(def.name.clone()));
+                }
+                Some(existing) => {
+                    existing.added_at_version = def.added_at_version;
+                    existing.backfill = def.backfill.clone();
+                }
+                None => schema.columns.push(def.clone()),
+            }
+            schema.version = schema.version.max(def.added_at_version);
+        }
+        Ok(schema)
     }
 }

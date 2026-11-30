@@ -322,6 +322,13 @@ fn strict_mode_with_added_column() -> StorageMode {
     };
     let mut added = ColumnDef::nullable("added", ColumnType::String);
     added.default = Some(format!("'{}'", "d".repeat(1000)));
+    // The ALTER stores the evaluated DEFAULT as the backfill older rows read.
+    added.backfill = Some(
+        nodedb_types::columnar::ColumnBackfill::from_value(&nodedb_types::Value::String(
+            "d".repeat(1000),
+        ))
+        .expect("encodes"),
+    );
     added.added_at_version = 2;
     schema.columns.push(added);
     schema.version = 2;

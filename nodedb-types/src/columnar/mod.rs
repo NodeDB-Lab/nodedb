@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod backfill;
 pub mod column_def;
 pub mod column_parse;
 pub mod column_type;
@@ -16,6 +17,7 @@ pub mod schema;
 pub mod truncate_wal_record;
 pub mod wal_record;
 
+pub use backfill::ColumnBackfill;
 pub use column_def::{ColumnDef, ColumnModifier};
 pub use column_parse::{
     ColumnTypeParseError, DECLARED_FLOAT_KEYWORDS, DECLARED_INT_KEYWORDS, UNTYPED_DECLARED_TYPE,
@@ -40,3 +42,6 @@ pub use schema::{
 };
 pub use truncate_wal_record::ColumnarTruncateWalRecord;
 pub use wal_record::ColumnarWalRecord;
+
+#[cfg(test)]
+mod schema_tests;

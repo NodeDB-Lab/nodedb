@@ -36,6 +36,21 @@ pub(super) enum Generator {
 }
 
 impl Generator {
+    /// Whether each value is meant to differ from every other: every
+    /// identifier generator. `NOW()` reads the clock and mints nothing.
+    pub(super) fn mints_identity(self) -> bool {
+        match self {
+            Self::UuidV7
+            | Self::UuidV4
+            | Self::Ulid
+            | Self::Cuid2
+            | Self::Cuid2Len(_)
+            | Self::Nanoid
+            | Self::NanoidLen(_) => true,
+            Self::Now => false,
+        }
+    }
+
     /// Produce one fresh value.
     pub(super) fn generate(self) -> crate::Result<nodedb_types::Value> {
         let value = match self {

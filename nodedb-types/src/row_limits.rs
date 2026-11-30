@@ -36,16 +36,16 @@ pub const MAX_ADDED_COLUMN_IMAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_OLD_EVENT_IMAGE_BYTES: usize = MAX_ROW_IMAGE_BYTES + MAX_ADDED_COLUMN_IMAGE_BYTES;
 
 /// Bytes one added column costs a rendered row beyond its name and its
-/// default text, at most: a `str 32` key header, the value's header and
-/// payload past its text, and a map header that widens.
+/// backfill's MessagePack, at most: a `str 32` key header, a NULL value, and
+/// a map header that widens.
 const ADDED_COLUMN_OVERHEAD: usize = 16;
 
 /// The most bytes the columns added after version 1 of `schema` add to the
 /// rendered image of a row stored under version 1.
 ///
-/// A default is a literal: a quoted string renders as its text, a number
-/// within 9 bytes, `TRUE`, `FALSE` and `NULL` within 1. No default renders
-/// as `NULL`.
+/// A row stored before a column renders it as the column's backfill, whose
+/// MessagePack is the value's encoding in the image. No backfill renders as
+/// `NULL`.
 pub fn added_column_image_bytes(schema: &StrictSchema) -> usize {
     schema
         .columns
@@ -55,7 +55,12 @@ pub fn added_column_image_bytes(schema: &StrictSchema) -> usize {
             column
                 .name
                 .len()
-                .saturating_add(column.default.as_deref().map_or(0, str::len))
+                .saturating_add(
+                    column
+                        .backfill
+                        .as_ref()
+                        .map_or(0, crate::columnar::ColumnBackfill::encoded_len),
+                )
                 .saturating_add(ADDED_COLUMN_OVERHEAD)
         })
         .fold(0usize, usize::saturating_add)
@@ -78,6 +83,12 @@ mod tests {
         ] {
             let mut column = ColumnDef::nullable("added_column", ColumnType::String);
             column.default = Some(default.to_string());
+            column.backfill = Some(
+                crate::columnar::ColumnBackfill::from_value(&StrictSchema::parse_default_literal(
+                    default,
+                ))
+                .expect("encodes"),
+            );
             column.added_at_version = 2;
             let mut schema = StrictSchema::new(vec![ColumnDef::required("id", ColumnType::Int64)])
                 .expect("schema");

@@ -160,6 +160,11 @@ fn an_older_tuple_event_uses_defaults_from_its_acceptance_schema() {
     };
     let mut added = ColumnDef::nullable("status", ColumnType::String).with_default("'ready'");
     added.added_at_version = 2;
+    // The ALTER stores the evaluated DEFAULT as the backfill older rows read.
+    added.backfill = Some(
+        nodedb_types::columnar::ColumnBackfill::from_value(&Value::String("ready".into()))
+            .expect("encodes"),
+    );
     schema.columns.push(added);
     schema.version = 2;
     let row = WriteSetRow {

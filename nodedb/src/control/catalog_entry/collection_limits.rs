@@ -147,7 +147,12 @@ mod tests {
     fn added_columns_past_their_image_limit_refuse() {
         let mut schema = strict(vec![ColumnDef::required("id", ColumnType::Int64)]);
         let mut added = ColumnDef::nullable("note", ColumnType::String);
-        added.default = Some(format!("'{}'", "d".repeat(MAX_ADDED_COLUMN_IMAGE_BYTES)));
+        let text = "d".repeat(MAX_ADDED_COLUMN_IMAGE_BYTES);
+        added.default = Some(format!("'{text}'"));
+        added.backfill = Some(
+            nodedb_types::columnar::ColumnBackfill::from_value(&nodedb_types::Value::String(text))
+                .expect("encodes"),
+        );
         added.added_at_version = 2;
         schema.columns.push(added);
         schema.version = 2;

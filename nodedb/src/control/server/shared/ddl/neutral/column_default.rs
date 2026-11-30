@@ -120,6 +120,28 @@ pub(super) fn validate_carried_default(
         .map_err(|error| clause_error(clause, column.name, &error))
 }
 
+/// Evaluate the `DEFAULT` of a column `ALTER ... ADD COLUMN` adds, once,
+/// to the value every row stored before the column reads for it.
+///
+/// The value is coerced and range-checked for the declared type as an INSERT
+/// coerces a materialized DEFAULT. `catalog` resolves what the evaluation
+/// reads. A DEFAULT that mints a value per row, such as `UUID_V7` or
+/// `nextval`, cannot give every old row its own value and is refused with
+/// SQLSTATE `0A000`. Every other refusal keeps the SQLSTATE the `CREATE`
+/// gate gives it.
+pub(super) fn evaluate_added_column_backfill(
+    column: &DeclaredColumn<'_>,
+    expr: &str,
+    catalog: &dyn nodedb_sql::SqlCatalog,
+) -> Result<nodedb_types::Value, DdlError> {
+    let compiled = validate_clause_expr("DEFAULT", column.name, expr)?;
+    let mut info = declared_column_info(column.name, column.declared_type);
+    info.is_primary_key = column.primary_key;
+    compiled
+        .evaluate_backfill(&info, catalog)
+        .map_err(|error| clause_error("DEFAULT", column.name, &error))
+}
+
 /// Refuse one declared value-producing clause the server cannot evaluate.
 ///
 /// `clause` names the keyword the author wrote and `owner` the column or field

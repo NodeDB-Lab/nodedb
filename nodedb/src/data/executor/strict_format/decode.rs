@@ -42,15 +42,11 @@ pub fn binary_tuple_to_value(tuple_bytes: &[u8], schema: &StrictSchema) -> Optio
         for (i, col) in old_schema.columns.iter().enumerate() {
             map.insert(col.name.clone(), old_values[i].clone());
         }
-        // Fill defaults for columns added after this tuple's version.
+        // A column added after this tuple's version reads its backfill: the
+        // DEFAULT the ALTER evaluated once, or NULL without one.
         for col in &schema.columns {
             if col.added_at_version > version {
-                let default_val = col
-                    .default
-                    .as_deref()
-                    .map(StrictSchema::parse_default_literal)
-                    .unwrap_or(Value::Null);
-                map.insert(col.name.clone(), default_val);
+                map.insert(col.name.clone(), col.backfill_value().ok()?);
             }
         }
     } else {

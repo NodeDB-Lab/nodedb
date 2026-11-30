@@ -5,7 +5,8 @@
 //!
 //! The column is appended with `added_at_version` set to the bumped
 //! `schema.version`. A strict Binary Tuple written at an older version reads
-//! the column as its DEFAULT, or NULL without one. A key-value body is a map
+//! the column as its backfill, the DEFAULT evaluated once by the ALTER, or
+//! NULL without one. A key-value body is a map
 //! of its value columns, so a body written before the column existed holds no
 //! value for it and reads it as NULL.
 
@@ -13,7 +14,9 @@ use nodedb_types::columnar::{ColumnDef, StrictSchema};
 
 use crate::control::security::catalog::StoredCollection;
 use crate::control::server::shared::ddl::result::DdlError;
+use crate::control::state::SharedState;
 
+use super::added_backfill::{encode_backfill, evaluate_backfill};
 use super::strict_schema::{add_field, stored_strict_schema, write_schema_back};
 use super::support::err;
 
@@ -21,12 +24,20 @@ use super::support::err;
 ///
 /// `declared_type` is the declared text `fields` records beside the schema
 /// column. Catalog introspection reads the numeric width from it.
+///
+/// The DEFAULT is evaluated once here and stored as the column's backfill.
+/// A tuple written before the column reads that value: `DEFAULT now()`
+/// reads the ALTER's instant. A DEFAULT that mints a value per row is
+/// refused with `0A000`.
 pub(super) fn add_strict_column(
+    state: &SharedState,
     coll: StoredCollection,
-    column: ColumnDef,
+    mut column: ColumnDef,
     declared_type: &str,
 ) -> Result<StoredCollection, DdlError> {
     let mut schema = stored_strict_schema(&coll)?;
+    let backfill = evaluate_backfill(state, &coll, &column, declared_type)?;
+    column.backfill = encode_backfill(&coll, &column.name, backfill.as_ref())?;
     let column_name = column.name.clone();
     append_versioned(&mut schema, column)?;
     let mut updated = coll;

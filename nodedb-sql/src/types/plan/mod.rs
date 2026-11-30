@@ -37,4 +37,4 @@ pub use variants::{
 };
 pub use variants::{DistanceMetric, SqlPlan, TIMESERIES_BUCKET_KEY};
 pub use vector_opts::{ArrayPrefilter, IndexPrefilter, VectorAnnOptions, VectorQuantization};
-pub use volatility_scan::expr_is_volatile;
+pub use volatility_scan::{expr_calls, expr_is_volatile};
