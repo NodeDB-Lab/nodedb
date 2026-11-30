@@ -46,11 +46,11 @@ pub fn session_on_deny_override(
 ///
 /// Parses: `SELECT ... ON DENY ERROR 'CODE' MESSAGE '...'`
 /// Strips the `ON DENY` clause from the SQL and sets `auth_ctx.on_deny_override`.
-/// Returns the cleaned SQL.
-pub fn extract_and_apply_on_deny(
-    sql: &str,
+/// Returns the cleaned SQL slice without allocating.
+pub fn extract_and_apply_on_deny<'a>(
+    sql: &'a str,
     auth_ctx: &mut crate::control::security::auth_context::AuthContext,
-) -> String {
+) -> &'a str {
     let (clean_sql, mode) = extract_on_deny(sql);
     if let Some(mode) = mode {
         auth_ctx.on_deny_override = Some(mode);
@@ -62,18 +62,16 @@ pub fn extract_and_apply_on_deny(
 /// mutate.
 ///
 /// Parses: `SELECT ... ON DENY ERROR 'CODE' MESSAGE '...'`
-/// Returns the SQL with the clause stripped (unchanged if none was found or
-/// parseable) alongside the parsed override, if any. Callers that hold a
+/// Returns a subslice of `sql` with the clause stripped (or `sql` verbatim if
+/// none was found or parseable) alongside the parsed override, if any. Callers
+/// that hold a
 /// [`RequestAuthScope`](crate::control::security::request_scope::RequestAuthScope)
 /// rather than a mutable `AuthContext` apply the override via
 /// `RequestAuthScope::with_on_deny_override` instead of mutating a field
 /// directly.
-pub fn extract_on_deny(sql: &str) -> (String, Option<crate::control::security::deny::DenyMode>) {
-    let Some(idx) = rfind_ascii_case_insensitive(sql, "on deny ") else {
-        return (sql.to_string(), None);
-    };
-
+pub fn extract_on_deny(sql: &str) -> (&str, Option<crate::control::security::deny::DenyMode>) {
     // Only strip ON DENY from SELECT/WITH queries (not CREATE RLS POLICY).
+    // Check prefix first so non-SELECT statements skip the reverse scan.
     let trimmed = sql.trim_start();
     if !trimmed
         .get(.."select".len())
@@ -82,14 +80,18 @@ pub fn extract_on_deny(sql: &str) -> (String, Option<crate::control::security::d
             .get(.."with".len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("with"))
     {
-        return (sql.to_string(), None);
+        return (sql, None);
     }
+
+    let Some(idx) = rfind_ascii_case_insensitive(sql, "on deny ") else {
+        return (sql, None);
+    };
 
     let on_deny_part = &sql[idx + "on deny ".len()..];
     let parts: Vec<&str> = on_deny_part.split_whitespace().collect();
     match crate::control::security::deny::parse_on_deny(&parts) {
-        Ok(mode) => (sql[..idx].trim_end().to_string(), Some(mode)),
-        Err(_) => (sql.to_string(), None),
+        Ok(mode) => (sql[..idx].trim_end(), Some(mode)),
+        Err(_) => (sql, None),
     }
 }
 
@@ -98,13 +100,13 @@ pub fn extract_on_deny(sql: &str) -> (String, Option<crate::control::security::d
 /// session-level override already baked into `scope`, since it is applied
 /// last, after `scope` was built.
 ///
-/// Returns the cleaned SQL alongside the (possibly overridden) scope.
-pub fn apply_per_query_on_deny<'a>(
-    sql: &str,
-    scope: crate::control::security::request_scope::RequestAuthScope<'a>,
+/// Returns the cleaned SQL slice alongside the (possibly overridden) scope.
+pub fn apply_per_query_on_deny<'a, 'b>(
+    sql: &'a str,
+    scope: crate::control::security::request_scope::RequestAuthScope<'b>,
 ) -> (
-    String,
-    crate::control::security::request_scope::RequestAuthScope<'a>,
+    &'a str,
+    crate::control::security::request_scope::RequestAuthScope<'b>,
 ) {
     let (clean_sql, mode) = extract_on_deny(sql);
     let scope = match mode {
@@ -112,4 +114,64 @@ pub fn apply_per_query_on_deny<'a>(
         None => scope,
     };
     (clean_sql, scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::security::deny::DenyMode;
+
+    #[test]
+    fn extract_on_deny_plain_select_is_zero_copy() {
+        let sql = "SELECT id, name FROM users WHERE active = true";
+        let (clean, mode) = extract_on_deny(sql);
+        assert!(std::ptr::eq(clean, sql));
+        assert!(mode.is_none());
+    }
+
+    #[test]
+    fn extract_on_deny_silent_strips_clause_zero_copy() {
+        let sql = "SELECT * FROM users ON DENY SILENT";
+        let (clean, mode) = extract_on_deny(sql);
+        assert_eq!(clean, "SELECT * FROM users");
+        assert!(std::ptr::eq(clean.as_ptr(), sql.as_ptr()));
+        assert_eq!(mode, Some(DenyMode::Silent));
+    }
+
+    #[test]
+    fn extract_on_deny_error_parses_code_and_message() {
+        let sql = "  with cte as (select 1) select * from cte on deny error 'INSUFFICIENT_SCOPE' message 'denied'";
+        let (clean, mode) = extract_on_deny(sql);
+        assert_eq!(clean, "  with cte as (select 1) select * from cte");
+        assert!(std::ptr::eq(clean.as_ptr(), sql.as_ptr()));
+        match mode {
+            Some(DenyMode::Error(err)) => {
+                assert_eq!(err.code, "INSUFFICIENT_SCOPE");
+                assert_eq!(err.message, "denied");
+                assert!(err.detail.is_none());
+            }
+            other => panic!("expected DenyMode::Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_on_deny_skips_non_select_statements() {
+        let create_policy = "CREATE RLS POLICY read_own ON users FOR READ USING (user_id = $auth.id) ON DENY ERROR 'RLS_READ_DENIED' MESSAGE 'denied'";
+        let (clean_policy, mode_policy) = extract_on_deny(create_policy);
+        assert!(std::ptr::eq(clean_policy, create_policy));
+        assert!(mode_policy.is_none());
+
+        let insert = "INSERT INTO logs (msg) VALUES ('ON DENY SILENT')";
+        let (clean_insert, mode_insert) = extract_on_deny(insert);
+        assert!(std::ptr::eq(clean_insert, insert));
+        assert!(mode_insert.is_none());
+    }
+
+    #[test]
+    fn extract_on_deny_invalid_clause_falls_back_zero_copy() {
+        let sql = "SELECT * FROM users ON DENY UNKNOWN_MODE";
+        let (clean, mode) = extract_on_deny(sql);
+        assert!(std::ptr::eq(clean, sql));
+        assert!(mode.is_none());
+    }
 }

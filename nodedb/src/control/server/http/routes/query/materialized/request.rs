@@ -142,7 +142,7 @@ async fn query_at_consistency(
         state: &state.shared,
         query_ctx: &state.query_ctx,
         scope: &scope,
-        sql: &clean_sql,
+        sql: clean_sql,
         trace_id: crate::types::TraceId::ZERO,
     })
     .await

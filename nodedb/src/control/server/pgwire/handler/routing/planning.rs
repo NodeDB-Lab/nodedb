@@ -150,10 +150,8 @@ impl NodeDbPgHandler {
         // Request-admission already ran once in `execute_single_sql` — must not admit again.
 
         // Per-query ON DENY always wins over the session-level override in `scope`.
-        let (statement_sql, scope) =
+        let (clean_sql, scope) =
             crate::control::server::session_auth::apply_per_query_on_deny(sql, scope);
-
-        let clean_sql = statement_sql.clone();
 
         // Forwards per-session planning GUCs into the shared query context, protocol-neutral
         // so pgwire and native honor them identically; flags drive the cache bypass below.
@@ -182,7 +180,7 @@ impl NodeDbPgHandler {
 
         // Enforce general CHECK constraints for INSERT/UPDATE before planning.
         self.enforce_check_constraints_if_needed(
-            &clean_sql,
+            clean_sql,
             identity,
             tenant_id,
             database_id,
@@ -193,7 +191,7 @@ impl NodeDbPgHandler {
         .map_err(StatementSetupError::from)?;
 
         // Validate enum-typed column values for INSERT/UPDATE before planning.
-        self.enforce_enum_labels_if_needed(&clean_sql, tenant_id, database_id)
+        self.enforce_enum_labels_if_needed(clean_sql, tenant_id, database_id)
             .map_err(StatementSetupError::from)?;
 
         // Cache key isn't session-knob-scoped, so bypass entirely under a strategy
@@ -238,7 +236,7 @@ impl NodeDbPgHandler {
             // the cached entry carries the announced output columns.
             self.sessions.get_cached_plan(
                 session_id,
-                &statement_sql,
+                clean_sql,
                 move |id| current_descriptor_version(&state, tenant, db, id),
                 policies,
             )
@@ -259,7 +257,7 @@ impl NodeDbPgHandler {
             let (tasks, output_schema, versions) = self
                 .query_ctx
                 .plan_sql_with_params_and_rls_and_versions(
-                    &clean_sql,
+                    clean_sql,
                     params,
                     tenant_id,
                     database_id,
@@ -292,7 +290,7 @@ impl NodeDbPgHandler {
                     ),
                 };
                 self.query_ctx
-                    .plan_sql_with_rls_and_versions(&clean_sql, tenant_id, database_id, &sec)
+                    .plan_sql_with_rls_and_versions(clean_sql, tenant_id, database_id, &sec)
                     .await
                     .map_err(StatementSetupError::from)?
             };
@@ -302,7 +300,7 @@ impl NodeDbPgHandler {
             if !bypass_cache && cache_eligibility.is_cacheable() {
                 self.sessions.put_cached_plan(
                     session_id,
-                    &statement_sql,
+                    clean_sql,
                     planned.clone(),
                     versions.clone(),
                     output_schema.clone(),

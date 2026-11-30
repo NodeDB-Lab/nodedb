@@ -192,7 +192,7 @@ impl NodeDbQueryParser {
     ) -> PgWireResult<Result<(), crate::Error>> {
         // Parse and Execute preserve RETURNING in the SQL AST.
         let (sql_without_on_deny, _) = crate::control::server::session_auth::extract_on_deny(sql);
-        let sql_for_planning = substitute_placeholders_with_null(&sql_without_on_deny);
+        let sql_for_planning = substitute_placeholders_with_null(sql_without_on_deny);
         let query_ctx =
             crate::control::planner::context::QueryContext::for_state_with_lease(&self.state);
         // Parse plans against this selected database, including RLS
@@ -291,8 +291,7 @@ impl NodeDbQueryParser {
         let param_types = Self::param_types_with_inference(sql, client_types, catalog);
 
         // Describe reads the same resolved response projection as Execute.
-        let (sql_without_on_deny, _) = crate::control::server::session_auth::extract_on_deny(sql);
-        let sql_stripped = sql_without_on_deny;
+        let (sql_stripped, _) = crate::control::server::session_auth::extract_on_deny(sql);
 
         // Parse and plan to get collection info for result schema.
         //
@@ -308,11 +307,11 @@ impl NodeDbQueryParser {
         // NULL. A width position then types the parameter as Execute types
         // it, and each output item takes the name Execute gives it.
         let describe_params = describe_params(&param_types);
-        let plans = match nodedb_sql::plan_sql_with_params(&sql_stripped, &describe_params, catalog)
+        let plans = match nodedb_sql::plan_sql_with_params(sql_stripped, &describe_params, catalog)
         {
             Ok(p) => p,
             Err(_) => {
-                let sql_for_inference = substitute_placeholders_with_null(&sql_stripped);
+                let sql_for_inference = substitute_placeholders_with_null(sql_stripped);
                 match nodedb_sql::plan_sql(&sql_for_inference, catalog) {
                     Ok(p) => p,
                     Err(_) => return (param_types, Vec::new()),

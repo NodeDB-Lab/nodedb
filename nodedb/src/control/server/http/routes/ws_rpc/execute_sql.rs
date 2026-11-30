@@ -72,7 +72,7 @@ pub async fn execute_sql(
         state: shared,
         query_ctx,
         scope: &scope,
-        sql: &clean_sql,
+        sql: clean_sql,
         trace_id,
     })
     .await?;
