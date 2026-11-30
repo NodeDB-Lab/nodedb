@@ -238,6 +238,9 @@ fn transient_storage_and_serialization_errors_return_none() {
             retries: 3,
             cause: crate::OllpExhaustedCause::PredicateDrift,
         },
+        crate::Error::WalReadOnly {
+            detail: "no space left on device".into(),
+        },
     ];
     for error in non_terminal {
         assert_eq!(
@@ -246,6 +249,14 @@ fn transient_storage_and_serialization_errors_return_none() {
             "must remain non-terminal: {error:?}"
         );
     }
+}
+
+#[test]
+fn wal_read_only_returns_none_from_deterministic_refusal() {
+    let error = crate::Error::WalReadOnly {
+        detail: "WAL write failed: no space left on device".into(),
+    };
+    assert_eq!(deterministic_refusal(&error, "orders"), None);
 }
 
 #[tokio::test]

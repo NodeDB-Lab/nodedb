@@ -161,6 +161,14 @@ mod tests {
                 actual: 2,
             },
             Error::BackupKeyMismatch,
+            Error::StorageQuotaExceeded {
+                scope: "database 1".into(),
+                used: 2048,
+                limit: 1024,
+            },
+            Error::WalReadOnly {
+                detail: "no space left on device".into(),
+            },
             Error::DispatchCapacity {
                 scope: crate::DispatchCapacityScope::QueueFull {
                     core_id: 0,

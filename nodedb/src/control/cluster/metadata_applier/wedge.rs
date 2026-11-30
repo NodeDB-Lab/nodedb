@@ -197,7 +197,8 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::OllpExhausted { .. }
         | crate::Error::MirrorReadOnly { .. }
         | crate::Error::MirrorSyncTimeout { .. }
-        | crate::Error::StaleReadNotLeader { .. } => ApplyFailureClass::Transient,
+        | crate::Error::StaleReadNotLeader { .. }
+        | crate::Error::WalReadOnly { .. } => ApplyFailureClass::Transient,
     }
 }
 

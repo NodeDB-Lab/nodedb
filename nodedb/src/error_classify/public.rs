@@ -292,6 +292,10 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         } => NodeDbError::bad_request(format!("{limit_name} = {value} exceeds server cap {max}")),
 
         Error::Wal(wal_err) => NodeDbError::wal(wal_err),
+        Error::WalReadOnly { .. } => NodeDbError::from_wire(
+            nodedb_types::error::ErrorCode::STORAGE_QUOTA_EXCEEDED,
+            e.to_string(),
+        ),
         Error::Dispatch { detail } => NodeDbError::dispatch(detail),
         // A capacity refusal enqueued nothing, so it is the retryable overload class.
         Error::DispatchCapacity { .. } => NodeDbError::server_overload(e),

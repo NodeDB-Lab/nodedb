@@ -247,7 +247,8 @@ impl RetryableSchemaChange for Error {
             | Error::OllpExhausted { .. }
             | Error::MirrorReadOnly { .. }
             | Error::MirrorSyncTimeout { .. }
-            | Error::StaleReadNotLeader { .. } => None,
+            | Error::StaleReadNotLeader { .. }
+            | Error::WalReadOnly { .. } => None,
         }
     }
 }

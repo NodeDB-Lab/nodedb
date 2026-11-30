@@ -296,6 +296,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             max: 5,
         },
         E::Wal(nodedb_wal::WalError::Sealed),
+        E::WalReadOnly { detail: text() },
         E::Dispatch { detail: text() },
         E::DispatchCapacity {
             scope: crate::DispatchCapacityScope::QueueFull {

@@ -219,7 +219,8 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::OllpExhausted { .. }
         | crate::Error::MirrorReadOnly { .. }
         | crate::Error::MirrorSyncTimeout { .. }
-        | crate::Error::StaleReadNotLeader { .. } => None,
+        | crate::Error::StaleReadNotLeader { .. }
+        | crate::Error::WalReadOnly { .. } => None,
     }
 }
 
@@ -263,7 +264,8 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         // Shed by a resource or rate gate: the class `53`.
         | crate::Error::VShardAdmissionCapacityExceeded { .. }
         | crate::Error::MemoryExhausted { .. }
-        | crate::Error::RateExceeded { .. } => true,
+        | crate::Error::RateExceeded { .. }
+        | crate::Error::WalReadOnly { .. } => true,
         crate::Error::DataPlane(code) => is_indeterminate_code(code),
         crate::Error::OllpExhausted { cause, .. } => match cause {
             crate::OllpExhaustedCause::PredicateDrift
@@ -619,6 +621,9 @@ mod tests {
             crate::Error::OllpExhausted {
                 retries: 3,
                 cause: crate::OllpExhaustedCause::PredicateDrift,
+            },
+            crate::Error::WalReadOnly {
+                detail: "no space left on device".into(),
             },
         ];
         for error in errors {

@@ -64,7 +64,8 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::MemoryExhausted { .. }
         | crate::Error::Backpressure { .. }
         | crate::Error::SequencerUnavailable
-        | crate::Error::StaleReadNotLeader { .. } => CompensationHint::Retry { retry_after_ms: 0 },
+        | crate::Error::StaleReadNotLeader { .. }
+        | crate::Error::WalReadOnly { .. } => CompensationHint::Retry { retry_after_ms: 0 },
         // The write committed but its verdict is gone. Never re-pushed: the
         // same bytes will apply twice. The detail names the committed index.
         other @ crate::Error::CommittedResultUnavailable { .. } => CompensationHint::Custom {

@@ -202,6 +202,7 @@ pub(super) fn deterministic_refusal(
         | crate::Error::MirrorReadOnly { .. }
         | crate::Error::MirrorSyncTimeout { .. }
         | crate::Error::StaleReadNotLeader { .. }
+        | crate::Error::WalReadOnly { .. }
         | crate::Error::CrdtAdmissionInvalidPlan { .. }
         | crate::Error::CrdtAdmissionCallerFence
         | crate::Error::CrdtApplyRequiresAdmission

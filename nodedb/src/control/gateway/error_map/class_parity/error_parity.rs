@@ -113,6 +113,7 @@ fn classified_sqlstates() -> Vec<(usize, &'static str)> {
         (101, sqlstate::QUOTA_EXCEEDED),
         (102, sqlstate::QUOTA_EXCEEDED),
         (127, sqlstate::DISK_FULL),
+        (137, sqlstate::DISK_FULL),
         (103, sqlstate::SYNTAX_ERROR),
         (104, sqlstate::SYNTAX_ERROR),
         (106, sqlstate::READ_ONLY_SQL_TRANSACTION),

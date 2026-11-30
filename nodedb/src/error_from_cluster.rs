@@ -292,7 +292,8 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::OllpExhausted { .. }
             | Error::MirrorReadOnly { .. }
             | Error::MirrorSyncTimeout { .. }
-            | Error::StaleReadNotLeader { .. }) => {
+            | Error::StaleReadNotLeader { .. }
+            | Error::WalReadOnly { .. }) => {
                 crate::control::cluster::data_plane_error_wire::numeric_typed(other)
             }
         }

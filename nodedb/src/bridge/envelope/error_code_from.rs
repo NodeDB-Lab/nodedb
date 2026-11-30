@@ -302,7 +302,8 @@ impl From<crate::Error> for ErrorCode {
             crate::Error::QuotaOvercommit { .. }
             | crate::Error::TenantVectorDimExceeded { .. }
             | crate::Error::TenantGraphDepthExceeded { .. }
-            | crate::Error::StorageQuotaExceeded { .. } => Self::ResourcesExhausted,
+            | crate::Error::StorageQuotaExceeded { .. }
+            | crate::Error::WalReadOnly { .. } => Self::ResourcesExhausted,
             // Class `28` has no Data-Plane code. The nearest is the access
             // refusal, which keeps it a client error the client cannot retry.
             e @ (crate::Error::BackupKeyMismatch | crate::Error::SessionTokenExpired) => {

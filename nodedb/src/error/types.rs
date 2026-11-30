@@ -628,6 +628,11 @@ pub enum Error {
     #[error("WAL error: {0}")]
     Wal(#[from] nodedb_wal::WalError),
 
+    /// WAL hit an unrecoverable fault (such as `OutOfSpace`, `DurabilityLost`,
+    /// or `Sealed`) and latched read-only until restart.
+    #[error("WAL is read-only until restart: {detail}")]
+    WalReadOnly { detail: String },
+
     #[error("dispatch error: {detail}")]
     Dispatch { detail: String },
 
