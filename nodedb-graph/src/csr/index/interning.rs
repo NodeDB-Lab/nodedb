@@ -41,7 +41,8 @@ impl CsrIndex {
                 // Surrogate is populated later by the EdgePut handler; start
                 // with the ZERO sentinel so unset nodes are never in a bitmap.
                 self.node_surrogates.push(0);
-                self.access_counts.push(std::cell::Cell::new(0));
+                self.access_counts
+                    .push(std::sync::atomic::AtomicU32::new(0));
                 Ok(id)
             }
         }
