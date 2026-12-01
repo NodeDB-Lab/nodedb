@@ -222,6 +222,26 @@ mod tests {
     }
 
     #[test]
+    fn tenant_spill_quota_row_is_installed_on_replay() {
+        let (shared, _dir) = make_state();
+        let db = DatabaseId::new(12);
+        let tenant = TenantId::new(9);
+        let rec = QuotaRecord {
+            max_spill_bytes: 8 * MIB,
+            ..QuotaRecord::DEFAULT
+        };
+        shared
+            .credentials
+            .catalog()
+            .write_tenant_quota(db, tenant, &rec)
+            .expect("persist tenant spill quota");
+
+        replay_quotas(&shared);
+
+        assert_eq!(shared.spill_quota.effective_limit(tenant), 8 * MIB);
+    }
+
+    #[test]
     fn replay_with_no_rows_installs_nothing() {
         let (shared, _dir) = make_state();
         let db = DatabaseId::new(13);

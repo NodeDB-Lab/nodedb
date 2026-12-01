@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use super::commit_pending::PendingCommit;
 use crate::data::executor::handlers::control::calvin_reply::CalvinStaging;
 use crate::data::executor::handlers::join::SpillPartitionWriter;
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::types::TenantId;
 
 /// In-progress streamed Calvin staging session across `CalvinStagePart` calls
@@ -19,6 +20,7 @@ pub(in crate::data::executor) struct CalvinStageSession {
     pub plans_writer: Option<SpillPartitionWriter>,
     pub plans_path: PathBuf,
     pub spilled_any: bool,
+    pub plans_lease: SpillLease,
 }
 
 /// Staged Calvin transactions this core holds.

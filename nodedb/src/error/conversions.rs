@@ -162,9 +162,15 @@ impl From<crate::engine::array::engine::ArrayEngineError> for Error {
 
 impl From<crate::data::executor::handlers::spill::SpillError> for Error {
     fn from(e: crate::data::executor::handlers::spill::SpillError) -> Self {
-        Error::Storage {
-            engine: "spill".into(),
-            detail: e.to_string(),
+        use crate::data::executor::handlers::spill::SpillError;
+        match e {
+            SpillError::QuotaExceeded { .. } => Error::ExecutionLimitExceeded {
+                detail: e.to_string(),
+            },
+            other => Error::Storage {
+                engine: "spill".into(),
+                detail: other.to_string(),
+            },
         }
     }
 }

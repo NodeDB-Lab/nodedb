@@ -75,8 +75,11 @@ where
             return Ok(());
         }
         let path = space.next_path("journal")?;
-        self.spilled
-            .spill(path, self.tail.iter().map(|(seq, entry)| (*seq, entry)))?;
+        self.spilled.spill(
+            path,
+            self.tail.iter().map(|(seq, entry)| (*seq, entry)),
+            space.lease_mut(),
+        )?;
         self.tail.clear();
         self.tail_bytes = 0;
         Ok(())
@@ -87,7 +90,7 @@ where
     pub(in crate::data::executor) fn rollback(
         &mut self,
         marker: u64,
-        space: &SpillSpace,
+        space: &mut SpillSpace,
         mut undo: impl FnMut(E),
     ) -> crate::Result<()> {
         while self.tail.last().is_some_and(|(seq, _)| *seq >= marker) {
@@ -102,7 +105,7 @@ where
                 undo(entry);
                 Ok(())
             })?;
-        self.spilled.truncate(marker)?;
+        self.spilled.truncate(marker, space.lease_mut())?;
         self.next_seq = marker;
         Ok(())
     }

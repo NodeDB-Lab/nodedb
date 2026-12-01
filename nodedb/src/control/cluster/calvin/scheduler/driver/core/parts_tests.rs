@@ -458,3 +458,45 @@ async fn an_abandoned_txn_holding_its_locks_completes_frees_locks_and_deletes_sp
     scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(plain_write(4, 1))));
     assert!(scheduler.pending.contains_key(&TxnId::new(4, 1)));
 }
+
+#[tokio::test]
+async fn part_spill_quota_overflow_refuses_with_execution_limit_exceeded() {
+    let (mut scheduler, dir, _data_side, proposer) = leading_scheduler();
+    let tid = crate::types::TenantId::new(1);
+    let payload = one_truncate();
+    scheduler
+        .shared
+        .spill_quota
+        .set_tenant_limit(tid, payload.len() as u64);
+    scheduler.parts = PartsState::new(Some(dir.path()), test_coll_vshard(), 0)
+        .with_spill_quota(Arc::clone(&scheduler.shared.spill_quota));
+
+    scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(two_part_header(9, 0))));
+    scheduler.process_scheduler_input(part(9, 0, 0, payload.clone()));
+    assert_eq!(
+        scheduler.shared.spill_quota.active_bytes(tid),
+        payload.len() as u64
+    );
+
+    // Part 1 overflows the tenant spill cap: cleanup runs immediately and leader votes 54000.
+    scheduler.process_scheduler_input(part(9, 0, 1, payload));
+    assert_eq!(scheduler.shared.spill_quota.active_bytes(tid), 0);
+    let refused = proposer
+        .accepted()
+        .into_iter()
+        .find_map(|entry| match entry {
+            SequencerEntry::AbortVote {
+                epoch: 9,
+                position: 0,
+                reason: AbortReason::ParticipantError,
+                refusal: Some(bytes),
+                ..
+            } => Some(bytes),
+            _ => None,
+        });
+    let refusal = refused.expect("participant abort refusal encoded");
+    let err = crate::control::planner::calvin::calvin_abort_error(
+        nodedb_cluster::calvin::AbortCause::refused(refusal),
+    );
+    assert!(matches!(err, crate::Error::ExecutionLimitExceeded { .. }));
+}

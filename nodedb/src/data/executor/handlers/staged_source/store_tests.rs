@@ -7,7 +7,7 @@ use nodedb_types::Value;
 use rust_decimal::Decimal;
 
 use super::*;
-use crate::bridge::envelope::Status;
+use crate::bridge::envelope::{ErrorCode, Status};
 use crate::data::executor::core_loop::tests::{make_core, make_default_task};
 use crate::types::TxnId;
 
@@ -261,4 +261,82 @@ fn stage_source_page_rejects_bad_page_order_and_mismatched_metadata() {
         },
     );
     assert_eq!(err_col.status, Status::Error);
+}
+
+#[test]
+fn stage_source_spill_enforces_quota_and_releases_on_error_and_drop() {
+    let (mut core, _req_tx, _resp_rx, _dir) = make_core();
+    core.query_tuning.max_scan_result_bytes = 64 * 1024;
+    let task = make_default_task();
+    core.spill_quota
+        .set_tenant_limit(task.request.tenant_id, 96 * 1024);
+
+    let pad = "q".repeat(16 * 1024);
+    let page0: Vec<Vec<u8>> = (0..5)
+        .map(|i| {
+            msgpack_row(vec![
+                ("k", Value::Integer(7)),
+                ("i", Value::Integer(i)),
+                ("pad", Value::String(pad.clone())),
+            ])
+        })
+        .collect();
+    let txn_id = TxnId::new(201);
+    let r0 = core.execute_stage_source_page(
+        &task,
+        SourcePageInput {
+            txn_id,
+            stage_id: 1,
+            source_label: "src",
+            join_col: "k",
+            page_index: 0,
+            rows: &page0,
+        },
+    );
+    assert_eq!(r0.status, Status::Ok, "{:?}", r0.error_code);
+    assert!(
+        core.spill_quota.active_bytes(task.request.tenant_id) > 0,
+        "spilled source partition must charge tenant spill quota"
+    );
+
+    let r1 = core.execute_stage_source_page(
+        &task,
+        SourcePageInput {
+            txn_id,
+            stage_id: 1,
+            source_label: "src",
+            join_col: "k",
+            page_index: 1,
+            rows: &page0,
+        },
+    );
+    assert_eq!(r1.status, Status::Error);
+    assert!(matches!(
+        r1.error_code.as_deref(),
+        Some(ErrorCode::ExecutionLimitExceeded { .. })
+    ));
+    assert_eq!(
+        core.spill_quota.active_bytes(task.request.tenant_id),
+        0,
+        "quota rejection must drop partial staged source and release all bytes"
+    );
+
+    // Also verify DropTxnOverlay releases active source-spill bytes when staging finishes.
+    let txn_ok = TxnId::new(202);
+    let ok0 = core.execute_stage_source_page(
+        &task,
+        SourcePageInput {
+            txn_id: txn_ok,
+            stage_id: 1,
+            source_label: "src",
+            join_col: "k",
+            page_index: 0,
+            rows: &page0,
+        },
+    );
+    assert_eq!(ok0.status, Status::Ok, "{:?}", ok0.error_code);
+    assert!(core.spill_quota.active_bytes(task.request.tenant_id) > 0);
+    let drop_resp = core.dispatch_meta(&task, TID, &MetaOp::DropTxnOverlay { txn_id: txn_ok });
+    assert_eq!(drop_resp.status, Status::Ok, "{:?}", drop_resp.error_code);
+    assert_eq!(core.spill_quota.active_bytes(task.request.tenant_id), 0);
 }

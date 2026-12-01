@@ -11,6 +11,7 @@ use nodedb_physical::physical_plan::document::merge_types::{
 };
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TxnId;
 
@@ -43,6 +44,7 @@ impl CoreLoop {
         max_part_bytes: usize,
         finished: Option<FinishedSource>,
         tgt_dir: &Path,
+        tgt_lease: &mut SpillLease,
         ctx: StagedUfCtx<'_>,
         now: i64,
     ) -> crate::Result<(StagedClassifyPage, Option<ClassifyCursor>)> {
@@ -102,6 +104,7 @@ impl CoreLoop {
                     tgt_spill_dir: tgt_dir,
                     src_non_empty: &src_non_empty,
                 },
+                tgt_lease,
             )?;
             run_grace_update_from_join(
                 self,
@@ -120,6 +123,7 @@ impl CoreLoop {
                     materialize_cap,
                     tgt_spill_dir: tgt_dir,
                 },
+                tgt_lease,
             )
         };
         if let Err(e) = res {
@@ -140,6 +144,7 @@ impl CoreLoop {
         max_part_bytes: usize,
         finished: Option<FinishedSource>,
         tgt_dir: &Path,
+        tgt_lease: &mut SpillLease,
         ctx: StagedMergeCtx<'_>,
         now: i64,
     ) -> crate::Result<(StagedClassifyPage, Option<ClassifyCursor>)> {
@@ -166,6 +171,7 @@ impl CoreLoop {
             any_spilled: false,
             partitions: (0..PARTITIONS).map(|_| PartitionStream::Empty).collect(),
             null_partition: PartitionStream::Empty,
+            lease: None,
         });
 
         let has_not_matched_insert = ctx.clauses.iter().any(|c| {
@@ -210,6 +216,7 @@ impl CoreLoop {
                     tgt_spill_dir: tgt_dir,
                     src_non_empty: &src_non_empty,
                 },
+                tgt_lease,
             )?;
             run_grace_merge(
                 self,
@@ -230,6 +237,7 @@ impl CoreLoop {
                     materialize_cap,
                     tgt_spill_dir: tgt_dir,
                 },
+                tgt_lease,
             )
         };
         if let Err(e) = res {

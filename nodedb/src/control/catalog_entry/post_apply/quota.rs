@@ -85,7 +85,7 @@ pub fn delete_tenant(db_id: DatabaseId, tenant_id: TenantId, shared: &SharedStat
     tenants.clear_quota(tenant_id);
 }
 
-/// Point the admission registry and the memory governor at `record`.
+/// Point the admission registry, memory governor, and spill quota tracker at `record`.
 fn set_tenant_caps(
     db_id: DatabaseId,
     tenant_id: TenantId,
@@ -102,6 +102,9 @@ fn set_tenant_caps(
     } else {
         shared.governor.clear_tenant_budget(db_id, tenant_id);
     }
+    shared
+        .spill_quota
+        .set_tenant_limit(tenant_id, record.max_spill_bytes);
 }
 
 /// Release a dropped database's live caps, its tenants' caps included, and
@@ -118,6 +121,7 @@ pub fn release_database_scope(db_id: DatabaseId, shared: &SharedState) {
 pub fn release_tenant_scope(tenant_id: TenantId, shared: &SharedState) {
     shared.admission_registry.clear_tenant_scope(tenant_id);
     shared.governor.clear_tenant_scope(tenant_id);
+    shared.spill_quota.remove_tenant_limit(tenant_id);
 }
 
 #[cfg(test)]
@@ -317,5 +321,26 @@ mod tests {
         assert_eq!(registry.tenant_live_connections(first, dropped), None);
         assert_eq!(registry.tenant_live_connections(second, dropped), None);
         assert_eq!(registry.tenant_live_connections(first, kept), Some(0));
+    }
+
+    #[test]
+    fn put_and_delete_tenant_updates_spill_quota_tracker() {
+        let (shared, _dir) = make_state();
+        let db = DatabaseId::new(3);
+        let tenant = TenantId::new(19);
+        let record = QuotaRecord {
+            max_spill_bytes: 65_536,
+            ..QuotaRecord::DEFAULT
+        };
+
+        put_tenant(db, tenant, &record, &shared);
+        assert_eq!(shared.spill_quota.effective_limit(tenant), 65_536);
+
+        delete_tenant(db, tenant, &shared);
+        assert_eq!(shared.spill_quota.effective_limit(tenant), 0);
+
+        put_tenant(db, tenant, &record, &shared);
+        release_tenant_scope(tenant, &shared);
+        assert_eq!(shared.spill_quota.effective_limit(tenant), 0);
     }
 }

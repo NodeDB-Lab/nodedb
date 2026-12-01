@@ -17,6 +17,7 @@ use super::dispatch::primary_write::{
     plans_have_primary_write, plans_have_returning, plans_raise_write_mark,
 };
 use super::dispatch::slice_pins::PinAccumulator;
+use super::parts::AssemblySpillError;
 use super::parts_error::PartsError;
 use super::parts_spill::{PartReader, ReceivedPart};
 use crate::control::cluster::calvin::scheduler::driver::types::{
@@ -43,14 +44,12 @@ pub(super) fn validate_and_scope_parts(
     txn: &SequencedTxn,
     received: &BTreeMap<u32, ReceivedPart>,
     spill_path: Option<&Path>,
-    spill_error: Option<&str>,
+    spill_error: Option<&AssemblySpillError>,
     database_id: crate::types::DatabaseId,
     vshard_id: u32,
 ) -> Result<StreamedSliceMeta, PartsError> {
-    if let Some(detail) = spill_error {
-        return Err(PartsError::SpillFailed {
-            detail: detail.to_owned(),
-        });
+    if let Some(err) = spill_error {
+        return Err(err.to_parts_error());
     }
     let manifest = &txn.tx_class.multi_part;
     let txn_has_non_derived_write = manifest.as_ref().is_some_and(|m| m.user_write);

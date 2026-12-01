@@ -76,6 +76,7 @@ impl TestServer {
                     core_array_catalog: shared.array_catalog.clone(),
                     event_producer,
                     core_metrics: None,
+                    spill_quota: Some(Arc::clone(&shared.spill_quota)),
                     governor: shared.governor.clone(),
                     replay: None,
                     graph_tuning: nodedb_types::config::tuning::GraphTuning::default(),

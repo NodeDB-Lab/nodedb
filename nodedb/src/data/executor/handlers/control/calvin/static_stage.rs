@@ -84,6 +84,7 @@ impl CoreLoop {
         // the epoch's time anchor and the transaction's ordinal, so every
         // replica stages the same images.
         let prev_epoch_ms = self.epoch_system_ms;
+        let prev_tenant = self.active_tenant.replace(*tenant_id);
         self.epoch_system_ms = Some(epoch_system_ms);
         self.apply_scope.calvin_txn_ordinal =
             Some(nodedb_types::calvin_txn_ordinal(epoch_system_ms, position));
@@ -103,6 +104,7 @@ impl CoreLoop {
         }));
         self.apply_scope.calvin_txn_ordinal = None;
         self.epoch_system_ms = prev_epoch_ms;
+        self.active_tenant = prev_tenant;
         let (reply, images) = match stage_result {
             Ok(Ok(parts)) => parts,
             Ok(Err(error)) => {
@@ -158,6 +160,7 @@ impl CoreLoop {
                 tenant_id: *tenant_id,
                 epoch_system_ms,
                 reply,
+                spill_lease: None,
             },
         );
 

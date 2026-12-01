@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use nodedb_physical::physical_plan::document::merge_types::MergeClauseOp;
 use nodedb_physical::physical_plan::{ReturningSpec, UpdateValue, ValidTimeBounds};
-use nodedb_types::RlsWriteCheck;
+use nodedb_types::{RlsWriteCheck, TenantId};
 
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
@@ -80,6 +80,7 @@ impl CoreLoop {
             DirectOverlayBuffer::new(
                 materialize_cap,
                 direct_buffer_spill_path(&self.data_dir, self.core_id, sink.txn_id, stage_id),
+                self.spill_quota.lease(TenantId::new(sink.tid), true),
             )
         });
         let mut staged_rows = Vec::new();
@@ -187,6 +188,7 @@ impl CoreLoop {
             DirectOverlayBuffer::new(
                 materialize_cap,
                 direct_buffer_spill_path(&self.data_dir, self.core_id, sink.txn_id, stage_id),
+                self.spill_quota.lease(TenantId::new(sink.tid), true),
             )
         });
         let mut expand_actions = Vec::new();

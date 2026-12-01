@@ -81,6 +81,7 @@ impl<'a> ClassifySink<'a> {
         let track_unique =
             stage_direct && core.unique_config(database_id, tid, collection).is_some();
         let spill_path = classify_spill_path(&core.data_dir, core.core_id, txn_id, stage_id);
+        let lease = core.spill_quota.lease(TenantId::new(tid), true);
         Ok(Self {
             stage_direct,
             database_id,
@@ -101,7 +102,7 @@ impl<'a> ClassifySink<'a> {
             append_only_update_checked: false,
             append_only_delete_checked: false,
             returning_batch: Vec::new(),
-            recorder: ClassifyRecorder::new(max_part_bytes, spill_path),
+            recorder: ClassifyRecorder::new(max_part_bytes, spill_path, lease),
         })
     }
 

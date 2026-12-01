@@ -99,8 +99,8 @@ where
         if self.tail.is_empty() {
             return Ok(());
         }
-        let (path, len) = match &self.file {
-            Some(file) => (file.path.clone(), file.len),
+        let (path, len, created_now) = match &self.file {
+            Some(file) => (file.path.clone(), file.len, false),
             None => {
                 let path = space.next_path(tag)?;
                 self.file = Some(RevFile {
@@ -108,10 +108,18 @@ where
                     len: 0,
                     entries: 0,
                 });
-                (path, 0)
+                (path, 0, true)
             }
         };
-        let written = write_frames(&path, len, &self.tail)?;
+        let written = match write_frames(&path, len, &self.tail, space.lease_mut()) {
+            Ok(written) => written,
+            Err(err) => {
+                if created_now {
+                    self.file = None;
+                }
+                return Err(err);
+            }
+        };
         if let Some(file) = self.file.as_mut() {
             file.len += written;
             file.entries += self.tail.len() as u64;
@@ -143,16 +151,57 @@ fn write_frames<E: zerompk::ToMessagePack>(
     path: &std::path::Path,
     at: u64,
     entries: &[E],
+    mut lease: Option<&mut crate::data::executor::handlers::spill::quota::SpillLease>,
 ) -> crate::Result<u64> {
     let mut writer = FrameWriter::open(path, at)?;
+    let mut charged: u64 = 0;
     for entry in entries {
-        let body = encode_value(path, entry)?;
-        let len = frame_len(path, &body)?;
-        writer.put(&body)?;
-        writer.put(&frame_checksum(&body).to_le_bytes())?;
-        writer.put(&len.to_le_bytes())?;
+        let body = match encode_value(path, entry) {
+            Ok(body) => body,
+            Err(err) => {
+                if let Some(lease) = lease {
+                    lease.release(charged);
+                }
+                return Err(err.into());
+            }
+        };
+        let len = match frame_len(path, &body) {
+            Ok(len) => len,
+            Err(err) => {
+                if let Some(lease) = lease {
+                    lease.release(charged);
+                }
+                return Err(err.into());
+            }
+        };
+        let frame_bytes = (CRC_BYTES + LEN_BYTES + body.len()) as u64;
+        if let Some(lease_ref) = lease.as_deref_mut()
+            && let Err(err) = lease_ref.try_charge(frame_bytes)
+        {
+            lease_ref.release(charged);
+            return Err(err.into());
+        }
+        charged = charged.saturating_add(frame_bytes);
+        if let Err(err) = writer
+            .put(&body)
+            .and_then(|()| writer.put(&frame_checksum(&body).to_le_bytes()))
+            .and_then(|()| writer.put(&len.to_le_bytes()))
+        {
+            if let Some(lease) = lease {
+                lease.release(charged);
+            }
+            return Err(err);
+        }
     }
-    writer.finish()
+    match writer.finish() {
+        Ok(written) => Ok(written),
+        Err(err) => {
+            if let Some(lease) = lease {
+                lease.release(charged);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// The backward walk over a spool's file.

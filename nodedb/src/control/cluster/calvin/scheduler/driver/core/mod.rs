@@ -40,6 +40,7 @@ mod parts_error;
 #[cfg(test)]
 mod parts_handover_tests;
 pub mod parts_lane;
+mod parts_reader;
 mod parts_spill;
 #[cfg(test)]
 mod parts_spill_tests;

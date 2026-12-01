@@ -382,6 +382,13 @@ pub struct CoreLoop {
     /// Shared system metrics — Arc is safe for `!Send` since all fields are atomic.
     pub(in crate::data::executor) metrics: Option<Arc<crate::control::metrics::SystemMetrics>>,
 
+    /// Per-tenant execution spill quota tracker (`Arc` of lock-free atomics).
+    pub(in crate::data::executor) spill_quota:
+        Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
+
+    /// Active tenant of the task currently executing on this core.
+    pub(in crate::data::executor) active_tenant: Option<TenantId>,
+
     /// The node's WAL directory and key ring. A committed chunked redo's
     /// install reads its stream back through it.
     pub(in crate::data::executor) wal_source: crate::wal::WalReadSource,

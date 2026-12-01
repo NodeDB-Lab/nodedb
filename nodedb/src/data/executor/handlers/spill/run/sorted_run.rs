@@ -73,6 +73,10 @@ impl SortedRun {
         self.level
     }
 
+    pub(in crate::data::executor) fn byte_len(&self) -> u64 {
+        self.end
+    }
+
     /// Bytes the run keeps in RAM: its page summaries and its last key.
     pub(in crate::data::executor) fn resident_bytes(&self) -> usize {
         self.last_key.len()

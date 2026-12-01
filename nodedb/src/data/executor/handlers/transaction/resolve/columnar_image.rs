@@ -170,7 +170,7 @@ mod tests {
     ) -> Vec<RedoSubRecord> {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("resolve");
-        let mut sink = RedoSink::spill(&path, max_part_bytes);
+        let mut sink = RedoSink::spill(&path, max_part_bytes, None);
         let budget = sink.sub_record_budget();
         assert!(budget.is_some());
         serialize_columnar_collection(

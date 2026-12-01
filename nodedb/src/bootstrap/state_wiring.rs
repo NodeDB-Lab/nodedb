@@ -18,6 +18,7 @@ pub struct SharedStateComponents {
     pub quarantine_registry: Arc<QuarantineRegistry>,
     pub array_catalog: ArrayCatalogHandle,
     pub maintenance_budget: Arc<crate::control::maintenance::MaintenanceBudgetTracker>,
+    pub spill_quota: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
 }
 
 /// Wire all optional subsystems into SharedState after `SharedState::open`.
@@ -42,6 +43,7 @@ pub async fn wire_state(
         quarantine_registry,
         array_catalog,
         maintenance_budget,
+        spill_quota,
     } = components;
     // Install startup gate. `/healthz` and the HTTP startup gate read it, so
     // a state left on the test helpers' pre-fired gate would report ready
@@ -143,10 +145,11 @@ pub async fn wire_state(
         crate::control::pitr::wire_pitr(shared, Arc::clone(&cluster_handle.catalog)).await?;
     }
 
-    // Wire maintenance budget tracker (shared with Data Plane cores so
-    // ALTER DATABASE SET QUOTA updates live caps immediately).
+    // Wire maintenance budget tracker and spill quota tracker (shared with
+    // Data Plane cores so ALTER QUOTA updates live caps immediately).
     if let Some(state) = Arc::get_mut(shared) {
         state.maintenance_budget = Arc::clone(&maintenance_budget);
+        state.spill_quota = Arc::clone(&spill_quota);
     }
 
     // Object-store access for BACKUP / RESTORE DATABASE.

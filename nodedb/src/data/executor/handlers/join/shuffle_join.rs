@@ -350,7 +350,15 @@ mod tests {
                 };
                 let no_deadline = crate::data::executor::deadline::DeadlineCheck::none();
                 let got = core
-                    .drive_grace_build(sources, &s, budget, 100 + budget as u64, None, &no_deadline)
+                    .drive_grace_build(
+                        sources,
+                        &s,
+                        budget,
+                        100 + budget as u64,
+                        TenantId::new(1),
+                        None,
+                        &no_deadline,
+                    )
                     .expect("shuffle grace join completes");
                 assert_eq!(
                     want,
@@ -386,7 +394,7 @@ mod tests {
         };
         // 4 bytes is below one msgpack row → cannot be satisfied.
         let no_deadline = crate::data::executor::deadline::DeadlineCheck::none();
-        let got = core.drive_grace_build(sources, &s, 4, 999, None, &no_deadline);
+        let got = core.drive_grace_build(sources, &s, 4, 999, TenantId::new(1), None, &no_deadline);
         assert!(
             matches!(got, Err(crate::Error::MemoryExhausted { .. })),
             "an infeasible (sub-row) budget must surface a deterministic \

@@ -17,7 +17,8 @@ use super::parts_error::PartsError;
 use super::parts_spill::{PartEntry, PartReader, PartSpillStore, ReceivedPart, StoredPart};
 use super::test_support::{make_local_write_txn, test_coll_vshard};
 use crate::control::cluster::calvin::scheduler::lock_manager::TxnId;
-use crate::types::DatabaseId;
+use crate::data::executor::handlers::spill::SpillQuotaTracker;
+use crate::types::{DatabaseId, TenantId};
 
 fn truncate_of(collection: &str) -> PhysicalPlan {
     PhysicalPlan::Document(DocumentOp::Truncate {
@@ -112,9 +113,11 @@ fn threshold_zero_spills_immediately_and_cleans_on_remove_and_drop() {
     let mut bytes = 0;
 
     let p0 = truncate_of("orders");
+    let tid = TenantId::new(1);
     store
         .store_part(
             txn,
+            tid,
             &mut bytes,
             &mut received,
             PartEntry {
@@ -149,6 +152,7 @@ fn threshold_zero_spills_immediately_and_cleans_on_remove_and_drop() {
     store
         .store_part(
             txn2,
+            tid,
             &mut bytes2,
             &mut received2,
             PartEntry {
@@ -178,9 +182,11 @@ fn crossing_threshold_flushes_prior_in_memory_parts_and_reads_three_part_chunk()
     let mut received = BTreeMap::new();
     let mut bytes = 0;
 
+    let tid = TenantId::new(1);
     store
         .store_part(
             txn,
+            tid,
             &mut bytes,
             &mut received,
             PartEntry {
@@ -205,6 +211,7 @@ fn crossing_threshold_flushes_prior_in_memory_parts_and_reads_three_part_chunk()
         store
             .store_part(
                 txn,
+                tid,
                 &mut bytes,
                 &mut received,
                 PartEntry {
@@ -331,4 +338,79 @@ fn a_task_routed_off_its_named_homes_fails() {
         res,
         Err(PartsError::HomesMismatch { part: 0, task: 0 })
     ));
+}
+
+#[test]
+fn part_spill_enforces_tenant_quota_and_releases_on_remove_and_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let vshard = home("orders");
+    let tid = TenantId::new(8);
+    let payload = part_bytes(&[truncate_of("orders")], vshard);
+    let limit = payload.len() as u64;
+    let quota = Arc::new(SpillQuotaTracker::new(0, None));
+    quota.set_tenant_limit(tid, limit);
+
+    let mut store =
+        PartSpillStore::new(Some(dir.path()), vshard, 0).with_spill_quota(quota.clone());
+    let txn1 = TxnId::new(20, 0);
+    let mut received1 = BTreeMap::new();
+    let mut bytes1 = 0;
+
+    store
+        .store_part(
+            txn1,
+            tid,
+            &mut bytes1,
+            &mut received1,
+            PartEntry {
+                index: 0,
+                first_task: 0,
+                plans: Arc::clone(&payload),
+                chunk: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(quota.active_bytes(tid), limit);
+
+    let err = store
+        .store_part(
+            txn1,
+            tid,
+            &mut bytes1,
+            &mut received1,
+            PartEntry {
+                index: 1,
+                first_task: 1,
+                plans: Arc::clone(&payload),
+                chunk: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, PartsError::SpillQuotaExceeded { .. }));
+    assert_eq!(quota.active_bytes(tid), limit);
+
+    store.remove(txn1);
+    assert_eq!(quota.active_bytes(tid), 0);
+
+    let txn2 = TxnId::new(21, 0);
+    let mut received2 = BTreeMap::new();
+    let mut bytes2 = 0;
+    store
+        .store_part(
+            txn2,
+            tid,
+            &mut bytes2,
+            &mut received2,
+            PartEntry {
+                index: 0,
+                first_task: 0,
+                plans: payload,
+                chunk: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(quota.active_bytes(tid), limit);
+
+    drop(store);
+    assert_eq!(quota.active_bytes(tid), 0);
 }

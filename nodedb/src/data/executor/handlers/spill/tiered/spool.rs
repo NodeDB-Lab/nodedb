@@ -102,8 +102,8 @@ impl<E> Spool<E> {
         if self.tail.is_empty() {
             return Ok(());
         }
-        let (path, len) = match &self.file {
-            Some(file) => (file.path.clone(), file.len),
+        let (path, len, created_now) = match &self.file {
+            Some(file) => (file.path.clone(), file.len, false),
             None => {
                 let path = space.next_path(tag)?;
                 self.file = Some(SpoolFile {
@@ -111,10 +111,18 @@ impl<E> Spool<E> {
                     len: 0,
                     entries: 0,
                 });
-                (path, 0)
+                (path, 0, true)
             }
         };
-        let written = self.write_tail(&path, len, &encode)?;
+        let written = match write_tail_charged(&path, len, &self.tail, &encode, space.lease_mut()) {
+            Ok(written) => written,
+            Err(err) => {
+                if created_now {
+                    self.file = None;
+                }
+                return Err(err);
+            }
+        };
         if let Some(file) = self.file.as_mut() {
             file.len += written;
             file.entries += self.tail.len() as u64;
@@ -122,25 +130,6 @@ impl<E> Spool<E> {
         self.tail.clear();
         self.tail_bytes = 0;
         Ok(())
-    }
-
-    /// Write the tail's frames at offset `at` of `path`. Returns the bytes
-    /// written.
-    fn write_tail(
-        &self,
-        path: &Path,
-        at: u64,
-        encode: &impl Fn(&Path, &E) -> crate::Result<Vec<u8>>,
-    ) -> crate::Result<u64> {
-        let mut writer = FrameWriter::open(path, at)?;
-        for entry in &self.tail {
-            let body = encode(path, entry)?;
-            let len = frame_len(path, &body)?;
-            writer.put(&len.to_le_bytes())?;
-            writer.put(&frame_checksum(&body).to_le_bytes())?;
-            writer.put(&body)?;
-        }
-        writer.finish()
     }
 
     /// Hand every entry to `visit`, oldest first: the file's, each as
@@ -164,6 +153,64 @@ impl<E> Spool<E> {
             visit(entry)?;
         }
         Ok(())
+    }
+}
+
+fn write_tail_charged<E>(
+    path: &Path,
+    at: u64,
+    tail: &[E],
+    encode: &impl Fn(&Path, &E) -> crate::Result<Vec<u8>>,
+    mut lease: Option<&mut crate::data::executor::handlers::spill::quota::SpillLease>,
+) -> crate::Result<u64> {
+    let mut writer = FrameWriter::open(path, at)?;
+    let mut charged: u64 = 0;
+    for entry in tail {
+        let body = match encode(path, entry) {
+            Ok(body) => body,
+            Err(err) => {
+                if let Some(lease) = lease {
+                    lease.release(charged);
+                }
+                return Err(err);
+            }
+        };
+        let len = match frame_len(path, &body) {
+            Ok(len) => len,
+            Err(err) => {
+                if let Some(lease) = lease {
+                    lease.release(charged);
+                }
+                return Err(err.into());
+            }
+        };
+        let frame_bytes = (LEN_BYTES + CRC_BYTES + body.len()) as u64;
+        if let Some(lease_ref) = lease.as_deref_mut()
+            && let Err(err) = lease_ref.try_charge(frame_bytes)
+        {
+            lease_ref.release(charged);
+            return Err(err.into());
+        }
+        charged = charged.saturating_add(frame_bytes);
+        if let Err(err) = writer
+            .put(&len.to_le_bytes())
+            .and_then(|()| writer.put(&frame_checksum(&body).to_le_bytes()))
+            .and_then(|()| writer.put(&body))
+        {
+            if let Some(lease) = lease {
+                lease.release(charged);
+            }
+            return Err(err);
+        }
+    }
+    match writer.finish() {
+        Ok(written) => Ok(written),
+        Err(err) => {
+            if let Some(lease) = lease {
+                lease.release(charged);
+            }
+            Err(err)
+        }
     }
 }
 

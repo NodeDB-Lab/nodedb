@@ -166,6 +166,7 @@ async fn alter_tenant_string_form_persists_every_field() {
 
     for stmt in [
         format!("ALTER TENANT acme SET QUOTA max_memory_bytes = {MIB}"),
+        "ALTER TENANT acme SET QUOTA max_spill_bytes = 4096".to_string(),
         "ALTER TENANT acme SET QUOTA max_qps = 250".to_string(),
         "ALTER TENANT acme SET QUOTA max_concurrent_requests = 64".to_string(),
         "ALTER TENANT acme SET QUOTA max_vector_dim = 512".to_string(),
@@ -184,6 +185,8 @@ async fn alter_tenant_string_form_persists_every_field() {
         .expect("the string form must leave a persisted row");
 
     assert_eq!(stored.max_memory_bytes, MIB);
+    assert_eq!(stored.max_spill_bytes, 4096);
+    assert_eq!(server.shared.spill_quota.effective_limit(tenant), 4096);
     assert_eq!(stored.max_qps, 250);
     assert_eq!(stored.max_concurrent_requests, 64);
     assert_eq!(stored.max_vector_dim, 512);

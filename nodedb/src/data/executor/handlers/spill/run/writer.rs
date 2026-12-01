@@ -20,6 +20,7 @@ use super::sorted_run::SortedRun;
 use crate::data::executor::handlers::join::SpillPartitionWriter;
 use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_file};
 use crate::data::executor::handlers::spill::error::SpillError;
+use crate::data::executor::handlers::spill::quota::SpillLease;
 
 /// Records per data block.
 pub(super) const BLOCK_RECORDS: usize = 32;
@@ -42,6 +43,7 @@ pub(in crate::data::executor) struct SortedRunWriter {
     max_seq: u64,
     level: u8,
     last: Option<(Vec<u8>, u64)>,
+    charged: u64,
 }
 
 impl SortedRunWriter {
@@ -60,13 +62,52 @@ impl SortedRunWriter {
             max_seq: 0,
             level,
             last: None,
+            charged: 0,
         })
     }
 
-    /// Append one record.
+    fn write_frame_charged(
+        writer: &mut SpillPartitionWriter,
+        body: &[u8],
+        charged: &mut u64,
+        lease: &mut Option<&mut SpillLease>,
+    ) -> crate::Result<()> {
+        if let Some(lease_ref) = lease.as_deref_mut()
+            && body.len() <= u32::MAX as usize
+        {
+            let bytes = (FRAME_HEADER + body.len()) as u64;
+            lease_ref.try_charge(bytes)?;
+            *charged = charged.saturating_add(bytes);
+        }
+        writer.append_row(body)
+    }
+
+    /// Release any bytes charged by an unfinished run write and delete its partial file.
+    pub(in crate::data::executor) fn abort_charged(mut self, lease: Option<&mut SpillLease>) {
+        let charged = self.charged;
+        self.charged = 0;
+        if let Some(lease) = lease {
+            lease.release(charged);
+        }
+        let path = self.path;
+        drop(self.writer);
+        let _ = remove_spill_file(SpillKind::Txn, &path);
+    }
+
+    /// Append one record (uncharged convenience wrapper for isolated tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::data::executor) fn push(
         &mut self,
         record: RunRecordRef<'_>,
+    ) -> crate::Result<()> {
+        self.push_charged(record, None)
+    }
+
+    /// Append one record, charging all written frames to `lease`.
+    pub(in crate::data::executor) fn push_charged(
+        &mut self,
+        record: RunRecordRef<'_>,
+        mut lease: Option<&mut SpillLease>,
     ) -> crate::Result<()> {
         if let Some((last_key, last_seq)) = &self.last {
             let ordered = match last_key.as_slice().cmp(record.key) {
@@ -86,7 +127,7 @@ impl SortedRunWriter {
         if open == BLOCK_RECORDS
             || (open > 0 && self.writer.offset() - self.block_start >= BLOCK_BYTES)
         {
-            self.close_block()?;
+            self.close_block_charged(lease.as_deref_mut())?;
         }
         if self.hashes.is_empty() {
             self.block_first_key.clear();
@@ -94,7 +135,7 @@ impl SortedRunWriter {
             self.block_start = self.writer.offset();
         }
         let body = record.encode(&self.path)?;
-        self.writer.append_row(&body)?;
+        Self::write_frame_charged(&mut self.writer, &body, &mut self.charged, &mut lease)?;
         self.hashes.push(key_hash(record.key));
         self.min_seq = self.min_seq.min(record.seq);
         self.max_seq = self.max_seq.max(record.seq);
@@ -111,17 +152,18 @@ impl SortedRunWriter {
 
     /// Append the open block's bloom and index its block. A block with no
     /// record writes nothing.
-    fn close_block(&mut self) -> crate::Result<()> {
+    fn close_block_charged(&mut self, mut lease: Option<&mut SpillLease>) -> crate::Result<()> {
         if self.hashes.is_empty() {
             return Ok(());
         }
         let bloom = KeyBloom::from_hashes(&self.hashes);
-        self.writer.append_row(&bloom_body(&self.path, &bloom)?)?;
+        let body = bloom_body(&self.path, &bloom)?;
+        Self::write_frame_charged(&mut self.writer, &body, &mut self.charged, &mut lease)?;
         self.hashes.clear();
         // The block ends here. A page flush below writes past it.
         let len = self.writer.offset() - self.block_start;
         if !self.page.fits(self.block_first_key.len()) {
-            self.flush_page()?;
+            self.flush_page_charged(lease)?;
         }
         let entry = IndexEntry {
             first_key: &self.block_first_key,
@@ -134,13 +176,13 @@ impl SortedRunWriter {
 
     /// Append the open index page and keep its summary. An empty page
     /// writes nothing.
-    fn flush_page(&mut self) -> crate::Result<()> {
+    fn flush_page_charged(&mut self, mut lease: Option<&mut SpillLease>) -> crate::Result<()> {
         if self.page.is_empty() {
             return Ok(());
         }
         let (body, first_key) = self.page.take();
         let offset = self.writer.offset();
-        self.writer.append_row(&body)?;
+        Self::write_frame_charged(&mut self.writer, &body, &mut self.charged, &mut lease)?;
         self.pages.push(PageRef {
             first_key,
             offset,
@@ -149,13 +191,41 @@ impl SortedRunWriter {
         Ok(())
     }
 
-    /// Close the file. A run with no record is removed and yields `None`.
-    pub(in crate::data::executor) fn finish(mut self) -> crate::Result<Option<SortedRun>> {
-        self.close_block()?;
-        self.flush_page()?;
+    /// Close the file (uncharged convenience wrapper for isolated tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::data::executor) fn finish(self) -> crate::Result<Option<SortedRun>> {
+        self.finish_charged(None)
+    }
+
+    /// Close the file, charging trailing bloom/page frames to `lease`. A run
+    /// with no record is removed and yields `None`.
+    pub(in crate::data::executor) fn finish_charged(
+        mut self,
+        mut lease: Option<&mut SpillLease>,
+    ) -> crate::Result<Option<SortedRun>> {
+        if let Err(err) = self
+            .close_block_charged(lease.as_deref_mut())
+            .and_then(|()| self.flush_page_charged(lease.as_deref_mut()))
+        {
+            self.abort_charged(lease);
+            return Err(err);
+        }
         let end = self.writer.offset();
-        let path = self.writer.finish()?;
+        let charged = self.charged;
+        let path = match self.writer.finish() {
+            Ok(path) => path,
+            Err(err) => {
+                if let Some(lease) = lease {
+                    lease.release(charged);
+                }
+                let _ = remove_spill_file(SpillKind::Txn, &self.path);
+                return Err(err);
+            }
+        };
         let Some((last_key, _)) = self.last else {
+            if let Some(lease) = lease {
+                lease.release(charged);
+            }
             remove_spill_file(SpillKind::Txn, &path)?;
             return Ok(None);
         };

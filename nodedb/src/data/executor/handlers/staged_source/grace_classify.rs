@@ -10,6 +10,7 @@ use nodedb_types::TenantId;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_dir};
 use crate::data::executor::handlers::write_match_cut::write_match_cut;
 use crate::data::executor::task::ExecutionTask;
@@ -17,7 +18,7 @@ use crate::types::TxnId;
 
 use super::fast_classify::{StagedMergeCtx, StagedUfCtx};
 use super::stage_direct::preflight_stage_direct;
-use super::store::source_spill_dir;
+use super::store::{FinishedSource, source_spill_dir};
 use super::target_stream::target_spill_dir;
 
 pub(in crate::data::executor) struct ClassifyWriteInput<'a> {
@@ -33,12 +34,18 @@ pub(in crate::data::executor) struct ClassifyWriteInput<'a> {
 struct StageSpillGuard {
     src_dir: std::path::PathBuf,
     tgt_dir: std::path::PathBuf,
+    src_lease: Option<SpillLease>,
+    tgt_lease: SpillLease,
 }
 
 impl Drop for StageSpillGuard {
     fn drop(&mut self) {
         let _ = remove_spill_dir(SpillKind::Txn, &self.src_dir);
         let _ = remove_spill_dir(SpillKind::Txn, &self.tgt_dir);
+        if let Some(lease) = &mut self.src_lease {
+            lease.release_all();
+        }
+        self.tgt_lease.release_all();
     }
 }
 
@@ -86,18 +93,21 @@ impl CoreLoop {
 
         let src_dir = source_spill_dir(&self.data_dir, self.core_id, input.txn_id, input.stage_id);
         let tgt_dir = target_spill_dir(&self.data_dir, self.core_id, input.txn_id, input.stage_id);
-        let _cleanup_guard = StageSpillGuard {
+        let mut cleanup_guard = StageSpillGuard {
             src_dir,
             tgt_dir: tgt_dir.clone(),
+            src_lease: None,
+            tgt_lease: self.spill_quota.lease(TenantId::new(tid), true),
         };
 
-        let finished = match self.staged_sources.remove(&(input.txn_id, input.stage_id)) {
+        let mut finished = match self.staged_sources.remove(&(input.txn_id, input.stage_id)) {
             Some(s) => match s.finish() {
                 Ok(f) => Some(f),
                 Err(e) => return self.response_error(task, ErrorCode::from(e)),
             },
             None => None,
         };
+        cleanup_guard.src_lease = finished.as_mut().and_then(FinishedSource::take_lease);
 
         let max_part_bytes = usize::try_from(input.max_part_bytes).unwrap_or(usize::MAX);
         let res = match input.op {
@@ -153,6 +163,7 @@ impl CoreLoop {
                     max_part_bytes,
                     finished,
                     &tgt_dir,
+                    &mut cleanup_guard.tgt_lease,
                     StagedUfCtx {
                         target_collection: target_collection.as_str(),
                         source_alias,
@@ -216,6 +227,7 @@ impl CoreLoop {
                     max_part_bytes,
                     finished,
                     &tgt_dir,
+                    &mut cleanup_guard.tgt_lease,
                     StagedMergeCtx {
                         target_collection: target_collection.as_str(),
                         source_label: source.label().to_string(),

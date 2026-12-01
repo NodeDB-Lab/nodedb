@@ -128,14 +128,18 @@ impl CoreLoop {
         let dir = SpillKind::Txn
             .core_dir(&self.data_dir, self.core_id)
             .join(format!("redo-validate-{}", input.lsn.as_u64()));
+        let tenant = crate::types::TenantId::new(input.tid);
+        let install_lease = self.spill_quota.lease(tenant, false);
+        let validate_lease = self.spill_quota.lease(tenant, false);
         let space = InstallSpace::new(
             &self.data_dir,
             self.core_id,
             input.lsn,
             input.limits.spill_threshold,
+            install_lease,
         );
         let walk = StreamWalk::new(
-            PostState::new(dir, input.limits.spill_threshold),
+            PostState::new(dir, input.limits.spill_threshold, validate_lease),
             space,
             self.kv_read_now_ms(),
         );

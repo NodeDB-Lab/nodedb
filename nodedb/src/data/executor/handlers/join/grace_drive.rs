@@ -257,6 +257,7 @@ impl CoreLoop {
             spec,
             budget,
             unique_join_id,
+            join.task.request.tenant_id,
             Some(&output_budget),
             &deadline,
         );
@@ -315,12 +316,14 @@ impl CoreLoop {
     /// Each emitted row is charged to `output_budget` when one is given. The
     /// emission stops at the row that passes it, and the caller fails the
     /// join.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn drive_grace_build(
         &self,
         sources: GraceSources,
         spec: &GraceSpec<'_>,
         budget: usize,
         unique_join_id: u64,
+        tenant_id: nodedb_types::TenantId,
         output_budget: Option<&Cell<RowBudget>>,
         deadline: &crate::data::executor::deadline::DeadlineCheck,
     ) -> crate::Result<Vec<Vec<u8>>> {
@@ -357,7 +360,7 @@ impl CoreLoop {
         // Buffering to Spilling exactly once, the first time the running byte
         // total crosses `budget` (matching `scan_bytes_exceeded`: id + value
         // bytes, strict `>`).
-        build_source.for_each(self, |id, bytes| {
+        let build_res = build_source.for_each(self, |id, bytes| {
             if deadline.expired() {
                 return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
             }
@@ -409,6 +412,7 @@ impl CoreLoop {
                     // `materialize_cap` is a real positive bound here.
                     budget,
                     spill_dir.clone(),
+                    self.spill_quota.lease(tenant_id, true),
                 );
                 for (_, row) in &drained {
                     spiller.push_build(row)?;
@@ -416,7 +420,17 @@ impl CoreLoop {
                 state = BuildState::Spilling(Box::new(spiller));
             }
             Ok(())
-        })?;
+        });
+        if let Err(e) = build_res {
+            drop(state);
+            if spill_dir.exists() {
+                let _ = crate::data::executor::handlers::spill::cleanup::remove_spill_dir(
+                    crate::data::executor::handlers::spill::cleanup::SpillKind::Join,
+                    &spill_dir,
+                );
+            }
+            return Err(e);
+        }
 
         match state {
             BuildState::Buffering { docs, .. } => {

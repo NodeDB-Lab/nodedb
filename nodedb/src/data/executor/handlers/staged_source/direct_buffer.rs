@@ -10,6 +10,7 @@ use nodedb_types::{DatabaseId, RowIdentity, TenantId};
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::join::{FrameStreamReader, SpillPartitionWriter};
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_file};
 use crate::data::executor::handlers::transaction::overlay::TxnOverlay;
 use crate::data::executor::handlers::transaction::overlay_gauge::txn_spill_dir;
@@ -196,26 +197,31 @@ pub(super) struct DirectOverlayBuffer {
     mem: Vec<Vec<u8>>,
     mem_bytes: usize,
     writer: Option<SpillPartitionWriter>,
+    lease: SpillLease,
 }
 
 impl DirectOverlayBuffer {
-    pub(super) fn new(cap_bytes: usize, spill_path: PathBuf) -> Self {
+    pub(super) fn new(cap_bytes: usize, spill_path: PathBuf, lease: SpillLease) -> Self {
         Self {
             cap_bytes,
             spill_path,
             mem: Vec::new(),
             mem_bytes: 0,
             writer: None,
+            lease,
         }
     }
 
     pub(super) fn push(&mut self, op: DirectOverlayOp) -> crate::Result<()> {
         let encoded = op.encode()?;
         if let Some(writer) = &mut self.writer {
-            return writer.append_row(&encoded);
+            return writer.append_row_charged(&encoded, Some(&mut self.lease));
         }
         let next = self.mem_bytes.saturating_add(encoded.len());
         if self.cap_bytes != 0 && next > self.cap_bytes {
+            let drain_bytes: u64 = self.mem.iter().map(|r| 4u64 + r.len() as u64).sum();
+            self.lease
+                .try_charge(drain_bytes.saturating_add(4u64 + encoded.len() as u64))?;
             if let Some(parent) = self.spill_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| crate::Error::Storage {
                     engine: "staged_source".into(),
@@ -236,9 +242,10 @@ impl DirectOverlayBuffer {
         Ok(())
     }
 
-    pub(super) fn cleanup_aborted(self) {
+    pub(super) fn cleanup_aborted(mut self) {
         drop(self.writer);
         let _ = remove_spill_file(SpillKind::Txn, &self.spill_path);
+        self.lease.release_all();
     }
 
     pub(super) fn apply_into_overlay(

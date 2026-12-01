@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 use crate::data::executor::handlers::spill::error::SpillError;
+use crate::data::executor::handlers::spill::quota::SpillLease;
 use crate::data::executor::handlers::spill::run::BlockReader;
 
 /// Where one overlay writes its spill files.
@@ -22,6 +23,7 @@ pub(in crate::data::executor) struct SpillSpace {
     /// Hot-tier bytes past which the overlay spills.
     threshold: usize,
     reader: BlockReader,
+    lease: Option<SpillLease>,
 }
 
 impl SpillSpace {
@@ -38,7 +40,45 @@ impl SpillSpace {
             created: false,
             threshold,
             reader: BlockReader::default(),
+            lease: None,
         }
+    }
+
+    /// A space under `dir` whose spilled bytes are tracked/enforced by `lease`.
+    pub(in crate::data::executor) fn with_lease(
+        dir: PathBuf,
+        prefix: &'static str,
+        threshold: usize,
+        lease: SpillLease,
+    ) -> Self {
+        Self {
+            dir,
+            prefix,
+            next_file: 0,
+            created: false,
+            threshold,
+            reader: BlockReader::default(),
+            lease: Some(lease),
+        }
+    }
+
+    /// Release `bytes` previously charged on the attached spill lease.
+    pub(in crate::data::executor) fn release(&mut self, bytes: u64) {
+        if let Some(lease) = &mut self.lease {
+            lease.release(bytes);
+        }
+    }
+
+    /// Release all bytes charged on the attached spill lease.
+    pub(in crate::data::executor) fn release_all(&mut self) {
+        if let Some(lease) = &mut self.lease {
+            lease.release_all();
+        }
+    }
+
+    /// Mutable reference to the attached spill lease, if any.
+    pub(in crate::data::executor) fn lease_mut(&mut self) -> Option<&mut SpillLease> {
+        self.lease.as_mut()
     }
 
     /// A space that never spills: its threshold is `usize::MAX`, so its

@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::join::{FrameStreamReader, SpillPartitionWriter};
+use crate::data::executor::handlers::spill::SpillLease;
+use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_dir};
 use crate::data::executor::handlers::transaction::overlay_gauge::txn_spill_dir;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TxnId;
@@ -180,11 +182,14 @@ impl PartitionSlot {
         budget: usize,
         spill_dir: &Path,
         file_name: &str,
+        lease: &mut SpillLease,
     ) -> crate::Result<bool> {
         match self {
             Self::InMemory { frames, bytes } => {
                 let next_bytes = bytes.saturating_add(frame.len());
                 if budget != 0 && next_bytes > budget {
+                    let drain_bytes: u64 = frames.iter().map(|f| 4u64 + f.len() as u64).sum();
+                    lease.try_charge(drain_bytes.saturating_add(4u64 + frame.len() as u64))?;
                     std::fs::create_dir_all(spill_dir).map_err(|e| crate::Error::Storage {
                         engine: "staged_source".into(),
                         detail: format!("create source spill dir {}: {e}", spill_dir.display()),
@@ -204,7 +209,7 @@ impl PartitionSlot {
                 Ok(false)
             }
             Self::Spilled { writer, .. } => {
-                writer.append_row(&frame)?;
+                writer.append_row_charged(&frame, Some(lease))?;
                 Ok(false)
             }
         }
@@ -237,6 +242,7 @@ pub(in crate::data::executor) struct StagedSource {
     partitions: Vec<PartitionSlot>,
     null_partition: PartitionSlot,
     last_touch: i64,
+    lease: SpillLease,
 }
 
 pub(super) struct FinishedSource {
@@ -247,6 +253,13 @@ pub(super) struct FinishedSource {
     pub(super) any_spilled: bool,
     pub(super) partitions: Vec<PartitionStream>,
     pub(super) null_partition: PartitionStream,
+    pub(super) lease: Option<SpillLease>,
+}
+
+impl FinishedSource {
+    pub(super) fn take_lease(&mut self) -> Option<SpillLease> {
+        self.lease.take()
+    }
 }
 
 impl StagedSource {
@@ -256,6 +269,7 @@ impl StagedSource {
         spill_dir: PathBuf,
         per_partition_budget: usize,
         now: i64,
+        lease: SpillLease,
     ) -> Self {
         let mut partitions = Vec::with_capacity(PARTITIONS);
         partitions.resize_with(PARTITIONS, PartitionSlot::default);
@@ -271,6 +285,7 @@ impl StagedSource {
             partitions,
             null_partition: PartitionSlot::default(),
             last_touch: now,
+            lease,
         }
     }
 
@@ -318,6 +333,7 @@ impl StagedSource {
                         self.per_partition_budget,
                         &self.spill_dir,
                         "src-null.spill",
+                        &mut self.lease,
                     )?;
                     self.any_spilled |= spilled;
                 }
@@ -333,8 +349,13 @@ impl StagedSource {
                                 detail: format!("partition index {part_idx} out of bounds"),
                             })?;
                     let name = format!("src-p{part_idx}.spill");
-                    let spilled =
-                        slot.push_frame(frame, self.per_partition_budget, &self.spill_dir, &name)?;
+                    let spilled = slot.push_frame(
+                        frame,
+                        self.per_partition_budget,
+                        &self.spill_dir,
+                        &name,
+                        &mut self.lease,
+                    )?;
                     self.any_spilled |= spilled;
                 }
             }
@@ -356,6 +377,7 @@ impl StagedSource {
             any_spilled: self.any_spilled,
             partitions,
             null_partition,
+            lease: Some(self.lease),
         })
     }
 }
@@ -389,6 +411,7 @@ impl CoreLoop {
         self.touch_overlay(input.txn_id);
 
         let key = (input.txn_id, input.stage_id);
+        let mut was_vacant = false;
         let staged = match self.staged_sources.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -403,12 +426,15 @@ impl CoreLoop {
                         },
                     );
                 }
+                was_vacant = true;
+                let lease = self.spill_quota.lease(task.request.tenant_id, true);
                 entry.insert(StagedSource::new(
                     input.source_label.to_owned(),
                     input.join_col.to_owned(),
-                    spill_dir,
+                    spill_dir.clone(),
                     per_partition_budget,
                     now,
+                    lease,
                 ))
             }
         };
@@ -420,6 +446,10 @@ impl CoreLoop {
             input.rows,
             now,
         ) {
+            if was_vacant || matches!(err, crate::Error::ExecutionLimitExceeded { .. }) {
+                self.staged_sources.remove(&key);
+                let _ = remove_spill_dir(SpillKind::Txn, &spill_dir);
+            }
             return self.response_error(task, ErrorCode::from(err));
         }
         self.response_ok(task)

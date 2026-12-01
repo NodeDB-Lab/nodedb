@@ -379,6 +379,7 @@ mod tests {
             max_vector_dim: 1536,
             max_graph_depth: 8,
             deactivated_collection_retention_days: Some(14),
+            max_spill_bytes: 0,
         }
     }
 

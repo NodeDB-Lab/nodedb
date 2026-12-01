@@ -24,7 +24,9 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 use crate::data::executor::handlers::join::SpillPartitionWriter;
+use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_file};
 use crate::data::executor::handlers::spill::error::SpillError;
+use crate::data::executor::handlers::spill::quota::SpillLease;
 use crate::data::executor::handlers::spill::run::block::FRAME_HEADER;
 use crate::data::executor::handlers::spill::run::index_page::{
     IndexEntry, PageBuilder, PageEntries,
@@ -63,6 +65,8 @@ struct JournalFile {
     pages: Vec<JournalPage>,
     /// Entries at or after this seq are not part of the journal.
     end_seq: u64,
+    /// File length in bytes (all blocks + index pages) charged to the spill lease.
+    byte_len: u64,
 }
 
 fn byte_len(path: &Path, len: u64) -> Result<usize, SpillError> {
@@ -162,6 +166,7 @@ struct JournalWriter {
     page_first_seq: u64,
     /// First seq and offset of the open block, and its entry count.
     block: Option<(u64, u64, usize)>,
+    charged: u64,
 }
 
 impl JournalWriter {
@@ -174,30 +179,63 @@ impl JournalWriter {
             page: PageBuilder::default(),
             page_first_seq: 0,
             block: None,
+            charged: 0,
         })
     }
 
-    fn push(&mut self, seq: u64, body: &[u8]) -> crate::Result<()> {
+    fn write_frame_charged(
+        out: &mut SpillPartitionWriter,
+        body: &[u8],
+        charged: &mut u64,
+        lease: &mut Option<&mut SpillLease>,
+    ) -> crate::Result<()> {
+        if let Some(lease_ref) = lease.as_deref_mut()
+            && body.len() <= u32::MAX as usize
+        {
+            let bytes = (FRAME_HEADER + body.len()) as u64;
+            lease_ref.try_charge(bytes)?;
+            *charged = charged.saturating_add(bytes);
+        }
+        out.append_row(body)
+    }
+
+    fn abort(mut self, lease: Option<&mut SpillLease>) {
+        let charged = self.charged;
+        self.charged = 0;
+        if let Some(lease) = lease {
+            lease.release(charged);
+        }
+        let path = self.path;
+        drop(self.out);
+        let _ = remove_spill_file(SpillKind::Txn, &path);
+    }
+
+    fn push(
+        &mut self,
+        seq: u64,
+        body: &[u8],
+        mut lease: Option<&mut SpillLease>,
+    ) -> crate::Result<()> {
         if self
             .block
             .is_some_and(|(_, _, count)| count == JOURNAL_BLOCK_ENTRIES)
         {
-            self.close_block()?;
+            self.close_block(lease.as_deref_mut())?;
         }
         let offset = self.out.offset();
         let (_, _, count) = self.block.get_or_insert((seq, offset, 0));
         *count += 1;
-        self.out.append_row(body)
+        Self::write_frame_charged(&mut self.out, body, &mut self.charged, &mut lease)
     }
 
     /// Index the open block. No open block indexes nothing.
-    fn close_block(&mut self) -> crate::Result<()> {
+    fn close_block(&mut self, lease: Option<&mut SpillLease>) -> crate::Result<()> {
         let Some((first_seq, offset, _)) = self.block.take() else {
             return Ok(());
         };
         let len = self.out.offset() - offset;
         if !self.page.fits(SEQ_KEY) {
-            self.flush_page()?;
+            self.flush_page(lease)?;
         }
         if self.page.is_empty() {
             self.page_first_seq = first_seq;
@@ -214,13 +252,13 @@ impl JournalWriter {
 
     /// Append the open index page and keep its summary. An empty page
     /// writes nothing.
-    fn flush_page(&mut self) -> crate::Result<()> {
+    fn flush_page(&mut self, mut lease: Option<&mut SpillLease>) -> crate::Result<()> {
         if self.page.is_empty() {
             return Ok(());
         }
         let (body, _) = self.page.take();
         let offset = self.out.offset();
-        self.out.append_row(&body)?;
+        Self::write_frame_charged(&mut self.out, &body, &mut self.charged, &mut lease)?;
         self.pages.push(JournalPage {
             first_seq: self.page_first_seq,
             offset,
@@ -229,15 +267,36 @@ impl JournalWriter {
         Ok(())
     }
 
-    fn finish(mut self, end_seq: u64) -> crate::Result<JournalFile> {
-        self.close_block()?;
-        self.flush_page()?;
-        let path = self.out.finish()?;
+    fn finish(
+        mut self,
+        end_seq: u64,
+        mut lease: Option<&mut SpillLease>,
+    ) -> crate::Result<JournalFile> {
+        if let Err(err) = self
+            .close_block(lease.as_deref_mut())
+            .and_then(|()| self.flush_page(lease.as_deref_mut()))
+        {
+            self.abort(lease);
+            return Err(err);
+        }
+        let byte_len = self.out.offset();
+        let charged = self.charged;
+        let path = match self.out.finish() {
+            Ok(path) => path,
+            Err(err) => {
+                if let Some(lease) = lease {
+                    lease.release(charged);
+                }
+                let _ = remove_spill_file(SpillKind::Txn, &self.path);
+                return Err(err);
+            }
+        };
         self.pages.shrink_to_fit();
         Ok(JournalFile {
             file: RunFile::new(path),
             pages: self.pages,
             end_seq,
+            byte_len,
         })
     }
 }
@@ -283,11 +342,12 @@ where
     }
 
     /// Write `entries` (ascending seq, every seq above the spilled ones) as
-    /// one file at `path`. No entry writes no file.
+    /// one file at `path`, charging written frames on `lease`. No entry writes no file.
     pub(in crate::data::executor) fn spill<'e>(
         &mut self,
         path: PathBuf,
         entries: impl IntoIterator<Item = (u64, &'e E)>,
+        mut lease: Option<&mut SpillLease>,
     ) -> crate::Result<()>
     where
         E: 'e,
@@ -302,12 +362,25 @@ where
             };
             body.clear();
             body.extend_from_slice(&seq.to_le_bytes());
-            body.extend(encode_value(&path, entry)?);
-            out.push(seq, &body)?;
+            match encode_value(&path, entry) {
+                Ok(encoded) => body.extend(encoded),
+                Err(err) => {
+                    if let Some(writer) = writer {
+                        writer.abort(lease);
+                    }
+                    return Err(err.into());
+                }
+            }
+            if let Err(err) = out.push(seq, &body, lease.as_deref_mut()) {
+                if let Some(writer) = writer {
+                    writer.abort(lease);
+                }
+                return Err(err);
+            }
             last_seq = seq;
         }
         if let Some(writer) = writer {
-            self.files.push(writer.finish(last_seq + 1)?);
+            self.files.push(writer.finish(last_seq + 1, lease)?);
         }
         Ok(())
     }
@@ -385,13 +458,20 @@ where
     }
 
     /// Drop every spilled entry at or after `bound`. A file left with no
-    /// entry is removed. A file cut inside keeps its bytes past `bound` on
-    /// disk: reads stop at its end seq.
-    pub(in crate::data::executor) fn truncate(&mut self, bound: u64) -> crate::Result<()> {
+    /// entry is removed and its bytes are released from `lease`.
+    pub(in crate::data::executor) fn truncate(
+        &mut self,
+        bound: u64,
+        mut lease: Option<&mut SpillLease>,
+    ) -> crate::Result<()> {
         while let Some(file) = self.files.last_mut() {
             if file.first_seq() >= bound {
                 if let Some(file) = self.files.pop() {
+                    let byte_len = file.byte_len;
                     file.file.remove()?;
+                    if let Some(lease_ref) = lease.as_deref_mut() {
+                        lease_ref.release(byte_len);
+                    }
                 }
                 continue;
             }
@@ -408,179 +488,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::data::executor::handlers::spill::run::index_page::PAGE_BYTES;
-
-    /// Index entry bytes beside the key.
-    const ENTRY_FIXED: usize = 20;
-
-    fn rev(journal: &SpilledJournal<u64>, bound: u64, reader: &BlockReader) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
-        journal
-            .for_each_rev(bound, reader, |seq, entry| {
-                out.push((seq, entry));
-                Ok(())
-            })
-            .unwrap();
-        out
-    }
-
-    fn fwd(journal: &SpilledJournal<u64>, bound: u64, reader: &BlockReader) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
-        journal
-            .for_each_from(bound, reader, |seq, entry| {
-                out.push((seq, entry));
-                Ok(())
-            })
-            .unwrap();
-        out
-    }
-
-    fn check(
-        journal: &SpilledJournal<u64>,
-        model: &[(u64, u64)],
-        bound: u64,
-        reader: &BlockReader,
-    ) {
-        let want: Vec<(u64, u64)> = model.iter().copied().filter(|(s, _)| *s >= bound).collect();
-        assert_eq!(fwd(journal, bound, reader), want, "forward from {bound}");
-        let want_rev: Vec<(u64, u64)> = want.into_iter().rev().collect();
-        assert_eq!(
-            rev(journal, bound, reader),
-            want_rev,
-            "reverse from {bound}"
-        );
-    }
-
-    fn spill(journal: &mut SpilledJournal<u64>, path: PathBuf, entries: &[(u64, u64)]) {
-        journal
-            .spill(path, entries.iter().map(|(s, e)| (*s, e)))
-            .unwrap();
-    }
-
-    #[test]
-    fn reverse_and_forward_reads_honour_the_bound_and_truncate() {
-        let dir = tempfile::tempdir().unwrap();
-        let reader = BlockReader::default();
-        let mut journal: SpilledJournal<String> = SpilledJournal::default();
-        let first: Vec<(u64, String)> = (0..600u64).map(|s| (s * 2, format!("e{s}"))).collect();
-        journal
-            .spill(dir.path().join("j0"), first.iter().map(|(s, e)| (*s, e)))
-            .unwrap();
-        let second: Vec<(u64, String)> = (600..700u64).map(|s| (s * 2, format!("e{s}"))).collect();
-        journal
-            .spill(dir.path().join("j1"), second.iter().map(|(s, e)| (*s, e)))
-            .unwrap();
-
-        let mut rev = Vec::new();
-        journal
-            .for_each_rev(1_000, &reader, |seq, _| {
-                rev.push(seq);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(rev.first(), Some(&1_398));
-        assert_eq!(rev.last(), Some(&1_000));
-        assert!(rev.windows(2).all(|w| w[0] > w[1]));
-        assert_eq!(rev.len(), 200);
-
-        let mut fwd = Vec::new();
-        journal
-            .for_each_from(999, &reader, |seq, _| {
-                fwd.push(seq);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(fwd.first(), Some(&1_000));
-        assert_eq!(fwd.len(), 200);
-
-        journal.truncate(1_001).unwrap();
-        assert!(!dir.path().join("j1").exists());
-        let mut left = Vec::new();
-        journal
-            .for_each_rev(0, &reader, |seq, _| {
-                left.push(seq);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(left.first(), Some(&1_000));
-        assert_eq!(left.len(), 501);
-    }
-
-    #[test]
-    fn forward_and_reverse_replay_match_a_model_across_many_pages() {
-        let dir = tempfile::tempdir().unwrap();
-        let reader = BlockReader::default();
-        let mut journal: SpilledJournal<u64> = SpilledJournal::default();
-        let first: Vec<(u64, u64)> = (0..400_000u64).map(|s| (s * 2, s ^ 0x5555)).collect();
-        let second: Vec<(u64, u64)> = (400_000..420_000u64).map(|s| (s * 2, s ^ 0x5555)).collect();
-        spill(&mut journal, dir.path().join("j0"), &first);
-        spill(&mut journal, dir.path().join("j1"), &second);
-        let pages = &journal.files[0].pages;
-        assert!(pages.len() >= 3, "pages {}", pages.len());
-        let page_seq = pages[1].first_seq;
-        let block_seq = pages[2].first_seq + 2 * 256 * 7;
-        let mut model: Vec<(u64, u64)> = first.iter().chain(&second).copied().collect();
-
-        for bound in [
-            page_seq - 1,
-            page_seq,
-            page_seq + 1,
-            block_seq - 1,
-            block_seq,
-            799_999,
-            800_000,
-            839_998,
-            839_999,
-        ] {
-            check(&journal, &model, bound, &reader);
-        }
-
-        // Cut inside a page, then append a file as a rollback and a later
-        // spill do.
-        let cut = block_seq + 10;
-        journal.truncate(cut).unwrap();
-        assert!(!dir.path().join("j1").exists());
-        model.retain(|(s, _)| *s < cut);
-        let more: Vec<(u64, u64)> = (cut..cut + 1_000).map(|s| (s, s + 1)).collect();
-        spill(&mut journal, dir.path().join("j2"), &more);
-        model.extend_from_slice(&more);
-        for bound in [0, page_seq, block_seq, cut - 1, cut, cut + 500, cut + 1_000] {
-            check(&journal, &model, bound, &reader);
-        }
-        journal.truncate(0).unwrap();
-        assert!(journal.files.is_empty());
-        assert_eq!(journal.heap_bytes(), 0);
-    }
-
-    #[test]
-    fn resident_bytes_stay_within_one_summary_per_index_page() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal: SpilledJournal<u64> = SpilledJournal::default();
-        assert_eq!(journal.heap_bytes(), 0);
-        let entries: Vec<(u64, u64)> = (0..300_000u64).map(|s| (s, s)).collect();
-        spill(&mut journal, dir.path().join("j0"), &entries);
-
-        let blocks = entries.len().div_ceil(JOURNAL_BLOCK_ENTRIES);
-        let entries_per_page = (PAGE_BYTES - 1) / (ENTRY_FIXED + SEQ_KEY);
-        let pages_bound = blocks.div_ceil(entries_per_page);
-        let file = &journal.files[0];
-        assert!(
-            file.pages.len() <= pages_bound,
-            "pages {} > {pages_bound}",
-            file.pages.len()
-        );
-        let bound = std::mem::size_of::<JournalFile>()
-            + file.file.path().as_os_str().len()
-            + pages_bound * std::mem::size_of::<JournalPage>();
-        assert!(journal.heap_bytes() > 0);
-        assert!(
-            journal.heap_bytes() <= bound,
-            "{} > {bound}",
-            journal.heap_bytes()
-        );
-        // One resident summary per block costs far more.
-        assert!(journal.heap_bytes() < blocks * std::mem::size_of::<JournalBlock>() / 10);
-    }
-}
+#[path = "journal_tests.rs"]
+mod tests;

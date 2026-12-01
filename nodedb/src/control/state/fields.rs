@@ -336,10 +336,10 @@ pub struct SharedState {
     pub retention_settings: Arc<std::sync::RwLock<crate::config::server::RetentionSettings>>,
     /// Memory governor for per-engine budget enforcement.
     pub governor: Arc<nodedb_mem::MemoryGovernor>,
-    /// Per-database maintenance CPU budget tracker. Shared with every Data
-    /// Plane `CoreLoop` so all cores draw from the same per-database window.
-    /// Populated from `ALTER DATABASE … SET QUOTA (maintenance_cpu_pct = N)`.
+    /// Per-database maintenance CPU budget tracker shared with Data Plane cores.
     pub maintenance_budget: Arc<crate::control::maintenance::MaintenanceBudgetTracker>,
+    /// Per-tenant execution spill quota tracker shared with Data Plane cores.
+    pub spill_quota: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
     /// Durable producer registry for Lite client fencing. `None` with no system catalog.
     pub producer_registry:
         Option<Arc<crate::control::sync_producer::registry::SyncProducerRegistry>>,

@@ -83,6 +83,8 @@ pub struct CoreLoopSpawn {
     pub event_producer: EventProducer,
     /// Optional system metrics handle wired via `core.set_metrics`.
     pub core_metrics: Option<Arc<SystemMetrics>>,
+    /// Optional shared tenant spill quota tracker wired via `core.set_spill_quota`.
+    pub spill_quota: Option<Arc<nodedb::data::executor::handlers::spill::SpillQuotaTracker>>,
     /// Memory governor, supplied to `CoreLoop::open_with_array_catalog` at
     /// construction. Production (`data::runtime`) always wires a real one.
     pub governor: Arc<MemoryGovernor>,
@@ -149,6 +151,7 @@ pub fn spawn_core_loop(spawn: CoreLoopSpawn) -> tokio::task::JoinHandle<()> {
         core_array_catalog,
         event_producer,
         core_metrics,
+        spill_quota,
         governor,
         replay,
         graph_tuning,
@@ -187,6 +190,9 @@ pub fn spawn_core_loop(spawn: CoreLoopSpawn) -> tokio::task::JoinHandle<()> {
                 core.set_timeseries_tuning(timeseries_tuning);
                 if let Some(m) = core_metrics {
                     core.set_metrics(m);
+                }
+                if let Some(sq) = spill_quota {
+                    core.set_spill_quota(sq);
                 }
                 // Before replay, never after: replay is what consults
                 // `doc_configs`, and production seeds it in the same order

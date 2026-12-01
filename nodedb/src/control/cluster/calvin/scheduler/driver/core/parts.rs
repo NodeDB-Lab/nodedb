@@ -34,12 +34,46 @@ use super::parts_spill::{
 };
 use super::scheduler::Scheduler;
 use crate::control::cluster::calvin::scheduler::lock_manager::TxnId;
-use crate::types::DatabaseId;
+use crate::data::executor::handlers::spill::SpillQuotaTracker;
+use crate::types::{DatabaseId, TenantId};
+
+#[derive(Debug, Clone)]
+pub(super) enum AssemblySpillError {
+    QuotaExceeded {
+        tenant_id: u64,
+        used: u64,
+        requested: u64,
+        limit: u64,
+    },
+    Other(String),
+}
+
+impl AssemblySpillError {
+    pub(super) fn to_parts_error(&self) -> PartsError {
+        match self {
+            Self::QuotaExceeded {
+                tenant_id,
+                used,
+                requested,
+                limit,
+            } => PartsError::SpillQuotaExceeded {
+                tenant_id: *tenant_id,
+                used: *used,
+                requested: *requested,
+                limit: *limit,
+            },
+            Self::Other(detail) => PartsError::SpillFailed {
+                detail: detail.clone(),
+            },
+        }
+    }
+}
 
 /// The parts one multi-part txn owes this vShard, and the ones that arrived.
 #[derive(Debug)]
 pub(super) struct Assembly {
     pub(super) database_id: DatabaseId,
+    pub(super) tenant_id: TenantId,
     /// How many parts target this vShard.
     pub(super) expected: u32,
     /// Every part that arrived, by its index in the txn.
@@ -49,7 +83,7 @@ pub(super) struct Assembly {
     /// The sequencer abandoned the txn: it stages nothing.
     pub(super) abandoned: bool,
     /// Deferred spill error captured while receiving a part.
-    pub(super) spill_error: Option<String>,
+    pub(super) spill_error: Option<AssemblySpillError>,
 }
 
 impl Assembly {
@@ -88,6 +122,14 @@ impl PartsState {
             spill: PartSpillStore::new(data_dir, vshard_id, spill_threshold_bytes),
             lane: Default::default(),
         }
+    }
+
+    pub(in crate::control::cluster::calvin::scheduler::driver::core) fn with_spill_quota(
+        mut self,
+        spill_quota: Arc<SpillQuotaTracker>,
+    ) -> Self {
+        self.spill = self.spill.with_spill_quota(spill_quota);
+        self
     }
 
     /// Whether `txn_id` holds its locks and waits for parts.
@@ -152,10 +194,8 @@ impl PartsState {
         next_after: &mut Option<u32>,
     ) -> Result<Option<PartBatch>, PartsError> {
         let assembly = self.assemblies.get(&txn_id).ok_or(PartsError::NoAssembly)?;
-        if let Some(detail) = &assembly.spill_error {
-            return Err(PartsError::SpillFailed {
-                detail: detail.clone(),
-            });
+        if let Some(err) = &assembly.spill_error {
+            return Err(err.to_parts_error());
         }
         let mut reader = PartReader::new(
             &assembly.received,
@@ -187,6 +227,7 @@ impl Scheduler {
             .entry(txn_id)
             .or_insert_with(|| Assembly {
                 database_id: txn.tx_class.database_id,
+                tenant_id: txn.tx_class.tenant_id,
                 expected: manifest.parts_for(vshard_id),
                 received: BTreeMap::new(),
                 received_bytes: 0,
@@ -211,7 +252,7 @@ impl Scheduler {
             txn,
             &assembly.received,
             self.parts.spill.spill_path(txn_id),
-            assembly.spill_error.as_deref(),
+            assembly.spill_error.as_ref(),
             assembly.database_id,
             self.vshard_id,
         )
@@ -249,14 +290,7 @@ impl Scheduler {
         match self.validate_multi_part(&txn, txn_id) {
             Ok(_) => Some(txn),
             Err(detail) => {
-                self.parts.remove_assembly(txn_id);
-                let error = crate::Error::Internal {
-                    detail: format!(
-                        "calvin multi-part txn {}/{} for vshard {}: {detail}",
-                        txn_id.epoch, txn_id.position, self.vshard_id
-                    ),
-                };
-                self.reject_plan(txn, txn_id, lock_owner, &error);
+                self.reject_parts_error(txn, txn_id, lock_owner, &detail);
                 None
             }
         }
@@ -282,6 +316,7 @@ impl Scheduler {
         }
         if let Err(err) = self.parts.spill.store_part(
             txn_id,
+            assembly.tenant_id,
             &mut assembly.received_bytes,
             &mut assembly.received,
             PartEntry {
@@ -291,9 +326,24 @@ impl Scheduler {
                 chunk,
             },
         ) {
-            assembly.spill_error.get_or_insert_with(|| err.to_string());
+            let captured = match &err {
+                PartsError::SpillQuotaExceeded {
+                    tenant_id,
+                    used,
+                    requested,
+                    limit,
+                } => AssemblySpillError::QuotaExceeded {
+                    tenant_id: *tenant_id,
+                    used: *used,
+                    requested: *requested,
+                    limit: *limit,
+                },
+                other => AssemblySpillError::Other(other.to_string()),
+            };
+            assembly.spill_error.get_or_insert(captured);
+            self.parts.spill.remove(txn_id);
             // Insert a marker entry so missing count still closes cleanly instead
-            // of stalling awaiting locks when spill I/O fails.
+            // of stalling awaiting locks when spill fails.
             assembly.received.insert(
                 index,
                 ReceivedPart {

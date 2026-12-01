@@ -15,6 +15,7 @@ use crate::data::executor::handlers::join_source_map::JoinSource;
 use crate::data::executor::handlers::merge_orchestrated::plan::{
     MergeRowCtx, classify_merge_insert_row,
 };
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::update_from_join_collect::UpdateFromJoinRowCtx;
 
 use super::grace_target::{TargetPartition, for_each_in_target_partition, repartition_pair};
@@ -41,6 +42,7 @@ pub(super) fn run_grace_update_from_join(
     src_parts: Vec<PartitionStream>,
     tgt_parts: Vec<TargetPartition>,
     p: GraceUpdateJoinParams<'_>,
+    lease: &mut SpillLease,
 ) -> crate::Result<()> {
     let mut queue: VecDeque<(usize, u64, PartitionStream, TargetPartition)> = VecDeque::new();
     for (sp, tp) in src_parts.into_iter().zip(tgt_parts) {
@@ -67,6 +69,7 @@ pub(super) fn run_grace_update_from_join(
                 &sink.identity_column,
                 false,
                 p.tgt_spill_dir,
+                lease,
             )?;
             for (ss, st) in children {
                 if !ss.is_empty() {
@@ -146,6 +149,7 @@ pub(super) fn run_grace_merge(
     null_source: PartitionStream,
     nmbs_targets: TargetPartition,
     p: GraceMergeParams<'_>,
+    lease: &mut SpillLease,
 ) -> crate::Result<()> {
     let mut queue: VecDeque<(usize, u64, PartitionStream, TargetPartition)> = VecDeque::new();
     for (sp, tp) in src_parts.into_iter().zip(tgt_parts) {
@@ -172,6 +176,7 @@ pub(super) fn run_grace_merge(
                 &sink.identity_column,
                 true,
                 p.tgt_spill_dir,
+                lease,
             )?;
             for (ss, st) in children {
                 if !ss.is_empty() {

@@ -6,6 +6,7 @@
 
 use super::grace_repartition::{FrameStreamReader, PartitionSource};
 use super::spill::SpillPartitionWriter;
+use crate::data::executor::handlers::spill::SpillLease;
 
 /// One join side's streaming partition state: P in-memory buffers, their running
 /// byte totals, and a lazily-created spill writer per partition.
@@ -81,29 +82,34 @@ pub(super) fn push_row(
     budget: usize,
     spill_dir: &std::path::Path,
     side_tag: &str,
+    lease: &mut SpillLease,
 ) -> crate::Result<()> {
     // Already spilling → append straight to disk, no RAM growth.
     if let Some(w) = side.spillers[p].as_mut() {
-        w.append_row(value)?;
-        return Ok(());
+        return w.append_row_charged(value, Some(lease));
     }
 
-    // In-memory path.
-    side.buffers[p].push((String::new(), value.to_vec()));
-    side.bytes[p] += value.len();
-
+    let next_bytes = side.bytes[p].saturating_add(value.len());
     // Budget == 0 means "never spill" (pure in-memory).
-    if budget == 0 || side.bytes[p] <= budget {
+    if budget == 0 || next_bytes <= budget {
+        side.buffers[p].push((String::new(), value.to_vec()));
+        side.bytes[p] = next_bytes;
         return Ok(());
     }
 
-    // Over budget: spill this partition. Drain everything buffered into the
-    // writer, then free the RAM.
+    // Over budget: charge buffered + incoming frame bytes, then spill this partition.
+    let drain_bytes: u64 = side.buffers[p]
+        .iter()
+        .map(|(_, r)| 4u64 + r.len() as u64)
+        .sum();
+    lease.try_charge(drain_bytes.saturating_add(4u64 + value.len() as u64))?;
+
     let path = spill_dir.join(format!("p{p}.{side_tag}.spill"));
     let mut w = SpillPartitionWriter::create(&path)?;
     for (_, row) in side.buffers[p].drain(..) {
         w.append_row(&row)?;
     }
+    w.append_row(value)?;
     side.bytes[p] = 0;
     side.spillers[p] = Some(w);
     Ok(())

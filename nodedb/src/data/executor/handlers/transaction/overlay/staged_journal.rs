@@ -163,8 +163,11 @@ impl OverlayJournal {
         self.tail_bytes = kept.iter().map(|(_, e)| e.weight()).sum();
         self.tail = kept;
         let path = space.next_path("journal")?;
-        self.spilled
-            .spill(path, moved.iter().map(|(seq, entry)| (*seq, entry)))
+        self.spilled.spill(
+            path,
+            moved.iter().map(|(seq, entry)| (*seq, entry)),
+            space.lease_mut(),
+        )
     }
 }
 
@@ -241,7 +244,9 @@ impl TxnOverlay {
                 }
                 Ok(())
             })?;
-        self.journal.spilled.truncate(bound)?;
+        self.journal
+            .spilled
+            .truncate(bound, self.space.lease_mut())?;
         self.journal.next_seq = marker;
         self.collections.retain(|_, overlay| !overlay.is_empty());
         Ok(())

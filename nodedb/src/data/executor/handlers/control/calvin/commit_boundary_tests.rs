@@ -397,6 +397,7 @@ fn stage_and_judge(
             tenant_id: tenant,
             epoch_system_ms: EPOCH_MS,
             reply,
+            spill_lease: None,
         },
     );
     Some(verdict)

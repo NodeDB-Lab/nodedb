@@ -93,6 +93,7 @@ impl CoreLoop {
                     plans_path: txn_spill_dir(&self.data_dir, self.core_id, synthetic_txn_id)
                         .join("plans.bin"),
                     spilled_any: false,
+                    plans_lease: self.spill_quota.lease(*tenant_id, true),
                 });
         if session.tenant_id != *tenant_id || session.epoch_system_ms != epoch_system_ms {
             drop(session);
@@ -111,6 +112,7 @@ impl CoreLoop {
         }
 
         let prev_epoch_ms = self.epoch_system_ms;
+        let prev_tenant = self.active_tenant.replace(*tenant_id);
         self.epoch_system_ms = Some(epoch_system_ms);
         self.apply_scope.calvin_txn_ordinal =
             Some(nodedb_types::calvin_txn_ordinal(epoch_system_ms, position));
@@ -126,6 +128,7 @@ impl CoreLoop {
         }));
         self.apply_scope.calvin_txn_ordinal = None;
         self.epoch_system_ms = prev_epoch_ms;
+        self.active_tenant = prev_tenant;
 
         match step {
             Ok(Ok(())) => {
@@ -182,6 +185,10 @@ impl CoreLoop {
             detail: format!("calvin stage part: encode spilled plan batch: {e}"),
         })?;
         if session.plans_writer.is_none() {
+            session
+                .plans_lease
+                .try_charge((4usize + encoded.len()) as u64)
+                .map_err(crate::Error::from)?;
             if let Some(parent) = session.plans_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| ErrorCode::Internal {
                     detail: format!(
@@ -190,11 +197,12 @@ impl CoreLoop {
                     ),
                 })?;
             }
-            let writer = SpillPartitionWriter::create(&session.plans_path)?;
-            session.plans_writer = Some(writer);
-        }
-        if let Some(writer) = session.plans_writer.as_mut() {
+            let mut writer = SpillPartitionWriter::create(&session.plans_path)?;
             writer.append_row(&encoded)?;
+            session.plans_writer = Some(writer);
+            session.spilled_any = true;
+        } else if let Some(writer) = session.plans_writer.as_mut() {
+            writer.append_row_charged(&encoded, Some(&mut session.plans_lease))?;
             session.spilled_any = true;
         }
         Ok(())
@@ -255,7 +263,7 @@ impl CoreLoop {
             );
         }
 
-        let (staging, staged_plans) = match self.calvin.stage_sessions.remove(&key) {
+        let (staging, staged_plans, spill_lease) = match self.calvin.stage_sessions.remove(&key) {
             Some(mut session) => {
                 if session.tenant_id != *tenant_id || session.epoch_system_ms != epoch_system_ms {
                     drop(session);
@@ -277,6 +285,7 @@ impl CoreLoop {
                 {
                     return self.calvin_stage_failure(task, epoch, position, vshard_id, error);
                 }
+                let spill_lease = session.spilled_any.then_some(session.plans_lease);
                 let staged_plans = if session.spilled_any {
                     StagedPlans::Spilled {
                         path: session.plans_path,
@@ -284,9 +293,13 @@ impl CoreLoop {
                 } else {
                     StagedPlans::Inline(Vec::new())
                 };
-                (session.staging, staged_plans)
+                (session.staging, staged_plans, spill_lease)
             }
-            None => (CalvinStaging::default(), StagedPlans::Inline(Vec::new())),
+            None => (
+                CalvinStaging::default(),
+                StagedPlans::Inline(Vec::new()),
+                None,
+            ),
         };
 
         let prev_epoch_ms = self.epoch_system_ms;
@@ -352,6 +365,7 @@ impl CoreLoop {
                 tenant_id: *tenant_id,
                 epoch_system_ms,
                 reply,
+                spill_lease,
             },
         );
 

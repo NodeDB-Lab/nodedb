@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use crate::data::executor::handlers::control::calvin_reply::CalvinReply;
 use crate::data::executor::handlers::join::FrameStreamReader;
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::types::TenantId;
 use nodedb_physical::physical_plan::{PhysicalPlan, wire as plan_wire};
 
@@ -74,4 +75,8 @@ pub(in crate::data::executor) struct PendingCommit {
     /// `RETURNING` plan's rows, else the last plan's affected count. The
     /// flush answers with it.
     pub reply: CalvinReply,
+    /// Quota lease tracking any spilled `plans.bin` file until install or drop.
+    /// RAII spill quota lease held until this pending commit drops.
+    #[allow(dead_code)]
+    pub spill_lease: Option<SpillLease>,
 }

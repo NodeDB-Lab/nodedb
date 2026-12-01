@@ -11,6 +11,7 @@ use nodedb_types::columnar::StrictSchema;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::join::{FrameStreamReader, SpillPartitionWriter};
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::types::TxnId;
 
 use super::store::{MAX_DEPTH, PARTITIONS, PartitionStream, SUB_PARTITIONS, encode_source_frame};
@@ -58,11 +59,14 @@ impl TargetSlot {
         budget: usize,
         spill_dir: &Path,
         file_name: &str,
+        lease: &mut SpillLease,
     ) -> crate::Result<()> {
         match self {
             Self::InMemory { frames, bytes } => {
                 let next = bytes.saturating_add(frame.len());
                 if budget != 0 && next > budget {
+                    let drain_bytes: u64 = frames.iter().map(|f| 4u64 + f.len() as u64).sum();
+                    lease.try_charge(drain_bytes.saturating_add(4u64 + frame.len() as u64))?;
                     std::fs::create_dir_all(spill_dir).map_err(|e| crate::Error::Storage {
                         engine: "staged_source".into(),
                         detail: format!("create target spill dir {}: {e}", spill_dir.display()),
@@ -81,7 +85,7 @@ impl TargetSlot {
                 frames.push(frame);
                 Ok(())
             }
-            Self::Spilled { writer, .. } => writer.append_row(&frame),
+            Self::Spilled { writer, .. } => writer.append_row_charged(&frame, Some(lease)),
         }
     }
 
@@ -140,6 +144,7 @@ pub(super) fn repartition_pair(
     identity_column: &str,
     inject_identity: bool,
     tgt_spill_dir: &Path,
+    lease: &mut SpillLease,
 ) -> crate::Result<(u64, Vec<(PartitionStream, TargetPartition)>)> {
     if depth >= MAX_DEPTH {
         return Err(crate::Error::MemoryExhausted {
@@ -151,7 +156,7 @@ pub(super) fn repartition_pair(
     *repart_seq = repart_seq.saturating_add(1);
     let sub_dir = tgt_spill_dir.join(format!("repart-{depth}-{}", *repart_seq));
     let next_seed = seed.wrapping_add(1);
-    let sub_src = repartition_source(src, source_join_col, next_seed, &sub_dir)?;
+    let sub_src = repartition_source(src, source_join_col, next_seed, &sub_dir, lease)?;
     let sub_tgt = repartition_target(
         tgt,
         strict_schema,
@@ -161,6 +166,7 @@ pub(super) fn repartition_pair(
         inject_identity,
         next_seed,
         &sub_dir,
+        lease,
     )?;
     Ok((next_seed, sub_src.into_iter().zip(sub_tgt).collect()))
 }
@@ -170,6 +176,7 @@ fn repartition_source(
     join_col: &str,
     seed: u64,
     sub_dir: &Path,
+    lease: &mut SpillLease,
 ) -> crate::Result<Vec<PartitionStream>> {
     std::fs::create_dir_all(sub_dir).map_err(|e| crate::Error::Storage {
         engine: "staged_source".into(),
@@ -188,7 +195,7 @@ fn repartition_source(
             writers[sp] = Some(SpillPartitionWriter::create(&path)?);
         }
         if let Some(w) = &mut writers[sp] {
-            w.append_row(&encode_source_frame(idx, &row))?;
+            w.append_row_charged(&encode_source_frame(idx, &row), Some(lease))?;
         }
     }
 
@@ -212,6 +219,7 @@ fn repartition_target(
     inject_identity: bool,
     seed: u64,
     sub_dir: &Path,
+    lease: &mut SpillLease,
 ) -> crate::Result<Vec<TargetPartition>> {
     if tgt.is_empty() {
         return Ok((0..SUB_PARTITIONS)
@@ -244,7 +252,10 @@ fn repartition_target(
             writers[sp] = Some(SpillPartitionWriter::create(&path)?);
         }
         if let Some(w) = &mut writers[sp] {
-            w.append_row(&encode_target_frame(key.surrogate().as_u32(), seq, &body))?;
+            w.append_row_charged(
+                &encode_target_frame(key.surrogate().as_u32(), seq, &body),
+                Some(lease),
+            )?;
         }
         Ok(())
     })?;
@@ -286,6 +297,7 @@ pub(super) struct PartitionedTargets {
 pub(super) fn partition_target_rows(
     core: &CoreLoop,
     p: GraceTargetParams<'_>,
+    lease: &mut SpillLease,
 ) -> crate::Result<PartitionedTargets> {
     let mut slots: Vec<TargetSlot> = Vec::with_capacity(PARTITIONS);
     slots.resize_with(PARTITIONS, TargetSlot::default);
@@ -320,6 +332,7 @@ pub(super) fn partition_target_rows(
                             p.per_partition_budget,
                             p.tgt_spill_dir,
                             "tgt-nmbs.spill",
+                            lease,
                         )?;
                     }
                 }
@@ -333,6 +346,7 @@ pub(super) fn partition_target_rows(
                             p.per_partition_budget,
                             p.tgt_spill_dir,
                             &name,
+                            lease,
                         )?;
                     } else if p.is_merge_with_not_matched_by_source {
                         nmbs_slot.push_frame(
@@ -340,6 +354,7 @@ pub(super) fn partition_target_rows(
                             p.per_partition_budget,
                             p.tgt_spill_dir,
                             "tgt-nmbs.spill",
+                            lease,
                         )?;
                     }
                 }

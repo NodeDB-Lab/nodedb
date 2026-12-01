@@ -33,7 +33,7 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::join::FrameStreamReader;
 use crate::data::executor::handlers::transaction::overlay_gauge::txn_spill_dir;
 use crate::data::executor::task::ExecutionTask;
-use crate::types::TxnId;
+use crate::types::{TenantId, TxnId};
 use nodedb_physical::physical_plan::ResolvedTxnPart;
 
 impl CoreLoop {
@@ -52,7 +52,8 @@ impl CoreLoop {
         }
         let path = txn_spill_dir(&self.data_dir, self.core_id, txn_id).join(RESOLVE_FILE);
         let max_part_bytes = usize::try_from(request.max_part_bytes).unwrap_or(usize::MAX);
-        let mut sink = RedoSink::spill(&path, max_part_bytes);
+        let lease = self.spill_quota.lease(TenantId::new(tid), true);
+        let mut sink = RedoSink::spill(&path, max_part_bytes, Some(lease));
         let finished = self
             .resolve_spilled_txn_into(task, tid, txn_id, plans_path, &mut sink)
             .and_then(|()| sink.finish());

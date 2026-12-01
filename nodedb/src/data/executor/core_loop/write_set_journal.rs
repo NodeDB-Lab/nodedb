@@ -148,11 +148,16 @@ impl CoreLoop {
         if self.write_set_journal.held_events.is_none() {
             let number = self.write_set_journal.held_dirs;
             self.write_set_journal.held_dirs += 1;
-            self.write_set_journal.held_events = Some(HeldEvents::new(HeldSpillAt {
-                core_id: self.core_id,
-                number,
-                threshold: self.query_tuning.max_txn_overlay_bytes,
-            }));
+            let tenant = self.active_tenant.unwrap_or(crate::types::TenantId::new(0));
+            let lease = self.spill_quota.lease(tenant, false);
+            self.write_set_journal.held_events = Some(HeldEvents::new(
+                HeldSpillAt {
+                    core_id: self.core_id,
+                    number,
+                    threshold: self.query_tuning.max_txn_overlay_bytes,
+                },
+                Some(lease),
+            ));
         }
     }
 

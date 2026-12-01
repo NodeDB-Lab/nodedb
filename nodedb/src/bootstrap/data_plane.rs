@@ -376,6 +376,7 @@ pub struct CoreSharedResources {
     pub quarantine_registry: Arc<QuarantineRegistry>,
     pub system_metrics: Arc<SystemMetrics>,
     pub maintenance_budget: Arc<crate::control::maintenance::MaintenanceBudgetTracker>,
+    pub spill_quota: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
     pub doc_config_seed: Arc<Vec<crate::data::executor::core_loop::DocConfigSeedEntry>>,
     pub vector_index_param_seed: Arc<Vec<nodedb_types::StoredVectorIndexParams>>,
     pub columnar_schema_seed: Arc<
@@ -424,6 +425,7 @@ pub fn spawn_data_plane_cores(
         quarantine_registry,
         system_metrics,
         maintenance_budget,
+        spill_quota,
         doc_config_seed,
         vector_index_param_seed,
         columnar_schema_seed,
@@ -474,6 +476,7 @@ pub fn spawn_data_plane_cores(
             array_catalog: Arc::clone(&array_catalog),
             quarantine_registry: Arc::clone(&quarantine_registry),
             maintenance_budget: Arc::clone(&maintenance_budget),
+            spill_quota: Arc::clone(&spill_quota),
             doc_config_seed: Arc::clone(&doc_config_seed),
             vector_index_param_seed: Arc::clone(&vector_index_param_seed),
             columnar_schema_seed: Arc::clone(&columnar_schema_seed),

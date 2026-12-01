@@ -11,7 +11,7 @@ use nodedb_types::{DatabaseId, KeyRepr, QualifiedCollection, Surrogate, TenantId
 use super::shared::CalvinExecCtx;
 use super::shared::test_support::{bulk_delete_plan, doc_value, make_task, seed_row};
 use super::snapshot_vote::CalvinSnapshot;
-use crate::bridge::envelope::{StageVote, Status};
+use crate::bridge::envelope::{ErrorCode, StageVote, Status};
 use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::core_loop::tests::{make_core_with_dir, task_with_vshard};
 use crate::data::executor::handlers::control::calvin_txn_id::calvin_synthetic_txn_id;
@@ -345,4 +345,87 @@ fn streamed_stage_vote_matches_static_on_serialization_conflict() {
         stream_resp.payload.as_bytes(),
         static_resp.payload.as_bytes()
     );
+}
+
+#[test]
+fn streamed_stage_spill_enforces_quota_and_releases_on_error_and_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let task = make_task();
+    let tenant = TenantId::new(77);
+    let epoch = 15;
+    let position = 1;
+    let epoch_system_ms = 300;
+    let vshard = task.request.vshard_id.as_u32();
+    let synth = calvin_synthetic_txn_id(epoch, position, vshard).unwrap();
+    let spill_dir = txn_spill_dir(&core.data_dir, core.core_id, synth);
+
+    let big_val = vec![b'z'; 512];
+    core.spill_quota.set_tenant_limit(tenant, 900);
+
+    let p1 = core.execute_calvin_stage_part(
+        &task,
+        CalvinExecCtx {
+            epoch,
+            position,
+            epoch_system_ms,
+        },
+        &tenant,
+        &[kv_put(b"k1", &big_val, 1)],
+        &[],
+    );
+    assert_eq!(p1.status, Status::Ok, "{:?}", p1.error_code);
+    let after_p1 = core.spill_quota.active_bytes(tenant);
+    assert!(after_p1 > 512 && after_p1 <= 900);
+
+    let p2 = core.execute_calvin_stage_part(
+        &task,
+        CalvinExecCtx {
+            epoch,
+            position,
+            epoch_system_ms,
+        },
+        &tenant,
+        &[kv_put(b"k2", &big_val, 2)],
+        &[],
+    );
+    assert_eq!(p2.status, Status::Error);
+    assert!(matches!(
+        p2.error_code.as_deref(),
+        Some(ErrorCode::ExecutionLimitExceeded { .. })
+    ));
+    assert_eq!(p2.stage_vote, Some(StageVote::ParticipantError));
+    assert!(!spill_dir.exists());
+    assert_eq!(core.spill_quota.active_bytes(tenant), 0);
+
+    // Verify full lifecycle release through CalvinStageFinish -> CalvinDrop.
+    core.spill_quota.set_tenant_limit(tenant, 4096);
+    let ok_p1 = core.execute_calvin_stage_part(
+        &task,
+        CalvinExecCtx {
+            epoch: epoch + 1,
+            position,
+            epoch_system_ms,
+        },
+        &tenant,
+        &[kv_put(b"k1", &big_val, 3)],
+        &[],
+    );
+    assert_eq!(ok_p1.status, Status::Ok);
+    let fin = core.execute_calvin_stage_finish(
+        &task,
+        CalvinExecCtx {
+            epoch: epoch + 1,
+            position,
+            epoch_system_ms,
+        },
+        &tenant,
+        CalvinSnapshot::NONE,
+    );
+    assert_eq!(fin.status, Status::Ok);
+    assert!(core.spill_quota.active_bytes(tenant) > 0);
+
+    let drop_resp = core.execute_calvin_drop(&task, epoch + 1, position);
+    assert_eq!(drop_resp.status, Status::Ok);
+    assert_eq!(core.spill_quota.active_bytes(tenant), 0);
 }

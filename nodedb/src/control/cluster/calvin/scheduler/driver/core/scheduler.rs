@@ -315,7 +315,8 @@ impl Scheduler {
             Some(shared.data_dir.as_path()),
             vshard_id,
             config.parts_spill_threshold_bytes,
-        );
+        )
+        .with_spill_quota(Arc::clone(&shared.spill_quota));
         let scheduler = Self {
             vshard_id,
             receiver,

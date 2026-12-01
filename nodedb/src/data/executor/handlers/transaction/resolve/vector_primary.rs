@@ -354,7 +354,7 @@ mod tests {
         }
 
         let spill_dir = tempfile::tempdir().expect("tempdir");
-        let mut sink = RedoSink::spill(&spill_dir.path().join("resolve"), 256);
+        let mut sink = RedoSink::spill(&spill_dir.path().join("resolve"), 256, None);
         let budget = sink.sub_record_budget();
         src.serialize_vector_primary_collection(&overlay, &vp_key(), &writes, &mut sink, budget)
             .expect("serialize bounded");
@@ -448,7 +448,7 @@ mod tests {
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
         };
         let spill_dir = tempfile::tempdir().expect("tempdir");
-        let mut sink = RedoSink::spill(&spill_dir.path().join("resolve"), 256);
+        let mut sink = RedoSink::spill(&spill_dir.path().join("resolve"), 256, None);
         let budget = sink.sub_record_budget();
         let mut collections = VectorPrimaryCollections::new();
         super::super::vector::serialize_vector_op(&vop, &mut sink, &mut collections, budget)

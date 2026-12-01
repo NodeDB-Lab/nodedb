@@ -324,6 +324,7 @@ impl TestServer {
                     // Share the Control-Plane `SystemMetrics` so the Data-Plane
                     // core updates the same `active_txn_overlays` gauge tests read.
                     core_metrics: shared.system_metrics.clone(),
+                    spill_quota: Some(Arc::clone(&shared.spill_quota)),
                     governor: shared.governor.clone(),
                     replay: None,
                     graph_tuning: graph_tuning.clone(),

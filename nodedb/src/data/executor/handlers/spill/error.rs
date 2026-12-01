@@ -36,4 +36,15 @@ pub enum SpillError {
         #[source]
         source: std::io::Error,
     },
+    /// Active spill bytes for the tenant reached the configured cap.
+    #[error(
+        "tenant {tenant_id} execution spill quota exceeded: {used} active + {requested} \
+         requested > {limit} limit bytes"
+    )]
+    QuotaExceeded {
+        tenant_id: u64,
+        used: u64,
+        requested: u64,
+        limit: u64,
+    },
 }

@@ -185,6 +185,10 @@ impl CoreLoop {
             throttle: super::pressure::SpscThrottle::new(),
             collection_arena_registry: None,
             metrics: None,
+            spill_quota: Arc::new(
+                crate::data::executor::handlers::spill::SpillQuotaTracker::new(0, None),
+            ),
+            active_tenant: None,
             wal_source,
             events: super::event_outlet::EventOutlet::new(),
             quiesce: None,

@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use rust_decimal::Decimal;
 
 use crate::data::executor::enforcement::balanced::BalancedEntry;
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_dir};
 use crate::data::executor::handlers::spill::run::BlockReader;
 use crate::data::executor::handlers::spill::tiered::map::encode_key;
@@ -57,10 +58,10 @@ pub(super) struct PostState {
 
 impl PostState {
     /// An empty post-state that spills into `dir` past `threshold` hot
-    /// bytes. The directory is created on the first spill.
-    pub(super) fn new(dir: PathBuf, threshold: usize) -> Self {
+    /// bytes, tracked under `lease`. The directory is created on the first spill.
+    pub(super) fn new(dir: PathBuf, threshold: usize, lease: SpillLease) -> Self {
         Self {
-            space: SpillSpace::new(dir.clone(), "redo", threshold),
+            space: SpillSpace::with_lease(dir.clone(), "redo", threshold, lease),
             dir,
             balanced: TieredMap::default(),
             claims: TieredMap::default(),
@@ -252,10 +253,17 @@ mod tests {
         }
     }
 
+    fn test_lease() -> SpillLease {
+        let tracker = std::sync::Arc::new(
+            crate::data::executor::handlers::spill::SpillQuotaTracker::new(0, None),
+        );
+        tracker.lease(crate::types::TenantId::new(1), false)
+    }
+
     #[test]
     fn sums_read_back_after_a_spill() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut post = PostState::new(dir.path().join("post"), 0);
+        let mut post = PostState::new(dir.path().join("post"), 0, test_lease());
         post.add_balanced("ledger", &def(), &[entry("g1", "D", "10.50")])
             .expect("add");
         post.spill_past_threshold().expect("spill");
@@ -280,7 +288,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("post");
         {
-            let mut post = PostState::new(path.clone(), 0);
+            let mut post = PostState::new(path.clone(), 0, test_lease());
             post.note_written("c", 1, 0);
             post.spill_past_threshold().expect("spill");
             assert!(path.exists());

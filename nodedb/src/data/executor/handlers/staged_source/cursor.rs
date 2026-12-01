@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use nodedb_physical::physical_plan::StagedClassifyPage;
 
 use crate::data::executor::handlers::join::{FrameStreamReader, SpillPartitionWriter};
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_file};
 use crate::data::executor::handlers::transaction::overlay_gauge::txn_spill_dir;
 use crate::types::TxnId;
@@ -137,16 +138,18 @@ pub(super) struct ClassifyRecorder {
     page0: VecDeque<Vec<u8>>,
     page0_bytes: usize,
     spill_writer: Option<SpillPartitionWriter>,
+    lease: SpillLease,
 }
 
 impl ClassifyRecorder {
-    pub(super) fn new(max_part_bytes: usize, spill_path: PathBuf) -> Self {
+    pub(super) fn new(max_part_bytes: usize, spill_path: PathBuf, lease: SpillLease) -> Self {
         Self {
             max_part_bytes,
             spill_path,
             page0: VecDeque::new(),
             page0_bytes: 0,
             spill_writer: None,
+            lease,
         }
     }
 
@@ -207,10 +210,11 @@ impl ClassifyRecorder {
 
     fn push_frame(&mut self, frame: Vec<u8>) -> crate::Result<()> {
         if let Some(writer) = &mut self.spill_writer {
-            return writer.append_row(&frame);
+            return writer.append_row_charged(&frame, Some(&mut self.lease));
         }
         let next = self.page0_bytes.saturating_add(frame.len());
         if !self.page0.is_empty() && next > self.max_part_bytes && self.max_part_bytes != 0 {
+            self.lease.try_charge((4usize + frame.len()) as u64)?;
             if let Some(parent) = self.spill_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| crate::Error::Storage {
                     engine: "staged_source".into(),
@@ -228,14 +232,15 @@ impl ClassifyRecorder {
     }
 
     /// Clean up any spill file created if classification failed before completion.
-    pub(super) fn cleanup_aborted(self) {
+    pub(super) fn cleanup_aborted(mut self) {
         drop(self.spill_writer);
         let _ = remove_spill_file(SpillKind::Txn, &self.spill_path);
+        self.lease.release_all();
     }
 
     /// Produce `part = 0` and return `Some(ClassifyCursor)` if more parts follow.
     pub(super) fn finish(
-        self,
+        mut self,
         direct_affected: u64,
         now: i64,
     ) -> crate::Result<(StagedClassifyPage, Option<ClassifyCursor>)> {
@@ -252,6 +257,7 @@ impl ClassifyRecorder {
             decode_into_page(&frame, &mut page)?;
         }
         let Some(writer) = self.spill_writer else {
+            self.lease.release_all();
             return Ok((page, None));
         };
         let path = writer.finish()?;
@@ -260,6 +266,7 @@ impl ClassifyRecorder {
         if lookahead.is_none() {
             drop(reader);
             remove_spill_file(SpillKind::Txn, &path)?;
+            self.lease.release_all();
             page.eof = true;
             return Ok((page, None));
         }
@@ -270,6 +277,7 @@ impl ClassifyRecorder {
             reader,
             lookahead,
             last_touch: now,
+            _lease: Some(self.lease),
         };
         Ok((page, Some(cursor)))
     }
@@ -283,6 +291,7 @@ pub(in crate::data::executor) struct ClassifyCursor {
     reader: FrameStreamReader,
     lookahead: Option<Vec<u8>>,
     last_touch: i64,
+    _lease: Option<SpillLease>,
 }
 
 impl ClassifyCursor {
@@ -334,10 +343,14 @@ impl ClassifyCursor {
 
     pub(super) fn remove_spill_file(self) -> crate::Result<()> {
         let Self {
-            reader, spill_path, ..
+            reader,
+            spill_path,
+            _lease,
+            ..
         } = self;
         drop(reader);
         remove_spill_file(SpillKind::Txn, &spill_path)?;
+        drop(_lease);
         Ok(())
     }
 }

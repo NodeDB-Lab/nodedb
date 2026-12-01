@@ -93,6 +93,10 @@ pub struct QuotaRecord {
     /// `None` inherits the system-wide default; `Some(0)` purges on the
     /// next sweep.
     pub deactivated_collection_retention_days: Option<u32>,
+    /// Maximum active execution spill bytes per tenant (bytes).
+    /// 0 = inherit system default (`QueryTuning::max_tenant_spill_bytes`) or unlimited.
+    #[serde(default)]
+    pub max_spill_bytes: u64,
 }
 
 impl QuotaRecord {
@@ -113,6 +117,7 @@ impl QuotaRecord {
         max_vector_dim: 0,
         max_graph_depth: 0,
         deactivated_collection_retention_days: None,
+        max_spill_bytes: 0,
     };
 
     /// Validate invariants. Returns the first violation found, or `Ok(())` if
@@ -132,7 +137,7 @@ impl QuotaRecord {
     /// Compact one-line summary used in audit log entries.
     ///
     /// Format: `mem=<n>,storage=<n>,qps=<n>,conns=<n>,cache_w=<n>,prio=<class>,
-    /// maint=<pct>,concurrent=<n>,vector_dim=<n>,graph_depth=<n>,retention_days=<n>`.
+    /// maint=<pct>,concurrent=<n>,vector_dim=<n>,graph_depth=<n>,retention_days=<n>,spill=<n>`.
     /// Each numeric dimension renders zero as `unlimited` to match the SHOW
     /// QUOTA presentation. The retention override renders `None` as `inherit`.
     pub fn audit_summary(&self) -> String {
@@ -149,7 +154,7 @@ impl QuotaRecord {
         };
         format!(
             "mem={},storage={},qps={},conns={},cache_w={},prio={},maint={}%,\
-             concurrent={},vector_dim={},graph_depth={},retention_days={}",
+             concurrent={},vector_dim={},graph_depth={},retention_days={},spill={}",
             lim(self.max_memory_bytes),
             lim(self.max_storage_bytes),
             lim(self.max_qps as u64),
@@ -160,7 +165,8 @@ impl QuotaRecord {
             lim(self.max_concurrent_requests as u64),
             lim(self.max_vector_dim as u64),
             lim(self.max_graph_depth as u64),
-            retention
+            retention,
+            lim(self.max_spill_bytes),
         )
     }
 
@@ -189,6 +195,9 @@ impl QuotaRecord {
         if let Some(v) = spec.maintenance_cpu_pct {
             self.maintenance_cpu_pct = v;
         }
+        if let Some(v) = spec.max_spill_bytes {
+            self.max_spill_bytes = v;
+        }
     }
 }
 
@@ -211,6 +220,7 @@ pub struct QuotaSpec {
     pub cache_weight: Option<u32>,
     pub priority_class: Option<PriorityClass>,
     pub maintenance_cpu_pct: Option<u8>,
+    pub max_spill_bytes: Option<u64>,
 }
 
 #[cfg(test)]
@@ -242,11 +252,13 @@ mod tests {
         let spec = QuotaSpec {
             max_memory_bytes: Some(1073741824),
             priority_class: Some(PriorityClass::Critical),
+            max_spill_bytes: Some(128 * 1024 * 1024),
             ..Default::default()
         };
         r.merge(&spec);
         assert_eq!(r.max_memory_bytes, 1073741824);
         assert_eq!(r.priority_class, PriorityClass::Critical);
+        assert_eq!(r.max_spill_bytes, 128 * 1024 * 1024);
         // Unset fields stay at default.
         assert_eq!(r.max_qps, 0);
         assert_eq!(r.cache_weight, 1);
@@ -266,6 +278,7 @@ mod tests {
             max_vector_dim: 1536,
             max_graph_depth: 8,
             deactivated_collection_retention_days: Some(14),
+            max_spill_bytes: 512 * 1024 * 1024,
         };
         let bytes = zerompk::to_msgpack_vec(&record).unwrap();
         let decoded: QuotaRecord = zerompk::from_msgpack(&bytes).unwrap();
@@ -278,15 +291,22 @@ mod tests {
         r.max_concurrent_requests = 64;
         r.max_vector_dim = 1536;
         r.deactivated_collection_retention_days = Some(14);
+        r.max_spill_bytes = 4096;
         let s = r.audit_summary();
         assert!(s.contains("concurrent=64"), "{s}");
         assert!(s.contains("vector_dim=1536"), "{s}");
         assert!(s.contains("graph_depth=unlimited"), "{s}");
         assert!(s.contains("retention_days=14"), "{s}");
+        assert!(s.contains("spill=4096"), "{s}");
         assert!(
             QuotaRecord::DEFAULT
                 .audit_summary()
                 .contains("retention_days=inherit")
+        );
+        assert!(
+            QuotaRecord::DEFAULT
+                .audit_summary()
+                .contains("spill=unlimited")
         );
     }
 }

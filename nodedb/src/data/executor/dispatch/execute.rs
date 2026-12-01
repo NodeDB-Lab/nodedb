@@ -55,7 +55,9 @@ impl CoreLoop {
         let journaled = self.apply_scope.journaled || task.wal_lsn.is_some();
         let previous_journaled = std::mem::replace(&mut self.apply_scope.journaled, journaled);
         let previous_schemas = std::mem::take(self.apply_scope.storage_schemas.get_mut());
+        let previous_tenant = self.active_tenant.replace(task.request.tenant_id);
         let response = self.execute_plan_with_journal(task, task.plan(), permit);
+        self.active_tenant = previous_tenant;
         // The run returned, refused or not, so the pinned view drops here.
         if let Some(held) = pinned {
             self.restore_judging(held);

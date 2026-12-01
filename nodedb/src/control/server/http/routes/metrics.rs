@@ -251,8 +251,9 @@ pub async fn metrics(
         Err(e) => tracing::warn!(error = %e, "metrics: database list read error"),
     }
 
-    // SystemMetrics (if available): contention, subscriptions, WAL fsync, etc.
+    // SystemMetrics (if available): contention, subscriptions, WAL fsync, spill/WAL-floor, etc.
     if let Some(ref sys_metrics) = state.shared.system_metrics {
+        sys_metrics.update_wal_floor(state.shared.wal.wal_floor_stats());
         output.push_str(&sys_metrics.to_prometheus());
         // Active quarantine gauge sourced live from the registry.
         let active = state.shared.quarantine_registry.active_counts();
@@ -261,6 +262,7 @@ pub async fn metrics(
             &active,
         );
     }
+    state.shared.spill_quota.write_prometheus(&mut output);
 
     // Fail-stopped Raft group disks. A node with no Raft running reports 0,
     // so the gauge is always there to alert on.

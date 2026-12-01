@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use super::cursor::PartSource;
 use crate::data::executor::handlers::join::SpillPartitionWriter;
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::spill::error::SpillError;
 use crate::engine::timeseries::resolved_rejections::resolved_rejection;
 use crate::wal::redo::frame::{FRAME_HEAD_BYTES, PartOut, RedoFrameTag, RedoPartWriter};
@@ -62,15 +63,22 @@ struct PartFile {
     /// The first part, while no file exists.
     first: Option<Vec<u8>>,
     writer: Option<SpillPartitionWriter>,
+    lease: Option<SpillLease>,
 }
 
 impl PartOut for PartFile {
     fn put(&mut self, part: &[u8]) -> crate::Result<()> {
         if let Some(writer) = &mut self.writer {
-            return writer.append_row(part);
+            return writer.append_row_charged(part, self.lease.as_mut());
+        }
+        if self.first.is_none() {
+            self.first = Some(part.to_vec());
+            return Ok(());
+        }
+        if let (Some(lease), Some(first)) = (&mut self.lease, &self.first) {
+            lease.try_charge((4usize + first.len() + 4usize + part.len()) as u64)?;
         }
         let Some(first) = self.first.take() else {
-            self.first = Some(part.to_vec());
             return Ok(());
         };
         let writer = self.writer.insert(create_part_file(&self.path)?);
@@ -120,6 +128,7 @@ pub(super) enum SinkOutput {
         len: u64,
         /// How many parts the file holds.
         parts: u64,
+        lease: Option<SpillLease>,
     },
 }
 
@@ -145,13 +154,18 @@ impl RedoSink {
 
     /// A sink that frames into parts of at most `max_part_bytes`. A second
     /// part creates the spill file at `path`, and every part goes there.
-    pub(super) fn spill(path: &std::path::Path, max_part_bytes: usize) -> Self {
+    pub(super) fn spill(
+        path: &std::path::Path,
+        max_part_bytes: usize,
+        lease: Option<SpillLease>,
+    ) -> Self {
         Self::with_target(Target::Spill(RedoPartWriter::new(
             max_part_bytes,
             PartFile {
                 path: path.to_path_buf(),
                 first: None,
                 writer: None,
+                lease,
             },
         )))
     }
@@ -206,11 +220,19 @@ impl RedoSink {
             Target::Memory(lists) => SinkOutput::Memory(lists),
             Target::Spill(writer) => {
                 let (file, len, parts) = writer.finish()?;
-                let source = match file.writer {
-                    Some(writer) => PartSource::File(writer.finish()?),
-                    None => PartSource::Memory(file.first),
+                let (source, lease) = match file.writer {
+                    Some(writer) => (PartSource::File(writer.finish()?), file.lease),
+                    None => {
+                        drop(file.lease);
+                        (PartSource::Memory(file.first), None)
+                    }
                 };
-                SinkOutput::Spill { source, len, parts }
+                SinkOutput::Spill {
+                    source,
+                    len,
+                    parts,
+                    lease,
+                }
             }
         };
         Ok(FinishedSink {
@@ -366,114 +388,5 @@ pub(super) fn drain_spill_ops(sink: RedoSink, max_part_bytes: usize) -> Vec<Redo
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::data::executor::handlers::join::FrameStreamReader;
-    use crate::wal::redo::frame::{RedoFrames, decode_frame};
-
-    fn op(byte: u8) -> RedoSubRecord {
-        RedoSubRecord {
-            record_type: 1,
-            payload: vec![byte; 100],
-        }
-    }
-
-    /// A spill sink writes one file row per part, each within the bound,
-    /// and the rows join to every record in push order.
-    #[test]
-    fn a_spill_sink_writes_bounded_parts_that_join_to_every_record() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("resolve");
-        let mut sink = RedoSink::spill(&path, 512);
-        for byte in 0..50 {
-            OpSink::push(&mut sink, op(byte));
-        }
-        let finished = sink.finish().expect("finish");
-        assert_eq!(finished.op_count, 50);
-        let SinkOutput::Spill {
-            source: PartSource::File(path),
-            len,
-            parts,
-        } = finished.output
-        else {
-            panic!("a spill sink of many parts finishes into its file");
-        };
-        let mut reader = FrameStreamReader::open(&path).expect("open");
-        let mut joined = Vec::new();
-        let mut rows = 0u64;
-        while let Some(part) = reader.next_row().expect("row") {
-            assert!(part.len() <= 512);
-            joined.extend_from_slice(&part);
-            rows += 1;
-        }
-        assert_eq!(rows, parts);
-        assert_eq!(joined.len() as u64, len);
-        let decoded: Vec<RedoSubRecord> = RedoFrames::new(&joined)
-            .map(|frame| {
-                let (tag, body) = frame.expect("frame");
-                decode_frame(tag, body).expect("op")
-            })
-            .collect();
-        assert_eq!(decoded, (0..50).map(op).collect::<Vec<_>>());
-    }
-
-    /// A resolve of one part keeps it in memory and creates no file.
-    #[test]
-    fn a_one_part_resolve_creates_no_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("txn").join("resolve");
-        let mut sink = RedoSink::spill(&path, 4096);
-        OpSink::push(&mut sink, op(1));
-        let finished = sink.finish().expect("finish");
-        let SinkOutput::Spill {
-            source: PartSource::Memory(Some(part)),
-            len,
-            parts: 1,
-        } = finished.output
-        else {
-            panic!("a one-part resolve finishes in memory");
-        };
-        assert_eq!(part.len() as u64, len);
-        assert!(!path.parent().expect("dir").exists(), "no spill directory");
-    }
-
-    #[test]
-    fn sub_record_budget_tracks_spill_bound_within_frame_limit() {
-        assert_eq!(RedoSink::memory().sub_record_budget(), None);
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("resolve");
-        let mut sink = RedoSink::spill(&path, 512);
-        let budget = sink.sub_record_budget().expect("spill sink has budget");
-        assert_eq!(budget, 512 - FRAME_OVERHEAD);
-
-        OpSink::push(
-            &mut sink,
-            RedoSubRecord {
-                record_type: u32::MAX,
-                payload: vec![0xab; budget],
-            },
-        );
-        let SinkOutput::Spill {
-            source: PartSource::Memory(Some(part)),
-            parts: 1,
-            ..
-        } = sink.finish().expect("finish").output
-        else {
-            panic!("a budget-sized sub-record fits in one part");
-        };
-        assert!(part.len() <= 512, "framed part was {} bytes", part.len());
-    }
-
-    #[test]
-    fn array_budget_accounts_for_array_header_growth() {
-        let mut budget = MsgpackArrayBudget::new(10, 29);
-        for count in 0..15 {
-            assert!(budget.fits_next(count, 1));
-            budget.add(1);
-        }
-        // Item 16 grows array header from 1 byte to 3 bytes: 9 + 3 + 15 + 1 = 28 <= 29.
-        assert!(budget.fits_next(15, 1));
-        assert!(!budget.fits_next(15, 3));
-    }
-}
+#[path = "sink_tests.rs"]
+mod tests;

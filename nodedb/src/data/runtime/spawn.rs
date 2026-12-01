@@ -48,6 +48,7 @@ pub fn spawn_core(
         array_catalog,
         quarantine_registry,
         maintenance_budget,
+        spill_quota,
         doc_config_seed,
         vector_index_param_seed,
         columnar_schema_seed,
@@ -92,6 +93,7 @@ pub fn spawn_core(
                 &mut core,
                 WiredDependencies {
                     maintenance_budget,
+                    spill_quota,
                     system_metrics,
                     event_producer,
                     event_interest,
@@ -193,6 +195,7 @@ pub fn spawn_core(
 /// The shared handles a spawned core is wired with before it recovers.
 struct WiredDependencies {
     maintenance_budget: Arc<crate::control::maintenance::MaintenanceBudgetTracker>,
+    spill_quota: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
     system_metrics: Option<Arc<crate::control::metrics::SystemMetrics>>,
     event_producer: Option<crate::event::bus::EventProducer>,
     event_interest: Arc<crate::event::interest::EventInterest>,
@@ -206,6 +209,7 @@ struct WiredDependencies {
 fn wire_core_dependencies(core: &mut CoreLoop, deps: WiredDependencies) {
     let WiredDependencies {
         maintenance_budget,
+        spill_quota,
         system_metrics,
         event_producer,
         event_interest,
@@ -214,6 +218,7 @@ fn wire_core_dependencies(core: &mut CoreLoop, deps: WiredDependencies) {
     } = deps;
 
     core.set_maintenance_budget(maintenance_budget);
+    core.set_spill_quota(spill_quota);
 
     // 2b. Apply metrics reference.
     if let Some(m) = system_metrics {
@@ -283,6 +288,9 @@ mod tests {
             quarantine_registry: Arc::new(crate::storage::quarantine::QuarantineRegistry::new()),
             maintenance_budget: Arc::new(
                 crate::control::maintenance::MaintenanceBudgetTracker::new(),
+            ),
+            spill_quota: Arc::new(
+                crate::data::executor::handlers::spill::SpillQuotaTracker::new(0, None),
             ),
             doc_config_seed: Arc::new(Vec::new()),
             vector_index_param_seed: Arc::new(Vec::new()),

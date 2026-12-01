@@ -58,6 +58,14 @@ impl CoreLoop {
         self.maintenance.maintenance_budget = Some(tracker);
     }
 
+    /// Set the shared per-tenant execution spill quota tracker.
+    pub fn set_spill_quota(
+        &mut self,
+        tracker: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
+    ) {
+        self.spill_quota = tracker;
+    }
+
     /// Set checkpoint coordinator config (called after open, before event loop).
     pub fn set_checkpoint_config(&mut self, config: crate::storage::checkpoint::CheckpointConfig) {
         self.checkpoint_coordinator =
@@ -88,6 +96,8 @@ impl CoreLoop {
         if tuning.doc_cache_entries != self.query_tuning.doc_cache_entries {
             self.doc_cache = DocCache::new(tuning.doc_cache_entries);
         }
+        self.spill_quota
+            .set_default_limit(tuning.max_tenant_spill_bytes);
         self.query_tuning = tuning;
     }
 

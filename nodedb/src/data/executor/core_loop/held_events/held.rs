@@ -16,6 +16,7 @@
 
 use std::path::Path;
 
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_dir};
 use crate::data::executor::handlers::spill::tiered::SpillSpace;
 use crate::event::WriteEvent;
@@ -36,6 +37,8 @@ pub(in crate::data::executor) struct HeldSpillAt {
 pub(in crate::data::executor) struct HeldEvents {
     spool: EventSpool,
     at: HeldSpillAt,
+    /// Pending lease until `space` is built on first spill.
+    lease: Option<SpillLease>,
     /// `None` until the first spill.
     space: Option<SpillSpace>,
     /// The first spill error, as text. Set, it stays set.
@@ -43,11 +46,12 @@ pub(in crate::data::executor) struct HeldEvents {
 }
 
 impl HeldEvents {
-    /// An empty held set that spills as `at` names.
-    pub(in crate::data::executor) fn new(at: HeldSpillAt) -> Self {
+    /// An empty held set that spills as `at` names, tracked on `lease` (`enforce = false`).
+    pub(in crate::data::executor) fn new(at: HeldSpillAt, lease: Option<SpillLease>) -> Self {
         Self {
             spool: EventSpool::default(),
             at,
+            lease,
             space: None,
             failure: None,
         }
@@ -78,11 +82,15 @@ impl HeldEvents {
 
     fn spill(&mut self, data_dir: &Path) -> crate::Result<()> {
         let at = self.at;
+        let lease = &mut self.lease;
         let space = self.space.get_or_insert_with(|| {
             let dir = SpillKind::Txn
                 .core_dir(data_dir, at.core_id)
                 .join(format!("held-events-{}", at.number));
-            SpillSpace::new(dir, "held", at.threshold)
+            match lease.take() {
+                Some(lease) => SpillSpace::with_lease(dir, "held", at.threshold, lease),
+                None => SpillSpace::new(dir, "held", at.threshold),
+            }
         });
         self.spool.spill(space, "events")
     }
@@ -102,10 +110,14 @@ impl HeldEvents {
         if self.failure.is_some() {
             return Ok(());
         }
-        std::mem::take(&mut self.spool).drain(|event| {
+        let res = std::mem::take(&mut self.spool).drain(|event| {
             send(event);
             Ok(())
-        })
+        });
+        if let Some(space) = &mut self.space {
+            space.release_all();
+        }
+        res
     }
 
     /// Events the spill file holds.
@@ -190,7 +202,7 @@ mod tests {
     #[test]
     fn a_held_set_that_never_spills_touches_no_file() {
         let data_dir = tempfile::tempdir().expect("tempdir");
-        let mut held = HeldEvents::new(at(usize::MAX));
+        let mut held = HeldEvents::new(at(usize::MAX), None);
         for index in 0..100 {
             held.push(event(index), data_dir.path()).expect("hold");
         }
@@ -206,14 +218,28 @@ mod tests {
         let data_dir = tempfile::tempdir().expect("tempdir");
         // Every second push spills the tail, so the last event stays in RAM.
         let threshold = super::super::spooled_event::held_event_weight(&event(0));
-        let mut held = HeldEvents::new(at(threshold));
+        let tracker = std::sync::Arc::new(
+            crate::data::executor::handlers::spill::SpillQuotaTracker::new(1, None),
+        );
+        let tenant = TenantId::new(1);
+        let lease = tracker.lease(tenant, false);
+        let mut held = HeldEvents::new(at(threshold), Some(lease));
         for index in 0..21 {
             held.push(event(index), data_dir.path()).expect("hold");
         }
         assert_eq!(held.spilled_len(), 20);
+        assert!(
+            tracker.active_bytes(tenant) > 1,
+            "enforce=false must account above tight cap"
+        );
         assert!(held.spool.tail_bytes() > 0, "one event stays in RAM");
         assert!(spill_dir(data_dir.path()).is_dir());
         assert_eq!(drained(&mut held), (0..21).collect::<Vec<u64>>());
+        assert_eq!(
+            tracker.active_bytes(tenant),
+            0,
+            "drain must release all held spill bytes"
+        );
         drop(held);
         assert!(
             !spill_dir(data_dir.path()).exists(),
@@ -228,7 +254,7 @@ mod tests {
         // A file where the spill directory goes: the spill cannot create it.
         std::fs::create_dir_all(dir.parent().expect("parent")).expect("mkdir");
         std::fs::write(&dir, b"in the way").expect("block the directory");
-        let mut held = HeldEvents::new(at(0));
+        let mut held = HeldEvents::new(at(0), None);
         assert!(
             held.push(event(0), data_dir.path()).is_err(),
             "the spill fails"
@@ -245,7 +271,7 @@ mod tests {
     #[test]
     fn a_spill_file_that_does_not_read_back_stops_the_drain() {
         let data_dir = tempfile::tempdir().expect("tempdir");
-        let mut held = HeldEvents::new(at(0));
+        let mut held = HeldEvents::new(at(0), None);
         for index in 0..5 {
             held.push(event(index), data_dir.path()).expect("hold");
         }

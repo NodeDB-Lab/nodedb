@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_dir};
 use crate::data::executor::handlers::spill::run::BlockReader;
 use crate::data::executor::handlers::spill::tiered::SpillSpace;
@@ -21,18 +22,19 @@ pub(in crate::data::executor::handlers::transaction::redo_apply) struct InstallS
 
 impl InstallSpace {
     /// The space of the install at `lsn` on core `core_id`. Its spools
-    /// spill past `threshold` hot bytes.
+    /// spill past `threshold` hot bytes, tracked under `lease`.
     pub(in crate::data::executor::handlers::transaction::redo_apply) fn new(
         data_dir: &Path,
         core_id: usize,
         lsn: Lsn,
         threshold: usize,
+        lease: SpillLease,
     ) -> Self {
         let dir = SpillKind::Txn
             .core_dir(data_dir, core_id)
             .join(format!("redo-install-{}", lsn.as_u64()));
         Self {
-            space: SpillSpace::new(dir.clone(), "held", threshold),
+            space: SpillSpace::with_lease(dir.clone(), "held", threshold, lease),
             dir,
         }
     }

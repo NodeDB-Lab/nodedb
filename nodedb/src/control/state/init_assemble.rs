@@ -122,13 +122,20 @@ impl SharedState {
         // yields its outcome floor first.
         dispatcher.adopt_capacity_metrics(Arc::clone(&system_metrics.dispatch_capacity));
         let outcome_floor = dispatcher.outcome_floor();
+        let spill_quota = Arc::new(
+            crate::data::executor::handlers::spill::SpillQuotaTracker::new(
+                tuning.query.max_tenant_spill_bytes,
+                Some(Arc::clone(&system_metrics)),
+            ),
+        );
         let redo_chunks = Arc::new(
             crate::control::wal_replication::transaction_redo::RedoChunkStore::new(
                 Arc::clone(&wal),
                 crate::control::wal_replication::transaction_redo::chunks::RedoChunkLimits::from_tuning(
                     &tuning.calvin,
                 ),
-            ),
+            )
+            .with_metrics(Arc::clone(&system_metrics)),
         );
         wal.set_fsync_metrics(Arc::clone(&system_metrics));
         let hlc_clock = wal.hlc_clock();
@@ -323,6 +330,7 @@ impl SharedState {
             maintenance_budget: Arc::new(
                 crate::control::maintenance::MaintenanceBudgetTracker::new(),
             ),
+            spill_quota,
             producer_registry,
             cold_storage: None,
             snapshot_storage: Arc::new(object_store::memory::InMemory::new()),

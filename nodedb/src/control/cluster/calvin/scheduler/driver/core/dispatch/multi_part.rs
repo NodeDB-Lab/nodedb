@@ -98,7 +98,7 @@ impl Scheduler {
         self.start_multi_part_stage(txn, txn_id, lock_owner, meta);
     }
 
-    fn reject_parts_error(
+    pub(in crate::control::cluster::calvin::scheduler::driver::core) fn reject_parts_error(
         &mut self,
         txn: SequencedTxn,
         txn_id: TxnId,
@@ -106,13 +106,37 @@ impl Scheduler {
         detail: &PartsError,
     ) {
         self.parts.remove_assembly(txn_id);
-        let e = crate::Error::Internal {
-            detail: format!(
-                "calvin multi-part txn {}/{} for vshard {}: {detail}",
-                txn.epoch, txn.position, self.vshard_id
-            ),
-        };
-        self.reject_plan(txn, txn_id, lock_owner, &e);
+        match detail {
+            PartsError::SpillQuotaExceeded { .. } => {
+                if !self.role.is_leader() {
+                    self.follow(txn, txn_id, lock_owner);
+                    return;
+                }
+                let text = detail.to_string();
+                let code = crate::bridge::envelope::ErrorCode::ExecutionLimitExceeded {
+                    detail: text.clone(),
+                };
+                let cause = crate::control::cluster::calvin::refusal::encode_refusal(&code)
+                    .map_or_else(
+                        |_| {
+                            nodedb_cluster::calvin::AbortCause::from(
+                                nodedb_cluster::calvin::AbortReason::ParticipantError,
+                            )
+                        },
+                        nodedb_cluster::calvin::AbortCause::refused,
+                    );
+                self.park_unstaged_with(txn, txn_id, lock_owner, cause, text);
+            }
+            other => {
+                let e = crate::Error::Internal {
+                    detail: format!(
+                        "calvin multi-part txn {}/{} for vshard {}: {other}",
+                        txn.epoch, txn.position, self.vshard_id
+                    ),
+                };
+                self.reject_plan(txn, txn_id, lock_owner, &e);
+            }
+        }
     }
 
     fn start_multi_part_stage(
