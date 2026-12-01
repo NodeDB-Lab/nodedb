@@ -100,6 +100,7 @@ pub async fn weighted_pick(
     // column, so a redaction rule on it is refused rather than masked: a masked
     // weight will change which row is drawn, not only how it prints.
     let gate = CollectionReadGate::open(state, identity, database_id, &collection)?;
+    gate.require_kv_engine(&collection, "WEIGHTED_PICK")?;
     gate.refuse_if_field_redacted(&collection, &weight_col, "the sampling weight")?;
 
     // Step 1: Scan the collection to get all entries.

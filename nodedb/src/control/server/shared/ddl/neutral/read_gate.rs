@@ -229,6 +229,28 @@ impl<'a> CollectionReadGate<'a> {
     /// columnar-family collection answers with no rows. `what` names the
     /// feature in the refusal.
     pub fn require_document_engine(&self, collection: &str, what: &str) -> Result<(), DdlError> {
+        self.require_engine(
+            collection,
+            what,
+            "document",
+            nodedb_types::CollectionType::is_document,
+        )
+    }
+
+    /// Fail closed unless `collection` is a key-value collection.
+    pub fn require_kv_engine(&self, collection: &str, what: &str) -> Result<(), DdlError> {
+        self.require_engine(collection, what, "key-value", |ty| {
+            matches!(ty, nodedb_types::CollectionType::KeyValue(_))
+        })
+    }
+
+    fn require_engine(
+        &self,
+        collection: &str,
+        what: &str,
+        expected: &str,
+        matches_expected: impl FnOnce(&nodedb_types::CollectionType) -> bool,
+    ) -> Result<(), DdlError> {
         let bare = self.bare_name(collection)?;
         let stored = self
             .state
@@ -241,11 +263,11 @@ impl<'a> CollectionReadGate<'a> {
                 UNDEFINED_TABLE,
                 format!("{what}: collection '{bare}' does not exist"),
             )),
-            Some(stored) if stored.collection_type.is_document() => Ok(()),
+            Some(stored) if matches_expected(&stored.collection_type) => Ok(()),
             Some(stored) => Err(gate_err(
                 FEATURE_NOT_SUPPORTED,
                 format!(
-                    "{what} reads document collections; '{bare}' is a {} collection",
+                    "{what} reads {expected} collections; '{bare}' is a {} collection",
                     stored.collection_type.as_str()
                 ),
             )),

@@ -718,5 +718,6 @@ mod version_cleanup_horizon;
 mod version_history_authorization;
 mod wal_key_vault;
 mod weighted_pick_without_replacement;
+mod weighted_pick_require_kv;
 mod where_qualified_column;
 mod write_verdict_sqlstate;
