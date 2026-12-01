@@ -22,7 +22,7 @@ use super::entry::Resolved;
 
 /// The outcome of [`txn_aggregate`]: the rewritten aggregate, or the plan
 /// unchanged when no rewrite applies.
-pub(super) enum TxnRewrite {
+pub(in crate::control::server::exchange::resolve) enum TxnRewrite {
     Resolved(Resolved),
     Unchanged(Box<PhysicalPlan>),
 }
@@ -35,7 +35,7 @@ pub(super) enum TxnRewrite {
 /// policy; they move onto the scan, which applies them per row before the
 /// staged rows are folded. A current read outside a transaction, or any
 /// other plan, comes back unchanged.
-pub(super) async fn txn_aggregate(
+pub(in crate::control::server::exchange::resolve) async fn txn_aggregate(
     state: &SharedState,
     ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,

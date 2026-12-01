@@ -90,9 +90,6 @@ pub(super) async fn resolve_aggregate_input(
         return Ok(rebuild(input));
     }
 
-    let (rows, sources) = match materialize_child_rows(state, ctx, captures, *input).await? {
-        ChildRows::Rows { rows, sources } => (rows, sources),
-        ChildRows::Passthrough(resolved) => return Ok(resolved),
-    };
+    let ChildRows { rows, sources } = materialize_child_rows(state, ctx, captures, *input).await?;
     Ok(rebuild(Box::new(provider_scan_of_rows(rows, sources))))
 }

@@ -30,6 +30,8 @@ mod set_op_stamp;
 mod shuffle_arm;
 mod txn_source_arm;
 
+pub(in crate::control::server::exchange::resolve) use dispatch::resolve_exchange;
 pub use entry::{Resolved, resolve_and_materialize, resolve_exchange_in_plan};
 pub(super) use post_process_arm::{ChildRows, emits_search_hits, materialize_child_rows};
 pub(crate) use post_process_arm::{provider_scan_of_rows, provider_scan_of_spill};
+pub(in crate::control::server::exchange::resolve) use txn_source_arm::{TxnRewrite, txn_aggregate};

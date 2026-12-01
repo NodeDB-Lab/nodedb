@@ -82,15 +82,10 @@ async fn materialize_rows_of(
     if holds_rows(side) {
         return Ok(());
     }
-    match materialize_child_rows(state, ctx, captures, side.clone()).await? {
-        ChildRows::Rows { rows, sources } => {
-            *side = provider_scan_of_rows(rows, sources);
-            Ok(())
-        }
-        ChildRows::Passthrough(_) => Err(crate::Error::Internal {
-            detail: format!("LATERAL: {label} resolved to a final result instead of rows"),
-        }),
-    }
+    let ChildRows { rows, sources } =
+        materialize_child_rows(state, ctx, captures, side.clone()).await?;
+    *side = provider_scan_of_rows(rows, sources);
+    Ok(())
 }
 
 /// Whether `plan` is a `ProviderScan` that carries its rows, which runs on

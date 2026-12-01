@@ -11,7 +11,6 @@ use crate::control::server::response_shape::redaction::mask_source_collections;
 use crate::control::server::set_op_merge::{
     SetMergeMode, dedup_union_payloads, merge_set_op_payloads,
 };
-use crate::control::server::shared::authorization::gathered_sources;
 use crate::control::state::SharedState;
 
 use super::entry::Resolved;
@@ -68,15 +67,9 @@ pub(super) async fn resolve_set_op(
         .collect();
     let branches = inputs.into_iter().map(|input| async move {
         let mut branch_captures = Vec::new();
-        let requirements = gathered_sources(&input, ctx.database_id)?;
-        let rows = match materialize_child_rows(state, ctx, &mut branch_captures, input).await? {
-            ChildRows::Rows { rows, sources } => (rows, sources),
-            ChildRows::Passthrough(resolved) => (
-                resolved_rows(resolved, &mut branch_captures).await?,
-                requirements,
-            ),
-        };
-        Ok::<_, crate::Error>((rows, branch_captures))
+        let ChildRows { rows, sources } =
+            materialize_child_rows(state, ctx, &mut branch_captures, input).await?;
+        Ok::<_, crate::Error>(((rows, sources), branch_captures))
     });
     let materialized = futures::future::try_join_all(branches).await?;
 
@@ -114,10 +107,8 @@ pub(super) async fn resolve_set_op(
     ))))
 }
 
-/// The set operation's output keys, when every branch declares positions
-/// of one count: the first branch's keys. `None` when a branch declares no
-/// positions or the counts differ, so the merge compares as declared and
-/// refuses an arity mismatch itself.
+/// Positional branches project onto the first branch's keys, or `None`
+/// when counts differ.
 fn positional_output(columns: &[Vec<String>], branches: usize) -> Option<&[String]> {
     let first = columns.first()?;
     let positional = columns.len() == branches
@@ -125,30 +116,6 @@ fn positional_output(columns: &[Vec<String>], branches: usize) -> Option<&[Strin
             .iter()
             .all(|branch| !branch.is_empty() && branch.len() == first.len());
     positional.then_some(first.as_slice())
-}
-
-/// The rows of a branch whose body resolved to a ready result rather than
-/// a plan: a coordinator gather or a stream. The branch merges like any
-/// other, so no branch's rows leave the set operation unmerged or unmasked.
-/// The gather's read captures join `captures`.
-async fn resolved_rows(
-    resolved: Resolved,
-    captures: &mut Vec<DistributedReadCapture>,
-) -> crate::Result<Vec<u8>> {
-    match resolved {
-        Resolved::Gathered(response, _watermarks, gathered) => {
-            captures.extend(gathered);
-            Ok(response.payload.to_vec())
-        }
-        Resolved::Stream(stream) => {
-            let response =
-                crate::control::server::exchange::gather::stream_to_response(stream).await?;
-            Ok(response.payload.to_vec())
-        }
-        Resolved::Plan(_) => Err(crate::Error::Internal {
-            detail: "a set-operation branch resolved to an undispatched plan".into(),
-        }),
-    }
 }
 
 /// Merge materialized branch payloads with `op`. Each payload is one msgpack

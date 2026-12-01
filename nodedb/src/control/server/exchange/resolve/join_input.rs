@@ -3,30 +3,33 @@
 //! HashJoin input-slot resolution: embed Broadcast/Gather children as inline
 //! `ProviderScan`s and gather cross-node build sides on the coordinator.
 
+use std::sync::Arc;
+
 use nodedb_physical::physical_plan::{
     ExchangeMode, ExchangeOp, GatheredSource, PhysicalPlan, QueryOp,
 };
 
 use crate::bridge::envelope::describe_row_context;
+use crate::control::server::exchange::full_scan::ScanSide;
+use crate::control::server::exchange::gather::{gather_all_vshards, stream_to_response};
+use crate::control::server::exchange::gather_outcome::GatherOutcome;
 use crate::control::server::exchange::gather_spill::{
-    GatheredJoinPayload, gather_all_vshards_or_spill, spill_flat_msgpack_array,
+    GatheredJoinPayload, PlanSpillGuard, gather_all_vshards_or_spill, spill_flat_msgpack_array,
 };
 use crate::control::server::exchange::read_scope::ReadScope;
+use crate::control::server::shared::authorization::gathered_sources;
 use crate::control::state::SharedState;
 use crate::data::executor::handlers::scan_budget::budget_exceeded;
 use crate::data::executor::response_codec::{RowContext, flatten_rows_in_context};
 
-use crate::control::server::exchange::full_scan::{ScanSide, read_set_scan_plan};
-use crate::control::server::exchange::gather::gather_all_vshards;
-use crate::control::server::exchange::gather_outcome::GatherOutcome;
-
 use super::array_read_rows::is_cluster_array_read;
-use super::capture::DistributedReadCapture;
-use super::exchange::{
-    ChildRows, emits_search_hits, materialize_child_rows, provider_scan_of_rows,
-    provider_scan_of_spill,
+use super::capture::{
+    DistributedReadCapture, push_collection_capture, unmaterialized_probe_collection,
 };
-use crate::control::server::shared::authorization::gathered_sources;
+use super::exchange::{
+    ChildRows, Resolved, TxnRewrite, emits_search_hits, materialize_child_rows,
+    provider_scan_of_rows, provider_scan_of_spill, resolve_exchange, txn_aggregate,
+};
 
 /// Spill policy for a single `HashJoin` input slot during exchange resolution.
 #[derive(Clone, Copy, Default)]
@@ -67,7 +70,6 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_join_input(
     captures: &mut Vec<DistributedReadCapture>,
     spill: JoinInputSpill,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
-    let database_id = scope.database_id;
     let Some(boxed) = input else {
         return Ok(None);
     };
@@ -89,22 +91,18 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_join_input(
                     as_aggregate: false,
                 },
         })) => {
-            let sources = gathered_sources(&child, database_id)?;
-            let array_rows = is_cluster_array_read(&child);
-            let row_context = describe_row_context(&child);
-            let gathered = Box::pin(gather_all_vshards_or_spill(
+            Box::pin(resolve_and_gather_join_child(
                 state,
-                *child,
                 scope,
-                row_context,
-                array_rows,
-                can_spill,
-                spill.grace_eligible,
+                captures,
+                *child,
+                ChildGatherOpts {
+                    as_aggregate: false,
+                    can_spill,
+                    unbudgeted: spill.grace_eligible,
+                },
             ))
-            .await?;
-            let (plan, read_vshards) = finish_gathered_input(gathered, sources.clone());
-            capture_gathered_reads(state, scope, &sources, &read_vshards, captures)?;
-            Ok(Some(Box::new(plan)))
+            .await
         }
 
         PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp {
@@ -129,27 +127,189 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_join_input(
             child,
             mode: ExchangeMode::Gather { as_aggregate: true },
         })) => {
-            let sources = gathered_sources(&child, database_id)?;
-            let array_rows = is_cluster_array_read(&child);
-            let row_context = describe_row_context(&child);
-            let outcome = Box::pin(gather_all_vshards(state, *child, scope)).await?;
-            capture_gathered_reads(state, scope, &sources, &outcome.read_vshards, captures)?;
-            let rows = relational_rows(array_rows, &outcome, true, row_context)?;
-            Ok(Some(Box::new(provider_scan_of_rows(rows, sources))))
+            Box::pin(resolve_and_gather_join_child(
+                state,
+                scope,
+                captures,
+                *child,
+                ChildGatherOpts {
+                    as_aggregate: true,
+                    can_spill,
+                    unbudgeted: false,
+                },
+            ))
+            .await
         }
 
         side @ PhysicalPlan::Query(
-            QueryOp::LateralTopK { .. } | QueryOp::LateralLoop { .. } | QueryOp::PostProcess { .. },
-        ) => match Box::pin(materialize_child_rows(state, scope, captures, side)).await? {
-            ChildRows::Rows { rows, sources } => {
-                embed_materialized_rows(state, scope, rows, sources, can_spill).await
-            }
-            ChildRows::Passthrough(_) => Err(crate::Error::Internal {
-                detail: "a materialized join input resolved to a root result".into(),
-            }),
-        },
+            QueryOp::LateralTopK { .. }
+            | QueryOp::LateralLoop { .. }
+            | QueryOp::PostProcess { .. }
+            | QueryOp::SetOp { .. },
+        ) => {
+            let ChildRows { rows, sources } =
+                Box::pin(materialize_child_rows(state, scope, captures, side)).await?;
+            embed_materialized_rows(state, scope, rows, sources, can_spill).await
+        }
+
+        side @ PhysicalPlan::Query(QueryOp::ProviderScan { .. }) => Ok(Some(Box::new(side))),
+
+        side @ PhysicalPlan::Query(_) => {
+            Box::pin(resolve_direct_query_input(
+                state, scope, captures, side, can_spill,
+            ))
+            .await
+        }
 
         other => Ok(Some(Box::new(other))),
+    }
+}
+
+struct OrigChildShape {
+    sources: Vec<GatheredSource>,
+    array_rows: bool,
+    row_context: RowContext,
+}
+
+impl OrigChildShape {
+    fn from_plan(
+        plan: &PhysicalPlan,
+        database_id: crate::types::DatabaseId,
+    ) -> crate::Result<Self> {
+        Ok(Self {
+            sources: gathered_sources(plan, database_id)?,
+            array_rows: is_cluster_array_read(plan),
+            row_context: describe_row_context(plan),
+        })
+    }
+}
+
+async fn resolve_child_for_join(
+    state: &SharedState,
+    scope: ReadScope<'_>,
+    captures: &mut Vec<DistributedReadCapture>,
+    child: PhysicalPlan,
+) -> crate::Result<Resolved> {
+    let mut child_captures = Vec::new();
+    match Box::pin(resolve_exchange(state, scope, child, &mut child_captures)).await? {
+        Resolved::Plan(p) => {
+            captures.extend(child_captures);
+            match Box::pin(txn_aggregate(state, scope, captures, *p)).await? {
+                TxnRewrite::Unchanged(plan) => Ok(Resolved::Plan(plan)),
+                TxnRewrite::Resolved(resolved) => Ok(resolved),
+            }
+        }
+        Resolved::Gathered(resp, wms, caps) => {
+            captures.extend(child_captures);
+            captures.extend(caps);
+            Ok(Resolved::Gathered(resp, wms, Vec::new()))
+        }
+        Resolved::Stream(stream) => {
+            captures.extend(child_captures);
+            Ok(Resolved::Stream(stream))
+        }
+    }
+}
+
+async fn embed_ready_resolved(
+    state: &SharedState,
+    scope: ReadScope<'_>,
+    orig: OrigChildShape,
+    resolved: Resolved,
+    can_spill: bool,
+) -> crate::Result<Option<Box<PhysicalPlan>>> {
+    let payload = match resolved {
+        Resolved::Gathered(resp, _, _) => resp.payload.to_vec(),
+        Resolved::Stream(stream) => stream_to_response(stream).await?.payload.to_vec(),
+        Resolved::Plan(_) => {
+            return Err(crate::Error::Internal {
+                detail: "join input resolution expected a ready payload".into(),
+            });
+        }
+    };
+    let rows = if orig.array_rows {
+        payload
+    } else {
+        flatten_rows_in_context(&payload, orig.row_context)?
+    };
+    embed_materialized_rows(state, scope, rows, orig.sources, can_spill).await
+}
+
+#[derive(Clone, Copy)]
+struct ChildGatherOpts {
+    as_aggregate: bool,
+    can_spill: bool,
+    unbudgeted: bool,
+}
+
+async fn resolve_and_gather_join_child(
+    state: &SharedState,
+    scope: ReadScope<'_>,
+    captures: &mut Vec<DistributedReadCapture>,
+    child: PhysicalPlan,
+    opts: ChildGatherOpts,
+) -> crate::Result<Option<Box<PhysicalPlan>>> {
+    let orig = OrigChildShape::from_plan(&child, scope.database_id)?;
+    let resolved_child = match resolve_child_for_join(state, scope, captures, child).await? {
+        Resolved::Plan(p) => *p,
+        other @ (Resolved::Gathered(..) | Resolved::Stream(..)) => {
+            return embed_ready_resolved(state, scope, orig, other, opts.can_spill).await;
+        }
+    };
+    let _spill_guard = PlanSpillGuard::from_plan(Arc::clone(&state.spill_quota), &resolved_child);
+    let shape = OrigChildShape::from_plan(&resolved_child, scope.database_id)?;
+    let probe_collection = scope
+        .txn_id
+        .is_some()
+        .then(|| unmaterialized_probe_collection(&resolved_child))
+        .flatten();
+    if !opts.as_aggregate {
+        let gathered = Box::pin(gather_all_vshards_or_spill(
+            state,
+            resolved_child,
+            scope,
+            shape.row_context,
+            shape.array_rows,
+            opts.can_spill,
+            opts.unbudgeted,
+        ))
+        .await?;
+        let (plan, read_vshards) = finish_gathered_input(gathered, shape.sources);
+        push_collection_capture(
+            state,
+            scope,
+            probe_collection.as_deref(),
+            &read_vshards,
+            captures,
+        )?;
+        Ok(Some(Box::new(plan)))
+    } else {
+        let outcome = Box::pin(gather_all_vshards(state, resolved_child, scope)).await?;
+        push_collection_capture(
+            state,
+            scope,
+            probe_collection.as_deref(),
+            &outcome.read_vshards,
+            captures,
+        )?;
+        let rows = relational_rows(shape.array_rows, &outcome, true, shape.row_context)?;
+        embed_materialized_rows(state, scope, rows, shape.sources, opts.can_spill).await
+    }
+}
+
+async fn resolve_direct_query_input(
+    state: &SharedState,
+    scope: ReadScope<'_>,
+    captures: &mut Vec<DistributedReadCapture>,
+    side: PhysicalPlan,
+    can_spill: bool,
+) -> crate::Result<Option<Box<PhysicalPlan>>> {
+    let orig = OrigChildShape::from_plan(&side, scope.database_id)?;
+    match resolve_child_for_join(state, scope, captures, side).await? {
+        Resolved::Plan(p) => Ok(Some(p)),
+        other @ (Resolved::Gathered(..) | Resolved::Stream(..)) => {
+            embed_ready_resolved(state, scope, orig, other, can_spill).await
+        }
     }
 }
 
@@ -169,39 +329,6 @@ async fn embed_materialized_rows(
     }
 }
 
-/// Capture every collection a gathered join input read, for the transaction
-/// read-set: one bare full-collection scan per collection, at the vShards the
-/// gather read. Each scan names one collection, so the record seam homes and
-/// validates each collection on its own. A source that read no collection
-/// (constant rows) has nothing to validate. Autocommit reads capture nothing.
-fn capture_gathered_reads(
-    state: &SharedState,
-    scope: ReadScope<'_>,
-    sources: &[GatheredSource],
-    read_vshards: &crate::types::ReadShards,
-    captures: &mut Vec<DistributedReadCapture>,
-) -> crate::Result<()> {
-    if scope.txn_id.is_none() {
-        return Ok(());
-    }
-    for source in sources {
-        let GatheredSource::Collection(collection) = source else {
-            continue;
-        };
-        let scan_plan = read_set_scan_plan(
-            state,
-            scope.database_id,
-            scope.tenant_id,
-            ScanSide::read_set_only(collection),
-        )?;
-        captures.push(DistributedReadCapture {
-            scan_plan,
-            read_vshards: read_vshards.clone(),
-        });
-    }
-    Ok(())
-}
-
 /// The rows of a search-hit join input, inlined or spilled as a `ProviderScan`.
 async fn search_hits_input(
     state: &SharedState,
@@ -210,14 +337,9 @@ async fn search_hits_input(
     child: PhysicalPlan,
     can_spill: bool,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
-    match Box::pin(materialize_child_rows(state, scope, captures, child)).await? {
-        ChildRows::Rows { rows, sources } => {
-            embed_materialized_rows(state, scope, rows, sources, can_spill).await
-        }
-        ChildRows::Passthrough(_) => Err(crate::Error::Internal {
-            detail: "a search join input resolved to a root result".into(),
-        }),
-    }
+    let ChildRows { rows, sources } =
+        Box::pin(materialize_child_rows(state, scope, captures, child)).await?;
+    embed_materialized_rows(state, scope, rows, sources, can_spill).await
 }
 
 /// Gather a HashJoin build collection across all vShards and return it as a

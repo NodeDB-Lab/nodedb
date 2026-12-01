@@ -45,13 +45,22 @@ use super::{
 /// every base collection is captured exactly once and taken exactly once at the
 /// true root; a nested `Exchange` that itself resolves to `Gathered` returns its
 /// already-taken captures up unchanged.
-pub(super) async fn resolve_exchange(
+pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
     state: &SharedState,
     ctx: ReadScope<'_>,
     plan: PhysicalPlan,
     captures: &mut Vec<DistributedReadCapture>,
 ) -> crate::Result<Resolved> {
     match plan {
+        PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => {
+            match Box::pin(resolve_exchange(state, ctx, *inner, captures)).await? {
+                Resolved::Plan(p) => Ok(Resolved::Plan(Box::new(PhysicalPlan::Query(
+                    QueryOp::UnbudgetedScan(p),
+                )))),
+                other @ (Resolved::Gathered(..) | Resolved::Stream(..)) => Ok(other),
+            }
+        }
+
         // Root-level Gather: fan child to all vShards and merge. First resolve any
         // Exchange{Broadcast} nodes nested inside the child (e.g. a HashJoin's
         // build side) so the plan fanned to cores is self-contained — no
