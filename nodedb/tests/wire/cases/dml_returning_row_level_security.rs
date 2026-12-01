@@ -43,7 +43,7 @@ async fn seed(server: &TestServer, collection: &str, user: &str) {
             .await
             .unwrap_or_else(|e| panic!("seed {collection}/{id}: {e}"));
     }
-    create_user(server, user).await;
+    server.create_user(user, PASSWORD, ROLE).await;
     server
         .exec(&format!(
             "CREATE RLS POLICY {collection}_owner ON {collection} FOR READ \
@@ -51,17 +51,6 @@ async fn seed(server: &TestServer, collection: &str, user: &str) {
         ))
         .await
         .unwrap_or_else(|e| panic!("create read policy on {collection}: {e}"));
-}
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
 }
 
 /// Rows `user` sees from `sql`, each row's columns joined by `|`.
@@ -243,7 +232,7 @@ async fn merge_returning_hides_rows_the_read_policy_excludes() {
             .await
             .unwrap_or_else(|e| panic!("seed merge source {id}: {e}"));
     }
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, ROLE).await;
     server
         .exec(
             "CREATE RLS POLICY merge_tgt_owner ON ret_rls_merge_tgt FOR READ \
@@ -327,7 +316,7 @@ async fn insert_returning_hides_rows_the_read_policy_excludes() {
         )
         .await
         .expect("create ret_rls_insert");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, ROLE).await;
     server
         .exec(
             "CREATE RLS POLICY ret_rls_insert_owner ON ret_rls_insert FOR READ \
@@ -381,7 +370,7 @@ async fn insert_returning_filters_on_a_column_outside_the_projection() {
         )
         .await
         .expect("create ret_rls_insert_proj");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, ROLE).await;
     server
         .exec(
             "CREATE RLS POLICY ret_rls_insert_proj_owner ON ret_rls_insert_proj FOR READ \
@@ -427,7 +416,7 @@ async fn kv_insert_returning_hides_rows_the_read_policy_excludes() {
         )
         .await
         .expect("create ret_rls_kv");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, ROLE).await;
     server
         .exec(
             "CREATE RLS POLICY ret_rls_kv_owner ON ret_rls_kv FOR READ \

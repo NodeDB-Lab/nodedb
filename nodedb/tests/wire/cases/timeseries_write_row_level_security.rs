@@ -19,21 +19,6 @@ use crate::harness::TestServer;
 
 const PASSWORD: &str = "ts-write-rls-secret-42";
 
-/// The least privilege that can run the DML under test, so a denial is the
-/// policy's doing and not the RBAC layer's.
-const ROLE: &str = "readwrite";
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
-}
-
 /// A timeseries collection plus the user the tests authenticate as.
 async fn seed(server: &TestServer, collection: &str, user: &str) {
     server
@@ -44,7 +29,7 @@ async fn seed(server: &TestServer, collection: &str, user: &str) {
         ))
         .await
         .unwrap_or_else(|e| panic!("create {collection}: {e}"));
-    create_user(server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
 }
 
 /// Restrict writes on `collection` to rows the authenticated principal owns.

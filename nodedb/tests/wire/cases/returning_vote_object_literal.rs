@@ -13,7 +13,7 @@ use nodedb_test_support::native_harness::{open_trust_session, send_sql};
 use nodedb_types::Value;
 
 use super::materialized_sum_cross_shard_expanders::{balance, sum_fixture};
-use super::returning_vote_row_level_security::{create_user, policed};
+use super::returning_vote_row_level_security::{PASSWORD, policed};
 use super::returning_vote_single_shard::{create, native, native_error, only_value, rows_of};
 use super::returning_vote_single_shard_engines::admitted_txns;
 use crate::harness::TestServer;
@@ -172,7 +172,7 @@ async fn a_list_that_cannot_fail_keeps_the_direct_path() {
 async fn a_refused_object_literal_fails_with_insufficient_privilege() {
     let server = TestServer::start().await;
     let user = "rvo_rls_user";
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     policed(&server, "rvo_rls", user).await;
     let mut stream = open_trust_session(server.native_port, user).await;
 

@@ -34,21 +34,6 @@ use crate::harness::TestServer;
 
 const PASSWORD: &str = "objlit-rls-secret-42";
 
-/// The least privilege that can run the DML under test, so a denial is the
-/// policy's doing and not the RBAC layer's.
-const ROLE: &str = "readwrite";
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
-}
-
 /// Restrict writes on `collection` to rows the authenticated principal owns.
 async fn write_policy(server: &TestServer, policy: &str, collection: &str) {
     server
@@ -136,7 +121,7 @@ async fn a_violating_object_literal_insert_is_rejected_and_a_conforming_one_succ
         .exec("CREATE COLLECTION objlit_ins")
         .await
         .expect("create document collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "objlit_ins_owner", "objlit_ins").await;
 
     assert_rls_denied(
@@ -181,7 +166,7 @@ async fn a_violating_object_literal_upsert_is_rejected_and_a_conforming_one_succ
         ))
         .await
         .expect("seed the row the upsert will target");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "objlit_ups_owner", "objlit_ups").await;
 
     assert_rls_denied(
@@ -230,7 +215,7 @@ async fn a_violating_object_literal_insert_is_rejected_on_a_kv_collection() {
         )
         .await
         .expect("create kv collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "objlit_kv_owner", "objlit_kv").await;
 
     assert_rls_denied(
@@ -279,7 +264,7 @@ async fn object_literal_returns_no_rows_so_a_read_policy_has_nothing_to_narrow()
         .exec("INSERT INTO objlit_ret { id: 'theirs', owner: 'alice', note: 'secret' }")
         .await
         .expect("seed a row owned by someone else");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     server
         .exec(
             "CREATE RLS POLICY objlit_ret_read ON objlit_ret FOR READ \
@@ -338,7 +323,7 @@ async fn a_returning_insert_is_answered_on_its_row_not_on_its_clause() {
         .exec("CREATE COLLECTION objlit_echo")
         .await
         .expect("create document collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "objlit_echo_owner", "objlit_echo").await;
 
     // Conforming rows: the only thing that could refuse these is the policy,
@@ -400,7 +385,7 @@ async fn collections_without_a_write_policy_are_unaffected() {
         )
         .await
         .expect("create kv collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
 
     for sql in [
         "INSERT INTO objlit_free { id: 'f1', owner: 'alice' }",

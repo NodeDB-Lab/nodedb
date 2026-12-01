@@ -12,22 +12,6 @@ use crate::harness::TestServer;
 
 const PASSWORD: &str = "write-rls-secret-42";
 
-/// The role the probing user holds. `readwrite` is the least privilege that can
-/// run the DML under test, so a denial here is the policy's doing and not the
-/// RBAC layer's.
-const ROLE: &str = "readwrite";
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
-}
-
 /// Create `collection` with two rows — `r_mine` owned by `user`, `r_theirs`
 /// owned by `alice` — and a probing user with no policy yet.
 async fn seed(server: &TestServer, collection: &str, user: &str) {
@@ -48,7 +32,7 @@ async fn seed(server: &TestServer, collection: &str, user: &str) {
             .await
             .unwrap_or_else(|e| panic!("seed {collection}/{id}: {e}"));
     }
-    create_user(server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
 }
 
 /// Run `sql` as `user`, returning the server's error message on failure.
@@ -297,7 +281,7 @@ async fn merge_write_arms_are_gated_by_the_target_policy() {
             .await
             .unwrap_or_else(|e| panic!("seed merge source {id}: {e}"));
     }
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     server
         .exec(
             "CREATE RLS POLICY w_rls_merge_owner ON w_rls_merge_tgt FOR WRITE \

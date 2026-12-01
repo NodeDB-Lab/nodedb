@@ -10,21 +10,6 @@ use crate::harness::TestServer;
 
 const PASSWORD: &str = "kv-write-rls-secret-42";
 
-/// The least privilege that can run the DML under test, so a denial is the
-/// policy's doing and not the RBAC layer's.
-const ROLE: &str = "readwrite";
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
-}
-
 /// Restrict writes on `collection` to rows the authenticated principal owns.
 async fn write_policy(server: &TestServer, policy: &str, collection: &str) {
     server
@@ -85,7 +70,7 @@ async fn seed(server: &TestServer, collection: &str, user: &str) {
             .await
             .unwrap_or_else(|e| panic!("seed {collection}/{id}: {e}"));
     }
-    create_user(server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
 }
 
 /// A literal `UPDATE` lowers to `KvOp::FieldSet`, whose merged body is
@@ -199,7 +184,7 @@ async fn conflict_update_arithmetic_is_gated_and_computed_correctly() {
             .await
             .unwrap_or_else(|e| panic!("seed kv_rls_incr/{id}: {e}"));
     }
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "kv_rls_incr_owner", "kv_rls_incr").await;
 
     // The assignment touches only `n`, so the merged owner stays alice's
