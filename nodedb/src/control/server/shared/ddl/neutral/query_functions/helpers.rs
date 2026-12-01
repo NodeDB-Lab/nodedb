@@ -44,12 +44,13 @@ pub fn value_to_decimal(v: &Value) -> Option<rust_decimal::Decimal> {
 
 /// The text a typed cell matches as: the text a plain row stores it as.
 ///
-/// A string, UUID or ULID is itself, a Decimal or duration its text, and an
-/// instant its ISO 8601 text. Any other value has no text form.
+/// Primary-key scalars render via [`nodedb_types::value_to_pk_string`], and
+/// durations / instants keep their text formatting.
 pub fn value_text(v: &Value) -> Option<String> {
+    if let Some(pk) = nodedb_types::value_to_pk_string(v) {
+        return Some(pk);
+    }
     match v {
-        Value::String(s) | Value::Uuid(s) | Value::Ulid(s) => Some(s.clone()),
-        Value::Decimal(d) => Some(d.to_string()),
         Value::Duration(d) => Some(d.to_string()),
         Value::DateTime(dt) | Value::NaiveDateTime(dt) => Some(dt.to_string()),
         _ => None,
@@ -103,4 +104,17 @@ pub fn empty_result() -> Vec<DdlResult> {
         vec!["result".to_string()],
         Vec::new(),
     ))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::value_text;
+    use nodedb_types::Value;
+
+    #[test]
+    fn value_text_renders_integer_and_text_keys() {
+        assert_eq!(value_text(&Value::Integer(42)).as_deref(), Some("42"));
+        assert_eq!(value_text(&Value::String("a".into())).as_deref(), Some("a"));
+        assert_eq!(value_text(&Value::Null), None);
+    }
 }

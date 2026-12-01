@@ -46,7 +46,7 @@ pub fn binding_join_keys(
 
     let mut keys: Vec<String> = Vec::new();
     for row in rows {
-        if let Some(value) = string_value(row.get(&binding.join_column)) {
+        if let Some(value) = super::materialized_sum_delta::binding_join_value(binding, row) {
             keys.push(value);
         }
     }
@@ -60,7 +60,7 @@ pub fn binding_join_keys(
         Some(UpdateValue::Literal(bytes)) => {
             if !rows.is_empty()
                 && let Ok(decoded) = nodedb_types::json_from_msgpack(bytes)
-                && let Some(value) = string_value(Some(&decoded))
+                && let Some(value) = super::materialized_sum_delta::join_key_string(Some(&decoded))
             {
                 keys.push(value);
             }
@@ -73,7 +73,9 @@ pub fn binding_join_keys(
                 let evaluated = expr
                     .eval(&nodedb_types::Value::from(row.clone()), crs)
                     .map_err(crate::Error::from)?;
-                if let Some(value) = string_value(Some(&serde_json::Value::from(evaluated))) {
+                if let Some(value) = super::materialized_sum_delta::join_key_string(Some(
+                    &serde_json::Value::from(evaluated),
+                )) {
                     keys.push(value);
                 }
             }
@@ -105,12 +107,6 @@ pub fn missing_join_key<'a>(
             .iter()
             .any(|entry| entry.addresses(target_collection, key))
     })
-}
-
-/// A join value is a STRING or it is nothing — the same rule the delta fold
-/// applies, so the two cannot disagree about which rows participate.
-fn string_value(value: Option<&serde_json::Value>) -> Option<String> {
-    value.and_then(|v| v.as_str()).map(str::to_string)
 }
 
 #[cfg(test)]
@@ -248,6 +244,27 @@ mod tests {
         assert_eq!(
             missing_join_key("audit_totals", &["a1".to_string()], &resolved),
             Some("a1")
+        );
+    }
+
+    #[test]
+    fn integer_join_keys_and_assignments_resolve() {
+        let literal = nodedb_types::json_to_msgpack(&serde_json::json!(9)).expect("encode");
+        let updates = vec![("account_id".to_string(), UpdateValue::Literal(literal))];
+        let rows = vec![
+            serde_json::json!({"account_id": 1, "amount": 10}),
+            serde_json::json!({"account_id": 2, "amount": 5}),
+        ];
+        let keys = binding_join_keys(
+            &binding(),
+            &updates,
+            &rows,
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("fold succeeds");
+        assert_eq!(
+            keys,
+            vec!["1".to_string(), "2".to_string(), "9".to_string()]
         );
     }
 }

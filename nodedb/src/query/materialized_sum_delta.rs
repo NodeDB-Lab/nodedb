@@ -22,16 +22,35 @@ use nodedb_physical::physical_plan::MaterializedSumBinding;
 /// The row's join-key value, or `None` when the row does not participate in the
 /// binding at all.
 ///
-/// A join value is a STRING or it is nothing — the same rule
-/// [`binding_join_keys`](super::materialized_sum_keys::binding_join_keys)
-/// applies, so the two cannot disagree about which rows participate.
+/// Renders non-null scalar values (strings, numbers, booleans) into the
+/// primary-key text format so integer and boolean keys match Control-Plane
+/// target resolution.
 pub fn binding_join_value(
     binding: &MaterializedSumBinding,
     doc: &serde_json::Value,
 ) -> Option<String> {
-    doc.get(&binding.join_column)
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+    join_key_string(doc.get(&binding.join_column))
+}
+
+/// Render a JSON field value into the primary-key string form shared with
+/// `nodedb_types::value_to_pk_string`. Non-scalar and null values return `None`.
+pub(crate) fn join_key_string(value: Option<&serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Some(u.to_string())
+            } else {
+                n.as_f64().map(|f| f.to_string())
+            }
+        }
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            None
+        }
+    }
 }
 
 /// Evaluate the binding's value expression against one row image.
@@ -153,6 +172,25 @@ mod tests {
             binding_amount(&binding(), &doc, &nodedb_crs::CrsContext::builtin_only())
                 .expect("evaluate"),
             Decimal::from_str("1500.75").expect("decimal")
+        );
+    }
+
+    #[test]
+    fn integer_join_values_coalesce_per_account() {
+        let docs = vec![
+            serde_json::json!({"account_id": 1, "amount": 10}),
+            serde_json::json!({"account_id": 1, "amount": 5}),
+            serde_json::json!({"account_id": 2, "amount": 7}),
+        ];
+        let deltas =
+            binding_insert_deltas(&binding(), &docs, &nodedb_crs::CrsContext::builtin_only())
+                .expect("fold succeeds");
+        assert_eq!(
+            deltas,
+            vec![
+                ("1".to_string(), Decimal::from_str("15").expect("decimal")),
+                ("2".to_string(), Decimal::from_str("7").expect("decimal")),
+            ]
         );
     }
 }

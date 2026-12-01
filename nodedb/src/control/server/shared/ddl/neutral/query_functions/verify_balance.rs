@@ -137,8 +137,10 @@ pub async fn verify_balance(
     let mut checked = 0u64;
 
     for target_doc in &target_docs {
-        let doc_id = target_doc
-            .get("id")
+        let doc_id = coll
+            .single_declared_key()
+            .and_then(|pk| target_doc.get(pk))
+            .or_else(|| target_doc.get("id"))
             .or_else(|| target_doc.get("_id"))
             .and_then(value_text)
             .unwrap_or_default();
