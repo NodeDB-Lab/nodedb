@@ -35,12 +35,14 @@ impl SessionStore {
     ) {
         self.write_session(addr, |session| {
             let buffer_len = session.tx_buffer.len();
+            let dp_staged_len = session.tx_dp_staged.len();
             let pending_offset_len = session.pending_offset_commits.len();
             let pending_inference_len = session.pending_field_inference.len();
             let pending_publish_len = session.pending_publishes.len();
             session.savepoints.push(SavepointEntry {
                 name,
                 buffer_len,
+                dp_staged_len,
                 pending_offset_len,
                 pending_inference_len,
                 ddl_buffer_len,
@@ -89,6 +91,7 @@ impl SessionStore {
                 .rposition(|e| e.name == name)
                 .ok_or_else(|| crate::Error::from(NodeDbError::unknown_savepoint(name)))?;
             let buffer_len = session.savepoints[pos].buffer_len;
+            let dp_staged_len = session.savepoints[pos].dp_staged_len;
             let pending_offset_len = session.savepoints[pos].pending_offset_len;
             let pending_inference_len = session.savepoints[pos].pending_inference_len;
             let ddl_buffer_len = session.savepoints[pos].ddl_buffer_len;
@@ -101,6 +104,7 @@ impl SessionStore {
             }
             session.tx_buffer.truncate(buffer_len);
             session.tx_lease_scopes.truncate(buffer_len);
+            session.tx_dp_staged.truncate(dp_staged_len);
             session.tx_body_tasks.retain(|index| *index < buffer_len);
             session
                 .tx_ts_preview_rejected
@@ -259,5 +263,54 @@ mod tests {
             let public = crate::error_classify::classify(&error.expect_err("no session"));
             assert_eq!(public.code(), ErrorCode::NO_ACTIVE_SQL_TRANSACTION);
         }
+    }
+
+    #[test]
+    fn rollback_to_savepoint_truncates_dp_staged_markers_and_lease_holds() {
+        use super::super::super::state::DpStagedMarker;
+
+        let store = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:6017".parse().expect("address");
+        store.ensure_session(addr);
+        store.begin(addr).expect("begin");
+
+        let scope_before = Arc::new(QueryLeaseScope::empty());
+        let scope_after = Arc::new(QueryLeaseScope::empty());
+        assert!(store.record_dp_staged(
+            addr,
+            DpStagedMarker {
+                vshard_id: VShardId::new(1),
+                database_id: DatabaseId::DEFAULT,
+                collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "before"),
+                incarnation_kind: nodedb_cluster::calvin::types::IncarnationKind::Collection,
+                sum_targets: Vec::new(),
+                adds_storage: true,
+                lease_scope: Some(Arc::clone(&scope_before)),
+            },
+        ));
+        store.create_savepoint(addr, "sp".into(), 1, 0);
+        assert!(store.record_dp_staged(
+            addr,
+            DpStagedMarker {
+                vshard_id: VShardId::new(2),
+                database_id: DatabaseId::DEFAULT,
+                collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "after"),
+                incarnation_kind: nodedb_cluster::calvin::types::IncarnationKind::Collection,
+                sum_targets: Vec::new(),
+                adds_storage: false,
+                lease_scope: Some(Arc::clone(&scope_after)),
+            },
+        ));
+        assert_eq!(Arc::strong_count(&scope_after), 2);
+
+        store
+            .rollback_to_savepoint(addr, "sp")
+            .expect("rollback to savepoint");
+        let markers = store.dp_staged_markers(addr);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].vshard_id, VShardId::new(1));
+        drop(markers);
+        assert_eq!(Arc::strong_count(&scope_before), 2);
+        assert_eq!(Arc::strong_count(&scope_after), 1);
     }
 }

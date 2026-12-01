@@ -20,7 +20,22 @@ use crate::control::lease::QueryLeaseScope;
 use crate::event::cdc::CdcOffset;
 use crate::types::{DatabaseId, TenantId, TxnId, VShardId};
 
+use nodedb_cluster::calvin::types::IncarnationKind;
 use nodedb_physical::physical_task::PhysicalTask;
+use nodedb_types::QualifiedCollection;
+
+/// Metadata marker for a write staged directly on the Data Plane for this
+/// transaction without pushing per-row [`PhysicalTask`]s into `tx_buffer`.
+#[derive(Clone)]
+pub struct DpStagedMarker {
+    pub vshard_id: VShardId,
+    pub database_id: DatabaseId,
+    pub collection: QualifiedCollection,
+    pub incarnation_kind: IncarnationKind,
+    pub sum_targets: Vec<String>,
+    pub adds_storage: bool,
+    pub lease_scope: Option<Arc<QueryLeaseScope>>,
+}
 
 /// One entry on the transaction's savepoint stack.
 ///
@@ -35,6 +50,8 @@ pub struct SavepointEntry {
     pub name: String,
     /// `tx_buffer` length captured when the savepoint was established.
     pub buffer_len: usize,
+    /// `tx_dp_staged` length captured when the savepoint was established.
+    pub dp_staged_len: usize,
     /// `pending_offset_commits` length captured when the savepoint was established.
     pub pending_offset_len: usize,
     /// `pending_field_inference` length captured when the savepoint was established.
@@ -140,6 +157,9 @@ pub struct ConnSession {
     /// aligned with `tx_buffer`; a statement scope is shared by every task it
     /// buffers, keeping descriptor admission alive until transaction cleanup.
     pub tx_lease_scopes: Vec<Option<Arc<QueryLeaseScope>>>,
+    /// Markers for writes staged directly on the Data Plane for this
+    /// transaction without pushing per-row `PhysicalTask`s into `tx_buffer`.
+    pub tx_dp_staged: Vec<DpStagedMarker>,
     /// Indexes into `tx_buffer` of the tasks a trigger body buffered. COMMIT
     /// commits their rows under `Trigger`, so they fire no trigger.
     pub tx_body_tasks: BTreeSet<usize>,
@@ -313,6 +333,7 @@ impl ConnSession {
             identity: None,
             tx_buffer: Vec::new(),
             tx_lease_scopes: Vec::new(),
+            tx_dp_staged: Vec::new(),
             tx_body_tasks: BTreeSet::new(),
             tx_ts_preview_rejected: BTreeMap::new(),
             tx_snapshot: None,

@@ -47,6 +47,7 @@ impl SessionStore {
                 session.tx_reservation_owner = None;
                 session.tx_id = Some(TxnId::new(NEXT_TXN_ID.fetch_add(1, Ordering::Relaxed)));
                 session.tx_vshards.clear();
+                session.tx_dp_staged.clear();
                 Ok(())
             }
             TransactionState::InBlock => {
@@ -145,7 +146,8 @@ impl SessionStore {
         self.write_session(addr, |session| {
             debug_assert_eq!(session.tx_buffer.len(), session.tx_lease_scopes.len());
             let buffer = std::mem::take(&mut session.tx_buffer);
-            let lease_scopes = std::mem::take(&mut session.tx_lease_scopes);
+            let mut lease_scopes = std::mem::take(&mut session.tx_lease_scopes);
+            lease_scopes.extend(session.tx_dp_staged.drain(..).map(|m| m.lease_scope));
             session.tx_body_tasks.clear();
             session.tx_ts_preview_rejected.clear();
             session.tx_state = TransactionState::Idle;
@@ -175,6 +177,7 @@ impl SessionStore {
                 debug_assert_eq!(session.tx_buffer.len(), session.tx_lease_scopes.len());
                 session.tx_buffer.clear();
                 session.tx_lease_scopes.clear();
+                session.tx_dp_staged.clear();
                 session.tx_body_tasks.clear();
                 session.tx_ts_preview_rejected.clear();
                 session.pending_publishes.clear();

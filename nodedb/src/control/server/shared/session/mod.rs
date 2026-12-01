@@ -85,7 +85,8 @@ pub use self::staging_gate::{
 };
 pub(crate) use self::state::now_unix_ms;
 pub use self::state::{
-    ConnSession, CursorState, PendingFieldInference, PendingOffsetCommit, TransactionState,
+    ConnSession, CursorState, DpStagedMarker, PendingFieldInference, PendingOffsetCommit,
+    TransactionState,
 };
 pub use self::statement_timeout::{InvalidStatementTimeout, parse_statement_timeout};
 pub use self::store::SessionStore;

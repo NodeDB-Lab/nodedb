@@ -11,8 +11,28 @@ use crate::control::lease::QueryLeaseScope;
 
 use super::super::connection::SessionId;
 use super::super::read_set::ReadSetEntry;
-use super::super::state::TransactionState;
+use super::super::state::{ConnSession, DpStagedMarker, TransactionState};
 use super::super::store::SessionStore;
+
+/// Distinct descriptor-lease scopes currently held across buffered writes and
+/// Data-Plane staged markers, deduplicated by pointer identity.
+pub(in crate::control::server::shared::session) fn unique_session_lease_scopes(
+    session: &ConnSession,
+) -> Vec<&Arc<QueryLeaseScope>> {
+    let mut scopes: Vec<&Arc<QueryLeaseScope>> = Vec::new();
+    let all = session.tx_lease_scopes.iter().flatten().chain(
+        session
+            .tx_dp_staged
+            .iter()
+            .filter_map(|marker| marker.lease_scope.as_ref()),
+    );
+    for scope in all {
+        if !scopes.iter().any(|seen| Arc::ptr_eq(seen, scope)) {
+            scopes.push(scope);
+        }
+    }
+    scopes
+}
 
 impl SessionStore {
     /// Append captured read-set entries for write conflict detection.
@@ -79,6 +99,30 @@ impl SessionStore {
         .unwrap_or(false)
     }
 
+    /// Record a marker for a write staged directly on the Data Plane during an
+    /// active transaction block without pushing per-row `PhysicalTask`s into
+    /// `tx_buffer`. Inserts `marker.vshard_id` into `tx_vshards` so overlay
+    /// teardown and savepoints include it.
+    pub fn record_dp_staged(&self, addr: impl Into<SessionId>, marker: DpStagedMarker) -> bool {
+        self.write_session(addr, |session| {
+            if session.tx_state == TransactionState::InBlock {
+                session.tx_vshards.insert(marker.vshard_id);
+                session.tx_dp_staged.push(marker);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    /// Clone the current transaction's DP-staged write markers without
+    /// consuming them or leaving the block.
+    pub fn dp_staged_markers(&self, addr: impl Into<SessionId>) -> Vec<DpStagedMarker> {
+        self.read_session(addr, |s| s.tx_dp_staged.clone())
+            .unwrap_or_default()
+    }
+
     /// Mark every task buffered since `start` as a trigger body's.
     pub fn mark_body_tasks_since(&self, addr: impl Into<SessionId>, start: usize) {
         self.write_session(addr, |session| {
@@ -134,13 +178,7 @@ impl SessionStore {
     /// task it produced.
     pub fn tx_descriptor_versions(&self, addr: impl Into<SessionId>) -> Vec<(DescriptorId, u64)> {
         self.read_session(addr, |session| {
-            let mut scopes: Vec<&Arc<QueryLeaseScope>> = Vec::new();
-            for scope in session.tx_lease_scopes.iter().flatten() {
-                if !scopes.iter().any(|seen| Arc::ptr_eq(seen, scope)) {
-                    scopes.push(scope);
-                }
-            }
-            scopes
+            unique_session_lease_scopes(session)
                 .into_iter()
                 .flat_map(|scope| scope.descriptor_versions().iter().cloned())
                 .collect()
@@ -149,13 +187,11 @@ impl SessionStore {
     }
 
     /// The retryable error if this node lost a lease any of this
-    /// transaction's buffered statements holds, else `None`.
+    /// transaction's buffered statements or DP-staged markers holds, else `None`.
     pub fn tx_lease_revoked(&self, addr: impl Into<SessionId>) -> Option<crate::Error> {
         self.read_session(addr, |session| {
-            session
-                .tx_lease_scopes
-                .iter()
-                .flatten()
+            unique_session_lease_scopes(session)
+                .into_iter()
                 .find_map(|scope| scope.check_not_revoked().err())
         })
         .flatten()
@@ -246,5 +282,109 @@ mod tests {
 
         store.rollback(addr).expect("rollback");
         assert!(store.ts_preview_rejected(addr).is_empty());
+    }
+
+    fn dp_marker(
+        vshard_id: u32,
+        collection: &str,
+        lease_scope: Option<std::sync::Arc<crate::control::lease::QueryLeaseScope>>,
+    ) -> super::super::super::state::DpStagedMarker {
+        super::super::super::state::DpStagedMarker {
+            vshard_id: VShardId::new(vshard_id),
+            database_id: DatabaseId::DEFAULT,
+            collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, collection),
+            incarnation_kind: nodedb_cluster::calvin::types::IncarnationKind::Collection,
+            sum_targets: Vec::new(),
+            adds_storage: true,
+            lease_scope,
+        }
+    }
+
+    #[tokio::test]
+    async fn record_dp_staged_tracks_vshards_leases_and_clears_on_commit_and_rollback() {
+        use crate::bridge::dispatch::Dispatcher;
+        use crate::control::lease::QueryLeaseScope;
+        use crate::control::state::SharedState;
+        use crate::wal::WalManager;
+        use nodedb_cluster::{DescriptorId, DescriptorKind};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("dp-staged-buffer.wal")).expect("wal"),
+        );
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+
+        let desc_a = DescriptorId::new(
+            DatabaseId::DEFAULT.as_u64(),
+            1,
+            DescriptorKind::Collection,
+            "orders",
+        );
+        let desc_b = DescriptorId::new(
+            DatabaseId::DEFAULT.as_u64(),
+            1,
+            DescriptorKind::Collection,
+            "items",
+        );
+        state.lease_refcount.increment(&desc_a, 3);
+        state.lease_refcount.increment(&desc_b, 5);
+        let scope_a = Arc::new(QueryLeaseScope::new(vec![(desc_a.clone(), 3)], &state).expect("a"));
+        let scope_b = Arc::new(QueryLeaseScope::new(vec![(desc_b.clone(), 5)], &state).expect("b"));
+
+        let store = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:5312".parse().expect("addr");
+        store.ensure_session(addr);
+
+        // Outside a transaction block, recording does nothing.
+        assert!(!store.record_dp_staged(addr, dp_marker(4, "orders", Some(Arc::clone(&scope_a)))));
+        assert!(store.dp_staged_markers(addr).is_empty());
+
+        store.begin(addr).expect("begin");
+        assert!(store.record_dp_staged(addr, dp_marker(4, "orders", Some(Arc::clone(&scope_a)))));
+        // Sharing the same scope across markers must deduplicate descriptor versions.
+        assert!(store.record_dp_staged(addr, dp_marker(7, "orders", Some(Arc::clone(&scope_a)))));
+        assert!(store.record_dp_staged(addr, dp_marker(7, "items", Some(Arc::clone(&scope_b)))));
+
+        let (_txn_id, mut vshards) = store.txn_identity(addr);
+        vshards.sort_by_key(|v| v.as_u32());
+        assert_eq!(vshards, vec![VShardId::new(4), VShardId::new(7)]);
+        assert_eq!(store.dp_staged_markers(addr).len(), 3);
+        assert_eq!(
+            store.tx_descriptor_versions(addr),
+            vec![(desc_a.clone(), 3), (desc_b.clone(), 5)]
+        );
+        assert_eq!(store.own_lease_hold_count(addr, &desc_a, 3), 1);
+        assert!(store.tx_lease_revoked(addr).is_none());
+
+        state.lease_runtime.holders.revoke(&[desc_b]);
+        assert!(matches!(
+            store.tx_lease_revoked(addr),
+            Some(crate::Error::RetryableSchemaChanged { .. })
+        ));
+
+        let (tasks, holders) = store.commit(addr);
+        assert!(tasks.is_empty());
+        assert_eq!(holders.len(), 3);
+        assert!(store.dp_staged_markers(addr).is_empty());
+        assert!(store.txn_identity(addr).1.is_empty());
+        assert!(store.tx_descriptor_versions(addr).is_empty());
+        assert!(store.tx_lease_revoked(addr).is_none());
+        // Drained lease holders keep the scopes alive until `post_commit` drops them.
+        assert_eq!(Arc::strong_count(&scope_a), 3);
+        drop(holders);
+        assert_eq!(Arc::strong_count(&scope_a), 1);
+        assert_eq!(Arc::strong_count(&scope_b), 1);
+
+        // Rollback also clears `tx_dp_staged` and releases its scope holds.
+        store.begin(addr).expect("begin 2");
+        let scope_c = Arc::new(QueryLeaseScope::empty());
+        assert!(store.record_dp_staged(addr, dp_marker(9, "orders", Some(Arc::clone(&scope_c)))));
+        assert_eq!(Arc::strong_count(&scope_c), 2);
+        store.rollback(addr).expect("rollback");
+        assert!(store.dp_staged_markers(addr).is_empty());
+        assert!(store.txn_identity(addr).1.is_empty());
+        assert_eq!(Arc::strong_count(&scope_c), 1);
     }
 }
