@@ -114,8 +114,8 @@ pub enum ClusterArrayOp {
     /// Fan-out a cell write batch, partitioned by routing bucket.
     ///
     /// `cells` — list of `(tile_key, zerompk-encoded single-cell bytes)`.
-    /// The coordinator partitions these by the tile key's vShard and sends
-    /// each shard's subset via `coord_put`.
+    /// Autocommit partitions these into per-vShard `ArrayOp::Put` tasks for
+    /// Calvin execution.
     Put {
         array_id: ArrayId,
         /// zerompk-encoded `ArrayId` bytes for the wire request.

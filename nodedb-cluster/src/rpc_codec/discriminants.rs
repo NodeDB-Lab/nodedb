@@ -173,17 +173,14 @@ pub const RPC_REQUEST_REFUSAL: u8 = 59;
 pub const RPC_ORDINAL_FLOOR_REQ: u8 = 60;
 pub const RPC_ORDINAL_FLOOR_RESP: u8 = 61;
 
-// VShardMessageType discriminants for distributed array ops (u16, range 80-93).
+// VShardMessageType discriminants for distributed array ops (u16, range 80-93;
+// 84-87 unassigned).
 // These mirror `crate::wire::VShardMessageType` repr values and are declared
 // here so external code can reference them without importing the full enum.
 pub const VSHARD_ARRAY_SHARD_SLICE_REQ: u16 = 80;
 pub const VSHARD_ARRAY_SHARD_SLICE_RESP: u16 = 81;
 pub const VSHARD_ARRAY_SHARD_AGG_REQ: u16 = 82;
 pub const VSHARD_ARRAY_SHARD_AGG_RESP: u16 = 83;
-pub const VSHARD_ARRAY_SHARD_PUT_REQ: u16 = 84;
-pub const VSHARD_ARRAY_SHARD_PUT_RESP: u16 = 85;
-pub const VSHARD_ARRAY_SHARD_DELETE_REQ: u16 = 86;
-pub const VSHARD_ARRAY_SHARD_DELETE_RESP: u16 = 87;
 pub const VSHARD_ARRAY_SHARD_SURROGATE_BITMAP_REQ: u16 = 88;
 pub const VSHARD_ARRAY_SHARD_SURROGATE_BITMAP_RESP: u16 = 89;
 pub const VSHARD_ARRAY_SHARD_ELEMENTWISE_REQ: u16 = 90;

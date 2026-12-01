@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: BUSL-1.1
-//! End-to-end 3-node cluster test for Raft-native array cell-write replication
-//! (`ReplicatedWrite::ArrayCellPut`).
+//! End-to-end 3-node cluster test for array cell-write replication across
+//! replicas.
 //!
-//! Closes the cluster-lossy gap: a cluster `INSERT INTO ARRAY` must not execute
-//! on the shard owner's Data Plane without proposing to the shard's data Raft
-//! group — skipping the proposal leaves replicas never receiving the cells.
-//! The owner proposes
-//! `ArrayCellPut` to the data group; every replica re-executes it through the
-//! distributed apply loop (opening the array + dispatching to its local Data
-//! Plane) and binds each cell's carried surrogate to its coord tuple.
+//! A cluster `INSERT INTO ARRAY` expands per vShard and commits through Calvin,
+//! so every replica applies each slice's redo and binds each cell's carried
+//! surrogate to its coord tuple.
 //!
 //! `CREATE ARRAY` replicates through the metadata group, so the DDL runs once.
 //! Every node applies the catalog entry, which a follower's

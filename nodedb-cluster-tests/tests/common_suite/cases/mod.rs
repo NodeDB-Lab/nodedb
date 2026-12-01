@@ -18,6 +18,7 @@ mod bitemporal_txn_columnar;
 mod calvin_backup_cut_order;
 mod calvin_backup_cut_snapshot_install;
 mod calvin_cdc_net_kinds;
+mod calvin_cluster_array_autocommit;
 mod calvin_cluster_array_read_set;
 mod calvin_cluster_pgwire_e2e;
 mod calvin_dependent_read_commit;

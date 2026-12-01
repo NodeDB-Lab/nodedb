@@ -2,10 +2,9 @@
 
 //! Cell-to-tile partitioning for distributed array writes.
 //!
-//! Both `coord_put` and `coord_delete` receive a flat list of cells (or
-//! coord tuples) paired with their pre-computed tile keys. This module
-//! groups them by owning vShard, the vShard of the key's routing bucket
-//! from `array_vshard_for_tile`.
+//! Transaction buffering and Calvin autocommit write expansion partition a
+//! flat list of cells or coord tuples by owning vShard via
+//! `array_vshard_for_tile`.
 //!
 //! Callers pre-attach tile keys because the query planner already
 //! holds the schema and can compute them at planning time; doing the same

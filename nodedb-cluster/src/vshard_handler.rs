@@ -96,10 +96,6 @@ pub fn dispatch_by_type(envelope: &VShardEnvelope) -> DispatchTarget {
         VShardMessageType::ArrayShardSliceResp => DispatchTarget::ArrayCoordinator,
         VShardMessageType::ArrayShardAggReq => DispatchTarget::ArrayShard,
         VShardMessageType::ArrayShardAggResp => DispatchTarget::ArrayCoordinator,
-        VShardMessageType::ArrayShardPutReq => DispatchTarget::ArrayShard,
-        VShardMessageType::ArrayShardPutResp => DispatchTarget::ArrayCoordinator,
-        VShardMessageType::ArrayShardDeleteReq => DispatchTarget::ArrayShard,
-        VShardMessageType::ArrayShardDeleteResp => DispatchTarget::ArrayCoordinator,
         VShardMessageType::ArrayShardSurrogateBitmapReq => DispatchTarget::ArrayShard,
         VShardMessageType::ArrayShardSurrogateBitmapResp => DispatchTarget::ArrayCoordinator,
         VShardMessageType::ArrayShardElementwiseReq => DispatchTarget::ArrayShard,
@@ -149,7 +145,7 @@ pub enum DispatchTarget {
     SpatialCoordinator,
     /// Event Plane cross-shard delivery (trigger DML, CDC events).
     EventPlane,
-    /// Array shard: executes slice/agg/put/delete/surrogate-scan locally.
+    /// Array shard: executes slice, agg, elementwise, maint, or surrogate-scan locally.
     ArrayShard,
     /// Array coordinator: receives shard responses and merges them.
     ArrayCoordinator,
@@ -260,10 +256,6 @@ mod tests {
             VShardMessageType::ArrayShardSliceResp,
             VShardMessageType::ArrayShardAggReq,
             VShardMessageType::ArrayShardAggResp,
-            VShardMessageType::ArrayShardPutReq,
-            VShardMessageType::ArrayShardPutResp,
-            VShardMessageType::ArrayShardDeleteReq,
-            VShardMessageType::ArrayShardDeleteResp,
             VShardMessageType::ArrayShardSurrogateBitmapReq,
             VShardMessageType::ArrayShardSurrogateBitmapResp,
             VShardMessageType::ArrayShardElementwiseReq,

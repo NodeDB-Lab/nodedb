@@ -126,8 +126,6 @@ mod tests {
         let responses = [
             (81, VShardMessageType::ArrayShardSliceResp),
             (83, VShardMessageType::ArrayShardAggResp),
-            (85, VShardMessageType::ArrayShardPutResp),
-            (87, VShardMessageType::ArrayShardDeleteResp),
             (89, VShardMessageType::ArrayShardSurrogateBitmapResp),
             (91, VShardMessageType::ArrayShardElementwiseResp),
             (93, VShardMessageType::ArrayShardMaintResp),

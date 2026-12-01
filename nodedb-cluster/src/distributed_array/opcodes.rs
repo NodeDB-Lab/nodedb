@@ -14,14 +14,7 @@ pub const ARRAY_SHARD_SLICE_RESP: u32 = 81;
 pub const ARRAY_SHARD_AGG_REQ: u32 = 82;
 /// Shard → coordinator: partial aggregate result.
 pub const ARRAY_SHARD_AGG_RESP: u32 = 83;
-/// Coordinator → shard: write cell batch.
-pub const ARRAY_SHARD_PUT_REQ: u32 = 84;
-/// Shard → coordinator: put acknowledgement.
-pub const ARRAY_SHARD_PUT_RESP: u32 = 85;
-/// Coordinator → shard: delete cells by exact coords.
-pub const ARRAY_SHARD_DELETE_REQ: u32 = 86;
-/// Shard → coordinator: delete acknowledgement.
-pub const ARRAY_SHARD_DELETE_RESP: u32 = 87;
+// 84-87 are unassigned.
 /// Coordinator → shard: surrogate bitmap scan.
 pub const ARRAY_SHARD_SURROGATE_BITMAP_REQ: u32 = 88;
 /// Shard → coordinator: surrogate bitmap result.

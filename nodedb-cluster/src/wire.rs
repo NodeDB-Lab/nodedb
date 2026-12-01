@@ -131,14 +131,7 @@ pub enum VShardMessageType {
     ArrayShardAggReq = 82,
     /// Gather: shard responds with partial aggregate(s).
     ArrayShardAggResp = 83,
-    /// Coordinator forwards a cell write batch to the owning shard.
-    ArrayShardPutReq = 84,
-    /// Shard acknowledges a cell write batch.
-    ArrayShardPutResp = 85,
-    /// Coordinator forwards a coord-based delete to the owning shard.
-    ArrayShardDeleteReq = 86,
-    /// Shard acknowledges a coord-based delete.
-    ArrayShardDeleteResp = 87,
+    // 84-87 are unassigned.
     /// Scatter: coordinator requests a surrogate bitmap scan from a shard.
     ArrayShardSurrogateBitmapReq = 88,
     /// Gather: shard returns the surrogate bitmap for matching cells.
@@ -276,10 +269,7 @@ impl VShardMessageType {
             81 => VShardMessageType::ArrayShardSliceResp,
             82 => VShardMessageType::ArrayShardAggReq,
             83 => VShardMessageType::ArrayShardAggResp,
-            84 => VShardMessageType::ArrayShardPutReq,
-            85 => VShardMessageType::ArrayShardPutResp,
-            86 => VShardMessageType::ArrayShardDeleteReq,
-            87 => VShardMessageType::ArrayShardDeleteResp,
+            // 84-87 are unassigned.
             88 => VShardMessageType::ArrayShardSurrogateBitmapReq,
             89 => VShardMessageType::ArrayShardSurrogateBitmapResp,
             90 => VShardMessageType::ArrayShardElementwiseReq,
@@ -353,10 +343,6 @@ mod tests {
             VShardMessageType::ArrayShardSliceResp,
             VShardMessageType::ArrayShardAggReq,
             VShardMessageType::ArrayShardAggResp,
-            VShardMessageType::ArrayShardPutReq,
-            VShardMessageType::ArrayShardPutResp,
-            VShardMessageType::ArrayShardDeleteReq,
-            VShardMessageType::ArrayShardDeleteResp,
             VShardMessageType::ArrayShardSurrogateBitmapReq,
             VShardMessageType::ArrayShardSurrogateBitmapResp,
             VShardMessageType::ArrayShardElementwiseReq,

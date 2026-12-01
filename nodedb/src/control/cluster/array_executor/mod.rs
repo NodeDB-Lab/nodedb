@@ -29,7 +29,6 @@
 //!   the response-row parsers.
 //! - [`elementwise`]: the elementwise handler.
 //! - [`maint`]: the flush and compact handler.
-//! - [`write`]: write handlers (put, delete).
 //! - [`refusal`]: the typed cluster error a Data-Plane refusal answers with.
 
 mod elementwise;
@@ -38,6 +37,5 @@ mod maint;
 mod read;
 mod refusal;
 mod trait_impl;
-mod write;
 
 pub use executor::DataPlaneArrayExecutor;
