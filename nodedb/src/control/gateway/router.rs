@@ -301,6 +301,8 @@ pub fn is_task_vshard_scoped(plan: &PhysicalPlan) -> bool {
                 | MetaOp::RollbackToSavepoint { .. }
                 | MetaOp::DropTxnOverlay { .. }
                 | MetaOp::ResolveTxnPart { .. }
+                | MetaOp::StageSourcePage { .. }
+                | MetaOp::ClassifyStagedWrite { .. }
                 | MetaOp::TransactionBatch { .. }
                 | MetaOp::ApplyTransactionRedo { .. }
         )
@@ -534,6 +536,27 @@ mod tests {
                 plans: vec![],
                 part: 0,
                 max_part_bytes: 1024,
+            }),
+            PhysicalPlan::Meta(MetaOp::StageSourcePage {
+                txn_id,
+                stage_id: 1,
+                source_label: "src".into(),
+                join_col: "id".into(),
+                page_index: 0,
+                rows: vec![],
+            }),
+            PhysicalPlan::Meta(MetaOp::ClassifyStagedWrite {
+                txn_id,
+                stage_id: 1,
+                op: Box::new(DocumentOp::Truncate {
+                    collection: QualifiedCollection::new(DatabaseId::DEFAULT, "users"),
+                    restart_identity: false,
+                    resolved_sum_targets: vec![],
+                    declared_primary_key: None,
+                }),
+                part: 0,
+                max_part_bytes: 1024,
+                stage_direct: false,
             }),
             PhysicalPlan::Meta(MetaOp::ApplyTransactionRedo {
                 redo: vec![],

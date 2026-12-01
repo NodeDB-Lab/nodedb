@@ -74,6 +74,31 @@ impl CoreLoop {
         value: &[u8],
         valid: ValidTimeBounds,
     ) -> crate::Result<Vec<u8>> {
+        self.stage_encode_put_body_with_guards(
+            database_id,
+            tid,
+            collection,
+            surrogate,
+            value,
+            valid,
+            GuardScope::Document,
+        )
+    }
+
+    /// Encode a staged put body under an explicit [`GuardScope`], allowing
+    /// whole-row checks (`Document`) for inserts and assigned-field checks
+    /// (`Assigned`) for `MERGE UPDATE` arms.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::data::executor) fn stage_encode_put_body_with_guards(
+        &self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        surrogate: Surrogate,
+        value: &[u8],
+        valid: ValidTimeBounds,
+        guards: GuardScope<'_>,
+    ) -> crate::Result<Vec<u8>> {
         let config_key = (
             crate::types::DatabaseId::new(database_id),
             TenantId::new(tid),
@@ -81,20 +106,7 @@ impl CoreLoop {
         );
 
         // Apply typeguards and generated columns before encoding, matching
-        // the durable path. A staged put is judged whole.
-        //
-        // `value` is the body the staged statement carried in, never a row read
-        // back from the overlay or from base storage — the same invariant
-        // `CoreLoop::apply_point_put` states, and the reason this decode gates
-        // instead of failing: a body with no readable fields has no column for
-        // a generated expression to read or write, so it is staged as supplied.
-        // Mirroring the durable path here is the point — a staged body and its
-        // eventual COMMIT replay must agree on what was generated. Contrast
-        // `stage_apply_update` below, which decodes a body it just read out of
-        // the overlay and therefore propagates.
-        //
-        // The body derives under the install config and its CRS set. A
-        // pinned stage's are its proposer's, so every replica stages one body.
+        // the durable path.
         let install = self.install_doc_config(&config_key)?;
         let crs = self.install_crs_context();
         let value: Vec<u8> = if let Some(config) = install
@@ -105,10 +117,7 @@ impl CoreLoop {
             // or an instant into text.
             if let Ok(mut doc) = doc_format::decode_document_value(value) {
                 crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
-                    config,
-                    &mut doc,
-                    GuardScope::Document,
-                    &crs,
+                    config, &mut doc, guards, &crs,
                 )
                 .map_err(crate::Error::DataPlane)?;
                 if crate::data::executor::response_codec::is_native_row(value) {
@@ -145,7 +154,7 @@ impl CoreLoop {
                 strict_format::refuse_reserved_strict_field(
                     &config.storage_mode,
                     collection,
-                    GuardScope::Document,
+                    guards,
                     fields.keys(),
                 )?;
             }

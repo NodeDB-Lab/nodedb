@@ -295,7 +295,9 @@ macro_rules! match_returning_slot {
                 | MetaOp::ReadRedoStreamPage { .. }
                 | MetaOp::ApplyTransactionRedo { .. }
                 | MetaOp::RestoreRedo(_)
-                | MetaOp::SyncRefuse { .. },
+                | MetaOp::SyncRefuse { .. }
+                | MetaOp::StageSourcePage { .. }
+                | MetaOp::ClassifyStagedWrite { .. },
             )
             | PhysicalPlan::Array(
                 ArrayOp::OpenArray { .. }

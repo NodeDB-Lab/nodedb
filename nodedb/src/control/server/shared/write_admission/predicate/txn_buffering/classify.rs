@@ -391,7 +391,9 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | MetaOp::ReadRedoStreamPage { .. }
             | MetaOp::ResolveTxnPart { .. }
             | MetaOp::ApplyTransactionRedo { .. }
-            | MetaOp::RestoreRedo(_),
+            | MetaOp::RestoreRedo(_)
+            | MetaOp::StageSourcePage { .. }
+            | MetaOp::ClassifyStagedWrite { .. },
         ) => false,
 
         // ---- Meta: sync refusal — encoded, but autocommit-only ----
@@ -2200,6 +2202,27 @@ mod tests {
                 plans: Vec::new(),
                 part: 0,
                 max_part_bytes: 1024,
+            }),
+            PhysicalPlan::Meta(MetaOp::StageSourcePage {
+                txn_id: TxnId::new(1),
+                stage_id: 1,
+                source_label: "src".into(),
+                join_col: "id".into(),
+                page_index: 0,
+                rows: Vec::new(),
+            }),
+            PhysicalPlan::Meta(MetaOp::ClassifyStagedWrite {
+                txn_id: TxnId::new(1),
+                stage_id: 1,
+                op: Box::new(DocumentOp::Truncate {
+                    collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                    restart_identity: false,
+                    resolved_sum_targets: Vec::new(),
+                    declared_primary_key: None,
+                }),
+                part: 0,
+                max_part_bytes: 1024,
+                stage_direct: false,
             }),
         ];
         for p in &plans {

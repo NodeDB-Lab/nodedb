@@ -42,6 +42,7 @@ pub mod routing;
 pub mod set_op;
 pub mod sort_key;
 pub mod spatial;
+pub mod staged_classify;
 pub mod streaming;
 pub mod text;
 pub mod tiering;
@@ -104,6 +105,7 @@ pub use routing::plan_contains_cluster_partitioned_leaf;
 pub use set_op::SetOpKind;
 pub use sort_key::SortKeySpec;
 pub use spatial::{SpatialOp, SpatialPredicate};
+pub use staged_classify::StagedClassifyPage;
 pub use text::{ScoreScanBound, ScoreScanOrder, TextOp, TextRebuildProgress, TextScoreSpec};
 pub use tiering::{TierRead, TierSegment, TierSource, TieringError, TieringPlan};
 pub use timeseries::{

@@ -124,6 +124,62 @@ impl CoreLoop {
         self.stage_statement_unique_check(statement, config, &incoming)
     }
 
+    /// Judge all entries currently in `txn_overlays[txn_id]` for `coll_key`
+    /// against UNIQUE constraints after staging a statement directly into the
+    /// overlay, treating `written` surrogates as judged claims and prior
+    /// overlay entries as unjudged blockers.
+    pub(in crate::data::executor) fn stage_overlay_unique_post_state(
+        &self,
+        statement: &StagedStatement<'_>,
+        written: &HashSet<u32>,
+    ) -> crate::Result<()> {
+        if written.is_empty() {
+            return Ok(());
+        }
+        let collection = statement.coll_key.2.as_str();
+        let Some(config) = self.unique_config(statement.database_id, statement.tid, collection)
+        else {
+            return Ok(());
+        };
+        let Some(overlay) = self.txn_overlays.get(&statement.txn_id) else {
+            return Ok(());
+        };
+        let mut staged: Vec<(u32, Option<serde_json::Value>, bool)> = Vec::new();
+        for item in overlay.iter_for_collection(statement.coll_key) {
+            let (surrogate, value) = item?;
+            let is_judged = written.contains(&surrogate);
+            match &*value {
+                Staged::Put(body) => staged.push((
+                    surrogate,
+                    Some(self.decode_stored_document(config, body)?),
+                    is_judged,
+                )),
+                Staged::Tombstone => staged.push((surrogate, None, is_judged)),
+            }
+        }
+        let rows: Vec<PostImage<'_>> = staged
+            .iter()
+            .map(|(surrogate, doc, judged)| PostImage {
+                surrogate: *surrogate,
+                doc: doc.as_ref(),
+                judged: *judged,
+            })
+            .collect();
+        check_unique_post_state(
+            &UniqueScope {
+                sparse: &self.sparse,
+                maintained: &self.maintained_indexes,
+                database_id: statement.database_id,
+                tid: statement.tid,
+                collection,
+                paths: &config.index_paths,
+                base_visible: overlay.base_visible(statement.coll_key),
+                crs: &self.crs_context(),
+            },
+            &rows,
+        )
+    }
+
     /// Judge `incoming` against the transaction's post-state so far: the
     /// collection's other staged rows count with their staged images, and
     /// their base images no longer count. COMMIT judges the whole record again,

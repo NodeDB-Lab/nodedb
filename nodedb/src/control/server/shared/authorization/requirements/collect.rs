@@ -132,6 +132,48 @@ fn collect_requirements(plan: &PhysicalPlan, out: &mut Vec<AuthorizationRequirem
             PhysicalPlan::Meta(MetaOp::StageWrite { plan: nested }) => {
                 pending.push(nested);
             }
+            PhysicalPlan::Meta(MetaOp::StageSourcePage { .. }) => {}
+            PhysicalPlan::Meta(MetaOp::ClassifyStagedWrite {
+                op, stage_direct, ..
+            }) => {
+                let permission = if *stage_direct {
+                    Permission::Write
+                } else {
+                    Permission::Read
+                };
+                match op.as_ref() {
+                    DocumentOp::Merge {
+                        target_collection, ..
+                    }
+                    | DocumentOp::UpdateFromJoin {
+                        target_collection, ..
+                    } => add_collection_requirement(target_collection.as_str(), permission, out),
+                    DocumentOp::PointGet { .. }
+                    | DocumentOp::PointPut { .. }
+                    | DocumentOp::PointInsert { .. }
+                    | DocumentOp::PointDelete { .. }
+                    | DocumentOp::PointUpdate { .. }
+                    | DocumentOp::Scan { .. }
+                    | DocumentOp::BatchInsert { .. }
+                    | DocumentOp::RangeScan { .. }
+                    | DocumentOp::Register { .. }
+                    | DocumentOp::IndexLookup { .. }
+                    | DocumentOp::IndexedFetch { .. }
+                    | DocumentOp::DropIndex { .. }
+                    | DocumentOp::BackfillIndex { .. }
+                    | DocumentOp::Truncate { .. }
+                    | DocumentOp::EstimateCount { .. }
+                    | DocumentOp::InsertSelect { .. }
+                    | DocumentOp::Upsert { .. }
+                    | DocumentOp::BatchUpsert { .. }
+                    | DocumentOp::BulkUpdate { .. }
+                    | DocumentOp::BulkDelete { .. }
+                    | DocumentOp::MaterializeScan { .. }
+                    | DocumentOp::ApplyBalanceDelta { .. }
+                    | DocumentOp::ResolveWrite(_)
+                    | DocumentOp::ResolvedWrite { .. } => {}
+                }
+            }
             // A sync refusal records that the session already refused a
             // frame. It needs no grant: the identity holds none, and the
             // session dispatches it trusted under its own tenant.
@@ -285,7 +327,7 @@ fn requires_tenant_fallback(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::Query(QueryOp::PostProcess { .. })
         | PhysicalPlan::Query(QueryOp::Aggregate { input: Some(_), .. })
         | PhysicalPlan::Query(QueryOp::PartialAggregateState { input: Some(_), .. })
-        | PhysicalPlan::Meta(MetaOp::StageWrite { .. }) => false,
+        | PhysicalPlan::Meta(MetaOp::StageWrite { .. } | MetaOp::StageSourcePage { .. }) => false,
         // See the `SyncRefuse` arm of `collect_requirements`.
         PhysicalPlan::Meta(MetaOp::SyncRefuse { .. }) => false,
         PhysicalPlan::Query(QueryOp::SetOp { inputs, .. }) => inputs.is_empty(),

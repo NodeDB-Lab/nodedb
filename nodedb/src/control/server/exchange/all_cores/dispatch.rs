@@ -144,6 +144,8 @@ pub(crate) async fn execute_plan_all_local_cores(
             // transaction's staging overlay (`execute_received_plan`). Fanned to
             // every core, it stages, resolves, or applies on each of them.
             MetaOp::StageWrite { .. } => Err(fanned_scoped_plan("StageWrite")),
+            MetaOp::StageSourcePage { .. } => Err(fanned_scoped_plan("StageSourcePage")),
+            MetaOp::ClassifyStagedWrite { .. } => Err(fanned_scoped_plan("ClassifyStagedWrite")),
             MetaOp::DropTxnOverlay { .. } => Err(fanned_scoped_plan("DropTxnOverlay")),
             MetaOp::ResolveTxnPart { .. } => Err(fanned_scoped_plan("ResolveTxnPart")),
             MetaOp::ReadRedoStreamPage { .. } => Err(fanned_scoped_plan("ReadRedoStreamPage")),

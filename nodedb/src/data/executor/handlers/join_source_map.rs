@@ -20,9 +20,6 @@ use crate::data::executor::doc_format;
 
 /// One shipped source row.
 pub(in crate::data::executor) struct SourceRow {
-    /// The row's position in the shipped source, as text. Both MERGE passes
-    /// build from the same shipped rows, so it names the same row in each.
-    pub id: String,
     /// The row's position in the shipped source: its place in source order.
     pub index: usize,
     pub doc: serde_json::Value,
@@ -56,29 +53,53 @@ impl JoinSource {
         join_col: &str,
         shipped: &[Vec<u8>],
     ) -> crate::Result<Self> {
+        Self::build_indexed(
+            statement,
+            source_label,
+            join_col,
+            shipped.len(),
+            shipped
+                .iter()
+                .enumerate()
+                .map(|(index, bytes)| Ok((index as u64, bytes.clone()))),
+        )
+    }
+
+    /// Build a [`JoinSource`] from `(global_source_index, row_bytes)` pairs.
+    ///
+    /// Preserves each source row's global `index` / `id` even when indexing a
+    /// single grace-hash partition so MERGE `NOT MATCHED` ordinals and
+    /// join keys stay identical to the global source.
+    pub(in crate::data::executor) fn build_indexed(
+        statement: &str,
+        source_label: &str,
+        join_col: &str,
+        capacity_hint: usize,
+        shipped: impl Iterator<Item = crate::Result<(u64, Vec<u8>)>>,
+    ) -> crate::Result<Self> {
         let mut source = Self {
             statement: statement.to_owned(),
             source_label: source_label.to_owned(),
             join_col: join_col.to_owned(),
-            rows: Vec::with_capacity(shipped.len()),
+            rows: Vec::with_capacity(capacity_hint),
             buckets: JoinBuckets::default(),
             scratch: RefCell::default(),
         };
-        for (index, bytes) in shipped.iter().enumerate() {
-            let doc = doc_format::decode_document(bytes)?;
-            let key = typed_key(bytes, join_col)?.filter(|value| !value.is_null());
+        for item in shipped {
+            let (global_index, bytes) = item?;
+            let index = usize::try_from(global_index).map_err(|_| crate::Error::Internal {
+                detail: format!("source row index {global_index} overflows usize"),
+            })?;
+            let doc = doc_format::decode_document(&bytes)?;
+            let key = typed_key(&bytes, join_col)?.filter(|value| !value.is_null());
             if let Some(this_key) = key.as_ref() {
                 if let Some(other) = source.single_match(this_key)? {
                     return Err(source.ambiguous(this_key, other));
                 }
-                source.buckets.insert(index, vec![this_key.clone()]);
+                let slot = source.rows.len();
+                source.buckets.insert(slot, vec![this_key.clone()]);
             }
-            source.rows.push(SourceRow {
-                id: index.to_string(),
-                index,
-                doc,
-                key,
-            });
+            source.rows.push(SourceRow { index, doc, key });
         }
         Ok(source)
     }
@@ -138,18 +159,33 @@ impl JoinSource {
 }
 
 /// The typed value of field `column` in a shipped row. A msgpack object
-/// reads that one field. Any other body decodes whole.
+/// reads that one field, falling back to the trailing segment of a dotted
+/// name (`alias.field`). Any other body decodes whole.
 fn typed_key(bytes: &[u8], column: &str) -> crate::Result<Option<Value>> {
     match nodedb_types::ObjectView::new(bytes) {
-        Ok(view) => view
-            .get(column)
-            .map_err(|error| crate::Error::Serialization {
+        Ok(view) => {
+            let map_err = |error: nodedb_types::MsgpackError| crate::Error::Serialization {
                 format: "msgpack".to_string(),
                 detail: error.to_string(),
-            }),
-        Err(_) => Ok(doc_format::decode_document_value(bytes)?
-            .get(column)
-            .cloned()),
+            };
+            if let Some(val) = view.get(column).map_err(map_err)? {
+                return Ok(Some(val));
+            }
+            match column.rsplit_once('.') {
+                Some((_, bare)) => view.get(bare).map_err(map_err),
+                None => Ok(None),
+            }
+        }
+        Err(_) => {
+            let doc = doc_format::decode_document_value(bytes)?;
+            if let Some(val) = doc.get(column) {
+                return Ok(Some(val.clone()));
+            }
+            Ok(column
+                .rsplit_once('.')
+                .and_then(|(_, bare)| doc.get(bare))
+                .cloned())
+        }
     }
 }
 

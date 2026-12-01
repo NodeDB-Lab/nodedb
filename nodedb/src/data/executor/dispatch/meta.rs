@@ -452,6 +452,49 @@ impl CoreLoop {
             ),
 
             MetaOp::StageWrite { plan } => self.execute_stage_write(task, tid, plan),
+            MetaOp::StageSourcePage {
+                txn_id,
+                stage_id,
+                source_label,
+                join_col,
+                page_index,
+                rows,
+            } => {
+                use crate::data::executor::handlers::staged_source::SourcePageInput;
+                self.execute_stage_source_page(
+                    task,
+                    SourcePageInput {
+                        txn_id: *txn_id,
+                        stage_id: *stage_id,
+                        source_label,
+                        join_col,
+                        page_index: *page_index,
+                        rows,
+                    },
+                )
+            }
+            MetaOp::ClassifyStagedWrite {
+                txn_id,
+                stage_id,
+                op,
+                part,
+                max_part_bytes,
+                stage_direct,
+            } => {
+                use crate::data::executor::handlers::staged_source::ClassifyWriteInput;
+                self.execute_classify_staged_write(
+                    task,
+                    tid,
+                    ClassifyWriteInput {
+                        txn_id: *txn_id,
+                        stage_id: *stage_id,
+                        op,
+                        part: *part,
+                        max_part_bytes: *max_part_bytes,
+                        stage_direct: *stage_direct,
+                    },
+                )
+            }
 
             // Release the staging overlay once a transaction resolves (commit
             // or rollback). `HashMap::remove` on an absent key is a no-op, so

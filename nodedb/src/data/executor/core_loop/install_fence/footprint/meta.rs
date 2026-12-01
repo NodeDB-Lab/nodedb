@@ -19,7 +19,7 @@
 //! and holds no later task. A cancel and a redo stream page read touch no
 //! state an install writes.
 
-use nodedb_physical::physical_plan::{ClusterEventOp, MetaOp};
+use nodedb_physical::physical_plan::{ClusterEventOp, DocumentOp, MetaOp};
 
 use crate::types::{DatabaseId, TenantId};
 
@@ -101,6 +101,24 @@ pub(super) fn meta_footprint(op: &MetaOp, scope: &Scope) -> Footprint {
         | MetaOp::QueryLastValues { collection, .. }
         | MetaOp::QueryLastValue { collection, .. } => read_of(collection, scope),
         MetaOp::StageWrite { plan } => stage_write_footprint(plan, scope),
+        MetaOp::StageSourcePage { txn_id, .. } => KeySet::new(scope).txn_overlay(*txn_id).write(),
+        MetaOp::ClassifyStagedWrite {
+            txn_id,
+            op,
+            stage_direct,
+            ..
+        } => {
+            let keys = match staged_classify_target(op) {
+                Some(target) => KeySet::new(scope).collection(target),
+                None => KeySet::new(scope),
+            }
+            .txn_overlay(*txn_id);
+            if *stage_direct {
+                keys.write()
+            } else {
+                keys.read()
+            }
+        }
         MetaOp::ResolveTxnPart { txn_id, plans, .. } => resolve_footprint(*txn_id, plans, scope),
         MetaOp::DropTxnOverlay { txn_id } => drop_overlay_footprint(*txn_id, scope),
         MetaOp::MarkSavepoint { txn_id, .. } | MetaOp::RollbackToSavepoint { txn_id, .. } => {
@@ -167,6 +185,18 @@ pub(super) fn meta_footprint(op: &MetaOp, scope: &Scope) -> Footprint {
     }
 }
 
+fn staged_classify_target(op: &DocumentOp) -> Option<&nodedb_types::QualifiedCollection> {
+    match op {
+        DocumentOp::Merge {
+            target_collection, ..
+        }
+        | DocumentOp::UpdateFromJoin {
+            target_collection, ..
+        } => Some(target_collection),
+        _ => None,
+    }
+}
+
 /// A write of the aggregate `name` of database `db` and of `root`, the
 /// root collection its chain reads. A chain the core cannot resolve is a
 /// task of the whole database `db`.
@@ -201,6 +231,7 @@ mod tests {
     use super::super::plan::plan_footprint;
     use super::super::registry::tests::{FakeRegistry, NO_REGISTRY};
     use super::*;
+    use crate::data::executor::core_loop::install_fence::FenceKey;
     use crate::types::RequestId;
 
     fn class(op: MetaOp) -> Footprint {
@@ -685,6 +716,61 @@ mod tests {
             plan_footprint(&PhysicalPlan::Meta(MetaOp::Compact), &client),
             Footprint::Core,
             "a client's core op stays core"
+        );
+    }
+
+    #[test]
+    fn staged_source_and_classify_footprints_key_overlay_and_target() {
+        let txn = crate::types::TxnId::new(19);
+        let overlay_key = FenceKey::TxnOverlay(txn);
+        let stage_page = MetaOp::StageSourcePage {
+            txn_id: txn,
+            stage_id: 1,
+            source_label: "src".into(),
+            join_col: "id".into(),
+            page_index: 0,
+            rows: Vec::new(),
+        };
+        assert_eq!(class(stage_page), write(vec![overlay_key.clone()]));
+
+        let merge = Box::new(DocumentOp::Merge {
+            target_collection: coll("dst"),
+            source: nodedb_physical::physical_plan::RowSource::whole_collection(coll("src")),
+            source_alias: "s".into(),
+            target_join_col: "id".into(),
+            source_join_col: "id".into(),
+            clauses: Vec::new(),
+            returning: None,
+            resolved_inserts: None,
+            resolved_insert_identities: Vec::new(),
+            source_rows: None,
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+            declared_primary_key: None,
+            target_system_time: nodedb_types::SystemTimeScope::Current,
+        });
+        assert_eq!(
+            class(MetaOp::ClassifyStagedWrite {
+                txn_id: txn,
+                stage_id: 1,
+                op: merge.clone(),
+                part: 0,
+                max_part_bytes: 1024,
+                stage_direct: false,
+            }),
+            Footprint::Keys(vec![key("dst"), overlay_key.clone()])
+        );
+        assert_eq!(
+            class(MetaOp::ClassifyStagedWrite {
+                txn_id: txn,
+                stage_id: 1,
+                op: merge,
+                part: 0,
+                max_part_bytes: 1024,
+                stage_direct: true,
+            }),
+            write(vec![key("dst"), overlay_key])
         );
     }
 }

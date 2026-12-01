@@ -313,7 +313,9 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
             MetaOp::StageWrite { .. }
             | MetaOp::MarkSavepoint { .. }
             | MetaOp::RollbackToSavepoint { .. }
-            | MetaOp::ResolveTxnPart { .. },
+            | MetaOp::ResolveTxnPart { .. }
+            | MetaOp::StageSourcePage { .. }
+            | MetaOp::ClassifyStagedWrite { .. },
         ) => Permission::Write,
 
         // Mirrors `ResolveTxnPart`: Calvin scheduler's commit path, treated as Write though it doesn't mutate base state.

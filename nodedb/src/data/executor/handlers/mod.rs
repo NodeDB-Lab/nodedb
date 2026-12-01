@@ -86,6 +86,7 @@ pub mod spatial;
 pub mod spatial_refine;
 pub mod spatial_sync;
 pub mod spill;
+pub(super) mod staged_source;
 pub mod sync_refuse;
 pub mod text_index;
 pub mod text_rebuild;

@@ -195,6 +195,8 @@ impl CoreLoop {
             array_txn_overlays: HashMap::new(),
             txn_savepoints: HashMap::new(),
             resolve_cursors: Default::default(),
+            staged_sources: HashMap::new(),
+            classify_cursors: HashMap::new(),
             txn_created_columnar_engines: HashMap::new(),
             ts_resolve_holds: HashMap::new(),
             record_stamps: super::write_note::RecordStamps::default(),

@@ -352,7 +352,9 @@ fn meta_read_key(op: &MetaOp) -> ReadKey {
         | MetaOp::ReadRedoStreamPage { .. }
         | MetaOp::ApplyTransactionRedo { .. }
         | MetaOp::RestoreRedo(_)
-        | MetaOp::SyncRefuse { .. } => ReadKey::Predicate,
+        | MetaOp::SyncRefuse { .. }
+        | MetaOp::StageSourcePage { .. }
+        | MetaOp::ClassifyStagedWrite { .. } => ReadKey::Predicate,
     }
 }
 

@@ -47,6 +47,8 @@ pub fn plan_is_write(plan: &PhysicalPlan) -> bool {
             MetaOp::StageWrite { .. }
                 | MetaOp::MarkSavepoint { .. }
                 | MetaOp::RollbackToSavepoint { .. }
+                | MetaOp::StageSourcePage { .. }
+                | MetaOp::ClassifyStagedWrite { .. },
         )
     ) {
         return false;

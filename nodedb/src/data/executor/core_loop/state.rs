@@ -439,6 +439,16 @@ pub struct CoreLoop {
     /// The open resolve cursor of each committing transaction on this core.
     pub(in crate::data::executor) resolve_cursors:
         crate::data::executor::handlers::transaction::resolve::ResolveCursors,
+    /// Staged source relations buffered/spilled per `(TxnId, stage_id)`.
+    pub(in crate::data::executor) staged_sources: HashMap<
+        (crate::types::TxnId, u64),
+        crate::data::executor::handlers::staged_source::StagedSource,
+    >,
+    /// Open `ClassifyStagedWrite` cursors per `(TxnId, stage_id)`.
+    pub(in crate::data::executor) classify_cursors: HashMap<
+        (crate::types::TxnId, u64),
+        crate::data::executor::handlers::staged_source::ClassifyCursor,
+    >,
     /// Columnar engines THIS txn newly created while staging; `DropTxnOverlay`
     /// drops still-empty entries (rollback) and leaves filled ones (commit).
     pub(in crate::data::executor) txn_created_columnar_engines:

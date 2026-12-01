@@ -792,6 +792,37 @@ pub enum MetaOp {
     /// vShard its bytes count under. Only the storage sampler sends it.
     QueryStorageBytes { led_vshards: Vec<u32> },
 
+    /// Stage one page of source rows onto the target vShard's core for a
+    /// subsequent [`MetaOp::ClassifyStagedWrite`].
+    ///
+    /// Source rows are hash-partitioned on `join_col` (NULLs in a dedicated
+    /// null partition) and spilled past per-partition budget so `MERGE` and
+    /// `UPDATE ... FROM` never exceed Data-Plane or Control-Plane RAM limits.
+    StageSourcePage {
+        txn_id: nodedb_types::id::TxnId,
+        stage_id: u64,
+        source_label: String,
+        join_col: String,
+        page_index: u32,
+        rows: Vec<Vec<u8>>,
+    },
+
+    /// Classify a staged source against the target collection (`MERGE` or
+    /// `UPDATE ... FROM`) and either stage directly into `txn_overlays` or
+    /// page classified arms back to the Control Plane.
+    ///
+    /// Part `0` classifies (in memory when unspilled, else via grace-hash
+    /// partitioning) and returns the first [`super::StagedClassifyPage`];
+    /// subsequent parts read remaining cursor pages until `eof`.
+    ClassifyStagedWrite {
+        txn_id: nodedb_types::id::TxnId,
+        stage_id: u64,
+        op: Box<super::DocumentOp>,
+        part: u32,
+        max_part_bytes: u64,
+        stage_direct: bool,
+    },
+
     /// Refuse one sequenced sync frame for good. The Control Plane refused
     /// it before any of it reached the core, for example on a missing grant.
     ///

@@ -65,6 +65,8 @@ pub(super) fn inject_meta(ctx: &RlsCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         }
 
         MetaOp::StageWrite { plan } => walk(ctx, plan),
+        MetaOp::ClassifyStagedWrite { op, .. } => super::document::inject_document(ctx, op),
+        MetaOp::StageSourcePage { .. } => Ok(()),
 
         // No-op: the Calvin passive participant reads keys chosen by the
         // deterministic scheduler for a transaction whose submitting statement
