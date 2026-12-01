@@ -36,6 +36,51 @@ impl SystemMetrics {
             "WAL total bytes",
             self.wal_segment_bytes.load(Ordering::Relaxed),
         );
+        gauge(
+            out,
+            "nodedb_wal_floor_hold_count",
+            "Active WAL truncation floor holds",
+            self.wal_floor_hold_count.load(Ordering::Relaxed),
+        );
+        gauge(
+            out,
+            "nodedb_wal_floor_lag_lsns",
+            "LSNs between lowest WAL floor hold and next WAL LSN",
+            self.wal_floor_lag_lsns.load(Ordering::Relaxed),
+        );
+        gauge(
+            out,
+            "nodedb_wal_floor_retained_bytes",
+            "WAL bytes retained by active floor holds",
+            self.wal_floor_retained_bytes.load(Ordering::Relaxed),
+        );
+        counter(
+            out,
+            "nodedb_wal_floor_backpressure_total",
+            "Chunked redo streams refused due to WAL floor lag cap",
+            self.wal_floor_backpressure_total.load(Ordering::Relaxed),
+        );
+
+        // ── Execution spill quota ──
+        counter(
+            out,
+            "nodedb_txn_spill_bytes_total",
+            "Total bytes written to execution spill files",
+            self.txn_spill_bytes_total.load(Ordering::Relaxed),
+        );
+        gauge(
+            out,
+            "nodedb_txn_spill_active_bytes",
+            "Current active execution spill bytes on disk",
+            self.txn_spill_active_bytes.load(Ordering::Relaxed),
+        );
+        counter(
+            out,
+            "nodedb_txn_spill_quota_rejections_total",
+            "Execution spill requests rejected by tenant spill quota",
+            self.txn_spill_quota_rejections_total
+                .load(Ordering::Relaxed),
+        );
 
         // ── Replication ──
         gauge(

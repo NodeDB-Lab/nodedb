@@ -237,6 +237,7 @@ impl TestCluster {
                 nodedb::control::wal_replication::transaction_redo::chunks::RedoChunkLimits {
                     max_entry_bytes,
                     max_open_bytes: calvin.max_open_redo_bytes,
+                    max_wal_floor_lag_bytes: calvin.max_wal_floor_lag_bytes,
                 },
             ),
         })

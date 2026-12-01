@@ -68,6 +68,10 @@ fn default_parts_spill_threshold_bytes() -> usize {
     256 * 1024
 }
 
+fn default_max_wal_floor_lag_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
+}
+
 /// Tuning knobs for the Calvin scheduler that runs per hosted vShard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalvinTuning {
@@ -142,6 +146,12 @@ pub struct CalvinTuning {
     /// Calvin transaction spills its received parts to disk.
     #[serde(default = "default_parts_spill_threshold_bytes")]
     pub parts_spill_threshold_bytes: usize,
+
+    /// Maximum WAL bytes retained below active chunked-redo floor holds on
+    /// this node before the data-group leader refuses new redo streams.
+    /// `0` = unlimited. Default: 2 GiB.
+    #[serde(default = "default_max_wal_floor_lag_bytes")]
+    pub max_wal_floor_lag_bytes: u64,
 }
 
 impl Default for CalvinTuning {
@@ -159,6 +169,7 @@ impl Default for CalvinTuning {
             restage_attempts: default_restage_attempts(),
             restage_backoff_ms: default_restage_backoff_ms(),
             parts_spill_threshold_bytes: default_parts_spill_threshold_bytes(),
+            max_wal_floor_lag_bytes: default_max_wal_floor_lag_bytes(),
         }
     }
 }
@@ -182,6 +193,7 @@ mod tests {
         assert_eq!(t.restage_attempts, 5);
         assert_eq!(t.restage_backoff_ms, 100);
         assert_eq!(t.parts_spill_threshold_bytes, 256 * 1024);
+        assert_eq!(t.max_wal_floor_lag_bytes, 2 * 1024 * 1024 * 1024);
     }
 
     #[test]
@@ -189,10 +201,12 @@ mod tests {
         let toml_str = r#"
 max_inflight_backlog = 256
 verdict_stall_warn_ms = 10000
+max_wal_floor_lag_bytes = 67108864
 "#;
         let t: CalvinTuning = toml::from_str(toml_str).expect("deserialize");
         assert_eq!(t.max_inflight_backlog, 256);
         assert_eq!(t.verdict_stall_warn_ms, 10_000);
+        assert_eq!(t.max_wal_floor_lag_bytes, 67_108_864);
         assert_eq!(t.channel_capacity, 512);
         assert_eq!(t.catch_up_window, 512);
     }

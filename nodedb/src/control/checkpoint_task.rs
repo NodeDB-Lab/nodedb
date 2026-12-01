@@ -105,6 +105,7 @@ pub fn spawn_checkpoint_task(
                     archiver: archiver.as_mut(),
                     catalog: Some(shared.credentials.catalog()),
                     calvin_ledgers: Some(&shared.calvin.applied),
+                    system_metrics: shared.system_metrics.as_deref(),
                 });
                 if tokio::time::timeout(budget, cycle).await.is_err() {
                     warn!(
@@ -128,6 +129,7 @@ pub fn spawn_checkpoint_task(
                 archiver: archiver.as_mut(),
                 catalog: Some(shared.credentials.catalog()),
                 calvin_ledgers: Some(&shared.calvin.applied),
+                system_metrics: shared.system_metrics.as_deref(),
             })
             .await;
         }

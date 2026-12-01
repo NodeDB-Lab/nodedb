@@ -99,6 +99,23 @@ impl WalFloorHolds {
         guarded.into_iter().chain(checkpointed).min().map(Lsn::new)
     }
 
+    /// Number of currently active holds (guarded holds plus checkpoint holds).
+    pub fn active_count(&self) -> usize {
+        let guarded = self
+            .inner
+            .held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        let checkpointed = self
+            .inner
+            .until_checkpoint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        guarded + checkpointed
+    }
+
     /// `lsn`, the checkpoint a truncation runs at, lowered to the lowest held
     /// LSN. A checkpoint hold whose named LSN the checkpoint passed is
     /// released first.
@@ -162,5 +179,19 @@ mod tests {
         assert_eq!(holds.lowest(), Some(Lsn::new(10)));
         assert_eq!(holds.clamp(Lsn::new(41)), Lsn::new(41));
         assert_eq!(holds.lowest(), None);
+    }
+
+    #[test]
+    fn active_count_tracks_guarded_and_checkpoint_holds() {
+        let holds = WalFloorHolds::default();
+        assert_eq!(holds.active_count(), 0);
+        let h1 = holds.hold(Lsn::new(10));
+        assert_eq!(holds.active_count(), 1);
+        holds.hold_until_checkpoint(Lsn::new(20), Lsn::new(30));
+        assert_eq!(holds.active_count(), 2);
+        drop(h1);
+        assert_eq!(holds.active_count(), 1);
+        assert_eq!(holds.clamp(Lsn::new(31)), Lsn::new(31));
+        assert_eq!(holds.active_count(), 0);
     }
 }

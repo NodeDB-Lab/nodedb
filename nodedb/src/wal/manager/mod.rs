@@ -25,3 +25,4 @@ pub use append_redo_chunk::{ChunkLsns, RedoChunkPlacement};
 pub use appender::{AppendSink, NO_APPLY_KEY, RecordedAppend, WalAppender};
 pub use core::WalManager;
 pub use floor_holds::{WalFloorHold, WalFloorHolds};
+pub use ops::WalFloorStats;

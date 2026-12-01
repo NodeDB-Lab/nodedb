@@ -49,6 +49,8 @@ pub struct CheckpointCycleInputs<'a> {
     /// from.
     pub calvin_ledgers:
         Option<&'a crate::control::cluster::calvin::scheduler::CalvinAppliedLedgers>,
+    /// System metrics registry updated with live WAL-floor lag gauges after truncation.
+    pub system_metrics: Option<&'a crate::control::metrics::SystemMetrics>,
 }
 
 /// The applied state of every ledger, as the catalog stores it.
@@ -89,6 +91,7 @@ pub async fn run_checkpoint_cycle(inputs: CheckpointCycleInputs<'_>) -> Option<L
         archiver,
         catalog,
         calvin_ledgers,
+        system_metrics,
     } = inputs;
 
     if num_cores == 0 {
@@ -366,6 +369,10 @@ pub async fn run_checkpoint_cycle(inputs: CheckpointCycleInputs<'_>) -> Option<L
                 "WAL truncation failed after checkpoint"
             );
         }
+    }
+
+    if let Some(metrics) = system_metrics {
+        metrics.update_wal_floor(wal.wal_floor_stats());
     }
 
     Some(checkpoint_lsn)

@@ -5,6 +5,19 @@ use tracing::info;
 use super::core::WalManager;
 use crate::types::Lsn;
 
+/// Snapshot of active WAL truncation floor holds and retained tail size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WalFloorStats {
+    /// Number of active floor holds (guarded holds plus checkpoint holds).
+    pub hold_count: usize,
+    /// Lowest LSN pinned by any active floor hold, or `0` when none is held.
+    pub lowest_lsn: u64,
+    /// LSN span from `lowest_lsn` to `next_lsn` (`0` when no hold is active).
+    pub lag_lsns: u64,
+    /// Total size in bytes of WAL segments containing LSNs at or above `lowest_lsn` (`0` when no hold is active).
+    pub retained_bytes: u64,
+}
+
 impl WalManager {
     /// Truncate old WAL segments that are fully below the checkpoint LSN.
     ///
@@ -82,6 +95,32 @@ impl WalManager {
         let wal = self.wal.lock().unwrap_or_else(|p| p.into_inner());
         let segments = wal.list_segments().map_err(crate::Error::Wal)?;
         Ok((segments, wal.active_segment_first_lsn()))
+    }
+
+    /// Active WAL floor holds, LSN lag, and bytes of segments retained by the floor.
+    pub fn wal_floor_stats(&self) -> WalFloorStats {
+        let Some(lowest) = self.floor_holds.lowest() else {
+            return WalFloorStats::default();
+        };
+        let hold_count = self.floor_holds.active_count().max(1);
+        let lowest_lsn = lowest.as_u64();
+        let wal = self.wal.lock().unwrap_or_else(|p| p.into_inner());
+        let lag_lsns = wal.next_lsn().saturating_sub(lowest_lsn);
+        let segments = wal.list_segments().unwrap_or_default();
+        let retained_bytes = segments
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                segments.get(i + 1).map_or(u64::MAX, |next| next.first_lsn) > lowest_lsn
+            })
+            .map(|(_, seg)| seg.file_size)
+            .sum();
+        WalFloorStats {
+            hold_count,
+            lowest_lsn,
+            lag_lsns,
+            retained_bytes,
+        }
     }
 }
 
@@ -208,5 +247,35 @@ mod tests {
             crate::Error::Wal(nodedb_wal::WalError::OutOfSpace { .. })
         ));
         assert!(wal.is_read_only());
+    }
+
+    #[test]
+    fn wal_floor_stats_tracks_holds_and_retained_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalManager::open_for_testing(&dir.path().join("wal_dir")).unwrap();
+        let t = TenantId::new(1);
+        let v = VShardId::new(0);
+        let db = DatabaseId::DEFAULT;
+
+        for i in 0..4u32 {
+            wal.appender(NO_APPLY_KEY)
+                .with_event_source(crate::event::EventSource::User)
+                .append_put(t, v, db, format!("val-{i}").as_bytes())
+                .unwrap();
+        }
+        wal.sync().unwrap();
+
+        assert_eq!(wal.wal_floor_stats(), WalFloorStats::default());
+
+        let hold = wal.floor_holds().hold(Lsn::new(1));
+        let stats = wal.wal_floor_stats();
+        assert_eq!(stats.hold_count, 1);
+        assert_eq!(stats.lowest_lsn, 1);
+        assert_eq!(stats.lag_lsns, wal.next_lsn().as_u64() - 1);
+        assert_eq!(stats.retained_bytes, wal.total_size_bytes().unwrap());
+        assert!(stats.retained_bytes > 0);
+
+        drop(hold);
+        assert_eq!(wal.wal_floor_stats(), WalFloorStats::default());
     }
 }

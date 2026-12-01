@@ -23,6 +23,17 @@ pub enum RedoChunkError {
         len: u64,
         cap: u64,
     },
+    #[error(
+        "redo stream {stream:?}: WAL floor lag retains {retained_bytes} bytes from LSN \
+         {lowest_lsn}, reaching cap {cap} (tuning.calvin.max_wal_floor_lag_bytes); retry \
+         once active streams close or checkpoints truncate"
+    )]
+    WalFloorLagExceeded {
+        stream: RedoStreamId,
+        lowest_lsn: u64,
+        retained_bytes: u64,
+        cap: u64,
+    },
     #[error("redo stream {stream:?} is not open on this node")]
     NotOpen { stream: RedoStreamId },
     #[error("redo stream {stream:?}: chunk {index} arrived, chunk {expected} was next")]
