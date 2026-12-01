@@ -171,6 +171,20 @@ pub async fn create_index(
         .unwrap_or(&canonical_field)
         .to_string();
 
+    // Columnar-family engines store rows in columnar segments, not the sparse
+    // document store. Secondary index backfill, UNIQUE checks, and query
+    // index lookups never read or update them, so creating one would leave an
+    // unmaintained phantom index.
+    if coll.collection_type.is_columnar_family() {
+        return Err(err(
+            "0A000",
+            format!(
+                "secondary indexes are not supported on {} collection '{collection}'",
+                coll.collection_type
+            ),
+        ));
+    }
+
     // A key-value collection's index lives in the KV engine, which indexes
     // one top-level field by equality. Refuse what it cannot build before
     // any catalog entry is written.

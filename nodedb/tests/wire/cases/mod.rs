@@ -454,6 +454,7 @@ mod sql_check_constraints;
 mod sql_check_update_post_image;
 mod sql_collection_drop_index_cleanup;
 mod sql_compare_type_errors;
+mod sql_columnar_family_index_refusal;
 mod sql_computed_projection_columns;
 mod sql_computed_projection_search_hits;
 mod sql_computed_projection_search_paths;

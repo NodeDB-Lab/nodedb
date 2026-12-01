@@ -20,10 +20,6 @@ async fn columnar_natural_key_pk_on_non_id_column_keeps_distinct_rows() {
         )
         .await
         .unwrap();
-    server
-        .exec("CREATE UNIQUE INDEX metrics_pk ON metrics (sku)")
-        .await
-        .unwrap();
 
     server
         .exec("INSERT INTO metrics (sku, region, value) VALUES ('a', 'us-east', 1.0)")
@@ -62,10 +58,6 @@ async fn spatial_natural_key_pk_on_non_id_column_keeps_distinct_rows() {
         )
         .await
         .unwrap();
-    server
-        .exec("CREATE UNIQUE INDEX places_pk ON places (code)")
-        .await
-        .unwrap();
 
     server
         .exec("INSERT INTO places (code, geom, label) VALUES ('p1', ST_Point(0.0, 0.0), 'origin')")
@@ -91,10 +83,8 @@ async fn spatial_natural_key_pk_on_non_id_column_keeps_distinct_rows() {
 
 // ── Declared non-`id` PRIMARY KEY is a uniqueness constraint ────────────────
 //
-// The natural-key tests above create a `UNIQUE INDEX` alongside the
-// declaration, so they exercise the index rather than the declaration.
-// `PRIMARY KEY` implies uniqueness on every engine, and declaring it is
-// enough — these tests carry no index.
+// `PRIMARY KEY` implies uniqueness on every engine, including columnar and
+// spatial collections, without needing a secondary index.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn columnar_declared_non_id_primary_key_refuses_duplicate() {
