@@ -69,6 +69,7 @@ mod cluster_backup_restore_engines;
 mod cluster_backup_restore_graph_edges;
 mod cluster_cdc_publish_once;
 mod cluster_cdc_transaction_events;
+mod cluster_chaos;
 mod cluster_collection_hard_delete;
 mod cluster_crdt_replication;
 mod cluster_epoch_self_fence;
