@@ -480,6 +480,7 @@ mod sql_division_by_zero_composite;
 mod sql_dml_affected_counts;
 mod sql_drop_collection;
 mod sql_from_less_select;
+mod sql_explain_analyze_refusal;
 mod sql_fts_negation;
 mod sql_fts_strict;
 mod sql_function_argument_types;

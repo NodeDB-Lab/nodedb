@@ -5,10 +5,12 @@
 
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use nodedb_types::protocol::NativeResponse;
+use nodedb_types::strip_prefix_ascii_case_insensitive;
 use nodedb_types::value::Value;
 
 use super::{DispatchCtx, error_to_native};
 use crate::control::server::native::sqlstate_code::sqlstate_error;
+use crate::control::server::shared::ddl::neutral::explain_ddl::requests_explain_analyze;
 
 // ─── SET / SHOW / RESET (SQL form) ─────────────────────────────────
 
@@ -101,7 +103,13 @@ pub(super) fn handle_show_sql(ctx: &DispatchCtx<'_>, seq: u64, sql: &str) -> Nat
 // ─── Explain ───────────────────────────────────────────────────────
 
 pub(super) async fn handle_explain(ctx: &DispatchCtx<'_>, seq: u64, sql: &str) -> NativeResponse {
-    let inner_sql = sql.strip_prefix("EXPLAIN ").unwrap_or(sql).trim();
+    if requests_explain_analyze(sql) {
+        return sqlstate_error(seq, "0A000", "EXPLAIN ANALYZE is not yet supported");
+    }
+
+    let inner_sql = strip_prefix_ascii_case_insensitive(sql, "EXPLAIN ")
+        .unwrap_or(sql)
+        .trim();
     let inner_upper = inner_sql.to_uppercase();
 
     if inner_upper.starts_with("CREATE ")

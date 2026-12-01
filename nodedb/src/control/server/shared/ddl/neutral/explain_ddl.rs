@@ -13,6 +13,7 @@
 
 use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
+use nodedb_types::strip_prefix_ascii_case_insensitive;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -27,6 +28,18 @@ use super::super::result::{DdlError, DdlResult};
 /// The SQLSTATE and message reach the client unchanged.
 fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
+}
+
+/// True when `sql` is `EXPLAIN` followed by the `ANALYZE` keyword, with any
+/// whitespace between the two words.
+pub(crate) fn requests_explain_analyze(sql: &str) -> bool {
+    let after_keyword = |text, keyword| {
+        strip_prefix_ascii_case_insensitive(text, keyword)
+            .filter(|rest: &&str| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    };
+    after_keyword(sql, "EXPLAIN")
+        .and_then(|rest| after_keyword(rest.trim_start(), "ANALYZE"))
+        .is_some()
 }
 
 /// Columns of `explain_permission`.

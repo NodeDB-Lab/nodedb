@@ -9,6 +9,7 @@ use pgwire::api::results::{DataRowEncoder, QueryResponse, Response};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::ddl::neutral::explain_ddl::requests_explain_analyze;
 use crate::control::server::shared::session::SessionId;
 
 use super::super::types::{error_to_sqlstate, text_field};
@@ -22,18 +23,23 @@ impl NodeDbPgHandler {
         session_id: SessionId,
         sql: &str,
     ) -> PgWireResult<Vec<Response>> {
-        let inner_sql =
-            if let Some(inner) = strip_prefix_ascii_case_insensitive(sql, "EXPLAIN ANALYZE ") {
-                inner.trim()
-            } else if let Some(inner) = strip_prefix_ascii_case_insensitive(sql, "EXPLAIN ") {
-                inner.trim()
-            } else {
-                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
-                    "42601".to_owned(),
-                    "syntax error in EXPLAIN".to_owned(),
-                ))));
-            };
+        if requests_explain_analyze(sql) {
+            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                "0A000".to_owned(),
+                "EXPLAIN ANALYZE is not yet supported".to_owned(),
+            ))));
+        }
+
+        let inner_sql = if let Some(inner) = strip_prefix_ascii_case_insensitive(sql, "EXPLAIN ") {
+            inner.trim()
+        } else {
+            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                "42601".to_owned(),
+                "syntax error in EXPLAIN".to_owned(),
+            ))));
+        };
 
         match nodedb_sql::ddl_ast::parse(inner_sql) {
             Some(Ok(stmt)) => {
