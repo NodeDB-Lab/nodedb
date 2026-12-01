@@ -414,6 +414,7 @@ mod sql_aggregate_computed_items;
 mod sql_aggregate_derived_limit_452;
 mod sql_aggregate_functions;
 mod sql_alter_after_drop;
+mod sql_alter_column_dependent_guards;
 mod sql_arithmetic_overflow;
 mod sql_backup_calvin_cut;
 mod sql_backup_consistent_cut;

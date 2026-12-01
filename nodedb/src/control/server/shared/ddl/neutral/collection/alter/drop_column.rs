@@ -15,6 +15,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::state::SharedState;
 
+use super::dependent_guard::reject_if_column_has_dependents;
 use super::strict_schema::{
     load_strict_collection, persist_schema_change, remove_field, write_schema_back,
 };
@@ -51,6 +52,16 @@ pub(super) async fn alter_collection_drop_column(
             format!("cannot drop primary key column '{column_name}'"),
         ));
     }
+
+    reject_if_column_has_dependents(
+        state,
+        database_id,
+        tenant_id.as_u64(),
+        &coll,
+        &schema,
+        column_name,
+        "drop",
+    )?;
 
     let dropped_def = schema.columns.remove(idx);
     let new_version = schema.version.saturating_add(1);

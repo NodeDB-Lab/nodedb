@@ -9,6 +9,7 @@ mod add_column_schemaless;
 mod add_column_typed;
 mod added_backfill;
 mod alter_type;
+mod dependent_guard;
 mod dispatch;
 mod drop_column;
 mod enforcement;

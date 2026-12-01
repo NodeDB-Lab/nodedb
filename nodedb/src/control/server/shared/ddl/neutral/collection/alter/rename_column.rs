@@ -14,6 +14,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::state::SharedState;
 
+use super::dependent_guard::reject_if_column_has_dependents;
 use super::strict_schema::{
     load_strict_collection, persist_schema_change, rename_field, write_schema_back,
 };
@@ -84,10 +85,10 @@ pub(super) async fn alter_collection_rename_column(
         .iter()
         .filter(|c| c.primary_key)
         .position(|c| c.name.eq_ignore_ascii_case(old_name));
-    let col = schema
+    let idx = schema
         .columns
-        .iter_mut()
-        .find(|c| c.name.eq_ignore_ascii_case(old_name))
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(old_name))
         .ok_or_else(|| {
             err(
                 "42703",
@@ -98,13 +99,14 @@ pub(super) async fn alter_collection_rename_column(
     // (or, with no declared key, the fixed `_rowid` name), which a column
     // rename does not carry along. Renaming the key column back to that
     // name repairs a collection whose two names already differ.
+    let is_key = schema.columns[idx].primary_key;
     let restored = match key_position {
-        Some(position) if col.primary_key => {
+        Some(position) if is_key => {
             restored_key_name(&coll.declared_primary_key, position, new_name)
         }
         _ => None,
     };
-    if col.primary_key && restored.is_none() {
+    if is_key && restored.is_none() {
         return Err(err(
             "0A000",
             format!("cannot rename primary key column '{old_name}' of '{name}'"),
@@ -112,18 +114,27 @@ pub(super) async fn alter_collection_rename_column(
     }
     // A column outside the key cannot take a name that writes bind to the key,
     // or it would block the repair of the key column.
-    if !col.primary_key && is_reserved_key_name(&coll.declared_primary_key, new_name) {
+    if !is_key && is_reserved_key_name(&coll.declared_primary_key, new_name) {
         return Err(err(
             "0A000",
             format!("column name '{new_name}' is reserved for the primary key of '{name}'"),
         ));
     }
+    reject_if_column_has_dependents(
+        state,
+        database_id,
+        tenant_id.as_u64(),
+        &coll,
+        &schema,
+        old_name,
+        "rename",
+    )?;
     // A repair rename matches case-insensitively, but the duplicate-name
     // guard above and every later lookup compare by the canonical spelling.
     // Store that spelling, not whatever case the caller typed, so a second
     // repair rename does not fail the duplicate check against itself.
-    col.name = restored.unwrap_or_else(|| new_name.to_string());
-    let canonical = col.name.clone();
+    schema.columns[idx].name = restored.unwrap_or_else(|| new_name.to_string());
+    let canonical = schema.columns[idx].name.clone();
     schema.version = schema.version.saturating_add(1);
 
     let mut updated = coll;
