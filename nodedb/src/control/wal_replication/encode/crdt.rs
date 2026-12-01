@@ -181,6 +181,17 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             restart_identity: *restart_identity,
             declared_primary_key: declared_primary_key.clone(),
         },
+        CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            returning,
+            rls_filters,
+        } => doc_delete_many(
+            collection.as_str(),
+            targets,
+            super::entry::encode_returning(returning),
+            rls_filters,
+        ),
         CrdtOp::SetConstraints {
             collection,
             constraint_version,
@@ -358,6 +369,23 @@ pub(super) fn doc_delete(
         collection: collection.to_owned(),
         document_id: document_id.to_owned(),
         surrogate,
+        returning,
+        rls_filters: rls_filters.to_vec(),
+    }
+}
+
+pub(super) fn doc_delete_many(
+    collection: &str,
+    targets: &[nodedb_physical::physical_plan::CrdtDeleteTarget],
+    returning: Option<Vec<u8>>,
+    rls_filters: &[u8],
+) -> ReplicatedWrite {
+    ReplicatedWrite::CrdtDocDeleteMany {
+        collection: collection.to_owned(),
+        targets: targets
+            .iter()
+            .map(|t| (t.document_id.clone(), t.surrogate.map(|s| s.as_u32())))
+            .collect(),
         returning,
         rls_filters: rls_filters.to_vec(),
     }

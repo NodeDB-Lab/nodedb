@@ -8,6 +8,23 @@ use crate::physical_plan::document::{ReturningSpec, ValidTimeChange};
 
 use super::write_verb::CrdtWriteVerb;
 
+/// One document target inside [`CrdtOp::DocDeleteMany`].
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub struct CrdtDeleteTarget {
+    pub document_id: String,
+    /// `None` when the key is unbound in its database: no row matches.
+    pub surrogate: Option<Surrogate>,
+}
+
 /// CRDT engine physical operations.
 #[derive(
     Debug,
@@ -308,5 +325,23 @@ pub enum CrdtOp {
         /// The collection's declared `PRIMARY KEY` column, when it has one.
         /// Names the column each removed row's identity is read from.
         declared_primary_key: Option<String>,
+    },
+
+    /// Delete a batch of document rows by key: tombstone each bound target in
+    /// the collection's Loro doc and remove it from the sparse document store.
+    ///
+    /// Appended to preserve every existing enum discriminator.
+    DocDeleteMany {
+        collection: QualifiedCollection,
+        targets: Vec<CrdtDeleteTarget>,
+        /// When `Some`, return the STORED pre-image of each deleted row —
+        /// projected per spec. Carried across replication — see
+        /// `DocUpsert::returning`.
+        #[serde(default)]
+        returning: Option<ReturningSpec>,
+        /// RLS read filters gating the rows `returning` emits — same contract
+        /// as `DocUpsert::rls_filters`.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
     },
 }

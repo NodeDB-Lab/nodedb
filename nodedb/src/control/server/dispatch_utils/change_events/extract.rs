@@ -410,6 +410,20 @@ pub(super) fn extract_write_metadata(
             RowIdentity::from_user_key(document_id.clone()),
             ChangeOperation::Delete,
         )],
+        PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            ..
+        }) => targets
+            .iter()
+            .map(|target| {
+                (
+                    collection.to_string(),
+                    RowIdentity::from_user_key(target.document_id.clone()),
+                    ChangeOperation::Delete,
+                )
+            })
+            .collect(),
         PhysicalPlan::Crdt(CrdtOp::DocTruncate { collection, .. }) => {
             vec![(collection.to_string(), every_row(), ChangeOperation::Delete)]
         }

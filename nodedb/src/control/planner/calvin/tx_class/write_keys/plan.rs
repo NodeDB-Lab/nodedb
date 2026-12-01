@@ -174,6 +174,23 @@ mod tests {
         })
     }
 
+    fn crdt_delete_many(targets: &[(&str, Option<Surrogate>)]) -> PhysicalPlan {
+        PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: qualified(CRDT),
+            targets: targets
+                .iter()
+                .map(
+                    |(id, surrogate)| nodedb_physical::physical_plan::CrdtDeleteTarget {
+                        document_id: (*id).to_owned(),
+                        surrogate: *surrogate,
+                    },
+                )
+                .collect(),
+            returning: None,
+            rls_filters: Vec::new(),
+        })
+    }
+
     fn presence_guard(present: &[&str], absent: &[&str]) -> PhysicalPlan {
         PhysicalPlan::Graph(GraphOp::NodePresenceGuard {
             collection: qualified(CRDT),
@@ -244,6 +261,20 @@ mod tests {
         assert!(!higher_waits(
             vec![crdt_upsert("x")],
             vec![crdt_upsert("y")]
+        ));
+        assert!(higher_waits(
+            vec![crdt_upsert("x")],
+            vec![crdt_delete_many(&[
+                ("x", None),
+                ("z", Some(Surrogate::new(2)))
+            ])]
+        ));
+        assert!(!higher_waits(
+            vec![crdt_upsert("y")],
+            vec![crdt_delete_many(&[
+                ("x", None),
+                ("z", Some(Surrogate::new(2)))
+            ])]
         ));
     }
 

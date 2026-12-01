@@ -10,7 +10,7 @@ use super::super::decode_sync_engines;
 use super::super::types::ConstraintChangeOp;
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::DatabaseId;
-use nodedb_physical::physical_plan::{CrdtOp, ReturningSpec};
+use nodedb_physical::physical_plan::{CrdtDeleteTarget, CrdtOp, ReturningSpec};
 use nodedb_types::QualifiedCollection;
 
 pub(super) struct ApplyArgs<'a> {
@@ -207,6 +207,29 @@ pub(super) fn doc_delete(
         surrogate: surrogate.map(nodedb_types::Surrogate::new),
         // Carried on the record — a replay re-executes this write for the
         // originating request, not only for the follower's own state.
+        returning,
+        rls_filters: rls_filters.to_vec(),
+    }))
+}
+
+/// Reconstruct `CrdtOp::DocDeleteMany` from its wire intent. Each target
+/// carries its key and optional `u32` surrogate (`None` for an unbound key).
+pub(super) fn doc_delete_many(
+    database_id: DatabaseId,
+    collection: &str,
+    targets: &[(String, Option<u32>)],
+    returning: Option<ReturningSpec>,
+    rls_filters: &[u8],
+) -> crate::Result<PhysicalPlan> {
+    Ok(PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+        collection: QualifiedCollection::from_stored(database_id, collection.to_owned())?,
+        targets: targets
+            .iter()
+            .map(|(document_id, surrogate)| CrdtDeleteTarget {
+                document_id: document_id.clone(),
+                surrogate: surrogate.map(nodedb_types::Surrogate::new),
+            })
+            .collect(),
         returning,
         rls_filters: rls_filters.to_vec(),
     }))
@@ -907,6 +930,53 @@ mod tests {
                 );
             }
             other => panic!("expected Crdt(ListMove), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn crdt_doc_delete_many_roundtrip() {
+        let tenant = TenantId::new(1);
+        let vshard = VShardId::new(0);
+        let spec = ReturningSpec {
+            columns: nodedb_physical::physical_plan::ReturningColumns::Star,
+            precommit: None,
+        };
+        let targets = vec![
+            CrdtDeleteTarget {
+                document_id: "d1".into(),
+                surrogate: Some(Surrogate::new(4)),
+            },
+            CrdtDeleteTarget {
+                document_id: "ghost".into(),
+                surrogate: None,
+            },
+        ];
+        let plan = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+            targets: targets.clone(),
+            returning: Some(spec.clone()),
+            rls_filters: b"rls-predicate".to_vec(),
+        });
+        let entry = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
+            .expect("encode must not error")
+            .expect("CrdtOp::DocDeleteMany should produce a ReplicatedEntry");
+        let bytes = entry.to_bytes();
+        let (_, _, decoded_plan, _) = decode::decode_replicated_entry(&bytes)
+            .expect("decode_replicated_entry error")
+            .expect("decode_replicated_entry returned None");
+        match decoded_plan {
+            PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                collection,
+                targets: decoded_targets,
+                returning,
+                rls_filters,
+            }) => {
+                assert_eq!(collection.as_str(), "docs");
+                assert_eq!(decoded_targets, targets);
+                assert_eq!(returning, Some(spec));
+                assert_eq!(rls_filters, b"rls-predicate".to_vec());
+            }
+            other => panic!("expected Crdt(DocDeleteMany), got {other:?}"),
         }
     }
 }

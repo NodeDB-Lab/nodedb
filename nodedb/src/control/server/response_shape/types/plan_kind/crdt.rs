@@ -13,6 +13,9 @@ pub(super) fn describe_crdt(op: &CrdtOp) -> PlanKind {
         }
         | CrdtOp::DocDelete {
             returning: Some(_), ..
+        }
+        | CrdtOp::DocDeleteMany {
+            returning: Some(_), ..
         } => PlanKind::ReturningRows,
 
         // INSERT, UPSERT and UPDATE all lower to `DocUpsert`; the verb the
@@ -21,7 +24,7 @@ pub(super) fn describe_crdt(op: &CrdtOp) -> PlanKind {
 
         // A CRDT delete can legitimately remove nothing, so its count must render
         // as a DML count from the write's own response, not a document-shaped read.
-        CrdtOp::DocDelete { .. } => PlanKind::DmlResult("DELETE"),
+        CrdtOp::DocDelete { .. } | CrdtOp::DocDeleteMany { .. } => PlanKind::DmlResult("DELETE"),
 
         // The same tag a plain document truncate renders.
         CrdtOp::DocTruncate { .. } => PlanKind::DmlResult("TRUNCATE"),

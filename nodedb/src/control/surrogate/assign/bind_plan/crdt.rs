@@ -67,6 +67,21 @@ pub(super) fn bind(binder: &IdentityBinder<'_>, op: &mut CrdtOp) -> crate::Resul
             document_id.as_bytes(),
             surrogate,
         ),
+        CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            ..
+        } => {
+            let key = binder.plan_key(collection.as_str())?;
+            for target in targets {
+                binder.resolve_existing_in_place(
+                    key,
+                    target.document_id.as_bytes(),
+                    &mut target.surrogate,
+                )?;
+            }
+            Ok(())
+        }
         // Reads, snapshots, constraints, policies and previews create no row.
         // A truncate names its rows by surrogate once applied.
         CrdtOp::Read { .. }

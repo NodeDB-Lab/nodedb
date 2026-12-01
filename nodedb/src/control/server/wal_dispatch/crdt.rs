@@ -262,6 +262,34 @@ pub(crate) fn encode_crdt_op_record(
             let bytes = encode_crdt_doc_op_payload(payload)?;
             Some((CrdtRecordKind::DocOp, bytes))
         }
+        CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            returning: _,
+            rls_filters: _,
+        } => {
+            let mut bound_targets = Vec::new();
+            for target in targets {
+                if let Some(surrogate) = target.surrogate {
+                    let s = bound_document_surrogate(
+                        collection.as_str(),
+                        &target.document_id,
+                        surrogate,
+                    )?;
+                    bound_targets.push((target.document_id.clone(), s));
+                }
+            }
+            if bound_targets.is_empty() {
+                None
+            } else {
+                let payload = crate::wal::CrdtDocOpWalRecord::DeleteMany {
+                    collection: collection.to_string(),
+                    targets: bound_targets,
+                };
+                let bytes = encode_crdt_doc_op_payload(payload)?;
+                Some((CrdtRecordKind::DocOp, bytes))
+            }
+        }
         // `restart_identity` is applied by the Control Plane after commit,
         // so the record carries only what the row removal reads.
         CrdtOp::DocTruncate {
@@ -568,5 +596,97 @@ mod tests {
         )
         .expect("append");
         assert!(outcome.lsn.is_none(), "read op must produce no durable LSN");
+    }
+
+    #[test]
+    fn doc_delete_many_logs_only_bound_targets() {
+        use nodedb_physical::physical_plan::CrdtDeleteTarget;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = open_wal(dir.path());
+        let plan = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+            targets: vec![
+                CrdtDeleteTarget {
+                    document_id: "d1".to_string(),
+                    surrogate: Some(Surrogate::new(3)),
+                },
+                CrdtDeleteTarget {
+                    document_id: "ghost".to_string(),
+                    surrogate: None,
+                },
+            ],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+
+        let outcome = super::super::wal_append_if_write(
+            &wal,
+            TenantId::new(1),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &plan,
+        )
+        .expect("append");
+        assert!(
+            outcome.lsn.is_some(),
+            "DocDeleteMany with bound targets must produce a durable LSN"
+        );
+        wal.sync().expect("sync wal");
+        let recs = wal.replay().expect("read wal");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            nodedb_wal::record::RecordType::from_raw(recs[0].logical_record_type()),
+            Some(nodedb_wal::record::RecordType::CrdtDocOp)
+        );
+        let decoded: crate::wal::CrdtDocOpWalRecord =
+            zerompk::from_msgpack(&recs[0].payload).expect("decode");
+        assert_eq!(
+            decoded,
+            crate::wal::CrdtDocOpWalRecord::DeleteMany {
+                collection: "docs".to_string(),
+                targets: vec![("d1".to_string(), 3)],
+            }
+        );
+    }
+
+    #[test]
+    fn doc_delete_many_with_no_bound_targets_appends_nothing() {
+        use nodedb_physical::physical_plan::CrdtDeleteTarget;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = open_wal(dir.path());
+        let plan = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+            targets: vec![
+                CrdtDeleteTarget {
+                    document_id: "g1".to_string(),
+                    surrogate: None,
+                },
+                CrdtDeleteTarget {
+                    document_id: "g2".to_string(),
+                    surrogate: None,
+                },
+            ],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+
+        let outcome = super::super::wal_append_if_write(
+            &wal,
+            TenantId::new(1),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &plan,
+        )
+        .expect("append");
+        assert!(
+            outcome.lsn.is_none(),
+            "all-unbound DocDeleteMany must write no WAL record"
+        );
+        assert!(!has_record_of_type(
+            &wal,
+            nodedb_wal::record::RecordType::CrdtDocOp
+        ));
     }
 }

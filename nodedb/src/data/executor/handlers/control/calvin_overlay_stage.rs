@@ -389,6 +389,7 @@ impl CoreLoop {
             PhysicalPlan::Crdt(
                 op @ (CrdtOp::DocUpsert { .. }
                 | CrdtOp::DocDelete { .. }
+                | CrdtOp::DocDeleteMany { .. }
                 | CrdtOp::DocTruncate { .. }),
             ) => {
                 let resp = self.execute_stage_crdt(task, tid, txn_id, op);

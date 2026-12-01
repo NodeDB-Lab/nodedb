@@ -320,6 +320,7 @@ pub fn touched_collections(plan: &PhysicalPlan) -> Vec<String> {
                 | ListMove { collection, .. }
                 | DocUpsert { collection, .. }
                 | DocDelete { collection, .. }
+                | DocDeleteMany { collection, .. }
                 | DocTruncate { collection, .. } => out.push(collection.as_str().to_owned()),
 
                 // `ImportSnapshot` is a whole-tenant Loro import and

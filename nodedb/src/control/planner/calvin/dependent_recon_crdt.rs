@@ -41,7 +41,10 @@ use crate::types::{DatabaseId, TenantId};
 
 /// Whether `plan` is a CRDT document delete.
 pub fn is_crdt_doc_delete(plan: &PhysicalPlan) -> bool {
-    matches!(plan, PhysicalPlan::Crdt(CrdtOp::DocDelete { .. }))
+    matches!(
+        plan,
+        PhysicalPlan::Crdt(CrdtOp::DocDelete { .. } | CrdtOp::DocDeleteMany { .. })
+    )
 }
 
 /// Dispatch the CRDT document deletes among `tasks` with their nodes' edge
@@ -66,14 +69,24 @@ pub(super) async fn dispatch_crdt_doc_deletes(
     let mut template: Option<(&PhysicalTask, String)> = None;
     let mut nodes = Vec::new();
     for task in tasks {
-        if let PhysicalPlan::Crdt(CrdtOp::DocDelete {
-            collection: coll,
-            document_id,
-            ..
-        }) = &task.plan
-        {
-            template.get_or_insert_with(|| (task, coll.as_str().to_string()));
-            nodes.push(document_id.clone());
+        match &task.plan {
+            PhysicalPlan::Crdt(CrdtOp::DocDelete {
+                collection: coll,
+                document_id,
+                ..
+            }) => {
+                template.get_or_insert_with(|| (task, coll.as_str().to_string()));
+                nodes.push(document_id.clone());
+            }
+            PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                collection: coll,
+                targets,
+                ..
+            }) => {
+                template.get_or_insert_with(|| (task, coll.as_str().to_string()));
+                nodes.extend(targets.iter().map(|t| t.document_id.clone()));
+            }
+            _ => {}
         }
     }
     let Some((template, collection)) = template else {
@@ -321,6 +334,26 @@ mod tests {
             rls_filters: Vec::new(),
         });
         assert!(is_crdt_doc_delete(&delete));
+        let delete_many = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: nodedb_types::QualifiedCollection::from_stored(
+                DatabaseId::DEFAULT,
+                "c".to_string(),
+            )
+            .expect("bare name"),
+            targets: vec![
+                nodedb_physical::physical_plan::CrdtDeleteTarget {
+                    document_id: "a".to_string(),
+                    surrogate: None,
+                },
+                nodedb_physical::physical_plan::CrdtDeleteTarget {
+                    document_id: "b".to_string(),
+                    surrogate: Some(nodedb_types::Surrogate::new(2)),
+                },
+            ],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(is_crdt_doc_delete(&delete_many));
         let read = PhysicalPlan::Crdt(CrdtOp::Read {
             collection: nodedb_types::QualifiedCollection::from_stored(
                 DatabaseId::DEFAULT,

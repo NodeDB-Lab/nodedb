@@ -99,6 +99,7 @@ mod continuous_aggregate_serving;
 mod continuous_aggregate_snapshot;
 mod correlated_subquery;
 mod crdt_apply_named_database;
+mod crdt_delete_many;
 mod crdt_delta_state_transition;
 mod crdt_generated_refusal;
 mod crdt_restore_non_default_database;

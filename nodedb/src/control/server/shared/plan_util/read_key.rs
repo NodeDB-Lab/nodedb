@@ -269,6 +269,7 @@ fn crdt_read_key(op: &CrdtOp) -> ReadKey {
         | CrdtOp::ListMove { .. }
         | CrdtOp::DocUpsert { .. }
         | CrdtOp::DocDelete { .. }
+        | CrdtOp::DocDeleteMany { .. }
         | CrdtOp::DocTruncate { .. }
         | CrdtOp::PreviewApply { .. } => ReadKey::Predicate,
     }

@@ -295,6 +295,21 @@ impl CoreLoop {
                 },
             ),
 
+            CrdtOp::DocDeleteMany {
+                collection,
+                targets,
+                returning,
+                rls_filters,
+            } => self.execute_crdt_doc_delete_many(
+                task,
+                crate::data::executor::handlers::control::crdt_doc_delete_many::CrdtDocDeleteMany {
+                    collection: collection.as_str(),
+                    targets,
+                    returning: returning.as_ref(),
+                    rls_filters,
+                },
+            ),
+
             CrdtOp::DocTruncate {
                 collection,
                 // Sequences restart on the Control Plane after the commit.

@@ -1180,6 +1180,17 @@ pub enum ReplicatedWrite {
         provenance: nodedb_types::sync::wire::SyncProvenance,
         violation: nodedb_types::sync::violation::ViolationType,
     },
+    /// Batch delete of CRDT document rows by key. Appended at the end of
+    /// `ReplicatedWrite` to preserve existing enum discriminators.
+    CrdtDocDeleteMany {
+        collection: String,
+        /// `(document_id, surrogate)`: `None` when the key is unbound.
+        targets: Vec<(String, Option<u32>)>,
+        /// See `ReplicatedWrite::PointPut::returning`.
+        returning: Option<Vec<u8>>,
+        /// See `ReplicatedWrite::PointPut::rls_filters`.
+        rls_filters: Vec<u8>,
+    },
 }
 
 #[cfg(test)]
@@ -1430,6 +1441,12 @@ mod tests {
                     seq: 11,
                 },
                 violation: nodedb_types::sync::violation::ViolationType::PermissionDenied,
+            },
+            ReplicatedWrite::CrdtDocDeleteMany {
+                collection: "docs".into(),
+                targets: vec![("d1".into(), Some(1)), ("ghost".into(), None)],
+                returning: None,
+                rls_filters: Vec::new(),
             },
         ];
 

@@ -48,7 +48,10 @@ fn removes_data(plan: &PhysicalPlan) -> bool {
             | PhysicalPlan::Spatial(SpatialOp::Delete { .. })
             | PhysicalPlan::Timeseries(TimeseriesOp::Truncate { .. })
             | PhysicalPlan::Crdt(
-                CrdtOp::ListDelete { .. } | CrdtOp::DocDelete { .. } | CrdtOp::DocTruncate { .. }
+                CrdtOp::ListDelete { .. }
+                    | CrdtOp::DocDelete { .. }
+                    | CrdtOp::DocDeleteMany { .. }
+                    | CrdtOp::DocTruncate { .. },
             )
             | PhysicalPlan::Vector(
                 VectorOp::Delete { .. }

@@ -16,7 +16,7 @@ use crate::bridge::envelope::{PhysicalPlan, Status};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::types::{DatabaseId, Lsn, TenantId, VShardId};
 use crate::wal::CrdtDocOpWalRecord;
-use nodedb_physical::physical_plan::{CrdtOp, CrdtWriteVerb};
+use nodedb_physical::physical_plan::{CrdtDeleteTarget, CrdtOp, CrdtWriteVerb};
 use nodedb_types::{RowIdentity, Surrogate};
 
 impl CoreLoop {
@@ -66,7 +66,8 @@ impl CoreLoop {
         let collection = match &payload {
             CrdtDocOpWalRecord::Upsert { collection, .. }
             | CrdtDocOpWalRecord::Delete { collection, .. }
-            | CrdtDocOpWalRecord::Truncate { collection, .. } => collection,
+            | CrdtDocOpWalRecord::Truncate { collection, .. }
+            | CrdtDocOpWalRecord::DeleteMany { collection, .. } => collection,
         };
         if tombstones.is_tombstoned(record.header.database_id, tenant_id, collection, record_lsn) {
             return Some(0);
@@ -203,6 +204,44 @@ impl CoreLoop {
                 // The record names every row of the collection.
                 (collection, RowIdentity::from_user_key("*"), response)
             }
+            CrdtDocOpWalRecord::DeleteMany {
+                collection,
+                targets,
+            } => {
+                let Some(qualified) =
+                    self.replay_qualified("crdt", record_lsn, database_id, collection.clone())
+                else {
+                    return Some(0);
+                };
+                let physical_targets: Vec<CrdtDeleteTarget> = targets
+                    .into_iter()
+                    .map(|(document_id, surrogate)| CrdtDeleteTarget {
+                        document_id: RowIdentity::from_user_key(document_id).into_string(),
+                        surrogate: Some(Surrogate::new(surrogate)),
+                    })
+                    .collect();
+                let plan = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                    collection: qualified,
+                    targets: physical_targets.clone(),
+                    returning: None,
+                    rls_filters: Vec::new(),
+                });
+                let task =
+                    Self::replay_task(tid, database_id, vshard, plan, Some(Lsn::new(record_lsn)));
+                // Replay never tombstones node edges: the WAL names every
+                // edge tombstone its own write stamped.
+                let response = self.execute_crdt_doc_delete_many(
+                    &task,
+                    crate::data::executor::handlers::control::crdt_doc_delete_many::CrdtDocDeleteMany {
+                        collection: &collection,
+                        targets: &physical_targets,
+                        returning: None,
+                        rls_filters: &[],
+                    },
+                );
+                let label = format!("{} target(s)", physical_targets.len());
+                (collection, RowIdentity::from_user_key(label), response)
+            }
         };
 
         if response.status != Status::Ok {
@@ -258,7 +297,7 @@ mod tests {
     use crate::control::server::wal_dispatch::wal_append_if_write;
     use crate::types::{DatabaseId, TenantId, VShardId};
     use crate::wal::manager::WalManager;
-    use nodedb_physical::physical_plan::{CrdtOp, CrdtWriteVerb};
+    use nodedb_physical::physical_plan::{CrdtDeleteTarget, CrdtOp, CrdtWriteVerb};
     use nodedb_types::{QualifiedCollection, Surrogate};
 
     const TID: u64 = 1;
@@ -537,6 +576,104 @@ mod tests {
         assert!(
             engine.read_row(COLLECTION, DOCUMENT_ID).is_none(),
             "row must be gone after the delete is replayed"
+        );
+    }
+
+    #[test]
+    fn doc_delete_many_tombstones_all_targets_after_replay() {
+        let dir = tempfile::tempdir().expect("wal tempdir");
+        let wal = WalManager::open_for_testing(&dir.path().join("wal")).expect("open wal");
+        let tid = TenantId::new(TID);
+        let vs = VShardId::new(0);
+        let db = DatabaseId::DEFAULT;
+
+        let mk_upsert = |id: &str, surrogate: u32| {
+            let fields = nodedb_physical::physical_plan::encode_fields_body(
+                &std::collections::HashMap::from([(
+                    "a".to_string(),
+                    nodedb_types::Value::Integer(1),
+                )]),
+            )
+            .expect("fields encode");
+            PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION),
+                document_id: id.to_string(),
+                fields,
+                surrogate: Surrogate::new(surrogate),
+                partial: false,
+                verb: CrdtWriteVerb::Insert,
+                valid_time: Default::default(),
+                returning: None,
+                rls_filters: Vec::new(),
+            })
+        };
+        let delete_many = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION),
+            targets: vec![
+                CrdtDeleteTarget {
+                    document_id: "u1".to_string(),
+                    surrogate: Some(Surrogate::new(7)),
+                },
+                CrdtDeleteTarget {
+                    document_id: "u2".to_string(),
+                    surrogate: Some(Surrogate::new(8)),
+                },
+                CrdtDeleteTarget {
+                    document_id: "ghost".to_string(),
+                    surrogate: None,
+                },
+            ],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+
+        for plan in [
+            &mk_upsert("u1", 7),
+            &mk_upsert("u2", 8),
+            &mk_upsert("u3", 9),
+            &delete_many,
+        ] {
+            wal_append_if_write(&wal, tid, vs, db, plan).expect("wal append");
+        }
+        wal.sync().expect("wal sync");
+        let records = wal.replay().expect("wal replay read");
+
+        let mut h = make_core();
+        let tombstones = TombstoneSet::new();
+        h.core.replay_crdt_wal_ordered(&records, 1, &tombstones);
+
+        let engine = h.core.get_crdt_engine(db, tid).expect("engine");
+        assert!(engine.read_row(COLLECTION, "u1").is_none());
+        assert!(engine.read_row(COLLECTION, "u2").is_none());
+        assert!(engine.read_row(COLLECTION, "u3").is_some());
+
+        for s in [7u32, 8u32] {
+            assert!(
+                h.core
+                    .sparse
+                    .get(
+                        db.as_u64(),
+                        TID,
+                        COLLECTION,
+                        &nodedb_types::StorageKey::for_surrogate(Surrogate::new(s)),
+                    )
+                    .expect("sparse get")
+                    .is_none(),
+                "deleted target surrogate {s} must leave the sparse store"
+            );
+        }
+        assert!(
+            h.core
+                .sparse
+                .get(
+                    db.as_u64(),
+                    TID,
+                    COLLECTION,
+                    &nodedb_types::StorageKey::for_surrogate(Surrogate::new(9)),
+                )
+                .expect("sparse get")
+                .is_some(),
+            "untouched u3 must remain in the sparse store"
         );
     }
 }

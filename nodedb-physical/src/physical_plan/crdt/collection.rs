@@ -42,7 +42,8 @@ impl CrdtOp {
             | CrdtOp::DocUpsert { collection, .. }
             | CrdtOp::DocDelete { collection, .. }
             | CrdtOp::PreviewApply { collection, .. }
-            | CrdtOp::DocTruncate { collection, .. } => collection,
+            | CrdtOp::DocTruncate { collection, .. }
+            | CrdtOp::DocDeleteMany { collection, .. } => collection,
         }
     }
 }
@@ -206,9 +207,18 @@ mod tests {
                 restart_identity: false,
                 declared_primary_key: None,
             },
+            CrdtOp::DocDeleteMany {
+                collection: coll("doc_delete_many"),
+                targets: vec![crate::physical_plan::CrdtDeleteTarget {
+                    document_id: "d".to_string(),
+                    surrogate: Some(Surrogate::new(1)),
+                }],
+                returning: None,
+                rls_filters: Vec::new(),
+            },
         ];
 
-        assert_eq!(ops.len(), 21, "every CrdtOp variant must be covered here");
+        assert_eq!(ops.len(), 22, "every CrdtOp variant must be covered here");
 
         let expected = [
             "read",
@@ -232,6 +242,7 @@ mod tests {
             "doc_delete",
             "preview_apply",
             "doc_truncate",
+            "doc_delete_many",
         ];
 
         for (op, name) in ops.iter().zip(expected) {

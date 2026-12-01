@@ -87,7 +87,25 @@ pub async fn txn_node_delete_tasks(
             document_id,
             surrogate: Some(_),
             ..
-        }) => (collection, DeleteTarget::Document(document_id.clone())),
+        }) => (
+            collection,
+            DeleteTarget::Documents(vec![document_id.clone()]),
+        ),
+        PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            ..
+        }) => {
+            let bound: Vec<String> = targets
+                .iter()
+                .filter(|t| t.surrogate.is_some())
+                .map(|t| t.document_id.clone())
+                .collect();
+            if bound.is_empty() {
+                return Ok(Vec::new());
+            }
+            (collection, DeleteTarget::Documents(bound))
+        }
         // A TRUNCATE's edge shares stage nothing: each tombstones its
         // vShard's edges at the transaction's turn. A read later in the same
         // transaction still sees the edges, so a transaction that can read
@@ -163,7 +181,7 @@ pub async fn txn_node_delete_tasks(
             .await?;
             (scan.identities, scan.edges)
         }
-        (DeleteTarget::Document(document_id), _) => (vec![document_id], Vec::new()),
+        (DeleteTarget::Documents(document_ids), _) => (document_ids, Vec::new()),
     };
     let mut edge_tasks = Vec::new();
     append_implicit_edge_delete_tasks(
@@ -229,8 +247,8 @@ enum DeleteTarget {
         /// The scope the rows are matched at, the delete's own.
         system_time: nodedb_types::SystemTimeScope,
     },
-    /// One CRDT document, whose id names its node.
-    Document(String),
+    /// CRDT documents, whose ids name their nodes.
+    Documents(Vec<String>),
 }
 
 /// Each node of `a` with its edges in `a` or `b`. `a` and `b` read the same

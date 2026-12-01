@@ -366,6 +366,7 @@ fn crdt_routing(op: &CrdtOp, database_id: DatabaseId) -> PlanRouting {
         | CrdtOp::ListMove { collection, .. }
         | CrdtOp::DocUpsert { collection, .. }
         | CrdtOp::DocDelete { collection, .. }
+        | CrdtOp::DocDeleteMany { collection, .. }
         | CrdtOp::DocTruncate { collection, .. }
         | CrdtOp::SetConstraints { collection, .. }
         | CrdtOp::DropConstraints { collection, .. }

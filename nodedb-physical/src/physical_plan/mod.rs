@@ -60,7 +60,7 @@ pub use calvin_reply::{CalvinInstall, CalvinReplySpec, CalvinResolvedPart};
 pub use cluster_array::ClusterArrayOp;
 pub use cluster_event::{ClusterEventOp, MAX_REMOTE_CDC_COMMITTED_OFFSETS};
 pub use columnar::{ColumnarInsertIntent, ColumnarOp};
-pub use crdt::{CrdtOp, CrdtWriteVerb, decode_fields_body, encode_fields_body};
+pub use crdt::{CrdtDeleteTarget, CrdtOp, CrdtWriteVerb, decode_fields_body, encode_fields_body};
 pub use doc_config_canon::CanonError;
 pub use doc_config_wire::{DocConfigWire, DocConfigWireError};
 pub use document::{

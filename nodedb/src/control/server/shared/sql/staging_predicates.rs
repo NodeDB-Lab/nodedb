@@ -133,7 +133,9 @@ pub fn stageable_write_shape(plan: &PhysicalPlan) -> Option<StagedWriteShape> {
             CrdtWriteVerb::Upsert => StagedWriteShape::Upsert,
             CrdtWriteVerb::Update => StagedWriteShape::Update,
         }),
-        PhysicalPlan::Crdt(CrdtOp::DocDelete { .. }) => Some(StagedWriteShape::Delete),
+        PhysicalPlan::Crdt(CrdtOp::DocDelete { .. } | CrdtOp::DocDeleteMany { .. }) => {
+            Some(StagedWriteShape::Delete)
+        }
         PhysicalPlan::Crdt(CrdtOp::DocTruncate { .. }) => Some(StagedWriteShape::Truncate),
         // `Apply`/`ApplyAuthenticated` are refused inside a transaction by
         // `route_in_tx_write`. The `List*` edits, snapshot import, constraint
@@ -1106,6 +1108,21 @@ mod tests {
         });
         assert!(is_stageable_write(&plan));
         assert_eq!(stageable_write_shape(&plan), Some(StagedWriteShape::Delete));
+
+        let batch = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "notes"),
+            targets: vec![nodedb_physical::physical_plan::CrdtDeleteTarget {
+                document_id: "a".into(),
+                surrogate: Some(nodedb_types::Surrogate(7)),
+            }],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(is_stageable_write(&batch));
+        assert_eq!(
+            stageable_write_shape(&batch),
+            Some(StagedWriteShape::Delete)
+        );
     }
 
     #[test]

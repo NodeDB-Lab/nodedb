@@ -156,6 +156,7 @@ fn to_physical_plan(
         | ReplicatedWrite::CrdtDocUpsert { .. }
         | ReplicatedWrite::CrdtDocDelete { .. }
         | ReplicatedWrite::CrdtDocTruncate { .. }
+        | ReplicatedWrite::CrdtDocDeleteMany { .. }
         | ReplicatedWrite::ConstraintChange { .. } => {
             Ok((entry_crdt::decode_arm(ctx, write)?, None))
         }

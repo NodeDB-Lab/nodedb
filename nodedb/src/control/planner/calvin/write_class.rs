@@ -281,6 +281,7 @@ fn crdt_is_write(op: &CrdtOp) -> bool {
         | CrdtOp::DocUpsert { .. }
         | CrdtOp::DocDelete { .. }
         | CrdtOp::DocTruncate { .. }
+        | CrdtOp::DocDeleteMany { .. }
         | CrdtOp::SetConstraints { .. }
         | CrdtOp::DropConstraints { .. }
         | CrdtOp::RestoreToVersion { .. }

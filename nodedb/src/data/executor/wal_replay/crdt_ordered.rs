@@ -32,7 +32,8 @@ fn crdt_record_collection(record: &nodedb_wal::WalRecord) -> Option<String> {
             match zerompk::from_msgpack::<CrdtDocOpWalRecord>(&record.payload).ok()? {
                 CrdtDocOpWalRecord::Upsert { collection, .. }
                 | CrdtDocOpWalRecord::Delete { collection, .. }
-                | CrdtDocOpWalRecord::Truncate { collection, .. } => Some(collection),
+                | CrdtDocOpWalRecord::Truncate { collection, .. }
+                | CrdtDocOpWalRecord::DeleteMany { collection, .. } => Some(collection),
             }
         }
         _ => None,

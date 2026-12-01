@@ -65,6 +65,12 @@ pub(crate) enum CrdtDocOpWalRecord {
         /// collection declares a `PRIMARY KEY`.
         declared_primary_key: Option<String>,
     },
+    /// Delete a batch of document rows by key. Only bound `(document_id,
+    /// surrogate)` targets are logged; an all-unbound batch writes no record.
+    DeleteMany {
+        collection: String,
+        targets: Vec<(String, u32)>,
+    },
 }
 
 #[cfg(test)]
@@ -115,6 +121,17 @@ mod tests {
             collection: "users".to_string(),
             document_id: "u1".to_string(),
             surrogate: 7,
+        };
+        let bytes = zerompk::to_msgpack_vec(&rec).expect("encode");
+        let decoded: CrdtDocOpWalRecord = zerompk::from_msgpack(&bytes).expect("decode");
+        assert_eq!(decoded, rec);
+    }
+
+    #[test]
+    fn round_trips_delete_many() {
+        let rec = CrdtDocOpWalRecord::DeleteMany {
+            collection: "users".to_string(),
+            targets: vec![("u1".to_string(), 7), ("u2".to_string(), 8)],
         };
         let bytes = zerompk::to_msgpack_vec(&rec).expect("encode");
         let decoded: CrdtDocOpWalRecord = zerompk::from_msgpack(&bytes).expect("decode");

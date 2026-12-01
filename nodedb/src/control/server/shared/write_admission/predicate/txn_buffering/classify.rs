@@ -139,6 +139,7 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | CrdtOp::ListMove { .. }
             | CrdtOp::DocUpsert { .. }
             | CrdtOp::DocDelete { .. }
+            | CrdtOp::DocDeleteMany { .. }
             // Staged as an overlay marker, replayed through the live
             // truncate at COMMIT, so ROLLBACK undoes it.
             | CrdtOp::DocTruncate { .. },
@@ -1165,6 +1166,15 @@ mod tests {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 document_id: "d".into(),
                 surrogate: Some(Surrogate::new(1)),
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                targets: vec![nodedb_physical::physical_plan::CrdtDeleteTarget {
+                    document_id: "d".into(),
+                    surrogate: Some(Surrogate::new(1)),
+                }],
                 returning: None,
                 rls_filters: Vec::new(),
             }),

@@ -64,6 +64,11 @@ pub(super) fn inject_crdt(ctx: &RlsCtx<'_>, op: &mut CrdtOp) -> crate::Result<()
             collection,
             rls_filters,
             ..
+        }
+        | CrdtOp::DocDeleteMany {
+            collection,
+            rls_filters,
+            ..
         } => {
             ctx.set_post_filters(collection, rls_filters)?;
             ctx.refuse_if_write_policy(collection, MERGED_IMAGE_REASON)
@@ -158,6 +163,30 @@ mod tests {
         assert!(inject(&mut plan, &store).is_ok());
         match &plan {
             PhysicalPlan::Crdt(CrdtOp::DocDelete { rls_filters, .. }) => {
+                assert!(!rls_filters.is_empty(), "policy filter must be injected")
+            }
+            other => panic!("plan shape changed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn doc_delete_many_receives_the_policy_filter() {
+        let store = store_with_read_policy("notes");
+        let mut plan = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "notes",
+            ),
+            targets: vec![nodedb_physical::physical_plan::CrdtDeleteTarget {
+                document_id: "d1".into(),
+                surrogate: Some(nodedb_types::Surrogate::new(1)),
+            }],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(inject(&mut plan, &store).is_ok());
+        match &plan {
+            PhysicalPlan::Crdt(CrdtOp::DocDeleteMany { rls_filters, .. }) => {
                 assert!(!rls_filters.is_empty(), "policy filter must be injected")
             }
             other => panic!("plan shape changed: {other:?}"),

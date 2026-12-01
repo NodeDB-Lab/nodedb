@@ -69,7 +69,9 @@ macro_rules! match_returning_slot {
                 | VectorOp::DirectUpdate { $c, $r, .. },
             )
             | PhysicalPlan::Crdt(
-                CrdtOp::DocUpsert { $c, $r, .. } | CrdtOp::DocDelete { $c, $r, .. },
+                CrdtOp::DocUpsert { $c, $r, .. }
+                | CrdtOp::DocDelete { $c, $r, .. }
+                | CrdtOp::DocDeleteMany { $c, $r, .. },
             ) => Some($out),
             // Every variant with no `returning` slot, listed so a new variant
             // forces a decision here instead of inheriting silence.

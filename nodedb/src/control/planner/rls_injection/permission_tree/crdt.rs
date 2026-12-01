@@ -56,6 +56,7 @@ pub(super) fn apply_crdt(ctx: &PermCtx<'_>, op: &CrdtOp) -> crate::Result<()> {
         // a truncate removes every row, and a list delete removes stored
         // content from within a row.
         CrdtOp::DocDelete { collection, .. }
+        | CrdtOp::DocDeleteMany { collection, .. }
         | CrdtOp::DocTruncate { collection, .. }
         | CrdtOp::ListDelete { collection, .. } => ctx.authorize(collection, PermTreeLevel::Delete),
 

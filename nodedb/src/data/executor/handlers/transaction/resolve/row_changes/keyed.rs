@@ -38,6 +38,7 @@ impl CrdtChangeTargets {
         match op {
             CrdtOp::DocUpsert { collection, .. }
             | CrdtOp::DocDelete { collection, .. }
+            | CrdtOp::DocDeleteMany { collection, .. }
             | CrdtOp::DocTruncate { collection, .. } => {
                 self.staged_collections.insert(collection.to_string());
             }

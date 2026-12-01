@@ -17,6 +17,7 @@ pub fn changes_crdt_frontier(op: &CrdtOp) -> bool {
         | CrdtOp::ListMove { .. }
         | CrdtOp::DocUpsert { .. }
         | CrdtOp::DocDelete { .. }
+        | CrdtOp::DocDeleteMany { .. }
         | CrdtOp::DocTruncate { .. }
         | CrdtOp::RestoreToVersion { .. } => true,
         CrdtOp::Read { .. }
@@ -116,6 +117,15 @@ mod tests {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),
             document_id: "id".into(),
             surrogate: Some(surrogate),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert_frontier_mutation(CrdtOp::DocDeleteMany {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),
+            targets: vec![nodedb_physical::physical_plan::CrdtDeleteTarget {
+                document_id: "id".into(),
+                surrogate: Some(surrogate),
+            }],
             returning: None,
             rls_filters: Vec::new(),
         });
