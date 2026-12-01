@@ -555,6 +555,7 @@ mod sql_sparse_search_filter_window;
 mod sql_spatial_bitemporal_refusal;
 mod sql_spatial_index_ddl;
 mod sql_splitter_syntax;
+mod sql_spatial_where_geometry_expr;
 mod sql_state_transition_by_role;
 mod sql_state_transition_forms;
 mod sql_strict_drop_column_order;

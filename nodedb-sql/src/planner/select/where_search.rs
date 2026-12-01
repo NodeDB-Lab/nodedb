@@ -411,11 +411,32 @@ fn plan_spatial_from_where(
             context: name.into(),
         });
     }
-    let field = extract_column_name(&args[0])?;
-    let geom_arg = args.get(1).ok_or_else(|| SqlError::MissingField {
-        field: "query geometry".into(),
-        context: name.into(),
-    })?;
+    let Some(arg1) = args.get(1) else {
+        return Err(SqlError::MissingField {
+            field: "query geometry".into(),
+            context: name.into(),
+        });
+    };
+
+    let (field, effective_predicate, geom_arg) = if let Ok(col) = extract_column_name(&args[0]) {
+        if expr_references_column(arg1) {
+            return Ok(None);
+        }
+        (col, predicate, arg1)
+    } else if let Ok(col) = extract_column_name(arg1) {
+        if expr_references_column(&args[0]) {
+            return Ok(None);
+        }
+        let flipped = match predicate {
+            SpatialPredicate::Contains => SpatialPredicate::Within,
+            SpatialPredicate::Within => SpatialPredicate::Contains,
+            other => other,
+        };
+        (col, flipped, &args[0])
+    } else {
+        return Ok(None);
+    };
+
     let crs = catalog.crs_context();
     let geometry =
         crate::planner::geometry_expr::resolve_geometry_expr(geom_arg, &crs).map_err(|e| {
@@ -431,6 +452,9 @@ fn plan_spatial_from_where(
         });
     }
     let distance = if args.len() >= 3 {
+        if expr_references_column(&args[2]) {
+            return Ok(None);
+        }
         extract_float(&args[2])?
     } else {
         0.0
@@ -438,7 +462,7 @@ fn plan_spatial_from_where(
     let scan = SqlPlan::SpatialScan {
         collection: table.name.clone(),
         field,
-        predicate,
+        predicate: effective_predicate,
         query_geometry: geometry,
         distance_meters: distance,
         attribute_filters: extra_filter_to_filters(extra_filters, table, catalog)?,
@@ -455,4 +479,18 @@ fn plan_spatial_from_where(
         projection,
         computed_tail::TailBounds::default(),
     )))
+}
+
+fn expr_references_column(expr: &ast::Expr) -> bool {
+    ast::visit_expressions(expr, |node| {
+        if matches!(
+            node,
+            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)
+        ) {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
