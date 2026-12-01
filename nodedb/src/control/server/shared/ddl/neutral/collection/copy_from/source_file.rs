@@ -7,7 +7,7 @@
 //! each read. No second path lookup can resolve to another file.
 
 use nodedb_mem::{MemError, ReservationToken, ScopedMemory};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::control::server::shared::ddl::result::DdlError;
 
@@ -74,6 +74,17 @@ impl CopySourceFile {
     /// blocking thread. The handle is the one every open-time check ran on.
     pub(crate) async fn into_std(self) -> std::fs::File {
         self.file.into_std().await
+    }
+
+    /// Rewind the already-opened file to byte 0 so a retried implicit
+    /// transaction reads the same validated handle again.
+    pub(crate) async fn rewind(&mut self) -> Result<(), DdlError> {
+        self.file
+            .seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(|e| self.read_error(e))?;
+        self.consumed = 0;
+        Ok(())
     }
 
     /// Read the next bytes into `buf`, `0` at the end of the file. A file

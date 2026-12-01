@@ -7,9 +7,10 @@
 //! the chunker. ARRAY_SLICE rows are read by column name: `y, x, b1, b2, b3`.
 //!
 //! The wide scene's CSV passes the server's whole array memory budget, so
-//! its cases prove the load streams. Outside a block a bad row stops the
-//! load and the chunks before it stay committed. Inside a block it rolls
-//! back whole.
+//! its cases prove the load streams. Outside a block the load runs as one
+//! implicit transaction, and inside a block it stages into the caller's
+//! transaction: a bad row rolls back the entire load, leaving 0 rows
+//! committed, and a large load in a block commits past the old redo cap.
 
 use std::collections::HashMap;
 
@@ -139,20 +140,8 @@ async fn copy_loads_a_multi_chunk_scene() {
     }
 }
 
-/// The `N` of a refusal's `(N rows committed)`.
-fn committed_count(err: &Refusal) -> u64 {
-    let head = err
-        .message
-        .strip_suffix(" rows committed)")
-        .unwrap_or_else(|| panic!("no committed count in {err:?}"));
-    let digits = &head[head.rfind('(').unwrap_or_else(|| panic!("{err:?}")) + 1..];
-    digits
-        .parse()
-        .unwrap_or_else(|_| panic!("committed count '{digits}' in {err:?}"))
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bad_row_stops_the_load_and_reports_the_committed_count() {
+async fn a_bad_row_rolls_back_leaving_zero_rows() {
     let server = TestServer::start().await;
     create_scene(&server, "scene_bad").await;
 
@@ -167,12 +156,10 @@ async fn a_bad_row_stops_the_load_and_reports_the_committed_count() {
     .expect_err("a row with an unparsable value is refused");
     assert_eq!(err.code, "22P02", "{err:?}");
     assert!(err.message.contains("row 1000"), "{err:?}");
-    let committed = committed_count(&err);
-    assert!(committed < 999, "{err:?}");
-    assert_eq!(
-        read_scene(&server, "scene_bad").await.len() as u64,
-        committed,
-        "exactly the committed rows are in the array"
+    assert!(err.message.ends_with("(0 rows committed)"), "{err:?}");
+    assert!(
+        read_scene(&server, "scene_bad").await.is_empty(),
+        "atomic rollback leaves 0 rows visible"
     );
 }
 
@@ -333,7 +320,11 @@ async fn cell_count(server: &TestServer, name: &str) -> u64 {
         .query_named_rows(&format!("SELECT * FROM ARRAY_AGG('{name}', 'b1', 'count')"))
         .await
         .unwrap_or_else(|e| panic!("ARRAY_AGG {name}: {e}"));
-    let Some(text) = rows.first().and_then(|row| row.get("result")) else {
+    let Some(text) = rows
+        .first()
+        .and_then(|row| row.get("result"))
+        .filter(|s| !s.is_empty())
+    else {
         return 0;
     };
     text.parse::<f64>()
@@ -399,7 +390,7 @@ fn wide_csv_bad_at_150000() -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bad_row_past_the_first_chunks_keeps_them_committed() {
+async fn a_bad_row_past_the_first_chunks_rolls_back_all_rows() {
     let server = TestServer::start().await;
     server
         .exec(&CREATE_WIDE.replace("{name}", "wide_bad"))
@@ -416,15 +407,11 @@ async fn a_bad_row_past_the_first_chunks_keeps_them_committed() {
     .expect_err("row 150000 is refused");
     assert_eq!(err.code, "22P02", "{err:?}");
     assert!(err.message.contains("row 150000"), "{err:?}");
-    let committed = committed_count(&err);
-    assert!(
-        committed > 0 && committed < 150_000,
-        "the chunks before the bad row committed: {err:?}"
-    );
+    assert!(err.message.ends_with("(0 rows committed)"), "{err:?}");
     assert_eq!(
         cell_count(&server, "wide_bad").await,
-        committed,
-        "exactly the committed rows are in the array"
+        0,
+        "the earlier staged chunks roll back when a later chunk fails"
     );
 }
 
@@ -453,4 +440,47 @@ async fn a_bad_row_inside_a_block_rolls_back_every_chunk() {
         wide_rows_from(&server, "wide_txn", 0).await.is_empty(),
         "the block's staged chunks roll back"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_inside_block_past_old_redo_cap_commits() {
+    let server = TestServer::start().await;
+    server
+        .exec(
+            "CREATE ARRAY big_cells DIMS (y INT64 [0..1023]) \
+             ATTRS (payload STRING) TILE_EXTENTS (64)",
+        )
+        .await
+        .expect("CREATE ARRAY big_cells");
+
+    let rows = 700u64;
+    let payload = "x".repeat(100 * 1024);
+    let mut csv = String::with_capacity(rows as usize * (payload.len() + 8));
+    for y in 0..rows {
+        csv.push_str(&format!("{y},{payload}\n"));
+    }
+    assert!(
+        csv.len() > 64 * 1024 * 1024,
+        "input {} bytes passes old 64 MiB redo cap",
+        csv.len()
+    );
+
+    server.exec("BEGIN").await.expect("BEGIN");
+    let loaded = copy_in_pieces(
+        &server,
+        "COPY big_cells FROM STDIN WITH (FORMAT csv)",
+        &csv,
+        1_000_003,
+    )
+    .await
+    .expect("COPY inside BEGIN past old redo cap succeeds without 54000");
+    assert_eq!(loaded, rows);
+    server.exec("COMMIT").await.expect("COMMIT");
+
+    let agg = server
+        .query_named_rows("SELECT * FROM ARRAY_AGG('big_cells', 'payload', 'count')")
+        .await
+        .expect("ARRAY_AGG big_cells");
+    let count: u64 = agg[0]["result"].parse::<f64>().expect("count") as u64;
+    assert_eq!(count, rows);
 }

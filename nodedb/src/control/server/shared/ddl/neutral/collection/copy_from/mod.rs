@@ -20,16 +20,13 @@
 //! pass checks every row, so an unparsable row writes nothing. The second
 //! pass inserts.
 //!
-//! Transactions: a row load is one statement, so it commits whole or not at
-//! all. Outside a transaction block it runs in an implicit transaction, and
-//! a refused row stores no row of the load. Outside a block each array chunk
-//! commits on its own, so a refused chunk stops the load and leaves the
-//! chunks before it committed. An array load streams, so its memory stays at
+//! Transactions: every bulk load (row or array) is one statement, so it
+//! commits whole or not at all. Outside a transaction block it runs in an
+//! implicit transaction, and a refused row or chunk rolls back the entire
+//! load so 0 rows commit. An array load streams, so its memory stays at
 //! a few chunks whatever the input size. Inside a block every row and chunk
-//! stages into the transaction, and a refusal aborts the block, so the load
-//! commits or rolls back whole. Inside a block an
-//! array chunk that takes the staged redo past the 64 MiB WAL record cap is
-//! refused with `54000` before it stages.
+//! stages into each shard's spill-backed overlay and commits atomically on
+//! `COMMIT`.
 
 pub mod array_load;
 mod csv_import;
@@ -40,5 +37,7 @@ mod row_load_txn;
 mod row_memory;
 mod source_file;
 
-pub(crate) use array_load::{ArrayLoadCtx, ArrayLoader, LoadInput, TextFormat};
+pub(crate) use array_load::{
+    ArrayLoadCtx, ArrayLoader, LoadInput, TextFormat, run_array_load_in_txn,
+};
 pub use entry::{CopyFromOptions, copy_from_file};

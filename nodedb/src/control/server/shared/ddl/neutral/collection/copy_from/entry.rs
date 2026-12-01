@@ -35,7 +35,7 @@ use crate::control::trigger::statement_txn::fires_joined_body;
 use crate::control::trigger::{DmlEvent, TriggerScope};
 
 use super::array_load::raster::copy_raster;
-use super::array_load::{ArrayLoadCtx, ArrayLoader, LoadInput, TextFormat};
+use super::array_load::{ArrayLoadCtx, ArrayLoader, LoadInput, TextFormat, run_array_load_in_txn};
 use super::csv_import::CsvOptions;
 use super::row_load_txn::{RowLoad, load_rows_in_txn};
 use super::source_file::CopySourceFile;
@@ -229,17 +229,31 @@ async fn copy_array_from_file(
         delimiter,
         header,
     };
-    let mut source = CopySourceFile::open(path).await?;
-    let mut loader = ArrayLoader::open(ctx, array, LoadInput::Text(format))?;
-    let mut buf = vec![0u8; FILE_READ_BYTES];
-    loop {
-        let n = source.read_some(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        loader.feed_text(ctx, &buf[..n]).await?;
-    }
-    let rows = loader.finish(ctx).await?;
+    let source = CopySourceFile::open(path).await?;
+    let buf = vec![0u8; FILE_READ_BYTES];
+    let mut state = (source, buf, 0usize, array, format);
+    let rows = run_array_load_in_txn(
+        ctx,
+        &mut state,
+        |(source, buf, attempt, array, format), load_ctx| {
+            Box::pin(async move {
+                if *attempt > 0 {
+                    source.rewind().await?;
+                }
+                *attempt += 1;
+                let mut loader = ArrayLoader::open(load_ctx, array, LoadInput::Text(*format))?;
+                loop {
+                    let n = source.read_some(buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    loader.feed_text(load_ctx, &buf[..n]).await?;
+                }
+                loader.finish(load_ctx).await
+            })
+        },
+    )
+    .await?;
     Ok(vec![DdlResult::Status {
         command: format!("COPY {rows}"),
         rows_affected: None,

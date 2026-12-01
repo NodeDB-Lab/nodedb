@@ -15,6 +15,7 @@ mod array_agg_relation;
 mod array_attr_meta;
 mod array_attr_meta_geotiff;
 mod array_copy_from;
+mod array_copy_from_txn;
 mod array_dml_in_bodies;
 mod array_georef;
 mod array_georef_zone;

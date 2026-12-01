@@ -10,7 +10,7 @@
 //! input size.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use futures::stream;
 use nodedb_sql::ddl_ast::statement::{MiscStmt, NodedbStatement};
@@ -28,6 +28,9 @@ use crate::control::server::shared::session::{
     DmlTxnCtx, SessionId, SessionStore, TransactionState,
 };
 use crate::control::state::SharedState;
+use crate::control::system_txn::OwnedSystemTxn;
+use crate::control::trigger::statement_txn::in_block;
+use crate::event::EventSource;
 use crate::types::DatabaseId;
 
 use super::core::NodeDbPgHandler;
@@ -37,6 +40,17 @@ pub struct ArrayCopyPending {
     identity: AuthenticatedIdentity,
     database_id: DatabaseId,
     loader: ArrayLoader,
+    /// Implicit transaction opened when `COPY` started outside a client block.
+    implicit: Option<OwnedSystemTxn>,
+}
+
+impl ArrayCopyPending {
+    /// Roll back any implicit transaction opened for this load.
+    pub(super) async fn rollback(self) {
+        if let Some(txn) = self.implicit {
+            txn.rollback().await;
+        }
+    }
 }
 
 /// Connection-keyed map of open array COPY loads.
@@ -150,24 +164,53 @@ impl NodeDbPgHandler {
                 "COPY FROM STDIN requires a typed connection".to_owned(),
             ));
         };
-        let txn_ctx = DmlTxnCtx {
+        let client_txn_ctx = DmlTxnCtx {
             sessions: &self.sessions,
             session_id,
         };
-        let ctx = ArrayLoadCtx {
-            state: &self.state,
+        let implicit = if in_block(&client_txn_ctx) {
+            None
+        } else {
+            let txn = OwnedSystemTxn::begin(
+                Arc::clone(&self.state),
+                identity.clone(),
+                EventSource::ImplicitClient,
+            )
+            .map_err(|e| {
+                refused(
+                    &self.sessions,
+                    session_id,
+                    DdlError::from(crate::Error::from(e)),
+                )
+            })?;
+            Some(txn)
+        };
+        let loader = match with_load_ctx(
+            &self.state,
             identity,
             database_id,
-            txn_ctx: &txn_ctx,
+            &self.sessions,
+            session_id,
+            implicit.as_ref(),
+            async |ctx: &ArrayLoadCtx<'_>| ArrayLoader::open(ctx, array, LoadInput::Text(format)),
+        )
+        .await
+        {
+            Ok(loader) => loader,
+            Err(e) => {
+                if let Some(txn) = implicit {
+                    txn.rollback().await;
+                }
+                return Err(refused(&self.sessions, session_id, e));
+            }
         };
-        let loader = ArrayLoader::open(&ctx, array, LoadInput::Text(format))
-            .map_err(|e| refused(&self.sessions, session_id, e))?;
         self.array_copy.put(
             connection_id.get(),
             ArrayCopyPending {
                 identity: identity.clone(),
                 database_id,
                 loader,
+                implicit,
             },
         );
         // Text format, one column per dim and attr. The client starts
@@ -199,34 +242,38 @@ pub(super) struct ArrayCopyConn<'a> {
 }
 
 /// Load one `CopyData` message of the connection's open array COPY.
-/// `Ok(false)` when no array COPY is open. A refusal drops the load.
+/// `Ok(false)` when no array COPY is open. A refusal drops and rolls back
+/// the load.
 pub(super) async fn feed_array_copy(conn: &ArrayCopyConn<'_>, data: &[u8]) -> PgWireResult<bool> {
     let Some(mut pending) = conn.copies.take(conn.conn_id) else {
         return Ok(false);
     };
-    let txn_ctx = DmlTxnCtx {
-        sessions: conn.sessions,
-        session_id: conn.session_id,
-    };
-    let ctx = ArrayLoadCtx {
-        state: conn.state,
-        identity: &pending.identity,
-        database_id: pending.database_id,
-        txn_ctx: &txn_ctx,
-    };
     let _request = conn.state.tenant_request_guard(pending.identity.tenant_id);
-    match pending.loader.feed_text(&ctx, data).await {
+    let result = with_load_ctx(
+        conn.state,
+        &pending.identity,
+        pending.database_id,
+        conn.sessions,
+        conn.session_id,
+        pending.implicit.as_ref(),
+        async |ctx: &ArrayLoadCtx<'_>| pending.loader.feed_text(ctx, data).await,
+    )
+    .await;
+    match result {
         Ok(()) => {
             conn.copies.put(conn.conn_id, pending);
             Ok(true)
         }
-        Err(e) => Err(refused(conn.sessions, conn.session_id, e)),
+        Err(e) => {
+            pending.rollback().await;
+            Err(refused(conn.sessions, conn.session_id, e))
+        }
     }
 }
 
-/// Finish an array COPY: load its last record and pending chunks. Returns
-/// the rows loaded, once every sync mirror holds them. A COPY in a block
-/// waits at its COMMIT.
+/// Finish an array COPY: load its last record and pending chunks, commit any
+/// implicit transaction opened for the load, and return the rows loaded once
+/// every sync mirror holds them. A COPY in a block waits at its COMMIT.
 pub(super) async fn finish_array_copy(
     state: &SharedState,
     sessions: &SessionStore,
@@ -237,22 +284,33 @@ pub(super) async fn finish_array_copy(
         identity,
         database_id,
         loader,
+        implicit,
     } = pending;
-    let txn_ctx = DmlTxnCtx {
+    let _request = state.tenant_request_guard(identity.tenant_id);
+    let rows = match with_load_ctx(
+        state,
+        &identity,
+        database_id,
         sessions,
         session_id,
+        implicit.as_ref(),
+        async |ctx: &ArrayLoadCtx<'_>| loader.finish(ctx).await,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            if let Some(txn) = implicit {
+                txn.rollback().await;
+            }
+            return Err(refused(sessions, session_id, e));
+        }
     };
-    let ctx = ArrayLoadCtx {
-        state,
-        identity: &identity,
-        database_id,
-        txn_ctx: &txn_ctx,
-    };
-    let _request = state.tenant_request_guard(identity.tenant_id);
-    let rows = loader
-        .finish(&ctx)
-        .await
-        .map_err(|e| refused(sessions, session_id, e))?;
+    if let Some(txn) = implicit {
+        txn.commit()
+            .await
+            .map_err(|e| refused(sessions, session_id, DdlError::from(crate::Error::from(e))))?;
+    }
     if sessions.transaction_state(session_id) != TransactionState::InBlock {
         await_database_sync(state, database_id)
             .await
@@ -263,6 +321,39 @@ pub(super) async fn finish_array_copy(
             })?;
     }
     Ok(rows)
+}
+
+async fn with_load_ctx<T>(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    sessions: &SessionStore,
+    session_id: SessionId,
+    implicit: Option<&OwnedSystemTxn>,
+    work: impl AsyncFnOnce(&ArrayLoadCtx<'_>) -> Result<T, DdlError>,
+) -> Result<T, DdlError> {
+    if let Some(txn) = implicit {
+        let implicit_ctx = txn.txn_ctx()?;
+        let ctx = ArrayLoadCtx {
+            state,
+            identity,
+            database_id,
+            txn_ctx: &implicit_ctx,
+        };
+        work(&ctx).await
+    } else {
+        let txn_ctx = DmlTxnCtx {
+            sessions,
+            session_id,
+        };
+        let ctx = ArrayLoadCtx {
+            state,
+            identity,
+            database_id,
+            txn_ctx: &txn_ctx,
+        };
+        work(&ctx).await
+    }
 }
 
 /// The pgwire error of a refused load. A refusal inside a transaction block
