@@ -37,7 +37,8 @@ pub(crate) use dependent_recon::dispatch_dependent_edge_recon;
 pub use dependent_recon::{DependentReconOutcome, dispatch_authorized_dependent_edge_recon};
 pub use dependent_recon_gate::{is_edge_recon_plan, plan_needs_implicit_edge_recon};
 pub use dispatch::{
-    classify_dispatch, is_dependent_predicate, is_write_plan, predicate_class, read_vshards_of,
+    classify_dispatch, classify_dispatch_with_staged, is_dependent_predicate, is_write_plan,
+    predicate_class, read_vshards_of,
 };
 pub use dispatch_multi::dispatch_authorized_tasks_to_calvin;
 pub(crate) use dispatch_multi::{TxnProvenance, TxnReads, dispatch_strict_atomic_tasks_to_calvin};

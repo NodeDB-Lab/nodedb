@@ -25,14 +25,20 @@ use crate::control::wal_replication::transaction_redo::{
 };
 use crate::wal::RedoPublish;
 
+use super::super::connection::SessionId;
 use super::super::outcome::{AbortReason, TxnDataPlane};
 use super::super::read_set::ReadSetEntry;
+use super::super::state::DpStagedMarker;
+use super::super::store::SessionStore;
 use super::resolve_parts::{ResolveParts, ResolveScope, propose_resolved};
 
 /// One single-shard commit: the buffered batch, who commits it, and what its
 /// apply validates.
 pub(super) struct SingleShardCommit<'a> {
+    pub sessions: &'a SessionStore,
+    pub session_id: SessionId,
     pub buffered: &'a [PhysicalTask],
+    pub dp_staged: &'a [DpStagedMarker],
     pub identity: &'a crate::control::security::identity::AuthenticatedIdentity,
     /// The vShard every write and every read of the batch is on.
     pub vshard_id: crate::types::VShardId,
@@ -55,7 +61,10 @@ pub(super) async fn dispatch_single_shard(
     commit: SingleShardCommit<'_>,
 ) -> Option<AbortReason> {
     let SingleShardCommit {
+        sessions,
+        session_id,
         buffered,
+        dp_staged,
         identity,
         vshard_id,
         publishes,
@@ -67,17 +76,27 @@ pub(super) async fn dispatch_single_shard(
     let plans: Vec<PhysicalPlan> = buffered.iter().map(|t| t.plan.clone()).collect();
     let database_id = buffered
         .first()
-        .map_or(crate::types::DatabaseId::DEFAULT, |task| task.database_id);
-    if buffered.iter().any(|task| task.database_id != database_id) {
+        .map(|task| task.database_id)
+        .or_else(|| dp_staged.first().map(|marker| marker.database_id))
+        .unwrap_or(crate::types::DatabaseId::DEFAULT);
+    if buffered.iter().any(|task| task.database_id != database_id)
+        || dp_staged
+            .iter()
+            .any(|marker| marker.database_id != database_id)
+    {
         return Some(AbortReason::Dispatch(crate::Error::BadRequest {
             detail: "transaction spans multiple databases".to_owned(),
         }));
     }
 
-    // txn_id is present for any staged commit (buffer_write stamps it).
-    let Some(txn_id) = buffered.first().and_then(|t| t.txn_id) else {
+    // `txn_id` is stamped on buffered tasks or held on the session for DP-staged writes.
+    let Some(txn_id) = buffered
+        .first()
+        .and_then(|t| t.txn_id)
+        .or_else(|| sessions.tx_id(session_id))
+    else {
         return Some(AbortReason::Dispatch(crate::Error::Internal {
-            detail: "single-shard commit: buffered task carries no txn_id".into(),
+            detail: "single-shard commit: transaction carries no txn_id".into(),
         }));
     };
 
@@ -125,6 +144,7 @@ pub(super) async fn dispatch_single_shard(
         tenant_id,
         redo,
         &plans,
+        dp_staged,
         dp.event_source(),
     ) {
         Ok(payload) => payload,
@@ -227,6 +247,7 @@ pub(super) async fn commit_publishes(
         tenant_id,
         redo,
         &[],
+        &[],
         crate::event::EventSource::User,
     ) {
         Ok(payload) => payload,
@@ -305,4 +326,146 @@ fn inject_commit_failure(node_id: u64) -> crate::Result<()> {
         |detail| crate::Error::Internal { detail }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use nodedb_cluster::calvin::types::IncarnationKind;
+    use nodedb_types::id::VShardId;
+    use nodedb_types::{DatabaseId, QualifiedCollection, TenantId};
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::bridge::envelope::Response;
+    use crate::control::security::identity::{AuthenticatedIdentity, DatabaseSet, Role};
+    use crate::control::server::shared::session::commit::ts_rejections::RejectedByCollection;
+    use crate::wal::WalManager;
+
+    struct DummyDp;
+
+    impl TxnDataPlane for DummyDp {
+        fn dispatch_no_wal<'a>(
+            &'a self,
+            _task: PhysicalTask,
+        ) -> Pin<Box<dyn Future<Output = crate::Result<Response>> + Send + 'a>> {
+            Box::pin(async {
+                Err(crate::Error::Internal {
+                    detail: "dummy dp".into(),
+                })
+            })
+        }
+
+        fn event_source(&self) -> crate::event::EventSource {
+            crate::event::EventSource::User
+        }
+    }
+
+    fn identity() -> AuthenticatedIdentity {
+        AuthenticatedIdentity::new_internal_service(
+            0,
+            "_single_shard_test",
+            TenantId::new(1),
+            vec![Role::Superuser],
+            true,
+            None,
+            DatabaseSet::All,
+        )
+    }
+
+    #[tokio::test]
+    async fn single_shard_checks_database_match_and_derives_txn_id_from_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("single-shard.wal")).expect("wal"),
+        );
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let sessions = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:5350".parse().expect("addr");
+        sessions.ensure_session(addr);
+        sessions.begin(addr).expect("begin");
+        let id = SessionId::from(&addr);
+        let ts_preview = RejectedByCollection::default();
+
+        // Cross-database DP-staged markers refuse cleanly before resolve.
+        let mixed = vec![
+            DpStagedMarker {
+                vshard_id: VShardId::new(2),
+                database_id: DatabaseId::DEFAULT,
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "orders"),
+                incarnation_kind: IncarnationKind::Collection,
+                sum_targets: Vec::new(),
+                adds_storage: false,
+                lease_scope: None,
+            },
+            DpStagedMarker {
+                vshard_id: VShardId::new(2),
+                database_id: DatabaseId::new(7),
+                collection: QualifiedCollection::new(DatabaseId::new(7), "items"),
+                incarnation_kind: IncarnationKind::Collection,
+                sum_targets: Vec::new(),
+                adds_storage: false,
+                lease_scope: None,
+            },
+        ];
+        let err = dispatch_single_shard(
+            &state,
+            &DummyDp,
+            SingleShardCommit {
+                sessions: &sessions,
+                session_id: id,
+                buffered: &[],
+                dp_staged: &mixed,
+                identity: &identity(),
+                vshard_id: VShardId::new(2),
+                publishes: Vec::new(),
+                ts_preview: &ts_preview,
+                reads: &[],
+                snapshot_ordinal: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            err,
+            Some(AbortReason::Dispatch(crate::Error::BadRequest { .. }))
+        ));
+
+        // Same-database DP-staged marker passes txn_id lookup and enters `from_commit`
+        // (surfacing CollectionNotFound on missing sum target instead of missing txn_id).
+        let with_missing_target = vec![DpStagedMarker {
+            vshard_id: VShardId::new(2),
+            database_id: DatabaseId::DEFAULT,
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "orders"),
+            incarnation_kind: IncarnationKind::Collection,
+            sum_targets: vec!["absent_sum".into()],
+            adds_storage: false,
+            lease_scope: None,
+        }];
+        let err = dispatch_single_shard(
+            &state,
+            &DummyDp,
+            SingleShardCommit {
+                sessions: &sessions,
+                session_id: id,
+                buffered: &[],
+                dp_staged: &with_missing_target,
+                identity: &identity(),
+                vshard_id: VShardId::new(2),
+                publishes: Vec::new(),
+                ts_preview: &ts_preview,
+                reads: &[],
+                snapshot_ordinal: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            err,
+            Some(AbortReason::Dispatch(crate::Error::CollectionNotFound { collection, .. }))
+                if collection == "absent_sum"
+        ));
+    }
 }

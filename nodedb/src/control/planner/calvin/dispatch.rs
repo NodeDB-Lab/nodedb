@@ -112,6 +112,16 @@ pub fn read_vshards_of(reads: &[ReadSetEntry]) -> crate::Result<BTreeSet<u32>> {
 /// `read_vshards` (no session read-set is captured outside an explicit
 /// transaction block), preserving write-only classification for them.
 pub fn classify_dispatch(tasks: &[PhysicalTask], read_vshards: &BTreeSet<u32>) -> DispatchClass {
+    classify_dispatch_with_staged(tasks, read_vshards, std::iter::empty())
+}
+
+/// Variant of [`classify_dispatch`] that also unions Data-Plane staged write
+/// `vshard_id`s into the participant set and updates `last_vshard` accordingly.
+pub fn classify_dispatch_with_staged(
+    tasks: &[PhysicalTask],
+    read_vshards: &BTreeSet<u32>,
+    staged_vshards: impl IntoIterator<Item = VShardId>,
+) -> DispatchClass {
     let mut vshards: BTreeSet<u32> = BTreeSet::new();
     let mut last_vshard = None;
 
@@ -121,6 +131,11 @@ pub fn classify_dispatch(tasks: &[PhysicalTask], read_vshards: &BTreeSet<u32>) -
             vshards.insert(id);
             last_vshard = Some(task.vshard_id);
         }
+    }
+
+    for vshard_id in staged_vshards {
+        vshards.insert(vshard_id.as_u32());
+        last_vshard = Some(vshard_id);
     }
 
     // Union the session read-set's vShards into the participant candidate set.
@@ -136,9 +151,8 @@ pub fn classify_dispatch(tasks: &[PhysicalTask], read_vshards: &BTreeSet<u32>) -
         1 => DispatchClass::SingleShard {
             // The single vShard is a write shard whenever any write ran (the
             // common case: `last_vshard` is set). It can instead be a lone
-            // read shard with no writes — unreachable via the COMMIT path, which
-            // only classifies a non-empty write buffer — so the `unwrap_or_else`
-            // is a defensive fallback upholding the no-panic contract.
+            // read shard with no writes — a defensive fallback keeps the
+            // no-panic contract.
             vshard: last_vshard.unwrap_or_else(|| VShardId::new(0)),
         },
         _ => DispatchClass::MultiShard { vshards },
@@ -556,6 +570,25 @@ mod tests {
             class,
             DispatchClass::SingleShard { vshard } if vshard.as_u32() == 5
         ));
+    }
+
+    #[test]
+    fn classify_dispatch_with_staged_unions_dp_vshards() {
+        let single = classify_dispatch_with_staged(&[], &BTreeSet::new(), [VShardId::new(6)]);
+        assert!(matches!(
+            single,
+            DispatchClass::SingleShard { vshard } if vshard.as_u32() == 6
+        ));
+
+        let tasks = vec![doc_insert_task(5)];
+        match classify_dispatch_with_staged(&tasks, &BTreeSet::new(), [VShardId::new(6)]) {
+            DispatchClass::MultiShard { vshards } => {
+                assert_eq!(vshards.into_iter().collect::<Vec<_>>(), vec![5, 6]);
+            }
+            other => {
+                panic!("expected MultiShard for task vshard 5 + staged vshard 6, got {other:?}")
+            }
+        }
     }
 
     #[test]

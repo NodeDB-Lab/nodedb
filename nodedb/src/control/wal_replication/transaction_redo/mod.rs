@@ -18,6 +18,7 @@
 pub mod abandon;
 pub mod apply;
 pub mod chunks;
+pub(super) mod dp_staged;
 pub mod payload;
 pub mod pins;
 pub mod propose;

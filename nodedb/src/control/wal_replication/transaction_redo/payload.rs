@@ -9,7 +9,7 @@ use nodedb_physical::physical_plan::{
 
 use nodedb_types::calvin::VersionedReadEntry;
 
-use crate::control::server::shared::write_admission::plan_adds_storage;
+use crate::control::server::shared::session::DpStagedMarker;
 use crate::control::state::SharedState;
 use crate::control::surrogate::{CarriedIdentity, collect_plan_identities};
 use crate::control::wal_replication::types::CalvinRedoMeta;
@@ -17,13 +17,12 @@ use crate::event::EventSource;
 use crate::types::{DatabaseId, TenantId};
 use crate::wal::RedoRecord;
 
+use super::dp_staged::merge_dp_staged;
 use super::pins::{PinScope, PinnedNames, redo_pins};
 use super::sum_targets::redo_sum_targets;
-use crate::control::planner::calvin::incarnation_names::{NamedIncarnation, incarnation_names};
+use crate::control::planner::calvin::incarnation_names::NamedIncarnation;
 use nodedb_cluster::calvin::types::IncarnationKind;
-use nodedb_physical::physical_plan::{
-    pin_required_collections, restored_collections, written_collections,
-};
+use nodedb_physical::physical_plan::restored_collections;
 
 /// Everything a replica needs to apply one committed transaction's redo.
 #[derive(Debug, Clone)]
@@ -82,47 +81,45 @@ pub struct CalvinSlice {
 }
 
 impl TransactionRedoPayload {
-    /// The payload for a commit whose buffered write plans are `plans` and
-    /// whose resolved redo is `redo`, built on the node that resolved it.
+    /// The payload for a commit whose buffered write plans are `plans`,
+    /// DP-staged markers are `dp_staged`, and resolved redo is `redo`, built
+    /// on the node that resolved it.
     pub fn from_commit(
         state: &SharedState,
         database_id: DatabaseId,
         tenant_id: TenantId,
         redo: RedoRecord,
         plans: &[PhysicalPlan],
+        dp_staged: &[DpStagedMarker],
         event_source: EventSource,
     ) -> crate::Result<Self> {
-        let collections = written_collections(plans);
         let sum_targets = redo_sum_targets(plans);
-        let incarnation_names = incarnation_names(plans, |plan| {
-            written_collections(std::slice::from_ref(plan))
-        });
-        // The written names that are user collections. An array has no
-        // document config, so it takes no pin.
-        let pinned_names = incarnation_names
+        let merged = merge_dp_staged(database_id, plans, dp_staged)?;
+        // Written user collections plus DP-staged sum targets. An array takes no pin.
+        let pinned_names = merged
+            .incarnation_names
             .iter()
             .filter(|(_, kind)| matches!(kind, IncarnationKind::Collection))
-            .map(|(name, _)| name.as_str());
-        let scope = PinScope {
-            database_id,
-            tenant_id,
-        };
-        let required = pin_required_collections(plans);
+            .map(|(name, _)| name.as_str())
+            .chain(merged.dp_sum_targets.iter().map(String::as_str));
         let restored = restored_collections(plans);
         let pins = redo_pins(
             state,
-            scope,
+            PinScope {
+                database_id,
+                tenant_id,
+            },
             PinnedNames {
                 written: pinned_names,
-                required: &required,
+                required: &merged.required,
                 restored: &restored,
                 sum_targets: &sum_targets,
             },
         )?;
         Ok(Self {
             redo,
-            collections,
-            incarnation_names,
+            collections: merged.collections,
+            incarnation_names: merged.incarnation_names,
             sum_targets,
             identities: collect_plan_identities(
                 &state.surrogate_assigner,
@@ -135,7 +132,7 @@ impl TransactionRedoPayload {
             calvin: None,
             reads: Vec::new(),
             snapshot_ordinal: None,
-            adds_storage: plans.iter().any(plan_adds_storage),
+            adds_storage: merged.adds_storage,
             pins,
         })
     }
@@ -398,6 +395,7 @@ mod tests {
             TenantId::new(1),
             empty_redo(),
             plans,
+            &[],
             EventSource::User,
         )
     }
