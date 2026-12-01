@@ -196,123 +196,26 @@ pub async fn execute_sql(
                 continue;
             }
 
-            // `INSERT ... SELECT` always enters an implicit transaction before dispatch.
+            // Orchestrated bulk DMLs always enter an implicit transaction before dispatch.
             if matches!(
                 &task.plan,
                 crate::bridge::envelope::PhysicalPlan::Document(
-                    nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. },
+                    nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
+                        | nodedb_physical::physical_plan::DocumentOp::Merge {
+                            resolved_inserts: None,
+                            ..
+                        }
+                        | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
+                            source_rows: None,
+                            ..
+                        },
                 )
             ) {
                 return Err(crate::Error::Internal {
-                    detail: "autocommit INSERT ... SELECT must execute inside an implicit \
-                             transaction"
+                    detail: "autocommit INSERT ... SELECT / MERGE / UPDATE ... FROM must execute \
+                             inside an implicit transaction"
                         .into(),
                 });
-            }
-
-            // Autocommit `MERGE` orchestrates on the Control Plane, never dispatched
-            // to the Data Plane as a single op.
-            if let crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::Merge {
-                    target_collection: _,
-                    source: _,
-                    source_alias: _,
-                    target_join_col: _,
-                    source_join_col: _,
-                    clauses: _,
-                    returning: _,
-                    resolved_inserts: None,
-                    resolved_insert_identities: _,
-                    source_rows: _,
-                    rls_filters: _,
-                    rls_write_check: _,
-                    resolved_sum_targets: _,
-                    declared_primary_key: _,
-                    target_system_time: _,
-                },
-            ) = &task.plan
-            {
-                let authorized_task = authorize_one_task(shared, identity, &task)?;
-                match crate::control::merge_orchestrator::run_authorized_merge(
-                    shared,
-                    authorized_task,
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        let payload = resp.payload.to_vec();
-                        if !payload.is_empty() {
-                            let json =
-                                crate::data::executor::response_codec::decode_row_payload_to_json(
-                                    &payload,
-                                    row_context,
-                                )?;
-                            match sonic_rs::from_str::<serde_json::Value>(&json) {
-                                Ok(mut v) => {
-                                    redact_decoded_value(
-                                        Some(&redaction),
-                                        &shared.redaction,
-                                        row_context,
-                                        &mut v,
-                                    );
-                                    results.push(v);
-                                }
-                                Err(_) => results.push(serde_json::Value::String(json)),
-                            }
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-                meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
-                continue;
-            }
-
-            // Autocommit `UPDATE ... FROM <source>` scans the source on its own core and
-            // ships it into the plan, never dispatched as a single op.
-            if let crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
-                    target_collection: _,
-                    source: _,
-                    source_alias: _,
-                    target_join_col: _,
-                    source_join_col: _,
-                    updates: _,
-                    target_filters: _,
-                    returning: _,
-                    source_rows: None,
-                    rls_filters: _,
-                    rls_write_check: _,
-                    resolved_sum_targets: _,
-                    declared_primary_key: _,
-                    target_system_time: _,
-                },
-            ) = &task.plan
-            {
-                let authorized_task = authorize_one_task(shared, identity, &task)?;
-                match crate::control::update_from_join_orchestrator::run_authorized_update_from_join(
-                    shared,
-                    authorized_task,
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        let payload = resp.payload.to_vec();
-                        if !payload.is_empty() {
-                            let json =
-                                crate::data::executor::response_codec::decode_row_payload_to_json(&payload, row_context)?;
-                            match sonic_rs::from_str::<serde_json::Value>(&json) {
-                                Ok(mut v) => {
-                                    redact_decoded_value(Some(&redaction), &shared.redaction, row_context, &mut v);
-                                    results.push(v);
-                                }
-                                Err(_) => results.push(serde_json::Value::String(json)),
-                            }
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-                meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
-                continue;
             }
 
             // A governed columnar predicate UPDATE/DELETE resolves to a concrete row set

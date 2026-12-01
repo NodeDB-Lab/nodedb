@@ -82,65 +82,25 @@ pub(crate) async fn dispatch_statement_task(
     identity: &AuthenticatedIdentity,
     mut task: PhysicalTask,
 ) -> crate::Result<DispatchedTask> {
-    if let PhysicalPlan::Document(DocumentOp::InsertSelect { .. }) = &task.plan {
+    if matches!(
+        &task.plan,
+        PhysicalPlan::Document(
+            DocumentOp::InsertSelect { .. }
+                | DocumentOp::Merge {
+                    resolved_inserts: None,
+                    ..
+                }
+                | DocumentOp::UpdateFromJoin {
+                    source_rows: None,
+                    ..
+                }
+        )
+    ) {
         return Err(crate::Error::Internal {
-            detail: "autocommit INSERT ... SELECT must execute inside an implicit transaction"
+            detail: "autocommit INSERT ... SELECT / MERGE / UPDATE ... FROM must execute inside \
+                     an implicit transaction"
                 .into(),
         });
-    }
-
-    // Autocommit `MERGE` orchestrates on the Control Plane.
-    if let PhysicalPlan::Document(DocumentOp::Merge {
-        target_collection: _,
-        source: _,
-        source_alias: _,
-        target_join_col: _,
-        source_join_col: _,
-        clauses: _,
-        returning: _,
-        resolved_inserts: None,
-        resolved_insert_identities: _,
-        source_rows: _,
-        rls_filters: _,
-        rls_write_check: _,
-        resolved_sum_targets: _,
-        declared_primary_key: _,
-        target_system_time: _,
-    }) = &task.plan
-    {
-        let authorized = authorize_one_task(state, identity, &task)?;
-        let response =
-            crate::control::merge_orchestrator::run_authorized_merge(state, authorized).await?;
-        return Ok(DispatchedTask::answered(response));
-    }
-
-    // Autocommit `UPDATE ... FROM <source>` scans the source on its own core
-    // and ships it into the plan, since the source's vShard can live on a
-    // different core.
-    if let PhysicalPlan::Document(DocumentOp::UpdateFromJoin {
-        target_collection: _,
-        source: _,
-        source_alias: _,
-        target_join_col: _,
-        source_join_col: _,
-        updates: _,
-        target_filters: _,
-        returning: _,
-        source_rows: None,
-        rls_filters: _,
-        rls_write_check: _,
-        resolved_sum_targets: _,
-        declared_primary_key: _,
-        target_system_time: _,
-    }) = &task.plan
-    {
-        let authorized = authorize_one_task(state, identity, &task)?;
-        let response =
-            crate::control::update_from_join_orchestrator::run_authorized_update_from_join(
-                state, authorized,
-            )
-            .await?;
-        return Ok(DispatchedTask::answered(response));
     }
 
     // A governed predicate resolves to a concrete row set before proposing.

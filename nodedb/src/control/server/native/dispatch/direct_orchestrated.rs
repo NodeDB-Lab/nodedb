@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Direct operations that orchestrate on the Control Plane and never reach the
-//! Data Plane as a single op: autocommit `MERGE`, autocommit
-//! `UPDATE ... FROM <source>`, and governed-predicate writes.
+//! Direct operations that orchestrate on the Control Plane before reaching the
+//! Data Plane: governed-predicate writes and invariant enforcement for
+//! bulk DML plans that must enter implicit transactions.
 
 use nodedb_types::protocol::NativeResponse;
 
 use crate::bridge::envelope::PhysicalPlan;
-use crate::control::server::shared::txn_route::statement_needs_implicit_txn;
 use crate::types::VShardId;
+use nodedb_physical::physical_plan::DocumentOp;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 use super::response::data_plane_response_to_native;
@@ -39,85 +39,26 @@ pub(super) async fn dispatch_orchestrated(
 
     if matches!(
         plan,
-        PhysicalPlan::Document(nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. })
+        PhysicalPlan::Document(
+            DocumentOp::InsertSelect { .. }
+                | DocumentOp::Merge {
+                    resolved_inserts: None,
+                    ..
+                }
+                | DocumentOp::UpdateFromJoin {
+                    source_rows: None,
+                    ..
+                }
+        )
     ) {
         return Some(error_to_native(
             seq,
             &crate::Error::Internal {
-                detail: "autocommit INSERT ... SELECT must execute inside an implicit transaction"
+                detail: "autocommit INSERT ... SELECT / MERGE / UPDATE ... FROM must execute \
+                         inside an implicit transaction"
                     .into(),
             },
         ));
-    }
-
-    // Autocommit `MERGE` orchestrates on the Control Plane; never reaches the
-    // Data Plane as a single op.
-    if matches!(
-        plan,
-        PhysicalPlan::Document(nodedb_physical::physical_plan::DocumentOp::Merge {
-            resolved_inserts: None,
-            ..
-        })
-    ) {
-        let task = bare_task(ctx, plan, vshard_id);
-        // A MERGE into an edge-bearing collection, or into the source of a
-        // cross-shard materialized sum, runs in the implicit transaction. It
-        // stages each removed row's edge tasks and ships each balance to its
-        // target.
-        let needs_implicit_txn =
-            match statement_needs_implicit_txn(ctx.state, std::slice::from_ref(&task)) {
-                Ok(needs) => needs,
-                Err(error) => return Some(error_to_native(seq, &error)),
-            };
-        if !needs_implicit_txn {
-            let authorized = match super::sql_gateway::authorize_native_task(ctx, &task) {
-                Ok(authorized) => authorized,
-                Err(error) => return Some(error_to_native(seq, &error)),
-            };
-            let _request = ctx.state.tenant_request_guard(tenant_id);
-            let result =
-                crate::control::merge_orchestrator::run_authorized_merge(ctx.state, authorized)
-                    .await;
-            return Some(match result {
-                Ok(resp) => data_plane_response_to_native(ctx, seq, plan, &resp).await,
-                Err(e) => error_to_native(seq, &e),
-            });
-        }
-    }
-
-    // Autocommit `UPDATE ... FROM <source>` scans the source on its own core and
-    // ships it into the plan; never reaches the Data Plane as a single op.
-    if matches!(
-        plan,
-        PhysicalPlan::Document(nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
-            source_rows: None,
-            ..
-        })
-    ) {
-        let task = bare_task(ctx, plan, vshard_id);
-        // An update of the source of a cross-shard materialized sum runs in the
-        // implicit transaction, which ships each balance to its target.
-        let needs_implicit_txn =
-            match statement_needs_implicit_txn(ctx.state, std::slice::from_ref(&task)) {
-                Ok(needs) => needs,
-                Err(error) => return Some(error_to_native(seq, &error)),
-            };
-        if !needs_implicit_txn {
-            let authorized = match super::sql_gateway::authorize_native_task(ctx, &task) {
-                Ok(authorized) => authorized,
-                Err(error) => return Some(error_to_native(seq, &error)),
-            };
-            let _request = ctx.state.tenant_request_guard(tenant_id);
-            let result =
-                crate::control::update_from_join_orchestrator::run_authorized_update_from_join(
-                    ctx.state, authorized,
-                )
-                .await;
-            return Some(match result {
-                Ok(resp) => data_plane_response_to_native(ctx, seq, plan, &resp).await,
-                Err(e) => error_to_native(seq, &e),
-            });
-        }
     }
 
     // A governed predicate resolves to a concrete row set before proposing — see

@@ -227,19 +227,21 @@ async fn dispatch_planned(
     };
 
     // An autocommit statement of several writes that Calvin cannot carry, an
-    // autocommit `INSERT ... SELECT`, or a write to a clone still reading its
-    // source stages in an implicit transaction and commits at its end: an error
-    // in any write stores none.
-    let has_insert_select = !in_txn_block
+    // autocommit `INSERT ... SELECT` / `MERGE` / `UPDATE ... FROM`, or a write
+    // to a clone still reading its source stages in an implicit transaction and
+    // commits at its end: an error in any write stores none.
+    let has_orchestrated_write = !in_txn_block
         && statement.tasks.iter().any(|task| {
             matches!(
                 &task.plan,
                 crate::bridge::envelope::PhysicalPlan::Document(
                     nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
+                        | nodedb_physical::physical_plan::DocumentOp::Merge { .. }
+                        | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin { .. }
                 )
             )
         });
-    if several_writes == Some(SeveralWrites::ImplicitTxn) || has_insert_select {
+    if several_writes == Some(SeveralWrites::ImplicitTxn) || has_orchestrated_write {
         drop(authorized_tasks);
         return run_implicit_task_loop(&statement).await;
     }

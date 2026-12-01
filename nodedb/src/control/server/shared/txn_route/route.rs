@@ -165,9 +165,9 @@ where
 
     let sessions = ctx.txn.sessions;
     let session_id = ctx.txn.session_id;
-    // An eligible single-statement implicit `INSERT ... SELECT` streams pages
-    // straight into Data-Plane `txn_overlays` via `DocumentOp::BatchInsert`
-    // instead of expanding every row on the Control Plane.
+    // Eligible single-statement implicit bulk DMLs stream source pages
+    // straight into Data-Plane staging / `txn_overlays` instead of expanding
+    // every row on the Control Plane.
     if matches!(
         &task.plan,
         PhysicalPlan::Document(DocumentOp::InsertSelect { .. })
@@ -176,6 +176,26 @@ where
     {
         let outcome =
             crate::control::insert_select::stage_insert_select_paged(ctx, task, &dispatch).await?;
+        return Ok(TxnTaskOutcome::Staged(outcome));
+    }
+    if matches!(&task.plan, PhysicalPlan::Document(DocumentOp::Merge { .. }))
+        && crate::control::merge_orchestrator::can_stage_merge_dp(ctx, &task)
+            .map_err(StagingGateError::Dispatch)?
+    {
+        let outcome =
+            crate::control::merge_orchestrator::stage_merge_paged(ctx, task, &dispatch).await?;
+        return Ok(TxnTaskOutcome::Staged(outcome));
+    }
+    if matches!(
+        &task.plan,
+        PhysicalPlan::Document(DocumentOp::UpdateFromJoin { .. })
+    ) && crate::control::update_from_join_orchestrator::can_stage_update_from_join_dp(ctx, &task)
+        .map_err(StagingGateError::Dispatch)?
+    {
+        let outcome = crate::control::update_from_join_orchestrator::stage_update_from_join_paged(
+            ctx, task, &dispatch,
+        )
+        .await?;
         return Ok(TxnTaskOutcome::Staged(outcome));
     }
 

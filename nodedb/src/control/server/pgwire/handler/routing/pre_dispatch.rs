@@ -96,11 +96,10 @@ impl NodeDbPgHandler {
 
     /// Forward an ordinary remote-leader task set through the gateway.
     ///
-    /// Unresolved multi-step DML stays local so its orchestrator can resolve
-    /// final plans before authorization. A `ClusterArray` plan stays local
-    /// because this node's array coordinator routes it to the owning shards.
-    /// Array DDL stays local because the dispatch loop proposes it as a
-    /// replicated catalog entry. Its task's vShard names no owner.
+    /// A `ClusterArray` plan stays local because this node's array coordinator
+    /// routes it to the owning shards. Array DDL stays local because the
+    /// dispatch loop proposes it as a replicated catalog entry. Its task's
+    /// vShard names no owner.
     ///
     /// The caller skips this for an in-block statement. A write forwarded
     /// here applies durably at once, outside the transaction; the dispatch
@@ -122,7 +121,7 @@ impl NodeDbPgHandler {
             projection,
             formats: result_formats,
         } = shaping;
-        if has_orchestrated_dml(tasks) || has_cluster_array_op(tasks) || has_array_ddl(tasks) {
+        if has_cluster_array_op(tasks) || has_array_ddl(tasks) {
             return Ok(None);
         }
         self.refuse_if_topology_view_superseded()?;
@@ -185,21 +184,4 @@ fn has_array_ddl(tasks: &[PhysicalTask]) -> bool {
     tasks
         .iter()
         .any(|task| crate::control::array_catalog::ddl::is_array_ddl(&task.plan))
-}
-
-fn has_orchestrated_dml(tasks: &[PhysicalTask]) -> bool {
-    tasks.iter().any(|task| {
-        matches!(
-            &task.plan,
-            crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::Merge {
-                    resolved_inserts: None,
-                    ..
-                } | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
-                    source_rows: None,
-                    ..
-                }
-            )
-        )
-    })
 }

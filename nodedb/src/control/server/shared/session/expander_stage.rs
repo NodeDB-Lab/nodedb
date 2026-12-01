@@ -87,21 +87,32 @@ pub(crate) async fn expand_in_tx(
     }
     let (mut ops, kind) = match &task.plan {
         PhysicalPlan::Document(DocumentOp::Merge {
+            target_collection,
             resolved_inserts: None,
             ..
         }) => {
-            // Stamp txn_id so the resolve pass folds this transaction's staging overlay.
+            // Stamp txn_id so the classify pass folds this transaction's staging overlay,
+            // and record target vshard so rollback/abort drops staged source spill dirs.
             task.txn_id = sessions.tx_id(session_id);
-            // A resolve/surrogate-assignment failure maps to the gate's `Dispatch` variant.
+            if let Ok(key) =
+                nodedb_types::CollectionKey::from_qualified(task.database_id, target_collection)
+            {
+                sessions.note_staged_vshard(session_id, key.vshard());
+            }
             let ops = resolve_and_emit_merge_ops(state, identity, task.tenant_id, task)
                 .await
                 .map_err(StagingGateError::Dispatch)?;
             (ops, StagedTagKind::Merge)
         }
-        PhysicalPlan::Document(DocumentOp::UpdateFromJoin { .. }) => {
-            // Stamp txn_id so the resolve pass folds this transaction's staging overlay.
+        PhysicalPlan::Document(DocumentOp::UpdateFromJoin {
+            target_collection, ..
+        }) => {
             task.txn_id = sessions.tx_id(session_id);
-            // A resolve failure maps to the gate's `Dispatch` variant.
+            if let Ok(key) =
+                nodedb_types::CollectionKey::from_qualified(task.database_id, target_collection)
+            {
+                sessions.note_staged_vshard(session_id, key.vshard());
+            }
             let ops = resolve_and_emit_update_from_join_ops(state, identity, task.tenant_id, task)
                 .await
                 .map_err(StagingGateError::Dispatch)?;

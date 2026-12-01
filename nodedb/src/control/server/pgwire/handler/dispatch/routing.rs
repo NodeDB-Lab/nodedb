@@ -43,50 +43,21 @@ impl NodeDbPgHandler {
             &task.plan,
             crate::bridge::envelope::PhysicalPlan::Document(
                 nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
+                    | nodedb_physical::physical_plan::DocumentOp::Merge {
+                        resolved_inserts: None,
+                        ..
+                    }
+                    | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
+                        source_rows: None,
+                        ..
+                    }
             )
         ) {
             return Err(crate::Error::Internal {
-                detail: "autocommit INSERT ... SELECT must execute inside an implicit transaction"
+                detail: "autocommit INSERT ... SELECT / MERGE / UPDATE ... FROM must execute \
+                         inside an implicit transaction"
                     .into(),
             });
-        }
-
-        // Autocommit `MERGE` orchestrates on the Control Plane (`control::merge_orchestrator`).
-        // In-transaction MERGE buffers for COMMIT replay and never reaches this method.
-        if matches!(
-            &task.plan,
-            crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::Merge {
-                    resolved_inserts: None,
-                    ..
-                }
-            )
-        ) {
-            let authorized = self.authorize_for_dispatch(identity, &task)?;
-            return crate::control::merge_orchestrator::run_authorized_merge(
-                &self.state,
-                authorized,
-            )
-            .await;
-        }
-
-        // Scans the source on its own core and ships raw rows into the plan (source's
-        // vShard can differ). In-transaction buffers for COMMIT replay instead.
-        if matches!(
-            &task.plan,
-            crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
-                    source_rows: None,
-                    ..
-                }
-            )
-        ) {
-            let authorized = self.authorize_for_dispatch(identity, &task)?;
-            return crate::control::update_from_join_orchestrator::run_authorized_update_from_join(
-                &self.state,
-                authorized,
-            )
-            .await;
         }
 
         // Can't replicate bare over Raft — a follower has no writing identity to decide

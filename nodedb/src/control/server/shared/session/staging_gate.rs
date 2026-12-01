@@ -108,6 +108,7 @@ pub(crate) fn non_transactional_write(plan: &PhysicalPlan) -> String {
 /// dispatch `Err` maps through that protocol's generic error mapper, while a
 /// staged-write rejection maps through the precise
 /// `ErrorCode` -> wire-format mapping an inline status check applies.
+#[derive(Debug)]
 pub enum StagingGateError {
     /// The dispatch closure itself returned an error.
     Dispatch(crate::Error),
@@ -295,7 +296,10 @@ fn decode_staged_returning(
     })
 }
 
-fn not_leader_for_decision(vshard_id: VShardId, decision: RouteDecision) -> crate::Error {
+pub(crate) fn not_leader_for_decision(
+    vshard_id: VShardId,
+    decision: RouteDecision,
+) -> crate::Error {
     let leader_node = match decision {
         RouteDecision::Remote { node_id, .. } => node_id,
         RouteDecision::LeaderUnknown { .. }

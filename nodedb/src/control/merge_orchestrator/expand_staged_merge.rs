@@ -5,29 +5,31 @@
 //! A transactional MERGE must not replay the raw `Merge` plan through the
 //! legacy passthrough, which writes NOT-MATCHED inserts unsurrogated (never
 //! indexed, lost on WAL-only restart, outside the COMMIT undo log). Instead
-//! it's resolved at STATEMENT time: ship source rows, dispatch the shared
-//! Data-Plane RESOLVE pass, assign each inserted row a fresh registered
-//! surrogate (reusing the existing one for updates/deletes), then stage the
-//! resulting point ops through the normal path — indexed, replicated,
-//! undo-tracked, and visible to later statements immediately.
+//! it's resolved at STATEMENT time: stream source pages via
+//! `MetaOp::StageSourcePage`, run paged Data-Plane classification
+//! (`MetaOp::ClassifyStagedWrite`), assign each inserted row a fresh
+//! registered surrogate (reusing the existing one for updates/deletes), then
+//! stage the resulting point ops through the normal path — indexed,
+//! replicated, undo-tracked, and visible to later statements immediately.
 //!
-//! The RESOLVE pass reads TARGET as base ∪ overlay via the threaded `txn_id`,
+//! Classification reads TARGET as base ∪ overlay via the threaded `txn_id`,
 //! so a MERGE reuses the surrogate of a row a prior statement staged.
-//! Mirrors [`super::orchestrator::run_merge`]'s autocommit identity
-//! derivation via shared [`crate::control::target_identity`].
 
 use nodedb_types::TenantId;
 
 use crate::bridge::envelope::PhysicalPlan;
-use crate::control::maintenance::clone_materializer::dispatch_local;
+use crate::control::maintenance::clone_materializer::dispatch_on_this_node;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::source_read::{SourceReadContext, read_source_rows};
+use crate::control::source_read::{
+    ClassifyPageInput, StageSourceInput, dispatch_classify_page, next_stage_id, stage_source_pages,
+    staging_gate_to_error,
+};
 use crate::control::state::SharedState;
 use crate::types::VShardId;
 use nodedb_physical::physical_plan::DocumentOp;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
-use super::resolve_arms::{ResolvedMergeArms, decode_resolve};
+use super::resolve_arms::ResolvedMergeArms;
 use crate::control::target_identity::{
     TargetPk, assign_target_surrogates, derive_document_id, require_surrogate, resolve_target_pk,
 };
@@ -114,90 +116,112 @@ pub(crate) async fn resolve_and_emit_merge_ops(
     Ok(out)
 }
 
-/// Ship the source rows and dispatch the shared Data-Plane RESOLVE pass for
-/// one staged merge, decoding all three resolved arms. Never re-derives the
-/// classification locally — `collect_merge_plan` is the single shared
-/// classifier for both this path and autocommit `run_merge`.
+/// Stream source pages and run paged `MetaOp::ClassifyStagedWrite`
+/// (`stage_direct: false`) on the target's core, decoding all three arms.
 async fn resolve_merge_arms(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     tenant_id: TenantId,
     task: &PhysicalTask,
 ) -> crate::Result<ResolvedMergeArms> {
-    let PhysicalPlan::Document(DocumentOp::Merge {
-        target_collection,
-        source,
-        source_alias,
-        target_join_col,
-        source_join_col,
-        clauses,
-        rls_write_check,
-        declared_primary_key,
-        target_system_time,
-        ..
-    }) = &task.plan
+    let PhysicalPlan::Document(
+        ref op @ DocumentOp::Merge {
+            ref target_collection,
+            ref source,
+            ref source_join_col,
+            ..
+        },
+    ) = task.plan
     else {
-        // Callers only pass a `Merge` task; a mismatch is a programmer error.
         return Err(crate::Error::PlanError {
             detail: "resolve_merge_arms: resolve on non-MERGE task".into(),
         });
     };
+    let txn_id = task.txn_id.ok_or_else(|| crate::Error::Internal {
+        detail: "resolve_merge_arms requires active txn_id".into(),
+    })?;
+    let target_vshard = nodedb_types::CollectionKey::from_qualified_str(
+        task.database_id,
+        target_collection.as_str(),
+    )?
+    .vshard();
+    let stage_id = next_stage_id();
+    let dispatch = |t: PhysicalTask| async move {
+        dispatch_on_this_node(
+            state,
+            t.tenant_id,
+            t.database_id,
+            t.vshard_id,
+            t.plan,
+            t.txn_id,
+        )
+        .await
+    };
 
-    // Phase 0: read the source relation like a SELECT and ship the rows into
-    // the plan; threading `txn_id` folds the source's own staging overlay
-    // too.
-    let source_rows = read_source_rows(
-        &SourceReadContext {
+    stage_source_pages(
+        StageSourceInput {
             state,
             identity,
             tenant_id,
             database_id: task.database_id,
-            txn_id: task.txn_id,
+            target_vshard,
+            txn_id,
+            stage_id,
+            source,
+            source_label: source.label(),
+            source_join_col,
+            source_read_txn_id: Some(txn_id),
+            local_only: false,
         },
-        source,
+        &dispatch,
     )
-    .await?;
+    .await
+    .map_err(staging_gate_to_error)?;
 
-    // Phase 1: dispatch the read-only RESOLVE pass against the target's core.
-    let resolve_plan =
-        PhysicalPlan::Document(DocumentOp::ResolveWrite(Box::new(DocumentOp::Merge {
-            target_collection: target_collection.clone(),
-            source: source.clone(),
-            source_alias: source_alias.clone(),
-            target_join_col: target_join_col.clone(),
-            source_join_col: source_join_col.clone(),
-            clauses: clauses.clone(),
-            returning: None,
-            resolved_inserts: None,
-            resolved_insert_identities: Vec::new(),
-            source_rows: Some(source_rows),
-            // Read-only classification pass: writes nothing, so no gate applies.
-            rls_filters: Vec::new(),
-            // The statement's injected write predicate, unread here.
-            rls_write_check: rls_write_check.clone(),
-            // Writes nothing, so folds no sum delta; the emitted point ops
-            // carry their own resolution.
-            resolved_sum_targets: Vec::new(),
-            declared_primary_key: declared_primary_key.clone(),
-            // The block's snapshot: the target rows match at it with the
-            // transaction's staged writes merged on top.
-            target_system_time: *target_system_time,
-        })));
-    // Passing `txn_id` lets the RESOLVE pass fold TARGET's staging overlay,
-    // so a MERGE reuses a prior statement's row instead of duplicating it.
-    let resolve_resp = dispatch_local(
-        state,
-        tenant_id,
-        task.database_id,
-        target_collection.as_str(),
-        resolve_plan,
-        task.txn_id,
-    )
-    .await?;
-    // A refused resolve keeps its Data-Plane code.
-    let payload =
-        crate::control::server::shared::response_payload::payload_or_typed_error(resolve_resp)?;
-    decode_resolve(&payload)
+    let max_part_bytes = state.redo_chunks.limits().max_entry_bytes as u64;
+    let mut arms = ResolvedMergeArms::default();
+    let mut part: u32 = 0;
+    loop {
+        let page = dispatch_classify_page(
+            ClassifyPageInput {
+                state,
+                tenant_id,
+                database_id: task.database_id,
+                target_vshard,
+                txn_id,
+                stage_id,
+                op,
+                part,
+                max_part_bytes,
+                stage_direct: false,
+                local_only: false,
+            },
+            &dispatch,
+        )
+        .await
+        .map_err(staging_gate_to_error)?;
+
+        for (doc_id, surrogate, body, old_body, ordinal) in page.updates {
+            arms.updates.push((doc_id, surrogate, body, old_body));
+            arms.ordinals.updates.push(ordinal);
+        }
+        for (doc_id, surrogate, body, ordinal) in page.deletes {
+            arms.deletes.push((doc_id, Some(surrogate), body));
+            arms.ordinals.deletes.push(ordinal);
+        }
+        for (join_key, body, ordinal) in page.inserts {
+            arms.inserts.push((join_key, body));
+            arms.ordinals.inserts.push(ordinal);
+        }
+
+        if page.eof {
+            break;
+        }
+        part = part.checked_add(1).ok_or_else(|| crate::Error::Internal {
+            detail: "ClassifyStagedWrite part overflow".into(),
+        })?;
+    }
+    Ok(arms)
 }
 
 /// Rewrite the three resolved arms into concrete point-write tasks appended

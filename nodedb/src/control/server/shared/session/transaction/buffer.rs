@@ -116,6 +116,21 @@ impl SessionStore {
         .unwrap_or(false)
     }
 
+    /// Record `vshard_id` in `tx_vshards` so `DropTxnOverlay` reaches it on
+    /// rollback/abort even if an expander fails mid-source-staging before any
+    /// point write is buffered.
+    pub(crate) fn note_staged_vshard(
+        &self,
+        addr: impl Into<SessionId>,
+        vshard_id: crate::types::VShardId,
+    ) {
+        self.write_session(addr, |session| {
+            if session.tx_state == TransactionState::InBlock {
+                session.tx_vshards.insert(vshard_id);
+            }
+        });
+    }
+
     /// Clone the current transaction's DP-staged write markers without
     /// consuming them or leaving the block.
     pub fn dp_staged_markers(&self, addr: impl Into<SessionId>) -> Vec<DpStagedMarker> {

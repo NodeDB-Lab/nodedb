@@ -26,7 +26,7 @@ pub mod expander_stage;
 pub mod forwarded_stream;
 pub mod hold_owner;
 mod hot_key;
-mod leader_forward;
+pub(crate) mod leader_forward;
 pub mod lifecycle;
 mod listen;
 mod live;
