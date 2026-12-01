@@ -66,7 +66,8 @@ pub(super) fn decode_document(bytes: &[u8]) -> crate::Result<serde_json::Value> 
         return nodedb_types::json_from_msgpack(bytes).map_err(|e| decode_err("msgpack", e));
     }
     if looks_like_msgpack_array(bytes[0]) {
-        return decode_tagged_object(bytes).map(serde_json::Value::from);
+        return decode_tagged_object(bytes)
+            .map(|value| crate::util::wire_json::value_to_wire_json(&value));
     }
 
     sonic_rs::from_slice(bytes).map_err(|e| decode_err("json", e))
@@ -261,7 +262,7 @@ pub(super) fn canonicalize_document_for_storage(bytes: &[u8]) -> Vec<u8> {
     if let Ok(val @ nodedb_types::Value::Object(_)) =
         zerompk::from_msgpack::<nodedb_types::Value>(bytes)
     {
-        let json: serde_json::Value = val.into();
+        let json = crate::util::wire_json::value_to_wire_json(&val);
         let mp = encode_to_msgpack(&json);
         if is_standard_msgpack_map(&mp) {
             return mp;
@@ -478,5 +479,22 @@ mod tests {
         assert!(decode_document(b"{\"x\":1}").is_ok());
         assert!(decode_document(b"{\"x\":1}{\"y\":2}").is_err());
         assert!(decode_document(b"{\"x\":1}x").is_err());
+    }
+
+    #[test]
+    fn a_native_bytes_field_decodes_as_unpadded_base64() {
+        let doc = nodedb_types::Value::Object(std::collections::HashMap::from([
+            ("id".to_string(), nodedb_types::Value::String("hit".into())),
+            (
+                "blob".to_string(),
+                nodedb_types::Value::Bytes(vec![1, 2, 255]),
+            ),
+            ("short".to_string(), nodedb_types::Value::Bytes(vec![1, 2])),
+        ]));
+        let tagged = zerompk::to_msgpack_vec(&doc).unwrap();
+        let decoded = decode_document(&tagged).unwrap();
+        assert_eq!(decoded, render_document_json(&tagged).unwrap());
+        assert_eq!(decoded["blob"], "AQL/");
+        assert_eq!(decoded["short"], "AQI");
     }
 }
