@@ -614,6 +614,7 @@ mod sql_transactions_vector_overlay;
 mod sql_transactions_vector_primary_overlay;
 mod sql_trigger_fuel;
 mod sql_truth_3vl_515;
+mod sql_trigger_with_execution;
 mod sql_typeguard_default_gate;
 mod sql_typeguard_defaults;
 mod sql_u64_literal;

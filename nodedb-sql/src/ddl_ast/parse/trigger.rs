@@ -88,12 +88,12 @@ fn parse_create_trigger<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<Automati
     let mut c = ClauseCursor::new(sql, header_toks, "CREATE TRIGGER");
     c.expect_keyword("CREATE")?;
     let or_replace = c.eat_keywords(&["OR", "REPLACE"]);
-    let execution_mode = if c.eat_keyword("SYNC") {
-        "SYNC"
+    let prefix_execution = if c.eat_keyword("SYNC") {
+        Some("SYNC")
     } else if c.eat_keyword("DEFERRED") {
-        "DEFERRED"
+        Some("DEFERRED")
     } else {
-        "ASYNC"
+        None
     };
     c.expect_keyword("TRIGGER")?;
     let name = c.name("trigger name")?;
@@ -128,37 +128,65 @@ fn parse_create_trigger<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<Automati
         "ROW"
     };
 
-    let when_condition = if c.eat_keyword("WHEN") {
-        Some(c.raw_paren("WHEN")?.to_string())
-    } else {
-        None
-    };
+    let mut when_condition: Option<String> = None;
+    let mut priority: Option<i32> = None;
+    let mut security: Option<String> = None;
+    let mut with_execution: Option<String> = None;
 
-    let priority = if c.eat_keyword("PRIORITY") {
-        let value = c.i64("PRIORITY")?;
-        i32::try_from(value).map_err(|_| c.error(format!("PRIORITY {value} is out of range")))?
-    } else {
-        0
-    };
-
-    // A SECURITY keyword with no mode yields `Some("")`: the clause was
-    // written, so the DDL layer rejects it rather than the parser hiding it.
-    let security = if c.eat_keyword("SECURITY") {
-        match c.peek_word_upper() {
-            Some(mode) => {
-                c.word("SECURITY")?;
-                Some(mode)
+    loop {
+        if c.eat_keyword("WHEN") {
+            if when_condition.is_some() {
+                return Err(c.error("duplicate WHEN clause"));
             }
-            None => Some(String::new()),
+            when_condition = Some(c.raw_paren("WHEN")?.to_string());
+        } else if c.eat_keyword("PRIORITY") {
+            if priority.is_some() {
+                return Err(c.error("duplicate PRIORITY clause"));
+            }
+            let value = c.i64("PRIORITY")?;
+            priority = Some(
+                i32::try_from(value)
+                    .map_err(|_| c.error(format!("PRIORITY {value} is out of range")))?,
+            );
+        } else if c.eat_keyword("SECURITY") {
+            if security.is_some() {
+                return Err(c.error("duplicate SECURITY clause"));
+            }
+            // A SECURITY keyword with no mode yields `Some("")`: the clause was
+            // written, so the DDL layer rejects it rather than the parser hiding it.
+            security = Some(match c.peek_word_upper() {
+                Some(mode) => {
+                    c.word("SECURITY")?;
+                    mode
+                }
+                None => String::new(),
+            });
+        } else if c.eat_keyword("WITH") {
+            if with_execution.is_some() {
+                return Err(c.error("duplicate WITH clause"));
+            }
+            let opts = parse_trigger_with_options(&mut c)?;
+            with_execution = Some(opts);
+        } else {
+            break;
         }
-    } else {
-        None
-    };
+    }
     c.finish()?;
+
+    let execution_mode = match (prefix_execution, with_execution) {
+        (Some(prefix), Some(with)) if !prefix.eq_ignore_ascii_case(&with) => {
+            return Err(c.error(format!(
+                "conflicting execution modes: '{prefix}' prefix and WITH (EXECUTION = {with})"
+            )));
+        }
+        (Some(prefix), _) => prefix.to_string(),
+        (None, Some(with)) => with,
+        (None, None) => "ASYNC".to_string(),
+    };
 
     Ok(AutomationStmt::CreateTrigger {
         or_replace,
-        execution_mode: execution_mode.to_string(),
+        execution_mode,
         name,
         timing: timing.to_string(),
         events_insert,
@@ -167,10 +195,39 @@ fn parse_create_trigger<'a>(sql: &'a str, toks: &[Token<'a>]) -> Result<Automati
         collection,
         granularity: granularity.to_string(),
         when_condition,
-        priority,
+        priority: priority.unwrap_or(0),
         security,
         body_sql,
     })
+}
+
+fn parse_trigger_with_options(c: &mut ClauseCursor<'_, '_>) -> Result<String, SqlError> {
+    let mut execution: Option<String> = None;
+    let pairs = c.paren_list("WITH options", |c| {
+        let key = c.word("option name")?.to_string();
+        c.expect_punct('=')?;
+        let value = match c.string(&key) {
+            Ok(v) => v,
+            Err(_) => c.word(&key)?.to_string(),
+        };
+        Ok((key, value))
+    })?;
+    for (key, value) in pairs {
+        if key.eq_ignore_ascii_case("EXECUTION") {
+            let upper = value.to_ascii_uppercase();
+            if !matches!(upper.as_str(), "SYNC" | "DEFERRED" | "ASYNC") {
+                return Err(c.error(format!(
+                    "invalid trigger EXECUTION mode '{value}'; expected SYNC, DEFERRED, or ASYNC"
+                )));
+            }
+            execution = Some(upper);
+        } else {
+            return Err(c.error(format!(
+                "unknown trigger WITH option '{key}'; expected EXECUTION"
+            )));
+        }
+    }
+    execution.ok_or_else(|| c.error("WITH (...) requires EXECUTION = SYNC | DEFERRED | ASYNC"))
 }
 
 /// Find where the trigger header ends and return `(header_token_count,
@@ -362,5 +419,40 @@ mod tests {
     fn drop_trigger_with_trailing_tokens_is_refused() {
         let sql = "DROP TRIGGER t ON orders EXTRA";
         assert!(try_parse(&sql.to_uppercase(), &[], sql).is_some_and(|r| r.is_err()));
+    }
+
+    #[test]
+    fn with_execution_option_parses_sync_and_deferred() {
+        for mode in ["SYNC", "DEFERRED", "ASYNC"] {
+            let sql = format!(
+                "CREATE TRIGGER t AFTER UPDATE ON accounts FOR EACH ROW WITH (EXECUTION = {mode}) \
+                 $$ BEGIN RETURN; END; $$"
+            );
+            let AutomationStmt::CreateTrigger { execution_mode, .. } =
+                create(&sql).expect("WITH (EXECUTION = ...) must parse")
+            else {
+                panic!("expected CreateTrigger");
+            };
+            assert_eq!(execution_mode, mode);
+        }
+
+        let quoted =
+            "CREATE TRIGGER t AFTER INSERT ON c WITH (execution = 'sync') BEGIN RETURN; END";
+        let AutomationStmt::CreateTrigger { execution_mode, .. } =
+            create(quoted).expect("quoted execution mode must parse")
+        else {
+            panic!("expected CreateTrigger");
+        };
+        assert_eq!(execution_mode, "SYNC");
+
+        assert!(
+            create("CREATE TRIGGER t AFTER INSERT ON c WITH (EXECUTION = INVALID) BEGIN END")
+                .is_err()
+        );
+        assert!(
+            create("CREATE SYNC TRIGGER t AFTER INSERT ON c WITH (EXECUTION = DEFERRED) BEGIN END")
+                .is_err()
+        );
+        assert!(create("CREATE TRIGGER t AFTER INSERT ON c WITH (BOGUS = 1) BEGIN END").is_err());
     }
 }
