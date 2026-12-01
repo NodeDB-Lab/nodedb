@@ -29,6 +29,17 @@ fn clamped_depth(value: Option<u32>, default: usize, field: &str) -> crate::Resu
     Ok(v)
 }
 
+const FUSION_TOP_K_CAP: usize = 10_000;
+
+fn check_rrf_k(name: &str, value: f64) -> crate::Result<f64> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(crate::Error::BadRequest {
+            detail: format!("{name} must be a positive finite number; got {value}"),
+        });
+    }
+    Ok(value)
+}
+
 pub(crate) async fn build_rag_fusion(
     ctx: &DispatchCtx<'_>,
     fields: &TextFields,
@@ -37,21 +48,30 @@ pub(crate) async fn build_rag_fusion(
     let query_vector = fields
         .query_vector
         .as_ref()
+        .filter(|v| !v.is_empty())
         .ok_or_else(|| crate::Error::BadRequest {
-            detail: "missing 'query_vector'".to_string(),
+            detail: "missing or empty 'query_vector'".to_string(),
         })?;
+    let vector_top_k = fields.vector_top_k.unwrap_or(20) as usize;
+    let final_top_k = fields.final_top_k.unwrap_or(10) as usize;
+    if vector_top_k > FUSION_TOP_K_CAP || final_top_k > FUSION_TOP_K_CAP {
+        return Err(crate::Error::BadRequest {
+            detail: format!("fusion top_k exceeds maximum allowed value {FUSION_TOP_K_CAP}"),
+        });
+    }
+    let rrf_k = (
+        check_rrf_k("vector_k", fields.vector_k.unwrap_or(60.0))?,
+        check_rrf_k("graph_k", fields.graph_k.unwrap_or(60.0))?,
+    );
     Ok(PhysicalPlan::Graph(GraphOp::RagFusion {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
         query_vector: query_vector.clone(),
-        vector_top_k: fields.vector_top_k.unwrap_or(20) as usize,
+        vector_top_k,
         edge_label: rag_fusion_edge_label(fields)?,
         direction: parse_direction(fields.direction.as_deref())?,
         expansion_depth: clamped_depth(fields.expansion_depth, 2, "expansion_depth")?,
-        final_top_k: fields.final_top_k.unwrap_or(10) as usize,
-        rrf_k: (
-            fields.vector_k.unwrap_or(60.0),
-            fields.graph_k.unwrap_or(10.0),
-        ),
+        final_top_k,
+        rrf_k,
         rrf_k_triple: None,
         vector_field: fields.vector_field.clone().unwrap_or_default(),
         options: Default::default(),

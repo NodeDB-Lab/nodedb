@@ -255,7 +255,10 @@ impl CoreLoop {
         let at = scope.pinned_ordinal();
         let database_id = task.request.database_id.as_u64();
         let index_key =
-            CoreLoop::vector_index_key(database_id, tenant_id, collection, vector_field);
+            match self.resolve_vector_index_key(database_id, tenant_id, collection, vector_field) {
+                Ok(key) => key,
+                Err(code) => return Err(self.response_error(task, code)),
+            };
         let Some(index) = self.vector_collections.get(&index_key) else {
             return Err(self.response_error(task, ErrorCode::NotFound));
         };

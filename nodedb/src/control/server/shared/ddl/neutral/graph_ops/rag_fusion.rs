@@ -62,12 +62,14 @@ pub async fn rag_fusion(
         identity.tenant_id.as_u64(),
         &collection,
     )?;
+    let (rrf_k, rrf_k_triple) = resolve_rrf_and_bm25(&params)?;
     check_bm25_leg(
         state.credentials.catalog(),
         database_id,
         identity.tenant_id.as_u64(),
         &collection,
         &params,
+        rrf_k_triple,
     )?;
 
     let query_vector = params
@@ -106,10 +108,6 @@ pub async fn rag_fusion(
             format!("FINAL_TOP_K {final_top_k} exceeds maximum allowed value {FUSION_TOP_CAP}"),
         ));
     }
-
-    // Resolve RRF k constants. A three-value triple takes precedence.
-    let rrf_k_triple = params.rrf_k_triple;
-    let rrf_k = params.rrf_k.unwrap_or((60.0, 60.0));
 
     let engine_direction = match params.direction {
         Some(GraphDirection::In) => Direction::In,
@@ -184,23 +182,66 @@ pub async fn rag_fusion(
     Ok(vec![DdlResult::Rows(shaped)])
 }
 
+/// Validate RRF constants and resolve three-source BM25 parameters.
+///
+/// Every RRF constant must be a positive finite number. A `BM25` clause must
+/// name its field with `ON '<field>'`; when `RRF_K` is omitted, three-source
+/// fusion defaults to `(60.0, 60.0, 60.0)`. Pairing `BM25` with a two-value
+/// `RRF_K` is refused rather than silently dropping the text leg.
+fn resolve_rrf_and_bm25(
+    params: &FusionParams,
+) -> Result<((f64, f64), Option<(f64, f64, f64)>), DdlError> {
+    if let Some((vk, gk)) = params.rrf_k {
+        validate_rrf_k(&[vk, gk])?;
+    }
+    if let Some((vk, tk, gk)) = params.rrf_k_triple {
+        validate_rrf_k(&[vk, tk, gk])?;
+    }
+    let rrf_k = params.rrf_k.unwrap_or((60.0, 60.0));
+    if params.bm25_query.is_some() {
+        if params.bm25_field.is_none() {
+            return Err(ddl_err("42601", "BM25 clause requires ON '<field>'"));
+        }
+        if params.rrf_k.is_some() {
+            return Err(ddl_err(
+                "22023",
+                "BM25 three-source fusion requires three RRF_K constants, got 2; \
+                 pass RRF_K (vector_k, text_k, graph_k) or omit RRF_K",
+            ));
+        }
+        let triple = params.rrf_k_triple.unwrap_or((60.0, 60.0, 60.0));
+        return Ok((rrf_k, Some(triple)));
+    }
+    Ok((rrf_k, params.rrf_k_triple))
+}
+
+fn validate_rrf_k(values: &[f64]) -> Result<(), DdlError> {
+    for &k in values {
+        if !k.is_finite() || k <= 0.0 {
+            return Err(ddl_err(
+                "22023",
+                format!("RRF_K constants must be positive finite numbers; got {k}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a BM25 leg whose field no ready full-text index serves, by the
 /// rule `text_match` and `bm25_score` apply. A field a `Building` index
 /// covers is SQLSTATE 55000. A field no index covers is 42703.
-///
-/// The leg runs only when the query, the field and the three RRF constants
-/// are all given. A statement without them reads no text, so it passes.
 fn check_bm25_leg(
     catalog: &SystemCatalog,
     database_id: DatabaseId,
     tenant_id: u64,
     collection: &str,
     params: &FusionParams,
+    rrf_k_triple: Option<(f64, f64, f64)>,
 ) -> Result<(), DdlError> {
     let (Some(_), Some(field), Some(_)) = (
         params.bm25_query.as_deref(),
         params.bm25_field.as_deref(),
-        params.rrf_k_triple,
+        rrf_k_triple,
     ) else {
         return Ok(());
     };
@@ -249,7 +290,8 @@ mod tests {
     }
 
     fn check(catalog: &SystemCatalog, params: &FusionParams) -> Result<(), DdlError> {
-        check_bm25_leg(catalog, DatabaseId::DEFAULT, TENANT, "docs", params)
+        let (_, triple) = resolve_rrf_and_bm25(params)?;
+        check_bm25_leg(catalog, DatabaseId::DEFAULT, TENANT, "docs", params, triple)
     }
 
     /// The BM25 leg reads only a field a ready full-text index serves.
@@ -267,13 +309,68 @@ mod tests {
         assert_eq!(undeclared.sqlstate, "42703", "{}", undeclared.message);
     }
 
-    /// A fusion without the three BM25 parts runs no text leg.
+    /// Omitting RRF_K with BM25 defaults to three-source constants and still checks the index.
     #[test]
-    fn a_fusion_without_a_bm25_leg_passes() {
+    fn bm25_without_rrf_k_defaults_triple_and_checks_index() {
         let store = CredentialStore::new().expect("credential store");
-        let mut two_source = bm25_on("ghost");
-        two_source.rrf_k_triple = None;
-        assert!(check(store.catalog(), &two_source).is_ok());
-        assert!(check(store.catalog(), &FusionParams::default()).is_ok());
+        let catalog = store.catalog();
+        seed(catalog, "ft_title", "title", IndexRecordState::Ready);
+
+        let mut ok_params = bm25_on("title");
+        ok_params.rrf_k_triple = None;
+        let (_, triple) = resolve_rrf_and_bm25(&ok_params).expect("default triple");
+        assert_eq!(triple, Some((60.0, 60.0, 60.0)));
+        assert!(check(catalog, &ok_params).is_ok());
+
+        let mut bad_field = bm25_on("ghost");
+        bad_field.rrf_k_triple = None;
+        let err = check(catalog, &bad_field).expect_err("missing index refused");
+        assert_eq!(err.sqlstate, "42703", "{}", err.message);
+        assert!(check(catalog, &FusionParams::default()).is_ok());
+    }
+
+    /// Partial BM25 clauses and non-positive RRF_K values are refused.
+    #[test]
+    fn partial_bm25_and_invalid_rrf_k_are_refused() {
+        let missing_on = FusionParams {
+            bm25_query: Some("rust".to_string()),
+            ..FusionParams::default()
+        };
+        assert_eq!(
+            resolve_rrf_and_bm25(&missing_on).unwrap_err().sqlstate,
+            "42601"
+        );
+
+        let two_k_with_bm25 = FusionParams {
+            bm25_query: Some("rust".to_string()),
+            bm25_field: Some("title".to_string()),
+            rrf_k: Some((60.0, 35.0)),
+            ..FusionParams::default()
+        };
+        assert_eq!(
+            resolve_rrf_and_bm25(&two_k_with_bm25).unwrap_err().sqlstate,
+            "22023"
+        );
+
+        for bad in [
+            FusionParams {
+                rrf_k: Some((-1.0, 35.0)),
+                ..FusionParams::default()
+            },
+            FusionParams {
+                rrf_k: Some((0.0, 35.0)),
+                ..FusionParams::default()
+            },
+            FusionParams {
+                rrf_k: Some((f64::NAN, 35.0)),
+                ..FusionParams::default()
+            },
+            FusionParams {
+                rrf_k_triple: Some((60.0, f64::INFINITY, 35.0)),
+                ..FusionParams::default()
+            },
+        ] {
+            assert_eq!(resolve_rrf_and_bm25(&bad).unwrap_err().sqlstate, "22023");
+        }
     }
 }
