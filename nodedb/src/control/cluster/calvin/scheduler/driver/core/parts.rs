@@ -351,6 +351,7 @@ mod tests {
             total_tasks: tasks,
             user_write: true,
             client_write: true,
+            edge_write: false,
             per_vshard: vec![VShardParts {
                 vshard: test_coll_vshard(),
                 parts,

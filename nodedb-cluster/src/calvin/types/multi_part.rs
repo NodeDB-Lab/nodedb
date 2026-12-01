@@ -157,6 +157,9 @@ pub struct MultiPartPlans {
     /// Whether any task of the whole transaction lies outside `body_plans`:
     /// the client wrote, beside any trigger body. Opaque to the sequencer.
     pub client_write: bool,
+    /// Whether any task of the whole transaction writes an edge. Opaque to
+    /// the sequencer: the host decides it.
+    pub edge_write: bool,
     /// How many parts target each vShard, sorted by vShard. A vShard absent
     /// here receives no part.
     pub per_vshard: Vec<VShardParts>,
@@ -189,6 +192,7 @@ mod tests {
             total_tasks: 7,
             user_write: true,
             client_write: true,
+            edge_write: false,
             per_vshard: vec![
                 VShardParts {
                     vshard: 1,

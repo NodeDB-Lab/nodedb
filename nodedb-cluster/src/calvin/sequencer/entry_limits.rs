@@ -25,6 +25,7 @@ use crate::calvin::types::{MultiPartPlans, StreamedPart, TxClass};
 pub(crate) struct EntryLimits {
     pub max_plans_bytes: usize,
     pub max_participating_vshards: usize,
+    pub max_lock_keys: usize,
 }
 
 /// Refuse a transaction the sequencer cannot carry.
@@ -32,13 +33,31 @@ pub(crate) fn check_entry_shape(
     tx_class: &TxClass,
     limits: EntryLimits,
 ) -> Result<(), SequencerError> {
+    let rw_bytes = tx_class
+        .read_set
+        .estimated_bytes()
+        .saturating_add(tx_class.write_set.estimated_bytes());
+    let row_keys = tx_class
+        .read_set
+        .row_key_count()
+        .saturating_add(tx_class.write_set.row_key_count());
     let Some(manifest) = &tx_class.multi_part else {
-        // The header carries its plans and its config pins in one entry.
-        let bytes = tx_class.plans.len() + tx_class.config_pins.len();
+        // The header carries its plans, config pins, and lock key sets in one entry.
+        let bytes = tx_class
+            .plans
+            .len()
+            .saturating_add(tx_class.config_pins.len())
+            .saturating_add(rw_bytes);
         if bytes > limits.max_plans_bytes {
             return Err(SequencerError::TxnTooLarge {
                 bytes,
                 limit: limits.max_plans_bytes,
+            });
+        }
+        if row_keys > limits.max_lock_keys {
+            return Err(SequencerError::TxnTooLarge {
+                bytes: row_keys,
+                limit: limits.max_lock_keys,
             });
         }
         let vshards = tx_class.participating_vshards().len();
@@ -53,11 +72,18 @@ pub(crate) fn check_entry_shape(
     if !tx_class.plans.is_empty() {
         return Err(malformed("the header carries plans beside its parts"));
     }
-    // The parts carry no pins. The header carries them all in one entry.
-    if tx_class.config_pins.len() > limits.max_plans_bytes {
+    // The parts carry no pins or lock key sets. The header carries them all in one entry.
+    let header_bytes = tx_class.config_pins.len().saturating_add(rw_bytes);
+    if header_bytes > limits.max_plans_bytes {
         return Err(SequencerError::TxnTooLarge {
-            bytes: tx_class.config_pins.len(),
+            bytes: header_bytes,
             limit: limits.max_plans_bytes,
+        });
+    }
+    if row_keys > limits.max_lock_keys {
+        return Err(SequencerError::TxnTooLarge {
+            bytes: row_keys,
+            limit: limits.max_lock_keys,
         });
     }
     check_manifest(tx_class, manifest)
@@ -284,9 +310,17 @@ mod tests {
         VersionedReadSet,
     };
 
+    // `two_vshard_class` carries 2 surrogates (8 estimated bytes).
     const LIMITS: EntryLimits = EntryLimits {
+        max_plans_bytes: 12,
+        max_participating_vshards: 1,
+        max_lock_keys: 16,
+    };
+
+    const PART_LIMITS: EntryLimits = EntryLimits {
         max_plans_bytes: 4,
         max_participating_vshards: 1,
+        max_lock_keys: 16,
     };
 
     /// A class over two collections on distinct vShards, and those vShards.
@@ -335,6 +369,7 @@ mod tests {
             total_tasks,
             user_write: true,
             client_write: true,
+            edge_write: false,
             per_vshard: per_vshard
                 .iter()
                 .map(|&(vshard, parts)| VShardParts { vshard, parts })
@@ -384,7 +419,7 @@ mod tests {
         };
         assert!(matches!(
             check_entry_shape(&class, wide),
-            Err(SequencerError::TxnTooLarge { bytes: 5, .. })
+            Err(SequencerError::TxnTooLarge { bytes: 13, .. })
         ));
     }
 
@@ -399,21 +434,21 @@ mod tests {
         };
         class.plans = vec![0; 2];
         class.set_config_pins(vec![0u8; 2].into());
-        check_entry_shape(&class, wide).expect("plans and pins fit one entry");
+        check_entry_shape(&class, wide).expect("plans, pins, and rw_bytes fit one entry");
         class.set_config_pins(vec![0u8; 3].into());
         assert!(matches!(
             check_entry_shape(&class, wide),
-            Err(SequencerError::TxnTooLarge { bytes: 5, .. })
+            Err(SequencerError::TxnTooLarge { bytes: 13, .. })
         ));
 
         class.plans = Vec::new();
         class.multi_part = Some(manifest(2, 2, &[(low, 1), (high, 1)]));
         class.set_config_pins(vec![0u8; 4].into());
-        check_entry_shape(&class, LIMITS).expect("a header's pins fit one entry");
+        check_entry_shape(&class, LIMITS).expect("a header's pins and rw_bytes fit one entry");
         class.set_config_pins(vec![0u8; 5].into());
         assert!(matches!(
             check_entry_shape(&class, LIMITS),
-            Err(SequencerError::TxnTooLarge { bytes: 5, .. })
+            Err(SequencerError::TxnTooLarge { bytes: 13, .. })
         ));
     }
 
@@ -449,7 +484,7 @@ mod tests {
             chunk(3, 1, 8, 2, 10, high),
         ];
         for streamed in &parts {
-            cursor.admit(streamed, LIMITS).expect("fits");
+            cursor.admit(streamed, PART_LIMITS).expect("fits");
         }
         assert!(cursor.is_complete());
     }
@@ -467,27 +502,105 @@ mod tests {
         ];
         for (streamed, what) in &cases {
             let mut cursor = PartCursor::new(&m);
-            assert!(cursor.admit(streamed, LIMITS).is_err(), "{what}");
+            assert!(cursor.admit(streamed, PART_LIMITS).is_err(), "{what}");
             assert_eq!(cursor.next_index(), 0, "{what}");
         }
 
         let mut cursor = PartCursor::new(&m);
-        cursor.admit(&part(0, 0, 1, low), LIMITS).expect("first");
+        cursor
+            .admit(&part(0, 0, 1, low), PART_LIMITS)
+            .expect("first");
         assert!(
-            cursor.admit(&part(1, 1, 1, low), LIMITS).is_err(),
+            cursor.admit(&part(1, 1, 1, low), PART_LIMITS).is_err(),
             "the last part leaves the other vShard's part owed"
         );
         let mut chunked = PartCursor::new(&manifest(2, 1, &[(low, 2)]));
         chunked
-            .admit(&chunk(0, 0, 0, 2, 5, low), LIMITS)
+            .admit(&chunk(0, 0, 0, 2, 5, low), PART_LIMITS)
             .expect("first chunk");
         assert!(
-            chunked.admit(&chunk(1, 0, 3, 2, 5, low), LIMITS).is_err(),
+            chunked
+                .admit(&chunk(1, 0, 3, 2, 5, low), PART_LIMITS)
+                .is_err(),
             "a chunk that skips bytes"
         );
         assert!(
-            chunked.admit(&chunk(1, 0, 2, 2, 5, low), LIMITS).is_err(),
+            chunked
+                .admit(&chunk(1, 0, 2, 2, 5, low), PART_LIMITS)
+                .is_err(),
             "the last chunk leaves the task unfinished"
         );
+    }
+
+    #[test]
+    fn rw_bytes_count_against_entry_byte_cap() {
+        let (mut class, low, high) = two_vshard_class();
+        class.read_set = ReadWriteSet::new(vec![EngineKeySet::Kv {
+            collection: "col_0".to_owned(),
+            keys: SortedVec::new(vec![vec![1u8; 4]]),
+        }]);
+        class.restore_derived().expect("restore");
+        let wide = EntryLimits {
+            max_plans_bytes: 12,
+            max_participating_vshards: 8,
+            max_lock_keys: 16,
+        };
+        // 8 write + 4 read = 12 <= 12.
+        check_entry_shape(&class, wide).expect("rw_bytes at limit fit");
+        // Adding 1 plan byte pushes single-entry total to 13 > 12.
+        class.plans = vec![0];
+        assert!(matches!(
+            check_entry_shape(&class, wide),
+            Err(SequencerError::TxnTooLarge {
+                bytes: 13,
+                limit: 12
+            })
+        ));
+
+        // Multi-part header counts rw_bytes + config_pins against max_plans_bytes.
+        class.plans.clear();
+        class.multi_part = Some(manifest(2, 2, &[(low, 1), (high, 1)]));
+        check_entry_shape(&class, wide).expect("header rw_bytes at limit fit");
+        class.set_config_pins(vec![0u8].into());
+        assert!(matches!(
+            check_entry_shape(&class, wide),
+            Err(SequencerError::TxnTooLarge {
+                bytes: 13,
+                limit: 12
+            })
+        ));
+    }
+
+    #[test]
+    fn row_key_count_over_max_lock_keys_is_refused() {
+        let (mut class, low, high) = two_vshard_class();
+        class.read_set = ReadWriteSet::new(vec![EngineKeySet::Kv {
+            collection: "col_0".to_owned(),
+            keys: SortedVec::new(vec![b"a".to_vec(), b"b".to_vec()]),
+        }]);
+        class.restore_derived().expect("restore");
+        // 2 write surrogates + 2 read KV keys = 4 row keys.
+        let limits = EntryLimits {
+            max_plans_bytes: 1024,
+            max_participating_vshards: 8,
+            max_lock_keys: 4,
+        };
+        check_entry_shape(&class, limits).expect("row keys at cap fit");
+
+        class.read_set = ReadWriteSet::new(vec![EngineKeySet::Kv {
+            collection: "col_0".to_owned(),
+            keys: SortedVec::new(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]),
+        }]);
+        class.restore_derived().expect("restore");
+        assert!(matches!(
+            check_entry_shape(&class, limits),
+            Err(SequencerError::TxnTooLarge { bytes: 5, limit: 4 })
+        ));
+
+        class.multi_part = Some(manifest(2, 2, &[(low, 1), (high, 1)]));
+        assert!(matches!(
+            check_entry_shape(&class, limits),
+            Err(SequencerError::TxnTooLarge { bytes: 5, limit: 4 })
+        ));
     }
 }

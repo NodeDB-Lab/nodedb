@@ -180,17 +180,14 @@ impl ReplyFold {
     }
 
     /// The fold of `tx_class`, whose decoded plans are `plans`. A class
-    /// split into parts reads its manifest, and one with no edge key reads
-    /// nothing.
+    /// split into parts reads its manifest; a single-entry class checks its
+    /// decoded plans directly.
     pub(crate) fn of_prepared(tx_class: &TxClass, plans: &[PhysicalPlan]) -> Self {
-        if !super::edge_slices::writes_edges(tx_class) {
-            return Self::SumSlices;
-        }
         if let Some(manifest) = &tx_class.multi_part {
-            return if manifest.user_write {
-                Self::SumSlices
-            } else {
+            return if manifest.edge_write && !manifest.user_write {
                 Self::SumOwnedEdges
+            } else {
+                Self::SumSlices
             };
         }
         Self::of_plans(plans.iter())
@@ -509,5 +506,85 @@ mod tests {
             }
             other => panic!("expected the union error, got {other:?}"),
         }
+    }
+
+    /// Coarsening turns `EngineKeySet::Edge` into `EngineKeySet::Collection`,
+    /// so `ReplyFold::of_prepared` must decide from the plans or the multi-part
+    /// manifest rather than scanning `write_set` for `EngineKeySet::Edge`.
+    #[test]
+    fn of_prepared_returns_sum_owned_edges_after_edge_coarsening() {
+        use nodedb_cluster::calvin::types::{
+            EngineKeySet, MultiPartPlans, PartStreamId, ReadWriteSet, SortedVec, VShardParts,
+            VersionedReadSet,
+        };
+        use nodedb_physical::physical_plan::{BatchEdge, DocumentOp, GraphOp};
+        use nodedb_types::{DatabaseId, QualifiedCollection, Surrogate, TenantId};
+
+        let mut tx_class = TxClass::new_single_vshard(
+            ReadWriteSet::new(Vec::new()),
+            ReadWriteSet::new(vec![EngineKeySet::Collection {
+                collection: "g".to_owned(),
+                vshards: SortedVec::new(vec![1, 2]),
+            }]),
+            Vec::new(),
+            TenantId::new(1),
+            None,
+            VersionedReadSet::default(),
+        )
+        .expect("tx class");
+
+        let edge_plan = PhysicalPlan::Graph(GraphOp::EdgePutBatch {
+            edges: vec![BatchEdge {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "g"),
+                src_id: "a".to_owned(),
+                label: "L".to_owned(),
+                dst_id: "b".to_owned(),
+                src_surrogate: Surrogate::new(1),
+                dst_surrogate: Surrogate::new(2),
+                valid_from_ms: None,
+                valid_until_ms: None,
+                properties: Vec::new(),
+            }],
+        });
+        assert_eq!(
+            ReplyFold::of_prepared(&tx_class, std::slice::from_ref(&edge_plan)),
+            ReplyFold::SumOwnedEdges
+        );
+
+        let user_plan = PhysicalPlan::Document(DocumentOp::Truncate {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+            restart_identity: false,
+            resolved_sum_targets: Vec::new(),
+            declared_primary_key: None,
+        });
+        assert_eq!(
+            ReplyFold::of_prepared(&tx_class, &[edge_plan, user_plan]),
+            ReplyFold::SumSlices
+        );
+
+        let manifest = |edge_write, user_write| MultiPartPlans {
+            stream: PartStreamId { node: 1, seq: 1 },
+            part_count: 1,
+            total_tasks: 1,
+            user_write,
+            client_write: true,
+            edge_write,
+            per_vshard: vec![VShardParts {
+                vshard: 1,
+                parts: 1,
+            }],
+        };
+
+        tx_class.multi_part = Some(manifest(true, false));
+        assert_eq!(
+            ReplyFold::of_prepared(&tx_class, &[]),
+            ReplyFold::SumOwnedEdges
+        );
+
+        tx_class.multi_part = Some(manifest(true, true));
+        assert_eq!(ReplyFold::of_prepared(&tx_class, &[]), ReplyFold::SumSlices);
+
+        tx_class.multi_part = Some(manifest(false, false));
+        assert_eq!(ReplyFold::of_prepared(&tx_class, &[]), ReplyFold::SumSlices);
     }
 }

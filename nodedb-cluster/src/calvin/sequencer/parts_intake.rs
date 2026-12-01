@@ -117,6 +117,7 @@ impl PartsIntake {
             limits: EntryLimits {
                 max_plans_bytes: config.max_plans_bytes_per_txn,
                 max_participating_vshards: config.max_participating_vshards_per_txn,
+                max_lock_keys: config.max_lock_keys_per_txn,
             },
             max_queued_bytes: config.max_queued_part_bytes,
             stall: config.part_stream_stall,
@@ -295,6 +296,7 @@ mod tests {
             total_tasks: parts,
             user_write: true,
             client_write: true,
+            edge_write: false,
             per_vshard: vec![VShardParts { vshard: 5, parts }],
         }
     }

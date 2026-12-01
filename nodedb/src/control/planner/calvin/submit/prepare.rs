@@ -76,6 +76,13 @@ pub(crate) fn prepare_submit(
     // The floor is stamped last. It never moves backward, so it covers every
     // catalog state the reads above saw.
     super::local::raise_metadata_floor(state, tx_class);
+    nodedb_cluster::calvin::types::coarsen_tx_class(
+        tx_class,
+        nodedb_cluster::calvin::types::CoarsenLimits::default(),
+    )
+    .map_err(|e| Error::Internal {
+        detail: format!("calvin lock-key coarsening: {e}"),
+    })?;
     let stream = super::parts::split_into_parts(state, tx_class, &sliced)?;
     let fold = ReplyFold::of_prepared(tx_class, &sliced.plans);
     Ok(Prepared { stream, fold })
@@ -433,5 +440,238 @@ mod tests {
         prepare_submit(&state, &mut class).expect("prepares");
         assert_eq!(pinned_names(&class), vec!["late"]);
         assert_eq!(class.metadata_floor, 7);
+    }
+
+    #[tokio::test]
+    async fn large_batch_insert_with_unique_claims_coarsens_and_blocks_point_write() {
+        use std::collections::BTreeSet;
+
+        use nodedb_cluster::calvin::types::SequencedTxn;
+        use nodedb_physical::physical_plan::ValidTimeBounds;
+        use nodedb_types::{CollectionKey, RlsWriteCheck, TenantId};
+
+        use crate::control::cluster::calvin::scheduler::driver::helpers::{
+            LockSite, expand_rw_set,
+        };
+        use crate::control::cluster::calvin::scheduler::lock_manager::{
+            AcquireOutcome, LockManager, TxnId,
+        };
+        use crate::control::security::catalog::{IndexBuildState, StoredCollection, StoredIndex};
+
+        let (state, _directory) = test_state();
+        let mut seen = BTreeSet::new();
+        let mut cols = Vec::new();
+        for i in 0u32..512 {
+            let name = format!("col_{i:04}");
+            let v = CollectionKey::from_bare(DatabaseId::DEFAULT, &name)
+                .vshard()
+                .as_u32();
+            if seen.insert(v) {
+                cols.push((name, v));
+                if cols.len() == 2 {
+                    break;
+                }
+            }
+        }
+        let (users, va) = cols[0].clone();
+        let (other, _) = cols[1].clone();
+
+        let mut stored_users = StoredCollection::stamped_for_test(1, &users, "owner");
+        stored_users.indexes.push(StoredIndex {
+            name: "users_email".to_owned(),
+            field: "$.email".to_owned(),
+            unique: true,
+            case_insensitive: true,
+            predicate: None,
+            state: IndexBuildState::Ready,
+            owner: "owner".to_owned(),
+        });
+        state
+            .credentials
+            .catalog()
+            .put_collection(DatabaseId::DEFAULT, &stored_users)
+            .expect("put users");
+        register(&state, &[&other]);
+
+        let documents: Vec<(String, Vec<u8>)> = (0u32..600)
+            .map(|i| {
+                let body = nodedb_types::json_to_msgpack(
+                    &serde_json::json!({ "email": format!("u{i}@x.io") }),
+                )
+                .expect("encode body");
+                (format!("doc_{i}"), body)
+            })
+            .collect();
+        let surrogates: Vec<Surrogate> = (1u32..=600).map(Surrogate::new).collect();
+        let plans = vec![
+            PhysicalPlan::Document(DocumentOp::BatchInsert {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, &users),
+                documents,
+                if_absent: false,
+                surrogates,
+                returning: None,
+                rls_filters: Vec::new(),
+                rls_write_check: RlsWriteCheck::NoPolicyApplies,
+                resolved_sum_targets: Vec::new(),
+                deferred_sum_targets: Vec::new(),
+                valid_times: vec![ValidTimeBounds::default(); 600],
+            }),
+            truncate(&other),
+        ];
+        let plan_bytes =
+            nodedb_physical::physical_plan::wire::encode_batch(&plans).expect("encode plans");
+        let write_set = ReadWriteSet::new(vec![
+            EngineKeySet::Document {
+                collection: users.clone(),
+                surrogates: SortedVec::new((1u32..=600).collect()),
+            },
+            EngineKeySet::Document {
+                collection: other.clone(),
+                surrogates: SortedVec::new(vec![1]),
+            },
+        ]);
+        let mut class = TxClass::new(
+            ReadWriteSet::new(Vec::new()),
+            write_set,
+            plan_bytes,
+            TenantId::new(1),
+            None,
+            VersionedReadSet::default(),
+        )
+        .expect("tx class");
+
+        let prepared = prepare_submit(&state, &mut class).expect("prepares");
+        assert_eq!(prepared.fold, ReplyFold::SumSlices);
+        assert_eq!(
+            class.write_set.0,
+            vec![
+                EngineKeySet::Collection {
+                    collection: users.clone(),
+                    vshards: SortedVec::new(Vec::new()),
+                },
+                EngineKeySet::Document {
+                    collection: other,
+                    surrogates: SortedVec::new(vec![1]),
+                },
+            ]
+        );
+
+        let sequenced = |tc| SequencedTxn {
+            epoch: 1,
+            position: 0,
+            tx_class: Arc::new(tc),
+            epoch_system_ms: 1_700_000_000_000,
+            epoch_vshard_txn_count: 1,
+            lock_owner: None,
+            local_plans: None,
+        };
+        let point_write = TxClass::new_single_vshard(
+            ReadWriteSet::new(Vec::new()),
+            ReadWriteSet::new(vec![EngineKeySet::Document {
+                collection: users,
+                surrogates: SortedVec::new(vec![9_999]),
+            }]),
+            Vec::new(),
+            TenantId::new(1),
+            None,
+            VersionedReadSet::default(),
+        )
+        .expect("point write");
+
+        let mut locks = LockManager::new();
+        let coarsened_keys = expand_rw_set(&sequenced(class), LockSite::On(va));
+        let point_keys = expand_rw_set(&sequenced(point_write), LockSite::On(va));
+        assert_eq!(
+            locks.acquire(TxnId::new(1, 0), coarsened_keys).outcome,
+            AcquireOutcome::Ready
+        );
+        assert_eq!(
+            locks.acquire(TxnId::new(1, 1), point_keys).outcome,
+            AcquireOutcome::Blocked
+        );
+        assert_eq!(locks.release(TxnId::new(1, 0)), vec![TxnId::new(1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn large_edge_put_batch_slices_coarsens_and_folds_sum_owned_edges() {
+        use std::collections::BTreeSet;
+
+        let (state, _directory) = test_state();
+        let edges: Vec<BatchEdge> = (0u32..600)
+            .map(|i| BatchEdge {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "g"),
+                src_id: format!("src{i}"),
+                label: "L".into(),
+                dst_id: format!("dst{i}"),
+                src_surrogate: Surrogate::new(i * 2 + 1),
+                dst_surrogate: Surrogate::new(i * 2 + 2),
+                valid_from_ms: None,
+                valid_until_ms: None,
+                properties: Vec::new(),
+            })
+            .collect();
+
+        let mut home_vshards = BTreeSet::new();
+        let mut homed_pairs = Vec::new();
+        for e in &edges {
+            for home in crate::types::RecordHomes::edge(&e.src_id, &e.dst_id).iter() {
+                let h = home.as_u32();
+                home_vshards.insert(h);
+                homed_pairs.push(HomedPair::on(
+                    h,
+                    (e.src_surrogate.as_u32(), e.dst_surrogate.as_u32()),
+                ));
+            }
+        }
+        assert!(homed_pairs.len() > 512);
+        let expected_vshards: Vec<u32> = home_vshards.iter().copied().collect();
+
+        let plans = vec![PhysicalPlan::Graph(GraphOp::EdgePutBatch { edges })];
+        let plan_bytes =
+            nodedb_physical::physical_plan::wire::encode_batch(&plans).expect("encode");
+        let write_set = ReadWriteSet::new(vec![EngineKeySet::Edge {
+            collection: "g".to_owned(),
+            edges: SortedVec::new(homed_pairs),
+            home_vshards: SortedVec::new(expected_vshards.clone()),
+        }]);
+        let mut class = TxClass::new(
+            ReadWriteSet::new(Vec::new()),
+            write_set,
+            plan_bytes,
+            nodedb_types::TenantId::new(1),
+            None,
+            VersionedReadSet::default(),
+        )
+        .expect("tx class");
+
+        let prepared = prepare_submit(&state, &mut class).expect("prepares");
+        assert_eq!(prepared.fold, ReplyFold::SumOwnedEdges);
+        assert_eq!(
+            class.write_set.0,
+            vec![EngineKeySet::Collection {
+                collection: "g".to_owned(),
+                vshards: SortedVec::new(expected_vshards.clone()),
+            }]
+        );
+        assert_eq!(
+            class
+                .participating_vshards()
+                .iter()
+                .map(|v| v.as_u32())
+                .collect::<Vec<_>>(),
+            expected_vshards
+        );
+        assert!(
+            class.is_multi_part(),
+            "600 distinct edges span > 64 vShards"
+        );
+        let manifest = class.multi_part.as_ref().expect("manifest");
+        assert!(manifest.edge_write);
+        assert!(!manifest.user_write);
+        assert!(prepared.stream.is_some());
+        assert_eq!(
+            ReplyFold::of_prepared(&class, &[]),
+            ReplyFold::SumOwnedEdges
+        );
     }
 }

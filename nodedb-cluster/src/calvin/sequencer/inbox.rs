@@ -71,6 +71,7 @@ pub struct Inbox {
     tenant_in_flight: Arc<Mutex<BTreeMap<u64, u64>>>,
     max_plans_bytes: usize,
     max_participating_vshards: usize,
+    max_lock_keys: usize,
     /// The leader's queue of streamed parts, shared with the receiver.
     parts: Arc<PartsIntake>,
     tenant_quota: usize,
@@ -158,6 +159,7 @@ impl Inbox {
             crate::calvin::sequencer::entry_limits::EntryLimits {
                 max_plans_bytes: self.max_plans_bytes,
                 max_participating_vshards: self.max_participating_vshards,
+                max_lock_keys: self.max_lock_keys,
             },
         )?;
 
@@ -258,9 +260,19 @@ impl Inbox {
     }
 }
 
+fn tx_entry_bytes(tx_class: &TxClass) -> usize {
+    tx_class
+        .plans
+        .len()
+        .saturating_add(tx_class.config_pins.len())
+        .saturating_add(tx_class.read_set.estimated_bytes())
+        .saturating_add(tx_class.write_set.estimated_bytes())
+}
+
 impl InboxReceiver {
-    /// Drain up to `max_count` transactions or until the cumulative `plans`
-    /// bytes would exceed `max_bytes`.
+    /// Drain up to `max_count` transactions or until the cumulative entry
+    /// bytes (`plans + config_pins + read_set + write_set`) would exceed
+    /// `max_bytes`.
     ///
     /// The `pending` slot is drained first. When the next candidate would push
     /// the running byte total over `max_bytes`, it is stored in `pending` and
@@ -280,7 +292,7 @@ impl InboxReceiver {
 
         // Drain the pending slot first.
         if let Some(pending) = self.pending.take() {
-            let tx_bytes = pending.tx_class.plans.len();
+            let tx_bytes = tx_entry_bytes(&pending.tx_class);
             if count < max_count && bytes_so_far.saturating_add(tx_bytes) <= max_bytes {
                 bytes_so_far += tx_bytes;
                 self.decrement_tenant(&pending.tx_class.tenant_id);
@@ -298,7 +310,7 @@ impl InboxReceiver {
         while count < max_count {
             match self.rx.try_recv() {
                 Ok(tx) => {
-                    let tx_bytes = tx.tx_class.plans.len();
+                    let tx_bytes = tx_entry_bytes(&tx.tx_class);
                     let new_total = bytes_so_far.saturating_add(tx_bytes);
                     if new_total > max_bytes {
                         // Defer to next epoch.
@@ -395,6 +407,7 @@ pub fn new_inbox(capacity: usize, config: &SequencerConfig) -> (Inbox, InboxRece
         tenant_in_flight: Arc::clone(&tenant_in_flight),
         max_plans_bytes: config.max_plans_bytes_per_txn,
         max_participating_vshards: config.max_participating_vshards_per_txn,
+        max_lock_keys: config.max_lock_keys_per_txn,
         parts: Arc::clone(&parts),
         tenant_quota: config.tenant_inbox_quota,
         max_dependent_read_bytes: config.max_dependent_read_bytes_per_txn,
@@ -602,12 +615,13 @@ mod tests {
         for _ in 0..3 {
             inbox.submit(make_tx_class()).expect("submit");
         }
-        // Park one item in the pending slot: a zero-byte cap defers it.
+        // Each `make_tx_class` carries 8 estimated rw bytes: 3 * 8 = 24 fits,
+        // while the 4th item (8 rw + 4 plans = 12 bytes) is deferred to pending.
         let mut tx = make_tx_class();
         tx.plans = vec![0u8; 4];
         inbox.submit(tx).expect("submit");
         let mut out = Vec::new();
-        rx.drain_into_capped(&mut out, 100, 0);
+        rx.drain_into_capped(&mut out, 100, 24);
         assert_eq!(out.len(), 3);
 
         assert_eq!(rx.drain_all_discard(), vec![3]);
@@ -626,16 +640,23 @@ mod tests {
     #[test]
     fn submit_rejects_oversized_plans() {
         let config = SequencerConfig {
-            max_plans_bytes_per_txn: 4,
+            max_plans_bytes_per_txn: 12,
             tenant_inbox_quota: 100,
             ..default_config()
         };
         let (inbox, _rx) = new_inbox(10, &config);
         let mut tx = make_tx_class();
-        tx.plans = vec![0u8; 5]; // 5 bytes > limit of 4
+        // 8 estimated write_set bytes + 5 plan bytes = 13 > limit of 12.
+        tx.plans = vec![0u8; 5];
         let err = inbox.submit(tx).expect_err("should be rejected");
         assert!(
-            matches!(err, SequencerError::TxnTooLarge { bytes: 5, limit: 4 }),
+            matches!(
+                err,
+                SequencerError::TxnTooLarge {
+                    bytes: 13,
+                    limit: 12
+                }
+            ),
             "unexpected error: {err:?}"
         );
     }
@@ -840,5 +861,108 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn submit_rejects_excessive_lock_keys() {
+        let config = SequencerConfig {
+            max_lock_keys_per_txn: 3,
+            tenant_inbox_quota: 100,
+            ..default_config()
+        };
+        let (inbox, _rx) = new_inbox(10, &config);
+
+        let mut ok_tx = make_tx_class();
+        let col = ok_tx.write_set.0[0].collection().to_owned();
+        ok_tx.read_set = ReadWriteSet::new(vec![EngineKeySet::Document {
+            collection: col.clone(),
+            surrogates: SortedVec::new(vec![10]),
+        }]);
+        ok_tx.restore_derived().expect("restore");
+        inbox.submit(ok_tx).expect("3 keys fit");
+
+        let mut over_tx = make_tx_class();
+        over_tx.read_set = ReadWriteSet::new(vec![EngineKeySet::Document {
+            collection: col,
+            surrogates: SortedVec::new(vec![10, 11]),
+        }]);
+        over_tx.restore_derived().expect("restore");
+        let err = inbox.submit(over_tx).expect_err("4 keys exceed limit 3");
+        assert!(
+            matches!(err, SequencerError::TxnTooLarge { bytes: 4, limit: 3 }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn submit_rejects_excessive_rw_bytes() {
+        let config = SequencerConfig {
+            max_plans_bytes_per_txn: 20,
+            max_lock_keys_per_txn: 100,
+            tenant_inbox_quota: 100,
+            ..default_config()
+        };
+        let (inbox, _rx) = new_inbox(10, &config);
+        let mut tx = make_tx_class();
+        let col = tx.write_set.0[0].collection().to_owned();
+        tx.read_set = ReadWriteSet::new(vec![EngineKeySet::Kv {
+            collection: col,
+            keys: SortedVec::new(vec![vec![9u8; 13]]),
+        }]);
+        tx.restore_derived().expect("restore");
+        let err = inbox.submit(tx).expect_err("8 + 13 = 21 > 20");
+        assert!(
+            matches!(
+                err,
+                SequencerError::TxnTooLarge {
+                    bytes: 21,
+                    limit: 20
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn drain_into_capped_accounts_for_multi_part_header_rw_bytes_and_pins() {
+        use crate::calvin::types::{MultiPartPlans, PartStreamId, VShardParts};
+
+        let config = default_config();
+        let (inbox, mut rx) = new_inbox(10, &config);
+
+        let make_header = |seq| {
+            let mut tx = make_tx_class();
+            let per_vshard = tx
+                .participating_vshards()
+                .iter()
+                .map(|v| VShardParts {
+                    vshard: v.as_u32(),
+                    parts: 1,
+                })
+                .collect();
+            tx.plans.clear();
+            tx.set_config_pins(vec![0u8; 10].into());
+            tx.multi_part = Some(MultiPartPlans {
+                stream: PartStreamId { node: 1, seq },
+                part_count: 1,
+                total_tasks: 1,
+                user_write: true,
+                client_write: true,
+                edge_write: false,
+                per_vshard,
+            });
+            tx
+        };
+
+        inbox.submit(make_header(1)).expect("h1");
+        inbox.submit(make_header(2)).expect("h2");
+
+        // Each header carries 0 plan + 10 pins + 8 rw_bytes = 18 bytes.
+        // Cap of 25 admits 1 header and defers the 2nd (18 + 18 = 36 > 25).
+        let mut out = Vec::new();
+        assert_eq!(rx.drain_into_capped(&mut out, 100, 25), 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(rx.drain_into_capped(&mut out, 100, 25), 1);
+        assert_eq!(out.len(), 2);
     }
 }
