@@ -6,7 +6,7 @@ use nodedb_types::TenantId;
 
 use super::*;
 use crate::data::executor::handlers::join::FrameStreamReader;
-use crate::data::executor::handlers::spill::{SpillError, SpillQuotaTracker};
+use crate::data::executor::handlers::spill::SpillQuotaTracker;
 use crate::wal::redo::frame::{RedoFrames, decode_frame};
 
 fn op(byte: u8) -> RedoSubRecord {

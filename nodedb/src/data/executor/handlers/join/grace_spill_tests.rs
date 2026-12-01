@@ -5,7 +5,7 @@ use std::sync::Arc;
 use nodedb_types::TenantId;
 
 use super::*;
-use crate::data::executor::handlers::spill::{SpillError, SpillQuotaTracker};
+use crate::data::executor::handlers::spill::SpillQuotaTracker;
 
 /// A side of a join: `(doc_id, raw msgpack bytes)` pairs.
 pub(super) type DocSet = Vec<(String, Vec<u8>)>;
