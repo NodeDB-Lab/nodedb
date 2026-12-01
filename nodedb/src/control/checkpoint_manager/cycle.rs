@@ -74,13 +74,24 @@ fn save_calvin_applied(
     catalog.save_calvin_applied(states)
 }
 
+/// Outcome of a completed checkpoint cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointCycleOutcome {
+    /// Global minimum checkpoint LSN confirmed across all cores and event watermarks.
+    pub checkpoint_lsn: Lsn,
+    /// Total WAL bytes reclaimed by truncating sealed segments in this cycle.
+    pub bytes_reclaimed: u64,
+}
+
 /// Run one checkpoint cycle: dispatch checkpoint to all cores, collect LSNs,
 /// write checkpoint record, archive sealed WAL segments to cold storage (if
 /// configured), then truncate the WAL.
 ///
-/// Returns the global checkpoint LSN (min across all cores), or `None` if
+/// Returns the global checkpoint LSN and bytes reclaimed, or `None` if
 /// the checkpoint did not complete (e.g., a core didn't respond).
-pub async fn run_checkpoint_cycle(inputs: CheckpointCycleInputs<'_>) -> Option<Lsn> {
+pub async fn run_checkpoint_cycle(
+    inputs: CheckpointCycleInputs<'_>,
+) -> Option<CheckpointCycleOutcome> {
     let CheckpointCycleInputs {
         dispatcher,
         tracker,
@@ -265,13 +276,19 @@ pub async fn run_checkpoint_cycle(inputs: CheckpointCycleInputs<'_>) -> Option<L
         }
         Err(e) => {
             warn!(error = %e, "failed to write checkpoint WAL marker");
-            return Some(checkpoint_lsn);
+            return Some(CheckpointCycleOutcome {
+                checkpoint_lsn,
+                bytes_reclaimed: 0,
+            });
         }
     }
 
     if let Err(e) = wal.sync() {
         warn!(error = %e, "failed to sync WAL after checkpoint marker");
-        return Some(checkpoint_lsn);
+        return Some(CheckpointCycleOutcome {
+            checkpoint_lsn,
+            bytes_reclaimed: 0,
+        });
     }
 
     // Crash injection: die after the checkpoint marker is durable but before
@@ -293,7 +310,10 @@ pub async fn run_checkpoint_cycle(inputs: CheckpointCycleInputs<'_>) -> Option<L
             "WAL truncation deferred: the Calvin applied state was not saved, and the \
              segments hold the only record of which Calvin transactions applied"
         );
-        return Some(checkpoint_lsn);
+        return Some(CheckpointCycleOutcome {
+            checkpoint_lsn,
+            bytes_reclaimed: 0,
+        });
     }
 
     // 6. Archive sealed WAL segments before deletion. An unarchived segment
@@ -314,8 +334,10 @@ pub async fn run_checkpoint_cycle(inputs: CheckpointCycleInputs<'_>) -> Option<L
     }
 
     // 7. Truncate old WAL segments.
+    let mut bytes_reclaimed = 0u64;
     match wal.truncate_before(Lsn::new(truncate_lsn)) {
         Ok(result) => {
+            bytes_reclaimed = result.bytes_reclaimed;
             if result.segments_deleted > 0 {
                 info!(
                     checkpoint_lsn = global_lsn,
@@ -375,5 +397,8 @@ pub async fn run_checkpoint_cycle(inputs: CheckpointCycleInputs<'_>) -> Option<L
         metrics.update_wal_floor(wal.wal_floor_stats());
     }
 
-    Some(checkpoint_lsn)
+    Some(CheckpointCycleOutcome {
+        checkpoint_lsn,
+        bytes_reclaimed,
+    })
 }

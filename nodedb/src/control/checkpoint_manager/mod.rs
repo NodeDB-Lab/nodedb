@@ -43,4 +43,4 @@ pub mod cycle;
 pub mod truncation;
 
 pub use config::CheckpointManagerConfig;
-pub use cycle::{CheckpointCycleInputs, run_checkpoint_cycle};
+pub use cycle::{CheckpointCycleInputs, CheckpointCycleOutcome, run_checkpoint_cycle};

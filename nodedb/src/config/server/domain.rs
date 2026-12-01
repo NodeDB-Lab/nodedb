@@ -116,6 +116,10 @@ pub(super) fn validate_domain(config: &ServerConfig) -> crate::Result<()> {
         "checkpoint.wal_segment_target_mb",
     )?;
     positive_u64(
+        config.checkpoint.max_wal_size_mb,
+        "checkpoint.max_wal_size_mb",
+    )?;
+    positive_u64(
         config.checkpoint.wal_archive_interval_secs,
         "checkpoint.wal_archive_interval_secs",
     )?;
