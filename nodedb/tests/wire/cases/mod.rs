@@ -451,6 +451,7 @@ mod sql_computed_projection_columns;
 mod sql_computed_projection_search_hits;
 mod sql_computed_projection_search_paths;
 mod sql_conflict_policy;
+mod sql_continuous_agg_source_columns;
 mod sql_convert_column_defs;
 mod sql_copy_from;
 mod sql_copy_to;

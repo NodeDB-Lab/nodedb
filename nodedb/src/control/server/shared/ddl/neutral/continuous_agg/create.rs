@@ -15,10 +15,10 @@
 
 use nodedb_types::DatabaseId;
 
-use crate::control::security::catalog::StoredContinuousAggregate;
+use crate::control::security::catalog::{StoredCollection, StoredContinuousAggregate};
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::state::SharedState;
-use crate::engine::timeseries::continuous_agg::ContinuousAggregateDef;
+use crate::engine::timeseries::continuous_agg::{AggFunction, ContinuousAggregateDef};
 
 use super::super::super::catalog::propose_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
@@ -94,7 +94,7 @@ pub async fn create_continuous_aggregate(
         (rp, ret)
     };
 
-    let def = ContinuousAggregateDef {
+    let mut def = ContinuousAggregateDef {
         database_id: database_id.as_u64(),
         name: def_from_parts.name,
         source: def_from_parts.source,
@@ -113,11 +113,12 @@ pub async fn create_continuous_aggregate(
 
     // Validate source collection exists and is timeseries.
     let tenant_id = identity.tenant_id;
-    {
+    let source_coll = {
         let catalog = state.credentials.catalog();
-        match catalog.get_collection(database_id, tenant_id.as_u64(), &def.source) {
-            Ok(Some(coll)) if coll.collection_type.is_timeseries() => {}
-            Ok(Some(_)) => {
+        let source_coll = match catalog.get_collection(database_id, tenant_id.as_u64(), &def.source)
+        {
+            Ok(Some(coll)) if coll.is_active && coll.collection_type.is_timeseries() => coll,
+            Ok(Some(coll)) if coll.is_active => {
                 return Err(err(
                     "42809",
                     format!("'{}' is not a timeseries collection", def.source),
@@ -129,7 +130,7 @@ pub async fn create_continuous_aggregate(
                     format!("collection '{}' does not exist", def.source),
                 ));
             }
-        }
+        };
 
         if let Ok(Some(_)) =
             catalog.get_continuous_aggregate(database_id.as_u64(), tenant_id.as_u64(), &def.name)
@@ -155,8 +156,10 @@ pub async fn create_continuous_aggregate(
                 format!("relation '{}' is a system catalog table", def.name),
             ));
         }
-    }
+        source_coll
+    };
     authorize_source(state, identity, database_id, &def.source)?;
+    validate_and_normalize_source_columns(&source_coll, &mut def)?;
     let qualified_source = nodedb_types::QualifiedCollection::new(database_id, &def.source);
     crate::control::planner::redaction_refusal::refuse_redacted_aggregate_columns(
         &state.redaction,
@@ -247,9 +250,60 @@ fn authorize_source(
     ))
 }
 
+/// Check that every GROUP BY and non-wildcard aggregate column exists on `source`,
+/// normalizing each column name to the declared spelling.
+fn validate_and_normalize_source_columns(
+    source: &StoredCollection,
+    def: &mut ContinuousAggregateDef,
+) -> Result<(), DdlError> {
+    if source.fields.is_empty() {
+        return Ok(());
+    }
+    let resolve = |col: &str| -> Option<String> {
+        source
+            .fields
+            .iter()
+            .find(|(declared, _)| declared.eq_ignore_ascii_case(col))
+            .map(|(declared, _)| declared.clone())
+    };
+    for col in &mut def.group_by {
+        let Some(canonical) = resolve(col) else {
+            return Err(err(
+                "42703",
+                format!("column '{col}' does not exist on '{}'", source.name),
+            ));
+        };
+        *col = canonical;
+    }
+    for agg in &mut def.aggregates {
+        if agg.source_column == "*" {
+            if !matches!(agg.function, AggFunction::Count) {
+                return Err(err(
+                    "42601",
+                    format!("{}() cannot take '*'", agg.function.as_str()),
+                ));
+            }
+            continue;
+        }
+        let Some(canonical) = resolve(&agg.source_column) else {
+            return Err(err(
+                "42703",
+                format!(
+                    "column '{}' does not exist on '{}'",
+                    agg.source_column, source.name
+                ),
+            ));
+        };
+        agg.source_column = canonical;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::parse::parse_create_sql;
+    use super::validate_and_normalize_source_columns;
+    use crate::control::security::catalog::StoredCollection;
     use crate::engine::timeseries::continuous_agg::{AggFunction, RefreshPolicy};
 
     #[test]
@@ -376,5 +430,45 @@ mod tests {
     fn parse_missing_bucket_errors() {
         let sql = "CREATE CONTINUOUS AGGREGATE m1 ON metrics AGGREGATE sum(val)";
         assert!(parse_create_sql(sql).is_err());
+    }
+
+    #[test]
+    fn unknown_group_by_or_aggregate_column_is_rejected() {
+        let mut source = StoredCollection::new(1, "metrics", "owner");
+        source.fields = vec![
+            ("ts".into(), "BIGINT".into()),
+            ("host".into(), "TEXT".into()),
+            ("cpu_usage".into(), "FLOAT".into()),
+        ];
+
+        let mut bad_agg = parse_create_sql(
+            "CREATE CONTINUOUS AGGREGATE m1 ON metrics BUCKET '1m' AGGREGATE sum(cpu_usge)",
+        )
+        .unwrap();
+        assert_eq!(
+            validate_and_normalize_source_columns(&source, &mut bad_agg)
+                .unwrap_err()
+                .sqlstate,
+            "42703"
+        );
+
+        let mut bad_gb = parse_create_sql(
+            "CREATE CONTINUOUS AGGREGATE m2 ON metrics BUCKET '1m' AGGREGATE count(*) GROUP BY hst",
+        )
+        .unwrap();
+        assert_eq!(
+            validate_and_normalize_source_columns(&source, &mut bad_gb)
+                .unwrap_err()
+                .sqlstate,
+            "42703"
+        );
+
+        let mut valid = parse_create_sql(
+            "CREATE CONTINUOUS AGGREGATE m3 ON metrics BUCKET '1m' AGGREGATE sum(CPU_USAGE), count(*) GROUP BY HOST",
+        )
+        .unwrap();
+        validate_and_normalize_source_columns(&source, &mut valid).unwrap();
+        assert_eq!(valid.aggregates[0].source_column, "cpu_usage");
+        assert_eq!(valid.group_by, vec!["host".to_string()]);
     }
 }
