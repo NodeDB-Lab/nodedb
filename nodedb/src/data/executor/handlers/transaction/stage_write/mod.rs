@@ -18,6 +18,7 @@ mod context;
 mod dispatch;
 mod plan_staging;
 mod stage_array;
+mod stage_batch_document;
 mod stage_bulk_delete;
 mod stage_bulk_dispatch;
 mod stage_bulk_update;

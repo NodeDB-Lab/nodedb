@@ -21,13 +21,21 @@ use nodedb_physical::physical_plan::{UpdateValue, ValidTimeBounds, ValidTimeChan
 
 use super::constraint::StagedStatement;
 use super::context::StageCtx;
-use crate::bridge::envelope::Response;
+use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::doc_format;
 use crate::data::executor::enforcement::unique::evaluate_generated;
 use crate::data::executor::handlers::generated;
 use crate::engine::document::store::StorageKey;
 use crate::types::TenantId;
+
+/// Result of staging a single insert row.
+pub(super) enum StagedInsertRow {
+    /// Skipped because the primary key already exists and `if_absent` is true.
+    Skipped,
+    /// Staged into the overlay; carries the stored body when `retain_body` is true.
+    Staged(Option<Vec<u8>>),
+}
 
 impl CoreLoop {
     pub(in crate::data::executor) fn stage_point_insert(
@@ -38,50 +46,63 @@ impl CoreLoop {
         rls_write_check: &nodedb_types::RlsWriteCheck,
         valid_time: ValidTimeBounds,
     ) -> Response {
+        match self.stage_point_insert_row(ctx, value, if_absent, rls_write_check, valid_time, false)
+        {
+            Ok(StagedInsertRow::Skipped) => self.stage_count_response(ctx.task, 0),
+            Ok(StagedInsertRow::Staged(_)) => self.stage_count_response(ctx.task, 1),
+            Err(e) => self.response_error(ctx.task, e),
+        }
+    }
+
+    /// Stage one insert row into `txn_overlays`, evaluating PK/UNIQUE,
+    /// valid-time bounds, row-image limits, and RLS write policy.
+    pub(super) fn stage_point_insert_row(
+        &mut self,
+        ctx: &StageCtx<'_>,
+        value: &[u8],
+        if_absent: bool,
+        rls_write_check: &nodedb_types::RlsWriteCheck,
+        valid_time: ValidTimeBounds,
+        retain_body: bool,
+    ) -> Result<StagedInsertRow, ErrorCode> {
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document",
             ctx.collection,
             ctx.surrogate,
         ) {
-            return self.response_error(ctx.task, refusal);
+            return Err(refusal);
         }
         let storage_key = StorageKey::for_surrogate(ctx.surrogate);
 
-        let present = match self
+        let present = self
             .stage_overlay_pk(ctx)
-            .and_then(|overlay_pk| self.stage_pk_present(ctx, &storage_key, overlay_pk))
-        {
-            Ok(p) => p,
-            Err(e) => return self.response_error(ctx.task, e),
-        };
+            .and_then(|overlay_pk| self.stage_pk_present(ctx, &storage_key, overlay_pk))?;
         if present {
             if if_absent {
-                return self.stage_count_response(ctx.task, 0);
+                return Ok(StagedInsertRow::Skipped);
             }
-            return self.response_error(
-                ctx.task,
-                crate::Error::RejectedConstraint {
-                    collection: ctx.collection.to_string(),
-                    constraint: "unique".to_string(),
-                    detail: format!(
-                        "duplicate key value '{}' violates primary-key uniqueness on '{}'",
-                        ctx.document_id, ctx.collection
-                    ),
-                },
-            );
+            return Err(crate::Error::RejectedConstraint {
+                collection: ctx.collection.to_string(),
+                constraint: "unique".to_string(),
+                detail: format!(
+                    "duplicate key value '{}' violates primary-key uniqueness on '{}'",
+                    ctx.document_id, ctx.collection
+                ),
+            }
+            .into());
         }
 
-        if let Err(e) = self.stage_check_unique(ctx, value) {
-            return self.response_error(ctx.task, e);
-        }
+        self.stage_check_unique(ctx, value)?;
         // An inserted row takes its own interval, never one an earlier
         // version of the key held.
-        self.stage_encode_and_commit(
+        let body = self.stage_encode_and_put(
             ctx,
             value,
             rls_write_check,
             ValidTimeChange::replace_with(valid_time),
-        )
+            retain_body,
+        )?;
+        Ok(StagedInsertRow::Staged(body))
     }
 
     pub(in crate::data::executor) fn stage_point_put(
@@ -274,39 +295,42 @@ impl CoreLoop {
         rls_write_check: &nodedb_types::RlsWriteCheck,
         change: ValidTimeChange,
     ) -> Response {
-        let valid = match self.stage_resolve_valid(ctx, change) {
-            Ok(valid) => valid,
-            Err(e) => return self.response_error(ctx.task, e),
-        };
-        let body = match self.stage_encode_put_body(
+        match self.stage_encode_and_put(ctx, value, rls_write_check, change, false) {
+            Ok(_) => self.stage_count_response(ctx.task, 1),
+            Err(e) => self.response_error(ctx.task, e),
+        }
+    }
+
+    fn stage_encode_and_put(
+        &mut self,
+        ctx: &StageCtx<'_>,
+        value: &[u8],
+        rls_write_check: &nodedb_types::RlsWriteCheck,
+        change: ValidTimeChange,
+        retain_body: bool,
+    ) -> crate::Result<Option<Vec<u8>>> {
+        let valid = self.stage_resolve_valid(ctx, change)?;
+        let body = self.stage_encode_put_body(
             ctx.database_id,
             ctx.tid,
             ctx.collection,
             ctx.surrogate,
             value,
             valid,
-        ) {
-            Ok(b) => b,
-            Err(e) => return self.response_error(ctx.task, e),
-        };
-        if let Err(e) = self.stage_check_ctx_row_image(ctx, &body) {
-            return self.response_error(ctx.task, e);
-        }
+        )?;
+        self.stage_check_ctx_row_image(ctx, &body)?;
         // The encoded body is the materialized row, defaults and generated
         // columns applied: the image the direct insert's gate decides.
-        if let Err(e) = self.stage_admit_write(
+        self.stage_admit_write(
             rls_write_check,
             &body,
             &ctx.document_id,
             ctx.database_id,
             ctx.tid,
             ctx.collection,
-        ) {
-            return self.response_error(ctx.task, e);
-        }
-        if let Err(e) = self.stage_put_valid(ctx, body, valid) {
-            return self.response_error(ctx.task, e);
-        }
-        self.stage_count_response(ctx.task, 1)
+        )?;
+        let retained = retain_body.then(|| body.clone());
+        self.stage_put_valid(ctx, body, valid)?;
+        Ok(retained)
     }
 }

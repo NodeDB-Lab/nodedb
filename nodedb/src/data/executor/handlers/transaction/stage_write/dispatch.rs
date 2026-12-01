@@ -8,6 +8,7 @@ use nodedb_types::RowIdentity;
 
 use super::constraint::OverlayPk;
 use super::context::StageCtx;
+use super::stage_batch_document::StageBatchDocumentParams;
 use super::stage_returning::{StageReturning, StagedImage};
 use super::{StageBalanceDeltaParams, StageSpatialInsertParams};
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response};
@@ -350,13 +351,34 @@ impl CoreLoop {
                 declared_primary_key: declared_primary_key.as_deref(),
             }),
 
-            // `INSERT ... SELECT` is resolved into concrete `PointInsert` ops
-            // at statement time; a raw `InsertSelect` never reaches here.
+            DocumentOp::BatchInsert {
+                collection,
+                documents,
+                if_absent,
+                surrogates,
+                returning,
+                rls_filters,
+                rls_write_check,
+                valid_times,
+                ..
+            } => self.stage_batch_insert(StageBatchDocumentParams {
+                task,
+                tid,
+                txn_id,
+                collection: collection.as_str(),
+                documents,
+                surrogates,
+                if_absent: *if_absent,
+                returning: returning.as_ref(),
+                rls_filters,
+                rls_write_check,
+                valid_times,
+            }),
+
             DocumentOp::InsertSelect { .. }
             | DocumentOp::ResolveWrite(_)
             | DocumentOp::PointGet { .. }
             | DocumentOp::Scan { .. }
-            | DocumentOp::BatchInsert { .. }
             | DocumentOp::BatchUpsert { .. }
             | DocumentOp::RangeScan { .. }
             | DocumentOp::Register { .. }
