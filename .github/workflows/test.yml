@@ -213,7 +213,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake clang libclang-dev pkg-config protobuf-compiler perl \
-            libcurl4-openssl-dev libsasl2-dev mold
+            libcurl4-openssl-dev libsasl2-dev mold postgresql-client
       - name: Install cargo-nextest
         uses: taiki-e/install-action@065d6a08a14e61e89fb0a4c10eecdbdef39c7d8e # v2
         with:
@@ -232,6 +232,10 @@ jobs:
             --all-features \
             --cargo-profile ci --profile ci \
             --no-fail-fast
+      - name: Run psql smoke test
+        run: |
+          cargo build -p nodedb --bin nodedb --all-features --profile ci
+          bash scripts/ci/run_psql_smoke.sh
       - name: Record disk after build
         if: always()
         # Counterpart to the pre-build reading: that one is the budget, this is
