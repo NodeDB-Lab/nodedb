@@ -11,6 +11,7 @@
 
 mod attempt;
 pub mod close;
+pub(super) mod faults;
 pub mod pool;
 pub mod raft_impl;
 pub mod send;

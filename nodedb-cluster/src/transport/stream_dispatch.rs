@@ -19,9 +19,24 @@ use crate::rpc_codec::{
     SubmitCalvinTxnResponse,
 };
 use crate::transport::auth_context::AuthContext;
+use crate::transport::client::faults::TransportFaults;
 use crate::transport::rpc_handler::RaftRpcHandler;
 
 use super::frame_io::{finish_stream, reply_and_finish};
+
+/// Write a one-shot response unless the local transport is severed from
+/// `caller_node_id`.
+async fn send_oneshot_reply(
+    send: &mut quinn::SendStream,
+    auth: &AuthContext,
+    faults: &TransportFaults,
+    caller_node_id: u64,
+    rpc: &RaftRpc,
+    what: &str,
+) -> Result<()> {
+    faults.check_not_severed(caller_node_id)?;
+    reply_and_finish(send, auth, rpc, what).await
+}
 
 /// Attempt to handle a one-shot (single-request / single-response) RPC.
 ///
@@ -39,6 +54,8 @@ pub(super) async fn try_handle_oneshot_rpc<H: RaftRpcHandler>(
     request: RaftRpc,
     send: &mut quinn::SendStream,
     auth: &AuthContext,
+    faults: &TransportFaults,
+    caller_node_id: u64,
 ) -> Result<Option<RaftRpc>> {
     // 4d. Cross-node shuffle PRODUCER trigger: a `ShuffleProduceRequest`
     //     is a ONE-SHOT request/response (NOT a stream from the coordinator).
@@ -51,7 +68,15 @@ pub(super) async fn try_handle_oneshot_rpc<H: RaftRpcHandler>(
     if let RaftRpc::ShuffleProduceRequest(req) = request {
         let resp = handler.on_shuffle_produce(req).await;
         let resp_rpc = RaftRpc::ShuffleProduceResponse(resp);
-        reply_and_finish(send, auth, &resp_rpc, "shuffle produce response").await?;
+        send_oneshot_reply(
+            send,
+            auth,
+            faults,
+            caller_node_id,
+            &resp_rpc,
+            "shuffle produce response",
+        )
+        .await?;
         return Ok(None);
     }
 
@@ -65,7 +90,15 @@ pub(super) async fn try_handle_oneshot_rpc<H: RaftRpcHandler>(
     if let RaftRpc::ShuffleConsumeRequest(req) = request {
         let resp: ShuffleConsumeResponse = handler.on_shuffle_consume(req).await;
         let resp_rpc = RaftRpc::ShuffleConsumeResponse(resp);
-        reply_and_finish(send, auth, &resp_rpc, "shuffle consume response").await?;
+        send_oneshot_reply(
+            send,
+            auth,
+            faults,
+            caller_node_id,
+            &resp_rpc,
+            "shuffle consume response",
+        )
+        .await?;
         return Ok(None);
     }
 
@@ -81,7 +114,15 @@ pub(super) async fn try_handle_oneshot_rpc<H: RaftRpcHandler>(
     if let RaftRpc::ShuffleAggregateConsumeRequest(req) = request {
         let resp: ShuffleAggregateConsumeResponse = handler.on_shuffle_aggregate(req).await;
         let resp_rpc = RaftRpc::ShuffleAggregateConsumeResponse(resp);
-        reply_and_finish(send, auth, &resp_rpc, "shuffle aggregate consume response").await?;
+        send_oneshot_reply(
+            send,
+            auth,
+            faults,
+            caller_node_id,
+            &resp_rpc,
+            "shuffle aggregate consume response",
+        )
+        .await?;
         return Ok(None);
     }
 
@@ -95,7 +136,15 @@ pub(super) async fn try_handle_oneshot_rpc<H: RaftRpcHandler>(
     if let RaftRpc::AssignSurrogateRequest(req) = request {
         let resp: AssignSurrogateResponse = handler.on_assign_surrogate(req).await;
         let resp_rpc = RaftRpc::AssignSurrogateResponse(resp);
-        reply_and_finish(send, auth, &resp_rpc, "assign surrogate response").await?;
+        send_oneshot_reply(
+            send,
+            auth,
+            faults,
+            caller_node_id,
+            &resp_rpc,
+            "assign surrogate response",
+        )
+        .await?;
         return Ok(None);
     }
 
@@ -109,7 +158,15 @@ pub(super) async fn try_handle_oneshot_rpc<H: RaftRpcHandler>(
     if let RaftRpc::SubmitCalvinTxnRequest(req) = request {
         let resp: SubmitCalvinTxnResponse = handler.on_submit_calvin_txn(req).await;
         let resp_rpc = RaftRpc::SubmitCalvinTxnResponse(resp);
-        reply_and_finish(send, auth, &resp_rpc, "submit calvin txn response").await?;
+        send_oneshot_reply(
+            send,
+            auth,
+            faults,
+            caller_node_id,
+            &resp_rpc,
+            "submit calvin txn response",
+        )
+        .await?;
         return Ok(None);
     }
 
@@ -124,7 +181,15 @@ pub(super) async fn try_handle_oneshot_rpc<H: RaftRpcHandler>(
     if let RaftRpc::SubmitCalvinInboxRequest(req) = request {
         let resp: SubmitCalvinInboxResponse = handler.on_submit_calvin_inbox(req).await;
         let resp_rpc = RaftRpc::SubmitCalvinInboxResponse(resp);
-        reply_and_finish(send, auth, &resp_rpc, "submit calvin inbox response").await?;
+        send_oneshot_reply(
+            send,
+            auth,
+            faults,
+            caller_node_id,
+            &resp_rpc,
+            "submit calvin inbox response",
+        )
+        .await?;
         return Ok(None);
     }
 
@@ -138,7 +203,15 @@ pub(super) async fn try_handle_oneshot_rpc<H: RaftRpcHandler>(
     if let RaftRpc::ReserveReadRequest(req) = request {
         let resp: ReserveReadResponse = handler.on_reserve_read(req).await;
         let resp_rpc = RaftRpc::ReserveReadResponse(resp);
-        reply_and_finish(send, auth, &resp_rpc, "reserve read response").await?;
+        send_oneshot_reply(
+            send,
+            auth,
+            faults,
+            caller_node_id,
+            &resp_rpc,
+            "reserve read response",
+        )
+        .await?;
         return Ok(None);
     }
 
@@ -153,7 +226,15 @@ pub(super) async fn try_handle_oneshot_rpc<H: RaftRpcHandler>(
     if let RaftRpc::ReleaseReservationRequest(req) = request {
         let resp: ReleaseReservationResponse = handler.on_release_reservation(req).await;
         let resp_rpc = RaftRpc::ReleaseReservationResponse(resp);
-        reply_and_finish(send, auth, &resp_rpc, "release reservation response").await?;
+        send_oneshot_reply(
+            send,
+            auth,
+            faults,
+            caller_node_id,
+            &resp_rpc,
+            "release reservation response",
+        )
+        .await?;
         return Ok(None);
     }
 

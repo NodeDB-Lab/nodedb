@@ -56,10 +56,17 @@ impl NexarTransport {
                             let conn_shutdown = shutdown.clone();
                             let conn_auth = self.auth().clone();
                             let conn_id_store = identity_store.clone();
+                            let conn_faults = self.faults.clone();
                             tokio::spawn(async move {
-                                if let Err(e) =
-                                    server::handle_connection(conn, h, conn_auth, conn_id_store, conn_shutdown)
-                                        .await
+                                if let Err(e) = server::handle_connection(
+                                    conn,
+                                    h,
+                                    conn_auth,
+                                    conn_id_store,
+                                    conn_faults,
+                                    conn_shutdown,
+                                )
+                                .await
                                 {
                                     debug!(%peer, error = %e, "raft connection ended");
                                 }

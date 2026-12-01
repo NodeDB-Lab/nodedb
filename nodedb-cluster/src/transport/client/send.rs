@@ -142,6 +142,7 @@ impl NexarTransport {
     /// expects no response and tolerates loss — no retry or circuit-breaker, so
     /// a dropped frame is the caller's concern to recover from.
     pub async fn send_rpc_oneway(&self, target: u64, rpc: RaftRpc) -> Result<()> {
+        self.faults.before_outbound_send(target).await?;
         let inner = rpc_codec::encode(&rpc, &self.auth.epoch)?;
         let conn = self.get_or_connect(target).await?;
         self.verify_connection_target(&conn, target)?;
@@ -186,6 +187,7 @@ impl NexarTransport {
         target: u64,
         rpc: RaftRpc,
     ) -> Result<impl Stream<Item = Result<(Vec<u8>, u64)>> + Send + use<>> {
+        self.faults.before_outbound_send(target).await?;
         let inner = rpc_codec::encode(&rpc, &self.auth.epoch)?;
         let conn = self.get_or_connect(target).await?;
         self.verify_connection_target(&conn, target)?;

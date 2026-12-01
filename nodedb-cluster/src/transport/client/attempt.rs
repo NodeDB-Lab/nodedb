@@ -260,6 +260,15 @@ impl NexarTransport {
         inner: &[u8],
         read_timeout: Duration,
     ) -> std::result::Result<Result<RaftRpc>, LinkFailure> {
+        if let Err(error) = self.faults.before_outbound_send(target).await {
+            return Err(LinkFailure {
+                error: Box::new(error),
+                condemned: None,
+                written: false,
+                silent: false,
+                peer_heard: false,
+            });
+        }
         let conn = self
             .connect_peer(target)
             .await
