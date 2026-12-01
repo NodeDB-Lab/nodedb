@@ -143,18 +143,8 @@ impl JoinChain<'_> {
             };
 
             let right_ids = right_side_identifiers(&join_item.relation)?;
-            let (join_type, mut on_keys, condition) = extract_join_spec(
-                &join_item.join_operator,
-                self.rows_scope,
-                right_ids.first().map(String::as_str),
-            )?;
-
-            // Orient equi-keys to FROM order: `on.0` references the left input
-            // and `on.1` the right input. The ON clause writes the operands in
-            // either order (`ON right.k = left.k`). The physical join builds
-            // the hash index on the right key, so a reversed pair indexes the
-            // wrong side and matches zero rows.
-            super::constraint::orient_keys_to_sides(&mut on_keys, &right_ids);
+            let (join_type, on_keys, condition) =
+                extract_join_spec(&join_item.join_operator, self.rows_scope, &right_ids)?;
 
             current_plan = SqlPlan::Join {
                 left: Box::new(current_plan),

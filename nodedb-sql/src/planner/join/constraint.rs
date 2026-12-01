@@ -17,12 +17,12 @@ pub(super) type JoinSpec = (JoinType, Vec<(String, String)>, Option<SqlExpr>);
 
 /// Extract join type, equi-join keys, and non-equi condition.
 ///
-/// `right_ref` is the scope key of the relation this join adds: a `USING`
-/// column must exist on it and on a relation before it.
+/// `right_ids` holds the normalized table/alias identifiers of the right-side
+/// relation being joined; its first element is used as the `USING` lookup target.
 pub(super) fn extract_join_spec(
     op: &ast::JoinOperator,
     scope: &TableScope,
-    right_ref: Option<&str>,
+    right_ids: &[String],
 ) -> Result<JoinSpec> {
     let (join_type, constraint) = match op {
         ast::JoinOperator::Inner(constraint) | ast::JoinOperator::Join(constraint) => {
@@ -53,7 +53,7 @@ pub(super) fn extract_join_spec(
             });
         }
     };
-    let (keys, cond) = extract_join_constraint(constraint, scope, right_ref)?;
+    let (keys, cond) = extract_join_constraint(constraint, scope, right_ids)?;
     Ok((join_type, keys, cond))
 }
 
@@ -63,13 +63,13 @@ type JoinConstraintResult = (Vec<(String, String)>, Option<SqlExpr>);
 fn extract_join_constraint(
     constraint: &ast::JoinConstraint,
     scope: &TableScope,
-    right_ref: Option<&str>,
+    right_ids: &[String],
 ) -> Result<JoinConstraintResult> {
     match constraint {
         ast::JoinConstraint::On(expr) => {
             let mut keys = Vec::new();
             let mut non_equi = Vec::new();
-            extract_equi_keys(expr, &mut keys, &mut non_equi, scope)?;
+            extract_equi_keys(expr, &mut keys, &mut non_equi, scope, right_ids)?;
             let cond = if non_equi.is_empty() {
                 None
             } else {
@@ -92,6 +92,7 @@ fn extract_join_constraint(
         // `USING (k)` names `k` on both sides, so it is not an ambiguous
         // bare reference. Each side reads its own `k` before the rows merge.
         ast::JoinConstraint::Using(columns) => {
+            let right_ref = right_ids.first().map(String::as_str);
             let keys = columns
                 .iter()
                 .map(|c| {
@@ -111,20 +112,72 @@ fn extract_join_constraint(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeySide {
+    Left,
+    Right,
+    Unqualified,
+}
+
+fn classify_key_side(key: &str, right_ids: &[String]) -> KeySide {
+    match key.rsplit_once('.') {
+        Some((qualifier, _)) => {
+            if right_ids.iter().any(|id| id == qualifier) {
+                KeySide::Right
+            } else {
+                KeySide::Left
+            }
+        }
+        None => KeySide::Unqualified,
+    }
+}
+
+/// Classify a resolved equality `lk = rk` as either an oriented cross-side
+/// equi-join pair `Ok(Some((left, right)))` or a same-side predicate `Ok(None)`.
+fn orient_cross_side_pair(
+    lk: String,
+    rk: String,
+    right_ids: &[String],
+) -> Option<(String, String)> {
+    match (
+        classify_key_side(&lk, right_ids),
+        classify_key_side(&rk, right_ids),
+    ) {
+        // Same-side equality (`b.u = b.v` or `a.x = a.y`) compares two columns
+        // from one join input and must stay a predicate, not a hash key.
+        (KeySide::Right, KeySide::Right) | (KeySide::Left, KeySide::Left) => None,
+        (KeySide::Left, KeySide::Right)
+        | (KeySide::Unqualified, KeySide::Right)
+        | (KeySide::Left, KeySide::Unqualified) => Some((lk, rk)),
+        (KeySide::Right, KeySide::Left)
+        | (KeySide::Right, KeySide::Unqualified)
+        | (KeySide::Unqualified, KeySide::Left) => Some((rk, lk)),
+        (KeySide::Unqualified, KeySide::Unqualified) => {
+            if lk == rk {
+                None
+            } else {
+                Some((lk, rk))
+            }
+        }
+    }
+}
+
 fn extract_equi_keys(
     expr: &ast::Expr,
     keys: &mut Vec<(String, String)>,
     non_equi: &mut Vec<ast::Expr>,
     scope: &TableScope,
+    right_ids: &[String],
 ) -> Result<()> {
     match expr {
+        ast::Expr::Nested(inner) => extract_equi_keys(inner, keys, non_equi, scope, right_ids),
         ast::Expr::BinaryOp {
             left,
             op: ast::BinaryOperator::And,
             right,
         } => {
-            extract_equi_keys(left, keys, non_equi, scope)?;
-            extract_equi_keys(right, keys, non_equi, scope)?;
+            extract_equi_keys(left, keys, non_equi, scope, right_ids)?;
+            extract_equi_keys(right, keys, non_equi, scope, right_ids)
         }
         ast::Expr::BinaryOp {
             left,
@@ -132,44 +185,21 @@ fn extract_equi_keys(
             right,
         } => {
             if let (Some(l), Some(r)) = (extract_col_ref(left), extract_col_ref(right)) {
-                keys.push((resolve_join_key(scope, l)?, resolve_join_key(scope, r)?));
+                let lk = resolve_join_key(scope, l)?;
+                let rk = resolve_join_key(scope, r)?;
+                if let Some(pair) = orient_cross_side_pair(lk, rk, right_ids) {
+                    keys.push(pair);
+                } else {
+                    non_equi.push(expr.clone());
+                }
             } else {
                 non_equi.push(expr.clone());
             }
+            Ok(())
         }
         _ => {
             non_equi.push(expr.clone());
-        }
-    }
-    Ok(())
-}
-
-/// Orient equi-join keys to the FROM order: `(left_side_key, right_side_key)`.
-///
-/// `extract_equi_keys` records each `a = b` pair in the textual order it
-/// appears in the ON clause (`(a, b)`), which is independent of which side of
-/// the FROM clause each operand belongs to. Downstream physical-plan
-/// conversion assumes `on.0` references the left input and `on.1` the right
-/// input (it builds the hash index on the right key and probes with the left).
-/// A query that writes `ON right.k = left.k` would otherwise build the index
-/// on the wrong side and match zero rows.
-///
-/// For each key pair, if the first operand is qualified by an alias/name
-/// belonging to the right side (and the second is not), swap so the right-side
-/// operand is always `on.1`. `right_ids` is the set of normalized
-/// alias/table-name identifiers for the right relation.
-pub(super) fn orient_keys_to_sides(keys: &mut [(String, String)], right_ids: &[String]) {
-    let qualifier = |k: &str| k.rsplit_once('.').map(|(q, _)| q.to_string());
-    let on_right = |k: &str| {
-        qualifier(k)
-            .map(|q| right_ids.iter().any(|id| id == &q))
-            .unwrap_or(false)
-    };
-    for (l, r) in keys.iter_mut() {
-        // Swap only when the left operand clearly belongs to the right side and
-        // the right operand does not — i.e. the pair is written reversed.
-        if on_right(l) && !on_right(r) {
-            std::mem::swap(l, r);
+            Ok(())
         }
     }
 }
@@ -213,10 +243,34 @@ fn extract_col_ref(expr: &ast::Expr) -> Option<String> {
             normalize_ident(&parts[0]),
             normalize_ident(&parts[1])
         )),
-        // Three or more parts: schema.table.column — reject by returning None;
-        // the caller will push the expression into non_equi which convert_expr
-        // then rejects with SqlError::Unsupported.
+        // Reject by returning None; non_equi evaluation then refuses it.
         ast::Expr::CompoundIdentifier(_) => None,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_side_equality_is_not_treated_as_equi_key() {
+        let right = vec!["b".to_string()];
+        assert_eq!(
+            orient_cross_side_pair("b.u".into(), "b.v".into(), &right),
+            None
+        );
+        assert_eq!(
+            orient_cross_side_pair("a.x".into(), "a.y".into(), &right),
+            None
+        );
+        assert_eq!(
+            orient_cross_side_pair("b.aid".into(), "a.id".into(), &right),
+            Some(("a.id".into(), "b.aid".into()))
+        );
+        assert_eq!(
+            orient_cross_side_pair("a.id".into(), "b.aid".into(), &right),
+            Some(("a.id".into(), "b.aid".into()))
+        );
     }
 }
