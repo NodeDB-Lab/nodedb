@@ -99,10 +99,13 @@ fn require_usable_txn(
     }
 }
 
-/// Dispatch a savepoint overlay meta-op to a specific vShard's core.
+/// Dispatch a savepoint overlay meta-op to a specific vShard's current leader
+/// (local core when leading, or forwarded to the remote leader so a follower
+/// rewinds the leader overlay where writes were staged).
 async fn dispatch_overlay_savepoint(
     tenant_id: TenantId,
     vshard_id: VShardId,
+    txn_id: nodedb_types::id::TxnId,
     dp: &impl TxnDataPlane,
     op: MetaOp,
 ) -> Result<(), SavepointError> {
@@ -112,15 +115,18 @@ async fn dispatch_overlay_savepoint(
         database_id: crate::types::DatabaseId::DEFAULT,
         plan: PhysicalPlan::Meta(op),
         post_set_op: PostSetOp::None,
-        txn_id: None,
+        txn_id: Some(txn_id),
     };
     // Savepoint overlay meta-ops are not writes — no WAL record, no version.
-    dp.dispatch_no_wal(task)
-        .await
-        .map(|_| ())
-        .map_err(|e| SavepointError::OverlayDispatch {
-            message: format!("savepoint overlay meta-op on vShard {vshard_id:?} failed: {e}"),
-        })
+    let result = if let Some(state) = dp.shared_state() {
+        let deadline = super::deadline::StatementDeadline::of_statement(state).tokio_instant();
+        super::leader_forward::dispatch_txn_meta(state, dp, task, deadline).await
+    } else {
+        dp.dispatch_no_wal(task).await.map(|_| ())
+    };
+    result.map_err(|e| SavepointError::OverlayDispatch {
+        message: format!("savepoint overlay meta-op on vShard {vshard_id:?} failed: {e}"),
+    })
 }
 
 /// Handle SAVEPOINT `<name>`.
@@ -146,6 +152,7 @@ pub async fn run_savepoint(
             dispatch_overlay_savepoint(
                 tenant_id,
                 vshard_id,
+                txn_id,
                 dp,
                 MetaOp::MarkSavepoint { txn_id, savepoint },
             )
@@ -208,6 +215,7 @@ pub async fn run_rollback_to_savepoint(
             dispatch_overlay_savepoint(
                 tenant_id,
                 vshard_id,
+                txn_id,
                 dp,
                 MetaOp::RollbackToSavepoint { txn_id, savepoint },
             )

@@ -11,7 +11,7 @@ use crate::control::gateway::retry::{RetryPacing, retry_not_leader};
 use crate::control::state::SharedState;
 
 use super::deadline::{self, StatementDeadline};
-use super::leader_forward::{forward_to_leader, resolve_leader};
+use super::leader_forward::{dispatch_txn_meta, resolve_leader};
 use super::outcome::TxnDataPlane;
 use crate::control::server::graph_dispatch::cluster_resolve::gateway_shared;
 
@@ -27,41 +27,31 @@ pub(super) async fn drop_txn_overlay(
     txn_id: crate::types::TxnId,
 ) -> crate::Result<()> {
     let _cleanup = deadline::enter_cleanup(state.tuning.network.default_deadline_secs);
-    let drop_plan = PhysicalPlan::Meta(MetaOp::DropTxnOverlay { txn_id });
     let task = PhysicalTask {
         tenant_id,
         vshard_id,
         database_id: crate::types::DatabaseId::DEFAULT,
-        plan: drop_plan.clone(),
+        plan: PhysicalPlan::Meta(MetaOp::DropTxnOverlay { txn_id }),
         post_set_op: PostSetOp::None,
         txn_id: Some(txn_id),
     };
     match resolve_leader(&task, state) {
-        RouteDecision::Local => {
-            dp.dispatch_no_wal(task).await?;
-            Ok(())
-        }
+        RouteDecision::Local => dp.dispatch_no_wal(task).await.map(|_| ()),
         _ => {
             let shared = gateway_shared(state)?;
-            let routing_ref = shared.cluster_routing.as_deref();
             // Reads the cleanup deadline installed above.
             let cleanup_deadline = StatementDeadline::of_statement(&shared).tokio_instant();
             let pacing = RetryPacing::from_tuning(&shared.tuning.cluster_transport);
-            retry_not_leader(routing_ref, cleanup_deadline, pacing, |attempt| {
-                let task = task.clone();
-                let drop_plan = drop_plan.clone();
-                async move {
-                    match resolve_leader(&task, state) {
-                        RouteDecision::Local => dp.dispatch_no_wal(task).await,
-                        remote => {
-                            forward_to_leader(state, remote, task, &drop_plan, attempt.deadline)
-                                .await
-                        }
-                    }
-                }
-            })
+            retry_not_leader(
+                shared.cluster_routing.as_deref(),
+                cleanup_deadline,
+                pacing,
+                |attempt| {
+                    let task = task.clone();
+                    async move { dispatch_txn_meta(state, dp, task, attempt.deadline).await }
+                },
+            )
             .await
-            .map(|_| ())
         }
     }
 }

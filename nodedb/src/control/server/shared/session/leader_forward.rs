@@ -148,3 +148,24 @@ fn version_set_for_plan(
         )
     })
 }
+
+/// Dispatch an in-transaction overlay control op (`MarkSavepoint`,
+/// `RollbackToSavepoint`, `DropTxnOverlay`) to `task`'s target vShard's
+/// current Raft leader. Local leadership dispatches via `dp.dispatch_no_wal`;
+/// remote leadership forwards to the leader via `forward_to_leader`.
+pub(crate) async fn dispatch_txn_meta(
+    state: &SharedState,
+    dp: &impl super::outcome::TxnDataPlane,
+    task: PhysicalTask,
+    deadline: tokio::time::Instant,
+) -> crate::Result<()> {
+    match resolve_leader(&task, state) {
+        RouteDecision::Local => dp.dispatch_no_wal(task).await.map(|_| ()),
+        remote => {
+            let plan = task.plan.clone();
+            forward_to_leader(state, remote, task, &plan, deadline)
+                .await
+                .map(|_| ())
+        }
+    }
+}

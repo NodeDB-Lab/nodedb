@@ -73,6 +73,10 @@ impl TxnDataPlane for NativeTxnDp<'_> {
     fn event_source(&self) -> crate::event::EventSource {
         crate::event::EventSource::User
     }
+
+    fn shared_state(&self) -> Option<&SharedState> {
+        Some(self.state)
+    }
 }
 
 /// Handle `BEGIN` / `START TRANSACTION` and `OpCode::Begin`. A refused

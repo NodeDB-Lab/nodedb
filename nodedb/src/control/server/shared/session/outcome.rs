@@ -94,4 +94,9 @@ pub trait TxnDataPlane {
     fn applied_key_vshard(&self) -> Option<u32> {
         None
     }
+
+    /// Control-Plane state for leader-aware savepoint overlay forwarding.
+    fn shared_state(&self) -> Option<&crate::control::state::SharedState> {
+        None
+    }
 }

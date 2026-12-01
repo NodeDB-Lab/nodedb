@@ -43,6 +43,10 @@ impl TxnDataPlane for PgwireTxnDp<'_> {
     fn event_source(&self) -> crate::event::EventSource {
         crate::event::EventSource::User
     }
+
+    fn shared_state(&self) -> Option<&crate::control::state::SharedState> {
+        Some(&self.handler.state)
+    }
 }
 
 impl NodeDbPgHandler {
