@@ -361,7 +361,13 @@ impl TestServer {
     /// so a previous server's data is visible after boot. `dir` is not
     /// consumed — ownership stays with the caller.
     pub async fn open_on_path(dir: TestDataDir) -> (Self, TestDataDir) {
-        let spawned = process::spawn(dir.path(), AuthMode::Trust, TuningOverrides::none(), 1);
+        Self::open_on_path_multicores(dir, 1).await
+    }
+
+    /// Reopen an existing data directory with the same Data Plane core count
+    /// that originally initialized it.
+    pub async fn open_on_path_multicores(dir: TestDataDir, cores: usize) -> (Self, TestDataDir) {
+        let spawned = process::spawn(dir.path(), AuthMode::Trust, TuningOverrides::none(), cores);
         let placeholder = tempfile::tempdir().expect("placeholder tempdir");
         let server = Self::connect_and_build(spawned, placeholder, AuthMode::Trust).await;
         (server, dir)

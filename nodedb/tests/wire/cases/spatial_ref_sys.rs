@@ -317,7 +317,7 @@ async fn definitions_survive_restart() {
 
     let (srv, dir) = srv.take_dir();
     srv.graceful_shutdown().await;
-    let (srv, _dir) = TestServer::open_on_path(dir).await;
+    let (srv, _dir) = TestServer::open_on_path_multicores(dir, 2).await;
 
     let (want_x, want_y) = expected(103.8, 1.45);
     let (x, y) = transformed(&srv, 103.8, 1.45, 910_151).await;
