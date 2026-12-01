@@ -406,7 +406,7 @@ fn temporal_multi_version_scans_disable_pk_dep() {
     };
     let scope = TableScope::resolve_from(&PkCatalog, &functions, range_temporal, &select.from)
         .expect("scope");
-    let clauses = plan_aggregate_clauses(&select, None, &[], &scope, &range_temporal, &functions)
+    let clauses = plan_aggregate_clauses(select, None, &[], &scope, &range_temporal, &functions)
         .expect("clauses");
     assert_eq!(
         clauses.group_by.len(),
@@ -442,7 +442,7 @@ fn wildcards_expand_only_pk_grouped_declared_columns_skipping_audit_cols() {
         .expect("scope")
         .with_column_naming(ColumnNaming::JoinRow);
     let clauses =
-        plan_aggregate_clauses(&select, None, &[], &scope, &temporal, &functions).expect("clauses");
+        plan_aggregate_clauses(select, None, &[], &scope, &temporal, &functions).expect("clauses");
     let key_names: Vec<&str> = clauses
         .group_by
         .iter()
@@ -466,7 +466,7 @@ fn wildcards_expand_only_pk_grouped_declared_columns_skipping_audit_cols() {
         panic!("expected select");
     };
     let clauses =
-        plan_aggregate_clauses(&select, None, &[], &scope, &temporal, &functions).expect("clauses");
+        plan_aggregate_clauses(select, None, &[], &scope, &temporal, &functions).expect("clauses");
     assert_eq!(clauses.group_by.len(), 4);
 }
 
