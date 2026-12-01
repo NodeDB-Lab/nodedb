@@ -83,10 +83,24 @@ pub(super) async fn add_materialized_sum(
     let catalog = state.credentials.catalog();
 
     let mut coll = load_active_collection(state, database_id, tenant_id, target_collection)?;
+    validate_sum_endpoint(&coll, "target")?;
     crate::control::server::shared::ddl::neutral::collection::enforcement::validate_sum_target(
         &coll,
     )
     .map_err(|e| err(e.sqlstate(), e.to_string()))?;
+
+    if let Some(source) = catalog
+        .get_collection(database_id, tenant_id, source_collection)
+        .map_err(|e| DdlError::from_error(&e))?
+    {
+        if !source.is_active {
+            return Err(err(
+                "42P01",
+                format!("collection '{source_collection}' is dropped or does not exist"),
+            ));
+        }
+        validate_sum_endpoint(&source, "source")?;
+    }
 
     if coll
         .materialized_sums
@@ -261,6 +275,22 @@ fn validate_binding_depth(
         return Err(chain_error(source_collection, &upstream.source_collection));
     }
 
+    Ok(())
+}
+
+/// Only document collections maintain materialized-sum bindings on writes.
+fn validate_sum_endpoint(coll: &StoredCollection, role: &str) -> Result<(), DdlError> {
+    if !coll.collection_type.is_document() {
+        return Err(err(
+            "0A000",
+            format!(
+                "MATERIALIZED_SUM {role} '{}' uses engine '{}'; \
+                 only document collections support materialized sums",
+                coll.name,
+                coll.collection_type.as_str()
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -545,5 +575,30 @@ mod tests {
             validate_sum_source(&vec_primary).unwrap_err().sqlstate,
             "0A000"
         );
+    }
+
+    #[test]
+    fn non_document_sum_endpoints_are_rejected() {
+        use nodedb_types::columnar::{ColumnDef, ColumnType};
+
+        let kv = CollectionType::kv(
+            StrictSchema::new(vec![
+                ColumnDef::required("key", ColumnType::String).with_primary_key(),
+            ])
+            .unwrap(),
+        );
+        for ty in [
+            kv,
+            CollectionType::columnar(),
+            CollectionType::timeseries("at", "1h"),
+            CollectionType::spatial("geom"),
+        ] {
+            let mut coll = StoredCollection::new(1, "src", "owner");
+            coll.collection_type = ty;
+            let src_err = validate_sum_endpoint(&coll, "source").expect_err("non-doc source");
+            assert_eq!(src_err.sqlstate, "0A000");
+            let tgt_err = validate_sum_endpoint(&coll, "target").expect_err("non-doc target");
+            assert_eq!(tgt_err.sqlstate, "0A000");
+        }
     }
 }
