@@ -59,8 +59,23 @@ pub async fn propose_catalog_batch_async(
     shared: &SharedState,
     plan: impl FnOnce(&SystemCatalog) -> crate::Result<Vec<CatalogEntry>>,
 ) -> Result<CatalogBatch, Error> {
+    propose_catalog_batch_checked_async(shared, plan, std::future::ready(Ok(()))).await
+}
+
+/// [`propose_catalog_batch_async`] with a `check` of the collections' data.
+///
+/// `check` runs after every descriptor the batch changes has drained and
+/// before the batch commits, so no statement writes those collections between
+/// the check and the apply. Its error refuses the batch. A buffered batch
+/// drains at COMMIT, so `check` holds no such guarantee there.
+pub async fn propose_catalog_batch_checked_async(
+    shared: &SharedState,
+    plan: impl FnOnce(&SystemCatalog) -> crate::Result<Vec<CatalogEntry>>,
+    check: impl Future<Output = crate::Result<()>>,
+) -> Result<CatalogBatch, Error> {
     let catalog = shared.credentials.catalog();
     if ddl_buffer::is_active() {
+        check.await?;
         let entries = plan(catalog)?;
         if entries.is_empty() {
             return Ok(CatalogBatch::empty());
@@ -79,7 +94,7 @@ pub async fn propose_catalog_batch_async(
     // The guards drop before the authorization barrier below, as on the
     // single-entry path.
     let Some((log_index, entries, data_log_targets)) =
-        propose_replicated(shared, handle.as_ref(), plan).await?
+        propose_replicated(shared, handle.as_ref(), plan, check).await?
     else {
         return Ok(CatalogBatch::empty());
     };
@@ -119,6 +134,7 @@ async fn propose_replicated(
     shared: &SharedState,
     handle: &dyn MetadataRaftHandle,
     plan: impl FnOnce(&SystemCatalog) -> crate::Result<Vec<CatalogEntry>>,
+    check: impl Future<Output = crate::Result<()>>,
 ) -> Result<Option<ReplicatedBatch>, Error> {
     let _local_ddl_guard = lock_ddl_preparation_async(shared).await;
     let lease = acquire_ddl_prepare_lease_async(shared, handle).await?;
@@ -128,6 +144,7 @@ async fn propose_replicated(
         else {
             return Ok::<_, Error>(None);
         };
+        check.await?;
         // Under the lease no other full-text record commits, so records
         // that agree here still agree when the batch applies.
         crate::control::server::shared::ddl::neutral::collection::text_analysis::check_entries(

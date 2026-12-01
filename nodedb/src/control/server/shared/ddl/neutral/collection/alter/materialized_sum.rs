@@ -15,7 +15,7 @@
 //! carry — the balance will never land, and neither will the source row that
 //! caused it. Column and binding are mutated into one `StoredCollection` and
 //! proposed as a single `PutCollection`, so no committed state ever holds a
-//! binding whose column does not exist.
+//! binding whose column does not exist. `materialized_sum_source` commits it.
 
 use nodedb_types::columnar::StrictSchema;
 use nodedb_types::{CollectionType, DatabaseId};
@@ -29,6 +29,7 @@ use crate::control::server::shared::ddl::neutral::collection::helpers::parse_ori
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::state::SharedState;
 
+use super::materialized_sum_source::commit_binding;
 use super::support::{err, load_active_collection, status};
 
 /// The fully parsed `ADD COLUMN ... MATERIALIZED_SUM ...` statement.
@@ -134,29 +135,7 @@ pub(super) async fn add_materialized_sum(
 
     declare_target_column(&mut coll, target_column, target_column_type)?;
     coll.materialized_sums.push(def);
-    let entry = crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll.clone()));
-    let outcome = super::support::propose_and_apply_async(state, entry).await?;
-
-    // The Data Plane's in-memory shape is what the Binary Tuple encoder
-    // consults, so it must learn the new column before the first source write
-    // arrives; without this the binding is durable and the very next
-    // maintenance write is still rejected on an unknown field. A durable
-    // apply registered the target and its sources in its post-apply.
-    super::super::register::register_proposed_collection(state, outcome, &coll)
-        .await
-        .map_err(|e| DdlError::from_error(&e))?;
-
-    // The SOURCE has to be re-registered too, and it is the half that decides
-    // whether anything is folded at all: the binding is stored here on the
-    // target, but the Data-Plane config that drives the write-path fold is
-    // derived for the source. Registering only the target leaves the source
-    // asserting it drives no binding, so every co-resident write into it folds
-    // nothing and the total silently stays where it was.
-    if outcome.is_buffered() {
-        super::super::register::dispatch_register_for_sum_sources(state, &coll)
-            .await
-            .map_err(|e| DdlError::from_error(&e))?;
-    }
+    commit_binding(state, coll, source_collection).await?;
 
     state.schema_version.bump();
 

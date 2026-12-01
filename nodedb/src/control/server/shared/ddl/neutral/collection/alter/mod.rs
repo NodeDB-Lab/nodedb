@@ -14,6 +14,7 @@ mod dispatch;
 mod drop_column;
 mod enforcement;
 mod materialized_sum;
+mod materialized_sum_source;
 mod ownership;
 mod rename_column;
 mod strict_schema;

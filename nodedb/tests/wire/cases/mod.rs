@@ -268,6 +268,7 @@ mod materialized_sum_cross_shard_http;
 mod materialized_sum_integer_join;
 mod materialized_sum_native_block_reads;
 mod materialized_sum_non_document_refused;
+mod materialized_sum_nonempty_source;
 mod materialized_sum_recon_settlement_reads;
 mod materialized_sum_same_request;
 mod materialized_sum_source_grant;
