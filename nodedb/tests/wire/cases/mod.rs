@@ -388,6 +388,7 @@ mod rls_policy_database_scope;
 mod role_assignment_transaction;
 mod router_misroute_literals;
 mod row_functions_and_window_order;
+mod savepoint_rollback_notify;
 mod scalar_aggregate_empty_input;
 mod scalar_aggregate_multicore_merge;
 mod scalar_subquery_star;
