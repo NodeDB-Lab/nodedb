@@ -235,6 +235,7 @@ impl KvScanTail {
             distinct: false,
             // The rows were read at their own cut.
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         });
         for layer in self.layers {
             plan = PhysicalPlan::Query(QueryOp::PostProcess {

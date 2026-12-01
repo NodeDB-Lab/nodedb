@@ -66,6 +66,7 @@ pub(super) async fn read_set_op_through_clone(
         txn_id: params.task.txn_id,
         linearizable: params.linearizable,
         requester: Some(&requester),
+        allow_local_spill: true,
     };
     let answer = match resolve_and_materialize(params.state, params.identity, plan, scope).await? {
         Resolved::Gathered(response, _watermarks, distributed_reads) => CloneReadAnswer {
@@ -73,6 +74,10 @@ pub(super) async fn read_set_op_through_clone(
             distributed_reads,
         },
         Resolved::Plan(plan) => {
+            let _spill_guard = crate::control::server::exchange::PlanSpillGuard::from_plan(
+                std::sync::Arc::clone(&params.state.spill_quota),
+                &plan,
+            );
             let response = dispatch_to_data_plane_with_txn(
                 params.state,
                 params.task.tenant_id,

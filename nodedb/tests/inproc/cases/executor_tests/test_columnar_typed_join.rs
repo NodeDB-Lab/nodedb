@@ -129,6 +129,7 @@ fn provider_scan(rows: Vec<u8>) -> Box<PhysicalPlan> {
         offset: 0,
         distinct: false,
         system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: None,
     }))
 }
 

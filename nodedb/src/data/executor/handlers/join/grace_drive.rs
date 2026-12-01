@@ -3,54 +3,28 @@
 //! Memory-bounded build-side driver for the grace-hash join.
 //!
 //! This module owns the core grace-hash machinery ([`CoreLoop::drive_grace_build`],
-//! [`CoreLoop::finish_grace_join`], [`GraceSources`], [`LocalJoinSides`]) shared
-//! by the local-join and shuffle-join entry points, plus the local-join entry
-//! point [`CoreLoop::try_grace_hash_join`] that `execute_hash_join` calls ONLY
-//! when both join sides are plain local scans (no Exchange sub-plan, no bitmap
-//! prefilter) and the join is NOT a cross / keyless join.
+//! [`CoreLoop::finish_grace_join`], [`GraceSources`], [`GraceJoinMeta`]) shared
+//! by the local-scan, `ProviderScan`, and shuffle-join entry points, plus
+//! [`CoreLoop::try_grace_hash_join_sources`] which `grace_input` calls when
+//! both inputs are streamable (local scans, bare `ProviderScan`s, or spill files)
+//! and the join is not cross / scalar-left / correlated-anti.
 //!
-//! `try_grace_hash_join` streams the build (right) side row-at-a-time, tracking byte
-//! total against the SAME budget the materializing path uses
-//! (`scan_bytes_exceeded`: id + value bytes, strict `>`). Two outcomes:
+//! `try_grace_hash_join_sources` streams the build (right) side row-at-a-time,
+//! tracking bytes against `max_scan_result_bytes`:
 //!
-//! - **Under-budget build** — the build side finishes at or below budget. The
-//!   driver KEEPS the fully-buffered build rows, builds an in-memory
-//!   `HashIndex` over them, and STREAMS the probe (left) side against that index
-//!   in bounded ≤budget batches (one batch resident at a time — the probe is
-//!   never fully materialized). The shared `results` / `index_matched` are
-//!   accumulated across batches via the reusable `probe_rows_into` /
-//!   `emit_unmatched_right_into` pieces, so the output is byte-identical to the
-//!   old in-memory path that materialized the whole probe side and called
-//!   `probe_hash_index` once. Byte-identity holds because
-//!   `scan_collection_for_each` yields rows in the SAME ORDER as
-//!   `scan_collection` (proven by the order-contract tests in
-//!   `scan_normalize.rs`), the build buffer is the same row set/order the
-//!   in-memory path would have built its index from, and batching only changes
-//!   WHEN a probe row is processed, never the order or the emission rule.
-//! - **Over-budget build** — the build side crosses budget mid-stream. The
-//!   driver switches to a [`PartitionedSpiller`], pushes the already-buffered
-//!   build rows plus the rest of the build stream, then streams the probe (left)
-//!   side straight into the spiller (never materialized). `finish_and_probe()`
-//!   completes the join; the result is the already-encoded join rows. This path
-//!   COMPLETES — it never returns `ResourcesExhausted` for being over input
-//!   budget.
+//! - **Under-budget build** — keeps buffered build rows, builds an in-memory
+//!   `HashIndex`, and streams the probe (left) side against it in bounded
+//!   <=budget batches.
+//! - **Over-budget build** — switches to [`PartitionedSpiller`], spills both
+//!   build and probe streams to disk partitions under `SpillQuotaTracker`, and
+//!   probes each partition cleanly.
 //!
-//! Both arms return the completed, encoded-ready join rows (pre-`filter_and_project`)
-//! as a `Vec<Vec<u8>>`; `try_grace_hash_join` then applies the SAME
-//! output-budget guard + `filter_and_project` + `encode_binary_rows` to both.
+//! Cross / keyless, scalar-left, and correlated-anti joins return `None` so
+//! `execute_hash_join` falls through to its specialized in-memory paths.
 //!
-//! Cross / keyless joins are NOT handled here — `try_grace_hash_join` returns
-//! `None` for them so the caller falls through to the unchanged in-memory path
-//! (which handles the cartesian product). Streaming the cross-join probe is a
-//! declared, separate deferral.
-//!
-//! Why a fixed `P = 64`: 64 partitions keeps each partition's working set small
-//! enough that a per-partition `HashIndex` + probe stays well inside one core's
-//! arena even for a build side that is many multiples of the budget, while the
-//! per-partition file/handle overhead (64 build + 64 probe spill files per join)
-//! remains modest. `per_partition_budget = max_scan_result_bytes / P` so the
-//! aggregate in-memory residency across all partitions stays bounded by the same
-//! `max_scan_result_bytes` budget the materializing path enforces.
+//! Why `P = 64`: 64 partitions keep per-partition working sets within one core's
+//! arena (`per_partition_budget = max_scan_result_bytes / P`) with modest handle
+//! counts.
 
 use std::cell::Cell;
 
@@ -88,27 +62,14 @@ pub(super) struct GraceSources {
     pub(super) probe: RowSource,
 }
 
-/// The two local collections (and their optional aliases) a both-sides-local
-/// hash join scans. Bundled so [`CoreLoop::try_grace_hash_join`] stays within
-/// the argument-count limit; the alias falls back to the collection name when
-/// absent.
-pub(super) struct LocalJoinSides<'a> {
-    /// PROBE (left) collection.
+/// Metadata needed alongside [`GraceSources`] by [`CoreLoop::try_grace_hash_join_sources`].
+pub(super) struct GraceJoinMeta<'a> {
     pub(super) left_collection: &'a str,
-    /// BUILD (right) collection.
     pub(super) right_collection: &'a str,
-    /// Optional probe-side column qualifier (defaults to `left_collection`).
     pub(super) left_alias: Option<&'a str>,
-    /// Optional build-side column qualifier (defaults to `right_collection`).
     pub(super) right_alias: Option<&'a str>,
-    /// Row-level-security filters for the probe (left) side.
-    pub(super) left_rls_filters: &'a [u8],
-    /// Row-level-security filters for the build (right) side.
-    pub(super) right_rls_filters: &'a [u8],
-    /// The probe (left) side's own `WHERE` predicates.
-    pub(super) left_scan_filters: &'a [u8],
-    /// The build (right) side's own `WHERE` predicates.
-    pub(super) right_scan_filters: &'a [u8],
+    pub(super) left_keys: &'a [&'a str],
+    pub(super) right_keys: &'a [&'a str],
 }
 
 /// Per-side streaming accumulation state. Starts `Buffering`; transitions to
@@ -124,100 +85,42 @@ enum BuildState {
 }
 
 impl CoreLoop {
-    /// Memory-bounded completion entry point for a both-sides-local hash join.
+    /// Memory-bounded completion entry point over arbitrary [`GraceSources`]
+    /// (`LocalScan`, `MsgpackArray`, or `ShuffleStream` on either side).
     ///
-    /// Returns:
-    /// - `None` — the join is a cross / keyless join (declared deferral: cross
-    ///   probe streaming is separate). The caller MUST fall through to the
-    ///   unchanged in-memory hash-join path, which handles the cartesian product.
-    /// - `Some(response)` — the memory-bounded path completed the join (either
-    ///   the under-budget-build streamed-probe path or the over-budget-build
-    ///   grace-spill path) and produced the final encoded response, OR an error
-    ///   response (scan failure, or the no-LIMIT output exceeding the per-query
-    ///   byte budget) is being surfaced.
-    ///
-    /// For every both-local, non-cross join this returns `Some`. The path
-    /// COMPLETES the join — it never returns `ResourcesExhausted` for being over
-    /// the *input* budget. The output-budget enforcement below is the SAME guard
-    /// the in-memory path applies: a no-LIMIT join whose output exceeds the byte
-    /// budget surfaces a deterministic `ResourcesExhausted` rather than silently
-    /// truncating.
-    pub(super) fn try_grace_hash_join(
+    /// Returns `None` for cross / keyless, scalar-left, and correlated-anti
+    /// joins so the caller falls back to the specialized in-memory path.
+    pub(super) fn try_grace_hash_join_sources(
         &self,
         join: &JoinParams<'_>,
-        tid: u64,
-        sides: LocalJoinSides<'_>,
+        sources: GraceSources,
+        meta: GraceJoinMeta<'_>,
         budget: usize,
     ) -> Option<Response> {
-        let LocalJoinSides {
-            left_collection,
-            right_collection,
-            left_alias,
-            right_alias,
-            left_rls_filters,
-            right_rls_filters,
-            left_scan_filters,
-            right_scan_filters,
-        } = sides;
         let database_id = join.task.request.database_id;
-        let probe_collection =
-            left_alias.unwrap_or_else(|| row_qualifier(left_collection, database_id));
-        let index_collection =
-            right_alias.unwrap_or_else(|| row_qualifier(right_collection, database_id));
+        let probe_collection = meta
+            .left_alias
+            .unwrap_or_else(|| row_qualifier(meta.left_collection, database_id));
+        let index_collection = meta
+            .right_alias
+            .unwrap_or_else(|| row_qualifier(meta.right_collection, database_id));
 
-        // Probe-side (left) and build-side (right) join-key field names.
-        let probe_keys: Vec<&str> = join.on.iter().map(|(l, _)| l.as_str()).collect();
-        let build_keys: Vec<&str> = join.on.iter().map(|(_, r)| r.as_str()).collect();
-
-        // Cross / keyless join: NOT streamed here. A cartesian product cannot be
-        // hash-partitioned by key, and the streamed-probe path needs join keys to
-        // build an index. Declared deferral — fall through to the unchanged
-        // in-memory path (which handles cross). (Streaming the cross-join probe is
-        // a separate unit.)
-        //
-        // A scalar left join and a correlated `NOT IN` read facts of the
-        // whole build side, which no grace partition holds. They take the
-        // in-memory path, which probes them.
         if super::hash::is_cross_product(join.join_type)
             || join.join_type == nodedb_physical::physical_plan::SCALAR_LEFT_JOIN
             || join.join_type == nodedb_physical::physical_plan::ANTI_NULL_AWARE_CORRELATED_JOIN
-            || build_keys.is_empty()
-            || probe_keys.is_empty()
+            || meta.right_keys.is_empty()
+            || meta.left_keys.is_empty()
         {
             return None;
         }
 
-        // Local-join origin: both sides scan local collections. Byte-identical
-        // to the previous inline `RowSource::LocalScan` construction at each
-        // grace-driver site — only the construction point moved here so the
-        // driver is parameterized over `RowSource` values.
-        let did = join.task.request.database_id.as_u64();
-        let sources = GraceSources {
-            build: RowSource::LocalScan {
-                database_id: did,
-                tenant_id: tid,
-                collection: right_collection.to_string(),
-                rls_filters: right_rls_filters.to_vec(),
-                scan_filters: right_scan_filters.to_vec(),
-            },
-            probe: RowSource::LocalScan {
-                database_id: did,
-                tenant_id: tid,
-                collection: left_collection.to_string(),
-                rls_filters: left_rls_filters.to_vec(),
-                scan_filters: left_scan_filters.to_vec(),
-            },
-        };
-
         let spec = GraceSpec {
-            build_keys: &build_keys,
-            probe_keys: &probe_keys,
+            build_keys: meta.right_keys,
+            probe_keys: meta.left_keys,
             join_type: join.join_type,
             limit: join.probe_limit(),
             probe_collection,
             index_collection,
-            // Matches the in-memory call: local-scan joins always emit unmatched
-            // build-side rows for RIGHT/FULL (no broadcast de-duplication here).
             emit_unmatched_right: true,
         };
 

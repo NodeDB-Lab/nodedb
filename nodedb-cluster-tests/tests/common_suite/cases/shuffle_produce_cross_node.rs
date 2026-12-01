@@ -117,6 +117,7 @@ fn provider_scan_plan(rows: &[Vec<u8>]) -> Vec<u8> {
         offset: 0,
         distinct: false,
         system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: None,
     });
     plan_wire::encode(&plan).expect("encode provider scan plan")
 }

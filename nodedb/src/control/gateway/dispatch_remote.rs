@@ -96,6 +96,7 @@ pub(super) async fn dispatch_remote(
         txn_id: None,
         linearizable,
         requester: Some(&requester),
+        allow_local_spill: false,
     };
     let plan = match Box::pin(crate::control::server::exchange::resolve_exchange_in_plan(
         shared, plan, scope,

@@ -122,6 +122,42 @@ pub(in crate::data::executor) fn remove_spill_file(
     }
 }
 
+/// Remove one join spill file. A file that does not exist is already removed.
+pub(crate) fn remove_join_spill_file(path: &Path) -> Result<(), SpillError> {
+    remove_spill_file(SpillKind::Join, path)
+}
+
+/// Remove every `coord-*.frames` file under `data_dir/join-spill`. Runs at boot
+/// so coordinator-created spill files never survive a crash or restart.
+pub(crate) fn sweep_coordinator_join_spills(data_dir: &Path) -> Result<(), SpillError> {
+    let dir = data_dir.join(SpillKind::Join.root());
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            crate::diag::spill_cleanup_failed(&e, SpillKind::Join.as_str(), "dir", &dir);
+            return Err(SpillError::NotRemoved {
+                path: dir,
+                source: e,
+            });
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| SpillError::NotRemoved {
+            path: dir.clone(),
+            source: e,
+        })?;
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str()
+            && name_str.starts_with("coord-")
+            && name_str.ends_with(".frames")
+        {
+            remove_spill_file(SpillKind::Join, &entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Remove every spill directory `core_id` owns. Runs at core open: no spill
 /// file outlives the process that wrote it.
 pub(in crate::data::executor) fn sweep_core_spill_dirs(

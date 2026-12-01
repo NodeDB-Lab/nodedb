@@ -122,7 +122,7 @@ impl CoreLoop {
             system_time,
             overlay_txn,
             keep_keys: sync_envelopes,
-            budget_bytes: self.query_tuning.max_scan_result_bytes,
+            budget_bytes: self.effective_scan_budget_bytes(),
             deadline: &deadline,
         }) {
             Ok(kept) => kept,

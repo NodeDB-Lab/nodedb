@@ -73,6 +73,7 @@ fn input_of(ctx: &mut super::super::helpers::TestCtx, collection: &str) -> Box<P
         offset: 0,
         distinct: false,
         system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: None,
     }))
 }
 

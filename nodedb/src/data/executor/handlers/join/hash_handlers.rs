@@ -82,6 +82,14 @@ impl CoreLoop {
         &mut self,
         p: HashJoinParams<'_>,
     ) -> Response {
+        let left_input = p.left_input;
+        let right_input = p.right_input;
+        let resp = self.execute_hash_join_inner(p);
+        self.cleanup_provider_spill_inputs(left_input, right_input);
+        resp
+    }
+
+    fn execute_hash_join_inner(&mut self, p: HashJoinParams<'_>) -> Response {
         let HashJoinParams {
             join,
             tid,
@@ -111,8 +119,6 @@ impl CoreLoop {
             "hash join"
         );
 
-        // Each locally scanned side reads every row under the per-query byte
-        // budget, and a side past it fails with `ResourcesExhausted`.
         let deadline = DeadlineCheck::for_task(join.task);
         let budget = self.query_tuning.max_scan_result_bytes;
         let join_filters: Vec<crate::bridge::scan_filter::ScanFilter> =
@@ -131,8 +137,6 @@ impl CoreLoop {
                     }
                 }
             };
-        // A timeseries side reads its flushed partitions through a registry
-        // that loads lazily.
         for collection in [left_collection, right_collection] {
             let did = join.task.request.database_id.as_u64();
             if let Err(e) = self.prepare_collection_scan(did, tid, collection) {
@@ -140,28 +144,10 @@ impl CoreLoop {
             }
         }
 
-        // Gating predicate for the memory-bounded (grace-hash spill) completion
-        // path: BOTH sides must be plain local scans — no Exchange sub-plan and
-        // no bitmap prefilter on either side. Captured before the bitmap
-        // sub-plans below are consumed by `.map`.
-        //
-        // Declared deferral: spilling Exchange-supplied or bitmap-prefiltered
-        // sides needs a streaming Exchange + streaming key-normalization that
-        // does not exist yet (the rows for those sides are produced by
-        // `execute_plan` / a prefiltered scan plan and decoded all at once).
-        // Until that lands, those cases keep today's behavior exactly:
-        // materialize each side and surface `ResourcesExhausted` on over-budget.
-        let both_sides_local = left_input.is_none()
-            && right_input.is_none()
-            && left_bitmap.is_none()
-            && right_bitmap.is_none()
-            && join_filters.is_empty();
+        if let Some(resp) = self.try_grace_join_for_params(&p, !join_filters.is_empty(), budget) {
+            return resp;
+        }
 
-        // Evaluate bitmap sub-plans first. These prefilter the local scan for
-        // each side, pushing surrogate exclusion into the document engine before
-        // any msgpack decode occurs.
-        // A failing sub-plan fails the join: an empty bitmap would admit no
-        // probe row and silently answer with a zero-row join.
         let left_bm = match left_bitmap
             .map(|sub_plan| {
                 crate::data::executor::dispatch::bitmap::hashjoin_inline::run_bitmap_subplan(
@@ -184,36 +170,6 @@ impl CoreLoop {
             Ok(bm) => bm,
             Err(e) => return self.response_error(join.task, e),
         };
-
-        // Memory-bounded completion path. Only when BOTH sides are plain local
-        // scans can we stream them. For every both-local, NON-CROSS join this
-        // returns `Some` and COMPLETES the join without ever surfacing
-        // `ResourcesExhausted` for over-input-budget: the build side buffers
-        // under budget then streams the probe in bounded batches against the
-        // in-memory index, or — on crossing budget — spills to a grace-hash
-        // partitioner that streams the probe side. It returns `None` ONLY for a
-        // cross / keyless join (declared deferral: cross-join probe streaming is
-        // a separate unit), in which case the caller falls through to the
-        // unchanged in-memory path below (which handles the cartesian product).
-        if both_sides_local
-            && let Some(resp) = self.try_grace_hash_join(
-                &join,
-                tid,
-                crate::data::executor::handlers::join::grace_drive::LocalJoinSides {
-                    left_collection,
-                    right_collection,
-                    left_alias,
-                    right_alias,
-                    left_rls_filters,
-                    right_rls_filters,
-                    left_scan_filters,
-                    right_scan_filters,
-                },
-                budget,
-            )
-        {
-            return resp;
-        }
 
         // Resolve the left side.
         //
@@ -483,50 +439,5 @@ impl CoreLoop {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::data::executor::handlers::scan_budget::{budget_exceeded, scan_bytes_exceeded};
-
-    /// The budget guard helper (`scan_bytes_exceeded`) that backs the hash-join
-    /// build-side memory check behaves correctly: it returns `true` only when the
-    /// accumulated bytes exceed the budget, and treats a budget of 0 as unlimited.
-    ///
-    /// A full end-to-end test (build side over-budget → `ResourcesExhausted`
-    /// response) requires a live `CoreLoop`, which is covered by the
-    /// integration/cluster test suite. This unit test verifies the threshold
-    /// function that gates the early return.
-    #[test]
-    fn build_side_budget_guard_helper_enforces_limit() {
-        // One large row that exceeds the budget.
-        let over_budget: Vec<(String, Vec<u8>)> = vec![
-            ("id1".to_string(), vec![0u8; 600]),
-            ("id2".to_string(), vec![0u8; 600]),
-        ];
-        // 603 + 603 = 1206 > 1024
-        assert!(scan_bytes_exceeded(&over_budget, 1024));
-
-        // Two small rows that fit within budget.
-        let within_budget: Vec<(String, Vec<u8>)> = vec![
-            ("id1".to_string(), vec![0u8; 100]),
-            ("id2".to_string(), vec![0u8; 100]),
-        ];
-        // 103 + 103 = 206 <= 1024
-        assert!(!scan_bytes_exceeded(&within_budget, 1024));
-    }
-
-    #[test]
-    fn build_side_budget_zero_is_unlimited() {
-        // A budget of 0 must disable the guard (matching the scan convention).
-        let huge: Vec<(String, Vec<u8>)> = vec![("id".to_string(), vec![0u8; 1_000_000])];
-        assert!(!scan_bytes_exceeded(&huge, 0));
-        // Sanity: `budget_exceeded` itself also treats 0 as unlimited.
-        assert!(!budget_exceeded(usize::MAX, 0));
-    }
-
-    #[test]
-    fn build_side_budget_exactly_at_limit_is_allowed() {
-        // Exactly on the budget boundary is NOT exceeded (strict >).
-        // One row: value 1023 bytes + id "x" (1 byte) = 1024.
-        let at_limit: Vec<(String, Vec<u8>)> = vec![("x".to_string(), vec![0u8; 1023])];
-        assert!(!scan_bytes_exceeded(&at_limit, 1024));
-    }
-}
+#[path = "hash_handlers_tests.rs"]
+mod tests;

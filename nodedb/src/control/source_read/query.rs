@@ -80,6 +80,7 @@ async fn run_source_plan(
         txn_id: ctx.txn_id,
         linearizable: true,
         requester: Some(&requester),
+        allow_local_spill: true,
     };
     match resolve_and_materialize(ctx.state, ctx.identity, plan, scope).await? {
         Resolved::Gathered(response, _shard_watermarks, _captures) => Ok(response),
@@ -87,6 +88,10 @@ async fn run_source_plan(
             crate::control::server::exchange::gather::stream_to_response(stream).await
         }
         Resolved::Plan(plan) => {
+            let _spill_guard = crate::control::server::exchange::PlanSpillGuard::from_plan(
+                std::sync::Arc::clone(&ctx.state.spill_quota),
+                &plan,
+            );
             let routing = routing_collection(&plan);
             let vshard_id =
                 nodedb_types::CollectionKey::from_qualified_str(ctx.database_id, routing)?.vshard();

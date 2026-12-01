@@ -43,6 +43,7 @@ pub(super) fn query_collection(op: &QueryOp) -> Option<&str> {
             ..
         } => extract_collection(outer_plan).or(Some(inner_collection.as_str())),
         QueryOp::Exchange(op) => extract_collection(&op.child),
+        QueryOp::UnbudgetedScan(inner) => extract_collection(inner),
         QueryOp::PostProcess { input, .. } => extract_collection(input),
         // The first branch that names a collection, the same way a join
         // reports its left side. Callers that need every branch walk the
@@ -199,6 +200,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         })
     }
 

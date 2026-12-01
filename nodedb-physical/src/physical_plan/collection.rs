@@ -132,7 +132,8 @@ impl PhysicalPlan {
             PhysicalPlan::Vector(VectorOp::ResolveDirectWrite(inner)) => {
                 inner.direct_write_collection()
             }
-            // Exchange: recurse into the child plan to extract the collection.
+            // UnbudgetedScan / Exchange: recurse into the child plan to extract the collection.
+            PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => inner.collection(),
             PhysicalPlan::Query(QueryOp::Exchange(op)) => op.child.collection(),
             // PostProcess: recurse into the materialized input plan.
             PhysicalPlan::Query(QueryOp::PostProcess { input, .. }) => input.collection(),

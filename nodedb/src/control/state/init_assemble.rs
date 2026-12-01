@@ -122,6 +122,7 @@ impl SharedState {
         // yields its outcome floor first.
         dispatcher.adopt_capacity_metrics(Arc::clone(&system_metrics.dispatch_capacity));
         let outcome_floor = dispatcher.outcome_floor();
+        crate::data::executor::handlers::spill::cleanup::sweep_coordinator_join_spills(&data_dir)?;
         let spill_quota = Arc::new(
             crate::data::executor::handlers::spill::SpillQuotaTracker::new(
                 tuning.query.max_tenant_spill_bytes,

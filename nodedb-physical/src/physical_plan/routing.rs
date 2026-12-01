@@ -56,6 +56,11 @@ pub fn plan_contains_cluster_partitioned_leaf(plan: &PhysicalPlan) -> bool {
                     .unwrap_or(false)
         }
 
+        // Recurse through UnbudgetedScan wrapper.
+        PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => {
+            plan_contains_cluster_partitioned_leaf(inner)
+        }
+
         // Recurse through Exchange wrapper (child is the real plan).
         PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp { child, .. })) => {
             plan_contains_cluster_partitioned_leaf(child)
@@ -181,6 +186,7 @@ impl PhysicalPlan {
             // Coordinator-local: the resolver materializes every branch and
             // merges on the coordinator, so the node itself is never fanned out.
             PhysicalPlan::Query(QueryOp::SetOp { .. }) => false,
+            PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => inner.is_sharded_source(),
             _ => self.is_sharded_source_leaf(),
         }
     }

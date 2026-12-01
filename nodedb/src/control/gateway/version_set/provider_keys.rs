@@ -64,6 +64,7 @@ fn collect(plan: &PhysicalPlan, out: &mut Vec<String>) {
             provider: Some(name),
             ..
         } => out.push(name.clone()),
+        QueryOp::UnbudgetedScan(inner) => collect(inner, out),
         QueryOp::Exchange(ExchangeOp { child, .. }) => collect(child, out),
         QueryOp::Aggregate {
             input: Some(input), ..
@@ -125,6 +126,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         })
     }
 
@@ -149,6 +151,7 @@ mod tests {
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             }))
             .is_empty()
         );

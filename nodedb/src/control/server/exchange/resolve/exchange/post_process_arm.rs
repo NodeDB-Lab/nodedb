@@ -161,6 +161,30 @@ pub(crate) fn provider_scan_of_rows(rows: Vec<u8>, sources: Vec<GatheredSource>)
         distinct: false,
         // Filled rows: the cut they were read at is already applied.
         system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: None,
+    })
+}
+
+/// A `ProviderScan` referencing a coordinator-spilled `[u32 LE len][row-bytes]`
+/// frame file on local disk. Never sent over the wire.
+pub(crate) fn provider_scan_of_spill(
+    spill_path: std::path::PathBuf,
+    sources: Vec<GatheredSource>,
+) -> PhysicalPlan {
+    PhysicalPlan::Query(QueryOp::ProviderScan {
+        provider: None,
+        rows: Vec::new(),
+        sources,
+        filters: Vec::new(),
+        projection: Vec::new(),
+        computed_columns: Vec::new(),
+        window_functions: Vec::new(),
+        sort_keys: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: Some(spill_path.to_string_lossy().into_owned()),
     })
 }
 
@@ -264,6 +288,10 @@ pub(in crate::control::server::exchange::resolve) async fn materialize_child_row
     let coordinator_local = child.collection().is_none()
         && !child.is_sharded_source()
         && !plan_contains_cluster_partitioned_leaf(&child);
+    let _spill_guard = crate::control::server::exchange::PlanSpillGuard::from_plan(
+        std::sync::Arc::clone(&state.spill_quota),
+        &child,
+    );
     let outcome: GatherOutcome = if coordinator_local {
         gather_single_owning_core(
             state,
@@ -379,6 +407,7 @@ pub(super) async fn resolve_post_process(
             distinct,
             // Filled rows: the child was read at its own cuts.
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         },
     ))))
 }

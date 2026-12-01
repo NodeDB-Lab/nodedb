@@ -75,7 +75,18 @@ impl CoreLoop {
     /// the install applied.
     pub(in crate::data::executor) fn end_parked_execution(&mut self, task: &ExecutionTask) {
         self.apply_scope = Default::default();
+        self.unbudgeted_scan = false;
         self.recharge_written_tenant(task);
+    }
+
+    /// Active per-query scan byte budget (`0` when running inside `QueryOp::UnbudgetedScan`).
+    #[inline]
+    pub(in crate::data::executor) fn effective_scan_budget_bytes(&self) -> usize {
+        if self.unbudgeted_scan {
+            0
+        } else {
+            self.query_tuning.max_scan_result_bytes
+        }
     }
 
     /// Recharge the index charges of `task`'s tenant, unless the task is

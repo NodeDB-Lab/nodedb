@@ -89,9 +89,10 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
             | QueryOp::ProviderScan { .. },
         ) => Permission::Read,
 
-        // An Exchange node's required permission is its child's permission;
-        // it only redistributes rows produced by the wrapped plan.
+        // An Exchange / UnbudgetedScan node's required permission is its child's permission;
+        // it only redistributes or unbounds rows produced by the wrapped plan.
         PhysicalPlan::Query(QueryOp::Exchange(op)) => required_permission(&op.child),
+        PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => required_permission(inner),
 
         // PostProcess only reshapes child rows; permission is the child's — recurse, don't assume Read.
         PhysicalPlan::Query(QueryOp::PostProcess { input, .. }) => required_permission(input),

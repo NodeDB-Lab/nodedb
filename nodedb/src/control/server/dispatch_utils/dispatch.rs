@@ -417,6 +417,9 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
         database_id,
         vshard_id,
     };
+    let mut spill_guard = crate::control::server::exchange::PlanSpillGuard::new(
+        std::sync::Arc::clone(&shared.spill_quota),
+    );
     // A write that carries its own records is never a query. Only a query
     // plan holds Exchange nodes, and resolving one fans it out to the cores,
     // so a record-carrying query will reach the cores before any close.
@@ -452,6 +455,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
                 txn_id: None,
                 linearizable: read_route == ReadRoute::Owned,
                 requester: requester.as_ref(),
+                allow_local_spill: true,
             },
         )
         .await?;
@@ -459,6 +463,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
             crate::control::server::exchange::Resolved::Plan(p)
                 if read_route == ReadRoute::Owned =>
             {
+                spill_guard.collect_from_plan(&p);
                 let scope = super::owner_read::OwnedReadScope {
                     tenant_id,
                     database_id,
@@ -472,7 +477,10 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
                     super::owner_read::OwnedRead::Served(response) => return Ok(response),
                 }
             }
-            crate::control::server::exchange::Resolved::Plan(p) => *p,
+            crate::control::server::exchange::Resolved::Plan(p) => {
+                spill_guard.collect_from_plan(&p);
+                *p
+            }
             crate::control::server::exchange::Resolved::Gathered(
                 resp,
                 _shard_watermarks,

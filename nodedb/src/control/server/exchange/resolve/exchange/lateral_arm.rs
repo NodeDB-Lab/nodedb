@@ -148,6 +148,7 @@ mod tests {
             txn_id: None,
             linearizable: false,
             requester: None,
+            allow_local_spill: false,
         }
     }
 

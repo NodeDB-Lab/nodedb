@@ -31,28 +31,107 @@ pub enum WireError {
 /// name plus an optional `input` sub-plan (a wire-shippable `ProviderScan`) and
 /// is dispatched to a remote producer's Data Plane — so it is intentionally NOT
 /// rejected here.
-pub fn encode(plan: &PhysicalPlan) -> Result<Vec<u8>, WireError> {
+/// Return an error when `plan` (or any nested sub-plan) carries node-local
+/// variants or local spill paths that must never be shipped over the wire.
+fn check_wire_shippable(plan: &PhysicalPlan, sequencer: bool) -> Result<(), WireError> {
     if matches!(plan, PhysicalPlan::ClusterArray(_)) {
-        return Err(WireError::InvalidPlan(
-            "ClusterArray plans must not be sent over the wire",
-        ));
+        return Err(WireError::InvalidPlan(if sequencer {
+            "ClusterArray plans must not be shipped via the sequencer"
+        } else {
+            "ClusterArray plans must not be sent over the wire"
+        }));
     }
-    if matches!(
-        plan,
-        PhysicalPlan::Query(QueryOp::ShuffleJoinConsume { .. })
-    ) {
-        return Err(WireError::InvalidPlan(
-            "ShuffleJoinConsume plans carry node-local paths and must not be sent over the wire",
-        ));
+    let PhysicalPlan::Query(op) = plan else {
+        return Ok(());
+    };
+    match op {
+        QueryOp::ShuffleJoinConsume { .. } => Err(WireError::InvalidPlan(if sequencer {
+            "ShuffleJoinConsume plans carry node-local paths and must not be shipped via the sequencer"
+        } else {
+            "ShuffleJoinConsume plans carry node-local paths and must not be sent over the wire"
+        })),
+        QueryOp::ShuffleAggregateConsume { .. } => Err(WireError::InvalidPlan(if sequencer {
+            "ShuffleAggregateConsume plans carry node-local paths and must not be shipped via the sequencer"
+        } else {
+            "ShuffleAggregateConsume plans carry node-local paths and must not be sent over the wire"
+        })),
+        QueryOp::ProviderScan {
+            spill_path: Some(_),
+            ..
+        } => Err(WireError::InvalidPlan(
+            "ProviderScan plans with node-local spill_path must not be sent over the wire",
+        )),
+        QueryOp::UnbudgetedScan(inner) => check_wire_shippable(inner, sequencer),
+        QueryOp::Exchange(exchange) => check_wire_shippable(&exchange.child, sequencer),
+        QueryOp::PostProcess { input, .. } => check_wire_shippable(input, sequencer),
+        QueryOp::SetOp { inputs, .. } => {
+            for input in inputs {
+                check_wire_shippable(input, sequencer)?;
+            }
+            Ok(())
+        }
+        QueryOp::Aggregate { input, .. } | QueryOp::PartialAggregateState { input, .. } => {
+            if let Some(child) = input {
+                check_wire_shippable(child, sequencer)?;
+            }
+            Ok(())
+        }
+        QueryOp::HashJoin {
+            left_input,
+            right_input,
+            left_bitmap,
+            right_bitmap,
+            ..
+        } => {
+            for child in [left_input, right_input, left_bitmap, right_bitmap]
+                .into_iter()
+                .flatten()
+            {
+                check_wire_shippable(child, sequencer)?;
+            }
+            Ok(())
+        }
+        QueryOp::NestedLoopJoin {
+            left_input,
+            right_input,
+            ..
+        }
+        | QueryOp::SortMergeJoin {
+            left_input,
+            right_input,
+            ..
+        } => {
+            for child in [left_input, right_input].into_iter().flatten() {
+                check_wire_shippable(child, sequencer)?;
+            }
+            Ok(())
+        }
+        QueryOp::LateralTopK {
+            outer_plan,
+            on_subqueries,
+            ..
+        }
+        | QueryOp::LateralLoop {
+            outer_plan,
+            on_subqueries,
+            ..
+        } => {
+            check_wire_shippable(outer_plan, sequencer)?;
+            for on in on_subqueries {
+                check_wire_shippable(&on.plan, sequencer)?;
+            }
+            Ok(())
+        }
+        QueryOp::ProviderScan { .. }
+        | QueryOp::PartialAggregate { .. }
+        | QueryOp::FacetCounts { .. }
+        | QueryOp::RecursiveScan { .. }
+        | QueryOp::RecursiveValue { .. } => Ok(()),
     }
-    if matches!(
-        plan,
-        PhysicalPlan::Query(QueryOp::ShuffleAggregateConsume { .. })
-    ) {
-        return Err(WireError::InvalidPlan(
-            "ShuffleAggregateConsume plans carry node-local paths and must not be sent over the wire",
-        ));
-    }
+}
+
+pub fn encode(plan: &PhysicalPlan) -> Result<Vec<u8>, WireError> {
+    check_wire_shippable(plan, false)?;
     zerompk::to_msgpack_vec(plan).map_err(|e| WireError::Codec(format!("encode: {e}")))
 }
 
@@ -67,27 +146,7 @@ pub fn decode(bytes: &[u8]) -> Result<PhysicalPlan, WireError> {
 /// cross-shard transaction that will be shipped through the sequencer.
 pub fn encode_batch(plans: &Vec<PhysicalPlan>) -> Result<Vec<u8>, WireError> {
     for plan in plans {
-        if matches!(plan, PhysicalPlan::ClusterArray(_)) {
-            return Err(WireError::InvalidPlan(
-                "ClusterArray plans must not be shipped via the sequencer",
-            ));
-        }
-        if matches!(
-            plan,
-            PhysicalPlan::Query(QueryOp::ShuffleJoinConsume { .. })
-        ) {
-            return Err(WireError::InvalidPlan(
-                "ShuffleJoinConsume plans carry node-local paths and must not be shipped via the sequencer",
-            ));
-        }
-        if matches!(
-            plan,
-            PhysicalPlan::Query(QueryOp::ShuffleAggregateConsume { .. })
-        ) {
-            return Err(WireError::InvalidPlan(
-                "ShuffleAggregateConsume plans carry node-local paths and must not be shipped via the sequencer",
-            ));
-        }
+        check_wire_shippable(plan, true)?;
     }
     zerompk::to_msgpack_vec(plans).map_err(|e| WireError::Codec(format!("batch encode: {e}")))
 }
@@ -137,5 +196,52 @@ mod tests {
         let encoded = encode(&plan).expect("hash join encodes");
         let decoded = decode(&encoded).expect("hash join decodes");
         assert_eq!(decoded, plan);
+    }
+
+    #[test]
+    fn provider_scan_with_spill_path_is_rejected_on_wire() {
+        let spilled = PhysicalPlan::Query(QueryOp::ProviderScan {
+            provider: None,
+            rows: Vec::new(),
+            sources: Vec::new(),
+            filters: Vec::new(),
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: Some("/tmp/coord-1.frames".into()),
+        });
+        assert!(matches!(encode(&spilled), Err(WireError::InvalidPlan(_))));
+
+        let wrapped = PhysicalPlan::Query(QueryOp::HashJoin {
+            left_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "left"),
+            right_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "right"),
+            left_alias: None,
+            right_alias: None,
+            on: vec![("id".into(), "id".into())],
+            join_type: "inner".into(),
+            limit: 10,
+            projection: Vec::new(),
+            computed_projection: Vec::new(),
+            join_filters: Vec::new(),
+            post_filters: Vec::new(),
+            left_input: None,
+            right_input: Some(Box::new(spilled)),
+            left_rls_filters: Vec::new(),
+            right_rls_filters: Vec::new(),
+            left_scan_filters: Vec::new(),
+            right_scan_filters: Vec::new(),
+            left_bitmap: None,
+            right_bitmap: None,
+        });
+        assert!(matches!(encode(&wrapped), Err(WireError::InvalidPlan(_))));
+        assert!(matches!(
+            encode_batch(&vec![wrapped]),
+            Err(WireError::InvalidPlan(_))
+        ));
     }
 }

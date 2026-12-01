@@ -117,6 +117,12 @@ pub enum QueryOp {
         /// and filled rows ignore it.
         #[serde(default)]
         system_time: nodedb_types::SystemTimeScope,
+        /// Node-local path to a `[u32 LE len][row-bytes]` framed spill file on
+        /// disk. Set only when the coordinator spills a large local-execution
+        /// `HashJoin` input so the Data Plane can stream it instead of holding
+        /// all rows in `rows`. Never sent over the wire.
+        #[serde(default)]
+        spill_path: Option<String>,
     },
 
     /// Relational post-processing over a materialized child plan.
@@ -634,4 +640,9 @@ pub enum QueryOp {
         #[serde(default)]
         inner_system_time: nodedb_types::SystemTimeScope,
     },
+
+    /// Wrapper disabling Data-Plane `max_scan_result_bytes` row budgeting for
+    /// scans whose streamed output is spilled on the coordinator (spill-capable
+    /// `HashJoin` inputs). Coordinator-internal; never emitted by the SQL planner.
+    UnbudgetedScan(Box<crate::physical_plan::PhysicalPlan>),
 }

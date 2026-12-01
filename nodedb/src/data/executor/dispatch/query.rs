@@ -82,6 +82,14 @@ impl CoreLoop {
                 },
             ),
 
+            QueryOp::UnbudgetedScan(inner) => {
+                let prev = self.unbudgeted_scan;
+                self.unbudgeted_scan = true;
+                let resp = self.execute_plan(task, inner);
+                self.unbudgeted_scan = prev;
+                resp
+            }
+
             QueryOp::PostProcess { .. } => self.response_error(
                 task,
                 crate::bridge::envelope::ErrorCode::Internal {
@@ -110,11 +118,13 @@ impl CoreLoop {
                 limit,
                 offset,
                 distinct,
+                spill_path,
                 ..
             } => self.execute_provider_scan(
                 task,
                 crate::data::executor::handlers::provider_scan::ProviderScanParams {
                     rows_bytes: rows,
+                    spill_path: spill_path.as_deref(),
                     filters_bytes: filters,
                     projection,
                     computed_columns_bytes: computed_columns,

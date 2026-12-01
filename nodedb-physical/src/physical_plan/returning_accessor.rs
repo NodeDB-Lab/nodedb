@@ -238,7 +238,8 @@ macro_rules! match_returning_slot {
                 | QueryOp::RecursiveValue { .. }
                 | QueryOp::LateralTopK { .. }
                 | QueryOp::LateralLoop { .. }
-                | QueryOp::Exchange(_),
+                | QueryOp::Exchange(_)
+                | QueryOp::UnbudgetedScan(_),
             )
             | PhysicalPlan::Meta(
                 MetaOp::WalAppend { .. }

@@ -152,7 +152,10 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
         // its own. Its Control-Plane computed columns evaluate after column
         // redaction, as a plain SELECT's do, so they read no stored value. A
         // gather moves rows. A value CTE reads no collection.
-        QueryOp::SetOp { .. } | QueryOp::Exchange(_) | QueryOp::RecursiveValue { .. } => {}
+        QueryOp::SetOp { .. }
+        | QueryOp::Exchange(_)
+        | QueryOp::UnbudgetedScan(_)
+        | QueryOp::RecursiveValue { .. } => {}
     }
     Ok(())
 }

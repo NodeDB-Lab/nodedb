@@ -8,8 +8,9 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use nodedb_types::TenantId;
 
@@ -23,6 +24,7 @@ pub struct SpillQuotaTracker {
     default_limit: AtomicU64,
     tenant_limits: RwLock<HashMap<TenantId, u64>>,
     tenant_usage: RwLock<HashMap<TenantId, Arc<AtomicU64>>>,
+    file_leases: Mutex<HashMap<PathBuf, SpillLease>>,
     metrics: Option<Arc<SystemMetrics>>,
 }
 
@@ -33,8 +35,25 @@ impl SpillQuotaTracker {
             default_limit: AtomicU64::new(default_limit),
             tenant_limits: RwLock::new(HashMap::new()),
             tenant_usage: RwLock::new(HashMap::new()),
+            file_leases: Mutex::new(HashMap::new()),
             metrics,
         }
+    }
+
+    /// Park a coordinator-created spill file's [`SpillLease`] until cleanup releases `path`.
+    pub fn register_file_lease(&self, path: PathBuf, lease: SpillLease) {
+        self.file_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path, lease);
+    }
+
+    /// Release the [`SpillLease`] held for `path`, decrementing active tenant spill bytes.
+    pub fn release_file_lease(&self, path: &Path) {
+        self.file_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(path);
     }
 
     /// Update the node-wide fallback limit (`QueryTuning::max_tenant_spill_bytes`).

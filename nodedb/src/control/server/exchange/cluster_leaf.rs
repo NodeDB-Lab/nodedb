@@ -172,6 +172,7 @@ fn inline_cluster_arrays<'a>(
                 }
             }
             PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp { child, .. }))
+            | PhysicalPlan::Query(QueryOp::UnbudgetedScan(child))
             | PhysicalPlan::Query(QueryOp::PostProcess { input: child, .. }) => {
                 inline_cluster_arrays(state, child, scope).await?;
             }

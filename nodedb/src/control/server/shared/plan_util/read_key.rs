@@ -277,6 +277,7 @@ fn crdt_read_key(op: &CrdtOp) -> ReadKey {
 fn query_read_key(op: &QueryOp) -> ReadKey {
     match op {
         QueryOp::Exchange(_)
+        | QueryOp::UnbudgetedScan(_)
         | QueryOp::ProviderScan { .. }
         | QueryOp::PostProcess { .. }
         | QueryOp::SetOp { .. }

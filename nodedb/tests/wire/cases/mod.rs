@@ -191,6 +191,7 @@ mod insert_select_cross_engine;
 mod insert_select_policy;
 mod insert_select_relation;
 mod insert_select_sources;
+mod join_provider_spill;
 mod kv_bare_value_counters;
 mod kv_column_defaults;
 mod kv_counter_fresh_row;

@@ -318,6 +318,7 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
         // ---- Query: coordinator-side data movement / joins / aggregates — all reads.
         PhysicalPlan::Query(
             QueryOp::Exchange(_)
+            | QueryOp::UnbudgetedScan(_)
             | QueryOp::ProviderScan { .. }
             | QueryOp::Aggregate { .. }
             | QueryOp::PartialAggregate { .. }
@@ -1838,6 +1839,7 @@ mod tests {
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             }),
             PhysicalPlan::Query(QueryOp::Aggregate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

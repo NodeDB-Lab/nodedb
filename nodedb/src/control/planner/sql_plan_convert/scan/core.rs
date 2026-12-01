@@ -76,6 +76,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
                 offset: *offset,
                 distinct: *distinct,
                 system_time: temporal.system_time,
+                spill_path: None,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,

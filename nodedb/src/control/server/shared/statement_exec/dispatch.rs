@@ -155,6 +155,8 @@ pub(crate) async fn dispatch_statement_task(
         });
     }
 
+    let mut spill_guard =
+        crate::control::server::exchange::PlanSpillGuard::new(Arc::clone(&state.spill_quota));
     let requester = ReadRequester::for_statement(identity);
     let scope = ReadScope {
         database_id: task.database_id,
@@ -163,6 +165,7 @@ pub(crate) async fn dispatch_statement_task(
         txn_id: task.txn_id,
         linearizable,
         requester: Some(&requester),
+        allow_local_spill: true,
     };
     match resolve_and_materialize(state, identity, task.plan, scope).await? {
         Resolved::Gathered(response, _watermarks, distributed_reads) => {
@@ -172,6 +175,7 @@ pub(crate) async fn dispatch_statement_task(
             });
         }
         Resolved::Plan(resolved_plan) => {
+            spill_guard.collect_from_plan(&resolved_plan);
             task.plan = *resolved_plan;
         }
         // A materialized statement gathers the stream into one response.

@@ -215,6 +215,7 @@ fn walk(plan: &PhysicalPlan, ctx: &RefusalCtx<'_>) -> crate::Result<()> {
 fn walk_query(op: &QueryOp, ctx: &RefusalCtx<'_>) -> crate::Result<()> {
     match op {
         QueryOp::Exchange(exchange) => walk(&exchange.child, ctx),
+        QueryOp::UnbudgetedScan(inner) => walk(inner, ctx),
 
         QueryOp::PostProcess { input, .. } => walk(input, ctx),
 
@@ -694,6 +695,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         })
     }
 
@@ -755,6 +757,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         });
         let plan = aggregate_over(gathered, agg_spec("min", "ssn"));
         assert_refused(check(&plan, &store, "support"));

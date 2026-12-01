@@ -76,6 +76,7 @@ pub(super) async fn dispatch_remote_stream(
         // A streamed route is a single-collection scan. It holds no set
         // operation, so no requester evaluates a computed column here.
         requester: None,
+        allow_local_spill: false,
     };
     let plan = match Box::pin(crate::control::server::exchange::resolve_exchange_in_plan(
         shared, plan, scope,

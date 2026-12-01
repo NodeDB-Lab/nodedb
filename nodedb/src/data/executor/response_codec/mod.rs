@@ -62,7 +62,9 @@ pub(in crate::data::executor) use hits::{
     DocumentRow, HybridSearchHit, NeighborEntry, NeighborMultiEntry, SubgraphEdge, VectorSearchHit,
 };
 pub(crate) use raw::encode_raw_document_rows;
-pub use raw::{encode_binary_rows, flatten_rows_in_context, scan_rows_in_context};
+pub use raw::{
+    encode_binary_rows, flatten_rows_in_context, for_each_flat_row_in_context, scan_rows_in_context,
+};
 pub use rows::{
     RowContext, decode_body_plain_json, decode_row_body, decode_row_payload_to_json,
     decode_row_payload_value, is_native_row, render_native_body_json,

@@ -94,6 +94,9 @@ impl NodeDbPgHandler {
         }
 
         // Resolve derived Exchange plans before authorizing the dispatched task.
+        let mut spill_guard = crate::control::server::exchange::PlanSpillGuard::new(Arc::clone(
+            &self.state.spill_quota,
+        ));
         let requester = ReadRequester::for_statement(identity);
         let scope = ReadScope {
             database_id: task.database_id,
@@ -102,6 +105,7 @@ impl NodeDbPgHandler {
             txn_id: task.txn_id,
             linearizable,
             requester: Some(&requester),
+            allow_local_spill: true,
         };
         match resolve_and_materialize(&self.state, identity, task.plan, scope).await? {
             Resolved::Gathered(resp, _watermarks, caps) => {
@@ -110,6 +114,7 @@ impl NodeDbPgHandler {
             }
             Resolved::Plan(resolved_plan) => {
                 let resolved_plan = *resolved_plan;
+                spill_guard.collect_from_plan(&resolved_plan);
                 task.plan = resolved_plan;
             }
             Resolved::Stream(stream) => {

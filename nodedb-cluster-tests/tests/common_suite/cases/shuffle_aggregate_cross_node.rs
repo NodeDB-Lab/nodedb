@@ -117,6 +117,7 @@ fn producer_plan(rows: &[&Row]) -> Vec<u8> {
         offset: 0,
         distinct: false,
         system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: None,
     });
     let plan = PhysicalPlan::Query(QueryOp::PartialAggregateState {
         collection: QualifiedCollection::new(nodedb_types::id::DatabaseId::DEFAULT, ""),

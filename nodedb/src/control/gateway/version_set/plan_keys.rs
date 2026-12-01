@@ -387,7 +387,11 @@ pub fn touched_collections(plan: &PhysicalPlan) -> Vec<String> {
                     }
                 }
 
-                // Exchange: recurse into the child plan for collection extraction.
+                // UnbudgetedScan / Exchange: recurse into the child plan for collection extraction.
+                UnbudgetedScan(inner) => {
+                    let child_collections = touched_collections(inner);
+                    out.extend(child_collections);
+                }
                 Exchange(op) => {
                     let child_collections = touched_collections(&op.child);
                     out.extend(child_collections);

@@ -4,6 +4,7 @@
 
 mod budget_guard;
 mod grace_drive;
+mod grace_input;
 mod grace_null_aware;
 pub(super) mod grace_partitioner;
 mod grace_probe;

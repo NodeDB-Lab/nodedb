@@ -182,6 +182,7 @@ fn inline_hash_join_honors_qualified_left_keys() {
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             }))),
             right_input: Some(Box::new(PhysicalPlan::Query(QueryOp::ProviderScan {
                 provider: None,
@@ -200,6 +201,7 @@ fn inline_hash_join_honors_qualified_left_keys() {
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             }))),
             left_bitmap: None,
             right_bitmap: None,

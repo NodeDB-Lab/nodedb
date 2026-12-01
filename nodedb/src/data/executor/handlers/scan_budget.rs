@@ -60,10 +60,7 @@ impl RowBudget {
 
 /// True when `total_bytes` exceeds the per-query scan budget. A `budget_bytes`
 /// of 0 disables the check (treated as unlimited), matching the row-shape helpers.
-pub(in crate::data::executor::handlers) fn budget_exceeded(
-    total_bytes: usize,
-    budget_bytes: usize,
-) -> bool {
+pub(crate) fn budget_exceeded(total_bytes: usize, budget_bytes: usize) -> bool {
     budget_bytes != 0 && total_bytes > budget_bytes
 }
 

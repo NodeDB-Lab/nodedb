@@ -429,7 +429,7 @@ impl CoreLoop {
                     if unbounded
                         && crate::data::executor::handlers::scan_budget::budget_exceeded(
                             total_bytes,
-                            self.query_tuning.max_scan_result_bytes,
+                            self.effective_scan_budget_bytes(),
                         )
                     {
                         return self.response_error(task, ErrorCode::ResourcesExhausted);

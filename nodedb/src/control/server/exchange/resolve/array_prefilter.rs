@@ -39,6 +39,7 @@ pub(super) fn resolve_array_prefilters<'a>(
         match plan {
             PhysicalPlan::Vector(op) => resolve_search(state, txn_id, op).await?,
             PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp { child, .. }))
+            | PhysicalPlan::Query(QueryOp::UnbudgetedScan(child))
             | PhysicalPlan::Query(QueryOp::PostProcess { input: child, .. }) => {
                 resolve_array_prefilters(state, txn_id, child).await?
             }

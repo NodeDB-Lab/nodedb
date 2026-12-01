@@ -14,7 +14,7 @@ use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
 use crate::control::server::exchange::full_scan::{ScanSide, full_scan_plan_for_collection};
 use crate::control::server::exchange::read_scope::ReadScope;
 use crate::control::server::exchange::resolve::capture::DistributedReadCapture;
-use crate::control::server::exchange::resolve::join_input::resolve_join_input;
+use crate::control::server::exchange::resolve::join_input::{JoinInputSpill, resolve_join_input};
 use crate::control::state::SharedState;
 
 use super::aggregate_input_arm::{AggregateFields, resolve_aggregate_input};
@@ -139,6 +139,7 @@ pub(super) async fn txn_join_side(
     ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     side: ScanSide<'_>,
+    spill: JoinInputSpill,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
     if (ctx.txn_id.is_none() && side.system_time().is_current()) || side.collection().is_empty() {
         return Ok(None);
@@ -153,5 +154,5 @@ pub(super) async fn txn_join_side(
             mode: nodedb_physical::physical_plan::ExchangeMode::Broadcast,
         },
     ));
-    resolve_join_input(state, ctx, Some(Box::new(gathered)), captures).await
+    resolve_join_input(state, ctx, Some(Box::new(gathered)), captures, spill).await
 }

@@ -125,6 +125,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         })
     }
 
@@ -161,6 +162,7 @@ mod tests {
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             })
         };
         use nodedb_physical::physical_plan::GatheredSource;

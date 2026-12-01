@@ -24,6 +24,7 @@ use nodedb_types::object_msgpack::{ObjectFormat, ObjectView};
 /// Parameters for [`CoreLoop::execute_provider_scan`].
 pub(in crate::data::executor) struct ProviderScanParams<'a> {
     pub rows_bytes: &'a [u8],
+    pub spill_path: Option<&'a str>,
     pub filters_bytes: &'a [u8],
     pub projection: &'a [String],
     pub computed_columns_bytes: &'a [u8],
@@ -47,6 +48,7 @@ impl CoreLoop {
         let crs = self.crs_context();
         let ProviderScanParams {
             rows_bytes,
+            spill_path,
             filters_bytes,
             projection,
             computed_columns_bytes,
@@ -56,14 +58,23 @@ impl CoreLoop {
             offset,
             distinct,
         } = params;
-        // ── 1. Decode the flat msgpack row array. ────────────────────────────
+        // ── 1. Decode the flat msgpack row array (or spilled frame file). ────
         // ProviderScan rows are flat column maps *by contract*: catalog and
         // constant results are produced flat, and a gathered storage side is
         // flattened at the Exchange-resolution boundary (`exchange::resolve`)
         // before it is embedded here. The relational-operator layer therefore
         // sees exactly one row shape — this handler never sniffs or unwraps a
         // `{id, data}` storage wrapper.
-        let mut rows = match decode_flat_row_array(rows_bytes) {
+        let mut rows = match if let Some(path) = spill_path {
+            let p = std::path::Path::new(path);
+            let res = read_spilled_flat_rows(p, self.effective_scan_budget_bytes());
+            let cleanup =
+                crate::data::executor::handlers::spill::cleanup::remove_join_spill_file(p);
+            self.spill_quota.release_file_lease(p);
+            res.and_then(|rows| cleanup.map(|()| rows).map_err(crate::Error::from))
+        } else {
+            decode_flat_row_array(rows_bytes)
+        } {
             Ok(rows) => rows,
             Err(error) => return self.response_error(task, error),
         };
@@ -234,6 +245,26 @@ fn decode_flat_row_array(bytes: &[u8]) -> crate::Result<Vec<Vec<u8>>> {
     }
     if pos != bytes.len() {
         return Err(provider_decode_error("trailing row array bytes"));
+    }
+    Ok(rows)
+}
+
+/// Read framed `[u32 LE len][row-bytes]` rows from a coordinator spill file,
+/// bounding cumulative resident bytes to `budget_bytes` (`0` = unlimited).
+fn read_spilled_flat_rows(
+    path: &std::path::Path,
+    budget_bytes: usize,
+) -> crate::Result<Vec<Vec<u8>>> {
+    let mut reader = crate::data::executor::handlers::join::FrameStreamReader::open(path)?;
+    let mut rows = Vec::new();
+    let mut budget = crate::data::executor::handlers::scan_budget::RowBudget::new(budget_bytes);
+    while let Some(row) = reader.next_row()? {
+        budget.charge(row.len()).map_err(crate::Error::DataPlane)?;
+        ObjectView::new(&row)
+            .map_err(provider_decode_error)?
+            .decode()
+            .map_err(provider_decode_error)?;
+        rows.push(row);
     }
     Ok(rows)
 }

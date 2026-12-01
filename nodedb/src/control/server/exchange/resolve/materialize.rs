@@ -55,6 +55,7 @@ pub(super) async fn materialize_providers(
             offset,
             distinct,
             system_time,
+            spill_path,
         }) => {
             let rows = match super::cagg_rows::continuous_aggregate_rows(
                 state,
@@ -82,7 +83,16 @@ pub(super) async fn materialize_providers(
                 offset,
                 distinct,
                 system_time,
+                spill_path,
             }))
+        }
+
+        PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => {
+            let inner =
+                Box::pin(materialize_providers(state, identity, database_id, *inner)).await?;
+            Ok(PhysicalPlan::Query(QueryOp::UnbudgetedScan(Box::new(
+                inner,
+            ))))
         }
 
         PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp { child, mode })) => {

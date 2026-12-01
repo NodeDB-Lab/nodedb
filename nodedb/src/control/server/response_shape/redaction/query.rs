@@ -316,6 +316,10 @@ fn collect_sources(
                 collect_sources(&exchange.child, db, qualifier, set_ops, out);
                 return;
             }
+            QueryOp::UnbudgetedScan(inner) => {
+                collect_sources(inner, db, qualifier, set_ops, out);
+                return;
+            }
             QueryOp::PostProcess { input, .. } => {
                 collect_sources(input, db, qualifier, set_ops, out);
                 return;
@@ -538,6 +542,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         })
     }
 
@@ -582,6 +587,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         });
         assert_eq!(
             plan_source_collections(&gathered, DatabaseId::DEFAULT),

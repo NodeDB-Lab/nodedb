@@ -74,7 +74,7 @@ impl CoreLoop {
             task.request.database_id.as_u64(),
             tid,
             collection,
-            self.query_tuning.max_scan_result_bytes,
+            self.effective_scan_budget_bytes(),
             cut.at,
             &deadline,
         ) {

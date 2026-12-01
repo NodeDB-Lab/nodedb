@@ -74,6 +74,7 @@ pub(super) fn convert_constant_result(
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         }),
         post_set_op: PostSetOp::None,
         txn_id: None,
@@ -360,7 +361,8 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
             | QueryOp::ShuffleAggregateConsume { .. }
             | QueryOp::FacetCounts { .. }
             | QueryOp::RecursiveScan { .. }
-            | QueryOp::RecursiveValue { .. },
+            | QueryOp::RecursiveValue { .. }
+            | QueryOp::UnbudgetedScan(_),
         )
         | PhysicalPlan::Document(_)
         | PhysicalPlan::Vector(_)

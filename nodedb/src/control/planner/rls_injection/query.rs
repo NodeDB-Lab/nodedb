@@ -14,7 +14,9 @@ pub(super) fn inject_query(ctx: &RlsCtx<'_>, op: &mut QueryOp) -> crate::Result<
         // Recurse: the coordinator wraps any sharded real-collection scan in an
         // Exchange before this pass runs, so the inner scan gets its filter
         // through the child.
-        QueryOp::Exchange(ExchangeOp { child, .. }) => walk(ctx, child),
+        QueryOp::Exchange(ExchangeOp { child, .. }) | QueryOp::UnbudgetedScan(child) => {
+            walk(ctx, child)
+        }
 
         // Recurse: the post-processor wraps a subquery body — typically a
         // sharded scan under `Exchange{Gather}` — whose rows are the ones the

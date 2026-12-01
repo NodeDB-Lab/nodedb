@@ -40,6 +40,7 @@ pub(super) fn plan_contains_exchange(plan: &PhysicalPlan) -> bool {
         // Query operations may embed child plans that themselves carry Exchange.
         PhysicalPlan::Query(query_op) => match query_op {
             QueryOp::Exchange(op) => plan_contains_exchange(&op.child),
+            QueryOp::UnbudgetedScan(inner) => plan_contains_exchange(inner),
             QueryOp::HashJoin {
                 left_input,
                 right_input,

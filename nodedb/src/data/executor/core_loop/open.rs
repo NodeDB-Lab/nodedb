@@ -212,6 +212,7 @@ impl CoreLoop {
             fail_stop: super::fail_stop::CoreFailStop::default(),
             write_set_journal: super::write_set_journal::WriteSetJournalState::default(),
             install_fence: None,
+            unbudgeted_scan: false,
         })
     }
 }

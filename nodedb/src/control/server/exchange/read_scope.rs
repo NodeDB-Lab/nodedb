@@ -23,4 +23,8 @@ pub struct ReadScope<'r> {
     /// Control-Plane computed columns against it. `None` for a read that
     /// runs for no requester, such as an internal read.
     pub requester: Option<&'r ReadRequester>,
+    /// True when the resolved plan runs on this node so large `HashJoin`
+    /// inputs can spill to `join-spill/coord-*.frames`. False when resolving a
+    /// plan before shipping it to a remote node.
+    pub allow_local_spill: bool,
 }

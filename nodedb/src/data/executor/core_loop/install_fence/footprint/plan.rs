@@ -70,8 +70,10 @@ fn query_footprint(op: &QueryOp, scope: &Scope<'_>) -> Footprint {
         QueryOp::PartialAggregate { collection, .. } | QueryOp::FacetCounts { collection, .. } => {
             read_of(collection, scope)
         }
-        // Post-processing runs over its input alone.
-        QueryOp::PostProcess { input, .. } => plan_footprint(input, scope),
+        // Post-processing / UnbudgetedScan run over their input alone.
+        QueryOp::PostProcess { input, .. } | QueryOp::UnbudgetedScan(input) => {
+            plan_footprint(input, scope)
+        }
         QueryOp::Exchange(_)
         | QueryOp::ProviderScan { .. }
         | QueryOp::SetOp { .. }

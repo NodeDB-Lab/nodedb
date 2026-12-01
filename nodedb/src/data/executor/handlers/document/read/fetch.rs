@@ -71,7 +71,7 @@ impl CoreLoop {
         } else {
             params.limit.saturating_add(params.offset)
         };
-        let budget_bytes = self.query_tuning.max_scan_result_bytes;
+        let budget_bytes = self.effective_scan_budget_bytes();
 
         // Safe point: the storage scans below consult this once per scanned
         // row. A statement that goes over while the scan runs stops where it

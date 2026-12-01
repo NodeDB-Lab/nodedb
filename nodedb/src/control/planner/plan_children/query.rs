@@ -8,6 +8,7 @@ use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
 pub(super) fn children(op: &QueryOp) -> Vec<&PhysicalPlan> {
     match op {
         QueryOp::Exchange(exchange) => vec![&*exchange.child],
+        QueryOp::UnbudgetedScan(inner) => vec![&**inner],
         QueryOp::PostProcess { input, .. } => vec![&**input],
         QueryOp::SetOp { inputs, .. } => inputs.iter().collect(),
         QueryOp::Aggregate { input, .. } | QueryOp::PartialAggregateState { input, .. } => {
@@ -64,6 +65,7 @@ pub(super) fn children(op: &QueryOp) -> Vec<&PhysicalPlan> {
 pub(super) fn children_mut(op: &mut QueryOp) -> Vec<&mut PhysicalPlan> {
     match op {
         QueryOp::Exchange(exchange) => vec![&mut *exchange.child],
+        QueryOp::UnbudgetedScan(inner) => vec![&mut **inner],
         QueryOp::PostProcess { input, .. } => vec![&mut **input],
         QueryOp::SetOp { inputs, .. } => inputs.iter_mut().collect(),
         QueryOp::Aggregate { input, .. } | QueryOp::PartialAggregateState { input, .. } => {

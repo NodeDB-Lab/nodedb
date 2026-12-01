@@ -3,11 +3,14 @@
 //! Root-level `Gather` and `Broadcast` exchange resolution: fan a child plan
 //! to every vShard and merge, with a streaming fast path for `Gather`.
 
+use std::sync::Arc;
+
 use nodedb_physical::physical_plan::PhysicalPlan;
 
 use crate::control::server::exchange::full_scan::{ScanSide, read_set_scan_plan};
 use crate::control::server::exchange::gather::{gather_all_vshards, outcome_to_response};
 use crate::control::server::exchange::gather_outcome::GatherOutcome;
+use crate::control::server::exchange::gather_spill::PlanSpillGuard;
 use crate::control::server::exchange::resolve::capture::DistributedReadCapture;
 use crate::control::state::SharedState;
 
@@ -102,6 +105,7 @@ pub(super) async fn resolve_gather(
         None
     };
 
+    let _spill_guard = PlanSpillGuard::from_plan(Arc::clone(&state.spill_quota), &child);
     let outcome: GatherOutcome = gather_all_vshards(state, child, ctx).await?;
 
     // Record the probe/single-collection read at its OWN observed read
@@ -141,6 +145,7 @@ pub(super) async fn resolve_broadcast(
     child: PhysicalPlan,
     captures: &mut Vec<DistributedReadCapture>,
 ) -> crate::Result<Resolved> {
+    let _spill_guard = PlanSpillGuard::from_plan(Arc::clone(&state.spill_quota), &child);
     let outcome = gather_all_vshards(state, child, ctx).await?;
     Ok(Resolved::Gathered(
         outcome_to_response(

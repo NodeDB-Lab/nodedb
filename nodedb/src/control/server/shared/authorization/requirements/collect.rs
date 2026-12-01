@@ -325,6 +325,7 @@ fn requires_tenant_fallback(plan: &PhysicalPlan) -> bool {
         // carries its own requirements, and a nested plan that names no
         // relation falls back to the tenant-wide check itself.
         PhysicalPlan::Query(QueryOp::Exchange(_))
+        | PhysicalPlan::Query(QueryOp::UnbudgetedScan(_))
         | PhysicalPlan::Query(QueryOp::PostProcess { .. })
         | PhysicalPlan::Query(QueryOp::Aggregate { input: Some(_), .. })
         | PhysicalPlan::Query(QueryOp::PartialAggregateState { input: Some(_), .. })

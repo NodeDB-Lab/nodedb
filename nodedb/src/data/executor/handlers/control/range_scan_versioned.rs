@@ -172,7 +172,7 @@ impl CoreLoop {
         // wrong top-`limit`. A scan with no `field` keeps storage-key order,
         // so it stops at `limit` kept rows. The byte budget bounds the kept
         // rows as they are read and fails the scan past it.
-        let budget = self.query_tuning.max_scan_result_bytes;
+        let budget = self.effective_scan_budget_bytes();
         // Safe point: the read consults this once per scanned row. A
         // statement that goes over its deadline mid-scan stops here, and the
         // check below turns the short result into an error.

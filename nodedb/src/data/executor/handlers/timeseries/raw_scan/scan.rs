@@ -71,7 +71,7 @@ impl CoreLoop {
         // A no-LIMIT SQL `SELECT * FROM <timeseries>` arrives as
         // `limit == usize::MAX`. Aggregate and COUNT paths never reach this
         // handler.
-        let scan_budget_bytes = self.query_tuning.max_scan_result_bytes;
+        let scan_budget_bytes = self.effective_scan_budget_bytes();
         let unbounded = limit == usize::MAX;
 
         // An ordered query cannot stop at `limit` while gathering: the first

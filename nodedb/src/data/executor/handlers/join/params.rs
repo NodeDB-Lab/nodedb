@@ -8,6 +8,7 @@ use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::JoinProjection;
 
 /// Common join configuration shared across join variants.
+#[derive(Clone, Copy)]
 pub(crate) struct JoinParams<'a> {
     pub task: &'a ExecutionTask,
     pub on: &'a [(String, String)],
@@ -29,6 +30,7 @@ pub(crate) struct JoinParams<'a> {
 /// `left_bitmap` / `right_bitmap`, when `Some`, are executed first to build a
 /// surrogate prefilter that is injected into the local scan for the corresponding
 /// side, pushing the filter into the document engine before any msgpack decode.
+#[derive(Clone, Copy)]
 pub(crate) struct HashJoinParams<'a> {
     pub join: JoinParams<'a>,
     pub tid: u64,

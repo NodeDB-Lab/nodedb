@@ -105,7 +105,7 @@ impl CoreLoop {
         //
         // Such a scan charges each matched row's encoded projection to the
         // byte budget. A scan past it is `ResourcesExhausted`, never a prefix.
-        let scan_budget_bytes = self.query_tuning.max_scan_result_bytes;
+        let scan_budget_bytes = self.effective_scan_budget_bytes();
         let unbounded = limit == usize::MAX;
         let budget_cell = Cell::new(RowBudget::new(scan_budget_bytes));
         let budget = (unbounded && scan_budget_bytes != 0).then_some(&budget_cell);

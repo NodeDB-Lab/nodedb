@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-pub(in crate::data::executor) mod cleanup;
+pub(crate) mod cleanup;
 pub(super) mod core;
 pub mod error;
 pub(super) mod groupby;
