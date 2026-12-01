@@ -1320,7 +1320,7 @@ mod tests {
     fn extended_vector_writes_now_resolve_ok() {
         let (mut core, _dir) = make_core();
         let task = make_task();
-        let txn = TxnId::new(50);
+        let base_txn = 50u64;
 
         let plans = [
             PhysicalPlan::Vector(VectorOp::DirectUpsert {
@@ -1366,12 +1366,15 @@ mod tests {
         ];
 
         // A vector-primary direct write resolves from the row its statement
-        // staged.
-        let staged = core.execute_stage_write(&make_stage_task(txn), TID, &plans[0]);
+        // staged. Give each independent plan its own transaction id so `vp`'s
+        // staged overlay does not remain active and resolve alongside `mc`/`sc`.
+        let vp_txn = TxnId::new(base_txn);
+        let staged = core.execute_stage_write(&make_stage_task(vp_txn), TID, &plans[0]);
         assert_eq!(staged.status, Status::Ok, "stage: {staged:?}");
 
-        for plan in plans {
-            let resp = core.execute_resolve_txn(&task, TID, txn, std::slice::from_ref(&plan));
+        for (idx, plan) in plans.into_iter().enumerate() {
+            let plan_txn = TxnId::new(base_txn + idx as u64);
+            let resp = core.execute_resolve_txn(&task, TID, plan_txn, std::slice::from_ref(&plan));
             assert_eq!(
                 resp.status,
                 Status::Ok,
