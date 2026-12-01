@@ -17,7 +17,9 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::control::planner::calvin::node_delete_txn::txn_node_delete_tasks;
 use crate::control::planner::calvin::retry_budget::OllpRetryBudget;
 use crate::control::planner::calvin::txn_predict::predict_txn_bulk_write;
-use crate::control::server::shared::sql::staging_predicates::is_stageable_write;
+use crate::control::server::shared::sql::staging_predicates::{
+    is_stageable_write, needs_unkeyed_predicate_read,
+};
 use crate::control::state::SharedState;
 use crate::types::ReadShards;
 use nodedb_physical::physical_task::PhysicalTask;
@@ -71,11 +73,15 @@ where
         // joins the transaction's read set, so COMMIT refuses the block when
         // a row of the collection changed after the snapshot: a row that
         // joined or left the predicate moves the set the write matched.
-        // A block with no snapshot matched the current rows, and COMMIT
-        // checks the prediction against them.
-        let predicate_read = predicate_class
-            .filter(|_| sessions.tx_snapshot(session_id).is_some())
-            .map(|_| (task.plan.clone(), task.tenant_id));
+        // Unkeyed engines (columnar DML and conflict-checked inserts, KV
+        // predicate DML, spatial deletes) emit no per-key write identity for
+        // commit validation, so recording their predicate read is what
+        // catches concurrent writes. A block with no snapshot matched the
+        // current rows, and COMMIT checks the prediction against them.
+        let records_predicate =
+            predicate_class.is_some() || needs_unkeyed_predicate_read(&task.plan);
+        let predicate_read = (records_predicate && sessions.tx_snapshot(session_id).is_some())
+            .then(|| (task.plan.clone(), task.tenant_id));
         let route = if is_stageable_write(&task.plan) {
             let staged = stage_write(state, sessions, session_id, task, dispatch).await;
             match (staged, predicate_class) {

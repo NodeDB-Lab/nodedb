@@ -254,3 +254,56 @@ async fn concurrent_read_modify_write_increments_count_every_commit() {
     }
     assert_eq!(read_n(&server.client, "counter", "c").await, TASKS);
 }
+
+/// Two blind predicate UPDATEs without a prior SELECT on columnar, KV, and
+/// document engines: the second committer fails with `40001` instead of
+/// overwriting the first commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blind_concurrent_update_without_select_fails_40001() {
+    let server = TestServer::start().await;
+    let (b, handle) = second_session(&server, "blind_upd_b").await;
+    for (engine, shape) in ENGINES {
+        let coll = format!("blind_upd_{engine}");
+        create(&server, &coll, shape).await;
+        put(&server, &coll, "c", 10).await;
+
+        let a = &server.client;
+        exec(a, "BEGIN").await;
+        exec(&b, "BEGIN").await;
+        exec(a, &format!("UPDATE {coll} SET n = n + 1 WHERE id = 'c'")).await;
+        exec(&b, &format!("UPDATE {coll} SET n = n + 5 WHERE id = 'c'")).await;
+        exec(a, "COMMIT").await;
+        assert_commit_conflicts(&b, engine).await;
+
+        assert_eq!(read_n(a, &coll, "c").await, 11, "{engine}");
+    }
+    drop(b);
+    handle.abort();
+}
+
+/// Blind concurrent DELETE vs UPDATE on columnar without prior SELECT fails
+/// the second committer with `40001`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blind_concurrent_columnar_delete_and_update_fails_40001() {
+    let server = TestServer::start().await;
+    let (b, handle) = second_session(&server, "blind_col_del_b").await;
+    create(
+        &server,
+        "blind_col_del",
+        "COLUMNS (id TEXT, n BIGINT) WITH (engine='columnar')",
+    )
+    .await;
+    put(&server, "blind_col_del", "r1", 10).await;
+
+    let a = &server.client;
+    exec(a, "BEGIN").await;
+    exec(&b, "BEGIN").await;
+    exec(a, "UPDATE blind_col_del SET n = 20 WHERE n = 10").await;
+    exec(&b, "DELETE FROM blind_col_del WHERE id = 'r1'").await;
+    exec(a, "COMMIT").await;
+    assert_commit_conflicts(&b, "columnar blind delete vs update").await;
+
+    assert_eq!(read_n(a, "blind_col_del", "r1").await, 20);
+    drop(b);
+    handle.abort();
+}
