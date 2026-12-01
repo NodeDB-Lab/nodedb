@@ -115,6 +115,9 @@ impl<K: TieredKey, V: TieredValue> TieredMap<K, V> {
         space: &mut SpillSpace,
         tag: &str,
     ) -> crate::Result<()> {
+        if !self.runs.iter().all(|run| run.max_seq() < bound) {
+            self.rollback_runs(bound, space, tag)?;
+        }
         let late: Vec<K> = self
             .hot
             .iter()
@@ -124,47 +127,79 @@ impl<K: TieredKey, V: TieredValue> TieredMap<K, V> {
         for key in &late {
             self.remove_hot(key);
         }
-        if self.runs.iter().all(|run| run.max_seq() < bound) {
-            return Ok(());
+        Ok(())
+    }
+
+    /// Rewrite or drop runs touching `seq >= bound`, preserving oldest-first
+    /// order across untouched and rewritten runs.
+    fn rollback_runs(
+        &mut self,
+        bound: u64,
+        space: &mut SpillSpace,
+        tag: &str,
+    ) -> crate::Result<()> {
+        enum RunAction {
+            Keep,
+            Drop,
+            Replace(SortedRun),
         }
-        let runs = std::mem::take(&mut self.runs);
-        let mut obsolete = Vec::new();
-        for (idx, run) in runs.iter().enumerate() {
-            if run.max_seq() < bound {
-                continue;
+
+        let mut actions = Vec::with_capacity(self.runs.len());
+        let cleanup = |actions: Vec<RunAction>, space: &mut SpillSpace| {
+            for action in actions {
+                if let RunAction::Replace(temp) = action {
+                    let bytes = temp.byte_len();
+                    let _ = temp.remove();
+                    space.release(bytes);
+                }
+            }
+        };
+
+        for run in &self.runs {
+            let action = if run.max_seq() < bound {
+                RunAction::Keep
             } else if run.min_seq() >= bound {
-                obsolete.push(idx);
+                RunAction::Drop
             } else {
-                let path = space.next_path(tag)?;
-                match filter_run(run, bound, path, space) {
-                    Ok(filtered) => {
-                        if let Some(filtered) = filtered {
-                            self.runs.push(filtered);
-                        }
-                        obsolete.push(idx);
-                    }
+                let path = match space.next_path(tag) {
+                    Ok(path) => path,
                     Err(err) => {
-                        for remaining in runs.into_iter().skip(idx) {
-                            self.runs.push(remaining);
-                        }
+                        cleanup(actions, space);
+                        return Err(err);
+                    }
+                };
+                match filter_run(run, bound, path, space) {
+                    Ok(Some(filtered)) => RunAction::Replace(filtered),
+                    Ok(None) => RunAction::Drop,
+                    Err(err) => {
+                        cleanup(actions, space);
                         return Err(err);
                     }
                 }
-            }
+            };
+            actions.push(action);
         }
-        let mut drop_set = std::collections::HashSet::with_capacity(obsolete.len());
-        drop_set.extend(obsolete);
-        for (idx, run) in runs.into_iter().enumerate() {
-            if drop_set.contains(&idx) {
-                let bytes = run.byte_len();
-                run.remove()?;
-                space.release(bytes);
-            } else if run.max_seq() < bound {
-                self.runs.push(run);
+
+        let runs = std::mem::take(&mut self.runs);
+        for (run, action) in runs.into_iter().zip(actions) {
+            match action {
+                RunAction::Keep => self.runs.push(run),
+                RunAction::Drop => retire_run(run, space)?,
+                RunAction::Replace(filtered) => {
+                    self.runs.push(filtered);
+                    retire_run(run, space)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+fn retire_run(run: SortedRun, space: &mut SpillSpace) -> crate::Result<()> {
+    let bytes = run.byte_len();
+    let res = run.remove();
+    space.release(bytes);
+    res
 }
 
 /// Rewrite `run` keeping only the versions written before `bound`.
