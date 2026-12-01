@@ -120,7 +120,7 @@ fn threshold_zero_spills_immediately_and_cleans_on_remove_and_drop() {
             PartEntry {
                 index: 0,
                 first_task: 0,
-                plans: part_bytes(&[p0.clone()], vshard),
+                plans: part_bytes(std::slice::from_ref(&p0), vshard),
                 chunk: None,
             },
         )
@@ -172,7 +172,7 @@ fn crossing_threshold_flushes_prior_in_memory_parts_and_reads_three_part_chunk()
     let txn = TxnId::new(12, 1);
     let p0 = truncate_of("orders");
     let p1 = truncate_of("orders");
-    let raw_p0 = part_bytes(&[p0.clone()], vshard);
+    let raw_p0 = part_bytes(std::slice::from_ref(&p0), vshard);
     let threshold = raw_p0.len() + 1;
     let mut store = PartSpillStore::new(Some(dir.path()), vshard, threshold);
     let mut received = BTreeMap::new();

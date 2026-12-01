@@ -267,7 +267,9 @@ mod tests {
         }
     }
 
-    fn snapshot(core: &CoreLoop, max_s: u32) -> Vec<(u32, Option<Vec<f32>>, Option<Vec<u8>>)> {
+    type VectorSnapshotRow = (u32, Option<Vec<f32>>, Option<Vec<u8>>);
+
+    fn snapshot(core: &CoreLoop, max_s: u32) -> Vec<VectorSnapshotRow> {
         let idx = CoreLoop::vector_index_key(0, TID, VP, FIELD);
         let coll = core.vector_collections.get(&idx);
         (101..=max_s)

@@ -667,7 +667,7 @@ fn strict_unique_returning_direct_and_reaper_cleanup() {
             rls_filters: &[],
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
-            valid_times: &vec![Default::default(); 2],
+            valid_times: &[Default::default(); 2],
         },
     );
     assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
