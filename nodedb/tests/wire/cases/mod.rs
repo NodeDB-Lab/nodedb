@@ -113,6 +113,7 @@ mod continuous_aggregate_restart;
 mod continuous_aggregate_serving;
 mod continuous_aggregate_snapshot;
 mod correlated_subquery;
+mod convert_non_document_refused;
 mod crdt_apply_named_database;
 mod crdt_delete_many;
 mod crdt_delta_state_transition;

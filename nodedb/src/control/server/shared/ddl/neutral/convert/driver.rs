@@ -37,6 +37,31 @@ use super::typeguard_columns::{carry_guard_clauses, typeguards_to_column_defs};
 /// How long the statement waits for the conversion to apply on this node.
 const CONVERT_TIMEOUT: Duration = Duration::from_secs(3600);
 
+/// Refuse non-document source engines whose rows live outside sparse document
+/// storage (`columnar`, `timeseries`, `spatial`, `kv`).
+fn check_convertible_source(
+    collection_type: &nodedb_types::CollectionType,
+    collection: &str,
+) -> Result<(), DdlError> {
+    let source_engine = match collection_type {
+        nodedb_types::CollectionType::Document(_) => return Ok(()),
+        nodedb_types::CollectionType::KeyValue(_) => "kv",
+        nodedb_types::CollectionType::Columnar(profile) => match profile {
+            nodedb_types::columnar::ColumnarProfile::Plain => "columnar",
+            nodedb_types::columnar::ColumnarProfile::Timeseries { .. } => "timeseries",
+            nodedb_types::columnar::ColumnarProfile::Spatial { .. } => "spatial",
+        },
+    };
+    Err(err(
+        "0A000",
+        format!(
+            "CONVERT COLLECTION '{collection}' is refused because '{source_engine}' \
+             collections do not support storage-mode conversion; only document collections \
+             can convert"
+        ),
+    ))
+}
+
 /// The storage mode a collection type's rows hold.
 fn storage_mode_of(collection_type: &nodedb_types::CollectionType) -> StorageMode {
     match collection_type {
@@ -125,6 +150,7 @@ pub async fn convert_collection(
             ),
         ));
     }
+    check_convertible_source(&coll.collection_type, &collection)?;
     let key = source_key(&coll.collection_type, coll.single_declared_key());
     let (columns, generated_sources): (Option<Vec<nodedb_types::columnar::ColumnDef>>, _) =
         match target_type.as_str() {
@@ -331,4 +357,44 @@ pub async fn convert_collection(
         command: "CONVERT COLLECTION".to_string(),
         rows_affected: None,
     }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodedb_types::CollectionType;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+
+    #[test]
+    fn non_document_sources_are_refused() {
+        for (ty, label) in [
+            (CollectionType::columnar(), "columnar"),
+            (CollectionType::timeseries("ts", "1h"), "timeseries"),
+            (CollectionType::spatial("geom"), "spatial"),
+            (
+                CollectionType::kv(StrictSchema {
+                    columns: vec![
+                        ColumnDef::required("key", ColumnType::String).with_primary_key(),
+                    ],
+                    version: 1,
+                    dropped_columns: Vec::new(),
+                    bitemporal: false,
+                }),
+                "kv",
+            ),
+        ] {
+            let err = check_convertible_source(&ty, "items").expect_err(label);
+            assert_eq!(err.sqlstate, "0A000");
+        }
+    }
+
+    #[test]
+    fn document_sources_are_accepted() {
+        assert!(check_convertible_source(&CollectionType::document(), "docs").is_ok());
+        let strict = StrictSchema::new(vec![
+            ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ])
+        .unwrap();
+        assert!(check_convertible_source(&CollectionType::strict(strict), "strict_docs").is_ok());
+    }
 }

@@ -115,6 +115,14 @@ impl CoreLoop {
             .into_iter()
             .map(|(key, _)| key)
             .collect();
+        if c.target_type == "kv" && !live.is_empty() {
+            return Err(ErrorCode::Unsupported {
+                detail: format!(
+                    "CONVERT of populated collection '{collection}' to 'kv' is refused; \
+                     key-value collections store entries outside document storage"
+                ),
+            });
+        }
         // A live row reads its newest live version.
         let mut current_version: HashMap<StorageKey, i64> = HashMap::new();
         for version in versions.iter().filter(|v| live.contains(&v.doc_id)) {
