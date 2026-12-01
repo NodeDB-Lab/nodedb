@@ -40,6 +40,9 @@ mod row_limit_tests;
 mod shared;
 mod snapshot_vote;
 mod static_stage;
+mod stream_stage;
+#[cfg(test)]
+mod stream_stage_tests;
 #[cfg(test)]
 mod test_commit;
 

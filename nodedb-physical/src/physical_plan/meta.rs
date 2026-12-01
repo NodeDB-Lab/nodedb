@@ -835,4 +835,43 @@ pub enum MetaOp {
         provenance: nodedb_types::sync::wire::SyncProvenance,
         violation: nodedb_types::sync::violation::ViolationType,
     },
+
+    /// Streamed Calvin static/multi-part executor: stage one part's local
+    /// plans into the slice's synthetic overlay and active stage session.
+    CalvinStagePart {
+        /// Sequencer epoch this transaction belongs to.
+        epoch: u64,
+        /// Zero-based position within the epoch batch.
+        position: u32,
+        /// Tenant scope for all plans in this part.
+        tenant_id: TenantId,
+        /// Wall-clock ms read once on the sequencer leader at epoch creation.
+        epoch_system_ms: i64,
+        /// Physical plans of this part.
+        plans: Vec<super::PhysicalPlan>,
+        /// Indexes into `plans` (0-based within this part) of the plans a
+        /// trigger body buffered.
+        #[serde(default)]
+        body_plans: Vec<u32>,
+    },
+
+    /// Streamed Calvin static/multi-part executor: finish staging by running
+    /// commit-boundary and snapshot checks, settling returning images and
+    /// reply, and publishing the pending commit entry.
+    CalvinStageFinish {
+        /// Sequencer epoch this transaction belongs to.
+        epoch: u64,
+        /// Zero-based position within the epoch batch.
+        position: u32,
+        /// Tenant scope for this slice.
+        tenant_id: TenantId,
+        /// Wall-clock ms read once on the sequencer leader at epoch creation.
+        epoch_system_ms: i64,
+        /// The transaction's read-set from the replicated `TxClass`.
+        #[serde(default)]
+        versioned_reads: Vec<VersionedReadEntry>,
+        /// The ordinal every read of the transaction observed.
+        #[serde(default)]
+        snapshot_ordinal: Option<i64>,
+    },
 }

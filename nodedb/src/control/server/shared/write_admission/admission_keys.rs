@@ -145,6 +145,8 @@ pub(super) fn is_calvin_apply(plan: &PhysicalPlan) -> bool {
         plan,
         PhysicalPlan::Meta(
             MetaOp::CalvinExecuteStatic { .. }
+                | MetaOp::CalvinStagePart { .. }
+                | MetaOp::CalvinStageFinish { .. }
                 | MetaOp::CalvinExecutePassive { .. }
                 | MetaOp::CalvinExecuteActive { .. }
                 | MetaOp::CalvinDrop { .. }

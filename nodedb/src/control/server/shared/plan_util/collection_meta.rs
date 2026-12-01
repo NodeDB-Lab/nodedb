@@ -87,6 +87,8 @@ pub(super) fn meta_collection(op: &MetaOp) -> Option<&str> {
         // its collections through `PhysicalPlan::named_collections`.
         MetaOp::TransactionBatch { .. }
         | MetaOp::CalvinExecuteStatic { .. }
+        | MetaOp::CalvinStagePart { .. }
+        | MetaOp::CalvinStageFinish { .. }
         | MetaOp::CalvinExecutePassive { .. }
         | MetaOp::CalvinExecuteActive { .. }
         | MetaOp::ResolveTxnPart { .. }

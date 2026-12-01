@@ -66,10 +66,19 @@ impl CoreLoop {
         sink: &mut RedoSink,
     ) -> crate::Result<()> {
         let kv_collections = self.resolve_txn_ops(task, tid, txn_id, plans, sink)?;
-        // Rows only a trigger body staged commit under `Trigger`, so they fire
-        // no trigger. A transaction no client wrote lists none.
-        // A row is named as its event names it: the overlay keys a KV row by
-        // its key in hex, and its event by the key's text.
+        self.push_trigger_body_sources(task, tid, txn_id, &kv_collections, sink);
+        Ok(())
+    }
+
+    /// Record trigger-body row sources on `sink` from `txn_overlays`.
+    pub(super) fn push_trigger_body_sources(
+        &self,
+        task: &ExecutionTask,
+        tid: u64,
+        txn_id: TxnId,
+        kv_collections: &BTreeSet<String>,
+        sink: &mut RedoSink,
+    ) {
         let body = self
             .txn_overlays
             .get(&txn_id)
@@ -93,7 +102,6 @@ impl CoreLoop {
         for group in group_rows(trigger, body_rows) {
             sink.push_source(group);
         }
-        Ok(())
     }
 
     /// [`Self::resolve_txn_into`] into memory: every list of the redo.
@@ -222,13 +230,59 @@ impl CoreLoop {
             || !columnar_collections.is_empty()
             || !vector_primary_collections.is_empty()
             || plans.iter().any(graph::is_label_write);
-        self.require_staging_overlay(txn_id, reads_overlay)?;
+        self.serialize_overlay_ops(
+            task,
+            tid,
+            txn_id,
+            OverlayOpsParams {
+                kv_collections: &kv_collections,
+                doc_collections: &doc_collections,
+                graph_collections: &graph_collections,
+                edge_surrogates: &edge_surrogates,
+                columnar_collections: &columnar_collections,
+                vector_primary_collections: &vector_primary_collections,
+                truncate_primary_keys: &truncate_primary_keys,
+                ts_resolved_schemas: &timeseries_state.resolved_schemas,
+                reads_overlay,
+            },
+            ops,
+        )?;
+        self.serialize_truncated_edges(plans, ops)?;
+        self.resolve_row_changes(
+            task.request.database_id,
+            tid,
+            txn_id,
+            &super::row_changes::StagedRowCollections {
+                documents: &doc_collections,
+                kv: &kv_collections,
+                columnar: &columnar_collections,
+                vector_primary: &vector_primary_collections,
+                plans,
+            },
+            ops,
+        )?;
+        // A RESTORE batch stages nothing: its rows and edge versions come
+        // from the plan, after every staged write of the transaction.
+        self.open_restored_arrays(plans)?;
+        self.serialize_restored_batches(task.request.database_id, tid, plans, ops)?;
+        Ok(kv_collections)
+    }
 
-        // A staged transaction holds each timeseries collection it resolved
-        // an ingest into until its overlay drops, so its install finds the
-        // schema its rows were resolved against.
+    /// Emit all overlay-backed sub-records (KV, Document, Columnar,
+    /// VectorPrimary, Graph edges, Node labels) in deterministic order.
+    pub(super) fn serialize_overlay_ops(
+        &mut self,
+        task: &ExecutionTask,
+        tid: u64,
+        txn_id: TxnId,
+        params: OverlayOpsParams<'_>,
+        ops: &mut RedoSink,
+    ) -> crate::Result<()> {
+        let sub_record_budget = ops.sub_record_budget();
+        self.require_staging_overlay(txn_id, params.reads_overlay)?;
+
         if self.txn_overlays.contains_key(&txn_id) {
-            for collection in timeseries_state.resolved_schemas.keys() {
+            for collection in params.ts_resolved_schemas.keys() {
                 self.ts_resolve_holds
                     .entry((
                         task.request.database_id,
@@ -240,13 +294,11 @@ impl CoreLoop {
             }
         }
 
-        // Every staged document version takes the resolve-time stamp (see
-        // `doc_ordinal`).
         let txn_ordinal = self.txn_system_ordinal(txn_id);
         let database_id = task.request.database_id;
 
         if let Some(overlay) = self.txn_overlays.get(&txn_id) {
-            for collection in &kv_collections {
+            for collection in params.kv_collections {
                 let coll_key = (
                     task.request.database_id,
                     TenantId::new(tid),
@@ -257,14 +309,12 @@ impl CoreLoop {
                 }
                 kv::serialize_kv_collection(overlay, &coll_key, collection, ops)?;
             }
-            for collection in &doc_collections {
+            for collection in params.doc_collections {
                 let coll_key = (
                     task.request.database_id,
                     TenantId::new(tid),
                     collection.clone(),
                 );
-                // Strict collections store Binary Tuples; resolve the schema
-                // once so the serializer can decode them back to MessagePack.
                 let strict_schema =
                     self.resolve_strict_schema(task.request.database_id.as_u64(), tid, collection);
                 let ordinals = DocOrdinals::new(
@@ -280,7 +330,8 @@ impl CoreLoop {
                             overlay,
                             coll_key: &coll_key,
                             strict_schema: strict_schema.as_ref(),
-                            declared_primary_key: truncate_primary_keys
+                            declared_primary_key: params
+                                .truncate_primary_keys
                                 .get(collection.as_str())
                                 .and_then(|pk| pk.as_deref()),
                             ordinals: &ordinals,
@@ -308,15 +359,11 @@ impl CoreLoop {
                 ordinal: txn_ordinal,
                 sub_record_budget,
             },
-            &columnar_collections,
-            &vector_primary_collections,
+            params.columnar_collections,
+            params.vector_primary_collections,
             ops,
         )?;
         if let Some(graph_overlay) = self.graph_txn_overlays.get(&txn_id) {
-            // Freeze temporal identity independently from the overlay's lease
-            // refresh stamp. Resolve retries reuse the exact same ordinal. A
-            // Calvin resolve takes the transaction's ordinal, which every
-            // participant shares. Any other resolve takes the local clock.
             let candidate = self
                 .apply_scope
                 .calvin_txn_ordinal
@@ -330,7 +377,7 @@ impl CoreLoop {
                     tenant_id: TenantId::new(tid),
                 },
             );
-            for collection in &graph_collections {
+            for collection in params.graph_collections {
                 let coll_key = (
                     task.request.database_id,
                     TenantId::new(tid),
@@ -340,13 +387,11 @@ impl CoreLoop {
                     graph_overlay,
                     &coll_key,
                     collection,
-                    &edge_surrogates,
+                    params.edge_surrogates,
                     &ordinals,
                     ops,
                 )?;
             }
-            // Node-label deltas live under the fixed sentinel key, not
-            // `graph_collections`, so this runs whenever a graph overlay exists.
             let label_coll_key = (
                 task.request.database_id,
                 TenantId::new(tid),
@@ -363,25 +408,7 @@ impl CoreLoop {
             };
             graph::serialize_node_label_deltas(graph_overlay, &label_coll_key, label_ordinal, ops)?;
         }
-        self.serialize_truncated_edges(plans, ops)?;
-        self.resolve_row_changes(
-            task.request.database_id,
-            tid,
-            txn_id,
-            &super::row_changes::StagedRowCollections {
-                documents: &doc_collections,
-                kv: &kv_collections,
-                columnar: &columnar_collections,
-                vector_primary: &vector_primary_collections,
-                plans,
-            },
-            ops,
-        )?;
-        // A RESTORE batch stages nothing: its rows and edge versions come
-        // from the plan, after every staged write of the transaction.
-        self.open_restored_arrays(plans)?;
-        self.serialize_restored_batches(task.request.database_id, tid, plans, ops)?;
-        Ok(kv_collections)
+        Ok(())
     }
 
     /// Refuse a session resolve whose writes live in a staging overlay this
@@ -476,6 +503,21 @@ pub(super) struct ResolvedLists {
 /// The transaction a resolve serializes, the system-time ordinal its
 /// bitemporal versions take (`txn_system_ordinal`), and the bounded
 /// sub-record payload budget.
+pub(super) struct OverlayOpsParams<'a> {
+    pub kv_collections: &'a BTreeSet<String>,
+    pub doc_collections: &'a BTreeSet<String>,
+    pub graph_collections: &'a BTreeSet<String>,
+    pub edge_surrogates: &'a BTreeMap<EdgeIdentityKey, (u32, u32)>,
+    pub columnar_collections: &'a ColumnarCollections,
+    pub vector_primary_collections: &'a VectorPrimaryCollections,
+    pub truncate_primary_keys: &'a BTreeMap<String, Option<String>>,
+    pub ts_resolved_schemas: &'a std::collections::HashMap<
+        String,
+        crate::engine::timeseries::columnar_memtable::ColumnarSchema,
+    >,
+    pub reads_overlay: bool,
+}
+
 #[derive(Clone, Copy)]
 struct ResolvingTxn {
     id: TxnId,

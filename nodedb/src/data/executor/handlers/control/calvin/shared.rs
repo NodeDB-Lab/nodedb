@@ -90,6 +90,9 @@ impl CoreLoop {
         E: Into<ErrorCode>,
     {
         self.calvin
+            .stage_sessions
+            .remove(&(epoch, position, vshard_id));
+        self.calvin
             .commit_pending
             .remove(&(epoch, position, vshard_id));
         // The stage error is the refusal this replies with. A spill

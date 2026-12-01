@@ -385,26 +385,35 @@ impl CoreLoop {
             let PhysicalPlan::Graph(GraphOp::TruncateEdges { collection, .. }) = plan else {
                 continue;
             };
-            let cut =
-                self.apply_scope
-                    .calvin_txn_ordinal
-                    .ok_or_else(|| crate::Error::Internal {
-                        detail: "a TRUNCATE edge share resolved outside a Calvin transaction"
-                            .into(),
-                    })?;
-            let payload = zerompk::to_msgpack_vec(&crate::wal::EdgeCutRedo {
-                collection: collection.as_str().to_string(),
-                cut,
-            })
-            .map_err(|e| crate::Error::Serialization {
-                format: "msgpack".into(),
-                detail: format!("graph resolve truncate cut: {e}"),
-            })?;
-            ops.push(RedoSubRecord {
-                record_type: RecordType::GraphEdgeCut as u32,
-                payload,
-            });
+            self.emit_truncated_edge_cut(collection.as_str(), ops)?;
         }
+        Ok(())
+    }
+
+    /// Append one cut sub-record for a graph `TruncateEdges` share.
+    pub(super) fn emit_truncated_edge_cut(
+        &self,
+        collection: &str,
+        ops: &mut dyn OpSink,
+    ) -> crate::Result<()> {
+        let cut = self
+            .apply_scope
+            .calvin_txn_ordinal
+            .ok_or_else(|| crate::Error::Internal {
+                detail: "a TRUNCATE edge share resolved outside a Calvin transaction".into(),
+            })?;
+        let payload = zerompk::to_msgpack_vec(&crate::wal::EdgeCutRedo {
+            collection: collection.to_string(),
+            cut,
+        })
+        .map_err(|e| crate::Error::Serialization {
+            format: "msgpack".into(),
+            detail: format!("graph resolve truncate cut: {e}"),
+        })?;
+        ops.push(RedoSubRecord {
+            record_type: RecordType::GraphEdgeCut as u32,
+            payload,
+        });
         Ok(())
     }
 }

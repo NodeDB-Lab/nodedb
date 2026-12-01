@@ -147,6 +147,9 @@ impl CoreLoop {
         // the same numbers belongs to another transaction of this cluster.
         if !mirror {
             self.calvin
+                .stage_sessions
+                .remove(&(epoch, position, vshard_id));
+            self.calvin
                 .commit_pending
                 .remove(&(epoch, position, vshard_id));
             // The record is durable, so a spill directory the teardown

@@ -287,6 +287,46 @@ impl CoreLoop {
                 body_plans,
             ),
 
+            MetaOp::CalvinStagePart {
+                epoch,
+                position,
+                tenant_id,
+                epoch_system_ms,
+                plans,
+                body_plans,
+            } => self.execute_calvin_stage_part(
+                task,
+                CalvinExecCtx {
+                    epoch: *epoch,
+                    position: *position,
+                    epoch_system_ms: *epoch_system_ms,
+                },
+                tenant_id,
+                plans,
+                body_plans,
+            ),
+
+            MetaOp::CalvinStageFinish {
+                epoch,
+                position,
+                tenant_id,
+                epoch_system_ms,
+                versioned_reads,
+                snapshot_ordinal,
+            } => self.execute_calvin_stage_finish(
+                task,
+                CalvinExecCtx {
+                    epoch: *epoch,
+                    position: *position,
+                    epoch_system_ms: *epoch_system_ms,
+                },
+                tenant_id,
+                CalvinSnapshot {
+                    reads: versioned_reads,
+                    ordinal: *snapshot_ordinal,
+                },
+            ),
+
             MetaOp::CalvinExecutePassive {
                 epoch,
                 position,

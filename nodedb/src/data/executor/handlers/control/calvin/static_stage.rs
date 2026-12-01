@@ -8,7 +8,7 @@ use tracing::{debug, info_span};
 
 use crate::bridge::envelope::{ErrorCode, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::commit_pending::PendingCommit;
+use crate::data::executor::core_loop::commit_pending::{PendingCommit, StagedPlans};
 use crate::data::executor::handlers::control::calvin_reply::CalvinStaging;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TenantId;
@@ -154,7 +154,7 @@ impl CoreLoop {
         self.calvin.commit_pending.insert(
             (epoch, position, vshard_id),
             PendingCommit {
-                plans: plans.to_vec(),
+                plans: StagedPlans::Inline(plans.to_vec()),
                 tenant_id: *tenant_id,
                 epoch_system_ms,
                 reply,
@@ -179,7 +179,7 @@ impl CoreLoop {
 impl CoreLoop {
     /// Tell the transaction overlay the source `plan` stages under: `Trigger`
     /// for a body's plan, else the transaction's own.
-    fn begin_calvin_plan_staging(
+    pub(super) fn begin_calvin_plan_staging(
         &mut self,
         task: &ExecutionTask,
         txn_id: crate::types::TxnId,

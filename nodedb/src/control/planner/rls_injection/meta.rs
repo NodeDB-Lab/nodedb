@@ -56,6 +56,7 @@ pub(super) fn inject_meta(ctx: &RlsCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         // pass having seen every node of it.
         MetaOp::TransactionBatch { plans, .. }
         | MetaOp::CalvinExecuteStatic { plans, .. }
+        | MetaOp::CalvinStagePart { plans, .. }
         | MetaOp::CalvinExecuteActive { plans, .. }
         | MetaOp::ResolveTxnPart { plans, .. } => {
             for plan in plans.iter_mut() {
@@ -119,6 +120,7 @@ pub(super) fn inject_meta(ctx: &RlsCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         | MetaOp::MarkSavepoint { .. }
         | MetaOp::RollbackToSavepoint { .. }
         | MetaOp::CalvinDrop { .. }
+        | MetaOp::CalvinStageFinish { .. }
         | MetaOp::CalvinResolve { .. }
         | MetaOp::ReadRedoStreamPage { .. }
         | MetaOp::ApplyTransactionRedo { .. }

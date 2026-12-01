@@ -124,6 +124,7 @@ fn collect_requirements(plan: &PhysicalPlan, out: &mut Vec<AuthorizationRequirem
             PhysicalPlan::Meta(MetaOp::TransactionBatch { plans, .. })
             | PhysicalPlan::Meta(MetaOp::ResolveTxnPart { plans, .. })
             | PhysicalPlan::Meta(MetaOp::CalvinExecuteStatic { plans, .. })
+            | PhysicalPlan::Meta(MetaOp::CalvinStagePart { plans, .. })
             | PhysicalPlan::Meta(MetaOp::CalvinExecuteActive { plans, .. }) => {
                 for nested in plans {
                     pending.push(nested);
@@ -335,6 +336,7 @@ fn requires_tenant_fallback(plan: &PhysicalPlan) -> bool {
             MetaOp::TransactionBatch { plans, .. }
             | MetaOp::ResolveTxnPart { plans, .. }
             | MetaOp::CalvinExecuteStatic { plans, .. }
+            | MetaOp::CalvinStagePart { plans, .. }
             | MetaOp::CalvinExecuteActive { plans, .. },
         ) => plans.is_empty(),
         PhysicalPlan::Vector(_)

@@ -241,6 +241,8 @@ pub(crate) async fn execute_plan_all_local_cores(
             | MetaOp::QueryLastValue { .. }
             | MetaOp::VerifyHashChain { .. }
             | MetaOp::CalvinExecuteStatic { .. }
+            | MetaOp::CalvinStagePart { .. }
+            | MetaOp::CalvinStageFinish { .. }
             | MetaOp::CalvinExecutePassive { .. }
             | MetaOp::CalvinExecuteActive { .. }
             | MetaOp::RebuildIndex { .. }

@@ -18,6 +18,7 @@ use nodedb_types::calvin::VersionedReadEntry;
 
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan, StageVote};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::commit_pending::StagedPlans;
 use crate::data::executor::core_loop::txn_validate::plan_writes;
 use crate::data::executor::task::ExecutionTask;
 
@@ -71,6 +72,48 @@ impl CoreLoop {
             && self
                 .txn_writes_unchanged(task, tid, &plan_writes(plans), ordinal)
                 .map_err(unreadable)?;
+        Ok(StageVote::of_read_set(current))
+    }
+
+    /// Streaming equivalent of [`Self::calvin_snapshot_vote`] over
+    /// [`StagedPlans`] (`Inline` or `Spilled`).
+    pub(super) fn calvin_snapshot_vote_staged(
+        &mut self,
+        task: &ExecutionTask,
+        tid: u64,
+        snapshot: &CalvinSnapshot<'_>,
+        staged: &StagedPlans,
+        txn_ordinal: i64,
+    ) -> Result<StageVote, ErrorCode> {
+        if let StagedPlans::Inline(plans) = staged {
+            return self.calvin_snapshot_vote(task, tid, snapshot, plans, txn_ordinal);
+        }
+        let Some(ordinal) = snapshot.ordinal else {
+            return Ok(StageVote::Commit);
+        };
+        if !self.snapshot_within_window(ordinal, Some(txn_ordinal)) {
+            return Ok(StageVote::of_read_set(false));
+        }
+        let unreadable = |error: crate::Error| ErrorCode::Internal {
+            detail: format!(
+                "the serialization vote of a Calvin stage could not read a store: {error}"
+            ),
+        };
+        let mut current = self
+            .txn_reads_unchanged(task, tid, snapshot.reads, ordinal)
+            .map_err(unreadable)?;
+        if current {
+            staged
+                .visit_batches(|batch| {
+                    if current
+                        && !self.txn_writes_unchanged(task, tid, &plan_writes(batch), ordinal)?
+                    {
+                        current = false;
+                    }
+                    Ok(())
+                })
+                .map_err(unreadable)?;
+        }
         Ok(StageVote::of_read_set(current))
     }
 }

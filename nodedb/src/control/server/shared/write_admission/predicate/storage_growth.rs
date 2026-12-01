@@ -119,6 +119,8 @@ fn internal_maintenance(plan: &PhysicalPlan) -> bool {
                 | MetaOp::ApplyTransactionRedo { .. }
                 | MetaOp::RestoreRedo(_)
                 | MetaOp::CalvinExecuteStatic { .. }
+                | MetaOp::CalvinStagePart { .. }
+                | MetaOp::CalvinStageFinish { .. }
                 | MetaOp::CalvinExecutePassive { .. }
                 | MetaOp::CalvinExecuteActive { .. }
                 | MetaOp::CalvinDrop { .. }

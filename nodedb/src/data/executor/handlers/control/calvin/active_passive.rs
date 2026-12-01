@@ -12,7 +12,7 @@ use nodedb_types::Value;
 
 use crate::bridge::envelope::{ErrorCode, Response, StageVote, Status};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::commit_pending::PendingCommit;
+use crate::data::executor::core_loop::commit_pending::{PendingCommit, StagedPlans};
 use crate::data::executor::handlers::control::calvin_reply::CalvinStaging;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TenantId;
@@ -218,7 +218,7 @@ impl CoreLoop {
         self.calvin.commit_pending.insert(
             (epoch, position, vshard_id),
             PendingCommit {
-                plans: plans.to_vec(),
+                plans: StagedPlans::Inline(plans.to_vec()),
                 tenant_id: *tenant_id,
                 epoch_system_ms,
                 reply,

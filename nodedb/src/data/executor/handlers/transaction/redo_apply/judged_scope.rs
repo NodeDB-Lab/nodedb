@@ -49,7 +49,9 @@ pub(in crate::data::executor) fn check_task_pinned(
     pins: &RedoPins,
 ) -> Result<(), ConfigPinError> {
     if let PhysicalPlan::Meta(
-        MetaOp::CalvinExecuteStatic { plans, .. } | MetaOp::CalvinExecuteActive { plans, .. },
+        MetaOp::CalvinExecuteStatic { plans, .. }
+        | MetaOp::CalvinStagePart { plans, .. }
+        | MetaOp::CalvinExecuteActive { plans, .. },
     ) = task.plan()
     {
         return check_stage_pinned(task, pins, plans);

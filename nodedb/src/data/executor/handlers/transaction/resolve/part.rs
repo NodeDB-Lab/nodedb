@@ -117,14 +117,22 @@ impl CoreLoop {
         if let Some(earlier) = self.resolve_cursors.close(txn_id) {
             remove_resolve_path(&earlier)?;
         }
-        // The sink creates the directory and the file only for a resolve of
-        // more than one part.
         let path = txn_spill_dir(&self.data_dir, self.core_id, txn_id).join(RESOLVE_FILE);
         let max_part_bytes = usize::try_from(request.max_part_bytes).unwrap_or(usize::MAX);
         let mut sink = RedoSink::spill(&path, max_part_bytes);
         let finished = self
             .resolve_txn_into(task, tid, txn_id, plans, &mut sink)
             .and_then(|()| sink.finish());
+        self.finish_resolve_cursor(txn_id, &path, finished)
+    }
+
+    /// Finalize a resolve spill sink into an open [`ResolveCursor`] and read part `0`.
+    pub(super) fn finish_resolve_cursor(
+        &mut self,
+        txn_id: TxnId,
+        path: &std::path::Path,
+        finished: crate::Result<FinishedSink>,
+    ) -> Result<ResolvedTxnPart, ErrorCode> {
         let FinishedSink {
             output,
             op_count,
@@ -132,11 +140,7 @@ impl CoreLoop {
         } = match finished {
             Ok(finished) => finished,
             Err(error) => {
-                // A resolve that stopped before its second part created no
-                // file, and removing an absent file succeeds. The removal
-                // files its own report when it fails, and the resolve answers
-                // its own error.
-                if remove_resolve_path(&path).is_err() {
+                if remove_resolve_path(path).is_err() {
                     tracing::error!(
                         path = %path.display(),
                         "a failed resolve left its resolve spill file in place"

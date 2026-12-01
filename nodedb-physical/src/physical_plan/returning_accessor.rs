@@ -279,6 +279,8 @@ macro_rules! match_returning_slot {
                 | MetaOp::QueryLastValue { .. }
                 | MetaOp::VerifyHashChain { .. }
                 | MetaOp::CalvinExecuteStatic { .. }
+                | MetaOp::CalvinStagePart { .. }
+                | MetaOp::CalvinStageFinish { .. }
                 | MetaOp::CalvinExecutePassive { .. }
                 | MetaOp::CalvinExecuteActive { .. }
                 | MetaOp::RebuildIndex { .. }

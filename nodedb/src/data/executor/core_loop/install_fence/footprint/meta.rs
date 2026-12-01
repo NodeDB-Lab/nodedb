@@ -136,6 +136,8 @@ pub(super) fn meta_footprint(op: &MetaOp, scope: &Scope) -> Footprint {
         | MetaOp::UnregisterMaterializedView { .. }
         | MetaOp::ApplyContinuousAggRetention { .. }
         | MetaOp::CalvinExecuteStatic { .. }
+        | MetaOp::CalvinStagePart { .. }
+        | MetaOp::CalvinStageFinish { .. }
         | MetaOp::CalvinExecutePassive { .. }
         | MetaOp::CalvinExecuteActive { .. }
         | MetaOp::PutSynonymGroup { .. }

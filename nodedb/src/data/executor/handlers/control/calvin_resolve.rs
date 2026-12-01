@@ -22,6 +22,7 @@ use nodedb_physical::physical_plan::{CalvinReplySpec, CalvinResolvedPart};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::commit_pending::StagedPlans;
 use crate::data::executor::handlers::transaction::resolve::PartRequest;
 use crate::data::executor::task::ExecutionTask;
 
@@ -130,16 +131,28 @@ impl CoreLoop {
         let prev_epoch_ms = self.epoch_system_ms;
         self.epoch_system_ms = Some(epoch_system_ms);
         self.apply_scope.calvin_txn_ordinal = Some(txn_ordinal);
-        let resolved = self.resolve_into_cursor(
-            task,
-            tid,
-            PartRequest {
-                txn_id: synthetic_txn_id,
-                part: 0,
-                max_part_bytes,
-            },
-            &plans,
-        );
+        let resolved = match &plans {
+            StagedPlans::Inline(plans) => self.resolve_into_cursor(
+                task,
+                tid,
+                PartRequest {
+                    txn_id: synthetic_txn_id,
+                    part: 0,
+                    max_part_bytes,
+                },
+                plans,
+            ),
+            StagedPlans::Spilled { path } => self.resolve_spilled_into_cursor(
+                task,
+                tid,
+                PartRequest {
+                    txn_id: synthetic_txn_id,
+                    part: 0,
+                    max_part_bytes,
+                },
+                path,
+            ),
+        };
         self.apply_scope.calvin_txn_ordinal = None;
         self.epoch_system_ms = prev_epoch_ms;
         Ok(CalvinResolvedPart {

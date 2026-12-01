@@ -442,6 +442,8 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
         // Calvin cross-shard execution batches: dispatched internally, treated as Write.
         PhysicalPlan::Meta(
             MetaOp::CalvinExecuteStatic { .. }
+            | MetaOp::CalvinStagePart { .. }
+            | MetaOp::CalvinStageFinish { .. }
             | MetaOp::CalvinExecutePassive { .. }
             | MetaOp::CalvinExecuteActive { .. }
             | MetaOp::CalvinDrop { .. },

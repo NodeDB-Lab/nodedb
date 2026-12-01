@@ -31,6 +31,7 @@ mod restore_vector;
 mod row_changes;
 mod sink;
 mod spatial;
+mod stream;
 mod text;
 mod timeseries;
 mod vector;

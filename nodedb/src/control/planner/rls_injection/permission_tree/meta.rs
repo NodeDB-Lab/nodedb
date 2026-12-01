@@ -56,6 +56,7 @@ pub(super) fn apply_meta(ctx: &PermCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         // every node of it.
         MetaOp::TransactionBatch { plans, .. }
         | MetaOp::CalvinExecuteStatic { plans, .. }
+        | MetaOp::CalvinStagePart { plans, .. }
         | MetaOp::CalvinExecuteActive { plans, .. }
         | MetaOp::ResolveTxnPart { plans, .. } => {
             for plan in plans.iter_mut() {
@@ -118,6 +119,7 @@ pub(super) fn apply_meta(ctx: &PermCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         | MetaOp::MarkSavepoint { .. }
         | MetaOp::RollbackToSavepoint { .. }
         | MetaOp::CalvinDrop { .. }
+        | MetaOp::CalvinStageFinish { .. }
         | MetaOp::CalvinResolve { .. }
         | MetaOp::ReadRedoStreamPage { .. }
         | MetaOp::ApplyTransactionRedo { .. }

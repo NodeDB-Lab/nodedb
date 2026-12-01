@@ -3,8 +3,23 @@
 //! The Calvin transaction state a core holds.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use super::commit_pending::PendingCommit;
+use crate::data::executor::handlers::control::calvin_reply::CalvinStaging;
+use crate::data::executor::handlers::join::SpillPartitionWriter;
+use crate::types::TenantId;
+
+/// In-progress streamed Calvin staging session across `CalvinStagePart` calls
+/// before `CalvinStageFinish` finalizes and publishes `PendingCommit`.
+pub(in crate::data::executor) struct CalvinStageSession {
+    pub tenant_id: TenantId,
+    pub epoch_system_ms: i64,
+    pub staging: CalvinStaging,
+    pub plans_writer: Option<SpillPartitionWriter>,
+    pub plans_path: PathBuf,
+    pub spilled_any: bool,
+}
 
 /// Staged Calvin transactions this core holds.
 pub(in crate::data::executor) struct CalvinCoreState {
@@ -21,12 +36,15 @@ pub(in crate::data::executor) struct CalvinCoreState {
     /// same `(epoch, position)` and can land on the same core. Each slice
     /// stages and installs on its own.
     pub(in crate::data::executor) commit_pending: HashMap<(u64, u32, u32), PendingCommit>,
+    /// Active part-streaming stage sessions before `CalvinStageFinish`.
+    pub(in crate::data::executor) stage_sessions: HashMap<(u64, u32, u32), CalvinStageSession>,
 }
 
 impl CalvinCoreState {
     pub(in crate::data::executor) fn new() -> Self {
         Self {
             commit_pending: HashMap::new(),
+            stage_sessions: HashMap::new(),
         }
     }
 }

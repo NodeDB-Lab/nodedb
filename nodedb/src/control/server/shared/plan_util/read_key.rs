@@ -336,6 +336,8 @@ fn meta_read_key(op: &MetaOp) -> ReadKey {
         | MetaOp::QueryLastValues { .. }
         | MetaOp::QueryLastValue { .. }
         | MetaOp::CalvinExecuteStatic { .. }
+        | MetaOp::CalvinStagePart { .. }
+        | MetaOp::CalvinStageFinish { .. }
         | MetaOp::CalvinExecutePassive { .. }
         | MetaOp::CalvinExecuteActive { .. }
         | MetaOp::RebuildIndex { .. }

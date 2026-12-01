@@ -21,7 +21,7 @@ use super::snapshot_vote::CalvinSnapshot;
 use crate::bridge::envelope::{ErrorCode, Response, StageVote, Status};
 use crate::control::server::shared::ddl::sqlstate::error_code_to_sqlstate;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::commit_pending::PendingCommit;
+use crate::data::executor::core_loop::commit_pending::{PendingCommit, StagedPlans};
 use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::core_loop::tests::{make_core_with_dir, task_with_vshard};
 use crate::data::executor::handlers::control::calvin_reply::CalvinStaging;
@@ -393,7 +393,7 @@ fn stage_and_judge(
     core.calvin.commit_pending.insert(
         (epoch, 0, vshard),
         PendingCommit {
-            plans: plans.to_vec(),
+            plans: StagedPlans::Inline(plans.to_vec()),
             tenant_id: tenant,
             epoch_system_ms: EPOCH_MS,
             reply,

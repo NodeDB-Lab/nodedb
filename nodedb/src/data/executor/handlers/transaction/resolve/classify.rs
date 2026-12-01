@@ -274,10 +274,29 @@ impl CoreLoop {
         plans: &[PhysicalPlan],
         targets: &mut OverlayResolveTargets<'_>,
     ) {
+        let planned: BTreeSet<String> = written_collections(plans).into_iter().collect();
+        self.classify_overlay_only_collections_with_planned(
+            database_id,
+            tid,
+            txn_id,
+            &planned,
+            targets,
+        );
+    }
+
+    /// Discover overlay-only collections given the pre-collected `planned`
+    /// collection set from all streamed/in-memory plans.
+    pub(super) fn classify_overlay_only_collections_with_planned(
+        &self,
+        database_id: DatabaseId,
+        tid: u64,
+        txn_id: TxnId,
+        planned: &BTreeSet<String>,
+        targets: &mut OverlayResolveTargets<'_>,
+    ) {
         let Some(overlay) = self.txn_overlays.get(&txn_id) else {
             return;
         };
-        let planned: BTreeSet<String> = written_collections(plans).into_iter().collect();
         let tenant_id = TenantId::new(tid);
         for collection in overlay.staged_collections_in_scope(database_id, tenant_id) {
             if planned.contains(&collection)

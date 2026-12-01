@@ -48,6 +48,7 @@ fn visit_kv_ops(
         PhysicalPlan::Meta(
             MetaOp::TransactionBatch { plans, .. }
             | MetaOp::CalvinExecuteStatic { plans, .. }
+            | MetaOp::CalvinStagePart { plans, .. }
             | MetaOp::CalvinExecuteActive { plans, .. },
         ) => {
             let mut changed = false;
