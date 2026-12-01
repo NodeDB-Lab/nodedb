@@ -327,6 +327,7 @@ mod spatial_ops;
 mod spatial_ref_sys;
 mod spatial_ref_sys_raster;
 mod spatial_zm;
+mod spill_quota_and_metrics;
 mod sql_aggregate_computed_items;
 mod sql_aggregate_functions;
 mod sql_alter_after_drop;
