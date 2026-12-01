@@ -117,7 +117,14 @@ fn parse_set_audit_dml(c: &mut ClauseCursor<'_, '_>) -> Result<AlterDatabaseOper
 fn parse_set_idle_timeout(
     c: &mut ClauseCursor<'_, '_>,
 ) -> Result<AlterDatabaseOperation, SqlError> {
-    let raw = set_value(c, "IDLE_TIMEOUT")?;
+    let _ = c.eat_punct('=');
+    let raw = if let Ok(value) = c.string("IDLE_TIMEOUT") {
+        value
+    } else if c.eat_punct('-') {
+        format!("-{}", c.word("IDLE_TIMEOUT")?)
+    } else {
+        c.word("IDLE_TIMEOUT")?.to_string()
+    };
     let secs = raw.parse::<u64>().map_err(|_| SqlError::Parse {
         detail: format!(
             "ALTER DATABASE SET IDLE_TIMEOUT: invalid value '{raw}', expected non-negative integer"
@@ -356,5 +363,35 @@ mod tests {
             result.as_ref().map(|r| r.is_err()).unwrap_or(true),
             "missing value must be rejected"
         );
+    }
+
+    #[test]
+    fn parse_alter_set_idle_timeout_without_equals_matches_docs() {
+        let stmt = ok("ALTER DATABASE foo SET IDLE_TIMEOUT 1800");
+        assert_eq!(
+            stmt,
+            NodedbStatement::Database(DatabaseStmt::AlterDatabase {
+                name: "foo".into(),
+                operation: AlterDatabaseOperation::SetIdleTimeout(1800),
+            })
+        );
+        let zero = ok("ALTER DATABASE foo SET IDLE_TIMEOUT 0");
+        assert_eq!(
+            zero,
+            NodedbStatement::Database(DatabaseStmt::AlterDatabase {
+                name: "foo".into(),
+                operation: AlterDatabaseOperation::SetIdleTimeout(0),
+            })
+        );
+        let neg = "ALTER DATABASE foo SET IDLE_TIMEOUT -1";
+        let upper = neg.to_uppercase();
+        let parts: Vec<&str> = neg.split_whitespace().collect();
+        let err = try_parse(&upper, &parts, neg).unwrap().unwrap_err();
+        match err {
+            SqlError::Parse { detail } => {
+                assert!(detail.contains("non-negative integer"), "{detail}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }
