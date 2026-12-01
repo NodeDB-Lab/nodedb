@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use crate::control::lease::QueryLeaseScope;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::conn_scope::scoped_system_txn;
 use crate::control::server::shared::session::expander_stage::{
     ExpanderOutcome, route_in_tx_expander,
 };
@@ -332,23 +333,16 @@ impl<'s> OpenSystemTxn<'s> {
             }
         };
         let dp = self.dp();
-        match commit::run_commit(
-            scope.sessions(),
-            scope.session_id(),
-            &self.identity,
-            self.state,
-            &dp,
+        commit_outcome_to_result(
+            commit::run_commit(
+                scope.sessions(),
+                scope.session_id(),
+                &self.identity,
+                self.state,
+                &dp,
+            )
+            .await,
         )
-        .await
-        {
-            CommitOutcome::Committed => Ok(()),
-            // The caller asked for a commit, and the aborted block applied
-            // nothing, so the commit fails with `25P02`.
-            CommitOutcome::RolledBack => Err(SystemTxnError::CommitFailed {
-                source: nodedb_types::NodeDbError::transaction_aborted().into(),
-            }),
-            CommitOutcome::Aborted { reason } => Err(commit_abort_error(reason)),
-        }
     }
 
     /// Discard every staged and buffered write and release the overlay. A
@@ -362,21 +356,73 @@ impl<'s> OpenSystemTxn<'s> {
             }
             None => return,
         };
-        let dp = self.dp();
-        // The caller fails with the error that made it roll back, so the
-        // rollback's own error goes to the log, as `rollback_joined` does.
-        if let Err(error) = lifecycle::run_rollback(
-            scope.sessions(),
-            scope.session_id(),
-            &self.identity,
+        rollback_owned_scope(
             self.state,
-            &dp,
+            &scope,
+            &self.identity,
+            self.event_source,
+            "rollback of a system transaction",
         )
-        .await
-        {
-            tracing::error!(%error, "rollback of a system transaction");
-        }
+        .await;
     }
+}
+
+pub(super) fn commit_outcome_to_result(outcome: CommitOutcome) -> Result<(), SystemTxnError> {
+    match outcome {
+        CommitOutcome::Committed => Ok(()),
+        // The caller asked for a commit, and the aborted block applied
+        // nothing, so the commit fails with `25P02`.
+        CommitOutcome::RolledBack => Err(SystemTxnError::CommitFailed {
+            source: nodedb_types::NodeDbError::transaction_aborted().into(),
+        }),
+        CommitOutcome::Aborted { reason } => Err(commit_abort_error(reason)),
+    }
+}
+
+pub(super) async fn rollback_owned_scope(
+    state: &SharedState,
+    scope: &SystemTxnScope,
+    identity: &AuthenticatedIdentity,
+    event_source: EventSource,
+    context: &str,
+) {
+    let dp = SystemTxnDataPlane {
+        state,
+        event_source,
+        applied_key: None,
+    };
+    // The caller fails with the error that made it roll back, so the
+    // rollback's own error goes to the log, as `rollback_joined` does.
+    if let Err(error) =
+        lifecycle::run_rollback(scope.sessions(), scope.session_id(), identity, state, &dp).await
+    {
+        tracing::error!(%error, "{context}");
+    }
+}
+
+pub(super) fn spawn_drop_rollback(
+    state: Option<Arc<SharedState>>,
+    scope: SystemTxnScope,
+    identity: AuthenticatedIdentity,
+    event_source: EventSource,
+) {
+    let (Ok(runtime), Some(state)) = (tokio::runtime::Handle::try_current(), state) else {
+        tracing::warn!(
+            "system transaction dropped open with no runtime to roll it back; \
+             the overlay lease reaper reclaims it"
+        );
+        return;
+    };
+    runtime.spawn(scoped_system_txn(async move {
+        rollback_owned_scope(
+            &state,
+            &scope,
+            &identity,
+            event_source,
+            "rollback of a system transaction dropped open",
+        )
+        .await;
+    }));
 }
 
 impl Drop for OpenSystemTxn<'_> {
@@ -390,34 +436,11 @@ impl Drop for OpenSystemTxn<'_> {
         let Some(TxnSession::Owned(scope)) = self.session.take() else {
             return;
         };
-        let (Ok(runtime), Ok(state)) =
-            (tokio::runtime::Handle::try_current(), self.state.self_arc())
-        else {
-            tracing::warn!(
-                "system transaction dropped open with no runtime to roll it back; \
-                 the overlay lease reaper reclaims it"
-            );
-            return;
-        };
-        let identity = self.identity.clone();
-        let event_source = self.event_source;
-        runtime.spawn(async move {
-            let dp = SystemTxnDataPlane {
-                state: &state,
-                event_source,
-                applied_key: None,
-            };
-            if let Err(error) = lifecycle::run_rollback(
-                scope.sessions(),
-                scope.session_id(),
-                &identity,
-                &state,
-                &dp,
-            )
-            .await
-            {
-                tracing::error!(%error, "rollback of a system transaction dropped open");
-            }
-        });
+        spawn_drop_rollback(
+            self.state.self_arc().ok(),
+            scope,
+            self.identity.clone(),
+            self.event_source,
+        );
     }
 }
