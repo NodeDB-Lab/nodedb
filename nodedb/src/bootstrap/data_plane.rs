@@ -356,7 +356,7 @@ fn load_crs_set_seed_at(
 /// Result of [`spawn_data_plane_cores`]: the core thread handles plus each
 /// core's WAL-replay-completion signal.
 pub struct SpawnedDataPlaneCores {
-    /// Held only to keep the Data Plane core threads alive; never read.
+    /// OS thread handles for the Data Plane cores, passed to the liveness monitor.
     pub handles: Vec<std::thread::JoinHandle<()>>,
     /// Per-core one-shot that resolves when the core finishes `replay_all_wal`
     /// (before entering its event loop), carrying the replay's outcome: the

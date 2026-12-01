@@ -185,7 +185,7 @@ async fn server_main() -> anyhow::Result<()> {
         watermark_store,
         trigger_dlq,
         cluster_handle,
-        _core_handles,
+        core_handles,
         replay_done,
     } = data_plane::bootstrap_data_plane(&config, &wal_gate).await?;
 
@@ -239,6 +239,7 @@ async fn server_main() -> anyhow::Result<()> {
             watermark_store,
             trigger_dlq,
             num_cores,
+            core_handles,
         },
     )
     .await?;

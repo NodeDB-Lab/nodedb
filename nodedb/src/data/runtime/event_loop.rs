@@ -176,6 +176,11 @@ pub(super) fn run_event_loop(
             last_checkpoint = Instant::now();
         }
 
+        // Failpoint hook outside `catch_unwind` so process tests can trigger
+        // an unexpected core-thread panic deterministically.
+        #[cfg(feature = "failpoints")]
+        check_fatal_panic_failpoint(core);
+
         // Periodic compaction + maintenance (tombstone cleanup, CSR compact, edge sweep).
         if !stopped {
             core.maybe_run_maintenance();
@@ -259,4 +264,32 @@ fn heartbeat_interval_with_jitter() -> std::time::Duration {
     // Map to [0, 200] → offset by -100 → [-100, +100] ms.
     let jitter_ms = (x % 201) as i64 - 100;
     std::time::Duration::from_millis((1000 + jitter_ms) as u64)
+}
+
+#[cfg(feature = "failpoints")]
+fn check_fatal_panic_failpoint(core: &CoreLoop) {
+    use crate::fail_point::{FailAction, lookup};
+
+    let Some(action) = lookup(core.fail_scope(), "data_core::fatal_panic") else {
+        return;
+    };
+    let core_id = core.core_id();
+    let should_panic = match action {
+        FailAction::Panic => core_id == 0,
+        FailAction::Fail(target) => {
+            let target = target.trim();
+            if target.is_empty() {
+                core_id == 0
+            } else {
+                target.parse::<usize>().ok() == Some(core_id)
+                    || target == format!("core{core_id}")
+                    || target == format!("core-{core_id}")
+            }
+        }
+        FailAction::WaitForFile(path) => core_id == 0 && path.exists(),
+        FailAction::Abort | FailAction::Sleep(_) => false,
+    };
+    if should_panic {
+        panic!("failpoint: data_core::fatal_panic");
+    }
 }

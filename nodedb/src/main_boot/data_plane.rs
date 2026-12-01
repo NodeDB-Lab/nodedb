@@ -38,8 +38,9 @@ pub(crate) struct DataPlaneBootstrap {
     /// The cluster handle. A server with no `[cluster]` section runs a
     /// synthesized one-node cluster, so every server has one.
     pub(crate) cluster_handle: Arc<nodedb::control::cluster::ClusterHandle>,
-    // Held only to keep the Data Plane core threads alive; never read.
-    pub(crate) _core_handles: Vec<std::thread::JoinHandle<()>>,
+    /// OS thread handles for every Data Plane core, handed to the core-liveness
+    /// monitor so unexpected exits or panics are reaped and latched.
+    pub(crate) core_handles: Vec<std::thread::JoinHandle<()>>,
     /// Per-core WAL-replay-completion signals. Boot awaits every one before
     /// firing the gateway readiness gate so `/healthz` reports ready only once
     /// every core has rebuilt its in-memory indexes from the WAL. Each
@@ -154,7 +155,7 @@ pub(crate) async fn bootstrap_data_plane(
     );
 
     let bootstrap::data_plane::SpawnedDataPlaneCores {
-        handles: _core_handles,
+        handles: core_handles,
         replay_done,
     } = bootstrap::data_plane::spawn_data_plane_cores(
         config,
@@ -233,7 +234,7 @@ pub(crate) async fn bootstrap_data_plane(
         watermark_store,
         trigger_dlq,
         cluster_handle,
-        _core_handles,
+        core_handles,
         replay_done,
     })
 }
