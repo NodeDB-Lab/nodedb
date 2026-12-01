@@ -19,7 +19,8 @@ use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 
 use super::classify::{
-    ColumnarCollections, classify_columnar_op, classify_document_op, classify_kv_op,
+    ColumnarCollections, OverlayResolveTargets, classify_columnar_op, classify_document_op,
+    classify_kv_op,
 };
 use super::columnar_image::ColumnarCollectionImages;
 use super::doc_ordinal::DocOrdinals;
@@ -64,16 +65,11 @@ impl CoreLoop {
         plans: &[PhysicalPlan],
         sink: &mut RedoSink,
     ) -> crate::Result<()> {
-        self.resolve_txn_ops(task, tid, txn_id, plans, sink)?;
+        let kv_collections = self.resolve_txn_ops(task, tid, txn_id, plans, sink)?;
         // Rows only a trigger body staged commit under `Trigger`, so they fire
         // no trigger. A transaction no client wrote lists none.
         // A row is named as its event names it: the overlay keys a KV row by
         // its key in hex, and its event by the key's text.
-        let kv_collections: BTreeSet<&str> = plans
-            .iter()
-            .filter(|plan| matches!(plan, PhysicalPlan::Kv(_)))
-            .filter_map(PhysicalPlan::collection)
-            .collect();
         let body = self
             .txn_overlays
             .get(&txn_id)
@@ -130,7 +126,7 @@ impl CoreLoop {
         txn_id: TxnId,
         plans: &[PhysicalPlan],
         ops: &mut RedoSink,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<BTreeSet<String>> {
         let sub_record_budget = ops.sub_record_budget();
         let mut kv_collections: BTreeSet<String> = BTreeSet::new();
         let mut doc_collections: BTreeSet<String> = BTreeSet::new();
@@ -208,6 +204,18 @@ impl CoreLoop {
             }
         }
 
+        self.classify_overlay_only_collections(
+            task.request.database_id,
+            tid,
+            txn_id,
+            plans,
+            &mut OverlayResolveTargets {
+                kv: &mut kv_collections,
+                doc: &mut doc_collections,
+                columnar: &mut columnar_collections,
+                vector_primary: &mut vector_primary_collections,
+            },
+        );
         let reads_overlay = !kv_collections.is_empty()
             || !doc_collections.is_empty()
             || !graph_collections.is_empty()
@@ -373,7 +381,7 @@ impl CoreLoop {
         // from the plan, after every staged write of the transaction.
         self.open_restored_arrays(plans)?;
         self.serialize_restored_batches(task.request.database_id, tid, plans, ops)?;
-        Ok(())
+        Ok(kv_collections)
     }
 
     /// Refuse a session resolve whose writes live in a staging overlay this

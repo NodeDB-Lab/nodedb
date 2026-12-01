@@ -401,4 +401,94 @@ mod tests {
         );
         assert!(read_part(&mut core, txn, 1, 1024).is_ok());
     }
+
+    #[test]
+    fn overlay_only_open_resolve_cursor_resolves_without_cp_plans() {
+        let (mut core, _dir) = make_core();
+        core.query_tuning.max_txn_overlay_bytes = 0;
+        let txn = TxnId::new(84);
+        let coll = (DatabaseId::DEFAULT, TenantId::new(TID), "docs".to_string());
+        for n in 0..40u32 {
+            let mut obj = std::collections::HashMap::new();
+            obj.insert(
+                "id".to_owned(),
+                nodedb_types::Value::String(format!("d{n:03}")),
+            );
+            let body = nodedb_types::value_to_msgpack(&nodedb_types::Value::Object(obj))
+                .expect("encode document");
+            core.txn_overlay_mut(txn)
+                .insert_put(
+                    coll.clone(),
+                    n + 1,
+                    &nodedb_types::RowIdentity::from_user_key(format!("d{n:03}")),
+                    body,
+                )
+                .expect("stage doc");
+        }
+        let task = make_task();
+        let whole = core.execute_resolve_txn(&task, TID, txn, &[]);
+        assert_eq!(whole.status, Status::Ok, "{whole:?}");
+        let whole = RedoRecord::from_bytes(whole.payload.as_bytes()).expect("whole redo");
+        assert_eq!(whole.ops.len(), 40);
+
+        let first = core
+            .open_resolve_cursor(
+                &task,
+                TID,
+                PartRequest {
+                    txn_id: txn,
+                    part: 0,
+                    max_part_bytes: 1024,
+                },
+                &[],
+            )
+            .expect("open overlay-only resolve cursor");
+        let opened = first.opened.clone().expect("part 0 reports opened");
+        assert_eq!(opened.op_count, 40);
+        assert!(!first.done);
+        let mut joined = first.bytes;
+        let mut next = 1u32;
+        loop {
+            let resp = core.execute_resolve_txn_part(
+                &task,
+                TID,
+                PartRequest {
+                    txn_id: txn,
+                    part: next,
+                    max_part_bytes: 1024,
+                },
+                &[],
+            );
+            assert_eq!(resp.status, Status::Ok, "{resp:?}");
+            let part: ResolvedTxnPart =
+                zerompk::from_msgpack(resp.payload.as_bytes()).expect("decode part");
+            joined.extend_from_slice(&part.bytes);
+            if part.done {
+                break;
+            }
+            next += 1;
+        }
+        assert_eq!(joined.len() as u64, opened.len);
+        let (sources, ops, changes) = decode_lists(&joined);
+        assert_eq!(ops.len(), whole.ops.len());
+        for (got, expected) in ops.iter().zip(&whole.ops) {
+            assert_eq!(got.record_type, expected.record_type);
+            let mut got_val = nodedb_types::value_from_msgpack(&got.payload).expect("decode got");
+            let mut exp_val =
+                nodedb_types::value_from_msgpack(&expected.payload).expect("decode expected");
+            // Document redo sub-records stamp wall-clock nanoseconds at index 5.
+            if let (nodedb_types::Value::Array(g), nodedb_types::Value::Array(e)) =
+                (&mut got_val, &mut exp_val)
+                && g.len() == 8
+                && e.len() == 8
+            {
+                g[5] = nodedb_types::Value::Null;
+                e[5] = nodedb_types::Value::Null;
+            }
+            assert_eq!(got_val, exp_val);
+        }
+        assert_eq!(changes, whole.row_changes);
+        assert_eq!(sources, whole.row_sources);
+        assert!(!core.resolve_cursors.is_open(txn));
+    }
 }

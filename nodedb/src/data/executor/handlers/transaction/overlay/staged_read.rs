@@ -8,10 +8,12 @@
 //! runs through bounded buffers.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use nodedb_types::RowIdentity;
 
 use super::staged::{CollKey, Staged, TxnOverlay};
+use crate::types::{DatabaseId, TenantId};
 
 impl TxnOverlay {
     /// Every staged `(surrogate, Staged)` pair of a collection, in ascending
@@ -88,6 +90,34 @@ impl TxnOverlay {
                 .collections
                 .values()
                 .all(|overlay| overlay.by_surrogate.is_empty())
+    }
+
+    /// Collection names in `(database_id, tenant_id)` that hold non-empty
+    /// staged entries or truncate markers, sorted and deduplicated.
+    pub fn staged_collections_in_scope(
+        &self,
+        database_id: DatabaseId,
+        tenant_id: TenantId,
+    ) -> Vec<String> {
+        let mut collections = BTreeSet::new();
+        for ((db, tid, collection), overlay) in &self.collections {
+            if *db == database_id && *tid == tenant_id && !overlay.is_empty() {
+                collections.insert(collection.clone());
+            }
+        }
+        for (db, tid, collection) in self.truncated.keys() {
+            if *db == database_id && *tid == tenant_id {
+                collections.insert(collection.clone());
+            }
+        }
+        collections.into_iter().collect()
+    }
+
+    /// Whether `coll_key` carries any staged KV TTL delta (`EXPIRE` / `PERSIST`).
+    pub fn has_ttl_deltas(&self, coll_key: &CollKey) -> bool {
+        self.collections
+            .get(coll_key)
+            .is_some_and(|overlay| !overlay.ttl_by_surrogate.is_empty())
     }
 
     /// Total number of staged rows across all collections. Counts each row
