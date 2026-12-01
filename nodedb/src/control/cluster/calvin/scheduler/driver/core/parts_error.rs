@@ -45,6 +45,13 @@ pub(in crate::control::cluster::calvin::scheduler::driver::core) enum PartsError
         received: usize,
         total_len: u64,
     },
-    #[error("local plans do not encode: {source}")]
-    PlansDoNotEncode { source: zerompk::Error },
+    #[error("part spill {action} failed: {source}")]
+    SpillIo {
+        action: &'static str,
+        source: std::io::Error,
+    },
+    #[error("part spill error recorded earlier: {detail}")]
+    SpillFailed { detail: String },
+    #[error("slice config pins are missing or invalid: {detail}")]
+    InvalidPins { detail: String },
 }

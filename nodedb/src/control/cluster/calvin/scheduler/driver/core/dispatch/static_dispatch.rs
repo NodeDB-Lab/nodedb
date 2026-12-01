@@ -138,6 +138,10 @@ impl Scheduler {
         txn_id: TxnId,
         lock_owner: TxnId,
     ) {
+        if txn.tx_class.multi_part.is_some() {
+            self.dispatch_multi_part_static(txn, txn_id, lock_owner);
+            return;
+        }
         let tenant_id = txn.tx_class.tenant_id;
         let epoch = txn.epoch;
         let position = txn.position;

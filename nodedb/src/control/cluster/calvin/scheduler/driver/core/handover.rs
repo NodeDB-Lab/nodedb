@@ -126,7 +126,8 @@ impl Scheduler {
 /// or waits on a step only the leader takes.
 fn leader_drives(state: CommitState) -> bool {
     match state {
-        CommitState::Staged
+        CommitState::StagingParts { .. }
+        | CommitState::Staged
         | CommitState::AwaitingVerdict
         | CommitState::AwaitingResolveTurn
         | CommitState::AwaitingRedoResolve

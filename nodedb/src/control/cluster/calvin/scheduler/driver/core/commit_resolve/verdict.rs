@@ -78,7 +78,8 @@ impl Scheduler {
                 }
             }
             CommitState::AwaitingVerdict => self.resume_parked(txn_id, committed, writes),
-            CommitState::Staged
+            CommitState::StagingParts { .. }
+            | CommitState::Staged
             | CommitState::ReadingPassive
             | CommitState::AwaitingResolveTurn
             | CommitState::AwaitingRedoResolve

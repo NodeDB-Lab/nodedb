@@ -301,6 +301,7 @@ impl Scheduler {
             .filter_map(|(txn_id, pending)| match pending.commit_state {
                 CommitState::AwaitingRedoApply { proposed } => Some((*txn_id, proposed)),
                 CommitState::Following
+                | CommitState::StagingParts { .. }
                 | CommitState::Staged
                 | CommitState::AwaitingVerdict
                 | CommitState::AwaitingResolveTurn

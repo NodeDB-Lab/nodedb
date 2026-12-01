@@ -367,6 +367,7 @@ impl Scheduler {
         // The txn restages no more, and no barrier of it opens again.
         let held_log = self.barrier_logs.contains_key(&txn_id);
         self.forget_held_state(txn_id);
+        self.parts.remove_assembly(txn_id);
         // Release this txn's locks. `release` promotes any waiter queued behind
         // each freed key to holder (moving it pending -> held) and returns the
         // fully-promoted ids. Those ids are already holders in the table the

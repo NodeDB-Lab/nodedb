@@ -24,6 +24,10 @@ use crate::types::RequestId;
 pub(in crate::control::cluster::calvin::scheduler::driver::core) enum DispatchStep {
     /// `CalvinExecuteStatic` stage of a static txn.
     StageStatic,
+    /// `CalvinStagePart` step of a multi-part streamed stage.
+    StagePart,
+    /// `CalvinStageFinish` step completing a multi-part streamed stage.
+    StageFinish,
     /// `CalvinExecuteActive` stage of a dependent-read txn.
     StageActive,
     /// `CalvinExecutePassive` read of a dependent-read txn.
@@ -44,6 +48,8 @@ impl DispatchStep {
     fn is_awaited(self) -> bool {
         match self {
             Self::StageStatic
+            | Self::StagePart
+            | Self::StageFinish
             | Self::StageActive
             | Self::ReadPassive
             | Self::Resolve
@@ -219,7 +225,10 @@ impl Scheduler {
         error: crate::Error,
     ) {
         let halt_step = match step {
-            DispatchStep::StageStatic | DispatchStep::StageActive => HaltStep::Stage,
+            DispatchStep::StageStatic
+            | DispatchStep::StagePart
+            | DispatchStep::StageFinish
+            | DispatchStep::StageActive => HaltStep::Stage,
             DispatchStep::ReadPassive => HaltStep::PassiveRead,
             DispatchStep::Resolve => HaltStep::Resolve,
             DispatchStep::Drop | DispatchStep::Discard => HaltStep::Drop,
@@ -281,7 +290,10 @@ impl Scheduler {
         resp_rx: crate::control::ResponseReceiver,
     ) {
         match step {
-            DispatchStep::StageStatic | DispatchStep::StageActive => {
+            DispatchStep::StageStatic
+            | DispatchStep::StagePart
+            | DispatchStep::StageFinish
+            | DispatchStep::StageActive => {
                 self.metrics.record_dispatch();
                 if let Some(pending) = self.pending.get_mut(&txn_id) {
                     // no-determinism: dispatch_time is executor-latency observability, off-WAL

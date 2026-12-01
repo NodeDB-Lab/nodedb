@@ -254,7 +254,7 @@ fn frozen_or_staged_reply(
             contract
                 .plans
                 .iter()
-                .any(|plan| pending.returning.plan_indexes.contains(&plan.plan_index))
+                .any(|plan| pending.returning.contains_global(plan.plan_index))
         });
     if holds_contract {
         nodedb_physical::physical_plan::CalvinReplySpec::Frozen

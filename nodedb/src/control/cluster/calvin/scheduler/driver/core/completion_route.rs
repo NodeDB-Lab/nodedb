@@ -70,6 +70,9 @@ impl Scheduler {
         self.metrics.record_executor_txn_duration_ms(elapsed_ms);
 
         match commit_state {
+            CommitState::StagingParts { .. } => {
+                self.handle_stage_part_completion(txn_id, response);
+            }
             CommitState::Staged => {
                 // Stage failures remain participants in the barrier:
                 // `resolve_staged_commit` proposes the response's abort vote,

@@ -31,6 +31,10 @@ impl Scheduler {
             nodedb_types::Value,
         >,
     ) {
+        if txn.tx_class.multi_part.is_some() {
+            self.dispatch_multi_part_active(txn, txn_id, lock_owner);
+            return;
+        }
         let request_id = self.next_request_id();
         let tenant_id = txn.tx_class.tenant_id;
         let epoch = txn.epoch;

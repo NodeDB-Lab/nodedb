@@ -155,7 +155,8 @@ impl Scheduler {
 /// Whether a txn in `state` holds staged state on this node's core.
 fn holds_staged_state(state: CommitState) -> bool {
     match state {
-        CommitState::Staged
+        CommitState::StagingParts { .. }
+        | CommitState::Staged
         | CommitState::AwaitingVerdict
         | CommitState::AwaitingResolveTurn
         | CommitState::AwaitingRedoResolve

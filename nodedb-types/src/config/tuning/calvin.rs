@@ -64,6 +64,10 @@ fn default_restage_backoff_ms() -> u64 {
     100
 }
 
+fn default_parts_spill_threshold_bytes() -> usize {
+    256 * 1024
+}
+
 /// Tuning knobs for the Calvin scheduler that runs per hosted vShard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalvinTuning {
@@ -133,6 +137,11 @@ pub struct CalvinTuning {
     /// before, at most 60 seconds.
     #[serde(default = "default_restage_backoff_ms")]
     pub restage_backoff_ms: u64,
+
+    /// Per-transaction received part byte limit above which a multi-part
+    /// Calvin transaction spills its received parts to disk.
+    #[serde(default = "default_parts_spill_threshold_bytes")]
+    pub parts_spill_threshold_bytes: usize,
 }
 
 impl Default for CalvinTuning {
@@ -149,6 +158,7 @@ impl Default for CalvinTuning {
             redo_stream_batch_bytes: default_redo_stream_batch_bytes(),
             restage_attempts: default_restage_attempts(),
             restage_backoff_ms: default_restage_backoff_ms(),
+            parts_spill_threshold_bytes: default_parts_spill_threshold_bytes(),
         }
     }
 }
@@ -171,6 +181,7 @@ mod tests {
         assert_eq!(t.redo_stream_batch_bytes, 1024 * 1024);
         assert_eq!(t.restage_attempts, 5);
         assert_eq!(t.restage_backoff_ms, 100);
+        assert_eq!(t.parts_spill_threshold_bytes, 256 * 1024);
     }
 
     #[test]

@@ -73,6 +73,21 @@ impl Scheduler {
         txn: &SequencedTxn,
         txn_id: TxnId,
     ) -> SliceScope {
+        if txn.tx_class.multi_part.is_some() {
+            return match self.validate_multi_part(txn, txn_id) {
+                Ok(meta) => meta.scope,
+                Err(error) => {
+                    tracing::debug!(
+                        vshard_id = self.vshard_id,
+                        epoch = txn_id.epoch,
+                        position = txn_id.position,
+                        %error,
+                        "calvin: follower holds a multi-part txn whose parts the leader rejects"
+                    );
+                    SliceScope::of_plans(&[])
+                }
+            };
+        }
         let local = super::super::super::helpers::decode_plans(txn.plans()).and_then(|plans| {
             self.local_calvin_plans(
                 plans,

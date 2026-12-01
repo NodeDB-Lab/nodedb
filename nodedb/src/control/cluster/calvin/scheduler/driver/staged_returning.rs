@@ -18,12 +18,22 @@ use crate::control::server::shared::returning::precommit::{
 use crate::control::wal_replication::types::FrozenRejection;
 use crate::data::executor::response_codec::{StagedPlanImages, StagedReturningImages};
 
+/// Sparse returning index mapping retained for multi-part transactions so
+/// non-RETURNING plans consume zero bytes of index tracking in RAM.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SparseReturningIndexes {
+    pub slice_to_global: BTreeMap<u32, u32>,
+    pub global_set: BTreeSet<u32>,
+}
+
 /// The `RETURNING` state of one staged slice.
 #[derive(Debug, Default)]
 pub(super) struct StagedReturning {
     /// The index in the class's plan batch of each plan in this vShard's
     /// local slice, in slice order. Empty when no plan carries `RETURNING`.
     pub plan_indexes: Vec<u32>,
+    /// Sparse map used by multi-part transactions (`Some` even when empty).
+    pub sparse_indexes: Option<SparseReturningIndexes>,
     /// The prepared rows of every local `RETURNING` plan, keyed by its index
     /// in the class's plan batch. Each plan keeps its own rows.
     pub images: BTreeMap<u32, Vec<PreparedReturningRow>>,
@@ -115,6 +125,31 @@ impl StagedReturning {
         returning
     }
 
+    /// Multi-part constructor holding ONLY `RETURNING` / contract plan
+    /// mappings (`local_slice_index -> global_task_index`).
+    pub(super) fn of_multi_part(
+        slice_to_global: BTreeMap<u32, u32>,
+        transcripts: Arc<TxnTranscripts>,
+    ) -> Self {
+        let global_set = slice_to_global.values().copied().collect();
+        Self {
+            sparse_indexes: Some(SparseReturningIndexes {
+                slice_to_global,
+                global_set,
+            }),
+            transcripts,
+            ..Self::default()
+        }
+    }
+
+    /// Whether global task index `global_index` belongs to this local slice.
+    pub(super) fn contains_global(&self, global_index: u32) -> bool {
+        match &self.sparse_indexes {
+            Some(sparse) => sparse.global_set.contains(&global_index),
+            None => self.plan_indexes.contains(&global_index),
+        }
+    }
+
     /// Drop everything a stage and its evaluation left, and keep the plan
     /// indexes and the transcripts. A leader that hands the txn back to
     /// following holds no images, no frozen reply and no evaluation in
@@ -167,6 +202,14 @@ impl StagedReturning {
 
     /// The class plan index of the plan at `slice` in the local slice.
     fn class_index(&self, slice: u32) -> Result<u32, String> {
+        if let Some(sparse) = &self.sparse_indexes {
+            return sparse.slice_to_global.get(&slice).copied().ok_or_else(|| {
+                format!(
+                    "the stage answered images for local plan {slice}, which has no sparse \
+                     RETURNING mapping"
+                )
+            });
+        }
         usize::try_from(slice)
             .ok()
             .and_then(|slice| self.plan_indexes.get(slice))

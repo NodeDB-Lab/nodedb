@@ -311,6 +311,11 @@ impl Scheduler {
             let mr = multi_raft.lock().unwrap_or_else(|p| p.into_inner());
             (mr.leader_board(), mr.routing())
         };
+        let parts = super::parts::PartsState::new(
+            Some(shared.data_dir.as_path()),
+            vshard_id,
+            config.parts_spill_threshold_bytes,
+        );
         let scheduler = Self {
             vshard_id,
             receiver,
@@ -350,7 +355,7 @@ impl Scheduler {
             intake: IntakeGate::default(),
             halt: HaltLatch::default(),
             metadata_hold: None,
-            parts: Default::default(),
+            parts,
             install_gate,
             returning_evals: super::returning_eval::ReturningEvals::new(),
         };
