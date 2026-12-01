@@ -190,6 +190,8 @@ pub(super) async fn finish_committed<D: TxnDataPlane>(txn: CommittedTxn<'_, D>) 
         )
         .await
     {
+        sessions.close_non_hold_cursors(session_id);
+        sessions.discard_pending_notifies(session_id);
         return CommitOutcome::Aborted {
             reason: AbortReason::DdlPropose(error),
         };

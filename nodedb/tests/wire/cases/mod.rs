@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
+mod abort_commit_cleanup;
 mod aggregate_cache_delete_invalidation;
 mod aggregate_dispersion;
 mod aggregate_filter_clause;

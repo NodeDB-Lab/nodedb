@@ -77,7 +77,8 @@ pub async fn run_commit(
     let read_vshards = match read_vshards_of(&read_set) {
         Ok(vshards) => vshards,
         Err(error) => {
-            reservation_release::release_and_rollback(state, sessions, session_id).await;
+            reservation_release::release_and_rollback(state, sessions, session_id, identity, dp)
+                .await;
             return CommitOutcome::Aborted {
                 reason: AbortReason::Dispatch(error),
             };
@@ -90,7 +91,8 @@ pub async fn run_commit(
     let metering_scopes = match resolve_buffered_write_scopes(state, identity, &buffered) {
         Ok(scopes) => scopes,
         Err(error) => {
-            reservation_release::release_and_rollback(state, sessions, session_id).await;
+            reservation_release::release_and_rollback(state, sessions, session_id, identity, dp)
+                .await;
             return CommitOutcome::Aborted {
                 reason: AbortReason::Dispatch(error),
             };
@@ -118,7 +120,10 @@ pub async fn run_commit(
         let ddl_compensation = match begin_ddl(state, sessions, session_id).await {
             Ok(result) => result,
             Err(error) => {
-                reservation_release::release_and_rollback(state, sessions, session_id).await;
+                reservation_release::release_and_rollback(
+                    state, sessions, session_id, identity, dp,
+                )
+                .await;
                 return CommitOutcome::Aborted {
                     reason: AbortReason::DdlPropose(error),
                 };
@@ -132,7 +137,8 @@ pub async fn run_commit(
         // finalize to compensate.
         if let Some(reason) = commit_publishes(state, tenant_id, publishes).await {
             compensate_finalized_ddl(state, &ddl_compensation).await;
-            reservation_release::release_and_rollback(state, sessions, session_id).await;
+            reservation_release::release_and_rollback(state, sessions, session_id, identity, dp)
+                .await;
             return CommitOutcome::Aborted { reason };
         }
     } else {
@@ -146,7 +152,8 @@ pub async fn run_commit(
             sessions,
             session_id,
         ) {
-            reservation_release::release_and_rollback(state, sessions, session_id).await;
+            reservation_release::release_and_rollback(state, sessions, session_id, identity, dp)
+                .await;
             return CommitOutcome::Aborted { reason };
         }
         // Reserve and finalize the buffered DDL BEFORE dispatching any
@@ -160,7 +167,10 @@ pub async fn run_commit(
         ) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                reservation_release::release_and_rollback(state, sessions, session_id).await;
+                reservation_release::release_and_rollback(
+                    state, sessions, session_id, identity, dp,
+                )
+                .await;
                 return CommitOutcome::Aborted {
                     reason: AbortReason::Dispatch(error),
                 };
@@ -169,7 +179,10 @@ pub async fn run_commit(
         let ddl_compensation = match begin_ddl(state, sessions, session_id).await {
             Ok(result) => result,
             Err(error) => {
-                reservation_release::release_and_rollback(state, sessions, session_id).await;
+                reservation_release::release_and_rollback(
+                    state, sessions, session_id, identity, dp,
+                )
+                .await;
                 return CommitOutcome::Aborted {
                     reason: AbortReason::DdlPropose(error),
                 };
@@ -470,5 +483,119 @@ mod tests {
         ));
         assert!(sessions.dp_staged_markers(addr).is_empty());
         assert_eq!(sessions.transaction_state(addr), TransactionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn aborted_commit_drops_overlay_and_discards_pending_notifies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = std::sync::Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("test.wal")).expect("wal"),
+        );
+        let (dispatcher, _data_sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let sessions = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:5321".parse().expect("addr");
+        sessions.ensure_session(addr);
+        sessions.begin(addr).expect("begin");
+        let id = SessionId::from(&addr);
+
+        let drop_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct RecordingAbortDp(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl TxnDataPlane for RecordingAbortDp {
+            fn dispatch_no_wal<'a>(
+                &'a self,
+                task: PhysicalTask,
+            ) -> Pin<Box<dyn Future<Output = crate::Result<Response>> + Send + 'a>> {
+                let drop_count = self.0.clone();
+                Box::pin(async move {
+                    if matches!(
+                        task.plan,
+                        crate::bridge::envelope::PhysicalPlan::Meta(
+                            nodedb_physical::physical_plan::meta::MetaOp::DropTxnOverlay { .. }
+                        )
+                    ) {
+                        drop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(Response {
+                        request_id: crate::types::RequestId::new(1),
+                        status: crate::bridge::envelope::Status::Ok,
+                        attempt: 1,
+                        partial: false,
+                        payload: crate::bridge::envelope::Payload::empty(),
+                        watermark_lsn: crate::types::Lsn::ZERO,
+                        read_vshards: crate::types::ReadShards::new(),
+                        error_code: None,
+                        stage_vote: None,
+                        write_set: Vec::new(),
+                    })
+                })
+            }
+
+            fn event_source(&self) -> crate::event::EventSource {
+                crate::event::EventSource::User
+            }
+        }
+
+        // Buffer a write (no block snapshot), buffer a pending NOTIFY, and
+        // enqueue a read entry with no snapshot so `read_snapshot_ordinal`
+        // aborts COMMIT cleanly after staging.
+        let (_sub, mut notify_rx) =
+            state
+                .notify_bus
+                .listen(DatabaseId::DEFAULT, TenantId::new(1), "ch");
+        sessions.buffer_notify(id, DatabaseId::DEFAULT, "ch".into(), "aborted".into());
+        assert!(sessions.buffer_write(
+            id,
+            PhysicalTask {
+                tenant_id: TenantId::new(1),
+                vshard_id: VShardId::new(0),
+                database_id: DatabaseId::DEFAULT,
+                plan: crate::bridge::envelope::PhysicalPlan::Kv(
+                    nodedb_physical::physical_plan::KvOp::Put {
+                        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+                        collection: nodedb_types::QualifiedCollection::new(
+                            DatabaseId::DEFAULT,
+                            "c"
+                        ),
+                        key: b"k".to_vec(),
+                        value: b"v".to_vec(),
+                        ttl_ms: 0,
+                        surrogate: nodedb_types::Surrogate::new(1),
+                        returning: None,
+                        rls_filters: Vec::new(),
+                        provenance: None,
+                    },
+                ),
+                post_set_op: nodedb_physical::physical_task::PostSetOp::None,
+                txn_id: None,
+            },
+        ));
+        sessions.record_read_entries(
+            id,
+            vec![ReadSetEntry {
+                engine: EngineTag::Kv,
+                database_id: DatabaseId::DEFAULT,
+                tenant_id: TenantId::new(1),
+                collection: "default.c".into(),
+                key: ReadKey::Predicate,
+                observed_at: None,
+                home: None,
+            }],
+        );
+
+        let dp = RecordingAbortDp(drop_count.clone());
+        let outcome = run_commit(&sessions, id, &identity(), &state, &dp).await;
+        assert!(matches!(outcome, CommitOutcome::Aborted { .. }));
+        assert_eq!(drop_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!sessions.is_in_transaction_block(addr));
+
+        // Committing a fresh block must deliver zero stale notifications.
+        sessions.begin(addr).expect("re-begin");
+        let next_outcome = run_commit(&sessions, id, &identity(), &state, &UnreachedDp).await;
+        assert!(matches!(next_outcome, CommitOutcome::Committed));
+        assert!(
+            notify_rx.try_recv().is_err(),
+            "stale notify must be discarded on abort",
+        );
     }
 }

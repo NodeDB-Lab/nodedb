@@ -4,9 +4,11 @@
 
 use nodedb_cluster::calvin::types::ReleaseReason;
 
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::connection::SessionId;
+use super::outcome::TxnDataPlane;
 use super::store::SessionStore;
 
 /// Drain and release every read reservation this session holds, routing one
@@ -29,36 +31,22 @@ pub(super) async fn release_session_reservations(
     }
 }
 
-/// Standard COMMIT/abort teardown: release the transaction's read reservations
-/// (with `ReleaseReason::Abort`) while the reservation owner is still set, THEN
-/// roll the session back to `Idle` and free any pending GAP_FREE sequence
-/// reservations. Ordering matters — `rollback_with_gap_free` clears the owner,
-/// so the release must run first. Used by every COMMIT abort branch that must
-/// leave the session idle without persisting; the transport adapters map
-/// `Aborted` to a wire error and never roll back afterward, so each abort branch
-/// owns its rollback.
+/// Standard COMMIT/abort teardown: shares [`super::lifecycle::run_rollback`]
+/// so an aborted COMMIT tears down read reservations, Data-Plane staging
+/// overlays, GAP_FREE sequence reservations, non-HOLD cursors, pending NOTIFY
+/// messages, and buffered DDL identically to explicit `ROLLBACK`.
 pub(super) async fn release_and_rollback(
     state: &SharedState,
     sessions: &SessionStore,
     session_id: SessionId,
+    identity: &AuthenticatedIdentity,
+    dp: &impl TxnDataPlane,
 ) {
-    release_session_reservations(state, sessions, session_id, ReleaseReason::Abort).await;
-    rollback_with_gap_free(sessions, session_id, state);
-}
-
-/// Roll the session back to `Idle` and release any pending GAP_FREE sequence
-/// reservations.
-fn rollback_with_gap_free(sessions: &SessionStore, session_id: SessionId, state: &SharedState) {
-    if let Ok(reservations) = sessions.rollback(session_id) {
-        for handle in &reservations {
-            let key = handle.sequence_key.clone();
-            let registry = &state.sequence_registry;
-            registry.gap_free_manager().rollback(handle, || {
-                let map = registry.sequences_read();
-                if let Some(h) = map.get(&key) {
-                    h.rollback_one();
-                }
-            });
-        }
+    // The caller reports why the COMMIT aborted. A teardown error is logged
+    // so it does not replace that reason; the lease reaper reclaims what stays.
+    if let Err(error) =
+        super::lifecycle::run_rollback(sessions, session_id, identity, state, dp).await
+    {
+        tracing::warn!(%error, "teardown of an aborted COMMIT did not complete");
     }
 }
