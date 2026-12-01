@@ -19,7 +19,8 @@ use super::super::super::result::DdlError;
 
 /// Map SQL type name to Arrow DataType.
 pub(super) fn sql_type_to_arrow(sql_type: &str) -> Option<DataType> {
-    match sql_type.to_uppercase().as_str() {
+    let normalized = sql_type.trim().to_uppercase();
+    match normalized.as_str() {
         "TEXT" | "VARCHAR" | "STRING" => Some(DataType::Utf8),
         "INT" | "INT4" | "INTEGER" => Some(DataType::Int32),
         "INT2" | "SMALLINT" => Some(DataType::Int16),
@@ -28,8 +29,32 @@ pub(super) fn sql_type_to_arrow(sql_type: &str) -> Option<DataType> {
         "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" => Some(DataType::Float64),
         "BOOL" | "BOOLEAN" => Some(DataType::Boolean),
         "BYTEA" | "BINARY" => Some(DataType::Binary),
-        _ => None,
+        "DECIMAL" | "NUMERIC" => Some(DataType::Decimal128(38, 10)),
+        _ => parse_parameterized_decimal(&normalized),
     }
+}
+
+fn parse_parameterized_decimal(sql_type: &str) -> Option<DataType> {
+    let rest = sql_type
+        .strip_prefix("DECIMAL")
+        .or_else(|| sql_type.strip_prefix("NUMERIC"))?
+        .trim();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let mut parts = inner.split(',').map(str::trim);
+    let precision: u8 = parts.next()?.parse().ok()?;
+    let scale: i8 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some()
+        || precision == 0
+        || precision > 38
+        || scale < 0
+        || scale as u8 > precision
+    {
+        return None;
+    }
+    Some(DataType::Decimal128(precision, scale))
 }
 
 // ─── Identifier & parameter parsing ──────────────────────────────────────────
@@ -62,7 +87,7 @@ pub(super) fn parse_parameters(params_str: &str) -> Result<Vec<FunctionParam>, D
     }
 
     let mut params = Vec::new();
-    for part in trimmed.split(',') {
+    for part in split_top_level_commas(trimmed) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -90,6 +115,46 @@ pub(super) fn parse_parameters(params_str: &str) -> Result<Vec<FunctionParam>, D
         });
     }
     Ok(params)
+}
+
+fn find_whitespace_bounded_kw(haystack: &str, kw: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = find_ascii_case_insensitive(&haystack[offset..], kw) {
+        let start = offset + rel;
+        let end = start + kw.len();
+        let before_ok = start > 0 && haystack.as_bytes()[start - 1].is_ascii_whitespace();
+        let after_ok = haystack
+            .as_bytes()
+            .get(end)
+            .is_none_or(|b| b.is_ascii_whitespace());
+        if before_ok && after_ok {
+            return Some(start);
+        }
+        offset = start + 1;
+        while offset < haystack.len() && !haystack.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 /// Find the matching closing paren for the open paren at `start`.
@@ -194,20 +259,12 @@ pub(super) fn parse_function_header(
         .unwrap_or_default()
         .trim();
 
-    // Find the earliest terminator keyword to delimit the return type.
+    // Find the earliest terminator keyword to delimit the return type, allowing
+    // any ASCII whitespace (space, tab, newline) around the keyword.
     let mut earliest = after_returns.len();
     for term in terminators {
-        if let Some(pos) = find_ascii_case_insensitive(after_returns, term) {
-            earliest = earliest.min(pos);
-        }
-        // Handle keyword at end of string (no trailing space).
-        let trimmed_term = term.trim();
-        if after_returns.len() >= trimmed_term.len()
-            && after_returns
-                .get(after_returns.len() - trimmed_term.len()..)
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(trimmed_term))
-        {
-            let pos = after_returns.len() - trimmed_term.len();
+        let kw = term.trim();
+        if let Some(pos) = find_whitespace_bounded_kw(after_returns, kw) {
             earliest = earliest.min(pos);
         }
     }
@@ -248,6 +305,14 @@ mod tests {
         assert_eq!(sql_type_to_arrow("FLOAT"), Some(DataType::Float32));
         assert_eq!(sql_type_to_arrow("DOUBLE"), Some(DataType::Float64));
         assert_eq!(sql_type_to_arrow("BOOLEAN"), Some(DataType::Boolean));
+        assert_eq!(
+            sql_type_to_arrow("DECIMAL"),
+            Some(DataType::Decimal128(38, 10))
+        );
+        assert_eq!(
+            sql_type_to_arrow("NUMERIC(10, 2)"),
+            Some(DataType::Decimal128(10, 2))
+        );
         assert_eq!(sql_type_to_arrow("NONSENSE"), None);
     }
 

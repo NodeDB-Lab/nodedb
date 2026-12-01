@@ -28,12 +28,32 @@ pub struct ParsedCreateFunction {
 ///   AS <sql_expression> ;
 /// ```
 pub fn parse_create_function(sql: &str) -> Result<ParsedCreateFunction, DdlError> {
-    // Use shared header parser — SQL functions terminate return type at AS/volatility.
-    let header = parse_function_header(sql, &[" AS ", " IMMUTABLE ", " STABLE ", " VOLATILE "])?;
+    // Use shared header parser — SQL functions terminate return type at LANGUAGE/volatility/AS/BEGIN.
+    let header = parse_function_header(
+        sql,
+        &[
+            " AS ",
+            " LANGUAGE ",
+            " IMMUTABLE ",
+            " STABLE ",
+            " VOLATILE ",
+            " BEGIN ",
+            " BEGIN\n",
+            "\nBEGIN ",
+            "\nBEGIN\n",
+        ],
+    )?;
 
     let (volatility, body_part) = extract_volatility_and_body(&header.rest)?;
 
-    let body_sql = body_part.trim().trim_end_matches(';').trim().to_string();
+    let mut body_sql = body_part.trim().trim_end_matches(';').trim().to_string();
+    if body_sql.starts_with("$$") {
+        let stripped = body_sql
+            .strip_prefix("$$")
+            .and_then(|s| s.strip_suffix("$$"))
+            .ok_or_else(|| DdlError::new("42601", "unclosed $$ function body"))?;
+        body_sql = stripped.trim().trim_end_matches(';').trim().to_string();
+    }
     if body_sql.is_empty() {
         return Err(DdlError::new("42601", "function body is empty"));
     }
@@ -48,37 +68,71 @@ pub fn parse_create_function(sql: &str) -> Result<ParsedCreateFunction, DdlError
     })
 }
 
-/// Extract optional volatility keyword and the body after AS.
+/// Extract optional LANGUAGE SQL and volatility keywords and the body after AS (or BEGIN).
 fn extract_volatility_and_body(s: &str) -> Result<(FunctionVolatility, &str), DdlError> {
-    let mut rest = s;
+    let mut rest = s.trim();
     let mut volatility = FunctionVolatility::Immutable; // default
 
-    for kw in ["IMMUTABLE", "STABLE", "VOLATILE"] {
-        if s.get(..kw.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(kw))
-        {
-            volatility = FunctionVolatility::parse(kw).unwrap_or_default();
-            rest = s.get(kw.len()..).unwrap_or_default().trim();
+    loop {
+        if let Some(after_lang) = strip_prefix_word_ci(rest, "LANGUAGE") {
+            let after_lang = after_lang.trim_start();
+            let lang_end = after_lang
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(after_lang.len());
+            let lang = &after_lang[..lang_end];
+            if !lang.eq_ignore_ascii_case("SQL") {
+                return Err(DdlError::new(
+                    "42601",
+                    format!("unsupported function language: '{lang}'"),
+                ));
+            }
+            rest = after_lang[lang_end..].trim();
+            continue;
+        }
+        let mut matched_vol = false;
+        for kw in ["IMMUTABLE", "STABLE", "VOLATILE"] {
+            if let Some(after_vol) = strip_prefix_word_ci(rest, kw) {
+                volatility = FunctionVolatility::parse(kw).unwrap_or_default();
+                rest = after_vol.trim();
+                matched_vol = true;
+                break;
+            }
+        }
+        if !matched_vol {
             break;
         }
     }
 
-    let has_as = rest
-        .get(.."AS".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AS"));
-    let has_as_separator = rest
-        .as_bytes()
-        .get("AS".len())
-        .is_some_and(|byte| byte.is_ascii_whitespace());
-    if !has_as || !has_as_separator {
-        if has_as {
+    if let Some(after_as) = strip_prefix_word_ci(rest, "AS") {
+        let body = after_as.trim();
+        if body.is_empty() {
             return Err(DdlError::new("42601", "expected function body after AS"));
         }
-        return Err(DdlError::new("42601", "expected AS <body>"));
+        return Ok((volatility, body));
     }
-    let body = rest.get("AS".len()..).unwrap_or_default().trim();
+    if strip_prefix_word_ci(rest, "BEGIN").is_some() {
+        return Ok((volatility, rest));
+    }
+    if rest
+        .get(.."AS".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AS"))
+    {
+        return Err(DdlError::new("42601", "expected function body after AS"));
+    }
+    Err(DdlError::new("42601", "expected AS <body>"))
+}
 
-    Ok((volatility, body))
+fn strip_prefix_word_ci<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let prefix = s.get(..word.len())?;
+    if !prefix.eq_ignore_ascii_case(word) {
+        return None;
+    }
+    let next = s.as_bytes().get(word.len());
+    if next.is_none_or(|b| b.is_ascii_whitespace()) {
+        s.get(word.len()..)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -207,5 +261,34 @@ mod tests {
             err_msg.contains("side-effecting"),
             "error should reject side-effecting SQL, got: {err_msg}"
         );
+    }
+
+    #[test]
+    fn parse_decimal_param_and_language_sql_procedural_without_as() {
+        let sql = "CREATE OR REPLACE FUNCTION tier_label(amount DECIMAL) \
+                   RETURNS VARCHAR LANGUAGE SQL STABLE \
+                   BEGIN \
+                     IF amount > 1000 THEN RETURN 'premium'; \
+                     ELSIF amount > 100 THEN RETURN 'standard'; \
+                     ELSE RETURN 'basic'; \
+                     END IF; \
+                   END";
+        let parsed = parse_create_function(sql).unwrap();
+        assert_eq!(parsed.name, "tier_label");
+        assert_eq!(parsed.parameters[0].data_type, "DECIMAL");
+        assert_eq!(parsed.return_type, "VARCHAR");
+        assert_eq!(parsed.volatility, FunctionVolatility::Stable);
+        assert!(parsed.body_sql.starts_with("BEGIN"));
+    }
+
+    #[test]
+    fn parse_dollar_quoted_expression_with_language_sql() {
+        let sql = "CREATE OR REPLACE FUNCTION full_name(first VARCHAR, last VARCHAR) \
+                   RETURNS VARCHAR LANGUAGE SQL IMMUTABLE \
+                   AS $$ first || ' ' || last $$";
+        let parsed = parse_create_function(sql).unwrap();
+        assert_eq!(parsed.name, "full_name");
+        assert_eq!(parsed.volatility, FunctionVolatility::Immutable);
+        assert_eq!(parsed.body_sql, "first || ' ' || last");
     }
 }

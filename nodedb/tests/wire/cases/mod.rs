@@ -482,6 +482,7 @@ mod sql_from_less_select;
 mod sql_fts_negation;
 mod sql_fts_strict;
 mod sql_function_argument_types;
+mod sql_function_decimal_syntax;
 mod sql_generated_columns;
 mod sql_geometry_accessors;
 mod sql_geometry_predicate_arguments;
