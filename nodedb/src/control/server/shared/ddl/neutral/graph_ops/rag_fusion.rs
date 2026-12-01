@@ -62,7 +62,9 @@ pub async fn rag_fusion(
         identity.tenant_id.as_u64(),
         &collection,
     )?;
-    let (rrf_k, rrf_k_triple) = resolve_rrf_and_bm25(&params)?;
+    let resolved_rrf = resolve_rrf_and_bm25(&params)?;
+    let rrf_k = resolved_rrf.two_source;
+    let rrf_k_triple = resolved_rrf.triple;
     check_bm25_leg(
         state.credentials.catalog(),
         database_id,
@@ -182,22 +184,26 @@ pub async fn rag_fusion(
     Ok(vec![DdlResult::Rows(shaped)])
 }
 
+#[derive(Debug)]
+struct ResolvedRrfK {
+    two_source: (f64, f64),
+    triple: Option<(f64, f64, f64)>,
+}
+
 /// Validate RRF constants and resolve three-source BM25 parameters.
 ///
 /// Every RRF constant must be a positive finite number. A `BM25` clause must
 /// name its field with `ON '<field>'`; when `RRF_K` is omitted, three-source
 /// fusion defaults to `(60.0, 60.0, 60.0)`. Pairing `BM25` with a two-value
 /// `RRF_K` is refused rather than silently dropping the text leg.
-fn resolve_rrf_and_bm25(
-    params: &FusionParams,
-) -> Result<((f64, f64), Option<(f64, f64, f64)>), DdlError> {
+fn resolve_rrf_and_bm25(params: &FusionParams) -> Result<ResolvedRrfK, DdlError> {
     if let Some((vk, gk)) = params.rrf_k {
         validate_rrf_k(&[vk, gk])?;
     }
     if let Some((vk, tk, gk)) = params.rrf_k_triple {
         validate_rrf_k(&[vk, tk, gk])?;
     }
-    let rrf_k = params.rrf_k.unwrap_or((60.0, 60.0));
+    let two_source = params.rrf_k.unwrap_or((60.0, 60.0));
     if params.bm25_query.is_some() {
         if params.bm25_field.is_none() {
             return Err(ddl_err("42601", "BM25 clause requires ON '<field>'"));
@@ -210,9 +216,15 @@ fn resolve_rrf_and_bm25(
             ));
         }
         let triple = params.rrf_k_triple.unwrap_or((60.0, 60.0, 60.0));
-        return Ok((rrf_k, Some(triple)));
+        return Ok(ResolvedRrfK {
+            two_source,
+            triple: Some(triple),
+        });
     }
-    Ok((rrf_k, params.rrf_k_triple))
+    Ok(ResolvedRrfK {
+        two_source,
+        triple: params.rrf_k_triple,
+    })
 }
 
 fn validate_rrf_k(values: &[f64]) -> Result<(), DdlError> {
@@ -290,8 +302,15 @@ mod tests {
     }
 
     fn check(catalog: &SystemCatalog, params: &FusionParams) -> Result<(), DdlError> {
-        let (_, triple) = resolve_rrf_and_bm25(params)?;
-        check_bm25_leg(catalog, DatabaseId::DEFAULT, TENANT, "docs", params, triple)
+        let resolved = resolve_rrf_and_bm25(params)?;
+        check_bm25_leg(
+            catalog,
+            DatabaseId::DEFAULT,
+            TENANT,
+            "docs",
+            params,
+            resolved.triple,
+        )
     }
 
     /// The BM25 leg reads only a field a ready full-text index serves.
@@ -318,8 +337,8 @@ mod tests {
 
         let mut ok_params = bm25_on("title");
         ok_params.rrf_k_triple = None;
-        let (_, triple) = resolve_rrf_and_bm25(&ok_params).expect("default triple");
-        assert_eq!(triple, Some((60.0, 60.0, 60.0)));
+        let resolved = resolve_rrf_and_bm25(&ok_params).expect("default triple");
+        assert_eq!(resolved.triple, Some((60.0, 60.0, 60.0)));
         assert!(check(catalog, &ok_params).is_ok());
 
         let mut bad_field = bm25_on("ghost");

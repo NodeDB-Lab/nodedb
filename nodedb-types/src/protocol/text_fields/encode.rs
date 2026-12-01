@@ -140,6 +140,9 @@ impl zerompk::ToMessagePack for TextFields {
         write_opt_field!(writer, FID_ALLOWED_IDS, self.allowed_ids);
         write_opt_field!(writer, FID_VALID_FROM_MS, self.valid_from_ms);
         write_opt_field!(writer, FID_VALID_UNTIL_MS, self.valid_until_ms);
+        write_opt_field!(writer, FID_BM25_QUERY, self.bm25_query);
+        write_opt_field!(writer, FID_BM25_FIELD, self.bm25_field);
+        write_opt_field!(writer, FID_TEXT_K, self.text_k);
 
         Ok(())
     }
