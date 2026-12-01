@@ -185,15 +185,42 @@ fn parse_with_clause(s: &str) -> Result<(u64, u64, &str), DdlError> {
                     .map_err(|_| DdlError::new("42601", "invalid MAX_ITERATIONS value"))?;
             }
             "TIMEOUT" => {
-                timeout = kv[1]
-                    .parse()
-                    .map_err(|_| DdlError::new("42601", "invalid TIMEOUT value"))?;
+                timeout = parse_timeout_secs(kv[1])
+                    .ok_or_else(|| DdlError::new("42601", "invalid TIMEOUT value"))?;
             }
             _ => {}
         }
     }
 
     Ok((max_iter, timeout, rest))
+}
+
+fn parse_timeout_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let unquoted = if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        inner.trim()
+    } else {
+        trimmed
+    };
+    if unquoted.is_empty() {
+        return None;
+    }
+    let lower = unquoted.to_ascii_lowercase();
+    let (digits, mult) = if let Some(n) = lower.strip_suffix('d') {
+        (n.trim(), 86_400u64)
+    } else if let Some(n) = lower.strip_suffix('h') {
+        (n.trim(), 3_600u64)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n.trim(), 60u64)
+    } else if let Some(n) = lower.strip_suffix('s') {
+        (n.trim(), 1u64)
+    } else {
+        (lower.as_str(), 1u64)
+    };
+    digits.parse::<u64>().ok()?.checked_mul(mult)
 }
 
 #[cfg(test)]
@@ -242,5 +269,34 @@ mod tests {
         let sql = "CREATE PROCEDURE cleanup() AS BEGIN DELETE FROM temp; END";
         let parsed = parse_create_procedure(sql).unwrap();
         assert!(parsed.parameters.is_empty());
+    }
+
+    #[test]
+    fn parse_quoted_duration_timeout_in_with_clause() {
+        for (spec, expected) in [
+            ("'5s'", 5),
+            ("'2m'", 120),
+            ("'1h'", 3_600),
+            ("'1d'", 86_400),
+            ("'30'", 30),
+        ] {
+            let sql = format!(
+                "CREATE PROCEDURE p() WITH (TIMEOUT = {spec}, MAX_ITERATIONS = 1000) AS BEGIN RETURN; END"
+            );
+            let parsed = parse_create_procedure(&sql).unwrap();
+            assert_eq!(parsed.timeout_secs, expected, "TIMEOUT = {spec}");
+            assert_eq!(parsed.max_iterations, 1000);
+        }
+
+        assert!(
+            parse_create_procedure(
+                "CREATE PROCEDURE p() WITH (TIMEOUT = 'bogus') AS BEGIN RETURN; END"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_create_procedure("CREATE PROCEDURE p() WITH (TIMEOUT = '') AS BEGIN RETURN; END")
+                .is_err()
+        );
     }
 }
