@@ -225,6 +225,7 @@ mod h2_lone_graph_statement;
 mod hash_chain_copies;
 mod healthz_authorization_lease;
 mod healthz_calvin_readiness;
+mod http_provider_scan_materialize;
 mod http_result_projection;
 mod in_subquery_expr_lhs_555;
 mod in_subquery_limit_536;

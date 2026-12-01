@@ -59,6 +59,13 @@ pub(super) async fn run_task_loop(
     let metering_enabled = state.shared.metering_config.enabled;
 
     for task in tasks {
+        let task = crate::control::server::exchange::resolve::materialize_task_providers(
+            &state.shared,
+            identity,
+            task,
+        )
+        .await
+        .map_err(gateway_error)?;
         // Extracted before `task.plan` is cloned/moved into any branch below.
         let plan_metering_info = metering_enabled.then(|| PlanMeteringInfo::extract(&task.plan));
         // A spent hard quota refuses the task before it runs; charging below is
