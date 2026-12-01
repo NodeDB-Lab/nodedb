@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Direct operations that orchestrate on the Control Plane and never reach the
-//! Data Plane as a single op: `INSERT ... SELECT`, autocommit `MERGE`,
-//! autocommit `UPDATE ... FROM <source>`, and governed-predicate writes.
+//! Data Plane as a single op: autocommit `MERGE`, autocommit
+//! `UPDATE ... FROM <source>`, and governed-predicate writes.
 
 use nodedb_types::protocol::NativeResponse;
 
@@ -37,34 +37,17 @@ pub(super) async fn dispatch_orchestrated(
 ) -> Option<NativeResponse> {
     let tenant_id = ctx.tenant_id();
 
-    // `INSERT ... SELECT` orchestrates on the Control Plane; never reaches the
-    // Data Plane as a single op.
     if matches!(
         plan,
         PhysicalPlan::Document(nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. })
     ) {
-        let task = bare_task(ctx, plan, vshard_id);
-        // A copy into the source of a cross-shard materialized sum runs in the
-        // implicit transaction, which ships each balance to its target.
-        let needs_implicit_txn =
-            match statement_needs_implicit_txn(ctx.state, std::slice::from_ref(&task)) {
-                Ok(needs) => needs,
-                Err(error) => return Some(error_to_native(seq, &error)),
-            };
-        if !needs_implicit_txn {
-            let authorized = match super::sql_gateway::authorize_native_task(ctx, &task) {
-                Ok(authorized) => authorized,
-                Err(error) => return Some(error_to_native(seq, &error)),
-            };
-            let _request = ctx.state.tenant_request_guard(tenant_id);
-            let result =
-                crate::control::insert_select::run_authorized_insert_select(ctx.state, authorized)
-                    .await;
-            return Some(match result {
-                Ok(resp) => data_plane_response_to_native(ctx, seq, plan, &resp).await,
-                Err(e) => error_to_native(seq, &e),
-            });
-        }
+        return Some(error_to_native(
+            seq,
+            &crate::Error::Internal {
+                detail: "autocommit INSERT ... SELECT must execute inside an implicit transaction"
+                    .into(),
+            },
+        ));
     }
 
     // Autocommit `MERGE` orchestrates on the Control Plane; never reaches the

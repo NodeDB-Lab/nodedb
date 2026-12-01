@@ -275,6 +275,26 @@ impl TestServer {
         Self::connect_and_build(spawned, dir, AuthMode::Trust).await
     }
 
+    /// Spawn a single-core server with `[tuning.query] max_scan_result_bytes`
+    /// set to `scan_bytes` and `max_txn_overlay_bytes` set to `overlay_bytes`.
+    pub async fn start_with_scan_and_overlay_bytes(
+        scan_bytes: usize,
+        overlay_bytes: usize,
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spawned = process::spawn(
+            dir.path(),
+            AuthMode::Trust,
+            TuningOverrides {
+                max_scan_result_bytes: Some(scan_bytes),
+                max_txn_overlay_bytes: Some(overlay_bytes),
+                ..TuningOverrides::default()
+            },
+            1,
+        );
+        Self::connect_and_build(spawned, dir, AuthMode::Trust).await
+    }
+
     /// [`Self::start_with_max_redo_entry_bytes`] with `NODEDB_FAILPOINTS=spec`
     /// set on the server (see [`Self::start_with_failpoints`]).
     #[cfg(feature = "failpoints")]

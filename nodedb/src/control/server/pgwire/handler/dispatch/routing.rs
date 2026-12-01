@@ -45,12 +45,10 @@ impl NodeDbPgHandler {
                 nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
             )
         ) {
-            let authorized = self.authorize_for_dispatch(identity, &task)?;
-            return crate::control::insert_select::run_authorized_insert_select(
-                &self.state,
-                authorized,
-            )
-            .await;
+            return Err(crate::Error::Internal {
+                detail: "autocommit INSERT ... SELECT must execute inside an implicit transaction"
+                    .into(),
+            });
         }
 
         // Autocommit `MERGE` orchestrates on the Control Plane (`control::merge_orchestrator`).

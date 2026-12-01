@@ -3,10 +3,11 @@
 //! Resolve + emit the concrete point ops for one in-transaction
 //! `INSERT ... SELECT`.
 //!
-//! Only an `INSERT ... SELECT` in a transaction reaches here: a client's
-//! block, or the implicit transaction a statement whose `RETURNING` list can
-//! fail runs in. Every other autocommit copy takes the orchestrator's paged
-//! `BatchInsert` path. The plan is
+//! Only an `INSERT ... SELECT` in a transaction that cannot take the
+//! paged DP-staging path reaches here: a client's block, or a copy whose
+//! triggers, materialized sums, period lock, shadowed clone, or cross-shard
+//! state requires point-op expansion. Every eligible autocommit copy takes
+//! [`super::stage_paged::stage_insert_select_paged`] instead. The plan is
 //! resolved NOW, not buffered for COMMIT: the source reads base ∪ overlay,
 //! each copied row gets its own fresh registered surrogate, and the
 //! resulting `PointInsert` ops stage into the overlay via the normal

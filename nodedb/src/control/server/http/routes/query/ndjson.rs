@@ -325,17 +325,11 @@ async fn ndjson_at_consistency(
                         nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
                     )
                 ) {
-                    match authorize_one_task(&state.shared, &identity, &task) {
-                        Ok(authorized_task) => {
-                            crate::control::insert_select::run_authorized_insert_select(
-                                &state.shared,
-                                authorized_task,
-                            )
-                            .await
-                            .map(|response| vec![response.payload.to_vec()])
-                        }
-                        Err(e) => Err(e),
-                    }
+                    Err(crate::Error::Internal {
+                        detail: "autocommit INSERT ... SELECT must execute inside an implicit \
+                                 transaction"
+                            .into(),
+                    })
                 } else if matches!(
                     &task.plan,
                     crate::bridge::envelope::PhysicalPlan::Document(

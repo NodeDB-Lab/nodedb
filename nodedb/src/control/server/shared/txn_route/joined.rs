@@ -46,24 +46,26 @@ pub fn statement_fires_joined_body(state: &SharedState, tasks: &[PhysicalTask]) 
 }
 
 /// Whether a statement outside a transaction block runs in an implicit
-/// transaction. It does in five cases:
+/// transaction. It does in six cases:
 ///
 /// - It holds a predicate write that follows another write. A request of
 ///   several statements plans as one task set, and each later statement must
 ///   read the rows the earlier ones wrote, which only the block's staging scan
 ///   does.
 /// - It fires a joined body.
+/// - It is an `INSERT ... SELECT`, whose pages stage into an implicit
+///   transaction and commit or roll back atomically.
 /// - It is a `MERGE` into a collection an edge was ever written into. The
 ///   MERGE then stages each removed row with its node's edge tasks, and
 ///   COMMIT applies them together.
-/// - It is an `INSERT ... SELECT`, `UPDATE ... FROM` or `MERGE` that writes
-///   the source of a materialized sum whose target lives on another vShard.
-///   The expansion ships that balance on an `ApplyBalanceDelta` task homed
-///   on the target, and COMMIT applies it with the source rows.
-/// - It is an `INSERT ... SELECT`, `UPDATE ... FROM` or `MERGE` whose
-///   `RETURNING` list can fail. Each row it writes stages and answers from
-///   its staged image, so an error in the list rolls the statement back.
-///   The statement is bounded by the transaction staging budget.
+/// - It is an `UPDATE ... FROM` or `MERGE` that writes the source of a
+///   materialized sum whose target lives on another vShard. The expansion ships
+///   that balance on an `ApplyBalanceDelta` task homed on the target, and
+///   COMMIT applies it with the source rows.
+/// - It is an `UPDATE ... FROM` or `MERGE` whose `RETURNING` list can fail.
+///   Each row it writes stages and answers from its staged image, so an error
+///   in the list rolls the statement back. The statement is bounded by the
+///   transaction staging budget.
 ///
 /// A MERGE target name without its database's form is an error. The
 /// fallibility of a `RETURNING` list reads the columns the statement
@@ -73,6 +75,12 @@ pub fn statement_needs_implicit_txn(
     tasks: &[PhysicalTask],
 ) -> crate::Result<bool> {
     if holds_ordered_predicate_write(tasks)
+        || tasks.iter().any(|task| {
+            matches!(
+                &task.plan,
+                PhysicalPlan::Document(DocumentOp::InsertSelect { .. })
+            )
+        })
         || statement_fires_joined_body(state, tasks)
         || orchestrated_returning_can_fail(state, tasks)
     {
@@ -199,5 +207,72 @@ pub fn unbufferable_joined_statement() -> crate::Error {
                  transaction cannot hold. Write the rows with statements a transaction can \
                  stage, such as point writes by primary key."
             .into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_physical::physical_plan::RowSource;
+    use nodedb_physical::physical_task::PostSetOp;
+    use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Surrogate, TenantId};
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::types::VShardId;
+    use crate::wal::WalManager;
+
+    fn shared_state(dir: &tempfile::TempDir) -> std::sync::Arc<SharedState> {
+        let wal = std::sync::Arc::new(
+            WalManager::open_for_testing(&dir.path().join("joined.wal")).expect("wal"),
+        );
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+        SharedState::new(dispatcher, wal).expect("state")
+    }
+
+    fn task(plan: PhysicalPlan) -> PhysicalTask {
+        PhysicalTask {
+            tenant_id: TenantId::new(1),
+            vshard_id: VShardId::new(0),
+            database_id: DatabaseId::DEFAULT,
+            plan,
+            post_set_op: PostSetOp::None,
+            txn_id: None,
+        }
+    }
+
+    #[test]
+    fn autocommit_insert_select_needs_implicit_txn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = shared_state(&dir);
+        let insert_select = task(PhysicalPlan::Document(DocumentOp::InsertSelect {
+            target_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "dst"),
+            source: RowSource::whole_collection(QualifiedCollection::new(
+                DatabaseId::DEFAULT,
+                "src",
+            )),
+            returning: None,
+            rls_filters: Vec::new(),
+        }));
+        assert!(statement_needs_implicit_txn(&state, &[insert_select]).expect("classify"));
+    }
+
+    #[test]
+    fn plain_point_insert_without_triggers_or_sums_stays_direct() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = shared_state(&dir);
+        let point = task(PhysicalPlan::Document(DocumentOp::PointInsert {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "dst"),
+            document_id: "k1".into(),
+            value: Vec::new(),
+            if_absent: false,
+            surrogate: Surrogate::new(1),
+            returning: None,
+            rls_filters: Vec::new(),
+            resolved_sum_targets: Vec::new(),
+            deferred_sum_targets: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
+        }));
+        assert!(!statement_needs_implicit_txn(&state, &[point]).expect("classify"));
     }
 }

@@ -47,9 +47,9 @@ impl DispatchedTask {
 }
 
 /// Authorize one task with no clone-write check. Used only for the
-/// Control-Plane orchestrated plans (`InsertSelect`, `Merge`,
-/// `UpdateFromJoin`, a governed predicate resolution, array DDL, a cluster
-/// array op), which are never clone-write shapes.
+/// Control-Plane orchestrated plans (`Merge`, `UpdateFromJoin`, a governed
+/// predicate resolution, array DDL, a cluster array op), which are never
+/// clone-write shapes.
 pub(crate) fn authorize_one_task(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -83,10 +83,10 @@ pub(crate) async fn dispatch_statement_task(
     mut task: PhysicalTask,
 ) -> crate::Result<DispatchedTask> {
     if let PhysicalPlan::Document(DocumentOp::InsertSelect { .. }) = &task.plan {
-        let authorized = authorize_one_task(state, identity, &task)?;
-        let response =
-            crate::control::insert_select::run_authorized_insert_select(state, authorized).await?;
-        return Ok(DispatchedTask::answered(response));
+        return Err(crate::Error::Internal {
+            detail: "autocommit INSERT ... SELECT must execute inside an implicit transaction"
+                .into(),
+        });
     }
 
     // Autocommit `MERGE` orchestrates on the Control Plane.

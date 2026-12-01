@@ -187,7 +187,14 @@ pub(crate) async fn handle_direct_op(
         // Plans that orchestrate on the Control Plane never reach the Data
         // Plane as a single op. Their orchestrators apply at once, so inside a
         // block they expand and stage through the statement loop below.
+        // Autocommit `INSERT ... SELECT` takes the implicit-txn route below.
         if !in_txn_block
+            && !matches!(
+                &plan,
+                PhysicalPlan::Document(
+                    nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
+                )
+            )
             && let Some(response) =
                 super::direct_orchestrated::dispatch_orchestrated(ctx, seq, &plan, vshard_id).await
         {

@@ -200,13 +200,13 @@ impl NodeDbPgHandler {
             crate::control::fail_gate::before_route(self.state.node_id).await;
 
             // A statement outside a transaction block whose writes fire a
-            // BEFORE, INSTEAD OF or SYNC AFTER body, a MERGE into an
-            // edge-bearing collection, an INSERT ... SELECT, UPDATE ... FROM
-            // or MERGE into the source of a cross-shard materialized sum, or
-            // one of those three whose RETURNING list can fail, runs in an
-            // implicit transaction, ahead of every autocommit route: its
-            // writes stage on their vShards' leaders and commit together at
-            // its end. A list's fallibility reads the announced columns.
+            // BEFORE, INSTEAD OF or SYNC AFTER body, an INSERT ... SELECT, a
+            // MERGE into an edge-bearing collection, an UPDATE ... FROM or
+            // MERGE into the source of a cross-shard materialized sum, or one
+            // of those whose RETURNING list can fail, runs in an implicit
+            // transaction, ahead of every autocommit route: its writes stage on
+            // their vShards' leaders and commit together at its end. A list's
+            // fallibility reads the announced columns.
             let tx_state = self.sessions.transaction_state(session_id);
             // An autocommit statement of several writes commits them as one,
             // ahead of the gateway gate: a forward applies its tasks one by

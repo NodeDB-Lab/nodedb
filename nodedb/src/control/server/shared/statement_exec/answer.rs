@@ -123,9 +123,34 @@ impl StatementFold {
             for rows in &outcome.returning_rows {
                 budget.admit(rows).map_err(StatementError::Error)?;
             }
+            let shaper = StatementShaper {
+                state: exec.state,
+                auth: exec.scope.auth(),
+                tenant_id: exec.tenant_id(),
+                projection: exec.output_schema,
+                sequences: exec.sequences,
+            };
+            let mut combined: Option<ShapedRows> = None;
             for rows in &outcome.returning_rows {
-                self.fold_rows(exec, plan, PlanKind::ReturningRows, rows)
-                    .await?;
+                match shaper
+                    .shape(plan, PlanKind::ReturningRows, exec.database_id, rows)
+                    .await
+                {
+                    Ok(ShapeOutcome::Rows(mut shaped)) => {
+                        if let Some(notice) = shaped.notice.take() {
+                            self.warnings.push(notice);
+                        }
+                        match &mut combined {
+                            Some(accumulated) => accumulated.append(shaped),
+                            None => combined = Some(shaped),
+                        }
+                    }
+                    Ok(ShapeOutcome::Passthrough) => {}
+                    Err(error) => return Err(StatementError::Shape(error)),
+                }
+            }
+            if let Some(shaped) = combined {
+                self.fold_shaped(shaped);
             }
             return Ok(());
         }

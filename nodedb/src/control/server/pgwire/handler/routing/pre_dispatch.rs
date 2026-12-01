@@ -192,15 +192,13 @@ fn has_orchestrated_dml(tasks: &[PhysicalTask]) -> bool {
         matches!(
             &task.plan,
             crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
-                    | nodedb_physical::physical_plan::DocumentOp::Merge {
-                        resolved_inserts: None,
-                        ..
-                    }
-                    | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
-                        source_rows: None,
-                        ..
-                    }
+                nodedb_physical::physical_plan::DocumentOp::Merge {
+                    resolved_inserts: None,
+                    ..
+                } | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
+                    source_rows: None,
+                    ..
+                }
             )
         )
     })

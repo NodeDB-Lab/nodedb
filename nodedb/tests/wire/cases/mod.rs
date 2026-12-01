@@ -185,6 +185,7 @@ mod healthz_calvin_readiness;
 mod http_result_projection;
 mod ingest_valid_time;
 mod insert_page_conflicts;
+mod insert_select_autocommit_txn;
 mod insert_select_cross_engine;
 mod insert_select_policy;
 mod insert_select_relation;

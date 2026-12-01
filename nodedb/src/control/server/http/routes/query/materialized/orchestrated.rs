@@ -5,8 +5,8 @@
 //! - array DDL, which proposes a replicated catalog entry;
 //! - a cluster array op, which this node's array coordinator routes to the
 //!   shards that own its cells;
-//! - `INSERT ... SELECT`, an unresolved `MERGE` or `UPDATE ... FROM`, and a
-//!   governed columnar predicate write, which issue their own writes.
+//! - an unresolved `MERGE` or `UPDATE ... FROM`, and a governed columnar
+//!   predicate write, which issue their own writes.
 //!
 //! None of these is a clone-write shape, so each is authorized without the
 //! clone-write check.
@@ -59,9 +59,17 @@ pub(super) async fn run_orchestrated(
         }));
     }
 
-    let response = if let PhysicalPlan::Document(DocumentOp::InsertSelect { .. }) = &task.plan {
-        crate::control::insert_select::run_authorized_insert_select(shared, authorize()?).await
-    } else if let PhysicalPlan::Document(DocumentOp::Merge {
+    if matches!(
+        &task.plan,
+        PhysicalPlan::Document(DocumentOp::InsertSelect { .. })
+    ) {
+        return Err(gateway_error(crate::Error::Internal {
+            detail: "autocommit INSERT ... SELECT must execute inside an implicit transaction"
+                .into(),
+        }));
+    }
+
+    let response = if let PhysicalPlan::Document(DocumentOp::Merge {
         target_collection: _,
         source: _,
         source_alias: _,

@@ -7,18 +7,21 @@
 //! Every protocol's statement loop routes each task through
 //! [`route_txn_task`]:
 //!
-//! 1. An in-transaction `MERGE`, `UPDATE ... FROM`, `INSERT ... SELECT`,
+//! 1. An eligible single-statement implicit `INSERT ... SELECT` streams
+//!    pages directly into Data-Plane `txn_overlays` via `DocumentOp::BatchInsert`
+//!    (`can_stage_insert_select_dp` / `stage_insert_select_paged`).
+//! 2. Any other in-transaction `MERGE`, `UPDATE ... FROM`, `INSERT ... SELECT`,
 //!    `BatchInsert` or `BatchUpsert` page or vector-primary page expands
 //!    into the point ops it writes, and so does a
 //!    predicate `UPDATE` or `DELETE` whose collection fires a row body
 //!    (`predicate`). Each op takes the steps below on its own.
-//! 2. A point write that asks for `RETURNING` rows its staging cannot
+//! 3. A point write that asks for `RETURNING` rows its staging cannot
 //!    answer is refused. A point write fires its INSTEAD OF and BEFORE
 //!    bodies (`row_triggers`).
-//! 3. A write to a shadowed clone takes its copy-on-write steps, whose
+//! 4. A write to a shadowed clone takes its copy-on-write steps, whose
 //!    tombstones and copy-up mappings commit with the transaction.
-//! 4. The write stages into the transaction's overlay, or buffers for COMMIT.
-//! 5. A point write that changed a row fires its SYNC AFTER ROW bodies.
+//! 5. The write stages into the transaction's overlay, or buffers for COMMIT.
+//! 6. A point write that changed a row fires its SYNC AFTER ROW bodies.
 //!
 //! Every body joins the transaction. The statement's SYNC AFTER STATEMENT
 //! bodies fire once, after its last task ([`StatementEvents::fire`]).
@@ -74,6 +77,9 @@ pub struct TxnTaskContext<'a> {
     /// Whether the route fires the statement's triggers. `false` for a
     /// caller that fired them around the statement itself.
     pub fire_triggers: bool,
+    /// `true` when running inside a single-statement implicit transaction
+    /// outside any client `BEGIN` block (e.g., an autocommit `INSERT ... SELECT`).
+    pub single_statement_implicit: bool,
 }
 
 /// What one task of a statement came to in its transaction.
@@ -159,6 +165,20 @@ where
 
     let sessions = ctx.txn.sessions;
     let session_id = ctx.txn.session_id;
+    // An eligible single-statement implicit `INSERT ... SELECT` streams pages
+    // straight into Data-Plane `txn_overlays` via `DocumentOp::BatchInsert`
+    // instead of expanding every row on the Control Plane.
+    if matches!(
+        &task.plan,
+        PhysicalPlan::Document(DocumentOp::InsertSelect { .. })
+    ) && crate::control::insert_select::can_stage_insert_select_dp(ctx, &task)
+        .map_err(StagingGateError::Dispatch)?
+    {
+        let outcome =
+            crate::control::insert_select::stage_insert_select_paged(ctx, task, &dispatch).await?;
+        return Ok(TxnTaskOutcome::Staged(outcome));
+    }
+
     // An expanded statement that asks for rows answers its columns even when
     // it wrote no row.
     let answers_rows = matches!(describe_plan(&task.plan), PlanKind::ReturningRows);
