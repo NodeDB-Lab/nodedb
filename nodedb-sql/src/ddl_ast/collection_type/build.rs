@@ -84,6 +84,13 @@ pub fn build_collection_type(
             ))
         }
         Some("spatial") => {
+            if bitemporal {
+                return Err(SqlError::Unsupported {
+                    detail: "a spatial collection keeps no valid time; use a \
+                             document or columnar collection for bitemporal data"
+                        .into(),
+                });
+            }
             reject_reserved_columns(columns)?;
             let geom_col = find_geom_col(columns).ok_or_else(|| SqlError::MissingField {
                 field: "geometry column (GEOMETRY type or SPATIAL_INDEX modifier)".to_string(),
@@ -327,6 +334,17 @@ mod tests {
         } else {
             panic!("expected Strict variant");
         }
+    }
+
+    #[test]
+    fn bitemporal_spatial_is_refused() {
+        let columns = cols(&[
+            ("id", "INT PRIMARY KEY"),
+            ("geom", "GEOMETRY SPATIAL_INDEX"),
+        ]);
+        assert!(build_collection_type(Some("spatial"), &columns, &[], false, false).is_ok());
+        let err = build_collection_type(Some("spatial"), &columns, &[], true, false).unwrap_err();
+        assert!(matches!(err, SqlError::Unsupported { .. }), "{err}");
     }
 
     // ── KV engine ─────────────────────────────────────────────────────────
