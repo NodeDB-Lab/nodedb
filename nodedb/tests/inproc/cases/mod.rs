@@ -129,6 +129,7 @@ mod graph_temporal;
 mod graph_temporal_algos;
 mod graph_temporal_dispatch;
 mod http_admission_gate;
+mod http_alter_array_msgpack;
 mod http_auth;
 mod http_bearer_jwt_auth;
 mod http_cdc;

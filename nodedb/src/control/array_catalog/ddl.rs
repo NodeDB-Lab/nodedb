@@ -58,23 +58,13 @@ pub(crate) async fn run_trusted_array_ddl(
         plan,
         ..
     } = task;
-    let (statement, key, payload) = match &plan {
+    let (statement, key) = match &plan {
         PhysicalPlan::Array(ArrayOp::OpenArray { array_id, .. }) => {
             refuse_name_under_redaction(&state.redaction, array_id)?;
-            ("CREATE ARRAY", "opened", None)
+            ("CREATE ARRAY", "opened")
         }
-        PhysicalPlan::Array(ArrayOp::DropArray { .. }) => ("DROP ARRAY", "dropped", None),
-        PhysicalPlan::Meta(MetaOp::AlterArray {
-            audit_retain_ms, ..
-        }) => {
-            // The acknowledgement a core answered ALTER ARRAY with: the new
-            // retention, or 0 when it is cleared.
-            let ack = audit_retain_ms
-                .flatten()
-                .and_then(|ms| u64::try_from(ms).ok())
-                .unwrap_or(0);
-            ("ALTER ARRAY", "altered", Some(ack.to_le_bytes().to_vec()))
-        }
+        PhysicalPlan::Array(ArrayOp::DropArray { .. }) => ("DROP ARRAY", "dropped"),
+        PhysicalPlan::Meta(MetaOp::AlterArray { .. }) => ("ALTER ARRAY", "altered"),
         _ => {
             return Err(crate::Error::PlanError {
                 detail: "array DDL path received a non-DDL plan".into(),
@@ -92,10 +82,7 @@ pub(crate) async fn run_trusted_array_ddl(
         Ok(vec![entry_for(catalog, tenant_id, database_id, &plan)?])
     })
     .await?;
-    let payload = match payload {
-        Some(bytes) => bytes,
-        None => crate::data::executor::response_codec::encode_count(key, 1)?,
-    };
+    let payload = crate::data::executor::response_codec::encode_count(key, 1)?;
     Ok(Response {
         request_id: RequestId::new(0),
         status: Status::Ok,
