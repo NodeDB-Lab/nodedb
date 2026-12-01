@@ -22,7 +22,7 @@ use crate::data::executor::handlers::spill::tiered::SpillSpace;
 use crate::data::executor::handlers::transaction::overlay::{
     ArrayTxnOverlay, GraphTxnOverlay, TxnOverlay,
 };
-use crate::types::TxnId;
+use crate::types::{TenantId, TxnId};
 
 /// The spill directory of `txn_id` on the core of `data_dir` and `core_id`.
 pub(in crate::data::executor) fn txn_spill_dir(
@@ -35,30 +35,68 @@ pub(in crate::data::executor) fn txn_spill_dir(
         .join(txn_id.as_u64().to_string())
 }
 
+fn record_new_txn_overlay(
+    metrics: Option<&std::sync::Arc<crate::control::metrics::SystemMetrics>>,
+) {
+    if let Some(m) = metrics {
+        m.active_txn_overlays.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct OverlaySpillParams<'a> {
+    data_dir: &'a std::path::Path,
+    core_id: usize,
+    max_bytes: usize,
+    spill_quota: &'a std::sync::Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
+    tenant: TenantId,
+    txn_id: TxnId,
+    kind: &'static str,
+}
+
+fn make_overlay_spill_space(params: OverlaySpillParams<'_>) -> SpillSpace {
+    let lease = params.spill_quota.lease(params.tenant, true);
+    SpillSpace::with_lease(
+        txn_spill_dir(params.data_dir, params.core_id, params.txn_id),
+        params.kind,
+        params.max_bytes,
+        lease,
+    )
+}
+
 impl CoreLoop {
     /// Get-or-create this transaction's staging overlay, bumping the
     /// `active_txn_overlays` gauge on FIRST creation. The single creation choke
     /// point for `txn_overlays` — every staging site must go through here so the
     /// gauge stays exact.
     pub(in crate::data::executor) fn txn_overlay_mut(&mut self, txn_id: TxnId) -> &mut TxnOverlay {
-        if !self.txn_overlays.contains_key(&txn_id)
-            && let Some(m) = &self.metrics
-        {
-            m.active_txn_overlays.fetch_add(1, Ordering::Relaxed);
-        }
+        let tenant = self.active_tenant.unwrap_or(TenantId::new(0));
+        self.txn_overlay_mut_for_tenant(tenant, txn_id)
+    }
+
+    /// Get-or-create `txn_id`'s staging overlay charged against an explicit
+    /// `tenant` spill quota, bumping `active_txn_overlays` on first creation.
+    pub(in crate::data::executor) fn txn_overlay_mut_for_tenant(
+        &mut self,
+        tenant: TenantId,
+        txn_id: TxnId,
+    ) -> &mut TxnOverlay {
         // Refresh the lease stamp on every staged write so the overlay reaper
         // never reclaims a transaction that is still writing.
         let ord = self.hlc.next_ordinal();
-        let tenant = self.active_tenant.unwrap_or(crate::types::TenantId::new(0));
         let overlay = match self.txn_overlays.entry(txn_id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let lease = self.spill_quota.lease(tenant, true);
-                entry.insert(TxnOverlay::with_spill(SpillSpace::with_lease(
-                    txn_spill_dir(&self.data_dir, self.core_id, txn_id),
-                    "doc",
-                    self.query_tuning.max_txn_overlay_bytes,
-                    lease,
+                record_new_txn_overlay(self.metrics.as_ref());
+                entry.insert(TxnOverlay::with_spill(make_overlay_spill_space(
+                    OverlaySpillParams {
+                        data_dir: &self.data_dir,
+                        core_id: self.core_id,
+                        max_bytes: self.query_tuning.max_txn_overlay_bytes,
+                        spill_quota: &self.spill_quota,
+                        tenant,
+                        txn_id,
+                        kind: "doc",
+                    },
                 )))
             }
         };
@@ -74,24 +112,24 @@ impl CoreLoop {
         &mut self,
         txn_id: TxnId,
     ) -> &mut GraphTxnOverlay {
-        if !self.graph_txn_overlays.contains_key(&txn_id)
-            && let Some(m) = &self.metrics
-        {
-            m.active_txn_overlays.fetch_add(1, Ordering::Relaxed);
-        }
         // Refresh the lease stamp on every staged graph write (see
         // `txn_overlay_mut`).
         let ord = self.hlc.next_ordinal();
-        let tenant = self.active_tenant.unwrap_or(crate::types::TenantId::new(0));
+        let tenant = self.active_tenant.unwrap_or(TenantId::new(0));
         let overlay = match self.graph_txn_overlays.entry(txn_id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let lease = self.spill_quota.lease(tenant, true);
-                entry.insert(GraphTxnOverlay::with_spill(SpillSpace::with_lease(
-                    txn_spill_dir(&self.data_dir, self.core_id, txn_id),
-                    "graph",
-                    self.query_tuning.max_txn_overlay_bytes,
-                    lease,
+                record_new_txn_overlay(self.metrics.as_ref());
+                entry.insert(GraphTxnOverlay::with_spill(make_overlay_spill_space(
+                    OverlaySpillParams {
+                        data_dir: &self.data_dir,
+                        core_id: self.core_id,
+                        max_bytes: self.query_tuning.max_txn_overlay_bytes,
+                        spill_quota: &self.spill_quota,
+                        tenant,
+                        txn_id,
+                        kind: "graph",
+                    },
                 )))
             }
         };
@@ -107,24 +145,24 @@ impl CoreLoop {
         &mut self,
         txn_id: TxnId,
     ) -> &mut ArrayTxnOverlay {
-        if !self.array_txn_overlays.contains_key(&txn_id)
-            && let Some(m) = &self.metrics
-        {
-            m.active_txn_overlays.fetch_add(1, Ordering::Relaxed);
-        }
         // Refresh the lease stamp on every staged array write (see
         // `txn_overlay_mut`).
         let ord = self.hlc.next_ordinal();
-        let tenant = self.active_tenant.unwrap_or(crate::types::TenantId::new(0));
+        let tenant = self.active_tenant.unwrap_or(TenantId::new(0));
         let overlay = match self.array_txn_overlays.entry(txn_id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let lease = self.spill_quota.lease(tenant, true);
-                entry.insert(ArrayTxnOverlay::with_spill(SpillSpace::with_lease(
-                    txn_spill_dir(&self.data_dir, self.core_id, txn_id),
-                    "array",
-                    self.query_tuning.max_txn_overlay_bytes,
-                    lease,
+                record_new_txn_overlay(self.metrics.as_ref());
+                entry.insert(ArrayTxnOverlay::with_spill(make_overlay_spill_space(
+                    OverlaySpillParams {
+                        data_dir: &self.data_dir,
+                        core_id: self.core_id,
+                        max_bytes: self.query_tuning.max_txn_overlay_bytes,
+                        spill_quota: &self.spill_quota,
+                        tenant,
+                        txn_id,
+                        kind: "array",
+                    },
                 )))
             }
         };

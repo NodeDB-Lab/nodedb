@@ -87,7 +87,7 @@ fn stage_spilled_kv(core: &mut CoreLoop, txn: TxnId) {
     let coll = (DatabaseId::DEFAULT, TenantId::new(TID), "cache".to_string());
     for n in 0..ROWS {
         let key = format!("k{n:04}");
-        core.txn_overlay_mut(txn)
+        core.txn_overlay_mut_for_tenant(TenantId::new(TID), txn)
             .insert_put(
                 coll.clone(),
                 n + 1,
@@ -240,7 +240,7 @@ fn overlay_only_open_resolve_cursor_resolves_without_cp_plans() {
         );
         let body = nodedb_types::value_to_msgpack(&nodedb_types::Value::Object(obj))
             .expect("encode document");
-        core.txn_overlay_mut(txn)
+        core.txn_overlay_mut_for_tenant(TenantId::new(TID), txn)
             .insert_put(
                 coll.clone(),
                 n + 1,
