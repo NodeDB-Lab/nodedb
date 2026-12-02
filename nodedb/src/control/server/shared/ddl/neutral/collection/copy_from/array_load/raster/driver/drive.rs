@@ -170,15 +170,14 @@ pub(crate) async fn drive_raster<F: RangeFetch + 'static>(
                     let set = next.map_err(|e| loader.refuse(drive_refusal(e, &names, cap)))?;
                     let rows =
                         BlockRows::new(&plan, &set.blocks).map_err(|e| loader.refuse(e.into()))?;
-                    loader
-                        .feed_rows(
-                            load_ctx,
-                            rows.map(|row| {
-                                row.map(|(row_no, row)| (row_no, insert_row(row)))
-                                    .map_err(RowError::from)
-                            }),
-                        )
-                        .await?;
+                    Box::pin(loader.feed_rows(
+                        load_ctx,
+                        rows.map(|row| {
+                            row.map(|(row_no, row)| (row_no, insert_row(row)))
+                                .map_err(RowError::from)
+                        }),
+                    ))
+                    .await?;
                 }
                 // The channel closes once the producer returns. A panic closes it
                 // early, so the join result tells a whole input from a cut-short one.
