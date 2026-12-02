@@ -11,7 +11,7 @@
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
-use super::helpers::{GeoEval, metric_of, num_arg, pair, unary};
+use super::helpers::{GeoEval, finite_arg, metric_of, pair, unary};
 use crate::expr::EvalError;
 use crate::value_ops::to_value_number;
 
@@ -25,8 +25,8 @@ pub(super) fn eval(canonical: &'static str, args: &[Value], ctx: &CrsContext<'_>
         "st_3dlength" => measure(canonical, args, ctx, |m, g| m.length_3d(g)),
         "st_perimeter" => measure(canonical, args, ctx, |m, g| m.perimeter(g.geometry())),
         "st_area" => measure(canonical, args, ctx, |m, g| m.area(g.geometry())),
-        "geo_distance" => Ok(haversine(args, nodedb_types::geometry::haversine_distance)),
-        "geo_bearing" => Ok(haversine(args, nodedb_types::geometry::haversine_bearing)),
+        "geo_distance" => haversine(canonical, args, nodedb_types::geometry::haversine_distance),
+        "geo_bearing" => haversine(canonical, args, nodedb_types::geometry::haversine_bearing),
         _ => return None,
     };
     Some(result)
@@ -63,16 +63,20 @@ fn measure(
     })
 }
 
-fn haversine(args: &[Value], f: fn(f64, f64, f64, f64) -> f64) -> Value {
+fn haversine(
+    function: &'static str,
+    args: &[Value],
+    f: fn(f64, f64, f64, f64) -> f64,
+) -> Result<Value, EvalError> {
     let (Some(lng1), Some(lat1), Some(lng2), Some(lat2)) = (
-        num_arg(args, 0),
-        num_arg(args, 1),
-        num_arg(args, 2),
-        num_arg(args, 3),
+        finite_arg(args, 0, function)?,
+        finite_arg(args, 1, function)?,
+        finite_arg(args, 2, function)?,
+        finite_arg(args, 3, function)?,
     ) else {
-        return Value::Null;
+        return Ok(Value::Null);
     };
-    to_value_number(f(lng1, lat1, lng2, lat2))
+    Ok(to_value_number(f(lng1, lat1, lng2, lat2)))
 }
 
 #[cfg(test)]

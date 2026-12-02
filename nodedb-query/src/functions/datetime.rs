@@ -7,8 +7,10 @@
 //! function that returns an instant preserves the kind of its input:
 //! `Utc` in, `DateTime` out; `Naive` in, `NaiveDateTime` out.
 
-use crate::value_ops::{to_value_number, value_to_display_string};
-use nodedb_types::{InstantKind, NdbDateTime, Value};
+use super::shared::{req_num_arg, req_text_arg};
+use crate::expr::EvalError;
+use crate::value_ops::to_value_number;
+use nodedb_types::{InstantKind, NdbDateTime, NdbDuration, Value};
 
 /// Resolve an argument to a typed instant.
 ///
@@ -32,141 +34,252 @@ fn instant_arg(v: &Value) -> Option<(InstantKind, NdbDateTime)> {
     Some((kind, dt))
 }
 
-pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Value> {
-    let v = match name {
-        "now" | "current_timestamp" => {
-            let dt = NdbDateTime::now();
-            Value::DateTime(dt)
+/// Parse a required or optional instant argument strictly.
+///
+/// `None` and `Value::Null` produce `Ok(None)`. Typed instants and valid ISO
+/// strings succeed. Unparseable strings fail with
+/// [`EvalError::InvalidDatetimeFormat`], and other types fail with
+/// [`EvalError::ArgumentType`].
+fn parse_instant_strict(
+    v: Option<&Value>,
+    function: &'static str,
+    position: usize,
+) -> Result<Option<(InstantKind, NdbDateTime)>, EvalError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(other) if other.as_instant().is_some() => Ok(other.as_instant()),
+        Some(Value::String(s)) => {
+            let Some(dt) = NdbDateTime::parse(s) else {
+                return Err(EvalError::InvalidDatetimeFormat {
+                    type_name: "timestamp",
+                    text: s.clone(),
+                });
+            };
+            let trimmed = s.trim();
+            let kind = if trimmed.ends_with('Z') || trimmed.ends_with('z') {
+                InstantKind::Utc
+            } else {
+                InstantKind::Naive
+            };
+            Ok(Some((kind, dt)))
         }
-        "datetime" | "to_datetime" => args.first().map_or(Value::Null, |v| match v {
-            Value::Integer(micros) => InstantKind::Utc.from_micros(*micros),
-            Value::Float(f) => InstantKind::Utc.from_micros(*f as i64),
-            _ => instant_arg(v).map_or(Value::Null, |(kind, dt)| kind.value(dt)),
+        Some(other) => Err(EvalError::ArgumentType {
+            function,
+            position,
+            expected: "a timestamp",
+            got: other.type_name(),
         }),
-        "unix_secs" | "epoch_secs" => args
-            .first()
-            .and_then(instant_arg)
-            .map_or(Value::Null, |(_, dt)| Value::Integer(dt.unix_secs())),
-        "unix_millis" | "epoch_millis" => args
-            .first()
-            .and_then(instant_arg)
-            .map_or(Value::Null, |(_, dt)| Value::Integer(dt.unix_millis())),
-        "extract" | "date_part" => {
-            let part = args.first().and_then(|v| v.as_str()).unwrap_or("");
-            let dt = args.get(1).and_then(instant_arg);
-            match dt {
-                Some((_, dt)) => {
-                    let c = dt.components();
-                    let val: i64 = match part.to_lowercase().as_str() {
-                        "year" | "y" => c.year as i64,
-                        "month" | "mon" => c.month as i64,
-                        "day" | "d" => c.day as i64,
-                        "hour" | "h" => c.hour as i64,
-                        "minute" | "min" | "m" => c.minute as i64,
-                        "second" | "sec" | "s" => c.second as i64,
-                        "microsecond" | "us" => c.microsecond as i64,
-                        "epoch" => dt.unix_secs(),
-                        "dow" | "dayofweek" => {
-                            let days = dt.micros / 86_400_000_000;
-                            (days + 4) % 7
-                        }
-                        _ => return Some(Value::Null),
-                    };
-                    Value::Integer(val)
-                }
-                None => Value::Null,
-            }
+    }
+}
+
+fn req_duration_arg(
+    args: &[Value],
+    idx: usize,
+    function: &'static str,
+) -> Result<Option<NdbDuration>, EvalError> {
+    match args.get(idx) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Duration(d)) => Ok(Some(*d)),
+        Some(Value::String(s)) => {
+            NdbDuration::parse(s)
+                .map(Some)
+                .ok_or_else(|| EvalError::InvalidTextRepresentation {
+                    type_name: "interval",
+                    text: s.clone(),
+                })
         }
-        "date_trunc" | "datetrunc" => {
-            let part = args.first().and_then(|v| v.as_str()).unwrap_or("");
-            let dt = args.get(1).and_then(instant_arg);
-            match dt {
-                Some((kind, dt)) => {
-                    let c = dt.components();
-                    let truncated = match part.to_lowercase().as_str() {
-                        "year" => NdbDateTime::parse(&format!("{:04}-01-01T00:00:00Z", c.year)),
-                        "month" => NdbDateTime::parse(&format!(
-                            "{:04}-{:02}-01T00:00:00Z",
-                            c.year, c.month
-                        )),
-                        "day" => NdbDateTime::parse(&format!(
-                            "{:04}-{:02}-{:02}T00:00:00Z",
-                            c.year, c.month, c.day
-                        )),
-                        "hour" => NdbDateTime::parse(&format!(
-                            "{:04}-{:02}-{:02}T{:02}:00:00Z",
-                            c.year, c.month, c.day, c.hour
-                        )),
-                        "minute" => NdbDateTime::parse(&format!(
-                            "{:04}-{:02}-{:02}T{:02}:{:02}:00Z",
-                            c.year, c.month, c.day, c.hour, c.minute
-                        )),
-                        "second" => NdbDateTime::parse(&format!(
-                            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-                            c.year, c.month, c.day, c.hour, c.minute, c.second
-                        )),
-                        _ => None,
-                    };
-                    truncated.map_or(Value::Null, |t| kind.value(t))
-                }
-                None => Value::Null,
-            }
-        }
-        "date_add" | "datetime_add" => {
-            let dt = args.first().and_then(instant_arg);
-            let dur = args
-                .get(1)
-                .and_then(|v| v.as_str())
-                .and_then(nodedb_types::NdbDuration::parse);
-            match (dt, dur) {
-                (Some((kind, dt)), Some(dur)) => dt
-                    .add_duration(dur)
-                    .map(|r| kind.value(r))
-                    .unwrap_or(Value::Null),
-                _ => Value::Null,
-            }
-        }
-        "date_sub" | "datetime_sub" => {
-            let dt = args.first().and_then(instant_arg);
-            let dur = args
-                .get(1)
-                .and_then(|v| v.as_str())
-                .and_then(nodedb_types::NdbDuration::parse);
-            match (dt, dur) {
-                (Some((kind, dt)), Some(dur)) => dt
-                    .sub_duration(dur)
-                    .map(|r| kind.value(r))
-                    .unwrap_or(Value::Null),
-                _ => Value::Null,
-            }
-        }
-        "date_diff" | "datediff" => {
-            let dt1 = args.first().and_then(instant_arg).map(|(_, dt)| dt);
-            let dt2 = args.get(1).and_then(instant_arg).map(|(_, dt)| dt);
-            match (dt1, dt2) {
-                (Some(a), Some(b)) => a
-                    .duration_since(&b)
-                    .map(|d| to_value_number(d.as_secs_f64()))
-                    .unwrap_or(Value::Null),
-                _ => Value::Null,
-            }
-        }
-        "duration" | "to_duration" => args
-            .first()
-            .and_then(|v| v.as_str())
-            .and_then(nodedb_types::NdbDuration::parse)
-            .map_or(Value::Null, |d| Value::String(d.to_human())),
-        "decimal" | "to_decimal" => args.first().map_or(Value::Null, |v| {
-            let s = value_to_display_string(v);
-            match s.parse::<rust_decimal::Decimal>() {
-                Ok(d) => Value::String(d.to_string()),
-                Err(_) => Value::Null,
-            }
+        Some(other) => Err(EvalError::ArgumentType {
+            function,
+            position: idx + 1,
+            expected: "a duration",
+            got: other.type_name(),
         }),
-        "time_bucket" => eval_time_bucket(args),
-        _ => return None,
+    }
+}
+
+pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
+    match name {
+        "now" | "current_timestamp" => Some(Ok(Value::DateTime(NdbDateTime::now()))),
+        "datetime" => Some(eval_datetime("datetime", args)),
+        "to_datetime" => Some(eval_datetime("to_datetime", args)),
+        "unix_secs" => Some(
+            parse_instant_strict(args.first(), "unix_secs", 1)
+                .map(|opt| opt.map_or(Value::Null, |(_, dt)| Value::Integer(dt.unix_secs()))),
+        ),
+        "epoch_secs" => Some(
+            parse_instant_strict(args.first(), "epoch_secs", 1)
+                .map(|opt| opt.map_or(Value::Null, |(_, dt)| Value::Integer(dt.unix_secs()))),
+        ),
+        "unix_millis" => Some(
+            parse_instant_strict(args.first(), "unix_millis", 1)
+                .map(|opt| opt.map_or(Value::Null, |(_, dt)| Value::Integer(dt.unix_millis()))),
+        ),
+        "epoch_millis" => Some(
+            parse_instant_strict(args.first(), "epoch_millis", 1)
+                .map(|opt| opt.map_or(Value::Null, |(_, dt)| Value::Integer(dt.unix_millis()))),
+        ),
+        "extract" => Some(eval_extract("extract", args)),
+        "date_part" => Some(eval_extract("date_part", args)),
+        "date_trunc" => Some(eval_date_trunc("date_trunc", args)),
+        "datetrunc" => Some(eval_date_trunc("datetrunc", args)),
+        "date_add" => Some(eval_date_arith("date_add", args, true)),
+        "datetime_add" => Some(eval_date_arith("datetime_add", args, true)),
+        "date_sub" => Some(eval_date_arith("date_sub", args, false)),
+        "datetime_sub" => Some(eval_date_arith("datetime_sub", args, false)),
+        "date_diff" => Some(eval_date_diff("date_diff", args)),
+        "datediff" => Some(eval_date_diff("datediff", args)),
+        "duration" => Some(
+            req_duration_arg(args, 0, "duration")
+                .map(|opt| opt.map_or(Value::Null, |d| Value::String(d.to_human()))),
+        ),
+        "to_duration" => Some(
+            req_duration_arg(args, 0, "to_duration")
+                .map(|opt| opt.map_or(Value::Null, |d| Value::String(d.to_human()))),
+        ),
+        "decimal" => Some(eval_decimal("decimal", args)),
+        "to_decimal" => Some(eval_decimal("to_decimal", args)),
+        "time_bucket" => Some(eval_time_bucket(args)),
+        _ => None,
+    }
+}
+
+fn eval_datetime(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
+    match args.first() {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(Value::Integer(micros)) => Ok(InstantKind::Utc.from_micros(*micros)),
+        Some(Value::Float(f)) => Ok(InstantKind::Utc.from_micros(*f as i64)),
+        Some(other) => parse_instant_strict(Some(other), function, 1)
+            .map(|opt| opt.map_or(Value::Null, |(kind, dt)| kind.value(dt))),
+    }
+}
+
+fn eval_extract(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
+    let Some(part) = req_text_arg(args, 0, function)? else {
+        return Ok(Value::Null);
     };
-    Some(v)
+    let Some((_, dt)) = parse_instant_strict(args.get(1), function, 2)? else {
+        return Ok(Value::Null);
+    };
+    let c = dt.components();
+    let val: i64 = match part.to_lowercase().as_str() {
+        "year" | "y" => c.year as i64,
+        "month" | "mon" => c.month as i64,
+        "day" | "d" => c.day as i64,
+        "hour" | "h" => c.hour as i64,
+        "minute" | "min" | "m" => c.minute as i64,
+        "second" | "sec" | "s" => c.second as i64,
+        "microsecond" | "us" => c.microsecond as i64,
+        "epoch" => dt.unix_secs(),
+        "dow" | "dayofweek" => {
+            let days = dt.micros / 86_400_000_000;
+            (days + 4) % 7
+        }
+        _ => {
+            return Err(EvalError::ArgumentValue {
+                function,
+                position: 1,
+                reason: format!("unsupported field \"{part}\""),
+            });
+        }
+    };
+    Ok(Value::Integer(val))
+}
+
+fn eval_date_trunc(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
+    let Some(part) = req_text_arg(args, 0, function)? else {
+        return Ok(Value::Null);
+    };
+    let Some((kind, dt)) = parse_instant_strict(args.get(1), function, 2)? else {
+        return Ok(Value::Null);
+    };
+    let c = dt.components();
+    let formatted = match part.to_lowercase().as_str() {
+        "year" => format!("{:04}-01-01T00:00:00Z", c.year),
+        "month" => format!("{:04}-{:02}-01T00:00:00Z", c.year, c.month),
+        "day" => format!("{:04}-{:02}-{:02}T00:00:00Z", c.year, c.month, c.day),
+        "hour" => format!(
+            "{:04}-{:02}-{:02}T{:02}:00:00Z",
+            c.year, c.month, c.day, c.hour
+        ),
+        "minute" => format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:00Z",
+            c.year, c.month, c.day, c.hour, c.minute
+        ),
+        "second" => format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            c.year, c.month, c.day, c.hour, c.minute, c.second
+        ),
+        _ => {
+            return Err(EvalError::ArgumentValue {
+                function,
+                position: 1,
+                reason: format!("unsupported truncation field \"{part}\""),
+            });
+        }
+    };
+    Ok(NdbDateTime::parse(&formatted).map_or(Value::Null, |t| kind.value(t)))
+}
+
+fn eval_date_arith(
+    function: &'static str,
+    args: &[Value],
+    is_add: bool,
+) -> Result<Value, EvalError> {
+    let Some((kind, dt)) = parse_instant_strict(args.first(), function, 1)? else {
+        return Ok(Value::Null);
+    };
+    let Some(dur) = req_duration_arg(args, 1, function)? else {
+        return Ok(Value::Null);
+    };
+    let res = if is_add {
+        dt.add_duration(dur)
+    } else {
+        dt.sub_duration(dur)
+    };
+    Ok(res.map_or(Value::Null, |r| kind.value(r)))
+}
+
+fn eval_date_diff(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
+    let Some((_, a)) = parse_instant_strict(args.first(), function, 1)? else {
+        return Ok(Value::Null);
+    };
+    let Some((_, b)) = parse_instant_strict(args.get(1), function, 2)? else {
+        return Ok(Value::Null);
+    };
+    Ok(a.duration_since(&b)
+        .map(|d| to_value_number(d.as_secs_f64()))
+        .unwrap_or(Value::Null))
+}
+
+fn eval_decimal(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
+    match args.first() {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(Value::Decimal(d)) => Ok(Value::String(d.to_string())),
+        Some(Value::Integer(_) | Value::Float(_)) => {
+            let n = req_num_arg(args, 0, function)?.unwrap_or(0.0);
+            let s = n.to_string();
+            s.parse::<rust_decimal::Decimal>()
+                .map(|d| Value::String(d.to_string()))
+                .map_err(|_| EvalError::InvalidTextRepresentation {
+                    type_name: "numeric",
+                    text: s,
+                })
+        }
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<rust_decimal::Decimal>()
+            .map(|d| Value::String(d.to_string()))
+            .map_err(|_| EvalError::InvalidTextRepresentation {
+                type_name: "numeric",
+                text: s.clone(),
+            }),
+        Some(other) => Err(EvalError::ArgumentType {
+            function,
+            position: 1,
+            expected: "a number or text",
+            got: other.type_name(),
+        }),
+    }
 }
 
 /// `time_bucket(interval, timestamp)` — truncate a timestamp to the start
@@ -177,67 +290,108 @@ pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Value> {
 /// - `time_bucket(timestamp_col, '1 hour')` — timestamp first
 ///
 /// The interval is a string like `'1h'`, `'5m'`, `'1 hour'`, `'30 seconds'`,
-/// or an integer number of seconds.
-///
-/// The timestamp is either:
-/// - a typed instant (`Value::DateTime`, `Value::NaiveDateTime`, or a
-///   parseable instant string) — bucketed on epoch microseconds, floored
-///   toward negative infinity, and returned as the same instant kind
-/// - an `Value::Integer`/`Value::Float` epoch-millisecond value — bucketed
-///   on epoch milliseconds and returned as `Value::Integer` milliseconds,
-///   truncated toward zero
-fn eval_time_bucket(args: &[Value]) -> Value {
-    if args.len() < 2 {
-        return Value::Null;
-    }
-
-    let instant_and_interval = instant_arg(&args[0])
-        .map(|pair| (pair, &args[1]))
-        .or_else(|| instant_arg(&args[1]).map(|pair| (pair, &args[0])));
-
-    if let Some(((kind, dt), interval)) = instant_and_interval {
-        let interval_us = interval_arg_ms(interval).and_then(|ms| ms.checked_mul(1000));
-        return match interval_us {
-            Some(i) if i > 0 => {
-                let bucket = dt.micros.div_euclid(i) * i;
-                kind.value(NdbDateTime::from_micros(bucket))
-            }
-            _ => Value::Null,
-        };
-    }
-
-    // Detect which arg is the interval and which is the timestamp.
-    let (interval_ms, timestamp_ms) = match (&args[0], &args[1]) {
-        // time_bucket('1 hour', timestamp)
-        (Value::String(_), ts_val) => (interval_arg_ms(&args[0]), value_to_timestamp_ms(ts_val)),
-        // time_bucket(timestamp, '1 hour')
-        (ts_val, Value::String(_)) => (interval_arg_ms(&args[1]), value_to_timestamp_ms(ts_val)),
-        // time_bucket(3600, timestamp) — interval as integer seconds
-        (Value::Integer(_), ts_val) => (interval_arg_ms(&args[0]), value_to_timestamp_ms(ts_val)),
-        _ => return Value::Null,
+/// or an integer number of seconds when paired with a typed instant.
+fn eval_time_bucket(args: &[Value]) -> Result<Value, EvalError> {
+    let (Some(a0), Some(a1)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
     };
-
-    match (interval_ms, timestamp_ms) {
-        (Some(i), Some(ts)) if i > 0 => Value::Integer((ts / i) * i),
-        _ => Value::Null,
+    if matches!(a0, Value::Null) || matches!(a1, Value::Null) {
+        return Ok(Value::Null);
     }
+
+    let instant_and_interval = instant_arg(a0)
+        .map(|pair| (pair, a1, 2))
+        .or_else(|| instant_arg(a1).map(|pair| (pair, a0, 1)));
+
+    if let Some(((kind, dt), interval, interval_pos)) = instant_and_interval {
+        let interval_ms = req_interval_ms(interval, interval_pos)?;
+        let Some(interval_us) = interval_ms.checked_mul(1000) else {
+            return Err(EvalError::ArgumentValue {
+                function: "time_bucket",
+                position: interval_pos,
+                reason: "interval is out of range".into(),
+            });
+        };
+        let bucket = dt.micros.div_euclid(interval_us) * interval_us;
+        return Ok(kind.value(NdbDateTime::from_micros(bucket)));
+    }
+
+    let (interval_ms, ts_ms) = match (a0, a1) {
+        (Value::String(_) | Value::Duration(_), ts_val) => (
+            req_interval_ms(a0, 1)?,
+            req_epoch_ms(ts_val, "time_bucket", 2)?,
+        ),
+        (ts_val, Value::String(_) | Value::Duration(_)) => (
+            req_interval_ms(a1, 2)?,
+            req_epoch_ms(ts_val, "time_bucket", 1)?,
+        ),
+        (other, _) => {
+            return Err(EvalError::ArgumentType {
+                function: "time_bucket",
+                position: 1,
+                expected: "an interval or timestamp",
+                got: other.type_name(),
+            });
+        }
+    };
+    Ok(Value::Integer((ts_ms / interval_ms) * interval_ms))
 }
 
-/// The bucket interval in milliseconds: an interval string such as
-/// `'1 hour'`, or an integer count of seconds.
-fn interval_arg_ms(v: &Value) -> Option<i64> {
-    match v {
-        Value::String(s) => parse_interval_to_ms(s),
-        Value::Integer(secs) => secs.checked_mul(1000),
-        _ => None,
-    }
+fn req_interval_ms(v: &Value, position: usize) -> Result<i64, EvalError> {
+    let ms = match v {
+        Value::String(s) => parse_interval_to_ms(s).ok_or_else(|| EvalError::ArgumentValue {
+            function: "time_bucket",
+            position,
+            reason: format!("invalid positive interval \"{s}\""),
+        })?,
+        Value::Duration(d) => {
+            parse_interval_to_ms(&d.to_human()).ok_or_else(|| EvalError::ArgumentValue {
+                function: "time_bucket",
+                position,
+                reason: "interval must be positive".into(),
+            })?
+        }
+        Value::Integer(secs) => {
+            if *secs <= 0 {
+                return Err(EvalError::ArgumentValue {
+                    function: "time_bucket",
+                    position,
+                    reason: "interval must be positive".into(),
+                });
+            }
+            secs.checked_mul(1000)
+                .ok_or_else(|| EvalError::ArgumentValue {
+                    function: "time_bucket",
+                    position,
+                    reason: "interval is out of range".into(),
+                })?
+        }
+        other => {
+            return Err(EvalError::ArgumentType {
+                function: "time_bucket",
+                position,
+                expected: "an interval",
+                got: other.type_name(),
+            });
+        }
+    };
+    Ok(ms)
 }
 
-fn value_to_timestamp_ms(v: &Value) -> Option<i64> {
+fn req_epoch_ms(v: &Value, function: &'static str, position: usize) -> Result<i64, EvalError> {
     match v {
-        Value::Integer(n) => Some(*n),
-        Value::Float(f) => Some(*f as i64),
-        _ => None,
+        Value::Integer(n) => Ok(*n),
+        Value::Float(f) => Ok(*f as i64),
+        Value::String(s) => Err(EvalError::InvalidDatetimeFormat {
+            type_name: "timestamp",
+            text: s.clone(),
+        }),
+        other => Err(EvalError::ArgumentType {
+            function,
+            position,
+            expected: "a timestamp",
+            got: other.type_name(),
+        }),
     }
 }
 
@@ -269,13 +423,13 @@ mod tests {
             "date_part",
             &[Value::String("year".into()), naive("2020-03-05T10:00:00")],
         );
-        assert_eq!(naive_year, Some(Value::Integer(2020)));
+        assert_eq!(naive_year, Some(Ok(Value::Integer(2020))));
 
         let utc_year = try_eval(
             "date_part",
             &[Value::String("year".into()), utc("2020-03-05T10:00:00Z")],
         );
-        assert_eq!(utc_year, Some(Value::Integer(2020)));
+        assert_eq!(utc_year, Some(Ok(Value::Integer(2020))));
     }
 
     #[test]
@@ -286,9 +440,9 @@ mod tests {
         );
         assert_eq!(
             truncated,
-            Some(Value::DateTime(
+            Some(Ok(Value::DateTime(
                 NdbDateTime::parse("2020-03-05T10:00:00Z").expect("valid test timestamp")
-            ))
+            )))
         );
     }
 
@@ -298,13 +452,13 @@ mod tests {
             "time_bucket",
             &[Value::String("1 hour".into()), naive("2020-03-05T10:00:00")],
         );
-        assert_eq!(bucketed, Some(naive("2020-03-05T10:00:00")));
+        assert_eq!(bucketed, Some(Ok(naive("2020-03-05T10:00:00"))));
 
         let bucketed = try_eval(
             "time_bucket",
             &[Value::String("1 hour".into()), naive("2020-03-05T10:59:59")],
         );
-        assert_eq!(bucketed, Some(naive("2020-03-05T10:00:00")));
+        assert_eq!(bucketed, Some(Ok(naive("2020-03-05T10:00:00"))));
     }
 
     #[test]
@@ -316,9 +470,9 @@ mod tests {
         );
         assert_eq!(
             bucketed,
-            Some(Value::NaiveDateTime(NdbDateTime::from_micros(
+            Some(Ok(Value::NaiveDateTime(NdbDateTime::from_micros(
                 -3_600_000_000
-            )))
+            ))))
         );
     }
 
@@ -328,22 +482,22 @@ mod tests {
             "time_bucket",
             &[Value::String("1 hour".into()), Value::Integer(3_661_000)],
         );
-        assert_eq!(bucketed, Some(Value::Integer(3_600_000)));
+        assert_eq!(bucketed, Some(Ok(Value::Integer(3_600_000))));
     }
 
     #[test]
     fn datetime_of_naive_instant_keeps_kind() {
         let result = try_eval("datetime", &[naive("2020-03-05T10:00:00")]);
-        assert_eq!(result, Some(naive("2020-03-05T10:00:00")));
+        assert_eq!(result, Some(Ok(naive("2020-03-05T10:00:00"))));
     }
 
     #[test]
-    fn extract_on_integer_returns_null() {
+    fn extract_on_integer_errors() {
         let result = try_eval(
             "extract",
             &[Value::String("year".into()), Value::Integer(1_583_400_000)],
         );
-        assert_eq!(result, Some(Value::Null));
+        assert!(matches!(result, Some(Err(EvalError::ArgumentType { .. }))));
     }
 
     #[test]
@@ -352,7 +506,7 @@ mod tests {
             "time_bucket",
             &[Value::Integer(3600), naive("2020-03-05T10:59:59")],
         );
-        assert_eq!(bucketed, Some(naive("2020-03-05T10:00:00")));
+        assert_eq!(bucketed, Some(Ok(naive("2020-03-05T10:00:00"))));
     }
 
     #[test]
@@ -362,6 +516,6 @@ mod tests {
             &[naive("2020-03-05T10:00:00"), naive("2020-03-05T09:00:00")],
         );
         // Seconds as float8, whole or not.
-        assert_eq!(diff, Some(Value::Float(3600.0)));
+        assert_eq!(diff, Some(Ok(Value::Float(3600.0))));
     }
 }

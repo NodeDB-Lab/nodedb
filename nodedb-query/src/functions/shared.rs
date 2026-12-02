@@ -1,29 +1,108 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared argument-extraction helpers used by all function sub-modules.
+//! Shared strict argument-extraction helpers used by function sub-modules.
 
 use nodedb_types::Value;
+use rust_decimal::prelude::ToPrimitive;
 
-/// Extract a string argument at `idx`, returning `None` for null/missing.
-pub fn str_arg(args: &[Value], idx: usize) -> Option<String> {
-    match args.get(idx)? {
-        Value::String(s) => Some(s.clone()),
-        Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => Some(s.clone()),
-        Value::DateTime(dt) | Value::NaiveDateTime(dt) => Some(dt.to_iso8601()),
-        Value::Duration(d) => Some(d.to_human()),
-        _ => None,
+use crate::expr::EvalError;
+
+/// Extract a required or optional text argument.
+///
+/// Missing or `NULL` returns `Ok(None)` so the caller can propagate `NULL`.
+/// Non-`NULL` non-text values fail with [`EvalError::ArgumentType`].
+pub(super) fn req_text_arg(
+    args: &[Value],
+    idx: usize,
+    function: &'static str,
+) -> Result<Option<String>, EvalError> {
+    match args.get(idx) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s) | Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s)) => {
+            Ok(Some(s.clone()))
+        }
+        Some(other) => Err(EvalError::ArgumentType {
+            function,
+            position: idx + 1,
+            expected: "text",
+            got: other.type_name(),
+        }),
     }
 }
 
-/// Extract a numeric argument with bool coercion.
-pub fn num_arg(args: &[Value], idx: usize) -> Option<f64> {
-    args.get(idx)
-        .and_then(|v| crate::value_ops::value_to_f64(v, true))
+/// Extract an integer argument (`Value::Integer`).
+///
+/// Missing or `NULL` returns `Ok(None)`. Non-`NULL` non-integers fail with
+/// [`EvalError::ArgumentType`].
+pub(super) fn req_int_arg(
+    args: &[Value],
+    idx: usize,
+    function: &'static str,
+) -> Result<Option<i64>, EvalError> {
+    match args.get(idx) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Integer(n)) => Ok(Some(*n)),
+        Some(other) => Err(EvalError::ArgumentType {
+            function,
+            position: idx + 1,
+            expected: "an integer",
+            got: other.type_name(),
+        }),
+    }
 }
 
-/// Check if the first arg is a string matching a predicate.
-pub fn bool_id_check(args: &[Value], check: impl Fn(&str) -> bool) -> Value {
-    args.first()
-        .and_then(|v| v.as_str())
-        .map_or(Value::Bool(false), |s| Value::Bool(check(s)))
+/// Extract a numeric argument (`Integer`, `Float`, or `Decimal`) as `f64`.
+///
+/// Missing or `NULL` returns `Ok(None)`. Strings, booleans, and other
+/// non-numeric values fail with [`EvalError::ArgumentType`].
+pub(super) fn req_num_arg(
+    args: &[Value],
+    idx: usize,
+    function: &'static str,
+) -> Result<Option<f64>, EvalError> {
+    match args.get(idx) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Integer(n)) => Ok(Some(*n as f64)),
+        Some(Value::Float(f)) => Ok(Some(*f)),
+        Some(Value::Decimal(d)) => Ok(Some(d.to_f64().unwrap_or(f64::NAN))),
+        Some(other) => Err(EvalError::ArgumentType {
+            function,
+            position: idx + 1,
+            expected: "a number",
+            got: other.type_name(),
+        }),
+    }
+}
+
+/// Extract an array argument (`Value::Array`).
+///
+/// Missing or `NULL` returns `Ok(None)`. Non-`NULL` non-arrays fail with
+/// [`EvalError::ArgumentType`].
+pub(super) fn req_array_arg<'a>(
+    args: &'a [Value],
+    idx: usize,
+    function: &'static str,
+) -> Result<Option<&'a [Value]>, EvalError> {
+    match args.get(idx) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => Ok(Some(arr.as_slice())),
+        Some(other) => Err(EvalError::ArgumentType {
+            function,
+            position: idx + 1,
+            expected: "an array",
+            got: other.type_name(),
+        }),
+    }
+}
+
+/// Check if the first arg is text matching a predicate; propagates `NULL`.
+pub(super) fn bool_id_check(
+    args: &[Value],
+    function: &'static str,
+    check: impl Fn(&str) -> bool,
+) -> Result<Value, EvalError> {
+    match req_text_arg(args, 0, function)? {
+        Some(s) => Ok(Value::Bool(check(&s))),
+        None => Ok(Value::Null),
+    }
 }

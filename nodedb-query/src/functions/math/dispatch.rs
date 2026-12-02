@@ -15,116 +15,122 @@
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 
-use super::super::shared::num_arg;
+use super::super::shared::{req_int_arg, req_num_arg, req_text_arg};
 use super::{float, numeric};
 use crate::expr::{EvalError, OutOfRange};
 use nodedb_types::Value;
 
 /// Dispatch a math scalar function call.
 ///
-/// Every function here returns `Ok(Value::Null)` on invalid/missing
-/// arguments, matching the crate-wide NULL-propagation convention. `mod`
-/// fails with `22012` for a zero modulus, `abs(i64::MIN)` with `22003`, and
-/// the transcendental functions on an argument outside their domain.
+/// Missing or `NULL` operands give `Ok(Value::Null)`. Non-numeric arguments fail
+/// with `EvalError::ArgumentType`, `mod` with `22012` for a zero modulus,
+/// `abs(i64::MIN)` with `22003`, and the transcendental functions on an argument
+/// outside their domain.
 pub(in crate::functions) fn try_eval(
     name: &str,
     args: &[Value],
 ) -> Option<Result<Value, EvalError>> {
-    let v = match name {
-        "abs" => match args.first() {
-            Some(Value::Integer(i)) => {
-                return Some(
-                    i.checked_abs()
-                        .map(Value::Integer)
-                        .ok_or(EvalError::OutOfRange(OutOfRange::Bigint)),
-                );
-            }
-            Some(Value::Decimal(d)) => Value::Decimal(d.abs()),
-            _ => num_arg(args, 0).map_or(Value::Null, |n| Value::Float(n.abs())),
-        },
-        "round" => round(args),
-        "ceil" | "ceiling" => exact_or_float(args, Decimal::ceil, f64::ceil),
-        "floor" => exact_or_float(args, Decimal::floor, f64::floor),
-        "sign" => exact_or_float(args, decimal_sign, float_sign),
-        "power" | "pow" => {
-            return Some(numeric_or_float(
-                args,
-                2,
-                false,
-                |d| numeric::power(d[0], d[1]),
-                |f| float::power(f[0], f[1]),
-            ));
-        }
-        "sqrt" => {
-            return Some(numeric_or_float(
-                args,
-                1,
-                false,
-                |d| numeric::sqrt(d[0]),
-                |f| float::sqrt(f[0]),
-            ));
-        }
+    match name {
+        "abs" => Some(match args.first() {
+            None | Some(Value::Null) => Ok(Value::Null),
+            Some(Value::Integer(i)) => i
+                .checked_abs()
+                .map(Value::Integer)
+                .ok_or(EvalError::OutOfRange(OutOfRange::Bigint)),
+            Some(Value::Decimal(d)) => Ok(Value::Decimal(d.abs())),
+            Some(_) => req_num_arg(args, 0, "abs")
+                .map(|opt| opt.map_or(Value::Null, |n| Value::Float(n.abs()))),
+        }),
+        "round" => Some(round(args)),
+        "ceil" => Some(exact_or_float("ceil", args, Decimal::ceil, f64::ceil)),
+        "ceiling" => Some(exact_or_float("ceiling", args, Decimal::ceil, f64::ceil)),
+        "floor" => Some(exact_or_float("floor", args, Decimal::floor, f64::floor)),
+        "sign" => Some(exact_or_float("sign", args, decimal_sign, float_sign)),
+        "power" => Some(numeric_or_float(
+            "power",
+            args,
+            2,
+            false,
+            |d| numeric::power(d[0], d[1]),
+            |f| float::power(f[0], f[1]),
+        )),
+        "pow" => Some(numeric_or_float(
+            "pow",
+            args,
+            2,
+            false,
+            |d| numeric::power(d[0], d[1]),
+            |f| float::power(f[0], f[1]),
+        )),
+        "sqrt" => Some(numeric_or_float(
+            "sqrt",
+            args,
+            1,
+            false,
+            |d| numeric::sqrt(d[0]),
+            |f| float::sqrt(f[0]),
+        )),
         // `mod(a, b)` is `a % b`: integer for integers, numeric for numerics,
         // and SQLSTATE 22012 for a zero modulus.
-        "mod" => {
-            let (Some(a), Some(b)) = (args.first(), args.get(1)) else {
-                return Some(Ok(Value::Null));
-            };
-            return Some(crate::expr::binary::eval_binary_op(
-                a,
-                crate::expr::BinaryOp::Mod,
-                b,
-            ));
-        }
-        "ln" => {
-            return Some(numeric_or_float(
-                args,
-                1,
-                false,
-                |d| numeric::ln(d[0]),
-                |f| float::log_with(f[0], f64::ln),
-            ));
-        }
+        "mod" => Some(eval_mod(args)),
+        "ln" => Some(numeric_or_float(
+            "ln",
+            args,
+            1,
+            false,
+            |d| numeric::ln(d[0]),
+            |f| float::log_with(f[0], f64::ln),
+        )),
         // `log(b, x)` is the base-`b` logarithm, `log(x)` the base-10 one.
-        "log" if args.len() >= 2 => {
-            return Some(numeric_or_float(
-                args,
-                2,
-                true,
-                |d| numeric::log(d[0], d[1]),
-                |f| Ok(float::log_with(f[1], f64::ln)? / float::log_with(f[0], f64::ln)?),
-            ));
-        }
-        "log" | "log10" => {
-            return Some(numeric_or_float(
-                args,
-                1,
-                false,
-                |d| numeric::log(Decimal::TEN, d[0]),
-                |f| float::log_with(f[0], f64::log10),
-            ));
-        }
-        "log2" => {
-            return Some(numeric_or_float(
-                args,
-                1,
-                false,
-                |d| numeric::log(Decimal::TWO, d[0]),
-                |f| float::log_with(f[0], f64::log2),
-            ));
-        }
-        "exp" => {
-            return Some(numeric_or_float(
-                args,
-                1,
-                false,
-                |d| numeric::exp(d[0]),
-                |f| float::exp(f[0]),
-            ));
-        }
-        _ => return None,
-    };
-    Some(Ok(v))
+        "log" if args.len() >= 2 => Some(numeric_or_float(
+            "log",
+            args,
+            2,
+            true,
+            |d| numeric::log(d[0], d[1]),
+            |f| Ok(float::log_with(f[1], f64::ln)? / float::log_with(f[0], f64::ln)?),
+        )),
+        "log" => Some(numeric_or_float(
+            "log",
+            args,
+            1,
+            false,
+            |d| numeric::log(Decimal::TEN, d[0]),
+            |f| float::log_with(f[0], f64::log10),
+        )),
+        "log10" => Some(numeric_or_float(
+            "log10",
+            args,
+            1,
+            false,
+            |d| numeric::log(Decimal::TEN, d[0]),
+            |f| float::log_with(f[0], f64::log10),
+        )),
+        "log2" => Some(numeric_or_float(
+            "log2",
+            args,
+            1,
+            false,
+            |d| numeric::log(Decimal::TWO, d[0]),
+            |f| float::log_with(f[0], f64::log2),
+        )),
+        "exp" => Some(numeric_or_float(
+            "exp",
+            args,
+            1,
+            false,
+            |d| numeric::exp(d[0]),
+            |f| float::exp(f[0]),
+        )),
+        _ => None,
+    }
+}
+
+fn eval_mod(args: &[Value]) -> Result<Value, EvalError> {
+    if req_num_arg(args, 0, "mod")?.is_none() || req_num_arg(args, 1, "mod")?.is_none() {
+        return Ok(Value::Null);
+    }
+    crate::expr::binary::eval_binary_op(&args[0], crate::expr::BinaryOp::Mod, &args[1])
 }
 
 /// The first `arity` arguments as decimals, when the call computes as
@@ -148,9 +154,10 @@ fn decimal_args(args: &[Value], arity: usize, integers_are_numeric: bool) -> Opt
 }
 
 /// `numeric(args)` when the call computes as `numeric`, else
-/// `float(args)` over the arguments read as floats. A missing or
-/// non-numeric argument is `NULL`.
+/// `float(args)` over the arguments read as floats. A missing or `NULL`
+/// argument is `NULL`; non-numeric arguments fail with [`EvalError::ArgumentType`].
 fn numeric_or_float(
+    function: &'static str,
     args: &[Value],
     arity: usize,
     integers_are_numeric: bool,
@@ -162,7 +169,7 @@ fn numeric_or_float(
     }
     let mut floats = Vec::with_capacity(arity);
     for i in 0..arity {
-        match num_arg(args, i) {
+        match req_num_arg(args, i, function)? {
             Some(f) => floats.push(f),
             None => return Ok(Value::Null),
         }
@@ -172,10 +179,16 @@ fn numeric_or_float(
 
 /// `exact(d)` over a decimal argument, `float(n)` as `float8` over any other
 /// numeric one.
-fn exact_or_float(args: &[Value], exact: fn(&Decimal) -> Decimal, float: fn(f64) -> f64) -> Value {
+fn exact_or_float(
+    function: &'static str,
+    args: &[Value],
+    exact: fn(&Decimal) -> Decimal,
+    float: fn(f64) -> f64,
+) -> Result<Value, EvalError> {
     match args.first() {
-        Some(Value::Decimal(d)) => Value::Decimal(exact(d)),
-        _ => num_arg(args, 0).map_or(Value::Null, |n| Value::Float(float(n))),
+        Some(Value::Decimal(d)) => Ok(Value::Decimal(exact(d))),
+        _ => req_num_arg(args, 0, function)
+            .map(|opt| opt.map_or(Value::Null, |n| Value::Float(float(n)))),
     }
 }
 
@@ -205,10 +218,27 @@ fn float_sign(n: f64) -> f64 {
 /// rounds exactly as `numeric`, a tie away from zero. A float, or an
 /// integer alone, rounds as `float8`, a tie to even (`rint`). An explicit
 /// `mode` names the tie rule.
-fn round(args: &[Value]) -> Value {
-    let places = num_arg(args, 1);
-    let decimals = places.unwrap_or(0.0).max(0.0) as u32;
-    let mode = super::super::shared::str_arg(args, 2).map(|m| m.to_uppercase());
+fn round(args: &[Value]) -> Result<Value, EvalError> {
+    let Some(num) = req_num_arg(args, 0, "round")? else {
+        return Ok(Value::Null);
+    };
+    let places = if args.len() >= 2 {
+        let Some(p) = req_int_arg(args, 1, "round")? else {
+            return Ok(Value::Null);
+        };
+        Some(p)
+    } else {
+        None
+    };
+    let decimals = places.unwrap_or(0).max(0) as u32;
+    let mode = if args.len() >= 3 {
+        let Some(m) = req_text_arg(args, 2, "round")? else {
+            return Ok(Value::Null);
+        };
+        Some(m.to_uppercase())
+    } else {
+        None
+    };
     let strategy = |default| match mode.as_deref() {
         Some("HALF_UP") => RoundingStrategy::MidpointAwayFromZero,
         Some("HALF_DOWN") => RoundingStrategy::MidpointTowardZero,
@@ -224,24 +254,22 @@ fn round(args: &[Value]) -> Value {
         _ => None,
     };
     if let Some(d) = exact {
-        return Value::Decimal(
-            d.round_dp_with_strategy(decimals, strategy(RoundingStrategy::MidpointAwayFromZero)),
-        );
+        return Ok(Value::Decimal(d.round_dp_with_strategy(
+            decimals,
+            strategy(RoundingStrategy::MidpointAwayFromZero),
+        )));
     }
-    let Some(n) = num_arg(args, 0) else {
-        return Value::Null;
-    };
-    if !n.is_finite() || (places.is_none() && mode.is_none()) {
-        return Value::Float(n.round_ties_even());
+    if !num.is_finite() || (places.is_none() && mode.is_none()) {
+        return Ok(Value::Float(num.round_ties_even()));
     }
     // Places or a mode round the float through its decimal expansion.
-    match Decimal::try_from(n).ok() {
+    Ok(match Decimal::try_from(num).ok() {
         Some(d) => d
             .round_dp_with_strategy(decimals, strategy(RoundingStrategy::MidpointNearestEven))
             .to_f64()
             .map_or(Value::Null, Value::Float),
-        None => Value::Float(n),
-    }
+        None => Value::Float(num),
+    })
 }
 
 #[cfg(test)]

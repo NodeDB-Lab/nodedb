@@ -12,8 +12,7 @@ use nodedb_types::Value;
 use nodedb_types::geometry::{Dimension, Geometry, Ordinates, Srid, SridGeometry};
 
 use super::helpers::{
-    GeoEval, SridArg, finite_arg, geom_arg, geometry_fault, num_arg, same_srid, srid_arg, str_arg,
-    text_geometry,
+    GeoEval, SridArg, finite_arg, geom_arg, geometry_fault, same_srid, srid_arg, text_geometry,
 };
 use crate::expr::EvalError;
 
@@ -84,10 +83,19 @@ fn from_text(
     } else {
         SridArg::Absent
     };
-    let Some(text) = str_arg(args, 0) else {
-        return Ok(Value::Null);
+    let text = match args.first() {
+        None | Some(Value::Null) => return Ok(Value::Null),
+        Some(Value::String(s)) => s.as_str(),
+        Some(other) => {
+            return Err(EvalError::ArgumentType {
+                function,
+                position: 1,
+                expected: "text",
+                got: other.type_name(),
+            });
+        }
     };
-    let geom = text_geometry(function, &text, ctx)?;
+    let geom = text_geometry(function, text, ctx)?;
     Ok(match explicit {
         SridArg::Absent => Value::Geometry(geom),
         SridArg::Null => Value::Null,
@@ -104,13 +112,21 @@ fn from_wkb(
 ) -> Result<Value, EvalError> {
     let explicit = srid_arg(args, 1, function, ctx)?;
     let bytes = match args.first() {
+        None | Some(Value::Null) => return Ok(Value::Null),
         Some(Value::Bytes(bytes)) => bytes.clone(),
         Some(Value::String(hex)) => decode_hex(hex.trim()).ok_or(EvalError::ArgumentValue {
             function,
             position: 1,
             reason: "is not hex-encoded WKB".into(),
         })?,
-        _ => return Ok(Value::Null),
+        Some(other) => {
+            return Err(EvalError::ArgumentType {
+                function,
+                position: 1,
+                expected: "bytea",
+                got: other.type_name(),
+            });
+        }
     };
     let geom = nodedb_spatial::geometry_from_bytes(&bytes, SridCheck::Resolve(ctx))
         .map_err(|e| geometry_fault(function, e))?;
@@ -144,7 +160,9 @@ fn circle(
     ) else {
         return Ok(Value::Null);
     };
-    let segments = segments_arg(args, 3);
+    let Some(segments) = segments_arg(args, 3, function)? else {
+        return Ok(Value::Null);
+    };
     let def = ctx
         .resolve(Srid::WGS84)
         .map_err(|source| EvalError::Crs { function, source })?;
@@ -157,10 +175,61 @@ fn circle(
 /// segments cannot enclose an area, and a caller asking for 0 receives the
 /// default rather than a degenerate geometry. `nodedb_spatial::ops::buffer`
 /// refuses a count over its cap, so both callers share that bound.
-pub(super) fn segments_arg(args: &[Value], idx: usize) -> usize {
-    num_arg(args, idx)
-        .filter(|n| n.is_finite() && *n >= 3.0)
-        .map_or(DEFAULT_BUFFER_SEGMENTS, |n| n as usize)
+pub(super) fn segments_arg(
+    args: &[Value],
+    idx: usize,
+    function: &'static str,
+) -> Result<Option<usize>, EvalError> {
+    match args.get(idx) {
+        None => Ok(Some(DEFAULT_BUFFER_SEGMENTS)),
+        Some(Value::Null) => Ok(None),
+        Some(Value::Integer(n)) => {
+            if *n < 0 {
+                return Err(EvalError::ArgumentValue {
+                    function,
+                    position: idx + 1,
+                    reason: "must be positive".into(),
+                });
+            }
+            if *n < 3 {
+                return Ok(Some(DEFAULT_BUFFER_SEGMENTS));
+            }
+            Ok(Some(*n as usize))
+        }
+        Some(Value::Float(n)) => {
+            if *n < 0.0 || !n.is_finite() {
+                return Err(EvalError::ArgumentValue {
+                    function,
+                    position: idx + 1,
+                    reason: "must be a positive finite number".into(),
+                });
+            }
+            if *n < 3.0 {
+                return Ok(Some(DEFAULT_BUFFER_SEGMENTS));
+            }
+            Ok(Some(*n as usize))
+        }
+        Some(Value::Decimal(d)) => {
+            let n = rust_decimal::prelude::ToPrimitive::to_f64(d).unwrap_or(f64::NAN);
+            if n < 0.0 || !n.is_finite() {
+                return Err(EvalError::ArgumentValue {
+                    function,
+                    position: idx + 1,
+                    reason: "must be a positive finite number".into(),
+                });
+            }
+            if n < 3.0 {
+                return Ok(Some(DEFAULT_BUFFER_SEGMENTS));
+            }
+            Ok(Some(n as usize))
+        }
+        Some(other) => Err(EvalError::ArgumentType {
+            function,
+            position: idx + 1,
+            expected: "an integer",
+            got: other.type_name(),
+        }),
+    }
 }
 
 /// `ST_MakeLine(point, point, ...)`. Every argument must be a point in one
@@ -228,9 +297,17 @@ fn make_polygon(function: &'static str, args: &[Value]) -> Result<Value, EvalErr
             position: idx + 1,
             reason: reason.into(),
         };
-        let points = arg
-            .as_array()
-            .ok_or_else(|| bad("must be an array of [x, y] pairs"))?;
+        let points = match arg {
+            Value::Array(items) => items,
+            other => {
+                return Err(EvalError::ArgumentType {
+                    function,
+                    position: idx + 1,
+                    expected: "an array of [x, y] pairs",
+                    got: other.type_name(),
+                });
+            }
+        };
         let mut ring = Vec::with_capacity(points.len());
         for point in points {
             let pair = point

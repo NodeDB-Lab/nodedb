@@ -2,8 +2,9 @@
 
 //! Argument coercion shared by the geo function evaluators.
 
+use rust_decimal::prelude::ToPrimitive;
+
 use crate::expr::EvalError;
-use crate::value_ops::value_to_f64;
 use nodedb_crs::CrsContext;
 use nodedb_spatial::{Metric, SpatialError, SridCheck};
 use nodedb_types::geometry::{GeoJsonError, Srid, SridGeometry, geojson_object};
@@ -17,10 +18,6 @@ pub(super) fn str_arg(args: &[Value], idx: usize) -> Option<String> {
     args.get(idx)?.as_str().map(|s| s.to_string())
 }
 
-pub(super) fn num_arg(args: &[Value], idx: usize) -> Option<f64> {
-    args.get(idx).and_then(|v| value_to_f64(v, true))
-}
-
 /// A numeric argument that must be present and finite. NULL gives
 /// `Ok(None)`. A non-number fails with [`EvalError::ArgumentType`].
 pub(super) fn finite_arg(
@@ -30,20 +27,30 @@ pub(super) fn finite_arg(
 ) -> Result<Option<f64>, EvalError> {
     match args.get(idx) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => match value_to_f64(v, true) {
-            Some(n) if n.is_finite() => Ok(Some(n)),
-            Some(_) => Err(EvalError::ArgumentValue {
-                function,
-                position: idx + 1,
-                reason: "must be a finite number".into(),
-            }),
-            None => Err(EvalError::ArgumentType {
-                function,
-                position: idx + 1,
-                expected: "a number",
-                got: v.type_name(),
-            }),
-        },
+        Some(v) => {
+            let n = match v {
+                Value::Integer(i) => *i as f64,
+                Value::Float(f) => *f,
+                Value::Decimal(d) => d.to_f64().unwrap_or(f64::NAN),
+                other => {
+                    return Err(EvalError::ArgumentType {
+                        function,
+                        position: idx + 1,
+                        expected: "a number",
+                        got: other.type_name(),
+                    });
+                }
+            };
+            if n.is_finite() {
+                Ok(Some(n))
+            } else {
+                Err(EvalError::ArgumentValue {
+                    function,
+                    position: idx + 1,
+                    reason: "must be a finite number".into(),
+                })
+            }
+        }
     }
 }
 
@@ -66,9 +73,10 @@ pub(super) fn geometry_fault(function: &'static str, source: SpatialError) -> Ev
 /// EWKB bytes. GeoJSON and EWKT keep the SRID they name. WKT and ISO WKB
 /// are WGS 84.
 ///
-/// SQL NULL and an object that is not GeoJSON give `Ok(None)`. Text or
-/// bytes that do not parse fail with [`EvalError::Geometry`]. An SRID `ctx`
-/// does not define fails with [`EvalError::Crs`].
+/// SQL NULL gives `Ok(None)`. Any other value that is not a geometry or valid
+/// GeoJSON object fails with [`EvalError::ArgumentType`]. Text or bytes that
+/// do not parse fail with [`EvalError::Geometry`]. An SRID `ctx` does not
+/// define fails with [`EvalError::Crs`].
 pub(super) fn geom_arg(
     args: &[Value],
     idx: usize,
@@ -76,6 +84,7 @@ pub(super) fn geom_arg(
     ctx: &CrsContext<'_>,
 ) -> Result<Option<SridGeometry>, EvalError> {
     match args.get(idx) {
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Geometry(g)) => Ok(Some(g.clone())),
         Some(Value::String(s)) => text_geometry(function, s, ctx).map(Some),
         Some(Value::Bytes(b)) => nodedb_spatial::geometry_from_bytes(b, SridCheck::Resolve(ctx))
@@ -83,14 +92,24 @@ pub(super) fn geom_arg(
             .map_err(|e| geometry_fault(function, e)),
         Some(obj @ Value::Object(_)) => match geojson_object(obj, ctx) {
             Ok(g) => Ok(Some(g)),
-            Err(GeoJsonError::NotGeometry) => Ok(None),
+            Err(GeoJsonError::NotGeometry) => Err(EvalError::ArgumentType {
+                function,
+                position: idx + 1,
+                expected: "a geometry",
+                got: obj.type_name(),
+            }),
             Err(GeoJsonError::Srid(source)) => Err(EvalError::Crs { function, source }),
             Err(e) => Err(EvalError::Geometry {
                 function,
                 source: SpatialError::GeoJson(e),
             }),
         },
-        _ => Ok(None),
+        Some(other) => Err(EvalError::ArgumentType {
+            function,
+            position: idx + 1,
+            expected: "a geometry",
+            got: other.type_name(),
+        }),
     }
 }
 

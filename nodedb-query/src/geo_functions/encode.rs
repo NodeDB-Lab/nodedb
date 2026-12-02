@@ -6,7 +6,7 @@ use nodedb_crs::CrsContext;
 use nodedb_spatial::ByteOrder;
 use nodedb_types::Value;
 
-use super::helpers::{GeoEval, geom_arg, geometry_fault, str_arg};
+use super::helpers::{GeoEval, geom_arg, geometry_fault};
 use crate::expr::EvalError;
 
 pub(super) fn eval(canonical: &'static str, args: &[Value], ctx: &CrsContext<'_>) -> GeoEval {
@@ -68,15 +68,24 @@ fn binary(
     ctx: &CrsContext<'_>,
     encode: Encoder,
 ) -> Result<Value, EvalError> {
-    let order = match str_arg(args, 1) {
+    let order = match args.get(1) {
         None => ByteOrder::LittleEndian,
-        Some(s) if s.eq_ignore_ascii_case("NDR") => ByteOrder::LittleEndian,
-        Some(s) if s.eq_ignore_ascii_case("XDR") => ByteOrder::BigEndian,
-        Some(_) => {
+        Some(Value::Null) => return Ok(Value::Null),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("NDR") => ByteOrder::LittleEndian,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("XDR") => ByteOrder::BigEndian,
+        Some(Value::String(_)) => {
             return Err(EvalError::ArgumentValue {
                 function,
                 position: 2,
                 reason: "must be 'NDR' or 'XDR'".into(),
+            });
+        }
+        Some(other) => {
+            return Err(EvalError::ArgumentType {
+                function,
+                position: 2,
+                expected: "text",
+                got: other.type_name(),
             });
         }
     };
