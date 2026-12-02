@@ -19,6 +19,8 @@ pub mod restore_ingest;
 pub mod row_ingest;
 pub mod schema;
 pub mod schema_adopt;
+pub mod search_index;
+pub mod search_remove;
 pub mod system_stamp;
 
 pub(in crate::data::executor) use geometry_index::GeometryIndexDelta;
@@ -30,6 +32,10 @@ pub(in crate::data::executor) use row_ingest::keep_fresh_system_stamp;
 pub(in crate::data::executor) use schema::{
     coerce_columnar_row, ndb_field_to_value, render_system_ms, row_values_to_object,
     row_values_to_user_object,
+};
+pub(in crate::data::executor) use search_index::{ColumnarSearchRow, ColumnarSearchTarget};
+pub(in crate::data::executor) use search_remove::{
+    ColumnarSearchRemove, engine_location_surrogate, wal_insert_sys_from,
 };
 // `ensure_columnar_engine_schema` is an inherent `CoreLoop` method (defined
 // in `schema.rs`), called via `self.` — no re-export needed.

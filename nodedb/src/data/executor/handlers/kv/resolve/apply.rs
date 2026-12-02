@@ -18,6 +18,7 @@ use tracing::debug;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::rls::admit_kv_row;
+use crate::data::executor::handlers::kv::search_index::{KvSearchTarget, kv_reap_ordinal};
 use crate::data::executor::task::ExecutionTask;
 
 impl CoreLoop {
@@ -167,6 +168,12 @@ impl CoreLoop {
                     },
                     *expire_at_ms,
                 )?;
+                self.sync_kv_key_search(
+                    KvSearchTarget::new(did, tid, collection.as_str()),
+                    key,
+                    None,
+                )
+                .map_err(ErrorCode::from)?;
                 if let Some(ref m) = self.metrics {
                     m.record_kv_put();
                 }
@@ -207,6 +214,12 @@ impl CoreLoop {
                     },
                     *expire_at_ms,
                 )?;
+                self.sync_kv_key_search(
+                    KvSearchTarget::new(did, tid, collection.as_str()),
+                    key,
+                    None,
+                )
+                .map_err(ErrorCode::from)?;
                 if let Some(ref m) = self.metrics {
                     m.record_kv_put();
                 }
@@ -226,8 +239,15 @@ impl CoreLoop {
                 key,
                 precondition,
             } => {
+                let search_target = KvSearchTarget::new(did, tid, collection.as_str());
+                let surrogate = self.kv_key_surrogate_for_search(search_target, key);
                 self.kv_engine
                     .delete(did, tid, collection.as_str(), &[key.to_vec()], now_ms);
+                if let Some(s) = surrogate {
+                    let sys_to = self.bitemporal_ordinal();
+                    self.remove_kv_row_search(search_target, s, sys_to, None)
+                        .map_err(ErrorCode::from)?;
+                }
                 if let Some(ref m) = self.metrics {
                     m.record_kv_delete();
                 }
@@ -250,6 +270,12 @@ impl CoreLoop {
                 resolved_now_ms,
                 precondition: _,
             } => {
+                let search_target = KvSearchTarget::new(did, tid, collection.as_str());
+                let immediate_surrogate = if *ttl_ms == 0 {
+                    self.kv_key_surrogate_for_search(search_target, key)
+                } else {
+                    None
+                };
                 self.kv_engine.expire_with_absolute_expiry(
                     did,
                     tid,
@@ -257,6 +283,11 @@ impl CoreLoop {
                     key,
                     resolved_now_ms.saturating_add(*ttl_ms),
                 );
+                if let Some(s) = immediate_surrogate {
+                    let sys_to = self.bitemporal_ordinal();
+                    self.remove_kv_row_search(search_target, s, sys_to, None)
+                        .map_err(ErrorCode::from)?;
+                }
                 self.note_kv_write(task, did, tid, collection.as_str(), key)
                     .map_err(ErrorCode::from)?;
             }
@@ -276,11 +307,22 @@ impl CoreLoop {
                 key,
                 expire_at_ms,
             } => {
+                let search_target = KvSearchTarget::new(did, tid, collection.as_str());
+                let surrogate = self.kv_key_surrogate_for_search(search_target, key);
                 if self
                     .kv_engine
                     .reap_due(did, tid, collection.as_str(), key, *expire_at_ms)
                     .is_some()
                 {
+                    if let Some(s) = surrogate {
+                        self.remove_kv_row_search(
+                            search_target,
+                            s,
+                            kv_reap_ordinal(*expire_at_ms),
+                            None,
+                        )
+                        .map_err(ErrorCode::from)?;
+                    }
                     self.note_kv_write(task, did, tid, collection.as_str(), key)
                         .map_err(ErrorCode::from)?;
                 }

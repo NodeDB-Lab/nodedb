@@ -9,6 +9,7 @@ use tracing::debug;
 
 use super::batch_plan::{PlannedKvRow, merge_batch_verb, plan_kv_batch};
 use super::rls::admit_kv_row;
+use super::search_index::KvSearchTarget;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
@@ -138,6 +139,14 @@ impl CoreLoop {
             Ok(count) => count,
             Err(e) => return self.response_error(task, e),
         };
+        if self.kv_needs_search_index(did, tid, collection) {
+            let search_target = KvSearchTarget::new(did, tid, collection);
+            for row in &rows {
+                if let Err(e) = self.sync_kv_key_search(search_target, row.key, None) {
+                    return self.response_error(task, e);
+                }
+            }
+        }
         if let Some(ref m) = self.metrics {
             for _ in &rows {
                 m.record_kv_put();

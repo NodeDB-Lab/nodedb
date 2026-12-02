@@ -23,6 +23,7 @@ use tracing::warn;
 use super::core_loop::CoreLoop;
 use crate::data::executor::core_loop::write_note::KeyRepr;
 use crate::data::executor::handlers::kv::declared_body::fit_replayed_kv_image;
+use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 use crate::engine::kv::{AtomicError, AtomicKeyCtx};
 
 impl CoreLoop {
@@ -128,6 +129,11 @@ impl CoreLoop {
             }
         };
         if swapped {
+            self.sync_kv_key_search_replay(
+                KvSearchTarget::new(database_id, tenant_id, &collection),
+                &key,
+                record_lsn,
+            );
             self.note_replay_write(
                 database_id,
                 tenant_id,
@@ -191,6 +197,11 @@ impl CoreLoop {
             &gate,
         ) {
             Ok(_) => {
+                self.sync_kv_key_search_replay(
+                    KvSearchTarget::new(database_id, tenant_id, &collection),
+                    &key,
+                    record_lsn,
+                );
                 self.note_replay_write(
                     database_id,
                     tenant_id,
@@ -330,6 +341,11 @@ impl CoreLoop {
             self.replay_swap_error("getset", &collection, &key, record_lsn, error);
             return Some(0);
         }
+        self.sync_kv_key_search_replay(
+            KvSearchTarget::new(database_id, tenant_id, &collection),
+            &key,
+            record_lsn,
+        );
         self.note_replay_write(
             database_id,
             tenant_id,

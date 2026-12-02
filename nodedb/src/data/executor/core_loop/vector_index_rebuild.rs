@@ -47,6 +47,35 @@ impl CoreLoop {
         }
 
         for (db, tenant_id, collection) in targets {
+            if self.is_non_sparse_collection(db, tenant_id, &collection) {
+                let mut rebuilt = 0usize;
+                for entry in entries.iter().filter(|e| {
+                    e.database_id == db && e.tenant_id == tenant_id && e.collection == collection
+                }) {
+                    let count = self
+                        .backfill_engine_vector_index(
+                            crate::data::executor::handlers::engine_row_body::EngineVectorBackfill {
+                                database_id: db,
+                                tid: tenant_id,
+                                collection: &collection,
+                                field_name: &entry.field_name,
+                                declared_dim: entry.dim,
+                                skip_invalid: true,
+                            },
+                        )
+                        .map_err(|e| rebuild_error(self.core_id, db, tenant_id, &collection, e))?;
+                    rebuilt += count;
+                }
+                if rebuilt > 0 {
+                    tracing::info!(
+                        core = self.core_id,
+                        %collection,
+                        rebuilt,
+                        "rebuilt vector index from non-sparse engine"
+                    );
+                }
+                continue;
+            }
             // `entries` comes from the `CREATE VECTOR INDEX` param seed, so
             // every target here is a classic collection with a vector index
             // over a document field, and `apply_point_put_vector_indexes`

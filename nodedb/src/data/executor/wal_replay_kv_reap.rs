@@ -12,6 +12,7 @@
 
 use super::core_loop::CoreLoop;
 use crate::data::executor::core_loop::write_note::KeyRepr;
+use crate::data::executor::handlers::kv::search_index::{KvSearchTarget, kv_reap_ordinal};
 
 impl CoreLoop {
     /// Decode + tombstone-gate + replay one `kv_reap` WAL record.
@@ -39,12 +40,22 @@ impl CoreLoop {
         if self.claim_for_validation() {
             return Some(0);
         }
+        let search_target = KvSearchTarget::new(database_id, tenant_id, &collection);
+        let surrogate = self.kv_key_surrogate_for_search(search_target, &key);
         if self
             .kv_engine
             .reap_due(database_id, tenant_id, &collection, &key, expire_at_ms)
             .is_none()
         {
             return Some(0);
+        }
+        if let Some(s) = surrogate {
+            self.remove_kv_row_search_replay(
+                search_target,
+                s,
+                kv_reap_ordinal(expire_at_ms),
+                record_lsn,
+            );
         }
         self.note_replay_write(
             database_id,

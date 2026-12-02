@@ -24,6 +24,7 @@ use tracing::warn;
 use super::core_loop::CoreLoop;
 use super::handlers::kv::conflict_merge::merge_kv_conflict_body;
 use crate::data::executor::core_loop::write_note::KeyRepr;
+use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 use nodedb_physical::physical_plan::{DeclaredColumn, UpdateValue};
 
 /// Fields of a decoded `kv_insert_on_conflict_update` record, bundled so
@@ -173,6 +174,11 @@ impl CoreLoop {
             self.replay_kv_write_refused("insert_on_conflict", record_lsn, e);
             return 0;
         }
+        self.sync_kv_key_search_replay(
+            KvSearchTarget::new(database_id, tenant_id, collection),
+            key,
+            record_lsn,
+        );
         self.note_replay_write(
             database_id,
             tenant_id,

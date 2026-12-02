@@ -4,6 +4,7 @@
 
 use tracing::debug;
 
+use super::search_index::KvSearchTarget;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::transaction::overlay::{Staged, StagedTtl};
@@ -65,10 +66,22 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let immediate_surrogate = if ttl_ms == 0 {
+            self.kv_key_surrogate_for_search(search_target, key)
+        } else {
+            None
+        };
         if self
             .kv_engine
             .expire(did, tid, collection, key, ttl_ms, now_ms)
         {
+            if let Some(s) = immediate_surrogate {
+                let sys_to = self.bitemporal_ordinal();
+                if let Err(e) = self.remove_kv_row_search(search_target, s, sys_to, None) {
+                    return self.response_error(task, e);
+                }
+            }
             if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
                 return self.response_error(task, e);
             }

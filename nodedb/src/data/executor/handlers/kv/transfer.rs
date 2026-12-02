@@ -9,6 +9,7 @@
 use tracing::debug;
 
 use super::declared_body::fit_kv_image;
+use super::search_index::KvSearchTarget;
 use super::transfer_compute::{TransferError, compute_transfer};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
@@ -196,6 +197,11 @@ impl CoreLoop {
             }) {
                 return self.response_error(task, e);
             }
+            if let Err(e) =
+                self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+            {
+                return self.response_error(task, e);
+            }
         }
 
         if let Some(ref m) = self.metrics {
@@ -319,8 +325,16 @@ impl CoreLoop {
         }
 
         // Step 2: Delete from source, insert at dest — atomic (single core).
+        let src_target = KvSearchTarget::new(did, tid, source_collection);
+        let src_surrogate = self.kv_key_surrogate_for_search(src_target, item_key);
         self.kv_engine
             .delete(did, tid, source_collection, &[item_key.to_vec()], now_ms);
+        if let Some(s) = src_surrogate {
+            let sys_to = self.bitemporal_ordinal();
+            if let Err(e) = self.remove_kv_row_search(src_target, s, sys_to, None) {
+                return self.response_error(task, e);
+            }
+        }
         if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
             database_id: did,
             tenant_id: tid,
@@ -331,6 +345,13 @@ impl CoreLoop {
             now_ms,
             surrogate,
         }) {
+            return self.response_error(task, e);
+        }
+        if let Err(e) = self.sync_kv_key_search(
+            KvSearchTarget::new(did, tid, dest_collection),
+            dest_key,
+            None,
+        ) {
             return self.response_error(task, e);
         }
 

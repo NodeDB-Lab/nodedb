@@ -29,7 +29,9 @@ pub(in crate::data::executor) use sparse::SparseIndexPut;
 pub(in crate::data::executor) use types::{
     InstalledDocumentRow, PointPutOutcome, PointPutParams, map_enforcement_error,
 };
-pub(in crate::data::executor) use vector::{VectorIndexDelta, VectorIndexPutParams};
+pub(in crate::data::executor) use vector::{
+    VectorFieldInsert, VectorIndexDelta, VectorIndexPutParams, field_dimension_mismatch,
+};
 
 #[cfg(test)]
 mod installed_schema_tests;

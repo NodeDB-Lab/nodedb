@@ -7,6 +7,7 @@ use nodedb_query::msgpack_scan::{KvBodyShape, kv_body_shape};
 use tracing::debug;
 
 use super::declared_body::fit_and_admit_kv_image;
+use super::search_index::KvSearchTarget;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
@@ -119,6 +120,11 @@ impl CoreLoop {
             &admit,
         ) {
             Ok(Incremented { value, written }) => {
+                if let Err(e) =
+                    self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+                {
+                    return self.response_error(task, e);
+                }
                 if let Some(ref m) = self.metrics {
                     m.record_kv_put();
                 }
@@ -190,6 +196,11 @@ impl CoreLoop {
             &admit,
         ) {
             Ok(Incremented { value, written }) => {
+                if let Err(e) =
+                    self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+                {
+                    return self.response_error(task, e);
+                }
                 if let Some(ref m) = self.metrics {
                     m.record_kv_put();
                 }
@@ -266,6 +277,11 @@ impl CoreLoop {
         };
 
         if let Some(written) = &result.written {
+            if let Err(e) =
+                self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+            {
+                return self.response_error(task, e);
+            }
             if let Some(ref m) = self.metrics {
                 m.record_kv_put();
             }
@@ -348,6 +364,11 @@ impl CoreLoop {
             Err(error) => return self.response_atomic_error(task, collection, error),
         };
 
+        if let Err(e) =
+            self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+        {
+            return self.response_error(task, e);
+        }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();
         }

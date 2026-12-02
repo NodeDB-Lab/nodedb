@@ -22,6 +22,7 @@ use nodedb_physical::physical_plan::document::UpdateValue;
 use super::geometry_prepare::PreparedGeometryRow;
 use super::restore_ingest::schema_row_values;
 use super::schema::{ndb_field_to_value, row_values_to_object};
+use super::search_index::ColumnarSearchRow;
 use super::system_stamp::RowStampInput;
 
 /// Parameters for [`CoreLoop::insert_columnar_rows`].
@@ -64,6 +65,7 @@ pub(in crate::data::executor) struct RowIngestOutcome {
     /// order. Empty unless `collect_stored_rows` was set.
     pub stored_rows: Vec<Vec<Value>>,
     pub(super) geometry_rows: Vec<(PreparedGeometryRow, i64)>,
+    pub(super) search_rows: Vec<ColumnarSearchRow>,
 }
 
 impl CoreLoop {
@@ -136,6 +138,12 @@ impl CoreLoop {
                 .map_err(|error| self.response_error(task, error))?
         };
 
+        let collect_search = self.columnar_needs_search_index(
+            engine_key.0.as_u64(),
+            engine_key.1.as_u64(),
+            &engine_key.2,
+            params.schema,
+        );
         let Some(engine) = self.columnar_engines.get_mut(engine_key) else {
             return Err(self.response_error(
                 task,
@@ -162,7 +170,8 @@ impl CoreLoop {
         let mut accepted = 0u64;
         let mut stored_rows: Vec<Vec<Value>> = Vec::new();
         let mut accepted_geometry = Vec::new();
-        for ((row, result), geometry) in resolved.into_iter().zip(results).zip(geometry_rows) {
+        let mut search_rows = Vec::new();
+        for ((mut row, result), geometry) in resolved.into_iter().zip(results).zip(geometry_rows) {
             let Some(sys_from) = result.wal_records.iter().find_map(|record| match record {
                 nodedb_columnar::wal_record::ColumnarWalRecord::InsertRow { sys_from, .. } => {
                     Some(*sys_from)
@@ -175,6 +184,14 @@ impl CoreLoop {
             if let Some(geometry) = geometry {
                 accepted_geometry.push((geometry, sys_from));
             }
+            ColumnarSearchRow::push_if_enabled(
+                &mut search_rows,
+                collect_search,
+                collect_stored_rows,
+                row.surrogate,
+                &mut row.values,
+                sys_from,
+            );
             if collect_stored_rows {
                 stored_rows.push(row.values);
             }
@@ -184,6 +201,7 @@ impl CoreLoop {
             accepted,
             stored_rows,
             geometry_rows: accepted_geometry,
+            search_rows,
         })
     }
 

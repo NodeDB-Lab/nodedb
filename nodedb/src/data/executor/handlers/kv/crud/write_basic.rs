@@ -5,6 +5,7 @@
 
 use tracing::debug;
 
+use super::super::search_index::KvSearchTarget;
 use super::types::KvWriteParams;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
@@ -55,6 +56,11 @@ impl CoreLoop {
             Ok(old) => old,
             Err(e) => return Err(self.response_error(task, e)),
         };
+        if let Err(e) =
+            self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+        {
+            return self.response_error(task, e);
+        }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();
         }
@@ -172,6 +178,11 @@ impl CoreLoop {
         }) {
             return self.response_error(task, e);
         }
+        if let Err(e) =
+            self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+        {
+            return self.response_error(task, e);
+        }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();
         }
@@ -270,6 +281,11 @@ impl CoreLoop {
             now_ms,
             surrogate,
         }) {
+            return self.response_error(task, e);
+        }
+        if let Err(e) =
+            self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+        {
             return self.response_error(task, e);
         }
         if let Some(ref m) = self.metrics {

@@ -25,6 +25,8 @@ pub mod convert_versions;
 #[cfg(test)]
 mod deadline_scan_join_tests;
 pub mod document;
+pub mod engine_row_body;
+pub mod engine_vector_backfill;
 pub mod facet;
 pub mod fts_analyzer;
 pub mod fts_sync;

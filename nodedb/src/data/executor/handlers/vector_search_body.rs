@@ -43,21 +43,8 @@ impl CoreLoop {
         let Some(key) = hit.id.storage_key() else {
             return Ok(hit);
         };
-        if let Some(bytes) = self.row_body_at(database_id, tid, collection, &key, at)? {
-            let format = self.sparse_body_format(
-                crate::types::DatabaseId::new(database_id),
-                crate::types::TenantId::new(tid),
-                collection,
-            );
-            // Owned: the hit outlives `bytes`, which is the storage read's
-            // local buffer.
-            hit.body = Some(
-                crate::data::executor::scan_normalize::sparse_body_to_msgpack(
-                    &bytes,
-                    format.as_format_ref(),
-                )?
-                .into_owned(),
-            );
+        if let Some(bytes) = self.engine_row_body_at(database_id, tid, collection, &key, at)? {
+            hit.body = Some(bytes);
         }
         Ok(hit)
     }
@@ -99,6 +86,9 @@ impl CoreLoop {
         at: Option<i64>,
         mut hit: super::super::response_codec::VectorSearchHit,
     ) -> crate::Result<super::super::response_codec::VectorSearchHit> {
+        if self.is_non_sparse_collection(database_id, tid, collection) {
+            return self.attach_body(database_id, tid, collection, true, at, hit);
+        }
         let format = self.sparse_body_format(
             crate::types::DatabaseId::new(database_id),
             crate::types::TenantId::new(tid),

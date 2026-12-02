@@ -21,6 +21,7 @@
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::write_note::KeyRepr;
+use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::engine::kv::history::HistoryVersion;
 use crate::wal::{KvRestoreLive, KvRestoreRedo};
@@ -147,6 +148,7 @@ impl CoreLoop {
         }
         // The destination held the key past the backup's newest version: the
         // backup's current state is set again above it.
+        let search_target = KvSearchTarget::new(database_id, tenant_id, &collection);
         if let Some(ordinal) = reassert_at {
             match &live {
                 Some(live) => {
@@ -159,8 +161,10 @@ impl CoreLoop {
                         self.replay_kv_write_refused("restore", record_lsn, e);
                         return Some(0);
                     }
+                    self.sync_kv_key_search_replay(search_target, &key, record_lsn);
                 }
                 None => {
+                    let prior_surrogate = self.kv_key_surrogate_for_search(search_target, &key);
                     self.kv_engine.end_live_row_at(
                         database_id,
                         tenant_id,
@@ -168,8 +172,13 @@ impl CoreLoop {
                         &key,
                         ordinal,
                     );
+                    if let Some(s) = prior_surrogate {
+                        self.remove_kv_row_search_replay(search_target, s, ordinal, record_lsn);
+                    }
                 }
             }
+        } else if live.is_some() {
+            self.sync_kv_key_search_replay(search_target, &key, record_lsn);
         }
         self.note_replay_write(
             database_id,

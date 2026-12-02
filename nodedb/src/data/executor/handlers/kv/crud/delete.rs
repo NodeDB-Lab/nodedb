@@ -4,6 +4,7 @@
 
 use tracing::debug;
 
+use super::super::search_index::KvSearchTarget;
 use super::types::KvDeleteParams;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
@@ -69,7 +70,23 @@ impl CoreLoop {
             pre_images.push((key.as_slice(), body));
         }
 
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let search_surrogates: Vec<_> = if self.kv_needs_search_index(did, tid, collection) {
+            seen.iter()
+                .filter_map(|key| self.kv_key_surrogate_for_search(search_target, key))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let count = self.kv_engine.delete(did, tid, collection, keys, now_ms);
+        if !search_surrogates.is_empty() {
+            let sys_to = self.bitemporal_ordinal();
+            if let Err(e) = self.truncate_kv_search(search_target, &search_surrogates, sys_to, None)
+            {
+                return self.response_error(task, e);
+            }
+        }
         if let Some(ref m) = self.metrics {
             m.record_kv_delete();
         }
@@ -120,7 +137,16 @@ impl CoreLoop {
         collection: &str,
     ) -> Response {
         debug!(core = self.core_id, %collection, "kv truncate");
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let search_surrogates = self.kv_collection_surrogates_for_search(search_target);
         let count = self.kv_engine.truncate(did, tid, collection);
+        if !search_surrogates.is_empty() {
+            let sys_to = self.bitemporal_ordinal();
+            if let Err(e) = self.truncate_kv_search(search_target, &search_surrogates, sys_to, None)
+            {
+                return self.response_error(task, e);
+            }
+        }
         // Every key leaves, and no per-key version names them.
         if let Err(e) = self.note_task_collection_wipe(task, tid, collection) {
             return self.response_error(task, e);

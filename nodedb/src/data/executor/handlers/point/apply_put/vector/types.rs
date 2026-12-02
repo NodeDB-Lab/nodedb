@@ -88,14 +88,15 @@ impl VectorIndexDelta {
 /// schemaless arms, once each has resolved its own `index_key` and extracted
 /// `floats` for `field_name`. `storage_key` carries the row's surrogate: call
 /// `storage_key.surrogate()` rather than threading a second surrogate field.
-pub(super) struct VectorFieldInsert<'a> {
-    pub(super) database_id: u64,
-    pub(super) tid: u64,
-    pub(super) index_key: (nodedb_types::DatabaseId, crate::types::TenantId, String),
-    pub(super) collection: &'a str,
-    pub(super) field_name: &'a str,
-    pub(super) storage_key: crate::engine::document::store::StorageKey,
-    pub(super) floats: Vec<f32>,
+pub(in crate::data::executor) struct VectorFieldInsert<'a> {
+    pub(in crate::data::executor) database_id: u64,
+    pub(in crate::data::executor) tid: u64,
+    pub(in crate::data::executor) index_key:
+        (nodedb_types::DatabaseId, crate::types::TenantId, String),
+    pub(in crate::data::executor) collection: &'a str,
+    pub(in crate::data::executor) field_name: &'a str,
+    pub(in crate::data::executor) storage_key: crate::engine::document::store::StorageKey,
+    pub(in crate::data::executor) floats: Vec<f32>,
     /// The row version's system-time ordinal (see `VectorIndexPutParams`).
-    pub(super) sys_from: i64,
+    pub(in crate::data::executor) sys_from: i64,
 }

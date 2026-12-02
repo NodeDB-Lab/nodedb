@@ -10,13 +10,14 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::columnar::schema::{TS_VALID_FROM, TS_VALID_UNTIL};
 
 use super::columnar_mutation_apply::{
-    ColumnarDeleteOutcome, ColumnarEngineKey, engine_missing, flushed_row_surrogate,
-    push_removed_spatial_undo,
+    ColumnarDeleteMode, ColumnarDeleteOutcome, ColumnarEngineKey, engine_missing,
+    flushed_row_surrogate, push_removed_spatial_undo,
 };
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_write::system_stamp::stored_stamp;
 use crate::data::executor::handlers::columnar_write::{
-    RemovedColumnarRow, RemovedSpatialEntry, schema_has_geometry,
+    ColumnarSearchRemove, RemovedColumnarRow, RemovedSpatialEntry, engine_location_surrogate,
+    schema_has_geometry,
 };
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 
@@ -54,6 +55,109 @@ struct Tombstones {
 }
 
 impl CoreLoop {
+    /// Remove the keys `pks` binds, as `mode` says: `MutationEngine::close`
+    /// or `MutationEngine::delete`. A removed row stays as history. For a
+    /// collection with geometry columns or search indexes each row's index
+    /// entries go too. When `undo_log` is `Some`, every in-memory change this
+    /// makes is recorded on it.
+    pub(in crate::data::executor) fn apply_columnar_delete_pks(
+        &mut self,
+        key: &ColumnarEngineKey,
+        schema: &ColumnarSchema,
+        pks: &[Value],
+        mode: ColumnarDeleteMode,
+        undo_log: Option<&mut Vec<UndoEntry>>,
+    ) -> crate::Result<ColumnarDeleteOutcome> {
+        let system_from = match mode {
+            ColumnarDeleteMode::Close { system_from } if schema.is_bitemporal() => {
+                return self.apply_columnar_close_pks(key, schema, pks, system_from, undo_log);
+            }
+            ColumnarDeleteMode::Close { system_from }
+            | ColumnarDeleteMode::Erase { system_from } => system_from,
+        };
+        let stamp = self.columnar_system_ordinal(system_from, 0);
+        let has_geometry = schema_has_geometry(schema);
+        let collection = key.2.as_str();
+        let needs_search =
+            self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, schema);
+        let mut outcome = ColumnarDeleteOutcome {
+            affected: 0,
+            restored: Vec::new(),
+            closed_from: None,
+        };
+        let mut spatial_removed: Vec<RemovedSpatialEntry> = Vec::new();
+        let mut search_undo: Vec<UndoEntry> = Vec::new();
+        let pre_images = self.read_geometry_pre_images(key, has_geometry, pks.iter())?;
+
+        for (pk, pre_image) in pks.iter().zip(pre_images) {
+            let pk_bytes = encode_pk(pk);
+            let applied = match self.columnar_engines.get_mut(key) {
+                Some(engine) => {
+                    let location = engine.pk_index().get(&pk_bytes).copied();
+                    let row_surrogate = location.and_then(|loc| {
+                        engine_location_surrogate(
+                            engine,
+                            &self.columnar_flushed_surrogates,
+                            key,
+                            loc,
+                        )
+                    });
+                    engine
+                        .delete(pk, stamp)
+                        .map(|_| (location, row_surrogate))
+                        .map_err(crate::Error::from)
+                }
+                None => Err(engine_missing(collection)),
+            };
+            let (location, row_surrogate) = match applied {
+                Ok(capture) => capture,
+                Err(error) => {
+                    let mut undo = search_undo;
+                    push_removed_spatial_undo(&mut undo, spatial_removed);
+                    undo.push(outcome.undo_entry(key.clone()));
+                    return Err(self.reverse_columnar_statement(key, undo, error));
+                }
+            };
+            outcome.affected += 1;
+            if let Some(loc) = location {
+                outcome.restored.push((pk_bytes, loc));
+            }
+            if needs_search && let Some(surrogate) = row_surrogate {
+                let sys_to = self.columnar_row_end(key, location);
+                if let Err(error) = self.remove_columnar_row_search(
+                    ColumnarSearchRemove {
+                        database_id: key.0.as_u64(),
+                        tid: key.1.as_u64(),
+                        collection,
+                        surrogate,
+                        sys_to,
+                    },
+                    Some(&mut search_undo),
+                ) {
+                    let mut undo = search_undo;
+                    push_removed_spatial_undo(&mut undo, spatial_removed);
+                    undo.push(outcome.undo_entry(key.clone()));
+                    return Err(self.reverse_columnar_statement(key, undo, error));
+                }
+            }
+            if let Some(row) = &pre_image {
+                let removed = RemovedColumnarRow {
+                    row,
+                    sys_to: self.columnar_row_end(key, location),
+                };
+                spatial_removed.extend(self.remove_columnar_row_spatial_entries(
+                    key.0, key.1, collection, schema, removed,
+                ));
+            }
+        }
+
+        if let Some(log) = undo_log {
+            log.extend(search_undo);
+            push_removed_spatial_undo(log, spatial_removed);
+        }
+        Ok(outcome)
+    }
+
     /// Close each key `pks` binds in a bitemporal collection: append a
     /// tombstone version (see [`tombstone_of`]) and unbind the key. The
     /// closed version stays as history. Every tombstone is stamped before
@@ -177,6 +281,8 @@ impl CoreLoop {
         undo_log: Option<&mut Vec<UndoEntry>>,
     ) -> crate::Result<ColumnarDeleteOutcome> {
         let collection = key.2.as_str();
+        let needs_search =
+            self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, schema);
         let row_count_before = self
             .columnar_engines
             .get(key)
@@ -188,22 +294,32 @@ impl CoreLoop {
             closed_from: Some(row_count_before),
         };
         let mut spatial_removed: Vec<RemovedSpatialEntry> = Vec::new();
+        let mut search_undo: Vec<UndoEntry> = Vec::new();
         for ((pk, tombstone), pre_image) in tombstones.rows.iter().zip(tombstones.pre_images) {
             let pk_bytes = encode_pk(pk);
             let applied = match self.columnar_engines.get_mut(key) {
                 Some(engine) => {
                     // Read the location before the close unbinds the key.
                     let location = engine.pk_index().get(&pk_bytes).copied();
+                    let row_surrogate = location.and_then(|loc| {
+                        if loc.segment_id == engine.memtable_segment_id() {
+                            engine
+                                .memtable_surrogates()
+                                .get(loc.row_index as usize)
+                                .copied()
+                                .flatten()
+                        } else {
+                            flushed_row_surrogate(&self.columnar_flushed_surrogates, key, loc)
+                        }
+                    });
                     let flushed_surrogate = location
                         .filter(|loc| loc.segment_id != engine.memtable_segment_id())
-                        .and_then(|loc| {
-                            flushed_row_surrogate(&self.columnar_flushed_surrogates, key, loc)
-                        });
+                        .and(row_surrogate);
                     // The tombstone's version starts at its `_ts_system`.
                     match stored_stamp(schema, tombstone) {
                         Some(stamp) => engine
                             .close(tombstone, flushed_surrogate, stamp)
-                            .map(|_| location)
+                            .map(|_| (location, row_surrogate))
                             .map_err(crate::Error::from),
                         None => Err(crate::Error::Internal {
                             detail: format!(
@@ -215,10 +331,10 @@ impl CoreLoop {
                 }
                 None => Err(engine_missing(collection)),
             };
-            let location = match applied {
-                Ok(location) => location,
+            let (location, row_surrogate) = match applied {
+                Ok(capture) => capture,
                 Err(error) => {
-                    let mut undo = Vec::new();
+                    let mut undo = search_undo;
                     push_removed_spatial_undo(&mut undo, spatial_removed);
                     undo.push(outcome.undo_entry(key.clone()));
                     return Err(self.reverse_columnar_statement(key, undo, error));
@@ -227,6 +343,24 @@ impl CoreLoop {
             outcome.affected += 1;
             if let Some(loc) = location {
                 outcome.restored.push((pk_bytes, loc));
+            }
+            if needs_search && let Some(surrogate) = row_surrogate {
+                let sys_to = self.columnar_row_end(key, location);
+                if let Err(error) = self.remove_columnar_row_search(
+                    ColumnarSearchRemove {
+                        database_id: key.0.as_u64(),
+                        tid: key.1.as_u64(),
+                        collection,
+                        surrogate,
+                        sys_to,
+                    },
+                    Some(&mut search_undo),
+                ) {
+                    let mut undo = search_undo;
+                    push_removed_spatial_undo(&mut undo, spatial_removed);
+                    undo.push(outcome.undo_entry(key.clone()));
+                    return Err(self.reverse_columnar_statement(key, undo, error));
+                }
             }
             if let Some(row) = &pre_image {
                 let removed = RemovedColumnarRow {
@@ -240,6 +374,7 @@ impl CoreLoop {
         }
 
         if let Some(log) = undo_log {
+            log.extend(search_undo);
             push_removed_spatial_undo(log, spatial_removed);
         }
         Ok(outcome)
