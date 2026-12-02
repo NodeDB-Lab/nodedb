@@ -45,6 +45,7 @@ fn make_task() -> ExecutionTask {
         vshard_id: VShardId::new(0),
         stream: crate::bridge::envelope::RequestStream::Internal,
         plan: PhysicalPlan::Meta(MetaOp::Compact),
+        // no-determinism: test-only local request deadline; never persisted or replicated.
         deadline: Instant::now() + Duration::from_secs(5),
         priority: Priority::Normal,
         trace_id: TraceId::ZERO,

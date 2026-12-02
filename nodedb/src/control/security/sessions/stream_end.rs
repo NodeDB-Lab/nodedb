@@ -4,6 +4,7 @@
 
 use futures::{Stream, StreamExt};
 
+// no-plane-separation: carries the task-local RequestStream across stream polls; no server state accessed.
 use crate::control::server::shared::session::connection_stream;
 
 use super::binding::SessionBinding;

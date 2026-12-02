@@ -216,6 +216,7 @@ fn judge_task(record: &WalRecord, judged: &JudgedRedo) -> ExecutionTask {
         // A boot judge replays a redo and orders against no client connection.
         stream: crate::bridge::envelope::RequestStream::Internal,
         plan,
+        // no-determinism: local boot-replay request deadline; never persisted or replicated.
         deadline: Instant::now() + JUDGE_DEADLINE,
         priority: Priority::Normal,
         trace_id: TraceId::ZERO,
