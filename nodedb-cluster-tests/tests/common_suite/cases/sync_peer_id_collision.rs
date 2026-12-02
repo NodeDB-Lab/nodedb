@@ -487,29 +487,18 @@ async fn a_trimmed_delta_is_counted_in_the_listener_totals() {
         let mut client = SyncTestClient::connect_as_lite(addr, "replica-a", 1)
             .await
             .expect("handshake");
+        let first_delta = row_snapshot(SHARED_PEER, COLL, "first", "1");
         expect_applied(
             client
-                .push_delta(
-                    COLL,
-                    "first",
-                    SHARED_PEER,
-                    1,
-                    row_snapshot(SHARED_PEER, COLL, "first", "1"),
-                )
+                .push_delta(COLL, "first", SHARED_PEER, 1, first_delta.clone())
                 .await
                 .expect("first push"),
             "the first write",
         );
-        // A fresh document under the same peer id: its whole counter range is
-        // already known, so the merge trims every operation it carries.
+        // Replay the same snapshot under a new sequence number: every operation
+        // is already known to the CRDT document, so the merge trims them all.
         let outcome = client
-            .push_delta(
-                COLL,
-                "second",
-                SHARED_PEER,
-                2,
-                row_snapshot(SHARED_PEER, COLL, "second", "2"),
-            )
+            .push_delta(COLL, "first", SHARED_PEER, 2, first_delta)
             .await
             .expect("fully-trimmed push");
         match outcome {

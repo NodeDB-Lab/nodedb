@@ -371,16 +371,11 @@ mod tests {
     }
 
     /// Two replicas that claim the same Loro peer id allocate overlapping
-    /// `(peer, counter)` ranges for *different* writes. Loro trims the second
-    /// replica's operations as already-known and reports a successful import,
-    /// so the row it carried is silently discarded.
-    ///
-    /// The import cannot refuse this — trimming is how idempotent resync works,
-    /// and at the `(peer, counter)` level the two cases are identical. What it
-    /// must do is report the difference: an import that contributed nothing is
-    /// distinguishable from one that advanced the document.
+    /// `(peer, counter)` ranges for *different* writes. Loro refuses the
+    /// colliding import with `DeltaApplyFailed` instead of silently discarding
+    /// the second replica's row.
     #[test]
-    fn a_colliding_peer_id_import_reports_no_new_operations() {
+    fn a_colliding_peer_id_import_is_refused() {
         let first_replica = CrdtState::new(1).expect("first replica");
         first_replica
             .upsert("docs", "from-a", &[("value", LoroValue::I64(1))])
@@ -396,16 +391,16 @@ mod tests {
 
         let origin = CrdtState::new(99).expect("origin");
         origin.import(&delta_a).expect("replica A applies");
-        let collided = origin.import(&delta_b).expect("replica B is not refused");
-
-        assert_eq!(
-            collided.new_operations, 0,
-            "a colliding peer id contributes no new operations"
+        let err = origin
+            .import(&delta_b)
+            .expect_err("colliding peer id import must be refused");
+        assert!(
+            matches!(err, CrdtError::DeltaApplyFailed(_)),
+            "expected DeltaApplyFailed, got {err:?}"
         );
-        assert!(collided.trimmed_operations() > 0);
         assert!(
             !origin.row_exists("docs", "from-b"),
-            "this test only means something while the row is genuinely lost"
+            "refused colliding write must not appear in state"
         );
     }
 
