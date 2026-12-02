@@ -30,6 +30,7 @@ use crate::data::executor::response_codec::{
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::graph::edge_store::Direction;
 use crate::query::fusion::{FusedResult, RankedResult, reciprocal_rank_fusion_weighted};
+use crate::types::TenantId;
 use nodedb_physical::physical_plan::GraphReadScope;
 
 /// Result of a successful vector search.
@@ -142,6 +143,7 @@ impl CoreLoop {
             max_visited,
             collection,
             scope,
+            overlay: self.live_overlay(task, scope),
         }) {
             Ok(expansion) => expansion,
             Err(e) => return self.response_error(task, e),
@@ -213,6 +215,12 @@ impl CoreLoop {
             Ok(csr) => csr,
             Err(e) => return Err(self.response_error(task, e)),
         };
+        let overlay = self.live_overlay(task, scope);
+        let coll_key = (
+            task.request.database_id,
+            TenantId::new(tenant_id),
+            collection.to_string(),
+        );
         let mut vector_scores: HashMap<RagKey, (usize, f32)> = HashMap::new();
         let mut seeds: Vec<Surrogate> = Vec::with_capacity(hits.len());
         let mut vector_results: Vec<SearchResult> = Vec::with_capacity(hits.len());
@@ -222,7 +230,10 @@ impl CoreLoop {
             }
             let key = match surrogate {
                 Some(s) => {
-                    RagKey::of_hit(csr.and_then(|c| c.node_id_for_surrogate(collection, s)), s)
+                    let name = overlay
+                        .and_then(|ov| ov.node_id_for_surrogate(&coll_key, s))
+                        .or_else(|| csr.and_then(|c| c.node_id_for_surrogate(collection, s)));
+                    RagKey::of_hit(name, s)
                 }
                 // An entry with no surrogate has no cross-engine identity. It
                 // ranks in the vector leg under a key that matches nothing else.
@@ -238,9 +249,11 @@ impl CoreLoop {
     /// Run the vector leg: the HNSW search of `collection`'s index, each hit
     /// paired with its surrogate when the entry carries one, in rank order.
     ///
-    /// `Err(response)` when the index is missing or the query does not fit
-    /// it. An empty index yields no hits. The leg ranks the nodes visible at
-    /// `leg.scope`'s cut, the live nodes for a live scope.
+    /// `Err(response)` when the index is missing (and no transaction overlay
+    /// stages the collection) or the query does not fit it. An empty index
+    /// yields no hits. The leg ranks the nodes visible at `leg.scope`'s cut,
+    /// folding in the issuing transaction's staged writes when the cut admits
+    /// them.
     pub(in crate::data::executor) fn vector_leg_hits(
         &self,
         task: &ExecutionTask,
@@ -255,34 +268,53 @@ impl CoreLoop {
             scope,
         } = *leg;
         let at = scope.pinned_ordinal();
-        let database_id = task.request.database_id.as_u64();
+        let database_id = task.request.database_id;
+        let db_u64 = database_id.as_u64();
+        let tid = TenantId::new(tenant_id);
+        let overlay_txn = task.request.txn_id.filter(|_| scope.merges_txn_overlay());
+        let coll_key = (database_id, tid, collection.to_string());
+        let has_staged = overlay_txn.is_some_and(|txn_id| {
+            self.touch_overlay(txn_id);
+            self.txn_overlays
+                .get(&txn_id)
+                .is_some_and(|ov| ov.stages_collection(&coll_key))
+        });
+
         let index_key =
-            match self.resolve_vector_index_key(database_id, tenant_id, collection, vector_field) {
+            match self.resolve_vector_index_key(db_u64, tenant_id, collection, vector_field) {
                 Ok(key) => key,
                 Err(code) => return Err(self.response_error(task, code)),
             };
-        let Some(index) = self.vector_collections.get(&index_key) else {
+        let index = self.vector_collections.get(&index_key);
+        if index.is_none() && !has_staged {
             return Err(self.response_error(task, ErrorCode::NotFound));
-        };
+        }
         // An empty vector leg is an empty score set, not an empty response:
         // the other fusion legs still rank, and the envelope keeps its shape.
         // A query of the wrong width fails first, on an empty index too.
         let ef = vector_top_k.saturating_mul(4).max(64);
-        let results = match super::vector_search::search_vector_leg(
-            index,
-            query_vector,
-            vector_top_k,
-            ef,
-            None,
-            at,
-        ) {
-            Ok(results) => results,
-            Err(code) => return Err(self.response_error(task, code)),
+        let search_k = if has_staged { ef } else { vector_top_k };
+        let results = match index {
+            Some(index) => match super::vector_search::search_vector_leg(
+                index,
+                query_vector,
+                search_k,
+                ef,
+                None,
+                at,
+            ) {
+                Ok(results) => results,
+                Err(code) => return Err(self.response_error(task, code)),
+            },
+            None => Vec::new(),
         };
+        if let Some(txn_id) = overlay_txn.filter(|_| has_staged) {
+            return self.merge_rag_vector_overlay(task, leg, txn_id, index, &results);
+        }
         Ok(results
             .into_iter()
             .map(|result| {
-                let surrogate = index.get_surrogate(result.id);
+                let surrogate = index.and_then(|c| c.get_surrogate(result.id));
                 (result, surrogate)
             })
             .collect())

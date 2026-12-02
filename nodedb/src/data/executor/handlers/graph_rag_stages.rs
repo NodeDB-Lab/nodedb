@@ -135,30 +135,48 @@ impl CoreLoop {
             Ok(partition) => partition,
             Err(e) => return self.response_error(task, e),
         };
-        if let Some(partition) = partition {
-            if partition.collection_id(collection).is_some() {
-                rows.push(RagBindingRow::KnowsCollection);
+        let overlay = self.live_overlay(task, scope);
+        let coll_key = (
+            task.request.database_id,
+            TenantId::new(tenant_id),
+            collection.to_string(),
+        );
+        let knows_collection = partition.is_some_and(|p| p.collection_id(collection).is_some())
+            || overlay.is_some_and(|ov| ov.has_live_edges(&coll_key));
+        if knows_collection {
+            rows.push(RagBindingRow::KnowsCollection);
+        }
+        for &raw in surrogates {
+            let surrogate = Surrogate::new(raw);
+            let name = overlay
+                .and_then(|ov| ov.node_id_for_surrogate(&coll_key, surrogate))
+                .or_else(|| {
+                    partition.and_then(|p| p.node_id_for_surrogate(collection, surrogate))
+                });
+            if let Some(name) = name {
+                rows.push(RagBindingRow::Bound {
+                    name: name.to_string(),
+                    surrogate: raw,
+                });
             }
-            for &raw in surrogates {
-                if let Some(name) = partition.node_id_for_surrogate(collection, Surrogate::new(raw))
-                {
-                    rows.push(RagBindingRow::Bound {
-                        name: name.to_string(),
-                        surrogate: raw,
-                    });
-                }
-            }
-            for name in names {
-                let bound = partition
-                    .local_id_for_node(name)
-                    .map(|local| partition.node_surrogate_raw(collection, local))
-                    .filter(|&raw| raw != 0);
-                if let Some(raw) = bound {
-                    rows.push(RagBindingRow::Bound {
-                        name: name.clone(),
-                        surrogate: raw,
-                    });
-                }
+        }
+        for name in names {
+            let bound = overlay
+                .and_then(|ov| ov.node_surrogate(&coll_key, name))
+                .map(Surrogate::as_u32)
+                .or_else(|| {
+                    partition
+                        .and_then(|p| {
+                            p.local_id_for_node(name)
+                                .map(|local| p.node_surrogate_raw(collection, local))
+                        })
+                        .filter(|&raw| raw != 0)
+                });
+            if let Some(raw) = bound {
+                rows.push(RagBindingRow::Bound {
+                    name: name.clone(),
+                    surrogate: raw,
+                });
             }
         }
         self.encode_stage_answer(task, &rows)

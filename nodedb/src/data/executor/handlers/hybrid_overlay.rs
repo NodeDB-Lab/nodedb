@@ -18,11 +18,14 @@
 
 use nodedb_fts::posting::TextSearchResult;
 use nodedb_fts::{FtsSearchParams, IndexScope};
-use nodedb_types::SurrogateBitmap;
+use nodedb_types::{Surrogate, SurrogateBitmap};
 
+use super::graph_rag::VectorLeg;
 use super::hybrid_key::HybridFusionKey;
+use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::transaction::overlay::VectorMergeParams;
+use crate::data::executor::response_codec::VectorSearchHit;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::vector::DistanceMetric;
 use crate::engine::vector::SearchResult;
@@ -165,5 +168,94 @@ impl CoreLoop {
             })
             .collect();
         Ok((vector_ranked, text_ranked))
+    }
+
+    /// Fold the issuing transaction's staged document/vector writes into the
+    /// base vector leg hits of a RAG fusion and return `(SearchResult, Option<Surrogate>)`
+    /// in ranked order.
+    pub(in crate::data::executor) fn merge_rag_vector_overlay(
+        &self,
+        task: &ExecutionTask,
+        leg: &VectorLeg<'_>,
+        txn_id: TxnId,
+        index: Option<&VectorCollection>,
+        base_results: &[SearchResult],
+    ) -> Result<Vec<(SearchResult, Option<Surrogate>)>, Response> {
+        let database_id = task.request.database_id;
+        let db_u64 = database_id.as_u64();
+        let tid = TenantId::new(leg.tenant_id);
+        let mut vector_hits: Vec<VectorSearchHit> = base_results
+            .iter()
+            .map(|r| super::vector_search::build_search_hit(index, r.id, r.distance))
+            .collect();
+
+        let mut fields: Vec<String> = if leg.vector_field.is_empty() {
+            self.strict_vector_fields(db_u64, leg.tenant_id, leg.collection)
+                .into_iter()
+                .map(|(field, _dim)| field)
+                .collect()
+        } else {
+            vec![leg.vector_field.to_string()]
+        };
+        if fields.is_empty() {
+            fields = self.schemaless_vector_field_names(db_u64, leg.tenant_id, leg.collection);
+        }
+        if fields.is_empty() {
+            fields.push(String::new());
+        }
+
+        for field in &fields {
+            let key = self.vector_field_config_key(db_u64, leg.tenant_id, leg.collection, field);
+            let metric = self
+                .vector_collections
+                .get(&key)
+                .map(|c| c.params().metric)
+                .or_else(|| self.vector_params.get(&key).map(|p| p.metric))
+                .or_else(|| index.map(|c| c.params().metric))
+                .unwrap_or(DistanceMetric::L2);
+            if let Err(e) = self.merge_vector_overlay_into_search(
+                VectorMergeParams {
+                    txn_id,
+                    database_id,
+                    tid,
+                    collection: leg.collection,
+                    field_name: field,
+                    query_vector: leg.query_vector,
+                    metric,
+                    top_k: leg.vector_top_k,
+                    filter_bitmap: None,
+                    payload_filters: &[],
+                },
+                &mut vector_hits,
+            ) {
+                return Err(self.response_error(task, e));
+            }
+        }
+
+        Ok(vector_hits
+            .into_iter()
+            .map(|hit| match hit.id {
+                HybridFusionKey::Bound(storage_key) => {
+                    let surrogate = storage_key.surrogate();
+                    let local_id = index
+                        .and_then(|c| c.surrogate_to_local.get(&surrogate).copied())
+                        .unwrap_or(surrogate.as_u32());
+                    (
+                        SearchResult {
+                            id: local_id,
+                            distance: hit.distance,
+                        },
+                        Some(surrogate),
+                    )
+                }
+                HybridFusionKey::Headless(local_id) => (
+                    SearchResult {
+                        id: local_id,
+                        distance: hit.distance,
+                    },
+                    None,
+                ),
+            })
+            .collect())
     }
 }

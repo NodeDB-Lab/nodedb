@@ -4,7 +4,7 @@
 //! collection key, the edge identity, the per-collection staged-write state,
 //! and the node-label delta shape `SetNodeLabels` / `RemoveNodeLabels` stage.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use zerompk::{FromMessagePack, Read, ToMessagePack, Write};
 
@@ -154,6 +154,10 @@ pub(super) struct GraphCollectionOverlay {
     pub(super) edges: TieredMap<EdgeKey, EdgeSlot>,
     /// Staged node-label deltas, keyed by raw node id.
     pub(super) node_labels: TieredMap<String, NodeLabelDelta>,
+    /// Staged node -> surrogate bindings from edge puts in this collection.
+    pub(super) node_to_surrogate: HashMap<String, u32>,
+    /// Reverse index of `node_to_surrogate`: surrogate -> node name.
+    pub(super) surrogate_to_node: HashMap<u32, String>,
 }
 
 impl GraphCollectionOverlay {

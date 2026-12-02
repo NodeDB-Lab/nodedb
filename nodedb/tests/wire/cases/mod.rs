@@ -177,6 +177,7 @@ mod graph_rag_fusion;
 mod graph_rag_fusion_isolation;
 mod graph_rag_fusion_naming;
 mod graph_rag_fusion_surface;
+mod graph_rag_fusion_txn_ryow;
 mod graph_timeseries_rls_probe;
 mod graph_traversal_authorization;
 mod graph_traverse_absent_start;

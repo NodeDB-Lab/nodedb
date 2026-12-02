@@ -43,7 +43,7 @@ use crate::control::gateway::version_set::GatewayVersionSet;
 use crate::control::server::exchange::execute_plan_all_local_cores;
 use crate::control::server::shared::session::StatementDeadline;
 use crate::control::state::SharedState;
-use crate::types::{DatabaseId, TenantId, TraceId, VShardId};
+use crate::types::{DatabaseId, TenantId, TraceId, TxnId, VShardId};
 use nodedb_graph::{AlgoParams, GraphAlgorithm};
 use nodedb_physical::physical_plan::{AlgoEdge, AlgoStage, GraphOp, GraphReadScope};
 
@@ -65,10 +65,39 @@ pub async fn scatter_to_graph_owners(
     linearizable: bool,
     collection: Option<String>,
 ) -> crate::Result<Vec<Payload>> {
+    scatter_to_graph_owners_in_txn(
+        state,
+        tenant_id,
+        database_id,
+        plan,
+        linearizable,
+        collection,
+        None,
+    )
+    .await
+}
+
+/// Run `plan` on one node per data group within `txn_id` (when present) and
+/// return each node's payload.
+pub async fn scatter_to_graph_owners_in_txn(
+    state: &SharedState,
+    tenant_id: TenantId,
+    database_id: DatabaseId,
+    plan: PhysicalPlan,
+    linearizable: bool,
+    collection: Option<String>,
+    txn_id: Option<TxnId>,
+) -> crate::Result<Vec<Payload>> {
     if state.cluster_routing.is_none() {
-        let node =
-            execute_plan_all_local_cores(state, tenant_id, database_id, plan, TraceId::ZERO, None)
-                .await?;
+        let node = execute_plan_all_local_cores(
+            state,
+            tenant_id,
+            database_id,
+            plan,
+            TraceId::ZERO,
+            txn_id,
+        )
+        .await?;
         // This node holds every vShard, so the read observed all of them.
         let mut reads = ShardReadLog::new();
         reads.note(0..VShardId::COUNT);
@@ -96,6 +125,7 @@ pub async fn scatter_to_graph_owners(
                     plan,
                     version_set: &version_set,
                     linearizable,
+                    txn_id,
                 },
             )
             .await?;

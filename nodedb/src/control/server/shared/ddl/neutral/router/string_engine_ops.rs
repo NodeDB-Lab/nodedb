@@ -259,15 +259,7 @@ pub(super) async fn try_string(
     {
         return Some(match parsed {
             Ok((collection, params)) => {
-                dsl::search_fusion(
-                    state,
-                    identity,
-                    database_id,
-                    collection,
-                    params,
-                    txn_ctx.linearizable_reads(),
-                )
-                .await
+                dsl::search_fusion(state, identity, database_id, collection, params, txn_ctx).await
             }
             Err(e) => Err(DdlError::from_sql_error(e, identity.tenant_id)),
         });

@@ -15,13 +15,13 @@ use crate::control::server::exchange::gather::{CoreFan, gather_cores};
 use crate::control::server::response_translate::pk_resolve::resolve_surrogate_pks;
 use crate::control::server::shared::session::StatementDeadline;
 use crate::control::state::SharedState;
-use crate::types::{DatabaseId, Lsn, TenantId, TraceId};
+use crate::types::{DatabaseId, Lsn, TenantId, TraceId, TxnId};
 use nodedb_types::Surrogate;
 
 use super::super::cluster_resolve::gateway_shared;
 use super::super::hop::local_owner_cores;
 use super::super::shard_reads::{ShardReadLog, key_vshards};
-use super::super::whole_graph::scatter_to_graph_owners;
+use super::super::whole_graph::scatter_to_graph_owners_in_txn;
 use crate::control::gateway::live_leaders::resolve_live_decision;
 
 /// `plan`, a RAG fusion, set to run `stage`.
@@ -45,6 +45,7 @@ pub(super) struct ExportScope {
     pub database_id: DatabaseId,
     /// The collection's own vShard, which holds its vector and text indexes.
     pub vshard: u32,
+    pub txn_id: Option<TxnId>,
     pub linearizable: bool,
 }
 
@@ -61,6 +62,7 @@ pub(super) async fn export_legs(
         tenant_id,
         database_id,
         vshard,
+        txn_id,
         linearizable,
     } = scope;
     let shared = gateway_shared(state)?;
@@ -78,7 +80,7 @@ pub(super) async fn export_legs(
         trace_id: TraceId::ZERO,
         deadline_ms: StatementDeadline::of_statement(state).hop_budget_ms(),
         version_set: &GatewayVersionSet::from_pairs(Vec::new()),
-        txn_id: None,
+        txn_id,
         linearizable,
         user_roles: &[],
     })
@@ -154,6 +156,7 @@ pub(super) struct BindingsRequest {
     pub collection: String,
     pub surrogates: Vec<u32>,
     pub names: Vec<String>,
+    pub txn_id: Option<TxnId>,
     pub linearizable: bool,
     /// The caller reads `Bindings::knows_collection`.
     pub learn_collection: bool,
@@ -227,7 +230,7 @@ async fn owner_bindings(
             tenant_id: request.tenant_id,
             database_id: request.database_id,
             trace_id: TraceId::ZERO,
-            txn_id: None,
+            txn_id: request.txn_id,
             cores: &cores,
         },
         |core| {
@@ -271,17 +274,19 @@ async fn scattered_bindings(
         collection,
         surrogates,
         names,
+        txn_id,
         linearizable,
         learn_collection: _,
     } = request;
     let plan = with_stage(plan, RagStage::Bindings { surrogates, names });
-    let payloads = scatter_to_graph_owners(
+    let payloads = scatter_to_graph_owners_in_txn(
         state,
         tenant_id,
         database_id,
         plan,
         linearizable,
         Some(collection),
+        txn_id,
     )
     .await?;
     let mut bindings = Bindings::default();

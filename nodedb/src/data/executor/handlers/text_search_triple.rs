@@ -220,6 +220,7 @@ impl CoreLoop {
             collection,
             // The walk reads the graph at the search's cut.
             scope: &graph_scope,
+            overlay: None,
         }) {
             Ok(expansion) => expansion,
             Err(e) => return self.response_error(task, e),

@@ -16,11 +16,12 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::compose::shape_graph_rag;
 use crate::control::server::response_translate::translate_search_response;
 use crate::control::server::shared::ddl::user_dispatch;
-use crate::control::server::shared::session::StatementDeadline;
+use crate::control::server::shared::session::read_set::{ReadCapture, record_read_set};
+use crate::control::server::shared::session::{DmlTxnCtx, StatementDeadline};
 use crate::control::state::SharedState;
 use crate::engine::graph::edge_store::Direction;
 use crate::engine::graph::traversal_options::{GraphTraversalOptions, MAX_GRAPH_TRAVERSAL_DEPTH};
-use crate::types::DatabaseId;
+use crate::types::{DatabaseId, ReadShards};
 use nodedb_physical::physical_plan::GraphOp;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -30,7 +31,7 @@ const FUSION_VECTOR_TOP_K_CAP: usize = 10_000;
 const FUSION_TOP_CAP: usize = 10_000;
 
 /// One fusion statement.
-pub struct RagFusionRequest {
+pub struct RagFusionRequest<'a> {
     pub collection: String,
     pub params: FusionParams,
     pub linearizable: bool,
@@ -38,19 +39,21 @@ pub struct RagFusionRequest {
     /// the edges at that cut. The vector and text legs read their indexes
     /// as they stand.
     pub temporal: nodedb_sql::temporal::TemporalScope,
+    pub txn_ctx: &'a DmlTxnCtx<'a>,
 }
 
 pub async fn rag_fusion(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
-    request: RagFusionRequest,
+    request: RagFusionRequest<'_>,
 ) -> Result<Vec<DdlResult>, DdlError> {
     let RagFusionRequest {
         collection,
         params,
         linearizable,
         temporal,
+        txn_ctx,
     } = request;
     // Gate on catalog `is_active` (see `support::ensure_collection_active`):
     // a plain `DROP COLLECTION` only flips `is_active=false` without
@@ -149,6 +152,8 @@ pub async fn rag_fusion(
         scope,
     });
 
+    let (txn_id, _) = txn_ctx.sessions.txn_identity(txn_ctx.session_id);
+
     // Only reached through `shared::ddl::dispatch`, which native/pgwire/HTTP
     // each call after their own single per-request admission gate.
     let payload = user_dispatch::dispatch_for_identity(user_dispatch::DispatchRequest {
@@ -163,9 +168,23 @@ pub async fn rag_fusion(
         // session or peer information of its own.
         admission: user_dispatch::RequestAdmission::AlreadyAdmitted,
         linearizable,
+        txn_id,
     })
     .await
     .map_err(|e| DdlError::from_error(&e))?;
+
+    record_read_set(
+        state,
+        txn_ctx.sessions,
+        txn_ctx.session_id,
+        identity.tenant_id,
+        ReadCapture {
+            plan: &plan,
+            read_vshards: &ReadShards::new(),
+            found: false,
+        },
+    )
+    .await;
 
     // Rows named by no graph node take their primary keys here, through the
     // resolver every search response uses.

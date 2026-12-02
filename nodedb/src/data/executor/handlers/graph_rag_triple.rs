@@ -115,6 +115,8 @@ impl CoreLoop {
                 Err(resp) => return resp,
             };
 
+        let overlay = self.live_overlay(task, scope);
+
         // Graph expansion seeded directly by the vector hits' surrogates.
         let expansion = match self.expand_graph(GraphExpansionParams {
             database_id: task.request.database_id.as_u64(),
@@ -126,6 +128,7 @@ impl CoreLoop {
             max_visited,
             collection,
             scope,
+            overlay,
         }) {
             Ok(expansion) => expansion,
             Err(e) => return self.response_error(task, e),
@@ -148,8 +151,11 @@ impl CoreLoop {
             Ok(csr) => csr,
             Err(e) => return self.response_error(task, e),
         };
+        let coll_key = (task.request.database_id, tid_typed, collection.to_string());
         let text_list = text_ranked_list(&text_results, |s| {
-            csr.and_then(|c| c.node_id_for_surrogate(collection, s))
+            overlay
+                .and_then(|ov| ov.node_id_for_surrogate(&coll_key, s))
+                .or_else(|| csr.and_then(|c| c.node_id_for_surrogate(collection, s)))
         });
 
         let graph_expanded_count = hop_distances.len();
@@ -194,11 +200,11 @@ impl CoreLoop {
             Ok(index) => index,
             Err(e) => return Err(self.response_error(task, e)),
         };
-        // The leg ranks the text versions visible at the fusion's cut, the
-        // current index for a live scope. It reads no staged write.
+        // The leg ranks the text versions visible at the fusion's cut, folding
+        // in the issuing transaction's staged writes when the cut admits them.
         let cut = super::search_cut::SearchCut {
             at: scope.pinned_ordinal(),
-            merge_overlay: false,
+            merge_overlay: scope.merges_txn_overlay(),
         };
         let staged = match self.text_staged_view(task, tenant_id.as_u64(), index, cut) {
             Ok(staged) => staged,

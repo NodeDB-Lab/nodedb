@@ -21,7 +21,7 @@ use crate::control::server::shared::metering::{
 use crate::control::server::shared::response_payload::payload_or_typed_error;
 use crate::control::server::shared::session::StatementDeadline;
 use crate::control::state::SharedState;
-use crate::types::DatabaseId;
+use crate::types::{DatabaseId, TxnId};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 use super::sync_dispatch::dispatch_authorized;
@@ -77,6 +77,8 @@ pub(crate) struct DispatchRequest<'a> {
     /// A read confirms its group on this node before it reads. Writes ignore
     /// it: Raft orders them.
     pub linearizable: bool,
+    /// Active session transaction, when a read must merge staged writes.
+    pub txn_id: Option<TxnId>,
 }
 
 /// Authorize `plan` for `identity`, apply row-level security, and dispatch it.
@@ -93,6 +95,7 @@ pub(crate) async fn dispatch_for_identity(req: DispatchRequest<'_>) -> crate::Re
         deadline,
         admission,
         linearizable,
+        txn_id,
     } = req;
     // Extracted before `plan` is moved into `authorize_for_identity` (which
     // consumes it for RLS injection and task construction) — metering needs
@@ -113,19 +116,26 @@ pub(crate) async fn dispatch_for_identity(req: DispatchRequest<'_>) -> crate::Re
                 .map(|scope| (info, scope))
         })
         .transpose()?;
-    let result =
-        match authorize_for_identity(state, identity, database_id, collection, plan, admission)
-            .await?
-        {
-            // A clone hook served the request itself (copy-up/tombstone applied, or
-            // a shadowed-clone read merged from its source): its `Response` is the
-            // answer, flattened to bytes the same way the Data Plane's own is, so a
-            // caller cannot tell the two apart by error shape.
-            CloneCheckedOutcome::Handled(response) => payload_or_typed_error(response),
-            CloneCheckedOutcome::Proceed(checked) => {
-                dispatch_authorized(state, checked, collection, deadline, linearizable).await
-            }
-        };
+    let result = match authorize_for_identity(
+        state,
+        identity,
+        database_id,
+        collection,
+        plan,
+        admission,
+        txn_id,
+    )
+    .await?
+    {
+        // A clone hook served the request itself (copy-up/tombstone applied, or
+        // a shadowed-clone read merged from its source): its `Response` is the
+        // answer, flattened to bytes the same way the Data Plane's own is, so a
+        // caller cannot tell the two apart by error shape.
+        CloneCheckedOutcome::Handled(response) => payload_or_typed_error(response),
+        CloneCheckedOutcome::Proceed(checked) => {
+            dispatch_authorized(state, checked, collection, deadline, linearizable).await
+        }
+    };
     if result.is_ok() {
         // Metered only on the success path above — a denied/errored/timed-out
         // request performed no billable work, while a clone hook that served
@@ -177,6 +187,7 @@ async fn authorize_for_identity(
     collection: &str,
     plan: PhysicalPlan,
     admission: RequestAdmission<'_>,
+    txn_id: Option<TxnId>,
 ) -> crate::Result<CloneCheckedOutcome> {
     let mut plan = plan;
 
@@ -235,7 +246,7 @@ async fn authorize_for_identity(
         database_id: scope.database_id(),
         plan,
         post_set_op: PostSetOp::None,
-        txn_id: None,
+        txn_id,
     };
     let emitter = ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
     intercept_and_authorize(InterceptAndAuthorizeParams {
@@ -394,6 +405,7 @@ mod tests {
             RequestAdmission::NotYetAdmitted {
                 peer_addr: "127.0.0.1:9",
             },
+            None,
         )
         .await
         .expect("authorize task for identity");
@@ -443,6 +455,7 @@ mod tests {
             RequestAdmission::NotYetAdmitted {
                 peer_addr: "127.0.0.1:9",
             },
+            None,
         )
         .await;
         assert!(
@@ -460,6 +473,7 @@ mod tests {
             "widgets",
             trivial_kv_get_plan(),
             RequestAdmission::AlreadyAdmitted,
+            None,
         )
         .await;
         assert!(
@@ -557,6 +571,7 @@ mod tests {
             deadline: StatementDeadline::after(Duration::from_secs(5)),
             admission: RequestAdmission::AlreadyAdmitted,
             linearizable: false,
+            txn_id: None,
         })
         .await;
         responder.await.expect("responder completes");
@@ -595,6 +610,7 @@ mod tests {
                 peer_addr: "127.0.0.1:9",
             },
             linearizable: false,
+            txn_id: None,
         })
         .await;
 
@@ -628,6 +644,7 @@ mod tests {
             deadline: StatementDeadline::after(Duration::from_secs(5)),
             admission: RequestAdmission::AlreadyAdmitted,
             linearizable: false,
+            txn_id: None,
         })
         .await;
         responder.await.expect("responder completes");
@@ -658,6 +675,7 @@ mod tests {
             deadline: StatementDeadline::after(Duration::from_secs(5)),
             admission: RequestAdmission::AlreadyAdmitted,
             linearizable: false,
+            txn_id: None,
         })
         .await;
         responder.await.expect("responder completes");

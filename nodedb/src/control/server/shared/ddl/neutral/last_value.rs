@@ -69,6 +69,7 @@ pub async fn query_last_values(
             // No session reaches this handler, so its read takes the strong
             // default (see `DmlTxnCtx::linearizable_reads`).
             linearizable: true,
+            txn_id: None,
         },
     )
     .await
@@ -143,6 +144,7 @@ pub async fn query_last_value(
             // No session reaches this handler, so its read takes the strong
             // default (see `DmlTxnCtx::linearizable_reads`).
             linearizable: true,
+            txn_id: None,
         },
     )
     .await
