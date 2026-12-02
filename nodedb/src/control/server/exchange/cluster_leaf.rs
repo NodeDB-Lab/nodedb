@@ -37,7 +37,7 @@ use super::resolve::exchange::provider_scan_of_rows;
 pub(super) async fn gather_cluster_partitioned(
     state: &SharedState,
     plan: PhysicalPlan,
-    scope: ReadScope,
+    scope: ReadScope<'_>,
 ) -> crate::Result<GatherOutcome> {
     if let PhysicalPlan::ClusterArray(op) = &plan {
         let rows = read_cluster_array(state, op, scope.txn_id).await?;
@@ -144,7 +144,7 @@ fn cluster_array_rows(op: &ClusterArrayOp, payload: Vec<u8>) -> crate::Result<Ve
 fn inline_cluster_arrays<'a>(
     state: &'a SharedState,
     plan: &'a mut PhysicalPlan,
-    scope: ReadScope,
+    scope: ReadScope<'a>,
 ) -> Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'a>> {
     Box::pin(async move {
         match plan {
@@ -172,14 +172,25 @@ fn inline_cluster_arrays<'a>(
                 }
             }
             PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp { child, .. }))
-            | PhysicalPlan::Query(QueryOp::PostProcess { input: child, .. })
-            | PhysicalPlan::Query(QueryOp::LateralTopK {
-                outer_plan: child, ..
+            | PhysicalPlan::Query(QueryOp::UnbudgetedScan(child))
+            | PhysicalPlan::Query(QueryOp::PostProcess { input: child, .. }) => {
+                inline_cluster_arrays(state, child, scope).await?;
+            }
+            // The outer side and each ON subquery are plans of their own.
+            PhysicalPlan::Query(QueryOp::LateralTopK {
+                outer_plan,
+                on_subqueries,
+                ..
             })
             | PhysicalPlan::Query(QueryOp::LateralLoop {
-                outer_plan: child, ..
+                outer_plan,
+                on_subqueries,
+                ..
             }) => {
-                inline_cluster_arrays(state, child, scope).await?;
+                inline_cluster_arrays(state, outer_plan, scope).await?;
+                for on in on_subqueries.iter_mut() {
+                    inline_cluster_arrays(state, &mut on.plan, scope).await?;
+                }
             }
             PhysicalPlan::Query(QueryOp::SetOp { inputs, .. }) => {
                 for child in inputs.iter_mut() {

@@ -6,12 +6,11 @@
 //! A node's properties live as a document in the sparse engine. A
 //! relationship's properties are the object the row captured where the edge
 //! was bound ([`super::edge_props`]). Both answer the exact stored
-//! [`Value`], and both compare through the shared `value_ops` comparison.
+//! [`Value`], and both compare through [`Value::sql_order`].
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use nodedb_query::value_ops::{coerced_eq, partial_compare_values};
 use nodedb_types::Value;
 
 use super::super::ast::ComparisonOp;
@@ -83,17 +82,20 @@ pub(super) fn node_property(
     })
 }
 
-/// `stored <op> expected` through the shared typed comparison
-/// (`value_ops`): numbers of any kind compare by value, instants by time.
+/// `stored <op> expected` through [`Value::sql_order`]: numbers of any kind
+/// compare by value, instants by time, two strings as text. A NULL or an
+/// incomparable pair is unknown, so the comparison does not hold.
 pub(super) fn compare(op: ComparisonOp, stored: &Value, expected: &Value) -> bool {
-    let order = || partial_compare_values(stored, expected);
+    let Some(order) = stored.sql_order(expected) else {
+        return false;
+    };
     match op {
-        ComparisonOp::Eq => coerced_eq(stored, expected),
-        ComparisonOp::Neq => !coerced_eq(stored, expected),
-        ComparisonOp::Lt => order() == Some(Ordering::Less),
-        ComparisonOp::Lte => matches!(order(), Some(Ordering::Less | Ordering::Equal)),
-        ComparisonOp::Gt => order() == Some(Ordering::Greater),
-        ComparisonOp::Gte => matches!(order(), Some(Ordering::Greater | Ordering::Equal)),
+        ComparisonOp::Eq => order == Ordering::Equal,
+        ComparisonOp::Neq => order != Ordering::Equal,
+        ComparisonOp::Lt => order == Ordering::Less,
+        ComparisonOp::Lte => order != Ordering::Greater,
+        ComparisonOp::Gt => order == Ordering::Greater,
+        ComparisonOp::Gte => order != Ordering::Less,
     }
 }
 
@@ -159,5 +161,29 @@ mod tests {
         assert!(compare(ComparisonOp::Eq, &price, &Value::Float(12.5)));
         assert!(!compare(ComparisonOp::Gt, &price, &Value::Integer(13)));
         assert!(compare(ComparisonOp::Neq, &price, &Value::Integer(12)));
+    }
+
+    /// An incomparable pair holds under no operator, its negation included.
+    #[test]
+    fn an_incomparable_pair_holds_under_no_operator() {
+        let pairs = [
+            (Value::String("abc".into()), Value::Integer(5)),
+            (Value::Bool(true), Value::Integer(1)),
+        ];
+        for (stored, expected) in pairs {
+            for op in [
+                ComparisonOp::Eq,
+                ComparisonOp::Neq,
+                ComparisonOp::Lt,
+                ComparisonOp::Lte,
+                ComparisonOp::Gt,
+                ComparisonOp::Gte,
+            ] {
+                assert!(
+                    !compare(op, &stored, &expected),
+                    "{stored:?} {op:?} {expected:?}"
+                );
+            }
+        }
     }
 }

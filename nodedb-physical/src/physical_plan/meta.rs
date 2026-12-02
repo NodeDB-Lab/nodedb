@@ -629,7 +629,9 @@ pub enum MetaOp {
     /// `plans` is the transaction's buffered write set. Only part `0` reads
     /// it: the walk classifies every op and names the collections whose
     /// overlay entries serialize. An op class with no resolve serializer
-    /// raises a typed error, so no op class drops from the redo.
+    /// raises a typed error, so no op class drops from the redo. The core
+    /// reads no declared columns from `plans`, so a KV op there can be
+    /// pending.
     ResolveTxnPart {
         txn_id: nodedb_types::id::TxnId,
         plans: Vec<super::PhysicalPlan>,
@@ -712,6 +714,9 @@ pub enum MetaOp {
     /// replica when a read entry homed on this vShard, or a row the record
     /// replaces or deletes, holds a committed version above the snapshot.
     /// A Calvin slice carries neither: its stage vote validated it.
+    ///
+    /// `pins` is the config content the proposer pinned for the validate.
+    /// A stream marker carries none: its content header carries them.
     ApplyTransactionRedo {
         redo: Vec<u8>,
         collections: Vec<String>,
@@ -722,6 +727,8 @@ pub enum MetaOp {
         reads: Vec<VersionedReadEntry>,
         #[serde(default)]
         snapshot_ordinal: Option<i64>,
+        #[serde(default)]
+        pins: super::RedoPins,
     },
 
     /// Install one batch of a RESTORE as part of a Calvin transaction, on
@@ -784,4 +791,87 @@ pub enum MetaOp {
     /// `(vshard_id, database_id, tenant_id, bytes)`. Each row names the led
     /// vShard its bytes count under. Only the storage sampler sends it.
     QueryStorageBytes { led_vshards: Vec<u32> },
+
+    /// Stage one page of source rows onto the target vShard's core for a
+    /// subsequent [`MetaOp::ClassifyStagedWrite`].
+    ///
+    /// Source rows are hash-partitioned on `join_col` (NULLs in a dedicated
+    /// null partition) and spilled past per-partition budget so `MERGE` and
+    /// `UPDATE ... FROM` never exceed Data-Plane or Control-Plane RAM limits.
+    StageSourcePage {
+        txn_id: nodedb_types::id::TxnId,
+        stage_id: u64,
+        source_label: String,
+        join_col: String,
+        page_index: u32,
+        rows: Vec<Vec<u8>>,
+    },
+
+    /// Classify a staged source against the target collection (`MERGE` or
+    /// `UPDATE ... FROM`) and either stage directly into `txn_overlays` or
+    /// page classified arms back to the Control Plane.
+    ///
+    /// Part `0` classifies (in memory when unspilled, else via grace-hash
+    /// partitioning) and returns the first [`super::StagedClassifyPage`];
+    /// subsequent parts read remaining cursor pages until `eof`.
+    ClassifyStagedWrite {
+        txn_id: nodedb_types::id::TxnId,
+        stage_id: u64,
+        op: Box<super::DocumentOp>,
+        part: u32,
+        max_part_bytes: u64,
+        stage_direct: bool,
+    },
+
+    /// Refuse one sequenced sync frame for good. The Control Plane refused
+    /// it before any of it reached the core, for example on a missing grant.
+    ///
+    /// The core admits `provenance` as an ingest of the frame would. A fresh
+    /// in-order frame consumes its sequence and answers `SyncRejected` with
+    /// `violation`. A duplicate, gapped or fenced frame answers its gate
+    /// status. The frame's data never travels, so nothing of it applies.
+    SyncRefuse {
+        collection: QualifiedCollection,
+        provenance: nodedb_types::sync::wire::SyncProvenance,
+        violation: nodedb_types::sync::violation::ViolationType,
+    },
+
+    /// Streamed Calvin static/multi-part executor: stage one part's local
+    /// plans into the slice's synthetic overlay and active stage session.
+    CalvinStagePart {
+        /// Sequencer epoch this transaction belongs to.
+        epoch: u64,
+        /// Zero-based position within the epoch batch.
+        position: u32,
+        /// Tenant scope for all plans in this part.
+        tenant_id: TenantId,
+        /// Wall-clock ms read once on the sequencer leader at epoch creation.
+        epoch_system_ms: i64,
+        /// Physical plans of this part.
+        plans: Vec<super::PhysicalPlan>,
+        /// Indexes into `plans` (0-based within this part) of the plans a
+        /// trigger body buffered.
+        #[serde(default)]
+        body_plans: Vec<u32>,
+    },
+
+    /// Streamed Calvin static/multi-part executor: finish staging by running
+    /// commit-boundary and snapshot checks, settling returning images and
+    /// reply, and publishing the pending commit entry.
+    CalvinStageFinish {
+        /// Sequencer epoch this transaction belongs to.
+        epoch: u64,
+        /// Zero-based position within the epoch batch.
+        position: u32,
+        /// Tenant scope for this slice.
+        tenant_id: TenantId,
+        /// Wall-clock ms read once on the sequencer leader at epoch creation.
+        epoch_system_ms: i64,
+        /// The transaction's read-set from the replicated `TxClass`.
+        #[serde(default)]
+        versioned_reads: Vec<VersionedReadEntry>,
+        /// The ordinal every read of the transaction observed.
+        #[serde(default)]
+        snapshot_ordinal: Option<i64>,
+    },
 }

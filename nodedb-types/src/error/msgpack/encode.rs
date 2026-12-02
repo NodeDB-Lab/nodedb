@@ -142,6 +142,18 @@ impl ToMessagePack for ErrorDetails {
             ErrorDetails::ActiveSqlTransaction { detail } => {
                 write1(writer, TAG_ACTIVE_SQL_TRANSACTION, detail)
             }
+            ErrorDetails::InFailedSqlTransaction => {
+                write_unit(writer, TAG_IN_FAILED_SQL_TRANSACTION)
+            }
+            ErrorDetails::NoActiveSqlTransaction => {
+                write_unit(writer, TAG_NO_ACTIVE_SQL_TRANSACTION)
+            }
+            ErrorDetails::InvalidSavepointSpecification { savepoint } => {
+                write1(writer, TAG_INVALID_SAVEPOINT_SPECIFICATION, savepoint)
+            }
+            ErrorDetails::InvalidTransactionState { detail } => {
+                write1(writer, TAG_INVALID_TRANSACTION_STATE, detail)
+            }
             ErrorDetails::CollectionNotFound { collection } => {
                 write1(writer, TAG_COLLECTION_NOT_FOUND, collection)
             }
@@ -201,6 +213,9 @@ impl ToMessagePack for ErrorDetails {
             }
             ErrorDetails::DatatypeMismatch { detail } => {
                 write1(writer, TAG_DATATYPE_MISMATCH, detail)
+            }
+            ErrorDetails::CardinalityViolation { detail } => {
+                write1(writer, TAG_CARDINALITY_VIOLATION, detail)
             }
             ErrorDetails::InvalidLimitValue { clause, value } => {
                 write2(writer, TAG_INVALID_LIMIT_VALUE, clause, value)

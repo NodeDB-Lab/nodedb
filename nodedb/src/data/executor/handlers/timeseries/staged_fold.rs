@@ -13,17 +13,20 @@ use nodedb_types::Value;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::engine::timeseries::columnar_memtable::{
-    ColumnType, ColumnValue, ColumnarMemtable, ColumnarMemtableConfig, ColumnarSchema,
+    ColumnValue, ColumnarMemtable, ColumnarMemtableConfig, ColumnarSchema,
 };
-use crate::engine::timeseries::declared_cell::{declared_value, typed_value_cell};
 use crate::engine::timeseries::grouped_scan::{GroupedAggResult, aggregate_memtable};
 use crate::engine::timeseries::resolved_ingest::empty_value;
-use crate::types::{DatabaseId, TenantId};
+use crate::engine::timeseries::value_cell::value_cell;
+use crate::types::{DatabaseId, TenantId, TxnId};
 
 /// Inputs to [`CoreLoop::fold_staged_ts_rows`].
 pub(super) struct StagedFold<'a> {
     pub database_id: DatabaseId,
     pub tid: TenantId,
+    /// The transaction whose staged rows these are. They carry each column
+    /// it added and has not committed.
+    pub txn_id: Option<TxnId>,
     pub collection: &'a str,
     /// The staged rows, already admitted by the time range, WHERE
     /// predicate and read policy.
@@ -46,7 +49,7 @@ impl CoreLoop {
             return Ok(());
         }
         let key = (p.database_id, p.tid, p.collection.to_string());
-        let schema = match self.columnar_memtables.get(&key) {
+        let mut schema = match self.columnar_memtables.get(&key) {
             Some(mt) => mt.schema().clone(),
             None => self
                 .declared_ts_memtable_schema(p.database_id, p.tid, p.collection)
@@ -58,6 +61,14 @@ impl CoreLoop {
                     ),
                 })?,
         };
+        // A staged row also carries each column the transaction added. No
+        // live memtable holds one, so the scratch memtable takes it here.
+        for column in self.ts_pending_columns(&key, p.txn_id)? {
+            if !schema.columns.iter().any(|(name, _)| *name == column.name) {
+                schema.columns.push((column.name, column.col_type));
+                schema.codecs.push(nodedb_codec::ColumnCodec::Auto);
+            }
+        }
         let mut scratch = ColumnarMemtable::new(
             schema.clone(),
             ColumnarMemtableConfig::from_tuning(&self.ts_tuning),
@@ -100,41 +111,8 @@ fn row_values(schema: &ColumnarSchema, row: &Value) -> crate::Result<Vec<ColumnV
                 .map(|(_, value)| value);
             match value {
                 None | Some(Value::Null) => Ok(empty_value(*column_type)),
-                Some(value) => column_value(name, *column_type, value),
+                Some(value) => value_cell(name, *column_type, value),
             }
         })
         .collect()
-}
-
-/// One staged cell as the column type stores it.
-fn column_value(name: &str, column_type: ColumnType, value: &Value) -> crate::Result<ColumnValue> {
-    let mismatch = || crate::Error::BadRequest {
-        detail: format!("staged value for timeseries column '{name}' does not fit {column_type:?}"),
-    };
-    Ok(match column_type {
-        ColumnType::Timestamp(kind) => {
-            ColumnValue::Timestamp(kind.literal_ms(value).ok_or_else(mismatch)?)
-        }
-        ColumnType::Float64 => match value {
-            Value::Float(f) => ColumnValue::Float64(*f),
-            Value::Integer(i) => ColumnValue::Float64(*i as f64),
-            _ => return Err(mismatch()),
-        },
-        ColumnType::Int64 => match value {
-            Value::Integer(i) => ColumnValue::Int64(*i),
-            _ => return Err(mismatch()),
-        },
-        ColumnType::Symbol | ColumnType::Text => match value {
-            Value::String(s) => ColumnValue::Symbol(s.clone()),
-            _ => return Err(mismatch()),
-        },
-        // The one reader a committed ingest and a staged row share: a
-        // DECIMAL fitted to its typmod, a UUID read as its 16 bytes.
-        ColumnType::Decimal(_) | ColumnType::Uuid | ColumnType::Bool => {
-            declared_value(name, column_type, value)?
-                .as_ref()
-                .and_then(typed_value_cell)
-                .ok_or_else(mismatch)?
-        }
-    })
 }

@@ -113,6 +113,7 @@ fn classified_sqlstates() -> Vec<(usize, &'static str)> {
         (101, sqlstate::QUOTA_EXCEEDED),
         (102, sqlstate::QUOTA_EXCEEDED),
         (127, sqlstate::DISK_FULL),
+        (137, sqlstate::DISK_FULL),
         (103, sqlstate::SYNTAX_ERROR),
         (104, sqlstate::SYNTAX_ERROR),
         (106, sqlstate::READ_ONLY_SQL_TRANSACTION),
@@ -125,7 +126,12 @@ fn classified_sqlstates() -> Vec<(usize, &'static str)> {
         (118, sqlstate::DATATYPE_MISMATCH),
         (119, sqlstate::INVALID_DATETIME_FORMAT),
         (120, sqlstate::DATETIME_FIELD_OVERFLOW),
+        (132, sqlstate::CARDINALITY_VIOLATION),
         (125, sqlstate::GROUPING_ERROR),
+        (134, sqlstate::GROUPING_ERROR),
+        (131, sqlstate::INVALID_COLUMN_REFERENCE),
+        (135, sqlstate::UNDEFINED_FUNCTION),
+        (133, sqlstate::UNDEFINED_TABLE),
         (84, sqlstate::INVALID_ARGUMENT_FOR_LOGARITHM),
         (1, sqlstate::INVALID_ARGUMENT_FOR_POWER_FUNCTION),
     ]
@@ -184,6 +190,22 @@ fn dedicated_codes_render_the_class_of_their_variant() {
     assert_eq!(
         numeric_code_to_sqlstate(Ec::ACTIVE_SQL_TRANSACTION),
         sqlstate::ACTIVE_SQL_TRANSACTION
+    );
+    assert_eq!(
+        numeric_code_to_sqlstate(Ec::IN_FAILED_SQL_TRANSACTION),
+        sqlstate::IN_FAILED_SQL_TRANSACTION
+    );
+    assert_eq!(
+        numeric_code_to_sqlstate(Ec::NO_ACTIVE_SQL_TRANSACTION),
+        sqlstate::NO_ACTIVE_SQL_TRANSACTION
+    );
+    assert_eq!(
+        numeric_code_to_sqlstate(Ec::INVALID_SAVEPOINT_SPECIFICATION),
+        sqlstate::INVALID_SAVEPOINT_SPECIFICATION
+    );
+    assert_eq!(
+        numeric_code_to_sqlstate(Ec::INVALID_TRANSACTION_STATE),
+        sqlstate::INVALID_TRANSACTION_STATE
     );
     assert_eq!(
         numeric_code_to_sqlstate(Ec::DEPENDENT_OBJECTS_EXIST),

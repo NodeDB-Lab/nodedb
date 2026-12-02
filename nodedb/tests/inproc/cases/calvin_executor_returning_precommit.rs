@@ -59,6 +59,7 @@ fn make_request(plan: PhysicalPlan) -> Request {
         request_id: RequestId::new(1),
         tenant_id: TenantId::new(1),
         vshard_id: VShardId::new(0),
+        stream: nodedb::bridge::envelope::RequestStream::Internal,
         database_id: nodedb::types::DatabaseId::DEFAULT,
         plan,
         deadline: Instant::now() + Duration::from_secs(5),
@@ -75,6 +76,7 @@ fn make_request(plan: PhysicalPlan) -> Request {
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: nodedb::bridge::envelope::Admission::Admitted,
     }
 }
@@ -110,6 +112,7 @@ fn star() -> Option<ReturningSpec> {
 
 fn kv_put(key: &[u8]) -> PhysicalPlan {
     PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, "orders"),
         key: key.to_vec(),
         value: b"v1".to_vec(),
@@ -144,6 +147,7 @@ fn doc_insert(id: &str, surrogate: u32) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -206,6 +210,7 @@ fn install(
         }),
         reads: Vec::new(),
         snapshot_ordinal: None,
+        pins: Default::default(),
     }));
     request.wal_lsn = Some(Lsn::new(10 + epoch));
     send(core, tx, rx, request)

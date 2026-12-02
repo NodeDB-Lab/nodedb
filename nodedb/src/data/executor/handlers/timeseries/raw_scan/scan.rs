@@ -69,36 +69,25 @@ impl CoreLoop {
         } = params;
 
         // A no-LIMIT SQL `SELECT * FROM <timeseries>` arrives as
-        // `limit == usize::MAX`. Bound the row fetch to a ceiling derived from
-        // the per-query memory budget (+1 row to detect "more exist") so the
-        // materialized result cannot grow to the whole collection. Aggregate /
-        // COUNT paths never reach this handler.
-        let scan_budget_bytes = self.query_tuning.max_scan_result_bytes;
+        // `limit == usize::MAX`. Aggregate and COUNT paths never reach this
+        // handler.
+        let scan_budget_bytes = self.effective_scan_budget_bytes();
         let unbounded = limit == usize::MAX;
-        let limit = if unbounded {
-            // Timeseries raw scans have no row offset.
-            crate::data::executor::handlers::scan_budget::fetch_limit_for(
-                limit,
-                0,
-                scan_budget_bytes,
-            )
-        } else {
-            limit
-        };
 
         // An ordered query cannot stop at `limit` while gathering: the first
         // `limit` rows the engine happens to find are not the first `limit` of
-        // the requested order. Gather up to the memory budget instead, sort,
-        // then cut to `limit`.
+        // the requested order. It gathers every row, sorts, then cuts.
+        //
+        // A no-LIMIT scan charges each kept row to the byte budget. A scan
+        // past it is `ResourcesExhausted`, never a prefix. An ordered scan
+        // with a real `LIMIT` answers at most `limit` rows, so the budget
+        // does not apply to its gather.
         let gather_limit = if sort_keys.is_empty() {
             limit
         } else {
-            crate::data::executor::handlers::scan_budget::fetch_limit_for(
-                usize::MAX,
-                0,
-                scan_budget_bytes,
-            )
+            usize::MAX
         };
+        let gather_budget = if unbounded { scan_budget_bytes } else { 0 };
 
         // Scan-quiesce gate.
         let _scan_guard = match self.acquire_scan_guard(task, tid.as_u64(), collection) {
@@ -115,6 +104,7 @@ impl CoreLoop {
             filter_predicates,
             rls_predicates,
             limit: gather_limit,
+            budget_bytes: gather_budget,
             cut,
             task: Some(task),
         }) {
@@ -227,10 +217,9 @@ impl CoreLoop {
             );
         }
 
-        // Bound an unbounded (no-LIMIT) scan by the memory budget. The encoded
-        // msgpack payload is the authoritative size of the materialized result;
-        // surface a deterministic error if it exceeds the budget rather than
-        // silently truncating.
+        // Bound an unbounded (no-LIMIT) scan by the memory budget. The gather
+        // charges committed rows only. The encoded payload also holds the
+        // staged rows, so it is checked against the budget too.
         if unbounded
             && crate::data::executor::handlers::scan_budget::budget_exceeded(
                 buf.len(),

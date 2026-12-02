@@ -4,8 +4,8 @@
 //!
 //! `ScanFilter::matches_binary(doc: &[u8])` evaluates a filter predicate
 //! directly on msgpack bytes without decoding to `serde_json::Value`.
-//! Uses `Value::eq_coerced`/`partial_cmp_coerced` for type coercion — single
-//! source of truth shared with the JSON filter path.
+//! Every comparison derives from `Value::sql_order`, the rule the decoded
+//! filter path and the row evaluator share.
 
 use std::cmp::Ordering;
 
@@ -18,7 +18,7 @@ use crate::msgpack_scan::reader::{
     array_header, map_header, read_null, read_str, read_value, skip_value,
 };
 use crate::scan_filter::like::sql_like_match;
-use crate::scan_filter::types::column_compare;
+use crate::scan_filter::types::{column_compare, not_in, order_passes};
 use crate::scan_filter::{FilterOp, ScanFilter};
 
 impl ScanFilter {
@@ -225,18 +225,12 @@ fn eval_op(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> bool {
     match filter.op {
         FilterOp::IsNull => read_null(doc, start),
         FilterOp::IsNotNull => !read_null(doc, start),
-        FilterOp::Eq => eq_value(doc, start, &filter.value),
-        FilterOp::Ne => !eq_value(doc, start, &filter.value),
-        FilterOp::Gt => cmp_value(doc, start, &filter.value) == Some(Ordering::Greater),
-        FilterOp::Gte => matches!(
-            cmp_value(doc, start, &filter.value),
-            Some(Ordering::Greater | Ordering::Equal)
-        ),
-        FilterOp::Lt => cmp_value(doc, start, &filter.value) == Some(Ordering::Less),
-        FilterOp::Lte => matches!(
-            cmp_value(doc, start, &filter.value),
-            Some(Ordering::Less | Ordering::Equal)
-        ),
+        FilterOp::Eq
+        | FilterOp::Ne
+        | FilterOp::Gt
+        | FilterOp::Gte
+        | FilterOp::Lt
+        | FilterOp::Lte => order_passes(filter.op, cmp_value(doc, start, &filter.value)),
         FilterOp::Contains => {
             if let (Some(s), Some(pattern)) = (read_str(doc, start), filter.value.as_str()) {
                 s.contains(pattern)
@@ -255,13 +249,11 @@ fn eval_op(filter: &ScanFilter, doc: &[u8], start: usize, _end: usize) -> bool {
                 false
             }
         }
-        FilterOp::NotIn => {
-            if let Some(mut iter) = filter.value.as_array_iter() {
-                !iter.any(|v| eq_value(doc, start, v))
-            } else {
-                true
-            }
-        }
+        FilterOp::NotIn => not_in(
+            &filter.value,
+            |v| cmp_value(doc, start, v),
+            read_null(doc, start),
+        ),
         FilterOp::ArrayContains => array_any(doc, start, |elem_start| {
             eq_value(doc, elem_start, &filter.value)
         }),
@@ -333,28 +325,20 @@ fn find_field_by_suffix(doc: &[u8], suffix: &str) -> Option<(usize, usize)> {
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-/// Coerced equality: read msgpack value at offset → compare with `Value`.
-/// Uses `Value::eq_coerced` — single source of truth for type coercion.
+/// SQL `field = filter_val` as a filter decides it: the pair orders
+/// `Equal`. NULL or an incomparable pair is unknown, so the row does not
+/// pass.
 #[inline]
 fn eq_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> bool {
-    if read_null(buf, offset) {
-        return filter_val.is_null();
-    }
-    match read_value(buf, offset) {
-        Some(field_val) => filter_val.eq_coerced(&field_val),
-        None => false,
-    }
+    cmp_value(buf, offset, filter_val) == Some(Ordering::Equal)
 }
 
-/// Coerced ordering: read msgpack value at offset → compare with `Value`.
-/// Uses `Value::partial_cmp_coerced` — single source of truth for ordering.
-///
-/// Returns ordering of field_val relative to filter_val (field <=> filter),
-/// or `None` when the cell cannot be read or the pair has no defined order,
-/// so a range predicate over it matches nothing.
+/// The field at `offset` ordered against `filter_val` by
+/// [`nodedb_types::Value::sql_order`]. `None` for NULL, an incomparable
+/// pair, or an unreadable field.
 #[inline]
 fn cmp_value(buf: &[u8], offset: usize, filter_val: &nodedb_types::Value) -> Option<Ordering> {
-    read_value(buf, offset)?.partial_cmp_coerced(filter_val)
+    read_value(buf, offset)?.sql_order(filter_val)
 }
 
 /// LIKE/ILIKE/NOT LIKE/NOT ILIKE helper.
@@ -366,12 +350,11 @@ fn str_match(
     icase: bool,
     negate: bool,
 ) -> bool {
-    let result = if let (Some(s), Some(pattern)) = (read_str(buf, offset), pattern_val.as_str()) {
-        sql_like_match(s, pattern, icase)
-    } else {
-        false
-    };
-    if negate { !result } else { result }
+    // A field that is no string, NULL included, fails LIKE and NOT LIKE.
+    match (read_str(buf, offset), pattern_val.as_str()) {
+        (Some(s), Some(pattern)) => sql_like_match(s, pattern, icase) != negate,
+        _ => false,
+    }
 }
 
 /// Iterate msgpack array elements, return true if any satisfies predicate.
@@ -833,38 +816,31 @@ mod tests {
         );
     }
 
+    /// A stored ISO string reads as an instant against a typed instant
+    /// literal. Against a string literal it compares as text.
     #[test]
     fn timestamp_upper_bound_matches() {
         let doc = encode(&json!({"t": "2026-07-02T13:00:00.000000Z"}));
-        assert!(
-            filter(
-                "t",
-                "lte",
-                nodedb_types::Value::String("2026-07-02 14:00:00".into())
+        let at = |text: &str| {
+            nodedb_types::Value::NaiveDateTime(
+                nodedb_types::NdbDateTime::parse(text).expect("instant"),
             )
-            .matches_binary(&doc, &crs())
-            .unwrap()
-        );
+        };
+        for (op, bound) in [
+            ("lte", "2026-07-02 14:00:00"),
+            ("lt", "2026-07-02 14:00:00"),
+            ("gte", "2026-07-02 12:00:00"),
+            ("eq", "2026-07-02 13:00:00"),
+        ] {
+            assert!(
+                filter("t", op, at(bound))
+                    .matches_binary(&doc, &crs())
+                    .unwrap(),
+                "t {op} {bound}"
+            );
+        }
         assert!(
-            filter(
-                "t",
-                "lt",
-                nodedb_types::Value::String("2026-07-02 14:00:00".into())
-            )
-            .matches_binary(&doc, &crs())
-            .unwrap()
-        );
-        assert!(
-            filter(
-                "t",
-                "gte",
-                nodedb_types::Value::String("2026-07-02 12:00:00".into())
-            )
-            .matches_binary(&doc, &crs())
-            .unwrap()
-        );
-        assert!(
-            filter(
+            !filter(
                 "t",
                 "eq",
                 nodedb_types::Value::String("2026-07-02 13:00:00".into())
@@ -872,6 +848,75 @@ mod tests {
             .matches_binary(&doc, &crs())
             .unwrap()
         );
+    }
+
+    /// On the binary path a NULL field fails every comparison, `NOT LIKE`
+    /// and `NOT IN`, and a NULL literal fails `=` and `<>`.
+    #[test]
+    fn null_field_fails_every_comparison() {
+        let doc = encode(&json!({"a": null, "b": 5, "n": 7}));
+        let idx = FieldIndex::build(&doc, 0).unwrap();
+        let rejected = [
+            filter("a", "eq", nodedb_types::Value::Integer(5)),
+            filter("a", "ne", nodedb_types::Value::Integer(5)),
+            filter("a", "gt", nodedb_types::Value::Integer(5)),
+            filter("a", "lte", nodedb_types::Value::Integer(5)),
+            filter("a", "eq", nodedb_types::Value::Null),
+            filter("b", "ne", nodedb_types::Value::Null),
+            filter("a", "not_like", nodedb_types::Value::String("x%".into())),
+            filter("n", "not_like", nodedb_types::Value::String("x%".into())),
+            filter("a", "ne_col", nodedb_types::Value::String("b".into())),
+            filter("a", "eq_col", nodedb_types::Value::String("a".into())),
+            filter(
+                "a",
+                "not_in",
+                nodedb_types::Value::Array(vec![nodedb_types::Value::Integer(1)]),
+            ),
+            filter(
+                "b",
+                "not_in",
+                nodedb_types::Value::Array(vec![
+                    nodedb_types::Value::Integer(1),
+                    nodedb_types::Value::Null,
+                ]),
+            ),
+            filter(
+                "a",
+                "in",
+                nodedb_types::Value::Array(vec![nodedb_types::Value::Null]),
+            ),
+        ];
+        for f in &rejected {
+            assert!(
+                !f.matches_binary(&doc, &crs()).unwrap(),
+                "{} {:?}",
+                f.field,
+                f.op
+            );
+            assert!(
+                !f.matches_binary_indexed(&doc, &idx, &crs()).unwrap(),
+                "{} {:?}",
+                f.field,
+                f.op
+            );
+        }
+        let accepted = [
+            filter("b", "ne", nodedb_types::Value::Integer(4)),
+            filter("a", "is_null", nodedb_types::Value::Null),
+            filter(
+                "b",
+                "not_in",
+                nodedb_types::Value::Array(vec![nodedb_types::Value::Integer(1)]),
+            ),
+        ];
+        for f in &accepted {
+            assert!(
+                f.matches_binary(&doc, &crs()).unwrap(),
+                "{} {:?}",
+                f.field,
+                f.op
+            );
+        }
     }
 
     // ── Indexed variant tests ──────────────────────────────────────────
@@ -897,6 +942,50 @@ mod tests {
                 f.field,
                 f.op
             );
+        }
+    }
+
+    /// On the binary path an `IS [NOT] DISTINCT FROM` expression filter
+    /// treats a NULL field and an absent field as equal NULLs.
+    #[test]
+    fn expr_filter_is_distinct_from_on_binary() {
+        use crate::expr::{BinaryOp, SqlExpr};
+        let doc = encode(&json!({"a": null, "b": 5}));
+        let idx = FieldIndex::build(&doc, 0).unwrap();
+        let distinct = |op: BinaryOp, field: &str, value: nodedb_types::Value| ScanFilter {
+            field: String::new(),
+            op: FilterOp::Expr,
+            value: nodedb_types::Value::Null,
+            clauses: vec![],
+            expr: Some(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column(field.into())),
+                op,
+                right: Box::new(SqlExpr::Literal(value)),
+            }),
+        };
+        for (field, value, is_distinct) in [
+            ("a", nodedb_types::Value::Null, false),
+            ("missing", nodedb_types::Value::Null, false),
+            ("a", nodedb_types::Value::Integer(5), true),
+            ("b", nodedb_types::Value::Null, true),
+            ("b", nodedb_types::Value::Integer(5), false),
+        ] {
+            for (op, want) in [
+                (BinaryOp::IsDistinctFrom, is_distinct),
+                (BinaryOp::IsNotDistinctFrom, !is_distinct),
+            ] {
+                let f = distinct(op, field, value.clone());
+                assert_eq!(
+                    f.matches_binary(&doc, &crs()).unwrap(),
+                    want,
+                    "{field} {op:?} {value:?}"
+                );
+                assert_eq!(
+                    f.matches_binary_indexed(&doc, &idx, &crs()).unwrap(),
+                    want,
+                    "{field} {op:?} {value:?} indexed"
+                );
+            }
         }
     }
 }

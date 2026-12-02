@@ -154,7 +154,13 @@ pub(super) async fn handle_explain(ctx: &DispatchCtx<'_>, seq: u64, sql: &str) -
             }
             let plan_text = tasks
                 .iter()
-                .map(|t| format!("{:?}", t.plan))
+                // A computed entry's internal row key shows as its alias.
+                .map(|t| {
+                    crate::control::planner::computed_row_key::decode_debug_text(&format!(
+                        "{:?}",
+                        t.plan
+                    ))
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             NativeResponse {

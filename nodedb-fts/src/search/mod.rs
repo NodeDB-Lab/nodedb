@@ -11,3 +11,5 @@ pub mod phrase;
 pub mod query_parser;
 pub mod query_terms;
 pub mod staged;
+#[cfg(test)]
+mod staged_stats_tests;

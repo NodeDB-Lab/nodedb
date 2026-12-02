@@ -13,6 +13,7 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use nodedb_physical::physical_plan::TextScoreSpec;
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::document::read::decode::decode_scanned_row;
 use crate::data::executor::handlers::text_rows::{TextRowGate, combine_eligible, text_row_image};
 use crate::data::executor::handlers::text_score_columns::ScoreColumns;
@@ -66,6 +67,7 @@ pub(in crate::data::executor) struct HydrateTextHitsParams<'a> {
     /// The system-time ordinal a read at a cut hydrates each row's version
     /// at. `None` hydrates the current version.
     pub at: Option<i64>,
+    pub deadline: &'a DeadlineCheck,
 }
 
 impl CoreLoop {
@@ -121,6 +123,7 @@ impl CoreLoop {
         task: &ExecutionTask,
         p: &TextSearchParams<'_>,
     ) -> crate::Result<Vec<DocumentRow>> {
+        let deadline = DeadlineCheck::for_task(task);
         let tenant_id = TenantId::new(p.tid);
         let cut = super::search_cut::SearchCut::of(p.system_time)?;
         let index = self.text_index(task, p.tid, p.collection, p.field)?;
@@ -129,6 +132,9 @@ impl CoreLoop {
             p.prefilter,
             self.text_eligible_rows(task, p.tid, p.collection, &gate, cut)?,
         );
+        if deadline.expired_now() {
+            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+        }
         let staged = self.text_staged_view(task, p.tid, index, cut)?;
         let hits = self.inverted.search_staged(
             task.request.database_id.as_u64(),
@@ -144,6 +150,9 @@ impl CoreLoop {
             staged.as_ref(),
         )?;
 
+        if deadline.expired_now() {
+            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+        }
         let scores =
             self.text_score_columns(task, p.tid, p.collection, p.scores, eligible.as_ref(), cut)?;
         self.hydrate_text_hits(
@@ -155,6 +164,7 @@ impl CoreLoop {
                 txn_id: task.request.txn_id.filter(|_| cut.merge_overlay),
                 scores: &scores,
                 at: cut.at,
+                deadline: &deadline,
             },
         )
     }
@@ -195,6 +205,7 @@ impl CoreLoop {
             txn_id,
             scores,
             at,
+            deadline,
         } = params;
         // Read-your-own-writes for the projection step: a matched surrogate
         // the transaction staged has no body in base storage yet, so its
@@ -214,6 +225,9 @@ impl CoreLoop {
         let mut rows: Vec<DocumentRow> = Vec::new();
         let mut surrogates: Vec<Surrogate> = Vec::new();
         for (surrogate, score, fuzzy) in hits {
+            if deadline.expired() {
+                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            }
             let storage_key = nodedb_types::StorageKey::for_surrogate(surrogate);
             let bytes_opt =
                 self.overlay_or_base_body(txn_id, &coll_key, &storage_key, || match at {

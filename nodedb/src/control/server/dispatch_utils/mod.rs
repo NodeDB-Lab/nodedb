@@ -37,7 +37,7 @@ pub(crate) use submit_write::{
 };
 pub(crate) use types::{AutocommitWrite, WriteDispatch};
 pub(crate) use unlogged_dispatch::{
-    dispatch_routed_read_to_data_plane, dispatch_to_data_plane_with_txn,
+    RoutedRead, dispatch_routed_read_to_data_plane, dispatch_to_data_plane_with_txn,
 };
 pub(crate) use write_abort::{
     error_is_final_refusal, refusal_is_final, write_definitely_not_applied,

@@ -27,15 +27,27 @@ pub struct DeltaPushMsg {
     /// CRC32C checksum of `delta` bytes for integrity verification.
     /// Computed by sender, validated by receiver.
     pub checksum: u32,
-    /// Device-assigned valid-time for the mutation (ms since Unix epoch).
+    /// First valid instant of every row version the delta writes, in ms
+    /// since the Unix epoch.
     ///
-    /// Populated by offline-capable clients so Origin can preserve the
-    /// application's notion of "when did this fact take effect" independently
-    /// of the Origin-assigned `system_from_ms`. `None` means the client did
-    /// not supply a valid-time — Origin will use `system_from_ms` as the
-    /// default valid-from.
-    #[serde(default)]
-    pub device_valid_time_ms: Option<i64>,
+    /// A CRDT row body never carries valid time, so the interval rides
+    /// here. `None` together with `valid_until_ms: None` names no interval.
+    /// Origin then keeps the row's stored interval. A new row gets
+    /// `[i64::MIN, i64::MAX)`.
+    pub valid_from_ms: Option<i64>,
+    /// End of validity of every row version the delta writes, exclusive.
+    /// `None` with a `valid_from_ms` is open-ended. Origin refuses an end
+    /// without a start, and an empty interval.
+    pub valid_until_ms: Option<i64>,
+    /// The delta changes the row's valid interval only. `delta` is empty
+    /// and the envelope names at least one bound. Origin writes a new
+    /// version of the existing row with its current body and the interval.
+    /// Origin refuses one for a missing row or a collection without valid
+    /// time. The signature binds this flag.
+    pub interval_only: bool,
+    /// Device wall clock when the delta was pushed, in ms since the Unix
+    /// epoch. Origin compares it to its own clock for the skew warning.
+    pub device_sent_ms: i64,
     /// Stable identity of the originating producer (Lite peer ID or Origin node ID).
     pub producer_id: u64,
     /// Monotonic epoch counter incremented on every producer restart.
@@ -44,8 +56,9 @@ pub struct DeltaPushMsg {
     pub seq: u64,
     /// Authenticated device identifier used in delta-key derivation.
     pub device_id: u64,
-    /// HMAC-SHA256 over the session epoch, collection, document id, exact
-    /// delta bytes, and authenticated user/device/sequence tuple.
+    /// HMAC-SHA256 over the session epoch, collection, document id, both
+    /// valid-time bounds, the interval-only flag, exact delta bytes, and the authenticated
+    /// user/device/sequence tuple.
     /// All zeros denotes an unsigned delta.
     pub delta_signature: [u8; 32],
     /// The incarnation of the collection the client built this delta
@@ -66,10 +79,9 @@ pub struct DeltaAckMsg {
     pub mutation_id: u64,
     /// Server-assigned LSN for this mutation.
     pub lsn: u64,
-    /// Absolute clock-skew between `device_valid_time_ms` and the Origin
-    /// wall clock at commit, in milliseconds. `None` when the client did
-    /// not supply a device valid-time, or when skew was within tolerance
-    /// (≤ 24h). Populated so clients can surface a warning UX.
+    /// Absolute clock-skew between `device_sent_ms` and the Origin wall
+    /// clock at commit, in milliseconds. `None` when the skew is within
+    /// tolerance (≤ 24h). Clients surface it as a warning.
     #[serde(default)]
     pub clock_skew_warning_ms: Option<i64>,
     /// Highest sequence number from this producer that has been durably applied.
@@ -174,6 +186,14 @@ pub struct RowPushMsg {
     pub payload: Vec<u8>,
     /// Whether the row was written or removed.
     pub op: RowOp,
+    /// First valid instant of the row version the upsert reflects, in ms
+    /// since the Unix epoch. Origin sends the stored bound.
+    ///
+    /// `[i64::MIN, i64::MAX)` is all time. A delete carries all time, and
+    /// the receiver reads no interval from it.
+    pub valid_from_ms: i64,
+    /// End of validity of the row version the upsert reflects, exclusive.
+    pub valid_until_ms: i64,
     /// Origin-assigned WAL LSN for the write, when known (`0` otherwise).
     #[serde(default)]
     pub lsn: u64,
@@ -234,5 +254,26 @@ mod tests {
         assert_eq!(decoded.name, "embeddings");
         assert_eq!(decoded.purge_index, 987_654_321);
         assert_eq!(decoded.incarnation, Hlc::new(1_700_000_000_000_000_000, 2));
+    }
+
+    #[test]
+    fn row_push_carries_the_valid_interval() {
+        let msg = RowPushMsg {
+            collection: "docs".into(),
+            document_id: "d1".into(),
+            payload: vec![0x80],
+            op: RowOp::Upsert,
+            valid_from_ms: 100,
+            valid_until_ms: 200,
+            lsn: 7,
+            peer_id: 1,
+            sequence: 3,
+        };
+        let frame = SyncFrame::new_msgpack(SyncMessageType::RowPush, &msg).unwrap();
+        let decoded: RowPushMsg = SyncFrame::from_bytes(&frame.to_bytes())
+            .unwrap()
+            .decode_body()
+            .unwrap();
+        assert_eq!((decoded.valid_from_ms, decoded.valid_until_ms), (100, 200));
     }
 }

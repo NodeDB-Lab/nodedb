@@ -16,6 +16,7 @@ impl EngineRules for ColumnarRules {
             engine: EngineType::Columnar,
             route: WriteRoute::ColumnarFamily,
             rows: p.rows,
+            valid_time: p.valid_time,
             volatile_defaults: p.volatile_defaults,
             if_absent: p.if_absent,
             column_schema: p.column_schema,
@@ -44,8 +45,10 @@ impl EngineRules for ColumnarRules {
             engine: EngineType::Columnar,
             route: WriteRoute::ColumnarFamily,
             rows: p.rows,
+            valid_time: p.valid_time,
             volatile_defaults: p.volatile_defaults,
             on_conflict_updates: p.on_conflict_updates,
+            on_conflict_valid_time: p.on_conflict_valid_time,
             column_schema: p.column_schema,
             primary_key: p.primary_key,
         })])
@@ -84,6 +87,7 @@ impl EngineRules for ColumnarRules {
             collection: p.collection,
             engine: EngineType::Columnar,
             assignments: p.assignments,
+            valid_time: p.valid_time,
             filters: p.filters,
             target_keys: p.target_keys,
             returning: p.returning,
@@ -165,5 +169,15 @@ impl EngineRules for ColumnarRules {
     /// Every column is declared at creation and encoded per column.
     fn accepts_undeclared_columns(&self) -> bool {
         false
+    }
+
+    /// A bitemporal columnar schema holds the triple at positions 0 to 2.
+    fn stores_bitemporal_columns(&self) -> bool {
+        true
+    }
+
+    /// A columnar row carries its key column under its own name.
+    fn row_key_field(&self) -> Option<&'static str> {
+        None
     }
 }

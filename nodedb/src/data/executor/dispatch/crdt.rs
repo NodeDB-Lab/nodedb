@@ -46,7 +46,14 @@ impl CoreLoop {
                 collection,
                 document_id,
                 delta,
-            } => self.execute_crdt_preview_apply(task, collection.as_str(), document_id, delta),
+                interval_only,
+            } => self.execute_crdt_preview_apply(
+                task,
+                collection.as_str(),
+                document_id,
+                delta,
+                *interval_only,
+            ),
 
             CrdtOp::Apply {
                 collection,
@@ -58,6 +65,7 @@ impl CoreLoop {
                 provenance,
                 constraint_version_required,
                 expected_frontier_digest,
+                valid_time,
             } => self.execute_crdt_apply(
                 task,
                 crate::data::executor::handlers::control::crdt_apply::CrdtApplyParams {
@@ -74,6 +82,8 @@ impl CoreLoop {
                     auth_seq_no: 0,
                     delta_signature: [0; 32],
                     signing_required: false,
+                    valid_time: *valid_time,
+                    interval_only: false,
                 },
             ),
 
@@ -92,6 +102,8 @@ impl CoreLoop {
                 auth_seq_no,
                 delta_signature,
                 signing_required,
+                valid_time,
+                interval_only,
             } => self.execute_crdt_apply(
                 task,
                 crate::data::executor::handlers::control::crdt_apply::CrdtApplyParams {
@@ -108,6 +120,8 @@ impl CoreLoop {
                     auth_seq_no: *auth_seq_no,
                     delta_signature: *delta_signature,
                     signing_required: *signing_required,
+                    valid_time: *valid_time,
+                    interval_only: *interval_only,
                 },
             ),
 
@@ -246,6 +260,7 @@ impl CoreLoop {
                 partial,
                 // Decides the client's command tag only; the write is the same.
                 verb: _,
+                valid_time,
                 returning,
                 rls_filters,
             } => self.execute_crdt_doc_upsert(
@@ -256,6 +271,7 @@ impl CoreLoop {
                     fields,
                     surrogate: *surrogate,
                     partial: *partial,
+                    valid_time: *valid_time,
                     returning: returning.as_ref(),
                     rls_filters,
                     judge_guards: true,
@@ -277,6 +293,32 @@ impl CoreLoop {
                     returning: returning.as_ref(),
                     rls_filters,
                 },
+            ),
+
+            CrdtOp::DocDeleteMany {
+                collection,
+                targets,
+                returning,
+                rls_filters,
+            } => self.execute_crdt_doc_delete_many(
+                task,
+                crate::data::executor::handlers::control::crdt_doc_delete_many::CrdtDocDeleteMany {
+                    collection: collection.as_str(),
+                    targets,
+                    returning: returning.as_ref(),
+                    rls_filters,
+                },
+            ),
+
+            CrdtOp::DocTruncate {
+                collection,
+                // Sequences restart on the Control Plane after the commit.
+                restart_identity: _,
+                declared_primary_key,
+            } => self.execute_crdt_doc_truncate(
+                task,
+                collection.as_str(),
+                declared_primary_key.as_deref(),
             ),
         }
     }

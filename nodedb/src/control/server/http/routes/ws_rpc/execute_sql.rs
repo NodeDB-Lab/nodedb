@@ -29,7 +29,7 @@ use super::super::atomic_statement::{RoutedStatement, route_http_statement};
 ///
 /// A statement whose tasks commit together takes the shared atomic routes.
 /// A Control-Plane orchestrated task (array DDL, a cluster array op,
-/// `INSERT ... SELECT`) runs here. Every other task routes through the
+/// `MERGE`, `UPDATE ... FROM`) runs here. Every other task routes through the
 /// gateway.
 pub async fn execute_sql(
     shared: &Arc<SharedState>,
@@ -72,7 +72,7 @@ pub async fn execute_sql(
         state: shared,
         query_ctx,
         scope: &scope,
-        sql: &clean_sql,
+        sql: clean_sql,
         trace_id,
     })
     .await?;
@@ -196,150 +196,26 @@ pub async fn execute_sql(
                 continue;
             }
 
-            // `INSERT ... SELECT` orchestrates on the Control Plane, never dispatched
-            // to the Data Plane as a single op, and is never a clone-write shape.
-            if let crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. },
-            ) = &task.plan
-            {
-                let authorized_task = authorize_one_task(shared, identity, &task)?;
-                match crate::control::insert_select::run_authorized_insert_select(
-                    shared,
-                    authorized_task,
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        let payload = resp.payload.to_vec();
-                        if !payload.is_empty() {
-                            let json =
-                                crate::data::executor::response_codec::decode_row_payload_to_json(
-                                    &payload,
-                                    row_context,
-                                )?;
-                            match sonic_rs::from_str::<serde_json::Value>(&json) {
-                                Ok(mut v) => {
-                                    redact_decoded_value(
-                                        Some(&redaction),
-                                        &shared.redaction,
-                                        row_context,
-                                        &mut v,
-                                    );
-                                    results.push(v);
-                                }
-                                Err(_) => results.push(serde_json::Value::String(json)),
-                            }
+            // Orchestrated bulk DMLs always enter an implicit transaction before dispatch.
+            if matches!(
+                &task.plan,
+                crate::bridge::envelope::PhysicalPlan::Document(
+                    nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
+                        | nodedb_physical::physical_plan::DocumentOp::Merge {
+                            resolved_inserts: None,
+                            ..
                         }
-                    }
-                    Err(e) => return Err(e),
-                }
-                meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
-                continue;
-            }
-
-            // Autocommit `MERGE` orchestrates on the Control Plane, never dispatched
-            // to the Data Plane as a single op.
-            if let crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::Merge {
-                    target_collection: _,
-                    source: _,
-                    source_alias: _,
-                    target_join_col: _,
-                    source_join_col: _,
-                    clauses: _,
-                    returning: _,
-                    resolved_inserts: None,
-                    resolved_insert_identities: _,
-                    source_rows: _,
-                    rls_filters: _,
-                    rls_write_check: _,
-                    resolved_sum_targets: _,
-                    declared_primary_key: _,
-                    target_system_time: _,
-                },
-            ) = &task.plan
-            {
-                let authorized_task = authorize_one_task(shared, identity, &task)?;
-                match crate::control::merge_orchestrator::run_authorized_merge(
-                    shared,
-                    authorized_task,
+                        | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
+                            source_rows: None,
+                            ..
+                        },
                 )
-                .await
-                {
-                    Ok(resp) => {
-                        let payload = resp.payload.to_vec();
-                        if !payload.is_empty() {
-                            let json =
-                                crate::data::executor::response_codec::decode_row_payload_to_json(
-                                    &payload,
-                                    row_context,
-                                )?;
-                            match sonic_rs::from_str::<serde_json::Value>(&json) {
-                                Ok(mut v) => {
-                                    redact_decoded_value(
-                                        Some(&redaction),
-                                        &shared.redaction,
-                                        row_context,
-                                        &mut v,
-                                    );
-                                    results.push(v);
-                                }
-                                Err(_) => results.push(serde_json::Value::String(json)),
-                            }
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-                meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
-                continue;
-            }
-
-            // Autocommit `UPDATE ... FROM <source>` scans the source on its own core and
-            // ships it into the plan, never dispatched as a single op.
-            if let crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
-                    target_collection: _,
-                    source: _,
-                    source_alias: _,
-                    target_join_col: _,
-                    source_join_col: _,
-                    updates: _,
-                    target_filters: _,
-                    returning: _,
-                    source_rows: None,
-                    rls_filters: _,
-                    rls_write_check: _,
-                    resolved_sum_targets: _,
-                    declared_primary_key: _,
-                    target_system_time: _,
-                },
-            ) = &task.plan
-            {
-                let authorized_task = authorize_one_task(shared, identity, &task)?;
-                match crate::control::update_from_join_orchestrator::run_authorized_update_from_join(
-                    shared,
-                    authorized_task,
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        let payload = resp.payload.to_vec();
-                        if !payload.is_empty() {
-                            let json =
-                                crate::data::executor::response_codec::decode_row_payload_to_json(&payload, row_context)?;
-                            match sonic_rs::from_str::<serde_json::Value>(&json) {
-                                Ok(mut v) => {
-                                    redact_decoded_value(Some(&redaction), &shared.redaction, row_context, &mut v);
-                                    results.push(v);
-                                }
-                                Err(_) => results.push(serde_json::Value::String(json)),
-                            }
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-                meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
-                continue;
+            ) {
+                return Err(crate::Error::Internal {
+                    detail: "autocommit INSERT ... SELECT / MERGE / UPDATE ... FROM must execute \
+                             inside an implicit transaction"
+                        .into(),
+                });
             }
 
             // A governed columnar predicate UPDATE/DELETE resolves to a concrete row set
@@ -518,183 +394,5 @@ fn meter_task(
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::bridge::dispatch::Dispatcher;
-    use crate::control::planner::context::QueryContext as PlannerQueryContext;
-    use crate::control::security::identity::{
-        AuthMethod, AuthenticatedIdentity, DatabaseSet, Role,
-    };
-    use crate::types::TenantId;
-    use crate::wal::WalManager;
-
-    use super::*;
-
-    /// Returns the state plus the backing `TempDir` guard — the caller must
-    /// keep the guard alive for as long as `state` is in use, mirroring
-    /// `session_auth::admission`'s test harness.
-    async fn test_state() -> (Arc<SharedState>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("create test directory");
-        let wal = Arc::new(
-            WalManager::open_for_testing(&dir.path().join("test.wal")).expect("open test WAL"),
-        );
-        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
-        let state = SharedState::new(dispatcher, wal).expect("construct shared state");
-        (state, dir)
-    }
-
-    fn regular_identity(user_id: u64) -> AuthenticatedIdentity {
-        AuthenticatedIdentity::new_regular(
-            user_id,
-            "regular-user",
-            TenantId::new(1),
-            AuthMethod::ScramSha256,
-            vec![Role::ReadWrite],
-            None,
-            DatabaseSet::Some(smallvec::smallvec![DatabaseId::DEFAULT]),
-        )
-    }
-
-    /// Guards `peer_addr` against regressing to a hardcoded placeholder: a
-    /// non-IP value can't be parsed by `normalize_peer_ip`, so `check_ip`
-    /// will silently match nothing and let a blacklisted client through.
-    #[tokio::test]
-    async fn blacklisted_peer_ip_is_rejected() {
-        let (state, _dir) = test_state().await;
-        let identity = regular_identity(9101);
-        state
-            .blacklist
-            .blacklist_ip("203.0.113.0/24", "test ban", "admin", 0)
-            .expect("blacklist CIDR range");
-
-        let query_ctx = PlannerQueryContext::for_state(&state);
-        let trace_id = TraceId::generate();
-
-        let result = execute_sql(
-            &state,
-            &query_ctx,
-            &identity,
-            DatabaseId::DEFAULT,
-            "SELECT 1",
-            trace_id,
-            "203.0.113.42:54321",
-        )
-        .await;
-
-        let error = result.expect_err("blacklisted peer IP must be rejected");
-        let message = error.to_string();
-        assert!(
-            message.contains("IP blacklisted"),
-            "expected an IP-blacklist rejection, got: {message}"
-        );
-    }
-
-    /// A peer address outside the blacklisted range must still be admitted
-    /// through the blacklist gate (it can fail later in planning/dispatch
-    /// for unrelated reasons, but not on the IP check).
-    #[tokio::test]
-    async fn non_blacklisted_peer_ip_passes_blacklist_gate() {
-        let (state, _dir) = test_state().await;
-        let identity = regular_identity(9102);
-        state
-            .blacklist
-            .blacklist_ip("203.0.113.0/24", "test ban", "admin", 0)
-            .expect("blacklist CIDR range");
-
-        let query_ctx = PlannerQueryContext::for_state(&state);
-        let trace_id = TraceId::generate();
-
-        let result = execute_sql(
-            &state,
-            &query_ctx,
-            &identity,
-            DatabaseId::DEFAULT,
-            "SELECT 1",
-            trace_id,
-            "198.51.100.7:54321",
-        )
-        .await;
-
-        if let Err(error) = result {
-            let message = error.to_string();
-            assert!(
-                !message.contains("IP blacklisted"),
-                "peer outside the blacklisted range must not be rejected by the IP check, got: {message}"
-            );
-        }
-    }
-
-    fn kv_get_plan() -> crate::bridge::envelope::PhysicalPlan {
-        crate::bridge::envelope::PhysicalPlan::Kv(nodedb_physical::physical_plan::KvOp::Get {
-            collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "widgets"),
-            key: Vec::new(),
-            rls_filters: Vec::new(),
-            surrogate_ceiling: None,
-            system_time: nodedb_types::SystemTimeScope::Current,
-        })
-    }
-
-    fn scope_for<'a>(
-        identity: &'a AuthenticatedIdentity,
-        state: &'a SharedState,
-    ) -> RequestAuthScope<'a> {
-        RequestAuthScope::for_database(identity, state.auth_stores(), DatabaseId::DEFAULT)
-            .expect("resolve request scope")
-    }
-
-    /// `meter_task` runs unconditionally after every dispatch branch in
-    /// `execute_sql`, right after `results` updates — exercises the same
-    /// enabled/disabled and row-count behavior every call site relies on.
-    #[tokio::test]
-    async fn meter_task_disabled_by_default_records_nothing() {
-        let (state, _dir) = test_state().await;
-        assert!(!state.metering_config.enabled, "default is disabled");
-        let identity = regular_identity(9201);
-        let scope = scope_for(&identity, &state);
-        // `Some(...)` regardless of config, to prove `meter_dispatch`'s own
-        // enabled-check protects this call, not only the caller's gate.
-        let info = Some(PlanMeteringInfo::extract(&kv_get_plan()));
-        let results = vec![serde_json::Value::Null; 3];
-
-        meter_task(&state, &scope, &info, 0, &results);
-
-        assert_eq!(state.usage_counter.total_tokens(), 0);
-    }
-
-    #[tokio::test]
-    async fn meter_task_enabled_records_one_event_with_row_delta() {
-        let (mut state, _dir) = test_state().await;
-        std::sync::Arc::get_mut(&mut state)
-            .expect("sole owner in test")
-            .metering_config
-            .enabled = true;
-        let identity = regular_identity(9202);
-        let scope = scope_for(&identity, &state);
-        let info = metering_enabled_info(&state, &kv_get_plan());
-        let results = vec![serde_json::Value::Null; 5];
-
-        // rows_before = 2: this task contributed 3 of the 5 entries in `results`.
-        meter_task(&state, &scope, &info, 2, &results);
-
-        let events = state.usage_counter.drain();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].collection, "widgets");
-        assert_eq!(events[0].engine, "kv");
-        let expected_cost = state
-            .metering_config
-            .operation_costs
-            .get("kv_scan")
-            .copied()
-            .unwrap_or(1);
-        assert_eq!(events[0].tokens, expected_cost * 3);
-    }
-
-    fn metering_enabled_info(
-        state: &SharedState,
-        plan: &crate::bridge::envelope::PhysicalPlan,
-    ) -> Option<PlanMeteringInfo> {
-        state
-            .metering_config
-            .enabled
-            .then(|| PlanMeteringInfo::extract(plan))
-    }
-}
+#[path = "execute_sql_tests.rs"]
+mod tests;

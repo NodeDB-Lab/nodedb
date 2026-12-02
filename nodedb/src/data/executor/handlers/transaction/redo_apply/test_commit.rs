@@ -130,6 +130,7 @@ impl CoreLoop {
                 redo,
                 collections: &collections,
                 sum_targets: &sum_targets,
+                pins: &Default::default(),
             },
         )
     }
@@ -201,6 +202,7 @@ impl CoreLoop {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         }
         .to_bytes()
         .expect("encode redo");

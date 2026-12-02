@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use nodedb_types::DatabaseId;
+use nodedb_types::columnar::schema::TS_AUDIT_COLUMNS;
 
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
@@ -13,11 +14,6 @@ use crate::temporal::TemporalScope;
 use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlCatalog};
 
 pub use super::column_naming::{BareColumn, ColumnNaming};
-
-/// Synthetic temporal columns an audit read injects into every version row.
-/// They are not declared columns, so a bitemporal relation resolves them by
-/// name.
-const BITEMPORAL_AUDIT_COLUMNS: [&str; 3] = ["_ts_system", "_ts_valid_from", "_ts_valid_until"];
 
 /// Resolved table reference: name, alias, and catalog info.
 #[derive(Debug, Clone)]
@@ -124,7 +120,10 @@ impl TableScope {
         if table.info.open_schema {
             return true;
         }
-        if table.info.bitemporal && BITEMPORAL_AUDIT_COLUMNS.contains(&column) {
+        // An audit read injects the temporal columns into every version row.
+        // They are not declared columns, so a bitemporal relation resolves
+        // them by name.
+        if table.info.bitemporal && TS_AUDIT_COLUMNS.contains(&column) {
             return true;
         }
         let rules = crate::engine_rules::resolve_engine_rules(table.info.engine);
@@ -353,6 +352,15 @@ impl TableScope {
     /// The relation registered under `ref_name`, alias or table name.
     pub fn table_by_ref(&self, ref_name: &str) -> Option<&ResolvedTable> {
         self.tables.get(&ref_name.to_lowercase())
+    }
+
+    /// Whether the relation registered under `table_ref` resolves the bare
+    /// `column`: it declares the column or accepts it by name.
+    pub fn relation_resolves(&self, table_ref: &str, column: &str) -> bool {
+        let col = column.to_lowercase();
+        self.table_by_ref(table_ref).is_some_and(|table| {
+            table.info.columns.iter().any(|c| c.name == col) || self.column_exists(table, &col)
+        })
     }
 
     /// The declared column a reference names, when the relation declares it.

@@ -67,6 +67,7 @@ impl NodeDbPgHandler {
         tasks: Vec<PhysicalTask>,
         context: DispatchTaskContext<'_>,
         txn: Option<&DmlTxnCtx<'_>>,
+        single_statement_implicit: bool,
     ) -> PgWireResult<Vec<Response>> {
         let DispatchTaskContext {
             plan_lease_scope,
@@ -121,6 +122,7 @@ impl NodeDbPgHandler {
             txn,
             lease_scope: &plan_lease_scope,
             fire_triggers: true,
+            single_statement_implicit,
         });
         let mut statement_events = StatementEvents::default();
         // The statement's staged `RETURNING` replies are held to the

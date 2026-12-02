@@ -126,6 +126,8 @@ fn local_request(
         tenant_id: array_id.tenant_id,
         database_id: array_id.database_id,
         vshard_id: local_vshard_id,
+        // A leg another node forwarded carries no client connection.
+        stream: crate::bridge::envelope::RequestStream::Internal,
         plan,
         deadline: Instant::now() + LOCAL_DISPATCH_TIMEOUT,
         priority: Priority::Normal,
@@ -141,6 +143,7 @@ fn local_request(
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: crate::bridge::envelope::Admission::Exempt(
             crate::bridge::envelope::ExemptReason::AlreadyOrdered,
         ),

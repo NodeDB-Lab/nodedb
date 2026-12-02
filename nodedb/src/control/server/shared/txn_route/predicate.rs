@@ -218,6 +218,7 @@ fn point_write(
             rls_write_check,
             resolved_sum_targets,
             declared_primary_key,
+            valid_time,
             ..
         }) => PhysicalPlan::Document(DocumentOp::PointUpdate {
             collection: collection.clone(),
@@ -230,6 +231,9 @@ fn point_write(
             rls_write_check: rls_write_check.clone(),
             resolved_sum_targets: resolved_sum_targets.clone(),
             declared_primary_key: declared_primary_key.clone(),
+            // Each matched row keeps its own interval except for the bounds
+            // the statement names.
+            valid_time: *valid_time,
         }),
         PhysicalPlan::Document(DocumentOp::BulkDelete {
             collection,

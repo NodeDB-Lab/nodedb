@@ -12,6 +12,7 @@
 use nodedb_types::{QualifiedCollection, Surrogate};
 
 use super::sum_target::ResolvedSumTarget;
+use super::valid_time::ValidTimeBounds;
 
 /// One row mutation a resolved document write applies.
 ///
@@ -46,6 +47,9 @@ pub enum DocumentResolvedMutation {
         /// `(target collection, join value)` → target row surrogate,
         /// resolved by the Control Plane (Data Plane has no PK→surrogate map).
         resolved_sum_targets: Vec<ResolvedSumTarget>,
+        /// The valid interval the stored version takes, decided at resolve.
+        #[serde(default)]
+        valid_time: ValidTimeBounds,
     },
     /// Remove `document_id`.
     Delete {

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::{
-    KvBatchIntent, KvResolveOutcome, KvResolvedMutation, ReturningSpec,
+    DeclaredColumn, KvBatchIntent, KvResolveOutcome, KvResolvedMutation, ReturningSpec,
 };
 use nodedb_types::{DatabaseId, Surrogate};
 
@@ -20,7 +20,6 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::batch_plan::{merge_batch_verb, plan_kv_batch};
 use crate::data::executor::handlers::kv::batch_put::stored_rows;
 use crate::data::executor::handlers::kv::rls::admit_kv_row;
-use crate::data::executor::handlers::returning_rows::kv_stored_rows_payload;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 
@@ -35,6 +34,8 @@ pub(super) struct ResolveKvBatch<'a> {
     pub surrogates: &'a [Surrogate],
     pub returning: Option<&'a ReturningSpec>,
     pub rls_filters: &'a [u8],
+    /// The declared columns the wrapped op carries.
+    pub declared: &'a [DeclaredColumn],
 }
 
 /// A `KvOp::InsertIfAbsent` to resolve.
@@ -48,6 +49,8 @@ pub(super) struct ResolveKvPoint<'a> {
     pub surrogate: Surrogate,
     pub returning: Option<&'a ReturningSpec>,
     pub rls_filters: &'a [u8],
+    /// The declared columns the wrapped op carries.
+    pub declared: &'a [DeclaredColumn],
 }
 
 impl CoreLoop {
@@ -68,6 +71,7 @@ impl CoreLoop {
             surrogate,
             returning,
             rls_filters,
+            declared,
         } = point;
         let entries = [(key.to_vec(), value.to_vec())];
         self.resolve_kv_batch_put(
@@ -82,6 +86,7 @@ impl CoreLoop {
                 surrogates: std::slice::from_ref(&surrogate),
                 returning,
                 rls_filters,
+                declared,
             },
         )
     }
@@ -105,6 +110,7 @@ impl CoreLoop {
             surrogates,
             returning,
             rls_filters,
+            declared,
         } = batch;
 
         if self.kv_engine.is_over_budget() {
@@ -121,7 +127,7 @@ impl CoreLoop {
             collection,
             entries,
             intent,
-            self.declared_columns_of(did, tid, collection),
+            declared,
             &self.crs_context(),
             |key| {
                 let body = self.kv_resolve_read(did, tid, collection, key, now_ms);
@@ -146,9 +152,14 @@ impl CoreLoop {
         }
 
         let response_payload = match returning {
-            Some(spec) => {
-                kv_stored_rows_payload(spec, rls_filters, &stored_rows(&rows), &self.crs_context())?
-            }
+            Some(spec) => self.kv_stored_rows_payload(
+                did,
+                tid,
+                collection,
+                spec,
+                rls_filters,
+                &stored_rows(&rows),
+            )?,
             None => match intent {
                 KvBatchIntent::Merge { .. } => response_codec::encode_affected_with_op(
                     rows.len() as u64,

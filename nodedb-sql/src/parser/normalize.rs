@@ -81,7 +81,7 @@ pub fn normalize_insert_column(name: &sqlparser::ast::ObjectName) -> Result<Stri
     normalize_object_name_checked(name)
 }
 
-/// Normalize a table name, accepting the three system-schema qualifiers that
+/// Normalize a table name, accepting the four system-schema qualifiers that
 /// name catalog relations (NodeDB has no user schemas, so any other qualifier
 /// is rejected by [`normalize_object_name_checked`]):
 ///
@@ -89,6 +89,7 @@ pub fn normalize_insert_column(name: &sqlparser::ast::ObjectName) -> Result<Stri
 /// - `_system.audit_log` → `_system.audit_log` (the `_system.` prefix is part of
 ///   the catalog relation's name).
 /// - `nodedb.spatial_ref_sys` → `nodedb.spatial_ref_sys`, the same way.
+/// - `information_schema.tables` → `information_schema.tables`, the same way.
 ///
 /// These are resolved like any other relation through `SqlCatalog::resolve_relation`.
 fn normalize_table_name(name: &sqlparser::ast::ObjectName) -> Result<String> {
@@ -108,6 +109,7 @@ fn normalize_table_name(name: &sqlparser::ast::ObjectName) -> Result<String> {
             "pg_catalog" => return Ok(parts[1].clone()),
             "_system" => return Ok(format!("_system.{}", parts[1])),
             "nodedb" => return Ok(format!("nodedb.{}", parts[1])),
+            "information_schema" => return Ok(format!("information_schema.{}", parts[1])),
             _ => {}
         }
     }
@@ -123,6 +125,7 @@ fn normalize_table_name(name: &sqlparser::ast::ObjectName) -> Result<String> {
 /// - `pg_catalog.pg_class` → `pg_class`.
 /// - `_system.audit_log` → `_system.audit_log`.
 /// - `nodedb.spatial_ref_sys` → `nodedb.spatial_ref_sys`.
+/// - `information_schema.tables` → `information_schema.tables`.
 /// - Any other qualifier is rejected as schema-qualified.
 /// - An unqualified token decodes through [`check_identifier`].
 ///
@@ -143,6 +146,7 @@ pub fn check_relation_token(raw_name: &str) -> Result<String> {
             "pg_catalog" => return Ok(parts[1].clone()),
             "_system" => return Ok(format!("_system.{}", parts[1])),
             "nodedb" => return Ok(format!("nodedb.{}", parts[1])),
+            "information_schema" => return Ok(format!("information_schema.{}", parts[1])),
             _ => {}
         }
     }
@@ -315,6 +319,14 @@ mod tests {
             check_relation_token("nodedb.spatial_ref_sys").expect("nodedb relation"),
             "nodedb.spatial_ref_sys"
         );
+        assert_eq!(
+            check_relation_token("information_schema.tables").expect("information_schema tables"),
+            "information_schema.tables"
+        );
+        assert_eq!(
+            check_relation_token("information_schema.columns").expect("information_schema columns"),
+            "information_schema.columns"
+        );
         assert_eq!(check_relation_token("MiXeD").expect("bare"), "mixed");
         assert_eq!(check_relation_token("\"MiXeD\"").expect("quoted"), "MiXeD");
     }
@@ -404,5 +416,23 @@ mod tests {
             normalize_table_name(&invalid),
             Err(SqlError::InvalidIdentifier { .. })
         ));
+    }
+
+    #[test]
+    fn information_schema_relations_normalize() {
+        let tables_factor = parse_table_factor("SELECT * FROM information_schema.tables");
+        assert_eq!(
+            table_name_from_factor(&tables_factor).expect("information_schema.tables"),
+            Some(("information_schema.tables".to_string(), None))
+        );
+
+        let columns_factor = parse_table_factor("SELECT * FROM information_schema.columns AS c");
+        assert_eq!(
+            table_name_from_factor(&columns_factor).expect("information_schema.columns"),
+            Some((
+                "information_schema.columns".to_string(),
+                Some("c".to_string())
+            ))
+        );
     }
 }

@@ -43,6 +43,31 @@ pub(in crate::data::executor) struct TsPartitionColumns {
     pub sym_dicts: HashMap<usize, SymbolDictionary>,
 }
 
+impl TsPartitionColumns {
+    /// Append every column of `added` this partition predates. Each holds
+    /// the column's backfill in every row of the partition.
+    pub(in crate::data::executor) fn widen(
+        &mut self,
+        added: &[crate::engine::timeseries::schema_evolution::AddedTsColumn],
+    ) -> crate::Result<()> {
+        if added.is_empty() {
+            return Ok(());
+        }
+        let rows = self
+            .columns
+            .get(self.schema.timestamp_idx)
+            .and_then(Option::as_ref)
+            .map_or(0, ColumnData::len);
+        crate::engine::timeseries::schema_evolution::widen_partition(
+            &mut self.schema,
+            &mut self.columns,
+            &mut self.sym_dicts,
+            rows,
+            added,
+        )
+    }
+}
+
 /// The corruption error for the partition at `part_dir`, with one report
 /// filed. Every timeseries path that finds a listed partition unreadable
 /// calls this at the site that finds it. `stage` names what failed and

@@ -81,6 +81,15 @@ impl OriginSchemaRegistry {
         })
     }
 
+    /// This replica's current HLC. Every later HLC this replica issues is
+    /// greater.
+    pub fn current_hlc(&self) -> crate::Result<Hlc> {
+        self.hlc_gen.next().map_err(|e| crate::Error::Storage {
+            engine: "array_sync".into(),
+            detail: format!("read the replica HLC: {e}"),
+        })
+    }
+
     /// Return the current default-database schema HLC for `array`.
     pub fn schema_hlc(&self, array: &str) -> Option<Hlc> {
         self.schema_hlc_in_database(DatabaseId::DEFAULT, 0, array)

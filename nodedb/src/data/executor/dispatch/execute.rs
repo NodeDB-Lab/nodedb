@@ -24,7 +24,8 @@ impl CoreLoop {
     /// A fresh write that loads a vector or R-tree index under emergency
     /// pressure is refused before it changes anything. Every write recharges
     /// its tenant's index charges before it answers, so the governor holds
-    /// each index's exact bytes after every write.
+    /// each index's exact bytes after every write. A task whose install
+    /// parked recharges again when the install ends.
     #[cfg(test)]
     pub(in crate::data::executor) fn execute(&mut self, task: &ExecutionTask) -> Response {
         self.execute_with_journal(task, None)
@@ -38,6 +39,13 @@ impl CoreLoop {
         if let Some(refusal) = self.index_pressure_refusal(task) {
             return refusal;
         }
+        // A replicated write its proposer pinned derives and judges under
+        // its pins for the whole run. A malformed pin refuses it here, before
+        // it writes anything.
+        let pinned = match self.begin_pinned_write(task) {
+            Ok(pinned) => pinned,
+            Err(refusal) => return self.response_error(task, refusal),
+        };
         let carried = task.request.system_ordinal;
         if let Some(ordinal) = carried {
             self.observe_bitemporal_ordinal(ordinal);
@@ -47,14 +55,46 @@ impl CoreLoop {
         let journaled = self.apply_scope.journaled || task.wal_lsn.is_some();
         let previous_journaled = std::mem::replace(&mut self.apply_scope.journaled, journaled);
         let previous_schemas = std::mem::take(self.apply_scope.storage_schemas.get_mut());
+        let previous_tenant = self.active_tenant.replace(task.request.tenant_id);
         let response = self.execute_plan_with_journal(task, task.plan(), permit);
+        self.active_tenant = previous_tenant;
+        // The run returned, refused or not, so the pinned view drops here.
+        if let Some(held) = pinned {
+            self.restore_judging(held);
+        }
         *self.apply_scope.storage_schemas.get_mut() = previous_schemas;
         self.apply_scope.journaled = previous_journaled;
         self.apply_scope.replicated_ordinal = previous;
+        self.recharge_written_tenant(task);
+        response
+    }
+
+    /// End the execution of `task`, whose install parked inside it and
+    /// answered in a later tick. The apply scope stands as it stands
+    /// between tasks, and the tenant's index charges follow every write
+    /// the install applied.
+    pub(in crate::data::executor) fn end_parked_execution(&mut self, task: &ExecutionTask) {
+        self.apply_scope = Default::default();
+        self.unbudgeted_scan = false;
+        self.recharge_written_tenant(task);
+    }
+
+    /// Active per-query scan byte budget (`0` when running inside `QueryOp::UnbudgetedScan`).
+    #[inline]
+    pub(in crate::data::executor) fn effective_scan_budget_bytes(&self) -> usize {
+        if self.unbudgeted_scan {
+            0
+        } else {
+            self.query_tuning.max_scan_result_bytes
+        }
+    }
+
+    /// Recharge the index charges of `task`'s tenant, unless the task is
+    /// exempt as a read.
+    fn recharge_written_tenant(&mut self, task: &ExecutionTask) {
         if !task.request.admission.is_exempt_as_read() {
             self.recharge_tenant_indexes(task.request.database_id, task.request.tenant_id);
         }
-        response
     }
 
     /// Execute an arbitrary physical plan (used for inline sub-plans in multi-way joins).

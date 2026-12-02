@@ -110,6 +110,7 @@ fn put_native(ctx: &mut super::helpers::TestCtx, id: &str, fields: Vec<(&str, Va
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 }
@@ -128,6 +129,7 @@ fn provider_scan(rows: Vec<u8>) -> Box<PhysicalPlan> {
         offset: 0,
         distinct: false,
         system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: None,
     }))
 }
 

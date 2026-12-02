@@ -31,14 +31,16 @@ pub(crate) struct DataPlaneBootstrap {
     pub(crate) array_catalog: nodedb::control::array_catalog::ArrayCatalogHandle,
     pub(crate) quarantine_registry: Arc<nodedb::storage::quarantine::QuarantineRegistry>,
     pub(crate) maintenance_budget: Arc<nodedb::control::maintenance::MaintenanceBudgetTracker>,
+    pub(crate) spill_quota: Arc<nodedb::data::executor::handlers::spill::SpillQuotaTracker>,
     pub(crate) governor: Arc<nodedb_mem::governor::MemoryGovernor>,
     pub(crate) watermark_store: Arc<nodedb::event::watermark::WatermarkStore>,
     pub(crate) trigger_dlq: Arc<std::sync::Mutex<nodedb::event::trigger::TriggerDlq>>,
     /// The cluster handle. A server with no `[cluster]` section runs a
     /// synthesized one-node cluster, so every server has one.
     pub(crate) cluster_handle: Arc<nodedb::control::cluster::ClusterHandle>,
-    // Held only to keep the Data Plane core threads alive; never read.
-    pub(crate) _core_handles: Vec<std::thread::JoinHandle<()>>,
+    /// OS thread handles for every Data Plane core, handed to the core-liveness
+    /// monitor so unexpected exits or panics are reaped and latched.
+    pub(crate) core_handles: Vec<std::thread::JoinHandle<()>>,
     /// Per-core WAL-replay-completion signals. Boot awaits every one before
     /// firing the gateway readiness gate so `/healthz` reports ready only once
     /// every core has rebuilt its in-memory indexes from the WAL. Each
@@ -53,6 +55,11 @@ pub(crate) async fn bootstrap_data_plane(
     config: &ServerConfig,
     wal_gate: &nodedb::control::startup::ReadyGate,
 ) -> anyhow::Result<DataPlaneBootstrap> {
+    bootstrap::data_plane_cores::check_or_record_data_plane_cores(
+        &config.server.data_dir,
+        config.server.data_plane_cores,
+    )?;
+
     // Initialize memory governor (per-engine budgets + global ceiling).
     let byte_budgets = config.engines.to_byte_budgets(config.server.memory_limit);
     let governor = nodedb::memory::init_governor(config.server.memory_limit, &byte_budgets)?;
@@ -140,9 +147,15 @@ pub(crate) async fn bootstrap_data_plane(
     // ALTER DATABASE SET QUOTA updates live caps immediately for all cores.
     let maintenance_budget =
         Arc::new(nodedb::control::maintenance::MaintenanceBudgetTracker::new());
+    let spill_quota = Arc::new(
+        nodedb::data::executor::handlers::spill::SpillQuotaTracker::new(
+            config.tuning.query.max_tenant_spill_bytes,
+            Some(Arc::clone(&system_metrics)),
+        ),
+    );
 
     let bootstrap::data_plane::SpawnedDataPlaneCores {
-        handles: _core_handles,
+        handles: core_handles,
         replay_done,
     } = bootstrap::data_plane::spawn_data_plane_cores(
         config,
@@ -160,6 +173,7 @@ pub(crate) async fn bootstrap_data_plane(
             quarantine_registry: Arc::clone(&quarantine_registry),
             system_metrics: Arc::clone(&system_metrics),
             maintenance_budget: Arc::clone(&maintenance_budget),
+            spill_quota: Arc::clone(&spill_quota),
             doc_config_seed: Arc::clone(&doc_config_seed),
             vector_index_param_seed: Arc::clone(&vector_index_param_seed),
             columnar_schema_seed: Arc::clone(&columnar_schema_seed),
@@ -215,11 +229,12 @@ pub(crate) async fn bootstrap_data_plane(
         array_catalog,
         quarantine_registry,
         maintenance_budget,
+        spill_quota,
         governor,
         watermark_store,
         trigger_dlq,
         cluster_handle,
-        _core_handles,
+        core_handles,
         replay_done,
     })
 }

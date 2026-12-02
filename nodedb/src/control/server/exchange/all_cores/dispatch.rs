@@ -144,6 +144,8 @@ pub(crate) async fn execute_plan_all_local_cores(
             // transaction's staging overlay (`execute_received_plan`). Fanned to
             // every core, it stages, resolves, or applies on each of them.
             MetaOp::StageWrite { .. } => Err(fanned_scoped_plan("StageWrite")),
+            MetaOp::StageSourcePage { .. } => Err(fanned_scoped_plan("StageSourcePage")),
+            MetaOp::ClassifyStagedWrite { .. } => Err(fanned_scoped_plan("ClassifyStagedWrite")),
             MetaOp::DropTxnOverlay { .. } => Err(fanned_scoped_plan("DropTxnOverlay")),
             MetaOp::ResolveTxnPart { .. } => Err(fanned_scoped_plan("ResolveTxnPart")),
             MetaOp::ReadRedoStreamPage { .. } => Err(fanned_scoped_plan("ReadRedoStreamPage")),
@@ -180,6 +182,12 @@ pub(crate) async fn execute_plan_all_local_cores(
             MetaOp::QueryStorageBytes { .. } => Err(crate::Error::Internal {
                 detail: "QueryStorageBytes reached the all-core fan; the storage sampler \
                          sends it to every core itself"
+                    .into(),
+            }),
+            // One stream mark lives on the core of the collection's vShard.
+            MetaOp::SyncRefuse { .. } => Err(crate::Error::Internal {
+                detail: "SyncRefuse reached the all-core fan; a sync session proposes it \
+                         on the collection's vShard"
                     .into(),
             }),
             // One image per core, kept apart by core id. A merged payload
@@ -233,6 +241,8 @@ pub(crate) async fn execute_plan_all_local_cores(
             | MetaOp::QueryLastValue { .. }
             | MetaOp::VerifyHashChain { .. }
             | MetaOp::CalvinExecuteStatic { .. }
+            | MetaOp::CalvinStagePart { .. }
+            | MetaOp::CalvinStageFinish { .. }
             | MetaOp::CalvinExecutePassive { .. }
             | MetaOp::CalvinExecuteActive { .. }
             | MetaOp::RebuildIndex { .. }

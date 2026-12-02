@@ -49,6 +49,9 @@ fn register_with_generated(
             declared_key: None,
             text_fields: nodedb_physical::physical_plan::TextFieldSet::default(),
             incarnation: nodedb_types::Hlc::ZERO,
+            digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
         }),
     );
 }
@@ -126,6 +129,7 @@ fn insert_materializes_generated_column() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -173,6 +177,7 @@ fn insert_materializes_concat() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -222,6 +227,7 @@ fn update_recomputes_generated_column() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -249,6 +255,7 @@ fn update_recomputes_generated_column() {
             pk_bytes: Vec::new(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         }),
     );
 
@@ -292,6 +299,7 @@ fn update_generated_column_directly_rejected() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -319,6 +327,7 @@ fn update_generated_column_directly_rejected() {
             pk_bytes: Vec::new(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         }),
     );
 
@@ -373,6 +382,7 @@ fn chained_generated_columns() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 

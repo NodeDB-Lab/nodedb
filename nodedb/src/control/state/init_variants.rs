@@ -27,6 +27,12 @@ impl SharedState {
         credentials: Arc<CredentialStore>,
         is_cluster: bool,
     ) -> crate::Result<Arc<Self>> {
+        // The catalog derives per-user CRDT signing keys from the WAL's
+        // signing root, as the production bootstrap installs it. A WAL with
+        // no encryption has no root, and signing stays unavailable.
+        credentials
+            .catalog()
+            .configure_crdt_signing_root(wal.crdt_signing_root()?)?;
         let wal_for_assigner = Arc::clone(&wal);
         let mut state = Self::new_inner(dispatcher, wal)?;
         if let Some(s) = Arc::get_mut(&mut state) {
@@ -102,6 +108,14 @@ impl SharedState {
             // restart never raises its marks again.
             s.tenant_marks =
                 crate::control::state::tenant_marks::TenantMarks::load(credentials.catalog())?;
+            // The sync producer registry lives on the durable catalog, as in
+            // production boot. A Lite handshake then registers a producer, and
+            // the gate sequences that producer's pushes.
+            s.producer_registry = Some(Arc::new(
+                crate::control::sync_producer::SyncProducerRegistry::open(Arc::new(
+                    credentials.catalog().clone(),
+                ))?,
+            ));
             // The new store replaces the one `new_inner` connected.
             super::buses_init::connect_credential_store(
                 &credentials,

@@ -318,6 +318,7 @@ fn scan_plan_for_stored(
             match_pattern: None,
             surrogate_ceiling: None,
             system_time,
+            sync_envelopes: false,
         }),
         CollectionType::Columnar(ColumnarProfile::Plain)
         | CollectionType::Columnar(ColumnarProfile::Spatial { .. }) => {

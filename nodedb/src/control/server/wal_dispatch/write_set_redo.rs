@@ -66,6 +66,28 @@ pub fn plan_post_apply_redo(plan: &PhysicalPlan) -> Option<String> {
     }
 }
 
+/// Return `Some(collection)` when the funnel opens a record group for
+/// `plan`: every plan [`plan_post_apply_redo`] names, and a committed
+/// transaction record that names no collection, such as one that only
+/// publishes. Its finished install then leaves a part or a write set, so
+/// boot never judges an installed record again. Such a record writes no
+/// row, so it takes no write-order fence and no other row-write rule: only
+/// its group opens. A Calvin slice that names no collection opens none.
+pub fn plan_record_group(plan: &PhysicalPlan) -> Option<String> {
+    if let Some(collection) = plan_post_apply_redo(plan) {
+        return Some(collection);
+    }
+    let PhysicalPlan::Meta(MetaOp::ApplyTransactionRedo {
+        collections,
+        calvin: None,
+        ..
+    }) = plan
+    else {
+        return None;
+    };
+    collections.is_empty().then(String::new)
+}
+
 /// [`plan_post_apply_redo`] for a document op.
 fn document_post_apply_collection(op: &DocumentOp) -> Option<String> {
     match op {
@@ -121,6 +143,8 @@ pub struct GroupOriginAppend {
     pub origin: GroupOrigin,
     /// See `WalAppendOutcome::resolved_now_ms`.
     pub resolved_now_ms: Option<u64>,
+    /// See `WalAppendOutcome::stream_marker`.
+    pub stream_marker: bool,
 }
 
 /// Append the origin of the group of `req.plan`, a write that journals rows
@@ -156,6 +180,7 @@ pub fn append_group_origin(req: WalAppendRequest<'_>) -> crate::Result<GroupOrig
         return Ok(GroupOriginAppend {
             origin: GroupOrigin { lsn },
             resolved_now_ms: None,
+            stream_marker: false,
         });
     }
     let outcome = wal_append(req)?;
@@ -169,6 +194,7 @@ pub fn append_group_origin(req: WalAppendRequest<'_>) -> crate::Result<GroupOrig
     Ok(GroupOriginAppend {
         origin: GroupOrigin { lsn },
         resolved_now_ms: outcome.resolved_now_ms,
+        stream_marker: outcome.stream_marker,
     })
 }
 
@@ -440,6 +466,7 @@ mod tests {
         version: RowVersion,
     ) -> WriteSetEntry {
         let value = test_body(payload);
+        let valid_interval = (version.valid_from_ms, version.valid_until_ms);
         WriteSetEntry::installed_put(
             surrogate,
             identity,
@@ -453,6 +480,7 @@ mod tests {
             crate::types::document_event::DocumentPutEvent {
                 new_value: value,
                 old_value: None,
+                valid_interval,
             },
         )
     }
@@ -523,6 +551,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         });
         assert_eq!(plan_post_apply_redo(&plan).as_deref(), Some("docs"));
     }
@@ -541,6 +570,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         });
         assert_eq!(plan_post_apply_redo(&plan).as_deref(), Some("docs"));
     }
@@ -641,6 +671,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         let appended = append_group_origin(WalAppendRequest {
             wal: appender(&wal),
@@ -724,6 +755,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         });
         let appended = append_group_origin(WalAppendRequest {
             wal: appender(&wal),
@@ -961,6 +993,7 @@ mod tests {
                     crate::types::document_event::DocumentPutEvent {
                         new_value: vec![0x80],
                         old_value: None,
+                        valid_interval: (i64::MIN, i64::MAX),
                     },
                 )
             })
@@ -979,5 +1012,35 @@ mod tests {
             }
         }
         assert_eq!(rows, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    /// A committed record that names no collection, such as one that only
+    /// publishes, opens a group, so its finished install leaves a part. It
+    /// is no row write. A Calvin slice that names none opens none.
+    #[test]
+    fn a_redo_with_no_collection_opens_a_group_and_writes_no_row() {
+        let plan = |calvin: Option<nodedb_physical::physical_plan::CalvinInstall>| {
+            PhysicalPlan::Meta(MetaOp::ApplyTransactionRedo {
+                redo: Vec::new(),
+                collections: Vec::new(),
+                sum_targets: Vec::new(),
+                origin: nodedb_physical::physical_plan::RedoOrigin::Commit,
+                calvin,
+                reads: Vec::new(),
+                snapshot_ordinal: None,
+                pins: Default::default(),
+            })
+        };
+        assert_eq!(plan_record_group(&plan(None)), Some(String::new()));
+        assert_eq!(plan_post_apply_redo(&plan(None)), None, "no row write");
+        let calvin = nodedb_physical::physical_plan::CalvinInstall {
+            epoch: 1,
+            position: 0,
+            epoch_system_ms: 1,
+            reply: nodedb_physical::physical_plan::CalvinReplySpec::Frozen,
+            user_write: false,
+            mirror: false,
+        };
+        assert_eq!(plan_record_group(&plan(Some(calvin))), None);
     }
 }

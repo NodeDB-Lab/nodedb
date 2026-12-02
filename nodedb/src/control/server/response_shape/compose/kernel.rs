@@ -23,8 +23,9 @@ use super::super::types::{DdlColType, ShapedRow, ShapedRows};
 
 /// Pure shaping core: given an already-decoded Data-Plane value, unwrap the
 /// `{id, data}` scan envelope via `push_flat_rows`, then either select the
-/// named SELECT-list columns when a projection is given, or derive the
-/// id-first column union across all rows when no named projection applies.
+/// named SELECT-list columns when a projection is given. A star over closed
+/// relations returns their storage order. Any other star derives the
+/// identity-first column union across all rows.
 ///
 /// Callers needing the composed materialized-shaping order (KV wrap, vector
 /// translation, payload decode) use `shape_response_materialized`; this
@@ -105,11 +106,33 @@ pub fn shape_decoded_rows(
                 projected_rows,
             ))
         }
+        // A star over closed relations returns their storage order. A star
+        // over an open relation reads its columns from the rows. Both keep
+        // each named entry in its SELECT-list place.
+        Some(s) if s.is_star && !s.star.spans.is_empty() => {
+            let (lookup_keys, display_names) = if s.star.expanded {
+                super::star::expanded_star_columns(s, &rows)
+            } else {
+                super::star::row_star_columns(s, &rows, OutputSchema::identity_column(projection))
+            };
+            let keys = super::super::project::cell_keys(&display_names);
+            let projected_rows: Vec<ShapedRow> = rows
+                .iter()
+                .map(|row| project_row(row, &lookup_keys, &display_names, &keys))
+                .collect();
+            // Every star cell renders as TEXT, as a row-derived star does.
+            let column_types = ShapedRows::text_types(display_names.len());
+            Ok(ShapedRows::from_rows(
+                display_names,
+                column_types,
+                projected_rows,
+            ))
+        }
         _ => {
             // Star / derived columns come from rows with no catalog type, so
             // they stay TEXT — typing them would regress `SELECT *` on
             // schemaless collections.
-            let columns = derive_columns(&rows);
+            let columns = derive_columns(&rows, OutputSchema::identity_column(projection));
             let column_types = ShapedRows::text_types(columns.len());
             Ok(ShapedRows::from_rows(columns, column_types, rows))
         }
@@ -203,24 +226,28 @@ pub(in crate::control::server::response_shape) fn project_row(
     out
 }
 
-/// Derive the id-first column union across all rows: `id` first (if
-/// present), then each row's remaining keys in first-seen order.
+/// Derive the identity-first column union across all rows: `identity` first
+/// when the first row has it, then each row's remaining keys in first-seen
+/// order.
 ///
-/// The order is user-visible wire column order and is pinned by callers and
-/// tests, so it stays exactly first-seen. Membership lives in a set beside the
-/// vec rather than being answered by rescanning the vec: the vec alone makes
-/// the union quadratic in the number of distinct columns, on a path that runs
-/// once per result set.
-fn derive_columns(rows: &[ShapedRow]) -> Vec<String> {
+/// This is the order of a star over a schemaless relation. A schemaless
+/// document body is a map, so it keeps no field order. The write order of
+/// the fields is not stored. Within one row the keys come in byte order,
+/// the order a `ShapedRow` iterates in.
+/// That order is the same on every run, every node and every protocol.
+///
+/// Membership lives in a set beside the vec. Rescanning the vec instead
+/// makes the union quadratic in the number of distinct columns.
+pub(super) fn derive_columns(rows: &[ShapedRow], identity: &str) -> Vec<String> {
     let mut cols: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     if let Some(first) = rows.first() {
-        if first.contains_key("id") {
-            cols.push("id".to_string());
-            seen.insert("id");
+        if first.contains_key(identity) {
+            cols.push(identity.to_string());
+            seen.insert(identity);
         }
         for key in first.keys() {
-            if key != "id" && !is_reserved_bitemporal_column(key) {
+            if key != identity && !is_hidden_row_key(key) {
                 cols.push(key.clone());
                 seen.insert(key.as_str());
             }
@@ -228,12 +255,22 @@ fn derive_columns(rows: &[ShapedRow]) -> Vec<String> {
     }
     for row in rows.iter().skip(1) {
         for key in row.keys() {
-            if !is_reserved_bitemporal_column(key) && seen.insert(key.as_str()) {
+            if !is_hidden_row_key(key) && seen.insert(key.as_str()) {
                 cols.push(key.clone());
             }
         }
     }
     cols
+}
+
+/// Whether a star leaves out the row key `key`.
+///
+/// The strict `__*_ms` slots stay hidden. So does every working key a plan
+/// adds for its own use, such as the row number `DISTINCT ON` filters on.
+/// Every tail keeps a working key, so rows leave the query with it and the
+/// star drops it here.
+pub(super) fn is_hidden_row_key(key: &str) -> bool {
+    is_reserved_bitemporal_column(key) || nodedb_query::working_field::is_working_field(key)
 }
 
 /// A result set with no columns and no rows.
@@ -259,6 +296,7 @@ mod tests {
         RedactionMode, RedactionPolicy, RedactionRule, RedactionStore,
     };
     use crate::control::server::response_shape::schema::OutputColumn;
+    use crate::control::server::response_shape::star_layout::{StarLayout, StarReach, StarSpan};
     use nodedb_types::NdbDateTime;
 
     fn text(s: &str) -> Value {
@@ -337,8 +375,30 @@ mod tests {
                 })
                 .collect(),
             is_star: false,
+            star: Default::default(),
             cp_computed: Vec::new(),
             declared_key: None,
+        }
+    }
+
+    /// `schema` with one star over `span` that expands into closed relations
+    /// and reaches `reach`.
+    fn with_expanded_star(
+        schema: OutputSchema,
+        span: std::ops::Range<usize>,
+        reach: StarReach,
+    ) -> OutputSchema {
+        OutputSchema {
+            is_star: true,
+            star: StarLayout {
+                expanded: true,
+                spans: vec![StarSpan {
+                    columns: span,
+                    reach,
+                }],
+                computed_keys: Vec::new(),
+            },
+            ..schema
         }
     }
 
@@ -563,7 +623,7 @@ mod tests {
         ];
 
         assert_eq!(
-            derive_columns(&rows),
+            derive_columns(&rows, "id"),
             vec!["id", "a", "b", "z", "y", "q"],
             "id leads; later rows append only their newly-seen columns"
         );
@@ -574,7 +634,7 @@ mod tests {
         let rows = vec![row_of(&["a", "b"]), row_of(&["c", "id"])];
 
         assert_eq!(
-            derive_columns(&rows),
+            derive_columns(&rows, "id"),
             vec!["a", "b", "c", "id"],
             "a late `id` appends where it is first seen; it is not hoisted"
         );
@@ -587,7 +647,117 @@ mod tests {
             row_of(&["__valid_from_ms", "name"]),
         ];
 
-        assert_eq!(derive_columns(&rows), vec!["id", "name"]);
+        assert_eq!(derive_columns(&rows, "id"), vec!["id", "name"]);
+    }
+
+    /// A declared key leads a schemaless star the way `id` does.
+    #[test]
+    fn derive_columns_puts_a_declared_key_first() {
+        let rows = vec![row_of(&["name", "qty", "sku"])];
+
+        assert_eq!(derive_columns(&rows, "sku"), vec!["sku", "name", "qty"]);
+    }
+
+    fn star_projection(columns: &[&str]) -> OutputSchema {
+        let named = named_projection(
+            &columns
+                .iter()
+                .map(|c| (*c, *c))
+                .collect::<Vec<(&str, &str)>>(),
+        );
+        with_expanded_star(named, 0..columns.len(), StarReach::WholeRow)
+    }
+
+    /// An expanded star returns the announced storage order, not byte order.
+    /// A column no row carries is present and null.
+    #[test]
+    fn an_expanded_star_returns_storage_order() {
+        let decoded = Value::Array(vec![
+            Value::Object(
+                [("a", 1), ("b", 2), ("id", 3)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), Value::Integer(v)))
+                    .collect(),
+            ),
+            Value::Object(
+                [("a", 4), ("id", 6)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), Value::Integer(v)))
+                    .collect(),
+            ),
+        ]);
+        let projection = star_projection(&["b", "a", "id"]);
+
+        let shaped = shape_decoded_rows(
+            decoded,
+            RowContext::Flat,
+            Some(&projection),
+            None,
+            None,
+            nodedb_crs::CustomCrsSet::empty(),
+        )
+        .expect("shape rows");
+        assert_eq!(shaped.columns, vec!["b", "a", "id"]);
+        assert_eq!(shaped.column_types, ShapedRows::text_types(3));
+        assert_eq!(shaped.rows[0]["b"], Value::Integer(2));
+        assert_eq!(shaped.rows[1]["b"], Value::Null);
+    }
+
+    /// `SELECT *, a FROM t` repeats `a`. Both cells keep the value under
+    /// unique cell keys.
+    #[test]
+    fn an_expanded_star_repeats_a_named_column() {
+        let decoded = one_row(&[("a", text("1")), ("b", text("2"))]);
+        let projection = with_expanded_star(
+            named_projection(&[("a", "a"), ("b", "b"), ("a", "a")]),
+            0..2,
+            StarReach::WholeRow,
+        );
+
+        let shaped = shape_decoded_rows(
+            decoded,
+            RowContext::Flat,
+            Some(&projection),
+            None,
+            None,
+            nodedb_crs::CustomCrsSet::empty(),
+        )
+        .expect("shape rows");
+        assert_eq!(shaped.columns, vec!["a", "b", "a"]);
+        let keys = shaped.cell_keys();
+        assert_eq!(keys, vec!["a", "b", "a_1"]);
+        assert_eq!(shaped.rows[0]["a"], text("1"));
+        assert_eq!(shaped.rows[0]["a_1"], text("1"));
+    }
+
+    /// A join star reads each side under its qualified key and displays the
+    /// bare name. Two sides that share a name keep both cells.
+    #[test]
+    fn an_expanded_join_star_keeps_both_sides_of_a_shared_name() {
+        let decoded = one_row(&[
+            ("l.id", text("l1")),
+            ("l.v", text("lv")),
+            ("r.id", text("r1")),
+        ]);
+        let projection = with_expanded_star(
+            named_projection(&[("l.id", "id"), ("l.v", "v"), ("r.id", "id")]),
+            0..3,
+            StarReach::Sides(vec!["l".into(), "r".into()]),
+        );
+
+        let shaped = shape_decoded_rows(
+            decoded,
+            RowContext::Flat,
+            Some(&projection),
+            None,
+            None,
+            nodedb_crs::CustomCrsSet::empty(),
+        )
+        .expect("shape rows");
+        assert_eq!(shaped.columns, vec!["id", "v", "id"]);
+        let keys = shaped.cell_keys();
+        assert_eq!(shaped.rows[0][keys[0].as_str()], text("l1"));
+        assert_eq!(shaped.rows[0][keys[2].as_str()], text("r1"));
     }
 
     // ── Control-Plane computed columns ──────────────────────────────────

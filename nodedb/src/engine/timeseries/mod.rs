@@ -12,11 +12,13 @@ pub mod compound_filter;
 pub mod compress;
 pub mod continuous_agg;
 pub mod declared_cell;
+pub mod declared_type;
 pub mod gap_fill;
 pub mod gorilla;
 pub mod grouped_filter;
 pub mod grouped_scan;
 pub mod ilp;
+pub mod ilp_fields;
 pub mod ilp_ingest;
 pub mod ilp_schema;
 pub mod install_counts;
@@ -47,6 +49,7 @@ pub mod sparse_index;
 pub mod tag_autocomplete;
 pub mod time_bucket;
 pub mod ts_detect;
+pub mod value_cell;
 #[cfg(test)]
 mod verification;
 

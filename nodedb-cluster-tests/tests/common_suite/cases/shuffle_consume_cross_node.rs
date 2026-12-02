@@ -113,6 +113,7 @@ fn provider_scan_plan(rows: &[&Row]) -> Vec<u8> {
         offset: 0,
         distinct: false,
         system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: None,
     });
     plan_wire::encode(&plan).expect("encode provider scan plan")
 }
@@ -154,6 +155,7 @@ async fn produce_side(
         trace_id: [0u8; 16],
         descriptor_versions: vec![],
         read_groups: vec![],
+        stream: None,
     };
     let resp = transport
         .send_rpc_to_addr(producer_addr, RaftRpc::ShuffleProduceRequest(req))
@@ -191,6 +193,7 @@ async fn consume_part(
         database_id: 0,
         deadline_remaining_ms: 15_000,
         trace_id: [0u8; 16],
+        stream: None,
     };
     let resp = transport
         .send_rpc_to_addr(owner_addr, RaftRpc::ShuffleConsumeRequest(req))

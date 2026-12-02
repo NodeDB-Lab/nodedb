@@ -38,6 +38,7 @@ fn params(value: &[u8]) -> PointPutParams<'_> {
         wal_lsn: None,
         resolved_targets: &[],
         guards: GuardScope::Document,
+        valid_time: Default::default(),
     }
 }
 fn freeze(core: &CoreLoop, value: &[u8]) -> FrozenDocumentBody {
@@ -474,6 +475,7 @@ fn point_updates_preserve_native_fields_for_literal_and_expression_assignments()
                 is_strict: false,
                 bitemporal: false,
                 sys_from: 0,
+                valid: nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME,
                 declared_primary_key: None,
             })
             .unwrap();

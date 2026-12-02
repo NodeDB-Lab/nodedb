@@ -42,6 +42,7 @@ pub(crate) async fn enqueue_write(
         tenant_id,
         database_id,
         vshard_id,
+        stream,
         plan,
         trace_id,
         event_source,
@@ -115,7 +116,10 @@ pub(crate) async fn enqueue_write(
     // its apply decides journals them AFTER apply, from the surrogate +
     // post-image the Data Plane returns in `Response::write_set`.
     // `Some(collection)` for such a write, else `None`.
-    let post_apply = wal_dispatch::plan_post_apply_redo(&plan);
+    // A committed record that writes no row still opens its group. Only a
+    // write that stores rows holds its guards across the response.
+    let post_apply = wal_dispatch::plan_record_group(&plan);
+    let stores_rows = wal_dispatch::plan_post_apply_redo(&plan).is_some();
     let appends_here = matches!(&durability, WalDurability::AppendHere { .. });
     // A write that appends its own records journals the rows its apply
     // decides as its record group. A write whose records live elsewhere,
@@ -322,6 +326,7 @@ pub(crate) async fn enqueue_write(
         commit_hlc,
     });
     let system_ordinal = wal_append_outcome.system_ordinal;
+    let config_pins = wal_append_outcome.config_pins;
     let plan = wal_append_outcome.plan;
     let wal_lsn = wal_append_outcome.wal_lsn;
     // The write's change events date by its commit HLC. Recorded before the
@@ -347,6 +352,19 @@ pub(crate) async fn enqueue_write(
         _ => None,
     };
 
+    // A stream marker's batched install makes each batch durable before the
+    // write's ack barrier runs. Its record is durable first, so every
+    // durable batch has its record at boot.
+    if wal_append_outcome.stream_marker
+        && let Some(lsn) = wal_lsn
+        && let Err(error) = shared.wal.wait_durable(lsn).await
+    {
+        if let Some(minted) = minted {
+            minted.cancel(&shared.wal, owner, 0).await?;
+        }
+        return Err(error);
+    }
+
     // A crash test parks one collection's logged write here: its LSN is
     // minted and no core holds it. A replicated write parks inside its apply
     // entry's enqueue, so no later entry of its Raft group starts until the
@@ -362,6 +380,7 @@ pub(crate) async fn enqueue_write(
             tenant_id,
             database_id,
             vshard_id,
+            stream,
             plan,
             deadline,
             trace_id,
@@ -373,6 +392,7 @@ pub(crate) async fn enqueue_write(
             resolved_now_ms,
             commit_hlc,
             system_ordinal,
+            config_pins,
             admission,
             journal,
         },
@@ -382,7 +402,7 @@ pub(crate) async fn enqueue_write(
             _unscheduled: unscheduled,
             _write_order: write_order,
         },
-        post_apply.is_some(),
+        stores_rows,
         waits_for_capacity,
     )
     .await;

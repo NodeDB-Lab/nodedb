@@ -9,6 +9,7 @@ use nodedb_types::sync::wire::ShapeSnapshotRefusal;
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::ClientRequestScope;
+use crate::control::server::sync::inbound_body::decode_inbound;
 use crate::control::server::sync::session::SyncSession;
 use crate::control::state::SharedState;
 use crate::event::crdt_sync::SubscribedShape;
@@ -16,6 +17,7 @@ use crate::event::crdt_sync::delivery::ShapeRegistration;
 
 use super::super::super::shape::ShapeScope;
 use super::super::super::wire::{SyncFrame, SyncMessageType};
+use super::admission::{admit_snapshot_read, authorization_refusal};
 use super::authorize::{ShapeAuthorizationFailure, authorize_shape_subscription};
 use super::limits::MAX_SHAPES_PER_SESSION;
 use super::snapshot::{SnapshotFailure, SnapshotRequest, take_shape_snapshot};
@@ -59,7 +61,12 @@ pub(in crate::control::server::sync) async fn handle_shape_subscribe_async(
     session: &SyncSession,
     frame: &SyncFrame,
 ) -> Option<SyncFrame> {
-    let mut msg: super::super::super::shape::handler::ShapeSubscribeMsg = frame.decode_body()?;
+    let Some(mut msg) = decode_inbound::<super::super::super::shape::handler::ShapeSubscribeMsg>(
+        &session.session_id,
+        frame,
+    ) else {
+        return malformed_request_reject();
+    };
     if let Err(error) = normalize_shape_collection(session.database_id(), &mut msg.shape) {
         warn!(
             session = %session.session_id,
@@ -67,17 +74,21 @@ pub(in crate::control::server::sync) async fn handle_shape_subscribe_async(
             error = %error,
             "sync: shape subscribe refused, the collection name is not valid in the session database"
         );
-        return None;
+        return SnapshotFailure::new(
+            ShapeSnapshotRefusal::InvalidCollection,
+            "the shape's collection name is not valid in the session database",
+        )
+        .reject_frame(&msg.shape.shape_id);
     }
 
     // Authorize before the registry records anything and before any tenant
-    // accounting: a subscription the session may not read must leave no trace,
-    // and must not be answered with a snapshot frame of any kind.
+    // accounting: a subscription the session cannot read must leave no trace.
+    // It is answered with a reject, never a snapshot.
     let identity = match authorize_shape_subscription(shared, session, &msg.shape) {
         Ok(identity) => identity,
         Err(failure) => {
-            log_refusal(&session.session_id, &msg.shape.shape_id, failure);
-            return None;
+            return authorization_refusal(&session.session_id, &msg.shape.shape_id, failure)
+                .reject_frame(&msg.shape.shape_id);
         }
     };
     let tenant_id = identity.tenant_id;
@@ -103,44 +114,10 @@ pub(in crate::control::server::sync) async fn handle_shape_subscribe_async(
         .reject_frame(&msg.shape.shape_id);
     }
 
-    // Blacklist + account status, no rate limit: shape subscription is not
-    // the per-query traffic the rate-limiter's cost table models, so
-    // charging it against a query rate limit would throttle legitimate
-    // offline-first sync traffic. A blacklisted or suspended/banned account
-    // must not be able to keep subscribing, though —
-    // `check_blacklist_and_status` runs that half of
-    // `check_request_admission`'s gate (plus the internal-service exemption
-    // every other transport gets) using the session's real remote address.
-    let request = match subscription_admission_scope(shared, identity, database_id, session) {
-        Ok(request) => request,
-        Err(e) => {
-            warn!(
-                tenant_id = tenant_id.as_u64(),
-                error = %e,
-                "sync: shape subscribe refused, request scope could not be resolved"
-            );
-            return None;
-        }
-    };
-    if let Err(e) =
-        crate::control::server::session_auth::check_blacklist_and_status(shared, &request)
-    {
-        warn!(
-            tenant_id = tenant_id.as_u64(),
-            error = %e,
-            "sync: shape subscribe rejected by blacklist or account status"
-        );
-        return None;
-    }
-
-    // Quota enforcement — reject before dispatch.
-    if let Err(e) = shared.check_tenant_quota(tenant_id) {
-        warn!(
-            tenant_id = tenant_id.as_u64(),
-            error = %e,
-            "sync: shape subscribe rejected by quota"
-        );
-        return None;
+    // A blacklisted, suspended or banned account, or one over its quota,
+    // gets no snapshot.
+    if let Err(failure) = admit_snapshot_read(shared, identity, database_id, session) {
+        return failure.reject_frame(&msg.shape.shape_id);
     }
 
     // The authorized shape enters the session's delivery registration before
@@ -239,7 +216,8 @@ fn register_row_pushes(
 ///
 /// Decodes the request, re-authorizes the shape, looks it up in the persistent
 /// registry, runs the same snapshot machinery as subscribe, and returns a
-/// ShapeSnapshot frame re-based at the current WAL LSN.
+/// ShapeSnapshot frame re-based at the current WAL LSN. Every refusal answers
+/// a ShapeSnapshotReject naming the requested shape.
 ///
 /// Authorization is repeated here rather than trusted from subscribe time: a
 /// grant revoked between subscribing and resyncing must take effect on the next
@@ -251,17 +229,34 @@ pub(in crate::control::server::sync) async fn handle_resync_request_async(
 ) -> Option<SyncFrame> {
     use nodedb_types::sync::wire::ResyncRequestMsg;
 
-    let msg: ResyncRequestMsg = frame.decode_body()?;
+    let Some(msg) = decode_inbound::<ResyncRequestMsg>(&session.session_id, frame) else {
+        return malformed_request_reject();
+    };
 
+    // An empty ID names no shape, so the reject carries the empty ID.
     if msg.shape_id.is_empty() {
         warn!(
             session = %session.session_id,
-            "resync request missing shape_id; ignoring"
+            "sync: resync request refused, it names no shape"
         );
-        return None;
+        return SnapshotFailure::new(
+            ShapeSnapshotRefusal::UnknownShape,
+            "the resync request names no shape",
+        )
+        .reject_frame("");
     }
 
     resync_shape(shared, session, &msg.shape_id).await
+}
+
+/// The reject for a subscribe or resync body that does not decode. It names
+/// no shape, so it carries an empty shape ID.
+fn malformed_request_reject() -> Option<SyncFrame> {
+    SnapshotFailure::new(
+        ShapeSnapshotRefusal::MalformedRequest,
+        "the request body does not decode",
+    )
+    .reject_frame("")
 }
 
 /// Re-snapshot the session's shape `shape_id` at the current WAL LSN.
@@ -278,12 +273,12 @@ async fn resync_shape(
     // scoped to the authenticated tenant and database. A session with no
     // established identity has no scope and therefore nothing to resync.
     let Some(identity) = session.identity.as_ref() else {
-        log_refusal(
+        return authorization_refusal(
             &session.session_id,
             shape_id,
             ShapeAuthorizationFailure::IdentityNotEstablished,
-        );
-        return None;
+        )
+        .reject_frame(shape_id);
     };
     let scope = ShapeScope {
         tenant_id: identity.tenant_id.as_u64(),
@@ -299,54 +294,28 @@ async fn resync_shape(
             warn!(
                 session = %session.session_id,
                 shape_id = %shape_id,
-                "resync for unknown or unsubscribed shape; ignoring"
+                "sync: resync request refused, the session holds no such shape"
             );
-            return None;
+            return SnapshotFailure::new(
+                ShapeSnapshotRefusal::UnknownShape,
+                "the session holds no subscribed shape under this ID",
+            )
+            .reject_frame(shape_id);
         }
     };
 
     let identity = match authorize_shape_subscription(shared, session, &shape) {
         Ok(identity) => identity,
         Err(failure) => {
-            log_refusal(&session.session_id, shape_id, failure);
-            return None;
+            return authorization_refusal(&session.session_id, shape_id, failure)
+                .reject_frame(shape_id);
         }
     };
     let tenant_id = identity.tenant_id;
     let database_id = session.database_id();
 
-    // See `handle_shape_subscribe_async` above: blacklist + account status,
-    // no rate limit, with the same internal-service exemption, resolved
-    // against the same real remote address.
-    let request = match subscription_admission_scope(shared, identity, database_id, session) {
-        Ok(request) => request,
-        Err(e) => {
-            warn!(
-                tenant_id = tenant_id.as_u64(),
-                error = %e,
-                "sync: resync request refused, request scope could not be resolved"
-            );
-            return None;
-        }
-    };
-    if let Err(e) =
-        crate::control::server::session_auth::check_blacklist_and_status(shared, &request)
-    {
-        warn!(
-            tenant_id = tenant_id.as_u64(),
-            error = %e,
-            "sync: resync request rejected by blacklist or account status"
-        );
-        return None;
-    }
-
-    if let Err(e) = shared.check_tenant_quota(tenant_id) {
-        warn!(
-            tenant_id = tenant_id.as_u64(),
-            error = %e,
-            "sync: resync request rejected by quota"
-        );
-        return None;
+    if let Err(failure) = admit_snapshot_read(shared, identity, database_id, session) {
+        return failure.reject_frame(shape_id);
     }
 
     let current_lsn = shared.wal.next_lsn().as_u64().saturating_sub(1);
@@ -404,19 +373,6 @@ pub(super) fn subscription_admission_scope<'a>(
         database_id,
         &session.device_metadata.remote_addr,
     )
-}
-
-fn log_refusal(session_id: &str, shape_id: &str, failure: ShapeAuthorizationFailure) {
-    match failure {
-        ShapeAuthorizationFailure::IdentityNotEstablished => warn!(
-            session = session_id,
-            shape_id, "shape read refused: session has no established identity"
-        ),
-        ShapeAuthorizationFailure::PermissionDenied => warn!(
-            session = session_id,
-            shape_id, "shape read refused: no read grant on the shape's collection"
-        ),
-    }
 }
 
 #[cfg(test)]

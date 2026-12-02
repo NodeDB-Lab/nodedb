@@ -24,15 +24,11 @@ pub(in crate::data::executor) enum DocScanMode {
     },
     /// Every system-time version of every document (`AS OF SYSTEM TIME NULL`
     /// audit log), each row carrying the synthetic `_ts_*` temporal columns.
+    /// Inside a transaction its staged puts follow as the newest versions.
     AllVersions { valid_at_ms: Option<i64> },
 }
 
 impl DocScanMode {
-    /// True for a current-time read.
-    pub(in crate::data::executor) fn is_current(&self) -> bool {
-        matches!(self, DocScanMode::Current)
-    }
-
     /// True when the read folds this transaction's staging overlay onto the
     /// base result: a current-time read and a transaction snapshot read. A
     /// historical read never sees staged writes.
@@ -56,9 +52,12 @@ pub(in crate::data::executor) struct DocFetchParams<'a> {
     /// The fetch may not stop at `limit`: a downstream ORDER BY or DISTINCT
     /// decides which rows survive, so the first `limit` rows the store happens
     /// to return are not the first `limit` rows of the answer. The fetch is
-    /// bounded by the memory budget instead, and the caller surfaces
+    /// bounded by the memory budget instead, and fails with
     /// `ResourcesExhausted` rather than truncating silently.
     pub full_fetch: bool,
+    /// The surrogates a cross-engine prefilter admits. `None` admits every
+    /// row. The fetch drops the others before they count toward `limit`.
+    pub prefilter: Option<&'a nodedb_types::SurrogateBitmap>,
 }
 
 /// Raw rows plus the schema the downstream should decode them with.

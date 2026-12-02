@@ -52,11 +52,13 @@ pub(super) fn apply_crdt(ctx: &PermCtx<'_>, op: &CrdtOp) -> crate::Result<()> {
         | CrdtOp::ListMove { collection, .. }
         | CrdtOp::DocUpsert { collection, .. } => ctx.authorize(collection, PermTreeLevel::Write),
 
-        // Filter (delete level, blanket): a document delete removes the row;
-        // a list delete removes stored content from within it.
-        CrdtOp::DocDelete { collection, .. } | CrdtOp::ListDelete { collection, .. } => {
-            ctx.authorize(collection, PermTreeLevel::Delete)
-        }
+        // Filter (delete level, blanket): a document delete removes the row,
+        // a truncate removes every row, and a list delete removes stored
+        // content from within a row.
+        CrdtOp::DocDelete { collection, .. }
+        | CrdtOp::DocDeleteMany { collection, .. }
+        | CrdtOp::DocTruncate { collection, .. }
+        | CrdtOp::ListDelete { collection, .. } => ctx.authorize(collection, PermTreeLevel::Delete),
 
         // No-op: the constraint / policy DDL and oplog compaction. They
         // configure or maintain the collection rather than acting on rows.

@@ -76,6 +76,11 @@ impl CoreLoop {
         // rebuilt from the rows cannot detect rows removed from the end.
         let chain_hashes = sparse.load_chain_heads()?;
 
+        // The index paths every write maintains, as the last build or purge
+        // this core committed left them.
+        let maintained_indexes =
+            super::maintained_indexes::MaintainedIndexes::load(sparse.load_maintained_indexes()?)?;
+
         let array_root = crate::data::executor::snapshot::layout::array_root(data_dir, core_id);
         let array_engine = ArrayEngine::new(ArrayEngineConfig::new(array_root)).map_err(|e| {
             crate::Error::Internal {
@@ -150,6 +155,7 @@ impl CoreLoop {
             spatial_doc_map: std::collections::HashMap::new(),
             vector_doc_map: std::collections::HashMap::new(),
             doc_configs: hashbrown::HashMap::new(),
+            maintained_indexes,
             chain: super::hash_chain_state::HashChainState::new(chain_hashes),
             query_tuning: nodedb_types::config::tuning::QueryTuning::default(),
             graph_tuning: nodedb_types::config::tuning::GraphTuning::default(),
@@ -163,6 +169,10 @@ impl CoreLoop {
             array_engine,
             array_catalog,
             crs_set: Arc::new(nodedb_crs::CustomCrsSet::new()),
+            crs_digest: super::crs_context::crs_set_digest(
+                &nodedb_crs::CustomCrsSet::new(),
+                core_id,
+            ),
             uring_reader: std::cell::RefCell::new(crate::data::io::uring_reader::UringReader::new()),
             segment_keks: crate::data::executor::core_loop::SegmentKeks {
                 vector_checkpoint_kek: None,
@@ -175,6 +185,10 @@ impl CoreLoop {
             throttle: super::pressure::SpscThrottle::new(),
             collection_arena_registry: None,
             metrics: None,
+            spill_quota: Arc::new(
+                crate::data::executor::handlers::spill::SpillQuotaTracker::new(0, None),
+            ),
+            active_tenant: None,
             wal_source,
             events: super::event_outlet::EventOutlet::new(),
             quiesce: None,
@@ -185,6 +199,8 @@ impl CoreLoop {
             array_txn_overlays: HashMap::new(),
             txn_savepoints: HashMap::new(),
             resolve_cursors: Default::default(),
+            staged_sources: HashMap::new(),
+            classify_cursors: HashMap::new(),
             txn_created_columnar_engines: HashMap::new(),
             ts_resolve_holds: HashMap::new(),
             record_stamps: super::write_note::RecordStamps::default(),
@@ -195,6 +211,8 @@ impl CoreLoop {
                 crate::data::executor::handlers::transaction::redo_apply::RedoApplyState::new(),
             fail_stop: super::fail_stop::CoreFailStop::default(),
             write_set_journal: super::write_set_journal::WriteSetJournalState::default(),
+            install_fence: None,
+            unbudgeted_scan: false,
         })
     }
 }

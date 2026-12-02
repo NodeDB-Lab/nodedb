@@ -18,15 +18,11 @@ use super::store::SessionStore;
 
 /// Run the neutral BEGIN sequence: activate the DDL buffer and enter the
 /// transaction block. The block's snapshot is taken at its first statement
-/// (`txn_snapshot::ensure_txn_snapshot`). Returns the session error (mapped
-/// to the transport's `25P02`) if the connection cannot begin a transaction.
+/// (`txn_snapshot::ensure_txn_snapshot`). Returns the typed session error,
+/// `25P02` for an aborted block, if the connection cannot begin a transaction.
 pub fn run_begin(sessions: &SessionStore, session_id: SessionId) -> Result<(), crate::Error> {
     ddl_buffer::activate();
-    sessions
-        .begin(session_id)
-        .map_err(|msg| crate::Error::BadRequest {
-            detail: msg.to_owned(),
-        })
+    sessions.begin(session_id)
 }
 
 /// Run the neutral ROLLBACK sequence.
@@ -34,15 +30,17 @@ pub fn run_begin(sessions: &SessionStore, session_id: SessionId) -> Result<(), c
 /// Drains the DDL buffer and restores the Data Plane to the committed shape,
 /// rolls back GAP_FREE reservations (with sequence-log audit), clears the write
 /// buffer + read-set, closes non-hold cursors, discards buffered NOTIFY
-/// messages, and releases the staging overlay on its home vShard. Infallible —
-/// every cleanup step is best-effort and swallows its error.
+/// messages, and releases the staging overlay on every vShard it staged to.
+///
+/// Every step runs even when an earlier one fails, so the session always
+/// leaves the block. The first error is returned for the caller to report.
 pub async fn run_rollback(
     sessions: &SessionStore,
     session_id: SessionId,
     identity: &AuthenticatedIdentity,
     state: &SharedState,
     dp: &impl TxnDataPlane,
-) {
+) -> crate::Result<()> {
     // Taken, not discarded: the entries name every collection whose Data-Plane
     // registration this transaction moved, and the restoration below needs them.
     let discarded_ddl = ddl_buffer::take();
@@ -63,19 +61,23 @@ pub async fn run_rollback(
     // been released. Detached connection teardown can be cancelled at any
     // await point; clearing `tx_id` first will make an interrupted cleanup
     // permanently lose the only identifiers needed to reclaim the overlays.
+    //
+    // Every step below runs even after one fails. The first error is
+    // returned once the whole sequence ran, so the caller reports it.
+    let mut first_error: Option<crate::Error> = None;
     if let Some(txn_id) = overlay_txn_id {
         for vshard_id in overlay_vshards {
-            // Teardown of an aborted transaction's overlay: surface a failure at
-            // ERROR (the overlay, keyed by `txn_id`, is reclaimable by its holder)
-            // and continue reaping the remaining vShards. ROLLBACK is infallible
-            // for the client, so there is no outcome to change here.
+            // The overlay, keyed by `txn_id`, stays reclaimable by the lease
+            // reaper. The remaining vShards are still reaped.
             if let Err(e) = drop_txn_overlay(state, dp, identity.tenant_id, vshard_id, txn_id).await
             {
-                tracing::error!(
-                    vshard = vshard_id.as_u32(),
-                    error = %e,
-                    "failed to release per-transaction staging overlay on rollback"
-                );
+                first_error.get_or_insert(crate::Error::Internal {
+                    detail: format!(
+                        "rollback could not release the staging overlay of transaction \
+                         {txn_id:?} on vShard {}: {e}",
+                        vshard_id.as_u32()
+                    ),
+                });
             }
         }
     }
@@ -110,8 +112,14 @@ pub async fn run_rollback(
     sessions.discard_pending_notifies(session_id);
     // Last, once the staging overlay is gone: put the Data Plane back to the
     // committed shape, so the rolled-back DDL survives nowhere.
-    if let Some(discarded) = discarded_ddl {
-        super::ddl_rollback::restore_data_plane(state, &discarded).await;
+    if let Some(discarded) = discarded_ddl
+        && let Err(e) = super::ddl_rollback::restore_data_plane(state, &discarded).await
+    {
+        first_error.get_or_insert(e);
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -141,7 +149,7 @@ mod tests {
             super::super::state::TransactionState::InBlock
         );
         assert_eq!(store.tx_snapshot(addr), None);
-        store.commit(addr).unwrap();
+        store.commit(addr);
     }
 
     /// A `TxnDataPlane` that records every dispatched overlay meta-op (per vShard)
@@ -233,7 +241,9 @@ mod tests {
 
         let identity = test_identity();
         let dp = RecordingDp::default();
-        run_rollback(&store, SessionId::from(&addr), &identity, &state, &dp).await;
+        run_rollback(&store, SessionId::from(&addr), &identity, &state, &dp)
+            .await
+            .expect("rollback releases both overlays");
 
         let ops = dp.ops.lock().unwrap();
         let drops: Vec<VShardId> = ops

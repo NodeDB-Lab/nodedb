@@ -33,6 +33,7 @@ fn put(ctx: &mut super::super::helpers::TestCtx, collection: &str, id: &str) {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 }
@@ -72,6 +73,7 @@ fn input_of(ctx: &mut super::super::helpers::TestCtx, collection: &str) -> Box<P
         offset: 0,
         distinct: false,
         system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: None,
     }))
 }
 

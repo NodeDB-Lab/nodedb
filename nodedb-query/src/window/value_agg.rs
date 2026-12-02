@@ -131,7 +131,7 @@ fn apply_v_per_row_aggregate(
         return Ok(());
     }
 
-    let order_expr = spec.order_by.first().map(|(expr, _)| expr);
+    let order_expr = spec.order_by.first().map(|key| &key.expr);
     let order_values: Vec<Value> = indices
         .iter()
         .map(|&i| match (order_expr, rows.get(i)) {
@@ -414,7 +414,10 @@ mod tests {
             func_name: func.to_string(),
             args: vec![col("v")],
             partition_by: vec![],
-            order_by,
+            order_by: order_by
+                .into_iter()
+                .map(|(expr, ascending)| crate::window::WindowOrderKey::new(expr, ascending))
+                .collect(),
             frame,
         }
     }

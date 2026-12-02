@@ -186,4 +186,146 @@ mod tests {
         start(&mut store, 1, 10);
         assert!(view_at(&store, i64::MAX).is_empty());
     }
+
+    #[test]
+    fn cut_search_and_doc_scorer_stay_bit_exact_after_subsequent_writes() {
+        use crate::FtsIndex;
+        use crate::history::test_rows::doc;
+        use crate::history::{end_version, start_version};
+        use crate::posting::QueryMode;
+        use crate::search::bm25_search::FtsSearchParams;
+        use crate::search::doc_scorer::DocScore;
+        use crate::search::query_terms::TextQuery;
+        use crate::test_support::test_governor;
+
+        let mut idx = FtsIndex::new(MemoryBackend::new(), test_governor());
+        let index = IndexScope::document("docs");
+
+        idx.index_document(DB, T, "docs", Surrogate::new(1), "rust alpha beta")
+            .unwrap();
+        start_version(idx.backend_mut(), doc(1), 10).unwrap();
+        idx.index_document(DB, T, "docs", Surrogate::new(2), "rust gamma")
+            .unwrap();
+        start_version(idx.backend_mut(), doc(2), 10).unwrap();
+
+        let baseline_hits = idx
+            .search(
+                DB,
+                T,
+                "docs",
+                FtsSearchParams {
+                    query: "rust",
+                    top_k: 10,
+                    fuzzy_enabled: false,
+                    mode: QueryMode::And,
+                    prefilter: None,
+                },
+            )
+            .unwrap();
+        let baseline_scorer = idx
+            .doc_scorer(
+                DB,
+                T,
+                "docs",
+                TextQuery {
+                    query: "rust",
+                    fuzzy_enabled: false,
+                    mode: QueryMode::And,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let probe = [Surrogate::new(1), Surrogate::new(2)];
+        let baseline_point_scores = baseline_scorer.score(&probe).unwrap();
+
+        // Update doc 1 at ordinal 20.
+        let prev1 = idx
+            .analyze_for_collection(DB, T, "docs", "rust alpha beta")
+            .unwrap();
+        end_version(idx.backend_mut(), doc(1), 20, || Ok(prev1)).unwrap();
+        idx.remove_document(DB, T, "docs", Surrogate::new(1))
+            .unwrap();
+        idx.index_document(
+            DB,
+            T,
+            "docs",
+            Surrogate::new(1),
+            "python delta epsilon zeta",
+        )
+        .unwrap();
+        start_version(idx.backend_mut(), doc(1), 20).unwrap();
+
+        // Insert many docs after the cut at ordinal 30.
+        for id in 3..=12u32 {
+            idx.index_document(
+                DB,
+                T,
+                "docs",
+                Surrogate::new(id),
+                "rust omega compiler runtime extra",
+            )
+            .unwrap();
+            start_version(idx.backend_mut(), doc(id), 30).unwrap();
+        }
+
+        // Delete doc 2 at ordinal 40.
+        let prev2 = idx
+            .analyze_for_collection(DB, T, "docs", "rust gamma")
+            .unwrap();
+        end_version(idx.backend_mut(), doc(2), 40, || Ok(prev2)).unwrap();
+        idx.remove_document(DB, T, "docs", Surrogate::new(2))
+            .unwrap();
+
+        let staged_search = cut_view(idx.backend(), DB, T, index, TextCut::at(15))
+            .unwrap()
+            .into_staged();
+        let cut_hits = idx
+            .search_staged(
+                DB,
+                T,
+                "docs",
+                FtsSearchParams {
+                    query: "rust",
+                    top_k: 10,
+                    fuzzy_enabled: false,
+                    mode: QueryMode::And,
+                    prefilter: None,
+                },
+                Some(&staged_search),
+            )
+            .unwrap();
+        assert_eq!(cut_hits.len(), baseline_hits.len());
+        for (got, expected) in cut_hits.iter().zip(&baseline_hits) {
+            assert_eq!(got.doc_id, expected.doc_id);
+            assert_eq!(got.score.to_bits(), expected.score.to_bits());
+        }
+
+        let staged_scorer_view = cut_view(idx.backend(), DB, T, index, TextCut::at(15))
+            .unwrap()
+            .into_staged();
+        let cut_scorer = idx
+            .doc_scorer(
+                DB,
+                T,
+                "docs",
+                TextQuery {
+                    query: "rust",
+                    fuzzy_enabled: false,
+                    mode: QueryMode::And,
+                },
+                None,
+                Some(staged_scorer_view),
+            )
+            .unwrap();
+        let cut_point_scores = cut_scorer.score(&probe).unwrap();
+        for (got, expected) in cut_point_scores.iter().zip(&baseline_point_scores) {
+            match (got, expected) {
+                (DocScore::Match(a), DocScore::Match(b)) => {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+                _ => panic!("expected matching DocScore variants, got {got:?} vs {expected:?}"),
+            }
+        }
+    }
 }

@@ -7,6 +7,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::backfill::ColumnBackfill;
 use super::column_type::ColumnType;
 use super::float_width::FloatWidth;
 use super::int_width::IntWidth;
@@ -83,6 +84,11 @@ pub struct ColumnDef {
     /// `None` is `DOUBLE PRECISION`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float_width: Option<FloatWidth>,
+    /// The value a row stored before `ALTER ... ADD COLUMN` added this
+    /// column reads for it: the DEFAULT, evaluated once by the ALTER. `None`
+    /// reads NULL, and an original column holds `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<ColumnBackfill>,
 }
 
 impl ColumnDef {
@@ -99,6 +105,7 @@ impl ColumnDef {
             added_at_version: 1,
             int_width: None,
             float_width: None,
+            backfill: None,
         }
     }
 
@@ -115,6 +122,7 @@ impl ColumnDef {
             added_at_version: 1,
             int_width: None,
             float_width: None,
+            backfill: None,
         }
     }
 
@@ -165,6 +173,15 @@ impl ColumnDef {
     pub fn with_default(mut self, expr: impl Into<String>) -> Self {
         self.default = Some(expr.into());
         self
+    }
+
+    /// The value a row stored before this column existed reads for it:
+    /// the backfill, or `Value::Null` when the column has none.
+    pub fn backfill_value(&self) -> crate::json_msgpack::MsgpackResult<crate::value::Value> {
+        match &self.backfill {
+            Some(backfill) => backfill.value(),
+            None => Ok(crate::value::Value::Null),
+        }
     }
 }
 

@@ -187,6 +187,12 @@ pub enum DataPlaneErrorCode {
     SerializationConflict {
         detail: String,
     },
+    /// A replicated rewrite pinned at an older schema than the stored row's
+    /// layout (SQLSTATE `40001`). Final on every replica. `detail` names the
+    /// collection and both versions.
+    StalePinnedSchema {
+        detail: String,
+    },
     /// A DROP refused because other objects depend on `object` (SQLSTATE
     /// `2BP01`).
     DependentObjectsExist {
@@ -260,6 +266,11 @@ pub enum DataPlaneErrorCode {
     /// Zero to a negative power, a negative number to a non-integer power,
     /// or the square root of a negative number (SQLSTATE `2201F`).
     InvalidArgumentForPowerFunction {
+        detail: String,
+    },
+    /// A scalar subquery used as an expression returned more than one row
+    /// (SQLSTATE `21000`).
+    CardinalityViolation {
         detail: String,
     },
 }

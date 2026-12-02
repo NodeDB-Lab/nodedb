@@ -133,6 +133,7 @@ impl CoreLoop {
             %value,
             "document index lookup"
         );
+        self.require_maintained_index(task.request.database_id.as_u64(), tid, collection, path)?;
 
         let doc_engine = crate::engine::document::store::DocumentEngine::new(
             &self.sparse,
@@ -428,7 +429,7 @@ impl CoreLoop {
                     if unbounded
                         && crate::data::executor::handlers::scan_budget::budget_exceeded(
                             total_bytes,
-                            self.query_tuning.max_scan_result_bytes,
+                            self.effective_scan_budget_bytes(),
                         )
                     {
                         return self.response_error(task, ErrorCode::ResourcesExhausted);

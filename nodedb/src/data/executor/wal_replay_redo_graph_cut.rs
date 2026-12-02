@@ -145,6 +145,7 @@ mod tests {
             tenant_id: TenantId::new(TID),
             database_id: DatabaseId::DEFAULT,
             vshard_id: vshard,
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Meta(nodedb_physical::physical_plan::MetaOp::Compact),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
             priority: Priority::Normal,
@@ -160,6 +161,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         })
     }
@@ -207,6 +209,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         };
         nodedb_wal::WalRecord::new(WalRecordArgs {
             record_type: RecordType::TransactionRedo as u32,

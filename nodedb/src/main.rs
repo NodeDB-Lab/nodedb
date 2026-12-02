@@ -180,11 +180,12 @@ async fn server_main() -> anyhow::Result<()> {
         array_catalog,
         quarantine_registry,
         maintenance_budget,
+        spill_quota,
         governor,
         watermark_store,
         trigger_dlq,
         cluster_handle,
-        _core_handles,
+        core_handles,
         replay_done,
     } = data_plane::bootstrap_data_plane(&config, &wal_gate).await?;
 
@@ -199,6 +200,7 @@ async fn server_main() -> anyhow::Result<()> {
             governor,
             system_metrics: Arc::clone(&system_metrics),
             maintenance_budget,
+            spill_quota,
             cluster_handle: &cluster_handle,
             startup_gate: &startup_gate,
             root_span: &root_span,
@@ -237,6 +239,7 @@ async fn server_main() -> anyhow::Result<()> {
             watermark_store,
             trigger_dlq,
             num_cores,
+            core_handles,
         },
     )
     .await?;

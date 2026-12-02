@@ -157,6 +157,12 @@ impl CoreLoop {
                 self.execute_query_storage_bytes(task, led_vshards)
             }
 
+            MetaOp::SyncRefuse {
+                provenance,
+                violation,
+                ..
+            } => self.execute_sync_refuse(task, provenance, violation),
+
             MetaOp::ConvertCollection {
                 collection,
                 target_type,
@@ -279,6 +285,46 @@ impl CoreLoop {
                     ordinal: *snapshot_ordinal,
                 },
                 body_plans,
+            ),
+
+            MetaOp::CalvinStagePart {
+                epoch,
+                position,
+                tenant_id,
+                epoch_system_ms,
+                plans,
+                body_plans,
+            } => self.execute_calvin_stage_part(
+                task,
+                CalvinExecCtx {
+                    epoch: *epoch,
+                    position: *position,
+                    epoch_system_ms: *epoch_system_ms,
+                },
+                tenant_id,
+                plans,
+                body_plans,
+            ),
+
+            MetaOp::CalvinStageFinish {
+                epoch,
+                position,
+                tenant_id,
+                epoch_system_ms,
+                versioned_reads,
+                snapshot_ordinal,
+            } => self.execute_calvin_stage_finish(
+                task,
+                CalvinExecCtx {
+                    epoch: *epoch,
+                    position: *position,
+                    epoch_system_ms: *epoch_system_ms,
+                },
+                tenant_id,
+                CalvinSnapshot {
+                    reads: versioned_reads,
+                    ordinal: *snapshot_ordinal,
+                },
             ),
 
             MetaOp::CalvinExecutePassive {
@@ -405,12 +451,14 @@ impl CoreLoop {
                 calvin,
                 reads,
                 snapshot_ordinal,
+                pins,
             } => {
                 let committed =
                     crate::data::executor::handlers::transaction::redo_apply::CommittedRedo {
                         redo,
                         collections,
                         sum_targets,
+                        pins,
                     };
                 match (calvin, snapshot_ordinal) {
                     // A Calvin slice's stage vote validated its snapshot.
@@ -444,6 +492,49 @@ impl CoreLoop {
             ),
 
             MetaOp::StageWrite { plan } => self.execute_stage_write(task, tid, plan),
+            MetaOp::StageSourcePage {
+                txn_id,
+                stage_id,
+                source_label,
+                join_col,
+                page_index,
+                rows,
+            } => {
+                use crate::data::executor::handlers::staged_source::SourcePageInput;
+                self.execute_stage_source_page(
+                    task,
+                    SourcePageInput {
+                        txn_id: *txn_id,
+                        stage_id: *stage_id,
+                        source_label,
+                        join_col,
+                        page_index: *page_index,
+                        rows,
+                    },
+                )
+            }
+            MetaOp::ClassifyStagedWrite {
+                txn_id,
+                stage_id,
+                op,
+                part,
+                max_part_bytes,
+                stage_direct,
+            } => {
+                use crate::data::executor::handlers::staged_source::ClassifyWriteInput;
+                self.execute_classify_staged_write(
+                    task,
+                    tid,
+                    ClassifyWriteInput {
+                        txn_id: *txn_id,
+                        stage_id: *stage_id,
+                        op,
+                        part: *part,
+                        max_part_bytes: *max_part_bytes,
+                        stage_direct: *stage_direct,
+                    },
+                )
+            }
 
             // Release the staging overlay once a transaction resolves (commit
             // or rollback). `HashMap::remove` on an absent key is a no-op, so
@@ -545,6 +636,7 @@ mod txn_created_columnar_engine_tests {
             tenant_id: TenantId::new(TID),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Meta(MetaOp::Compact),
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -560,6 +652,7 @@ mod txn_created_columnar_engine_tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: crate::bridge::envelope::Admission::Exempt(
                 crate::bridge::envelope::ExemptReason::Read,
             ),

@@ -5,9 +5,129 @@
 //! SQL reads a schemaless row's identity from its identity column: the
 //! declared primary key, else `id`. A native write keys the row by the
 //! document id it carries, so the stored body names that id under the
-//! identity column.
+//! identity column. A strict row reads its identity from its primary-key
+//! column, so a native write stores the document id there.
 
-use nodedb_types::{CollectionType, DEFAULT_IDENTITY_COLUMN, Value};
+use nodedb_types::columnar::DocumentMode;
+use nodedb_types::{CollectionType, DEFAULT_IDENTITY_COLUMN, ROWID_COLUMN, Value};
+
+/// Where a native keyed write stores its document id in the row body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BodyIdentity {
+    /// A schemaless body names the id under this column as a string.
+    Schemaless(String),
+    /// A strict body names the id under this primary-key column. The column
+    /// type coerces the id when the row is encoded.
+    Strict(String),
+    /// A strict collection keyed by `_rowid`. Its rows take their identity
+    /// from the surrogate, so no client document id can name one.
+    StrictRowid,
+    /// A KV or columnar collection. Its body carries no document identity.
+    Unkeyed,
+}
+
+impl BodyIdentity {
+    /// The identity rule of a collection of `collection_type`.
+    /// `declared_primary_key` names a schemaless collection's declared key.
+    pub(super) fn of(
+        collection_type: Option<&CollectionType>,
+        declared_primary_key: Option<String>,
+    ) -> Self {
+        match collection_type {
+            None | Some(CollectionType::Document(DocumentMode::Schemaless)) => {
+                Self::Schemaless(identity_column(declared_primary_key))
+            }
+            Some(CollectionType::Document(DocumentMode::Strict(schema))) => {
+                match schema.columns.iter().find(|column| column.primary_key) {
+                    Some(column) if column.name != ROWID_COLUMN => {
+                        Self::Strict(column.name.clone())
+                    }
+                    Some(_) | None => Self::StrictRowid,
+                }
+            }
+            Some(CollectionType::KeyValue(_) | CollectionType::Columnar(_)) => Self::Unkeyed,
+        }
+    }
+
+    /// `body` as the stored body of document `doc_id` in `collection`.
+    pub(super) fn apply(
+        &self,
+        collection: &str,
+        body: &[u8],
+        doc_id: &str,
+    ) -> crate::Result<Vec<u8>> {
+        match self {
+            Self::Schemaless(column) => identified_body(body, doc_id, column),
+            Self::Strict(column) => identified_strict_body(body, doc_id, column),
+            Self::StrictRowid => Err(crate::Error::BadRequest {
+                detail: format!(
+                    "document '{doc_id}': strict collection '{collection}' declares no PRIMARY \
+                     KEY, so its rows take their identity from '{ROWID_COLUMN}'. Declare a \
+                     PRIMARY KEY to write by document id, or insert the row with SQL INSERT."
+                ),
+            }),
+            Self::Unkeyed => Ok(body.to_vec()),
+        }
+    }
+}
+
+/// `body` as a strict row body that carries `doc_id` under the primary-key
+/// `column`.
+///
+/// A body `column` value whose key form is not `doc_id` is refused. The key
+/// form is the string a stored row's identity reads, so an integer key `5`
+/// names document `"5"`.
+fn identified_strict_body(body: &[u8], doc_id: &str, column: &str) -> crate::Result<Vec<u8>> {
+    let from_json;
+    let bytes = if crate::data::executor::response_codec::is_native_row(body)
+        || nodedb_query::msgpack_scan::map_header(body, 0).is_some()
+    {
+        body
+    } else {
+        let json: serde_json::Value =
+            sonic_rs::from_slice(body).map_err(|e| crate::Error::BadRequest {
+                detail: format!(
+                    "document '{doc_id}': body is neither a MessagePack map nor JSON text: {e}"
+                ),
+            })?;
+        if !json.is_object() {
+            return Err(crate::Error::BadRequest {
+                detail: format!("document '{doc_id}': body must be an object, got {json}"),
+            });
+        }
+        from_json =
+            nodedb_types::json_to_msgpack(&json).map_err(|e| crate::Error::Serialization {
+                format: "msgpack".into(),
+                detail: format!("document '{doc_id}': body encode failed: {e}"),
+            })?;
+        from_json.as_slice()
+    };
+    let Value::Object(mut fields) =
+        nodedb_types::object_msgpack::decode_object(bytes).map_err(|e| {
+            crate::Error::BadRequest {
+                detail: format!("document '{doc_id}': body does not decode: {e}"),
+            }
+        })?
+    else {
+        return Err(crate::Error::BadRequest {
+            detail: format!("document '{doc_id}': body is not an object"),
+        });
+    };
+    match fields.get(column) {
+        Some(value) => {
+            if nodedb_types::value_to_pk_string(value).as_deref() != Some(doc_id) {
+                return Err(id_mismatch(doc_id, column, &format!("{value:?}")));
+            }
+        }
+        None => {
+            fields.insert(column.to_string(), Value::String(doc_id.to_string()));
+        }
+    }
+    zerompk::to_msgpack_vec(&Value::Object(fields)).map_err(|e| crate::Error::Serialization {
+        format: "msgpack".into(),
+        detail: format!("document '{doc_id}': strict body encode failed: {e}"),
+    })
+}
 
 /// Whether a collection stores schemaless document bodies. A collection the
 /// catalog does not hold defaults to a schemaless document collection.
@@ -305,5 +425,61 @@ mod tests {
         assert!(stores_schemaless_bodies(Some(&CollectionType::Document(
             DocumentMode::Schemaless
         ))));
+    }
+
+    fn strict(key: &str, key_type: nodedb_types::columnar::ColumnType) -> CollectionType {
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required(key, key_type).with_primary_key(),
+            ColumnDef::nullable("v", ColumnType::String),
+        ])
+        .expect("strict schema");
+        CollectionType::Document(DocumentMode::Strict(schema))
+    }
+
+    #[test]
+    fn a_strict_body_gains_the_document_id_under_its_primary_key() {
+        use nodedb_types::columnar::ColumnType;
+        let rule = BodyIdentity::of(Some(&strict("sku", ColumnType::String)), None);
+        assert_eq!(rule, BodyIdentity::Strict("sku".into()));
+        let stored = rule.apply("c", br#"{"v":"a"}"#, "n1").expect("strict body");
+        let Value::Object(read) = nodedb_types::object_msgpack::decode_object(&stored).unwrap()
+        else {
+            panic!("object");
+        };
+        assert_eq!(read.get("sku"), Some(&Value::String("n1".into())));
+        assert_eq!(read.get("id"), None);
+    }
+
+    #[test]
+    fn a_strict_body_key_is_matched_by_its_key_form() {
+        use nodedb_types::columnar::ColumnType;
+        let rule = BodyIdentity::of(Some(&strict("id", ColumnType::Int64)), None);
+        let body = packed(&[("id", Value::Integer(5))]);
+        assert!(rule.apply("c", &body, "5").is_ok());
+        assert_refused_naming_both(rule.apply("c", &body, "d1"), "5");
+    }
+
+    #[test]
+    fn a_rowid_strict_collection_refuses_a_keyed_write() {
+        use nodedb_types::columnar::ColumnType;
+        let rule = BodyIdentity::of(Some(&strict(ROWID_COLUMN, ColumnType::Int64)), None);
+        assert_eq!(rule, BodyIdentity::StrictRowid);
+        assert!(matches!(
+            rule.apply("c", br#"{"v":"a"}"#, "n1"),
+            Err(crate::Error::BadRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn a_schemaless_rule_names_the_declared_key_else_id() {
+        assert_eq!(
+            BodyIdentity::of(None, None),
+            BodyIdentity::Schemaless("id".into())
+        );
+        assert_eq!(
+            BodyIdentity::of(None, Some("sku".into())),
+            BodyIdentity::Schemaless("sku".into())
+        );
     }
 }

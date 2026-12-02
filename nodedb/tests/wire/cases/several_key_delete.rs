@@ -60,11 +60,6 @@ async fn returning_star_answers_each_before_image() {
     assert_eq!(ids(&server, "skd_ret").await, ["c"]);
 }
 
-async fn create_user(server: &TestServer, user: &str) {
-    exec(server, &format!("CREATE USER {user} PASSWORD '{PASSWORD}'")).await;
-    exec(server, &format!("GRANT ROLE readwrite TO {user}")).await;
-}
-
 async fn seed_owned(server: &TestServer, collection: &str, user: &str) {
     exec(
         server,
@@ -78,7 +73,7 @@ async fn seed_owned(server: &TestServer, collection: &str, user: &str) {
         )
         .await;
     }
-    create_user(server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
 }
 
 async fn run_as(server: &TestServer, user: &str, sql: &str) -> Result<Vec<String>, String> {

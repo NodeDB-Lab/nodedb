@@ -88,6 +88,7 @@ impl CoreLoop {
             None => Vec::new(),
         };
 
+        let added = self.ts_added_columns(&key)?;
         let mut rewritten = 0u64;
         for (partition_key, entry) in targets {
             let meta = rewrite_partition(
@@ -95,6 +96,7 @@ impl CoreLoop {
                 &entry,
                 current.as_ref(),
                 self.segment_keks.ts_segment_kek.as_ref(),
+                &added,
             )?;
             if let Some(registry) = self.ts_registries.get_mut(&key) {
                 registry.update_meta(&partition_key, meta);
@@ -115,11 +117,15 @@ impl CoreLoop {
 
 /// Rewrite the partition `entry` names under `ts_dir`. Returns the meta the
 /// registry holds for it afterwards.
+///
+/// A column of `added` the partition predates is written with its backfill
+/// in every row, so the rewritten partition reads as the old one read.
 fn rewrite_partition(
     ts_dir: &Path,
     entry: &PartitionEntry,
     current: Option<&ColumnarSchema>,
     kek: Option<&nodedb_wal::crypto::WalEncryptionKey>,
+    added: &[crate::engine::timeseries::schema_evolution::AddedTsColumn],
 ) -> crate::Result<PartitionMeta> {
     let live_dir = ts_dir.join(&entry.dir_name);
     // The name is joined onto `ts_dir`, renamed and removed below, so only a
@@ -136,7 +142,8 @@ fn rewrite_partition(
     let backup = format!("{REWRITE_BACKUP_PREFIX}{}", entry.dir_name);
     let staged_dir = ts_dir.join(&staged);
 
-    let partition = read_ts_partition(&live_dir, SITE, kek)?;
+    let mut partition = read_ts_partition(&live_dir, SITE, kek)?;
+    partition.widen(added)?;
     let stamp = read_ts_stamp(&live_dir)?;
     let (schema, columns, symbol_dicts) = project(partition, current, &live_dir)?;
     let drain = ColumnarDrainResult {
@@ -362,7 +369,8 @@ mod tests {
             dir_name: "ts-enc".to_string(),
         };
 
-        let rewritten = rewrite_partition(dir.path(), &entry, None, Some(&kek)).expect("rewrites");
+        let rewritten =
+            rewrite_partition(dir.path(), &entry, None, Some(&kek), &[]).expect("rewrites");
         assert_eq!(rewritten.row_count, 10);
         assert_eq!(rewritten.state, PartitionState::Sealed);
         let read = read_ts_partition(&dir.path().join("ts-enc"), "test", Some(&kek))

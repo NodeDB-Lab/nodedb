@@ -2,6 +2,7 @@
 
 //! Typed AST returned by the array-statement parser.
 
+use crate::types::ValidInterval;
 use crate::types_array::{
     ArrayAttrAst, ArrayAttrMetaAlter, ArrayCellOrderAst, ArrayCoordLiteral, ArrayDimAst,
     ArrayGeorefAlter, ArrayGeorefAst, ArrayInsertRow, ArrayTileOrderAst,
@@ -76,6 +77,9 @@ pub struct DropArrayAst {
 pub struct InsertArrayAst {
     pub name: String,
     pub rows: Vec<ArrayInsertRow>,
+    /// The `VALID_TIME <from> [UNTIL <until>]` tail, coerced and checked.
+    /// `None` when the statement has no tail.
+    pub valid_time: Option<ValidInterval>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

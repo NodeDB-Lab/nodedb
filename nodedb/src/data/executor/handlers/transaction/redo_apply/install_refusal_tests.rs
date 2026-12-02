@@ -98,6 +98,7 @@ pub(super) fn document_insert() -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -215,6 +216,7 @@ pub(super) fn crdt_upsert() -> PhysicalPlan {
         surrogate: Surrogate::new(71),
         partial: false,
         verb: CrdtWriteVerb::Insert,
+        valid_time: Default::default(),
         returning: None,
         rls_filters: Vec::new(),
     })
@@ -394,6 +396,7 @@ fn fts_documents(refuse: bool) -> u32 {
         row_changes: Vec::new(),
         user_roles: Vec::new(),
         sum_targets: Vec::new(),
+        pins: Default::default(),
     }
     .to_bytes()
     .expect("encode redo");
@@ -406,6 +409,7 @@ fn fts_documents(refuse: bool) -> u32 {
             redo: &redo,
             collections: &["docs".to_string()],
             sum_targets: &[],
+            pins: &Default::default(),
         },
     );
     if refuse {
@@ -446,6 +450,7 @@ pub(super) fn indexed_document_put() -> PhysicalPlan {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -523,6 +528,7 @@ fn a_committed_record_carrying_a_raw_crdt_delta_is_refused_before_any_write() {
         row_changes: Vec::new(),
         user_roles: Vec::new(),
         sum_targets: Vec::new(),
+        pins: Default::default(),
     }
     .to_bytes()
     .expect("encode redo");
@@ -536,6 +542,7 @@ fn a_committed_record_carrying_a_raw_crdt_delta_is_refused_before_any_write() {
             redo: &redo,
             collections: &[],
             sum_targets: &[],
+            pins: &Default::default(),
         },
     );
 

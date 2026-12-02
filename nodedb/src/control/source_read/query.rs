@@ -12,7 +12,9 @@
 use nodedb_physical::physical_plan::{QueryOp, QuerySource};
 
 use crate::bridge::envelope::{PhysicalPlan, Response};
-use crate::control::server::exchange::{ReadScope, Resolved, resolve_and_materialize};
+use crate::control::server::exchange::{
+    ReadRequester, ReadScope, Resolved, resolve_and_materialize,
+};
 use crate::control::server::response_shape::compose::{ShapeOutcome, shape_response_materialized};
 use crate::control::server::response_shape::request::MaterializedShapeRequest;
 use crate::control::server::response_shape::types::describe_plan;
@@ -70,12 +72,15 @@ async fn run_source_plan(
     ctx: &SourceReadContext<'_>,
     plan: PhysicalPlan,
 ) -> crate::Result<Response> {
+    let requester = ReadRequester::for_statement(ctx.identity);
     let scope = ReadScope {
         database_id: ctx.database_id,
         tenant_id: ctx.tenant_id,
         trace_id: TraceId::ZERO,
         txn_id: ctx.txn_id,
         linearizable: true,
+        requester: Some(&requester),
+        allow_local_spill: true,
     };
     match resolve_and_materialize(ctx.state, ctx.identity, plan, scope).await? {
         Resolved::Gathered(response, _shard_watermarks, _captures) => Ok(response),
@@ -83,6 +88,10 @@ async fn run_source_plan(
             crate::control::server::exchange::gather::stream_to_response(stream).await
         }
         Resolved::Plan(plan) => {
+            let _spill_guard = crate::control::server::exchange::PlanSpillGuard::from_plan(
+                std::sync::Arc::clone(&ctx.state.spill_quota),
+                &plan,
+            );
             let routing = routing_collection(&plan);
             let vshard_id =
                 nodedb_types::CollectionKey::from_qualified_str(ctx.database_id, routing)?.vshard();

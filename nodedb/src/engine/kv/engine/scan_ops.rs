@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! `KvEngine::scan` and `KvEngine::scan_for_each`: cursor-based iteration
-//! with optional key pattern matching and index-accelerated predicate
-//! pushdown. Split out from the core engine impl as its own concern.
+//! `KvEngine::scan_visit` and the `scan` / `scan_for_each` forms built on it:
+//! cursor-based iteration with optional key pattern matching and
+//! index-accelerated predicate pushdown.
+
+use std::convert::Infallible;
 
 use super::{KvEngine, ScanResult};
 use crate::engine::kv::engine_helpers::table_key;
@@ -21,128 +23,52 @@ impl KvEngine {
     /// SCAN: cursor-based iteration with optional key pattern matching and
     /// index-accelerated predicate pushdown.
     ///
-    /// If `filter_field` and `filter_value` are provided AND a complete
-    /// secondary index covers that field, the scan returns only the index's
-    /// candidates (O(log n) + O(k) where k = matching keys), none on a miss.
-    /// Without a complete index it reads every row.
-    ///
-    /// Returns `(entries, next_cursor_bytes)`. `next_cursor_bytes` is empty
-    /// when the scan is complete. Each entry is `(key, value)`.
-    /// `params.surrogate_ceiling` enforces clone snapshot isolation when set.
+    /// Returns `(entries, next_cursor_bytes)` with up to `count` visible
+    /// `(key, value)` rows. `next_cursor_bytes` is empty when the scan is
+    /// complete. The rows are the ones [`Self::scan_visit`] visits.
     pub fn scan(&self, params: KvScanParams<'_>) -> ScanResult {
-        let KvScanParams {
-            database_id,
-            tenant_id,
-            collection,
-            cursor,
-            count,
-            now_ms,
-            match_pattern,
-            filter_field,
-            filter_value,
-            surrogate_ceiling,
-        } = params;
-        let tkey = table_key(database_id, tenant_id, collection);
-        let table = match self.tables.get(&tkey) {
-            Some(t) => t,
-            None => return (Vec::new(), Vec::new()),
-        };
-
-        // Every stored entry holds a bound surrogate, so the ceiling alone
-        // decides visibility.
-        let surrogate_visible = |s: u32| -> bool {
-            match surrogate_ceiling {
-                Some(c) => s <= c,
-                None => true,
-            }
-        };
-
-        // Index-accelerated path: a complete index answers the equality, an
-        // empty answer included. Without one, the scan reads every row.
-        if let Some(field) = filter_field
-            && let Some(value) = filter_value
-            && let Some(candidate_keys) = self
-                .indexes
-                .get(&tkey)
-                .and_then(|idx_set| idx_set.complete_eq_candidates(field, value))
-        {
-            // The cursor of an index scan is the position of the next
-            // candidate, so a caller paging with `count` reads every
-            // candidate exactly once.
-            let start = index_cursor_position(cursor).min(candidate_keys.len());
-            let mut results = Vec::with_capacity(count.min(candidate_keys.len() - start));
-            let mut next = candidate_keys.len();
-            for (pos, pk) in candidate_keys.iter().enumerate().skip(start) {
-                if results.len() >= count {
-                    next = pos;
-                    break;
-                }
-                if let Some((val, surrogate)) = table.get_with_surrogate(pk, now_ms)
-                    && (match_pattern.is_none() || matches_pattern_pub(pk, match_pattern))
-                    && surrogate_visible(surrogate.as_u32())
-                {
-                    results.push((pk.to_vec(), val.to_vec()));
-                }
-            }
-            let next_cursor = if next < candidate_keys.len() {
-                (next as u64).to_be_bytes().to_vec()
-            } else {
-                Vec::new()
-            };
-            return (results, next_cursor);
+        let mut rows = Vec::new();
+        let next = self.scan_visit(params, |key, value| -> Result<bool, Infallible> {
+            rows.push((key.to_vec(), value.to_vec()));
+            Ok(true)
+        });
+        match next {
+            Ok(next_cursor) => (rows, next_cursor),
+            Err(never) => match never {},
         }
-
-        // Full scan fallback: iterate hash table slots.
-        let cursor_idx = if cursor.len() >= 4 {
-            u32::from_be_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]) as usize
-        } else {
-            0
-        };
-
-        let (entries, next_cursor_idx) =
-            table.scan_with_surrogate(cursor_idx, count, now_ms, match_pattern);
-
-        let owned: Vec<(Vec<u8>, Vec<u8>)> = entries
-            .into_iter()
-            .filter_map(|(k, v, s)| {
-                if surrogate_visible(s.as_u32()) {
-                    Some((k.to_vec(), v.to_vec()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let next_cursor = if next_cursor_idx == 0 {
-            Vec::new()
-        } else {
-            (next_cursor_idx as u32).to_be_bytes().to_vec()
-        };
-
-        (owned, next_cursor)
     }
 
-    /// Streaming variant of [`scan`]: invokes `f(key, value)` for each visible
-    /// row instead of materializing a result `Vec`.
+    /// Pass each row [`Self::scan_visit`] visits to `f`, up to `params.count`
+    /// rows. Every row counts.
     ///
-    /// Mirrors [`scan`] exactly: same index-accelerated path (when
-    /// `filter_field` + `filter_value` + a matching index are present), same
-    /// full-scan fallback over the hash-table slots, same `match_pattern`
-    /// filtering, same `count` cutoff, and the same `surrogate_ceiling`
-    /// visibility rule. The `(key, value)` rows passed to `f` — and their
-    /// order — are byte-identical to the rows [`scan`] would return for the
-    /// same `params`. Peak memory is a single borrowed row, not the whole scan.
-    ///
-    /// The callback receives borrowed `&[u8]` slices; it must copy any bytes it
-    /// wants to retain beyond the call. If `f` returns `Err`, iteration stops
-    /// immediately and the error is propagated — no row is silently dropped and
-    /// the callback error is never swallowed into `Ok`.
-    ///
-    /// [`scan`]: KvEngine::scan
-    // consumed by `scan_collection_for_each` streaming routing
+    /// The callback receives borrowed slices. It copies any bytes it keeps
+    /// past the call. An `Err` from `f` stops the walk and comes back
+    /// unchanged.
     pub fn scan_for_each<F>(&self, params: KvScanParams<'_>, mut f: F) -> crate::Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> crate::Result<()>,
+    {
+        self.scan_visit(params, |key, value| f(key, value).map(|()| true))
+            .map(|_next_cursor| ())
+    }
+
+    /// Visit the visible rows of a scan one at a time, and stop once `f`
+    /// keeps `params.count` of them.
+    ///
+    /// `f(key, value)` answers whether it keeps the row. A row it refuses
+    /// does not count toward `params.count`, so a caller that filters inside
+    /// `f` stops after `count` matching rows. A row above
+    /// `params.surrogate_ceiling` is never passed to `f`.
+    ///
+    /// A complete secondary index on `filter_field` answers the equality on
+    /// `filter_value`: the walk reads only its candidates, none on a miss.
+    /// Without such an index the walk reads the hash-table slots.
+    ///
+    /// Returns the cursor of the next page, empty when the walk is done. An
+    /// `Err` from `f` stops the walk and comes back unchanged.
+    pub fn scan_visit<E, F>(&self, params: KvScanParams<'_>, mut f: F) -> Result<Vec<u8>, E>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<bool, E>,
     {
         let KvScanParams {
             database_id,
@@ -157,22 +83,14 @@ impl KvEngine {
             surrogate_ceiling,
         } = params;
         let tkey = table_key(database_id, tenant_id, collection);
-        let table = match self.tables.get(&tkey) {
-            Some(t) => t,
-            None => return Ok(()),
+        let Some(table) = self.tables.get(&tkey) else {
+            return Ok(Vec::new());
         };
 
         // Every stored entry holds a bound surrogate, so the ceiling alone
         // decides visibility.
-        let surrogate_visible = |s: u32| -> bool {
-            match surrogate_ceiling {
-                Some(c) => s <= c,
-                None => true,
-            }
-        };
+        let surrogate_visible = |s: u32| surrogate_ceiling.is_none_or(|c| s <= c);
 
-        // Index-accelerated path: a complete index answers the equality, an
-        // empty answer included. Without one, the scan reads every row.
         if let Some(field) = filter_field
             && let Some(value) = filter_value
             && let Some(candidate_keys) = self
@@ -180,43 +98,50 @@ impl KvEngine {
                 .get(&tkey)
                 .and_then(|idx_set| idx_set.complete_eq_candidates(field, value))
         {
-            let start = index_cursor_position(cursor);
-            let mut emitted = 0usize;
-            for pk in candidate_keys.into_iter().skip(start) {
-                if emitted >= count {
+            // The cursor of an index scan is the position of the next
+            // candidate, so a caller paging with `count` reads every
+            // candidate exactly once.
+            let start = index_cursor_position(cursor).min(candidate_keys.len());
+            let mut kept = 0usize;
+            let mut next = candidate_keys.len();
+            for (pos, pk) in candidate_keys.iter().copied().enumerate().skip(start) {
+                if kept >= count {
+                    next = pos;
                     break;
                 }
                 if let Some((val, surrogate)) = table.get_with_surrogate(pk, now_ms)
                     && (match_pattern.is_none() || matches_pattern_pub(pk, match_pattern))
                     && surrogate_visible(surrogate.as_u32())
+                    && f(pk, val)?
                 {
-                    f(pk, val)?;
-                    emitted += 1;
+                    kept += 1;
                 }
             }
-            return Ok(());
+            return Ok(if next < candidate_keys.len() {
+                (next as u64).to_be_bytes().to_vec()
+            } else {
+                Vec::new()
+            });
         }
 
-        // Full scan fallback: iterate hash table slots.
         let cursor_idx = if cursor.len() >= 4 {
             u32::from_be_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]) as usize
         } else {
             0
         };
-
-        table.scan_with_surrogate_for_each(
-            cursor_idx,
-            count,
-            now_ms,
-            match_pattern,
-            |k, v, s| {
+        let next_cursor_idx =
+            table.visit_with_surrogate(cursor_idx, count, now_ms, match_pattern, |k, v, s| {
                 if surrogate_visible(s.as_u32()) {
-                    f(k, v)?;
+                    f(k, v)
+                } else {
+                    Ok(false)
                 }
-                Ok(())
-            },
-        )?;
-        Ok(())
+            })?;
+        Ok(if next_cursor_idx == 0 {
+            Vec::new()
+        } else {
+            (next_cursor_idx as u32).to_be_bytes().to_vec()
+        })
     }
 }
 
@@ -449,6 +374,144 @@ mod tests {
         seen.sort();
         seen.dedup();
         assert_eq!(seen.len(), 5, "no candidate is read twice");
+    }
+
+    /// Write `key = [value]` for each value in `values` into collection `c`,
+    /// keyed by the value itself, with an explicit surrogate per row.
+    fn put_values(e: &mut KvEngine, values: impl Iterator<Item = u8>) {
+        for v in values {
+            e.put(KvPutParams {
+                database_id: 0,
+                tenant_id: 1,
+                collection: "c",
+                key: &[v],
+                value: &[v],
+                ttl_ms: 0,
+                now_ms: now(),
+                surrogate: nodedb_types::Surrogate::new(u32::from(v) + 1),
+            })
+            .expect("a bound row writes");
+        }
+    }
+
+    /// The walk stops at `count` rows the visitor keeps. A refused row does
+    /// not count, and no row is visited once `count` rows are kept.
+    #[test]
+    fn scan_visit_counts_only_the_rows_the_visitor_keeps() {
+        let mut e = make_engine();
+        put_values(&mut e, 0..40);
+
+        let mut kept: Vec<u8> = Vec::new();
+        let mut visited_after_full = 0usize;
+        let next = e
+            .scan_visit(
+                scan_params("c", 3, now()),
+                |_k, v| -> Result<bool, Infallible> {
+                    if kept.len() >= 3 {
+                        visited_after_full += 1;
+                    }
+                    let keep = v[0] >= 30;
+                    if keep {
+                        kept.push(v[0]);
+                    }
+                    Ok(keep)
+                },
+            )
+            .expect("the visitor never fails");
+
+        assert_eq!(kept.len(), 3, "three matching rows: {kept:?}");
+        assert!(kept.iter().all(|v| *v >= 30), "{kept:?}");
+        assert_eq!(
+            visited_after_full, 0,
+            "the walk stops at the third kept row"
+        );
+
+        // Paging from the returned cursor finds the other seven matches.
+        let mut rest: Vec<u8> = Vec::new();
+        e.scan_visit(
+            KvScanParams {
+                cursor: &next,
+                ..scan_params("c", usize::MAX, now())
+            },
+            |_k, v| -> Result<bool, Infallible> {
+                let keep = v[0] >= 30;
+                if keep {
+                    rest.push(v[0]);
+                }
+                Ok(keep)
+            },
+        )
+        .expect("the visitor never fails");
+        let mut all: Vec<u8> = kept.into_iter().chain(rest).collect();
+        all.sort_unstable();
+        assert_eq!(all, (30..40).collect::<Vec<u8>>());
+    }
+
+    /// A row above the surrogate ceiling never reaches the visitor, so it
+    /// never counts toward `count`.
+    #[test]
+    fn scan_visit_hides_rows_above_the_ceiling_before_the_count() {
+        let mut e = make_engine();
+        put_values(&mut e, 0..40);
+
+        // Surrogates are `value + 1`, so a ceiling of 5 leaves values 0..5.
+        let (rows, _next) = e.scan(KvScanParams {
+            surrogate_ceiling: Some(5),
+            ..scan_params("c", 5, now())
+        });
+        let mut values: Vec<u8> = rows.iter().map(|(_, v)| v[0]).collect();
+        values.sort_unstable();
+        assert_eq!(values, vec![0, 1, 2, 3, 4], "five visible rows, not fewer");
+    }
+
+    /// The index path counts kept rows the same way as the slot walk.
+    #[test]
+    fn scan_visit_index_path_counts_only_kept_rows() {
+        let mut e = make_engine();
+        let n = now();
+        e.register_index(RegisterIndexParams {
+            database_id: 0,
+            tenant_id: 1,
+            collection: "sessions",
+            field: "region",
+            field_position: 0,
+            backfill: false,
+            now_ms: n,
+        });
+        for i in 0..10u8 {
+            let key = [b's', i];
+            e.put(KvPutParams {
+                database_id: 0,
+                tenant_id: 1,
+                collection: "sessions",
+                key: &key,
+                value: &mp_obj(&[("region", "us-east")]),
+                ttl_ms: 0,
+                now_ms: n,
+                surrogate: row_surrogate(&key),
+            })
+            .expect("a bound row writes");
+        }
+
+        let probe = us_east_probe();
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        e.scan_visit(
+            KvScanParams {
+                filter_field: Some("region"),
+                filter_value: Some(&probe),
+                ..scan_params("sessions", 2, n)
+            },
+            |k, _v| -> Result<bool, Infallible> {
+                let keep = k[1] % 2 == 1;
+                if keep {
+                    kept.push(k.to_vec());
+                }
+                Ok(keep)
+            },
+        )
+        .expect("the visitor never fails");
+        assert_eq!(kept.len(), 2, "two odd keys: {kept:?}");
+        assert!(kept.iter().all(|k| k[1] % 2 == 1));
     }
 
     #[test]

@@ -79,15 +79,10 @@ impl NodeDbRemote {
         edge_id: &EdgeId,
     ) -> NodeDbResult<()> {
         // `GRAPH DELETE EDGE IN '<collection>' FROM '<src>' TO '<dst>'
-        // TYPE '<label>'`. The (src, dst, label) tuple identifies a
-        // unique edge in the overlay — `seq` is part of `EdgeId` for
-        // multi-edge disambiguation, but the server DSL keys on the
-        // tuple alone today, so we drop seq here.
-        let coll = quote_string_literal(collection);
-        let src = quote_string_literal(edge_id.src.as_str());
-        let dst = quote_string_literal(edge_id.dst.as_str());
-        let label = quote_string_literal(&edge_id.label);
-        let sql = format!("GRAPH DELETE EDGE IN {coll} FROM {src} TO {dst} TYPE {label}");
+        // TYPE '<label>'`. Edges are uniquely identified by `(src, dst, label)`
+        // and `seq` is always `0`; reject synthetic non-zero `seq` values so a
+        // caller cannot silently delete the `seq == 0` edge.
+        let sql = build_graph_delete_edge_sql(collection, edge_id)?;
         self.simple_query_raw(&sql).await?;
         Ok(())
     }
@@ -135,6 +130,26 @@ impl NodeDbRemote {
         let (columns, rows) = self.simple_query_raw(&sql).await?;
         crate::graph_dsl::decode_path_result(&columns, &rows)
     }
+}
+
+/// Build the SQL for `GRAPH DELETE EDGE`, rejecting any `EdgeId` with `seq != 0`.
+pub(crate) fn build_graph_delete_edge_sql(
+    collection: &str,
+    edge_id: &EdgeId,
+) -> NodeDbResult<String> {
+    if edge_id.seq != 0 {
+        return Err(NodeDbError::bad_request(format!(
+            "graph_delete_edge: EdgeId seq must be 0, got {}",
+            edge_id.seq
+        )));
+    }
+    let coll = quote_string_literal(collection);
+    let src = quote_string_literal(edge_id.src.as_str());
+    let dst = quote_string_literal(edge_id.dst.as_str());
+    let label = quote_string_literal(&edge_id.label);
+    Ok(format!(
+        "GRAPH DELETE EDGE IN {coll} FROM {src} TO {dst} TYPE {label}"
+    ))
 }
 
 /// Build the SQL for `SHOW GRAPH STATS`. Collection and `as_of` are both
@@ -253,5 +268,36 @@ mod tests {
     fn build_sql_escapes_single_quotes() {
         let sql = build_graph_stats_sql(Some("it's"), None);
         assert_eq!(sql, "SHOW GRAPH STATS 'it''s'");
+    }
+
+    #[test]
+    fn delete_edge_sql_accepts_seq_zero() {
+        let edge_id = EdgeId::try_first(
+            NodeId::try_new("alice").expect("valid"),
+            NodeId::try_new("bob").expect("valid"),
+            "KNOWS",
+        )
+        .expect("valid");
+        let sql = build_graph_delete_edge_sql("social", &edge_id).expect("seq 0 accepted");
+        assert_eq!(
+            sql,
+            "GRAPH DELETE EDGE IN 'social' FROM 'alice' TO 'bob' TYPE 'KNOWS'"
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn delete_edge_rejects_nonzero_seq() {
+        let edge_id = EdgeId::try_with_seq(
+            NodeId::try_new("alice").expect("valid"),
+            NodeId::try_new("bob").expect("valid"),
+            "KNOWS",
+            1,
+        )
+        .expect("valid");
+        let err = build_graph_delete_edge_sql("social", &edge_id)
+            .expect_err("non-zero seq must be rejected");
+        assert_eq!(err.code(), nodedb_types::error::ErrorCode::BAD_REQUEST);
+        assert!(err.message().contains("seq must be 0"));
     }
 }

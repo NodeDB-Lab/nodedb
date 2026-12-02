@@ -6,7 +6,8 @@
 //! Data Plane scans the inner side where its rows live. The outer side reads
 //! another collection, or needs the coordinator (a set operation, a
 //! post-processed body, a gather). It is materialized here on the vShards
-//! that own it and embedded as a `ProviderScan` of its rows.
+//! that own it and embedded as a `ProviderScan` of its rows. Each ON
+//! subquery of a LEFT LATERAL is materialized the same way.
 
 use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
 
@@ -26,7 +27,7 @@ use super::post_process_arm::{ChildRows, materialize_child_rows, provider_scan_o
 /// plan is materialized on the coordinator, and its rows replace it.
 pub(super) async fn resolve_lateral_outer(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     mut plan: PhysicalPlan,
 ) -> crate::Result<Resolved> {
@@ -34,11 +35,13 @@ pub(super) async fn resolve_lateral_outer(
         QueryOp::LateralTopK {
             outer_plan,
             inner_collection,
+            on_subqueries,
             ..
         }
         | QueryOp::LateralLoop {
             outer_plan,
             inner_collection,
+            on_subqueries,
             ..
         },
     ) = &mut plan
@@ -49,32 +52,40 @@ pub(super) async fn resolve_lateral_outer(
             ctx.tenant_id,
             inner_collection.as_str(),
         )?;
-        if let Some(name) = unfilled_provider(outer_plan) {
-            // Provider rows are identity-scoped. They are filled before
-            // resolution, where the request identity is live.
-            return Err(crate::Error::Internal {
-                detail: format!(
-                    "LATERAL: the outer relation '{name}' reached resolution without its rows"
-                ),
-            });
-        }
-        if !holds_rows(outer_plan) {
-            let outer = (**outer_plan).clone();
-            match materialize_child_rows(state, ctx, captures, outer).await? {
-                ChildRows::Rows { rows, sources } => {
-                    **outer_plan = provider_scan_of_rows(rows, sources)
-                }
-                ChildRows::Passthrough(_) => {
-                    return Err(crate::Error::Internal {
-                        detail:
-                            "LATERAL: the outer side resolved to a final result instead of rows"
-                                .to_string(),
-                    });
-                }
-            }
+        materialize_rows_of(state, ctx, captures, outer_plan, "the outer side").await?;
+        for on in on_subqueries.iter_mut() {
+            materialize_rows_of(state, ctx, captures, &mut on.plan, "an ON subquery").await?;
         }
     }
     Ok(Resolved::Plan(Box::new(plan)))
+}
+
+/// Replace `side`, a plan the LATERAL join runs in process, with a
+/// `ProviderScan` of its rows. A plan that already holds its rows stays.
+/// `label` names the plan in the error.
+async fn materialize_rows_of(
+    state: &SharedState,
+    ctx: ReadScope<'_>,
+    captures: &mut Vec<DistributedReadCapture>,
+    side: &mut PhysicalPlan,
+    label: &str,
+) -> crate::Result<()> {
+    if let Some(name) = unfilled_provider(side) {
+        // Provider rows are identity-scoped. They are filled before
+        // resolution, where the request identity is live.
+        return Err(crate::Error::Internal {
+            detail: format!(
+                "LATERAL: the relation '{name}' of {label} reached resolution without its rows"
+            ),
+        });
+    }
+    if holds_rows(side) {
+        return Ok(());
+    }
+    let ChildRows { rows, sources } =
+        materialize_child_rows(state, ctx, captures, side.clone()).await?;
+    *side = provider_scan_of_rows(rows, sources);
+    Ok(())
 }
 
 /// Whether `plan` is a `ProviderScan` that carries its rows, which runs on
@@ -124,13 +135,15 @@ mod tests {
         (state, directory)
     }
 
-    fn scope() -> ReadScope {
+    fn scope() -> ReadScope<'static> {
         ReadScope {
             database_id: DB,
             tenant_id: TENANT,
             trace_id: TraceId::ZERO,
             txn_id: None,
             linearizable: false,
+            requester: None,
+            allow_local_spill: false,
         }
     }
 
@@ -140,9 +153,14 @@ mod tests {
             outer_alias: "o".into(),
             inner_collection: QualifiedCollection::new(DB, inner),
             inner_filters: Vec::new(),
+            inner_order_by: Vec::new(),
+            inner_limit: usize::MAX,
+            inner_computed: Vec::new(),
             correlation_predicates: Vec::new(),
             lateral_alias: "x".into(),
             projection: Vec::new(),
+            join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join: false,
             outer_row_cap: 10,
             inner_system_time: SystemTimeScope::Current,

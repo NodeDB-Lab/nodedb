@@ -16,33 +16,42 @@ pub(in crate::data::executor) type KvStoredRow<'a> = (&'a [u8], &'a [u8]);
 impl CoreLoop {
     /// Build a KV write's `RETURNING` response from the rows it just stored.
     /// Row shape comes from
-    /// [`crate::data::executor::scan_normalize::kv_row_to_doc`], the same
-    /// helper KV scans use, so it is byte-identical to what `SELECT` on that
-    /// key produces. A body that fails to decode fails the statement rather
-    /// than substitute a bare `{key}` that hides an unreadable stored value.
+    /// [`crate::data::executor::scan_normalize::kv_row_to_doc_with_shape`], the
+    /// same helper KV scans use, so it is byte-identical to what `SELECT` on
+    /// that key produces. A body that fails to decode fails the statement
+    /// rather than substitute a bare `{key}` that hides an unreadable stored
+    /// value.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::data::executor) fn kv_stored_returning_response(
         &self,
         task: &ExecutionTask,
+        did: u64,
+        tid: u64,
+        collection: &str,
         spec: &ReturningSpec,
         rls_filters: &[u8],
         rows: &[KvStoredRow<'_>],
     ) -> Response {
-        match kv_stored_rows_payload(spec, rls_filters, rows, &self.crs_context()) {
+        match self.kv_stored_rows_payload(did, tid, collection, spec, rls_filters, rows) {
             Ok(payload) => self.response_with_payload(task, payload),
             Err(e) => self.response_error(task, e),
         }
     }
-}
 
-/// The `RowsPayload` blob a KV write's `RETURNING` clause projects. Split
-/// from [`CoreLoop::kv_stored_returning_response`] so the resolve-before-
-/// propose path can decide the same payload without holding a `Response`.
-pub(in crate::data::executor) fn kv_stored_rows_payload(
-    spec: &ReturningSpec,
-    rls_filters: &[u8],
-    rows: &[KvStoredRow<'_>],
-    crs: &nodedb_crs::CrsContext<'_>,
-) -> crate::Result<Vec<u8>> {
-    let docs = returning_stored_docs::kv_stored_docs(rows)?;
-    encode_stored_rows_payload(spec, rls_filters, &docs, crs)
+    /// The `RowsPayload` blob a KV write's `RETURNING` clause projects. Split
+    /// from [`CoreLoop::kv_stored_returning_response`] so the resolve-before-
+    /// propose path can decide the same payload without holding a `Response`.
+    pub(in crate::data::executor) fn kv_stored_rows_payload(
+        &self,
+        did: u64,
+        tid: u64,
+        collection: &str,
+        spec: &ReturningSpec,
+        rls_filters: &[u8],
+        rows: &[KvStoredRow<'_>],
+    ) -> crate::Result<Vec<u8>> {
+        let shape = self.kv_row_shape_of(did, tid, collection);
+        let docs = returning_stored_docs::kv_stored_docs(rows, shape.as_shape())?;
+        encode_stored_rows_payload(spec, rls_filters, &docs, &self.crs_context())
+    }
 }

@@ -45,7 +45,7 @@ pub(super) struct AggregateFields {
 /// full relation and no Exchange reaches a Data-Plane core.
 pub(super) async fn resolve_aggregate_input(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     fields: AggregateFields,
 ) -> crate::Result<Resolved> {
@@ -90,9 +90,6 @@ pub(super) async fn resolve_aggregate_input(
         return Ok(rebuild(input));
     }
 
-    let (rows, sources) = match materialize_child_rows(state, ctx, captures, *input).await? {
-        ChildRows::Rows { rows, sources } => (rows, sources),
-        ChildRows::Passthrough(resolved) => return Ok(resolved),
-    };
+    let ChildRows { rows, sources } = materialize_child_rows(state, ctx, captures, *input).await?;
     Ok(rebuild(Box::new(provider_scan_of_rows(rows, sources))))
 }

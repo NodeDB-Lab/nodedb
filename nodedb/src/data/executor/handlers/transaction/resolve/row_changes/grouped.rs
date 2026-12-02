@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use nodedb_array::types::ArrayId;
 use nodedb_physical::physical_plan::{ArrayOp, PhysicalPlan, TimeseriesOp};
 
-use super::super::columnar_image::ColumnarCollections;
+use super::super::classify::ColumnarCollections;
 use super::super::sink::ChangeSink;
 use super::entry::ResolveScope;
 use super::keyed::push_truncate;
@@ -96,7 +96,67 @@ impl CoreLoop {
         }
         Ok(())
     }
+}
 
+/// Collected array change targets from a streamed or in-memory plan walk.
+#[derive(Default)]
+pub(in crate::data::executor::handlers::transaction::resolve) struct ArrayChangeTargets {
+    pub arrays: BTreeMap<String, ArrayId>,
+}
+
+impl ArrayChangeTargets {
+    pub(in crate::data::executor::handlers::transaction::resolve) fn observe(
+        &mut self,
+        op: &ArrayOp,
+    ) {
+        if let ArrayOp::Put { array_id, .. } | ArrayOp::Delete { array_id, .. } = op {
+            let name = nodedb_types::QualifiedCollection::new(array_id.database_id, &array_id.name);
+            self.arrays
+                .insert(name.as_str().to_owned(), array_id.clone());
+        }
+    }
+}
+
+/// Collected timeseries change targets in deterministic plan order.
+#[derive(Default)]
+pub(in crate::data::executor::handlers::transaction::resolve) struct TimeseriesChangeTargets {
+    pub seen: Vec<(String, RedoRowKind)>,
+}
+
+impl TimeseriesChangeTargets {
+    pub(in crate::data::executor::handlers::transaction::resolve) fn observe(
+        &mut self,
+        op: &TimeseriesOp,
+    ) {
+        let (collection, kind) = match op {
+            TimeseriesOp::Ingest { collection, .. } => {
+                (collection.to_string(), RedoRowKind::Insert)
+            }
+            TimeseriesOp::Truncate { collection, .. } => {
+                (collection.to_string(), RedoRowKind::Delete)
+            }
+            _ => return,
+        };
+        if !self.seen.contains(&(collection.clone(), kind)) {
+            self.seen.push((collection, kind));
+        }
+    }
+
+    pub(in crate::data::executor::handlers::transaction::resolve) fn emit(
+        &self,
+        changes: &mut dyn ChangeSink,
+    ) {
+        for (collection, kind) in &self.seen {
+            changes.push(RedoRowChange {
+                collection: collection.clone(),
+                row: EVERY_ROW.to_owned(),
+                kind: *kind,
+            });
+        }
+    }
+}
+
+impl CoreLoop {
     /// Arrays, named as every row change names its collection: qualified for
     /// the array's database. A cell existed when the array's committed state
     /// holds it. An array this core never opened holds no cell.
@@ -106,21 +166,26 @@ impl CoreLoop {
         plans: &[PhysicalPlan],
         changes: &mut dyn ChangeSink,
     ) -> crate::Result<()> {
-        let mut arrays: BTreeMap<String, &ArrayId> = BTreeMap::new();
+        let mut targets = ArrayChangeTargets::default();
         for plan in plans {
-            if let PhysicalPlan::Array(
-                ArrayOp::Put { array_id, .. } | ArrayOp::Delete { array_id, .. },
-            ) = plan
-            {
-                let name =
-                    nodedb_types::QualifiedCollection::new(array_id.database_id, &array_id.name);
-                arrays.insert(name.as_str().to_owned(), array_id);
+            if let PhysicalPlan::Array(op) = plan {
+                targets.observe(op);
             }
         }
+        self.emit_array_row_changes(scope, &targets, changes)
+    }
+
+    /// Emit array row changes from pre-collected targets.
+    pub(in crate::data::executor::handlers::transaction::resolve) fn emit_array_row_changes(
+        &self,
+        scope: ResolveScope,
+        targets: &ArrayChangeTargets,
+        changes: &mut dyn ChangeSink,
+    ) -> crate::Result<()> {
         let Some(overlay) = self.array_txn_overlays.get(&scope.txn_id) else {
             return Ok(());
         };
-        for (name, array_id) in arrays {
+        for (name, array_id) in &targets.arrays {
             let mut kinds = KindsPresent::default();
             for cell in overlay.staged_cells(array_id) {
                 let (coord, _put) = cell?;
@@ -131,7 +196,7 @@ impl CoreLoop {
                 let existed = self.array_cell_exists(array_id, &coord?)?;
                 kinds.note(RedoRowKind::net(existed, false));
             }
-            kinds.push(&name, changes);
+            kinds.push(name, changes);
         }
         Ok(())
     }
@@ -157,25 +222,11 @@ impl CoreLoop {
 /// insert. A TRUNCATE deletes every row. Entries follow plan order, one per
 /// collection and kind.
 pub(super) fn timeseries_row_changes(plans: &[PhysicalPlan], changes: &mut dyn ChangeSink) {
-    let mut seen: Vec<(String, RedoRowKind)> = Vec::new();
+    let mut targets = TimeseriesChangeTargets::default();
     for plan in plans {
-        let (collection, kind) = match plan {
-            PhysicalPlan::Timeseries(TimeseriesOp::Ingest { collection, .. }) => {
-                (collection.to_string(), RedoRowKind::Insert)
-            }
-            PhysicalPlan::Timeseries(TimeseriesOp::Truncate { collection, .. }) => {
-                (collection.to_string(), RedoRowKind::Delete)
-            }
-            _ => continue,
-        };
-        if seen.contains(&(collection.clone(), kind)) {
-            continue;
+        if let PhysicalPlan::Timeseries(op) = plan {
+            targets.observe(op);
         }
-        seen.push((collection.clone(), kind));
-        changes.push(RedoRowChange {
-            collection,
-            row: EVERY_ROW.to_owned(),
-            kind,
-        });
     }
+    targets.emit(changes);
 }

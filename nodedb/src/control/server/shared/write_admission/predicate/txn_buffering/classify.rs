@@ -45,8 +45,6 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | DocumentOp::Register { .. }
             | DocumentOp::IndexLookup { .. }
             | DocumentOp::IndexedFetch { .. }
-            | DocumentOp::DropIndex { .. }
-            | DocumentOp::BackfillIndex { .. }
             | DocumentOp::EstimateCount { .. }
             | DocumentOp::MaterializeScan { .. }
             // Read-only classification pass issued by the Control-Plane expander itself.
@@ -54,6 +52,14 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             // Built by write-resolve on the autocommit path, proposed straight through Raft.
             | DocumentOp::ResolvedWrite { .. },
         ) => false,
+
+        // ---- Document: index DDL — encoded, but autocommit-only ----
+        // Like the KV and vector index DDL: each rides its own autocommit
+        // `DocumentIndexBuild` / `DocumentIndexRetire` record, and a
+        // transaction's redo record carries no index DDL.
+        PhysicalPlan::Document(DocumentOp::DropIndex { .. } | DocumentOp::BackfillIndex { .. }) => {
+            false
+        }
 
         // `Merge`/`UpdateFromJoin`/`InsertSelect` never reach the log — the
         // session expander stages them as point ops, and the log has no
@@ -132,7 +138,11 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | CrdtOp::ListDelete { .. }
             | CrdtOp::ListMove { .. }
             | CrdtOp::DocUpsert { .. }
-            | CrdtOp::DocDelete { .. },
+            | CrdtOp::DocDelete { .. }
+            | CrdtOp::DocDeleteMany { .. }
+            // Staged as an overlay marker, replayed through the live
+            // truncate at COMMIT, so ROLLBACK undoes it.
+            | CrdtOp::DocTruncate { .. },
         ) => true,
 
         // ---- Crdt: raw Apply is rejected in transactions; reads are not encoded ----
@@ -309,6 +319,7 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
         // ---- Query: coordinator-side data movement / joins / aggregates — all reads.
         PhysicalPlan::Query(
             QueryOp::Exchange(_)
+            | QueryOp::UnbudgetedScan(_)
             | QueryOp::ProviderScan { .. }
             | QueryOp::Aggregate { .. }
             | QueryOp::PartialAggregate { .. }
@@ -367,6 +378,8 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | MetaOp::QueryLastValue { .. }
             | MetaOp::VerifyHashChain { .. }
             | MetaOp::CalvinExecuteStatic { .. }
+            | MetaOp::CalvinStagePart { .. }
+            | MetaOp::CalvinStageFinish { .. }
             | MetaOp::CalvinExecutePassive { .. }
             | MetaOp::CalvinExecuteActive { .. }
             | MetaOp::RebuildIndex { .. }
@@ -382,8 +395,15 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | MetaOp::ReadRedoStreamPage { .. }
             | MetaOp::ResolveTxnPart { .. }
             | MetaOp::ApplyTransactionRedo { .. }
-            | MetaOp::RestoreRedo(_),
+            | MetaOp::RestoreRedo(_)
+            | MetaOp::StageSourcePage { .. }
+            | MetaOp::ClassifyStagedWrite { .. },
         ) => false,
+
+        // ---- Meta: sync refusal — encoded, but autocommit-only ----
+        // A sync session proposes it on its own `SyncRefuse` entry. No
+        // transaction carries it.
+        PhysicalPlan::Meta(MetaOp::SyncRefuse { .. }) => false,
 
         // ---- Array reads / DDL / Flush: `to_replicated_entry` returns `None` — matches oracle.
         PhysicalPlan::Array(
@@ -593,6 +613,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::PointInsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -605,6 +626,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::PointDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -627,6 +649,7 @@ mod tests {
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::Scan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -649,6 +672,7 @@ mod tests {
                 upper: None,
                 limit: 0,
                 rls_filters: Vec::new(),
+                with_valid_time: false,
             }),
             PhysicalPlan::Document(DocumentOp::Register {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -665,6 +689,9 @@ mod tests {
                 declared_key: None,
                 text_fields: nodedb_physical::physical_plan::TextFieldSet::default(),
                 incarnation: nodedb_types::Hlc::ZERO,
+                digest: 0,
+                added_columns: Vec::new(),
+                pending: None,
             }),
             PhysicalPlan::Document(DocumentOp::IndexLookup {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -684,18 +711,6 @@ mod tests {
                 sort_keys: Vec::new(),
                 system_time: SystemTimeScope::Current,
             }),
-            PhysicalPlan::Document(DocumentOp::DropIndex {
-                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
-                field: "f".into(),
-            }),
-            PhysicalPlan::Document(DocumentOp::BackfillIndex {
-                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
-                path: "$.f".into(),
-                is_array: false,
-                unique: false,
-                case_insensitive: false,
-                predicate: None,
-            }),
             PhysicalPlan::Document(DocumentOp::EstimateCount {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 field: "f".into(),
@@ -710,6 +725,8 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_time: None,
+                on_conflict_valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BatchUpsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -720,6 +737,8 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_times: vec![None; 2],
+                on_conflict_valid_time: Default::default(),
             }),
             // BulkUpdate / BulkDelete: non-OLLP (both None) — the buffered case.
             PhysicalPlan::Document(DocumentOp::BulkUpdate {
@@ -734,6 +753,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BulkDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -776,6 +796,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_times: Vec::new(),
             }),
         ];
         for p in &plans {
@@ -801,6 +822,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BulkDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -831,6 +853,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BulkDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -1052,6 +1075,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         });
         assert!(!plan_requires_txn_buffering(&plan));
     }
@@ -1134,6 +1158,7 @@ mod tests {
                 surrogate: Surrogate::new(1),
                 partial: false,
                 verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+                valid_time: Default::default(),
                 returning: None,
                 rls_filters: Vec::new(),
             }),
@@ -1141,6 +1166,15 @@ mod tests {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 document_id: "d".into(),
                 surrogate: Some(Surrogate::new(1)),
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                targets: vec![nodedb_physical::physical_plan::CrdtDeleteTarget {
+                    document_id: "d".into(),
+                    surrogate: Some(Surrogate::new(1)),
+                }],
                 returning: None,
                 rls_filters: Vec::new(),
             }),
@@ -1330,6 +1364,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::Put {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 key: Vec::new(),
                 value: Vec::new(),
                 ttl_ms: 0,
@@ -1340,6 +1375,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::Insert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 key: Vec::new(),
                 value: Vec::new(),
                 ttl_ms: 0,
@@ -1349,6 +1385,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::InsertIfAbsent {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 key: Vec::new(),
                 value: Vec::new(),
                 ttl_ms: 0,
@@ -1358,6 +1395,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 key: Vec::new(),
                 value: Vec::new(),
                 ttl_ms: 0,
@@ -1377,6 +1415,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::PredicateUpdate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 filters: Vec::new(),
                 updates: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
@@ -1403,6 +1442,7 @@ mod tests {
                 sort_keys: Vec::new(),
                 surrogate_ceiling: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                sync_envelopes: false,
             }),
             PhysicalPlan::Kv(KvOp::Expire {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -1427,6 +1467,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::BatchPut {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 entries: Vec::new(),
                 ttl_ms: 0,
                 intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
@@ -1443,6 +1484,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::FieldSet {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 key: Vec::new(),
                 updates: Vec::new(),
                 surrogate: Surrogate::new(1),
@@ -1453,6 +1495,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::Incr {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 key: Vec::new(),
                 delta: 0,
                 ttl_ms: 0,
@@ -1462,6 +1505,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::IncrFloat {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 key: Vec::new(),
                 delta: "0".into(),
                 surrogate: Surrogate::new(1),
@@ -1470,6 +1514,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::Cas {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 key: Vec::new(),
                 expected: Vec::new(),
                 new_value: Vec::new(),
@@ -1478,6 +1523,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::GetSet {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 key: Vec::new(),
                 new_value: Vec::new(),
                 surrogate: Surrogate::new(1),
@@ -1486,6 +1532,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::Transfer {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 source_key: Vec::new(),
                 dest_key: Vec::new(),
                 field: "f".into(),
@@ -1496,6 +1543,7 @@ mod tests {
             }),
             PhysicalPlan::Kv(KvOp::TransferItem {
                 source_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "s"),
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 dest_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "d"),
                 item_key: Vec::new(),
                 dest_key: Vec::new(),
@@ -1611,6 +1659,7 @@ mod tests {
                 pks: Vec::new(),
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+                provenance: None,
             }),
             PhysicalPlan::Columnar(ColumnarOp::MaterializeScan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -1800,6 +1849,7 @@ mod tests {
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             }),
             PhysicalPlan::Query(QueryOp::Aggregate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -1927,9 +1977,12 @@ mod tests {
                 inner_filters: Vec::new(),
                 inner_order_by: Vec::new(),
                 inner_limit: 0,
+                inner_computed: Vec::new(),
                 correlation_keys: Vec::new(),
                 lateral_alias: "l".into(),
                 projection: Vec::new(),
+                join_filters: Vec::new(),
+                on_subqueries: Vec::new(),
                 left_join: false,
                 inner_system_time: nodedb_types::SystemTimeScope::Current,
             }),
@@ -1938,9 +1991,14 @@ mod tests {
                 outer_alias: "o".into(),
                 inner_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "i"),
                 inner_filters: Vec::new(),
+                inner_order_by: Vec::new(),
+                inner_limit: usize::MAX,
+                inner_computed: Vec::new(),
                 correlation_predicates: Vec::new(),
                 lateral_alias: "l".into(),
                 projection: Vec::new(),
+                join_filters: Vec::new(),
+                on_subqueries: Vec::new(),
                 left_join: false,
                 outer_row_cap: 0,
                 inner_system_time: nodedb_types::SystemTimeScope::Current,
@@ -2159,10 +2217,47 @@ mod tests {
                 part: 0,
                 max_part_bytes: 1024,
             }),
+            PhysicalPlan::Meta(MetaOp::StageSourcePage {
+                txn_id: TxnId::new(1),
+                stage_id: 1,
+                source_label: "src".into(),
+                join_col: "id".into(),
+                page_index: 0,
+                rows: Vec::new(),
+            }),
+            PhysicalPlan::Meta(MetaOp::ClassifyStagedWrite {
+                txn_id: TxnId::new(1),
+                stage_id: 1,
+                op: Box::new(DocumentOp::Truncate {
+                    collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                    restart_identity: false,
+                    resolved_sum_targets: Vec::new(),
+                    declared_primary_key: None,
+                }),
+                part: 0,
+                max_part_bytes: 1024,
+                stage_direct: false,
+            }),
         ];
         for p in &plans {
             assert_matches_oracle(p);
         }
+    }
+
+    /// A sync refusal replicates on its own entry and never rides a
+    /// transaction.
+    #[test]
+    fn a_sync_refusal_is_encoded_but_not_buffered() {
+        assert_encoded_but_not_buffered(&PhysicalPlan::Meta(MetaOp::SyncRefuse {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+            provenance: nodedb_types::sync::wire::SyncProvenance {
+                producer_id: 1,
+                epoch: 1,
+                stream_id: 2,
+                seq: 3,
+            },
+            violation: nodedb_types::sync::violation::ViolationType::PermissionDenied,
+        }));
     }
 
     #[test]
@@ -2400,6 +2495,7 @@ mod tests {
                 restart_identity: false,
                 system_from: None,
                 erase_history: false,
+                provenance: None,
             }),
             PhysicalPlan::Timeseries(TimeseriesOp::Truncate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -2423,6 +2519,22 @@ mod tests {
             PhysicalPlan::Kv(KvOp::DropIndex {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 field: "f".into(),
+            }),
+            PhysicalPlan::Document(DocumentOp::DropIndex {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                field: "f".into(),
+                owner: nodedb_physical::physical_plan::DocIndexOwner::Declared,
+                fence: nodedb_physical::physical_plan::DocIndexFence::default(),
+            }),
+            PhysicalPlan::Document(DocumentOp::BackfillIndex {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+                path: "$.f".into(),
+                is_array: false,
+                unique: false,
+                case_insensitive: false,
+                predicate: None,
+                owner: nodedb_physical::physical_plan::DocIndexOwner::Declared,
+                fence: nodedb_physical::physical_plan::DocIndexFence::default(),
             }),
             PhysicalPlan::Vector(VectorOp::SetParams {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

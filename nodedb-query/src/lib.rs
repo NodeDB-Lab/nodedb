@@ -19,6 +19,7 @@ pub mod expr_parse;
 pub mod functions;
 pub mod fusion;
 pub mod geo_functions;
+pub mod join_match;
 pub mod json_expr;
 pub mod json_ops;
 pub mod metadata_filter;
@@ -34,9 +35,10 @@ pub mod text_search;
 pub mod ts_functions;
 pub mod value_ops;
 pub mod window;
+pub mod working_field;
 
 pub use chunk_text::{ChunkError, ChunkStrategy, TextChunk, chunk_text};
-pub use expr::{BinaryOp, CastType, ComputedColumn, EvalError, SqlExpr};
+pub use expr::{BinaryOp, CastType, ComputedColumn, EvalError, RowLookup, SqlExpr};
 pub use fusion::{
     DEFAULT_RRF_K, FusedResult, RankedResult, reciprocal_rank_fusion,
     reciprocal_rank_fusion_linear, reciprocal_rank_fusion_weighted,
@@ -47,6 +49,6 @@ pub use numeric_sum::ExactSum;
 pub use partition_hash::{partition_hash, partition_hash_seeded};
 pub use scan_filter::ScanFilter;
 pub use window::{
-    FrameBound, WINDOW_FUNCTION_NAMES, WindowError, WindowFrame, WindowFuncSpec,
+    FrameBound, WINDOW_FUNCTION_NAMES, WindowError, WindowFrame, WindowFuncSpec, WindowOrderKey,
     evaluate_window_functions, evaluate_window_functions_value,
 };

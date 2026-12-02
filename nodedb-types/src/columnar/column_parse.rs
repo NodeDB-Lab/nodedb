@@ -252,6 +252,18 @@ fn parse_decimal_typmod(params: &str) -> Result<DecimalTypmod, ColumnTypeParseEr
     Ok(DecimalTypmod::new(precision, scale)?)
 }
 
+/// The type text of a field with no declared type: an untyped
+/// `DEFINE FIELD`, or a field a schemaless insert named.
+pub const UNTYPED_DECLARED_TYPE: &str = "any";
+
+/// Whether a declared type string names no type: empty, or `any` as its
+/// leading token. Every reader of a stored field type decides "untyped"
+/// through this.
+pub fn is_untyped_declared_type(declared: &str) -> bool {
+    let token = bare_declared_token(declared);
+    token.is_empty() || token.eq_ignore_ascii_case(UNTYPED_DECLARED_TYPE)
+}
+
 /// The leading type token of a declared DDL type string.
 ///
 /// The cut is the first whitespace outside parentheses, so a parameter list

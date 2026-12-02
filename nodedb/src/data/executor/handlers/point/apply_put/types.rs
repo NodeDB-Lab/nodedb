@@ -62,6 +62,11 @@ pub(in crate::data::executor) struct PointPutParams<'a> {
     /// one (the UPSERT and MERGE update arms), and `InjectOnly` for redo
     /// replay and derived writes, which a commit already judged.
     pub guards: crate::data::executor::enforcement::typeguard::GuardScope<'a>,
+    /// The valid-time change this write makes to the row's current version.
+    /// An insert replaces both bounds. A write that names no valid time
+    /// passes the default and keeps the current version's interval. A
+    /// stamp in `apply_scope.bitemporal_stamps` overrides it.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
 }
 
 /// Row identity and durable ordering for an exact installed image.
@@ -193,6 +198,7 @@ pub(in crate::data::executor) fn map_enforcement_error(e: ErrorCode) -> crate::E
         | ErrorCode::NumericValueOutOfRange { .. }
         | ErrorCode::InvalidTextRepresentation { .. }
         | ErrorCode::DatatypeMismatch { .. }
+        | ErrorCode::CardinalityViolation { .. }
         | ErrorCode::InvalidDatetimeFormat { .. }
         | ErrorCode::InvalidArgumentForLogarithm { .. }
         | ErrorCode::InvalidArgumentForPowerFunction { .. }
@@ -204,6 +210,7 @@ pub(in crate::data::executor) fn map_enforcement_error(e: ErrorCode) -> crate::E
         | ErrorCode::BadRequest { .. }
         | ErrorCode::TransactionRollback { .. }
         | ErrorCode::SerializationConflict { .. }
+        | ErrorCode::StalePinnedSchema { .. }
         | ErrorCode::ActiveSqlTransaction { .. }
         | ErrorCode::DependentObjectsExist { .. }
         | ErrorCode::NodeLabelLimit { .. }

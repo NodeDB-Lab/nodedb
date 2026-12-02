@@ -314,6 +314,56 @@ impl MutationEngine {
         self.extract_pk_bytes(values)
     }
 
+    /// Encode the key of a row laid out in this engine's schema extended by
+    /// `trailing` columns after its last column.
+    ///
+    /// A transaction that adds columns lays its staged rows out this way. A
+    /// key column is never added later, so the key reads the same positions.
+    ///
+    /// `SchemaMismatch` when `values` does not hold one value per column of
+    /// the extended layout.
+    pub fn encode_pk_from_extended_row(
+        &self,
+        values: &[Value],
+        trailing: usize,
+    ) -> Result<Vec<u8>, ColumnarError> {
+        let width = self.schema.columns.len();
+        let expected = width + trailing;
+        if values.len() != expected {
+            return Err(ColumnarError::SchemaMismatch {
+                expected,
+                got: values.len(),
+            });
+        }
+        self.extract_pk_bytes(&values[..width])
+    }
+
+    /// Encode a row key as index bytes.
+    ///
+    /// A single-column key is that column's value. A composite key is a
+    /// `Value::Array` of every key column, in schema order. Both encode to
+    /// the bytes [`Self::encode_pk_from_row`] gives the row.
+    ///
+    /// `SchemaMismatch` when a composite key is not an array of one value
+    /// per key column.
+    pub fn encode_key(&self, key: &Value) -> Result<Vec<u8>, ColumnarError> {
+        self.require_primary_key()?;
+        let key_columns = self.pk_col_indices.len();
+        if key_columns > 1 {
+            let parts = match key {
+                Value::Array(parts) => parts.len(),
+                _ => 1,
+            };
+            if parts != key_columns {
+                return Err(ColumnarError::SchemaMismatch {
+                    expected: key_columns,
+                    got: parts,
+                });
+            }
+        }
+        Ok(encode_pk(key))
+    }
+
     // -- Internal helpers --
 
     /// Require a schema key before indexed row operations.

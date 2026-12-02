@@ -144,6 +144,11 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             Error::DatatypeMismatch { detail } => TypedClusterError::DataPlane {
                 code: nodedb_cluster::rpc_codec::DataPlaneErrorCode::DatatypeMismatch { detail },
             },
+            Error::CardinalityViolation { detail } => TypedClusterError::DataPlane {
+                code: nodedb_cluster::rpc_codec::DataPlaneErrorCode::CardinalityViolation {
+                    detail,
+                },
+            },
             Error::InvalidDatetimeFormat { detail } => TypedClusterError::DataPlane {
                 code: nodedb_cluster::rpc_codec::DataPlaneErrorCode::InvalidDatetimeFormat {
                     detail,
@@ -205,6 +210,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::BackupKeyMismatch
             | Error::QuotaOvercommit { .. }
             | Error::PlanError { .. }
+            | Error::PolicyUnenforceable { .. }
             | Error::FeatureNotSupported { .. }
             | Error::UndefinedFunction { .. }
             | Error::UndefinedObject { .. }
@@ -214,7 +220,12 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::TextColumn { .. }
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
+            | Error::AggregateInClause { .. }
+            | Error::InvalidColumnReference { .. }
+            | Error::UndefinedOperator { .. }
+            | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }
+            | Error::ReservedStrictField { .. }
             | Error::DivisionByZero
             | Error::DataException { .. }
             | Error::MixedSrid { .. }
@@ -256,6 +267,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::Ddl(_)
             | Error::DescriptorVersionAnomaly { .. }
             | Error::CollectionUnstamped { .. }
+            | Error::ConstraintScope { .. }
             | Error::CatalogIntegrityViolation { .. }
             | Error::Promql(_)
             | Error::DependentObjectsExist { .. }
@@ -280,7 +292,8 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::OllpExhausted { .. }
             | Error::MirrorReadOnly { .. }
             | Error::MirrorSyncTimeout { .. }
-            | Error::StaleReadNotLeader { .. }) => {
+            | Error::StaleReadNotLeader { .. }
+            | Error::WalReadOnly { .. }) => {
                 crate::control::cluster::data_plane_error_wire::numeric_typed(other)
             }
         }

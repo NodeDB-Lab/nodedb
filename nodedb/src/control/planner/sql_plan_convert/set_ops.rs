@@ -74,6 +74,7 @@ pub(super) fn convert_constant_result(
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         }),
         post_set_op: PostSetOp::None,
         txn_id: None,
@@ -82,7 +83,8 @@ pub(super) fn convert_constant_result(
 
 /// Lower `SqlPlan::Truncate` to the engine that stores the rows. The match
 /// is exhaustive over `EngineType`: a document-family collection clears its
-/// document store, a KV collection clears its hash index, a columnar or
+/// document store, a `crdt = true` one through the CRDT write path so its
+/// Loro rows leave with it, a KV collection clears its hash index, a columnar or
 /// spatial collection clears its mutation engine (spatial shares the
 /// columnar DML ops, so it shares the truncate op too), and a timeseries
 /// collection clears its memtable and partitions.
@@ -99,6 +101,15 @@ pub(super) fn convert_truncate(
     let collection = coll_qualified.as_str();
     let vshard = collection_key.vshard();
     let plan = match engine {
+        EngineType::DocumentSchemaless | EngineType::DocumentStrict
+            if super::dml::document_collection_is_crdt(ctx, collection_key)? =>
+        {
+            PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+                collection: qualified_collection,
+                restart_identity,
+                declared_primary_key: super::dml::declared_primary_key_name(ctx, collection_key)?,
+            })
+        }
         EngineType::DocumentSchemaless | EngineType::DocumentStrict => {
             PhysicalPlan::Document(DocumentOp::Truncate {
                 collection: qualified_collection,
@@ -120,6 +131,7 @@ pub(super) fn convert_truncate(
                 restart_identity,
                 system_from: None,
                 erase_history: false,
+                provenance: None,
             })
         }
         EngineType::Timeseries => PhysicalPlan::Timeseries(TimeseriesOp::Truncate {
@@ -294,8 +306,13 @@ pub(super) fn convert_subquery(
         database_id: ctx.database_id,
         plan: PhysicalPlan::Query(QueryOp::PostProcess {
             input: Box::new(child),
-            filters: super::filter::serialize_filters(filters)?,
-            projection: lower_subquery_projection(projection, window_functions)?,
+            // A filter over merged rows reads each field by its qualified key.
+            filters: if merged_doc_body {
+                super::filter::serialize_join_post_filters(filters)?
+            } else {
+                super::filter::serialize_filters(filters)?
+            },
+            projection: lower_subquery_projection(projection, window_functions, merged_doc_body)?,
             computed_columns: super::aggregate::extract_computed_columns(
                 projection,
                 window_functions,
@@ -330,9 +347,12 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
             | QueryOp::LateralTopK { .. }
             | QueryOp::LateralLoop { .. },
         ) => true,
+        // A tail that keeps every field passes its input's row keys through.
+        PhysicalPlan::Query(QueryOp::PostProcess {
+            input, projection, ..
+        }) => projection.is_empty() && is_merged_doc_body(input),
         PhysicalPlan::Query(
             QueryOp::ProviderScan { .. }
-            | QueryOp::PostProcess { .. }
             | QueryOp::SetOp { .. }
             | QueryOp::Aggregate { .. }
             | QueryOp::PartialAggregate { .. }
@@ -341,7 +361,8 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
             | QueryOp::ShuffleAggregateConsume { .. }
             | QueryOp::FacetCounts { .. }
             | QueryOp::RecursiveScan { .. }
-            | QueryOp::RecursiveValue { .. },
+            | QueryOp::RecursiveValue { .. }
+            | QueryOp::UnbudgetedScan(_),
         )
         | PhysicalPlan::Document(_)
         | PhysicalPlan::Vector(_)
@@ -363,6 +384,9 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
 ///
 /// A bare column keeps its unqualified name (the flattened row's column key); a
 /// star selects every column, so no column pruning is applied (empty = all).
+/// Over a join's merged rows (`merged_doc_body`) a qualified column keeps its
+/// qualifier, so it names one relation's field and DISTINCT compares only it.
+/// There a qualified star `q.*` keeps every field under the qualifier `q`.
 ///
 /// A computed item is projected under its alias: the tail evaluates the
 /// expression over the materialized rows and emits the value under that name,
@@ -379,20 +403,29 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
 pub(super) fn lower_subquery_projection(
     projection: &[Projection],
     window_functions: &[WindowSpec],
+    merged_doc_body: bool,
 ) -> crate::Result<Vec<String>> {
+    let row_key = |name: &str| {
+        if merged_doc_body {
+            name.to_string()
+        } else {
+            name.rsplit('.').next().unwrap_or(name).to_string()
+        }
+    };
     let mut names = Vec::with_capacity(projection.len() + window_functions.len());
     for p in projection {
         match p {
-            Projection::Column(qname) => {
-                names.push(qname.rsplit('.').next().unwrap_or(qname).to_string());
+            Projection::Column(qname) => names.push(row_key(qname)),
+            Projection::QualifiedStar(qualifier) if merged_doc_body => {
+                names.push(format!("{qualifier}.*"));
             }
             Projection::Star | Projection::QualifiedStar(_) => return Ok(Vec::new()),
             Projection::Computed { alias, .. } => names.push(alias.clone()),
             Projection::CpComputed { expr, .. } => {
                 for column in nodedb_sql::types::plan::referenced_columns(expr) {
-                    let bare = column.rsplit('.').next().unwrap_or(&column).to_string();
-                    if !names.contains(&bare) {
-                        names.push(bare);
+                    let key = row_key(&column);
+                    if !names.contains(&key) {
+                        names.push(key);
                     }
                 }
             }
@@ -494,6 +527,43 @@ mod tests {
                 "{engine:?} must lower to DocumentOp::Truncate, got {:?}",
                 tasks[0].plan
             );
+        }
+    }
+
+    /// A `crdt = true` document collection truncates through the CRDT write
+    /// path, so its Loro rows leave with the projection.
+    #[test]
+    fn convert_truncate_routes_a_crdt_collection_to_the_crdt_op() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::control::security::credential::CredentialStore::open(
+            &dir.path().join("system.redb"),
+        )
+        .expect("open credential store");
+        let mut stored =
+            crate::control::security::catalog::StoredCollection::stamped_for_test(0, "notes", "o");
+        stored.crdt = true;
+        store
+            .catalog()
+            .put_collection(crate::types::DatabaseId::DEFAULT, &stored)
+            .expect("put crdt collection");
+        let ctx = ConvertContext {
+            credentials: Some(std::sync::Arc::new(store)),
+            ..bare_ctx()
+        };
+        for engine in [EngineType::DocumentSchemaless, EngineType::DocumentStrict] {
+            let tasks = convert_truncate("notes", engine, true, TenantId::new(0), &ctx)
+                .expect("crdt truncate converts");
+            match &tasks[0].plan {
+                PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+                    collection,
+                    restart_identity,
+                    ..
+                }) => {
+                    assert_eq!(collection.as_str(), "notes");
+                    assert!(*restart_identity);
+                }
+                other => panic!("{engine:?} must lower to CrdtOp::DocTruncate, got {other:?}"),
+            }
         }
     }
 

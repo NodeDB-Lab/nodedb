@@ -2,12 +2,16 @@
 
 mod ack_decode;
 pub mod async_dispatch;
+pub mod authz_refusal;
 mod collection_request;
+pub mod columnar_delete_handler;
 pub mod columnar_handler;
+mod columnar_row_pk;
 pub mod definition_fanout;
 pub mod dlq;
 pub mod fts_handler;
 mod fts_session;
+pub(crate) mod inbound_body;
 pub mod kv_handler;
 pub(crate) mod kv_session;
 pub mod listener;

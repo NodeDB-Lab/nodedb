@@ -67,7 +67,18 @@ pub(super) fn add_keys(keys: &mut WriteKeys, op: &CrdtOp) -> crate::Result<()> {
             document_id,
             ..
         } => keys.row_id(collection.as_str(), document_id),
-        CrdtOp::ImportSnapshot { collection, .. } => keys.whole_collection(collection.as_str()),
+        CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            ..
+        } => {
+            for target in targets {
+                keys.row_id(collection.as_str(), &target.document_id);
+            }
+        }
+        CrdtOp::ImportSnapshot { collection, .. } | CrdtOp::DocTruncate { collection, .. } => {
+            keys.whole_collection(collection.as_str())
+        }
         CrdtOp::SetConstraints { collection, .. } | CrdtOp::DropConstraints { collection, .. } => {
             keys.rows(collection.as_str(), [])
         }
@@ -117,6 +128,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         };
         let mut keys = WriteKeys::default();
         assert!(matches!(
@@ -149,5 +161,41 @@ mod tests {
         for op in [set, drop] {
             assert_eq!(locks(&op), vec![(collection_key(), LockMode::Intent)]);
         }
+    }
+
+    #[test]
+    fn doc_delete_many_locks_every_target_row_and_collection_intent() {
+        let collection = QualifiedCollection::new(DatabaseId::DEFAULT, "docs");
+        let op = CrdtOp::DocDeleteMany {
+            collection,
+            targets: vec![
+                nodedb_physical::physical_plan::CrdtDeleteTarget {
+                    document_id: "a".into(),
+                    surrogate: Some(nodedb_types::Surrogate::new(1)),
+                },
+                nodedb_physical::physical_plan::CrdtDeleteTarget {
+                    document_id: "b".into(),
+                    surrogate: None,
+                },
+            ],
+            returning: None,
+            rls_filters: Vec::new(),
+        };
+        let keys = locks(&op);
+        assert!(keys.contains(&(collection_key(), LockMode::Intent)));
+        assert!(keys.contains(&(
+            LockKey::Kv {
+                collection: std::sync::Arc::from("docs"),
+                key: std::sync::Arc::from(super::super::set::row_id_key("a")),
+            },
+            LockMode::Exclusive
+        )));
+        assert!(keys.contains(&(
+            LockKey::Kv {
+                collection: std::sync::Arc::from("docs"),
+                key: std::sync::Arc::from(super::super::set::row_id_key("b")),
+            },
+            LockMode::Exclusive
+        )));
     }
 }

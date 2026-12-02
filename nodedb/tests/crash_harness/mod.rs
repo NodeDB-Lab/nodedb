@@ -32,6 +32,8 @@ mod pgwire;
 pub use pgwire::{RetryableSchemaChange, Session};
 #[path = "../support/mod.rs"]
 pub mod support;
+// The chunked commit the batched-install crash tests abort inside.
+pub mod redo_batched;
 pub mod vshards;
 
 /// Re-exported so a crash test can state its own filesystem precondition
@@ -295,7 +297,14 @@ impl CrashHarness {
         }
         let child = cmd
             .env("NODEDB_DATA_DIR", &self.data_dir_path)
-            .env("NODEDB_DATA_PLANE_CORES", "1")
+            .env(
+                "NODEDB_DATA_PLANE_CORES",
+                self.extra_env
+                    .iter()
+                    .rfind(|(k, _)| k == "NODEDB_DATA_PLANE_CORES")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("1"),
+            )
             .env("NODEDB_PORT_HTTP", self.http_port.to_string())
             .env("NODEDB_PORT_PGWIRE", self.pgwire_port.to_string())
             .env("NODEDB_PORT_NATIVE", self.native_port.to_string())

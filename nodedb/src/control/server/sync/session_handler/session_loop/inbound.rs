@@ -12,9 +12,12 @@ use crate::control::state::SharedState;
 use super::super::array::{build_array_inbound, dispatch_array_frame, is_array_frame};
 use super::super::engine_dispatch::{EngineOutcome, dispatch_engine_frame};
 use super::channels::{Flow, SessionChannels};
+use super::shape_reject::{requested_shape_id, send_shape_reject};
+use crate::control::server::sync::inbound_body::decode_inbound;
 use crate::control::server::sync::wire::{
     DeltaPushMsg, PresenceUpdateMsg, SyncFrame, SyncMessageType,
 };
+use nodedb_types::sync::wire::ShapeSnapshotRefusal;
 
 type Ws = WebSocketStream<tokio::net::TcpStream>;
 
@@ -42,13 +45,22 @@ pub(super) async fn handle_frame(ws: &mut Ws, ctx: InboundCtx<'_>, frame: &SyncF
     // Shape frames read collection data, so they require an authenticated
     // session exactly as the engine and CRDT frames below do.
     // `handle_shape_subscribe_async` refuses without an identity too, but the
-    // gate keeps unauthenticated traffic from reaching dispatch at all.
+    // gate keeps unauthenticated traffic from reaching dispatch at all. The
+    // refusal is a reject naming the shape, so the client does not wait.
     if matches!(
         frame.msg_type,
         SyncMessageType::ResyncRequest | SyncMessageType::ShapeSubscribe
     ) {
         if !session.authenticated {
-            return Flow::Continue;
+            let shape_id = requested_shape_id(session_id, frame);
+            return send_shape_reject(
+                ws,
+                session,
+                shape_id,
+                ShapeSnapshotRefusal::Unauthenticated,
+                "the session has not authenticated".into(),
+            )
+            .await;
         }
         let Some(shared) = shared.as_ref() else {
             return Flow::Continue;
@@ -67,7 +79,7 @@ pub(super) async fn handle_frame(ws: &mut Ws, ctx: InboundCtx<'_>, frame: &SyncF
         // update on one needs the collection's read grant. The update goes
         // to the channel's canonical name, the one the leave after a REVOKE
         // removes.
-        if let Some(mut msg) = frame.decode_body::<PresenceUpdateMsg>()
+        if let Some(mut msg) = decode_inbound::<PresenceUpdateMsg>(session_id, frame)
             && let Some(tenant_id) = session.tenant_id
             && let Some(channel) =
                 super::presence_gate::update_channel(session, shared, &msg.channel)
@@ -131,10 +143,8 @@ async fn handle_resync(
     // A resync request costs the snapshot read a subscribe costs, so it
     // draws from the same bucket. A refused one gets a retryable reject.
     if let Err(retry_after_ms) = session.snapshot_limiter.try_acquire() {
-        let shape_id = frame
-            .decode_body::<nodedb_types::sync::wire::ResyncRequestMsg>()
-            .map(|msg| msg.shape_id)
-            .unwrap_or_default();
+        // An undecodable request names no shape, so its reject carries none.
+        let shape_id = requested_shape_id(&session.session_id, frame);
         return send_rate_limited(ws, session, shape_id, retry_after_ms).await;
     }
     let response = crate::control::server::sync::async_dispatch::handle_resync_request_async(
@@ -154,15 +164,14 @@ async fn send_rate_limited(
     shape_id: String,
     retry_after_ms: u64,
 ) -> Flow {
-    let reject = nodedb_types::sync::wire::ShapeSnapshotRejectMsg {
+    send_shape_reject(
+        ws,
+        session,
         shape_id,
-        refusal: nodedb_types::sync::wire::ShapeSnapshotRefusal::RateLimited,
-        detail: format!("snapshot reads are rate limited; retry in {retry_after_ms} ms"),
-    };
-    match SyncFrame::try_encode(SyncMessageType::ShapeSnapshotReject, &reject) {
-        Some(frame) => Flow::from_send(send(ws, session, &frame).await),
-        None => Flow::Continue,
-    }
+        ShapeSnapshotRefusal::RateLimited,
+        format!("snapshot reads are rate limited; retry in {retry_after_ms} ms"),
+    )
+    .await
 }
 
 async fn handle_shape_subscribe(
@@ -173,18 +182,26 @@ async fn handle_shape_subscribe(
     session_id: &str,
     frame: &SyncFrame,
 ) -> Flow {
-    // Decoded once, for the rate-limit refusal, the presence join and the
-    // schema announce below.
-    let shape_sub_msg =
-        frame.decode_body::<crate::control::server::sync::wire::ShapeSubscribeMsg>();
+    // Decoded here for the rate-limit refusal, the presence join and the
+    // schema announce below. An undecodable subscribe names no shape, so its
+    // reject carries an empty shape ID.
+    let Some(shape_sub_msg) =
+        decode_inbound::<crate::control::server::sync::wire::ShapeSubscribeMsg>(session_id, frame)
+    else {
+        return send_shape_reject(
+            ws,
+            session,
+            String::new(),
+            ShapeSnapshotRefusal::MalformedRequest,
+            "the request body does not decode".into(),
+        )
+        .await;
+    };
 
     // Each subscribe costs a snapshot read, so a session sends them at a
     // bounded rate. A refused one gets a retryable reject.
     if let Err(retry_after_ms) = session.snapshot_limiter.try_acquire() {
-        let shape_id = shape_sub_msg
-            .as_ref()
-            .map(|msg| msg.shape.shape_id.clone())
-            .unwrap_or_default();
+        let shape_id = shape_sub_msg.shape.shape_id.clone();
         return send_rate_limited(ws, session, shape_id, retry_after_ms).await;
     }
 
@@ -204,16 +221,10 @@ async fn handle_shape_subscribe(
     }
 
     let database_id = session.database_id();
-    let collection = shape_sub_msg
-        .as_ref()
-        .and_then(|msg| msg.shape.collection())
-        .and_then(|name| {
-            crate::control::server::shared::request_collection::request_collection(
-                database_id,
-                name,
-            )
+    let collection = shape_sub_msg.shape.collection().and_then(|name| {
+        crate::control::server::shared::request_collection::request_collection(database_id, name)
             .ok()
-        });
+    });
     if let Some(coll) = collection {
         if channels.presence_registered
             && let Some(tenant) = session.tenant_id
@@ -299,7 +310,12 @@ async fn handle_crdt(
 ) -> Flow {
     // Decode the CRDT message once for authorization and final dispatch.
     let mut delta_msg = if frame.msg_type == SyncMessageType::DeltaPush {
-        frame.decode_body::<DeltaPushMsg>()
+        // An undecodable push names no mutation id, so no DeltaReject can
+        // answer it. Closing tells the client now, before its own timeout.
+        let Some(msg) = decode_inbound::<DeltaPushMsg>(&session.session_id, frame) else {
+            return Flow::Break;
+        };
+        Some(msg)
     } else {
         None
     };
@@ -424,4 +440,47 @@ async fn handle_crdt(
         session.record_delta_outcome(&r);
     }
     Flow::from_send(send(ws, session, &r).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    async fn server_socket() -> (Ws, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("local address");
+        let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (server, _) = server.expect("accept");
+        let ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        (ws, client.expect("connect"))
+    }
+
+    #[tokio::test]
+    async fn undecodable_delta_push_closes_the_session() {
+        let (mut ws, _client) = server_socket().await;
+        let mut session = SyncSession::new("garbage-delta".to_owned());
+        session.authenticated = true;
+        let mut channels = SessionChannels::default();
+        let shared = None;
+        // A MessagePack string body decodes as no DeltaPushMsg.
+        let frame = SyncFrame::try_encode(SyncMessageType::DeltaPush, &"not a message".to_string())
+            .expect("encode");
+
+        let flow = handle_frame(
+            &mut ws,
+            InboundCtx {
+                session: &mut session,
+                channels: &mut channels,
+                shared: &shared,
+                session_id: "garbage-delta",
+            },
+            &frame,
+        )
+        .await;
+
+        assert_eq!(flow, Flow::Break);
+        assert_eq!(session.mutations_processed, 0);
+    }
 }

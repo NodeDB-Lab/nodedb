@@ -187,9 +187,9 @@ impl From<crate::Error> for ErrorCode {
                 Self::InvalidArgumentForPowerFunction { detail }
             }
             // `42601` (syntax_error), as the Control Plane gives both.
-            crate::Error::BadRequest { detail } | crate::Error::PlanError { detail } => {
-                Self::BadRequest { detail }
-            }
+            crate::Error::BadRequest { detail }
+            | crate::Error::PlanError { detail }
+            | crate::Error::PolicyUnenforceable { detail } => Self::BadRequest { detail },
             // `0A000` (feature_not_supported), as the Control Plane gives both.
             crate::Error::FeatureNotSupported { detail } => Self::Unsupported { detail },
             unsupported @ crate::Error::CrossCollectionNotColocated { .. } => Self::Unsupported {
@@ -214,6 +214,7 @@ impl From<crate::Error> for ErrorCode {
             crate::Error::DataPlane(code) => code,
             // Class `22`, the class the Control Plane gives both.
             e @ (crate::Error::OffsetRegression { .. }
+            | crate::Error::ReservedStrictField { .. }
             | crate::Error::BackupTenantMismatch { .. }
             | crate::Error::InvalidLimitValue { .. }
             | crate::Error::MixedSrid { .. }
@@ -236,6 +237,8 @@ impl From<crate::Error> for ErrorCode {
             crate::Error::DatetimeFieldOverflow { detail } => {
                 Self::DatetimeFieldOverflow { detail }
             }
+            // `21000`, as the Control Plane gives it.
+            crate::Error::CardinalityViolation { detail } => Self::CardinalityViolation { detail },
             // `40000`, as the Control Plane gives it.
             e @ crate::Error::CalvinParticipantError => Self::TransactionRollback {
                 detail: e.to_string(),
@@ -299,7 +302,8 @@ impl From<crate::Error> for ErrorCode {
             crate::Error::QuotaOvercommit { .. }
             | crate::Error::TenantVectorDimExceeded { .. }
             | crate::Error::TenantGraphDepthExceeded { .. }
-            | crate::Error::StorageQuotaExceeded { .. } => Self::ResourcesExhausted,
+            | crate::Error::StorageQuotaExceeded { .. }
+            | crate::Error::WalReadOnly { .. } => Self::ResourcesExhausted,
             // Class `28` has no Data-Plane code. The nearest is the access
             // refusal, which keeps it a client error the client cannot retry.
             e @ (crate::Error::BackupKeyMismatch | crate::Error::SessionTokenExpired) => {
@@ -328,6 +332,10 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::WrongObjectType { .. }
             | crate::Error::AmbiguousColumn { .. }
             | crate::Error::UngroupedColumn { .. }
+            | crate::Error::AggregateInClause { .. }
+            | crate::Error::InvalidColumnReference { .. }
+            | crate::Error::UndefinedOperator { .. }
+            | crate::Error::InvalidFromReference { .. }
             | crate::Error::LimitExceeded { .. }
             | crate::Error::Promql(_)
             | crate::Error::SequencerUnavailable
@@ -379,6 +387,7 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::Ddl(_)
             | crate::Error::DescriptorVersionAnomaly { .. }
             | crate::Error::CollectionUnstamped { .. }
+            | crate::Error::ConstraintScope { .. }
             | crate::Error::CatalogIntegrityViolation { .. }
             | crate::Error::CascadeCycle { .. }) => Self::Internal {
                 detail: e.to_string(),

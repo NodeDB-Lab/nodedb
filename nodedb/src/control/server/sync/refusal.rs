@@ -36,6 +36,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
             | ErrorCode::RejectedAuthz { .. }
             | ErrorCode::ConflictRetry
             | ErrorCode::SerializationConflict { .. }
+            | ErrorCode::StalePinnedSchema { .. }
             | ErrorCode::CrdtFrontierMismatch { .. }
             | ErrorCode::ResourcesExhausted
             | ErrorCode::RejectedDanglingEdge { .. }
@@ -67,6 +68,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
             | ErrorCode::NumericValueOutOfRange { .. }
             | ErrorCode::InvalidTextRepresentation { .. }
             | ErrorCode::DatatypeMismatch { .. }
+            | ErrorCode::CardinalityViolation { .. }
             | ErrorCode::InvalidDatetimeFormat { .. }
             | ErrorCode::InvalidArgumentForLogarithm { .. }
             | ErrorCode::InvalidArgumentForPowerFunction { .. }
@@ -126,6 +128,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::BackupKeyMismatch
         | crate::Error::QuotaOvercommit { .. }
         | crate::Error::PlanError { .. }
+        | crate::Error::PolicyUnenforceable { .. }
         | crate::Error::FeatureNotSupported { .. }
         | crate::Error::UndefinedFunction { .. }
         | crate::Error::UndefinedObject { .. }
@@ -135,7 +138,12 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::TextColumn { .. }
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
+        | crate::Error::AggregateInClause { .. }
+        | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::UndefinedOperator { .. }
+        | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
+        | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero
         | crate::Error::DataException { .. }
         | crate::Error::MixedSrid { .. }
@@ -143,6 +151,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::NumericValueOutOfRange { .. }
         | crate::Error::InvalidTextRepresentation { .. }
         | crate::Error::DatatypeMismatch { .. }
+        | crate::Error::CardinalityViolation { .. }
         | crate::Error::InvalidDatetimeFormat { .. }
         | crate::Error::InvalidArgumentForLogarithm { .. }
         | crate::Error::InvalidArgumentForPowerFunction { .. }
@@ -186,6 +195,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::Ddl(_)
         | crate::Error::DescriptorVersionAnomaly { .. }
         | crate::Error::CollectionUnstamped { .. }
+        | crate::Error::ConstraintScope { .. }
         | crate::Error::CatalogIntegrityViolation { .. }
         | crate::Error::Promql(_)
         | crate::Error::DependentObjectsExist { .. }
@@ -209,7 +219,8 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::OllpExhausted { .. }
         | crate::Error::MirrorReadOnly { .. }
         | crate::Error::MirrorSyncTimeout { .. }
-        | crate::Error::StaleReadNotLeader { .. } => None,
+        | crate::Error::StaleReadNotLeader { .. }
+        | crate::Error::WalReadOnly { .. } => None,
     }
 }
 
@@ -253,7 +264,8 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         // Shed by a resource or rate gate: the class `53`.
         | crate::Error::VShardAdmissionCapacityExceeded { .. }
         | crate::Error::MemoryExhausted { .. }
-        | crate::Error::RateExceeded { .. } => true,
+        | crate::Error::RateExceeded { .. }
+        | crate::Error::WalReadOnly { .. } => true,
         crate::Error::DataPlane(code) => is_indeterminate_code(code),
         crate::Error::OllpExhausted { cause, .. } => match cause {
             crate::OllpExhaustedCause::PredicateDrift
@@ -297,6 +309,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::BackupKeyMismatch
         | crate::Error::QuotaOvercommit { .. }
         | crate::Error::PlanError { .. }
+        | crate::Error::PolicyUnenforceable { .. }
         | crate::Error::FeatureNotSupported { .. }
         | crate::Error::UndefinedFunction { .. }
         | crate::Error::UndefinedObject { .. }
@@ -306,7 +319,12 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::TextColumn { .. }
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
+        | crate::Error::AggregateInClause { .. }
+        | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::UndefinedOperator { .. }
+        | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
+        | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero
         | crate::Error::DataException { .. }
         | crate::Error::MixedSrid { .. }
@@ -314,6 +332,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::NumericValueOutOfRange { .. }
         | crate::Error::InvalidTextRepresentation { .. }
         | crate::Error::DatatypeMismatch { .. }
+        | crate::Error::CardinalityViolation { .. }
         | crate::Error::InvalidDatetimeFormat { .. }
         | crate::Error::InvalidArgumentForLogarithm { .. }
         | crate::Error::InvalidArgumentForPowerFunction { .. }
@@ -342,6 +361,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::Ddl(_)
         | crate::Error::DescriptorVersionAnomaly { .. }
         | crate::Error::CollectionUnstamped { .. }
+        | crate::Error::ConstraintScope { .. }
         | crate::Error::CatalogIntegrityViolation { .. }
         | crate::Error::Promql(_)
         | crate::Error::DependentObjectsExist { .. }
@@ -383,9 +403,11 @@ fn is_indeterminate_code(code: &ErrorCode) -> bool {
         | ErrorCode::RateExceeded { .. }
         | ErrorCode::TransactionRollback { .. } => true,
         // A sync hold is decided by the session that owns the stream before
-        // it reaches this classifier. Every other code is a verdict.
+        // it reaches this classifier. Every other code is a verdict. A
+        // stale-pin refusal is final on every replica: nothing applied.
         ErrorCode::RejectedConstraint { .. }
         | ErrorCode::RejectedPrevalidation { .. }
+        | ErrorCode::StalePinnedSchema { .. }
         | ErrorCode::SyncRejected { .. }
         | ErrorCode::SyncNotApplied { .. }
         | ErrorCode::NotFound
@@ -416,6 +438,7 @@ fn is_indeterminate_code(code: &ErrorCode) -> bool {
         | ErrorCode::NumericValueOutOfRange { .. }
         | ErrorCode::InvalidTextRepresentation { .. }
         | ErrorCode::DatatypeMismatch { .. }
+        | ErrorCode::CardinalityViolation { .. }
         | ErrorCode::InvalidDatetimeFormat { .. }
         | ErrorCode::InvalidArgumentForLogarithm { .. }
         | ErrorCode::InvalidArgumentForPowerFunction { .. }
@@ -598,6 +621,9 @@ mod tests {
             crate::Error::OllpExhausted {
                 retries: 3,
                 cause: crate::OllpExhaustedCause::PredicateDrift,
+            },
+            crate::Error::WalReadOnly {
+                detail: "no space left on device".into(),
             },
         ];
         for error in errors {

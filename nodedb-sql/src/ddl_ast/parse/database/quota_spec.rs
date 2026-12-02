@@ -90,6 +90,13 @@ pub(in crate::ddl_ast::parse) fn parse_quota_pairs(
                     ),
                 })?);
             }
+            "max_spill_bytes" => {
+                spec.max_spill_bytes = Some(val.parse::<u64>().map_err(|_| SqlError::Parse {
+                    detail: format!(
+                        "{context}: max_spill_bytes must be a non-negative integer, got '{val}'"
+                    ),
+                })?);
+            }
             "max_qps" => {
                 spec.max_qps = Some(val.parse::<u32>().map_err(|_| SqlError::Parse {
                     detail: format!(
@@ -141,8 +148,8 @@ pub(in crate::ddl_ast::parse) fn parse_quota_pairs(
                 return Err(SqlError::Parse {
                     detail: format!(
                         "{context}: unknown quota field '{other}'. \
-                         Valid fields: max_memory_bytes, max_storage_bytes, max_qps, \
-                         max_connections, cache_weight, priority_class, maintenance_cpu_pct"
+                         Valid fields: max_memory_bytes, max_storage_bytes, max_spill_bytes, \
+                         max_qps, max_connections, cache_weight, priority_class, maintenance_cpu_pct"
                     ),
                 });
             }
@@ -150,4 +157,29 @@ pub(in crate::ddl_ast::parse) fn parse_quota_pairs(
     }
 
     Ok(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_quota_spec_accepts_max_spill_bytes() {
+        let spec = parse_quota_spec(
+            "ALTER DATABASE prod SET QUOTA (max_spill_bytes = 67108864)",
+            "ALTER DATABASE SET QUOTA",
+        )
+        .expect("parse max_spill_bytes");
+        assert_eq!(spec.max_spill_bytes, Some(67_108_864));
+    }
+
+    #[test]
+    fn parse_quota_spec_rejects_non_integer_max_spill_bytes() {
+        let err = parse_quota_spec(
+            "ALTER DATABASE prod SET QUOTA (max_spill_bytes = abc)",
+            "ALTER DATABASE SET QUOTA",
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("max_spill_bytes"));
+    }
 }

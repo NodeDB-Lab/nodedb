@@ -24,7 +24,7 @@ use super::core::NodeDbPgHandler;
 use super::sql_split::split_sql_statements;
 use crate::control::server::shared::session::audit_context::AuditScope;
 use crate::control::server::shared::session::{SessionId, TransactionState};
-use crate::control::server::shared::txn_control::{TxnControl, classify as classify_txn_control};
+use nodedb_sql::txn_control::{TxnControl, classify as classify_txn_control};
 
 impl NodeDbPgHandler {
     /// Execute a SQL query: session state → identity → DDL check → quota → plan → perms → dispatch.
@@ -106,12 +106,9 @@ impl NodeDbPgHandler {
         // An aborted block refuses every other statement until it ends.
 
         if self.sessions.transaction_state(session_id) == TransactionState::Failed {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "25P02".to_owned(),
-                "current transaction is aborted, commands ignored until end of transaction block"
-                    .to_owned(),
-            ))));
+            return Err(super::super::types::error_to_pg(&crate::Error::from(
+                nodedb_types::NodeDbError::transaction_aborted(),
+            )));
         }
 
         if let Some(result) =
@@ -142,12 +139,12 @@ impl NodeDbPgHandler {
                     .execute_query_for_cursor(session_id, inner_sql, identity)
                     .await
                 {
-                    Ok(rows) => {
+                    Ok(mut result) => {
                         let spill_config =
                             crate::control::server::shared::session::cursor_spill::CursorSpillConfig::default();
-                        let rows =
+                        result.rows =
                             crate::control::server::shared::session::cursor_spill::enforce_cursor_limit(
-                                rows,
+                                result.rows,
                                 &spill_config,
                             )
                             .map_err(|e| {
@@ -160,7 +157,7 @@ impl NodeDbPgHandler {
                         self.sessions.declare_cursor(
                             session_id,
                             cursor_name,
-                            rows,
+                            result,
                             scrollable,
                             with_hold,
                         );

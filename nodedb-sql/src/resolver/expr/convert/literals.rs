@@ -30,7 +30,24 @@ pub(super) fn convert_typed_string(ts: &TypedString) -> Result<SqlExpr> {
     };
     match TypedKind::of(&ts.data_type)? {
         Some(kind) => Ok(SqlExpr::Literal(kind.parse_text(&raw)?)),
-        None => Ok(SqlExpr::Literal(SqlValue::String(raw))),
+        None => {
+            // `TEXT 'x'` is typed text, not an untyped literal: it keeps
+            // its cast, so a comparison types it as `text`.
+            let type_name = format!("{}", ts.data_type);
+            let text_typed = matches!(
+                nodedb_query::CastType::from_type_name(&type_name),
+                Some(nodedb_query::CastType::String)
+            ) || type_name.eq_ignore_ascii_case("bpchar");
+            let literal = SqlExpr::Literal(SqlValue::String(raw));
+            Ok(if text_typed {
+                SqlExpr::Cast {
+                    expr: Box::new(literal),
+                    to_type: type_name,
+                }
+            } else {
+                literal
+            })
+        }
     }
 }
 

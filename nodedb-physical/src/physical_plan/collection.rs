@@ -92,7 +92,8 @@ impl PhysicalPlan {
             | PhysicalPlan::Document(DocumentOp::Register { collection, .. })
             | PhysicalPlan::Document(DocumentOp::IndexLookup { collection, .. })
             | PhysicalPlan::Document(DocumentOp::IndexedFetch { collection, .. })
-            | PhysicalPlan::Document(DocumentOp::DropIndex { collection, .. }) => {
+            | PhysicalPlan::Document(DocumentOp::DropIndex { collection, .. })
+            | PhysicalPlan::Meta(MetaOp::SyncRefuse { collection, .. }) => {
                 Some(collection.as_str())
             }
             // Read-only resolve wrapper: it reports the wrapped ingest's
@@ -131,7 +132,8 @@ impl PhysicalPlan {
             PhysicalPlan::Vector(VectorOp::ResolveDirectWrite(inner)) => {
                 inner.direct_write_collection()
             }
-            // Exchange: recurse into the child plan to extract the collection.
+            // UnbudgetedScan / Exchange: recurse into the child plan to extract the collection.
+            PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => inner.collection(),
             PhysicalPlan::Query(QueryOp::Exchange(op)) => op.child.collection(),
             // PostProcess: recurse into the materialized input plan.
             PhysicalPlan::Query(QueryOp::PostProcess { input, .. }) => input.collection(),
@@ -201,6 +203,7 @@ mod tests {
             calvin: None,
             reads: Vec::new(),
             snapshot_ordinal: None,
+            pins: crate::physical_plan::RedoPins::default(),
         });
         assert_eq!(redo.collection(), None);
         assert_eq!(redo.named_collections(), vec!["a", "b"]);

@@ -22,9 +22,9 @@ use crate::control::server::shared::ddl::sqlstate::error_code_to_sqlstate;
 use crate::control::server::shared::session::{
     AbortReason, CommitOutcome, TxnDataPlane, commit, lifecycle,
 };
-use crate::control::server::shared::txn_control::TxnModes;
 use crate::control::state::SharedState;
 use nodedb_physical::physical_task::PhysicalTask;
+use nodedb_sql::txn_control::TxnModes;
 
 use super::super::super::dispatch_utils;
 use super::DispatchCtx;
@@ -97,18 +97,7 @@ pub(crate) fn handle_begin(ctx: &DispatchCtx<'_>, seq: u64, modes: &TxnModes) ->
             }
             NativeResponse::status_row(seq, "BEGIN")
         }
-        Err(e) => {
-            let message = match &e {
-                crate::Error::BadRequest { detail } => detail.clone(),
-                other => other.to_string(),
-            };
-            NativeResponse::error_with_code(
-                seq,
-                "25P02",
-                message,
-                crate::error_classify::classify(&e).code().0,
-            )
-        }
+        Err(e) => super::error_to_native(seq, &e),
     }
 }
 
@@ -132,21 +121,27 @@ pub(crate) async fn handle_commit(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResp
             let response = NativeResponse::status_row(seq, "COMMIT");
             super::sql_planned::mirror_confirmed(ctx, seq, sync_database, response).await
         }
+        CommitOutcome::RolledBack => NativeResponse::status_row(seq, "ROLLBACK"),
         CommitOutcome::Aborted { reason } => commit_abort_to_native(seq, &reason),
     }
 }
 
 pub(crate) async fn handle_rollback(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResponse {
     let dp = NativeTxnDp { state: ctx.state };
-    lifecycle::run_rollback(
+    // The session left the block either way. An error is reported: this
+    // node can still hold part of the rolled-back state.
+    match lifecycle::run_rollback(
         ctx.sessions,
         ctx.peer_addr.into(),
         ctx.identity,
         ctx.state,
         &dp,
     )
-    .await;
-    NativeResponse::status_row(seq, "ROLLBACK")
+    .await
+    {
+        Ok(()) => NativeResponse::status_row(seq, "ROLLBACK"),
+        Err(e) => super::error_to_native(seq, &e),
+    }
 }
 
 /// Map a neutral commit abort reason to the native error frame. A batch
@@ -162,12 +157,6 @@ fn commit_abort_to_native(seq: u64, reason: &AbortReason) -> NativeResponse {
             "40001",
             "could not serialize access due to concurrent update".to_owned(),
             nodedb_types::error::ErrorCode::WRITE_CONFLICT.0,
-        ),
-        AbortReason::NoTransaction => (
-            "25000",
-            "current transaction is aborted, commands ignored until end of transaction block"
-                .to_owned(),
-            nodedb_types::error::ErrorCode::BAD_REQUEST.0,
         ),
         AbortReason::BatchRejected { code } => {
             let code = code.clone().unwrap_or(ErrorCode::RejectedPrevalidation {

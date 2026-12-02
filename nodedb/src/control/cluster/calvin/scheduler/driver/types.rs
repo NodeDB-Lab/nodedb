@@ -121,9 +121,22 @@ pub(super) struct SliceScope {
     /// its verdict arrives, beside lower txns that have not applied. A
     /// TRUNCATE's resolve then misses their rows, so it waits for its turn.
     pub resolve_at_turn: bool,
+    /// The class's config pins this slice's writes and folds need, and the
+    /// CRS pin. The stage, the resolve and the redo carry them.
+    pub pins: std::sync::Arc<nodedb_physical::physical_plan::RedoPins>,
 }
 
 impl SliceScope {
+    /// The pins a stage or resolve request of this slice carries. `None`
+    /// for a slice of an unpinned class, which stages no write.
+    pub(super) fn request_pins(
+        &self,
+    ) -> Option<std::sync::Arc<nodedb_physical::physical_plan::RedoPins>> {
+        self.pins
+            .pinned()
+            .then(|| std::sync::Arc::clone(&self.pins))
+    }
+
     /// The scope of the local plans `plans`.
     pub(super) fn of_plans(plans: &[nodedb_physical::physical_plan::PhysicalPlan]) -> Self {
         Self {
@@ -147,6 +160,8 @@ impl SliceScope {
             origin: redo_origin(plans),
             body_only: false,
             resolve_at_turn: plans.iter().any(reads_whole_collection_at_resolve),
+            // The dispatch fills them from the class.
+            pins: Default::default(),
         }
     }
 }
@@ -168,7 +183,9 @@ fn redo_origin(
 /// the transaction's ordinal and reads no stored edge, and the cut hides by
 /// ordinal whatever this vShard installs before or after it. The rows'
 /// truncate on the collection's vShard still reads every row at resolve.
-fn reads_whole_collection_at_resolve(plan: &nodedb_physical::physical_plan::PhysicalPlan) -> bool {
+pub(super) fn reads_whole_collection_at_resolve(
+    plan: &nodedb_physical::physical_plan::PhysicalPlan,
+) -> bool {
     use nodedb_physical::physical_plan::{
         ColumnarOp, DocumentOp, KvOp, PhysicalPlan, TimeseriesOp, VectorOp,
     };
@@ -189,6 +206,15 @@ pub(in crate::control::cluster::calvin::scheduler::driver) enum CommitState {
     /// an abort verdict, on a COMMIT verdict for a slice with no write, or
     /// once the slice's stamped redo applies. A promotion stages it.
     Following,
+    /// Multi-part stage in progress on the leader: streams one non-empty local
+    /// part at a time via `CalvinStagePart`, awaiting each response before
+    /// dispatching the next part or transitioning to `Staged` for
+    /// `CalvinStageFinish`.
+    StagingParts {
+        /// Key in `Assembly.received` of the last part batch already
+        /// dispatched (`None` before dispatching the first part).
+        next_after: Option<u32>,
+    },
     /// Awaiting the validate-and-stage response, whose `stage_vote` carries
     /// the local commit vote.
     Staged,

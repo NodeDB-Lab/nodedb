@@ -244,3 +244,110 @@ fn cross_join_plans_with_no_keys() {
     assert!(on.is_empty());
     assert!(condition.is_none());
 }
+
+/// A position after a star counts the star's columns. Over a join the star
+/// lists the left relation's columns, then the right one's.
+#[test]
+fn a_position_after_a_star_sorts_by_the_column_it_counts_to() {
+    let sort_on = |column: String| format!("SortKey {{ expr: {column}");
+    let single = plan_select_sql("SELECT * FROM articles ORDER BY 3");
+    assert!(
+        debug(&single).contains("name: \"views\" }, ascending: true"),
+        "{single:?}"
+    );
+    let joined =
+        plan_select_sql("SELECT * FROM articles a JOIN articles b ON a.id = b.id ORDER BY 5");
+    assert!(
+        debug(&joined).contains(&sort_on(column("b", "title"))),
+        "{joined:?}"
+    );
+    match try_plan_select_sql("SELECT * FROM orders ORDER BY 1") {
+        Err(SqlError::FeatureNotSupported { detail }) => {
+            assert!(detail.contains("no fixed column list"), "{detail}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// A position on a star column names the stored column, never a SELECT
+/// alias of the same name, over one relation, a join and a LATERAL join.
+#[test]
+fn a_star_position_never_reads_an_alias_of_the_same_name() {
+    let sort_on = |column: String| format!("SortKey {{ expr: {column}");
+    for (sql, key) in [
+        (
+            "SELECT *, views + 1 AS title FROM articles ORDER BY 2",
+            bare_column("title"),
+        ),
+        (
+            "SELECT *, a.views + 1 AS title FROM articles a JOIN articles b ON a.id = b.id \
+             ORDER BY 2",
+            column("a", "title"),
+        ),
+        (
+            "SELECT *, x.views AS id FROM articles p, LATERAL (SELECT a.views FROM articles a \
+             WHERE a.id = p.id ORDER BY a.views LIMIT 1) x ORDER BY 1",
+            column("p", "id"),
+        ),
+    ] {
+        let plan = plan_select_sql(sql);
+        let rendered = debug(&plan);
+        assert!(rendered.contains(&sort_on(key)), "{sql}: {plan:?}");
+        assert!(
+            !rendered.contains("SortKey { expr: BinaryOp"),
+            "{sql}: {plan:?}"
+        );
+    }
+    let distinct = plan_select_sql(
+        "SELECT DISTINCT ON (2) *, views + 1 AS title FROM articles ORDER BY 2, views",
+    );
+    assert!(
+        debug(&distinct).contains(&format!("partition_by: [{}]", bare_column("title"))),
+        "{distinct:?}"
+    );
+}
+
+/// A grouped star lists its columns, each a GROUP BY key. A schemaless
+/// star has no column list to list.
+#[test]
+fn a_grouped_star_lists_its_columns() {
+    let plan = plan_select_sql("SELECT *, views + 1 AS title FROM articles GROUP BY 1, 2, 3");
+    let rendered = debug(&plan);
+    for name in ["id", "title", "views"] {
+        assert!(rendered.contains(&bare_column(name)), "{name}: {plan:?}");
+    }
+    assert!(rendered.contains("Aggregate {"), "{plan:?}");
+    match try_plan_select_sql("SELECT *, count(*) FROM orders GROUP BY id") {
+        Err(SqlError::FeatureNotSupported { detail }) => {
+            assert!(detail.contains("no fixed column list"), "{detail}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// A star beside an evaluated entry projects in a tail over the join's
+/// rows. The join keeps every merged field and evaluates nothing.
+#[test]
+fn a_star_beside_an_evaluated_entry_projects_over_the_join() {
+    for sql in [
+        "SELECT *, a.views + 1 AS t FROM articles a JOIN articles b ON a.id = b.id",
+        "SELECT *, a.views + 1 AS t FROM articles a JOIN articles b ON a.id = b.id ORDER BY 1",
+        "SELECT *, views + 1 AS t FROM articles WHERE id IN (SELECT id FROM orders)",
+    ] {
+        let plan = plan_select_sql(sql);
+        let SqlPlan::Subquery {
+            input, projection, ..
+        } = &plan
+        else {
+            panic!("{sql}: expected a tail, got {plan:?}");
+        };
+        assert!(
+            projection.iter().any(|p| matches!(p, Projection::Star)),
+            "{sql}: {plan:?}"
+        );
+        assert!(
+            matches!(input.as_ref(), SqlPlan::Join { projection, .. } if projection.is_empty()),
+            "{sql}: {plan:?}"
+        );
+    }
+}

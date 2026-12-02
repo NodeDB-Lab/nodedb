@@ -44,12 +44,14 @@ pub(crate) fn resolve_target_pk(
                 None => Ok(TargetPk::AutoRowId),
             }
         }
+        // A schemaless collection declares at most one key column: CREATE
+        // refuses a composite key on it.
         CollectionType::Document(DocumentMode::Schemaless) => Ok(TargetPk::Field {
             name: target
-                .declared_primary_key
-                .clone()
-                .unwrap_or_else(|| nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string()),
-            declared: target.declared_primary_key.is_some(),
+                .single_declared_key()
+                .unwrap_or(nodedb_types::DEFAULT_IDENTITY_COLUMN)
+                .to_string(),
+            declared: target.single_declared_key().is_some(),
         }),
         CollectionType::KeyValue(_) | CollectionType::Columnar(_) => Err(crate::Error::PlanError {
             detail: format!(

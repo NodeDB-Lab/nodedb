@@ -184,6 +184,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             detail: text(),
         },
         E::PlanError { detail: text() },
+        E::PolicyUnenforceable { detail: text() },
         E::FeatureNotSupported { detail: text() },
         E::WrongObjectType { detail: text() },
         E::UndefinedFunction { name: "f".into() },
@@ -217,9 +218,20 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             column: "id".into(),
         },
         E::UngroupedColumn { column: "x".into() },
+        E::AggregateInClause { clause: "WHERE" },
+        E::InvalidColumnReference {
+            detail: text(),
+            secondary: None,
+        },
+        E::UndefinedOperator { detail: text() },
+        E::InvalidFromReference { table: "u".into() },
         E::UnknownStrictField {
             collection: collection(),
             column: "x".into(),
+        },
+        E::ReservedStrictField {
+            collection: collection(),
+            column: "__valid_from_ms".into(),
         },
         E::DivisionByZero,
         E::DataException { detail: text() },
@@ -239,6 +251,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
         E::DatatypeMismatch { detail: text() },
         E::InvalidDatetimeFormat { detail: text() },
         E::DatetimeFieldOverflow { detail: text() },
+        E::CardinalityViolation { detail: text() },
         E::InvalidLimitValue {
             clause: "LIMIT",
             value: "-1".into(),
@@ -283,6 +296,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             max: 5,
         },
         E::Wal(nodedb_wal::WalError::Sealed),
+        E::WalReadOnly { detail: text() },
         E::Dispatch { detail: text() },
         E::DispatchCapacity {
             scope: crate::DispatchCapacityScope::QueueFull {
@@ -345,6 +359,13 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
             database_id: 1,
             tenant_id: 1,
             name: collection(),
+        },
+        E::ConstraintScope {
+            install_key: "7/c".into(),
+            refusal: crate::error::ConstraintScopeRefusal::CollectionMismatch {
+                constraint: "c_email_unique".into(),
+                collection: collection(),
+            },
         },
         E::CatalogIntegrityViolation {
             entry_kind: "PutCollection".into(),

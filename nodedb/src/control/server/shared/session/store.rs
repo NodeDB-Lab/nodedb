@@ -334,6 +334,7 @@ impl SessionStore {
             debug_assert_eq!(session.tx_buffer.len(), session.tx_lease_scopes.len());
             session.tx_buffer.clear();
             session.tx_lease_scopes.clear();
+            session.tx_dp_staged.clear();
             session.tx_body_tasks.clear();
             session.tx_ts_preview_rejected.clear();
             session.tx_snapshot = None;
@@ -393,10 +394,8 @@ impl SessionStore {
         up_to_version: u64,
     ) -> u32 {
         self.read_session(id, |session| {
-            session
-                .tx_lease_scopes
-                .iter()
-                .flatten()
+            super::transaction::buffer::unique_session_lease_scopes(session)
+                .into_iter()
                 .flat_map(|scope| scope.descriptor_versions().iter())
                 .filter(|(held, version)| held == descriptor && *version <= up_to_version)
                 .count() as u32
@@ -478,7 +477,13 @@ mod tests {
         store.declare_cursor(
             session,
             "previous_database_cursor".into(),
-            vec!["old row".into()],
+            crate::control::server::response_shape::types::ShapedRows::text_rows(
+                vec!["v".to_string()],
+                vec![serde_json::Map::from_iter([(
+                    "v".to_string(),
+                    serde_json::Value::from("old row"),
+                )])],
+            ),
             false,
             true,
         );

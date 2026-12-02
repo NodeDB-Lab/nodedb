@@ -90,6 +90,9 @@ impl CoreLoop {
         E: Into<ErrorCode>,
     {
         self.calvin
+            .stage_sessions
+            .remove(&(epoch, position, vshard_id));
+        self.calvin
             .commit_pending
             .remove(&(epoch, position, vshard_id));
         // The stage error is the refusal this replies with. A spill
@@ -142,6 +145,7 @@ pub(in crate::data::executor) mod test_support {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan,
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -157,6 +161,7 @@ pub(in crate::data::executor) mod test_support {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         };
         ExecutionTask::new(request)
@@ -187,6 +192,7 @@ pub(in crate::data::executor) mod test_support {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 
@@ -247,6 +253,7 @@ pub(in crate::data::executor) mod test_support {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         })
     }
 

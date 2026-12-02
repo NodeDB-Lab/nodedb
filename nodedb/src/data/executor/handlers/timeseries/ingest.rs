@@ -14,6 +14,7 @@
 
 use crate::bridge::envelope::{ErrorCode, Payload, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::ingest_valid_time::RowOrigin;
 use crate::data::executor::response_codec;
 use crate::engine::timeseries::columnar_memtable::{ColumnarMemtable, ColumnarMemtableConfig};
 use crate::engine::timeseries::ilp;
@@ -71,15 +72,7 @@ impl CoreLoop {
             });
         }
 
-        let governor_pressure = self
-            .governor
-            .try_reserve(
-                task.request.database_id,
-                tid,
-                nodedb_mem::EngineId::Timeseries,
-                0,
-            )
-            .is_err();
+        let governor_pressure = self.ts_engine_pressed();
         let resident = match live_resident {
             Some(live) => live.saturating_add(
                 simulation
@@ -103,19 +96,9 @@ impl CoreLoop {
     fn timeseries_input_refusal(
         &mut self,
         task: &crate::data::executor::task::ExecutionTask,
-        provenance: Option<&nodedb_types::sync::wire::SyncProvenance>,
         reason: String,
     ) -> Response {
-        match provenance {
-            Some(prov) => self.sync_reject_response(
-                task,
-                nodedb_types::sync::violation::ViolationType::ConstraintViolation {
-                    detail: reason,
-                },
-                prov,
-            ),
-            None => self.response_error(task, ErrorCode::RejectedPrevalidation { reason }),
-        }
+        self.response_error(task, ErrorCode::RejectedPrevalidation { reason })
     }
 
     pub(super) fn execute_ilp_ingest(&mut self, params: TimeseriesIngestParams<'_>) -> Response {
@@ -125,7 +108,7 @@ impl CoreLoop {
             collection,
             payload,
             wal_lsn,
-            provenance,
+            provenance: _,
             now_ms,
             mode,
             rls_write_check,
@@ -136,25 +119,18 @@ impl CoreLoop {
         let input = match std::str::from_utf8(payload) {
             Ok(input) => input,
             Err(_) => {
-                return self.timeseries_input_refusal(
-                    task,
-                    provenance,
-                    "ILP payload is not valid UTF-8".into(),
-                );
+                return self
+                    .timeseries_input_refusal(task, "ILP payload is not valid UTF-8".into());
             }
         };
         let lines = match ilp::parse_batch(input) {
             Ok(batch) => batch.into_lines(),
             Err(error) => {
-                return self.timeseries_input_refusal(task, provenance, error.to_string());
+                return self.timeseries_input_refusal(task, error.to_string());
             }
         };
         if lines.is_empty() {
-            return self.timeseries_input_refusal(
-                task,
-                provenance,
-                "no ILP data lines in payload".into(),
-            );
+            return self.timeseries_input_refusal(task, "no ILP data lines in payload".into());
         }
         if lines
             .iter()
@@ -162,7 +138,6 @@ impl CoreLoop {
         {
             return self.timeseries_input_refusal(
                 task,
-                provenance,
                 "ILP measurements must match the routed collection".into(),
             );
         }
@@ -191,6 +166,18 @@ impl CoreLoop {
         if let Err(error) =
             self.admit_declared_ts_values(task.request.database_id, tid, collection, &lines)
         {
+            return self.response_error(task, error);
+        }
+        // A line that sets a temporal column the wrong way refuses the batch
+        // here too. Only a clone copy carries stored stamps, and it never
+        // reaches this handler.
+        if let Err(error) = self.admit_ts_temporal_lines(
+            task.request.database_id,
+            tid,
+            collection,
+            &lines,
+            RowOrigin::Write,
+        ) {
             return self.response_error(task, error);
         }
 
@@ -248,6 +235,11 @@ impl CoreLoop {
         } else {
             0
         };
+        // A column `ALTER ... ADD COLUMN` declared joins with its declared
+        // type before evolution would type it from a line's value.
+        if !is_new_memtable && let Err(e) = self.adopt_ts_added_columns_for_ingest(&key) {
+            return self.response_error(task, ErrorCode::from(e));
+        }
         if !is_new_memtable && let Some(mt) = self.columnar_memtables.get_mut(&key) {
             ilp_ingest::evolve_schema(mt, &lines);
             if mt.schema().ts_system_idx().is_none() {
@@ -267,7 +259,9 @@ impl CoreLoop {
         // resolves every possible mid-record stop before the first row lands.
         // A replayed or installed sub-record never flushes here: the replay
         // arm flushed before the record's first sub-record (`group_flush`),
-        // and a flush between two sub-records would split the record.
+        // and a flush between two sub-records would split the record with
+        // no stamp naming the part. A batched install's driver flushes
+        // between batches with a stamp that names it (`install_flush`).
         let soft_limit = self.ts_tuning.memtable_budget_bytes;
         if mode == TimeseriesApplyMode::Immediate
             && self.ts_ingest_needs_flush(&key, &lines)

@@ -60,6 +60,8 @@ impl ReplicatedWrite {
             | Self::CrdtListMove { .. }
             | Self::CrdtDocUpsert { .. }
             | Self::CrdtDocDelete { .. }
+            | Self::CrdtDocTruncate { .. }
+            | Self::CrdtDocDeleteMany { .. }
             | Self::TimeseriesIngest { .. }
             | Self::TimeseriesTruncate { .. }
             | Self::TimeseriesAggregateRefresh { .. }
@@ -129,7 +131,13 @@ impl ReplicatedWrite {
             | Self::KvDropSortedIndex { .. }
             | Self::KvRegisterIndex { .. }
             | Self::KvDropIndex { .. }
-            | Self::ConstraintChange { .. } => None,
+            // A build indexes each version at the system time it holds, and
+            // a purge removes entries. Neither stamps a version.
+            | Self::DocIndexBuild { .. }
+            | Self::DocIndexRetire { .. }
+            | Self::ConstraintChange { .. }
+            // A sync refusal moves a stream mark and lands no version.
+            | Self::SyncRefuse { .. } => None,
         }
     }
 }
@@ -201,6 +209,7 @@ mod tests {
             returning: None,
             rls_filters: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         };
         assert_eq!(put.system_ordinal_span(), Some(1));
         let barrier = ReplicatedWrite::CutBarrier {
@@ -248,6 +257,7 @@ mod tests {
             collection: "c".into(),
             is_update: false,
             rows: Vec::new(),
+            provenance: None,
         };
         assert_eq!(resolved.system_ordinal_span(), Some(1));
     }

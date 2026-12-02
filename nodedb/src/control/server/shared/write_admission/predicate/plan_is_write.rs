@@ -11,7 +11,7 @@
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::security::identity::{Permission, required_permission};
-use nodedb_physical::physical_plan::MetaOp;
+use nodedb_physical::physical_plan::{ColumnarOp, MetaOp};
 
 /// Whether a physical plan is a base-state write — one that mutates a shard's
 /// committed key state and therefore must pass the write-admission gate.
@@ -28,13 +28,27 @@ use nodedb_physical::physical_plan::MetaOp;
 /// happens at COMMIT via `MetaOp::TransactionBatch`, which IS a write here), so
 /// they are Exempt from the gate — not a third write classification, only the
 /// overlay ops subtracted from the one write set.
+///
+/// A columnar truncate that erases history requires [`Permission::Admin`]. It
+/// still clears base state, so it is added to the write set here.
 pub fn plan_is_write(plan: &PhysicalPlan) -> bool {
+    if matches!(
+        plan,
+        PhysicalPlan::Columnar(ColumnarOp::Truncate {
+            erase_history: true,
+            ..
+        })
+    ) {
+        return true;
+    }
     if matches!(
         plan,
         PhysicalPlan::Meta(
             MetaOp::StageWrite { .. }
                 | MetaOp::MarkSavepoint { .. }
                 | MetaOp::RollbackToSavepoint { .. }
+                | MetaOp::StageSourcePage { .. }
+                | MetaOp::ClassifyStagedWrite { .. },
         )
     ) {
         return false;
@@ -67,6 +81,7 @@ mod tests {
     #[test]
     fn kv_put_is_a_write() {
         let plan = PhysicalPlan::Kv(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: nodedb_types::QualifiedCollection::new(
                 nodedb_types::DatabaseId::DEFAULT,
                 "c",
@@ -88,5 +103,23 @@ mod tests {
             target_request_id: crate::types::RequestId::new(1),
         });
         assert!(!plan_is_write(&plan));
+    }
+
+    /// Both truncate shapes clear base state, whatever permission each needs.
+    #[test]
+    fn a_columnar_truncate_is_a_write_with_or_without_erase_history() {
+        for erase_history in [false, true] {
+            let plan = PhysicalPlan::Columnar(ColumnarOp::Truncate {
+                collection: nodedb_types::QualifiedCollection::new(
+                    nodedb_types::DatabaseId::DEFAULT,
+                    "c",
+                ),
+                restart_identity: false,
+                system_from: None,
+                erase_history,
+                provenance: None,
+            });
+            assert!(plan_is_write(&plan), "erase_history = {erase_history}");
+        }
     }
 }

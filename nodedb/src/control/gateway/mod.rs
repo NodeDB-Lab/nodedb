@@ -23,6 +23,7 @@ pub mod route;
 pub mod router;
 pub mod sql_execute;
 pub mod stream;
+mod stream_gather;
 pub mod version_check;
 pub mod version_collect;
 pub mod version_set;

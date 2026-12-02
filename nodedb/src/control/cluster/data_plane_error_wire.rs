@@ -152,6 +152,7 @@ impl From<ErrorCode> for DataPlaneErrorCode {
             ErrorCode::TransactionRollback { detail } => Self::TransactionRollback { detail },
             ErrorCode::ActiveSqlTransaction { detail } => Self::ActiveSqlTransaction { detail },
             ErrorCode::SerializationConflict { detail } => Self::SerializationConflict { detail },
+            ErrorCode::StalePinnedSchema { detail } => Self::StalePinnedSchema { detail },
             ErrorCode::DependentObjectsExist { object, detail } => {
                 Self::DependentObjectsExist { object, detail }
             }
@@ -168,6 +169,7 @@ impl From<ErrorCode> for DataPlaneErrorCode {
             ErrorCode::DatatypeMismatch { detail } => Self::DatatypeMismatch { detail },
             ErrorCode::InvalidDatetimeFormat { detail } => Self::InvalidDatetimeFormat { detail },
             ErrorCode::DatetimeFieldOverflow { detail } => Self::DatetimeFieldOverflow { detail },
+            ErrorCode::CardinalityViolation { detail } => Self::CardinalityViolation { detail },
             ErrorCode::UndefinedObject { object } => Self::UndefinedObject { object },
             ErrorCode::ObjectNotInPrerequisiteState { object, detail } => {
                 Self::ObjectNotInPrerequisiteState { object, detail }
@@ -320,6 +322,7 @@ impl From<DataPlaneErrorCode> for ErrorCode {
             DataPlaneErrorCode::SerializationConflict { detail } => {
                 Self::SerializationConflict { detail }
             }
+            DataPlaneErrorCode::StalePinnedSchema { detail } => Self::StalePinnedSchema { detail },
             DataPlaneErrorCode::ActiveSqlTransaction { detail } => {
                 Self::ActiveSqlTransaction { detail }
             }
@@ -346,6 +349,9 @@ impl From<DataPlaneErrorCode> for ErrorCode {
             }
             DataPlaneErrorCode::DatetimeFieldOverflow { detail } => {
                 Self::DatetimeFieldOverflow { detail }
+            }
+            DataPlaneErrorCode::CardinalityViolation { detail } => {
+                Self::CardinalityViolation { detail }
             }
             DataPlaneErrorCode::InvalidArgumentForLogarithm { detail } => {
                 Self::InvalidArgumentForLogarithm { detail }
@@ -456,6 +462,9 @@ mod tests {
                 detail: detail.clone(),
             },
             ErrorCode::DatetimeFieldOverflow {
+                detail: detail.clone(),
+            },
+            ErrorCode::CardinalityViolation {
                 detail: detail.clone(),
             },
             ErrorCode::InvalidArgumentForLogarithm {

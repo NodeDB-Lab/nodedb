@@ -40,19 +40,36 @@ pub(crate) async fn resolve_on_response(
             };
             // A refused sync frame advanced its stream's high-water mark. The
             // frame's record is cancelled, so the mark gets a record of its
-            // own, durable with the markers.
-            if let ErrorCode::SyncRejected { provenance, .. } = code
-                && let Err(error) = wal.appender(marker_key).append_sync_seq_advance(
-                    provenance.producer_id,
-                    provenance.epoch,
-                    provenance.stream_id,
-                    provenance.seq,
-                )
-            {
-                minted.hold();
-                return Err(error);
+            // own. The core moved the mark at the frame's record, so the mark
+            // names it. A frame with no record, such as a sync refusal, puts
+            // the mark at its own place.
+            let mark = if let ErrorCode::SyncRejected { provenance, .. } = code {
+                match wal.appender(marker_key).append_sync_mark(
+                    nodedb_wal::record::SyncSeqAdvancePayload::new(
+                        provenance.producer_id,
+                        provenance.epoch,
+                        provenance.stream_id,
+                        provenance.seq,
+                    )
+                    .at_frame(minted.first_lsn().map_or(0, |lsn| lsn.as_u64())),
+                ) {
+                    Ok(lsn) => Some(lsn),
+                    Err(error) => {
+                        minted.hold();
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
+            minted.cancel(wal, owner, marker_key).await?;
+            // The ack names the mark's sequence, so the mark is durable
+            // first. A write with no record writes no abort marker whose
+            // durability covers it.
+            if let Some(lsn) = mark {
+                wal.wait_durable(lsn).await?;
             }
-            minted.cancel(wal, owner, marker_key).await
+            Ok(())
         }
         None => {
             minted.settle();
@@ -222,6 +239,7 @@ mod tests {
                 crate::types::document_event::DocumentPutEvent {
                     new_value: vec![0x80],
                     old_value: None,
+                    valid_interval: (i64::MIN, i64::MAX),
                 },
             ));
         resolve_on_response(&wal, owner(), 0, &accepted, minted)

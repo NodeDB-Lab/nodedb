@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn alter_tenant_set_quota() {
         let stmt = ok(
-            "ALTER TENANT acme IN DATABASE production SET QUOTA (max_memory_bytes = 1073741824)",
+            "ALTER TENANT acme IN DATABASE production SET QUOTA (max_memory_bytes = 1073741824, max_spill_bytes = 67108864)",
         );
         match stmt {
             NodedbStatement::Database(DatabaseStmt::AlterTenant {
@@ -196,6 +196,7 @@ mod tests {
                 assert_eq!(name, "acme");
                 assert_eq!(database, "production");
                 assert_eq!(spec.max_memory_bytes, Some(1_073_741_824));
+                assert_eq!(spec.max_spill_bytes, Some(67_108_864));
             }
             other => panic!("expected AlterTenant, got {other:?}"),
         }

@@ -6,8 +6,9 @@
 
 use futures::future::BoxFuture;
 
-use crate::bridge::envelope::{PhysicalPlan, Response};
+use crate::bridge::envelope::{PhysicalPlan, RequestStream, Response};
 use crate::control::server::shared::clone_write::CloneCheckedTask;
+use crate::control::server::shared::session::connection_stream;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, TraceId, VShardId};
 
@@ -16,6 +17,7 @@ use super::submit_write::{
     ChangeFeedOwner, SubmitWrite, WalDurability, WriteOrdering, submit_write,
 };
 use super::types::{AutocommitWrite, DataPlaneDispatch, ReadRoute, WriteDispatch};
+use crate::control::server::exchange::ReadRequester;
 
 /// Dispatch a clone-checked, capability-bearing external task to the Data Plane.
 ///
@@ -30,6 +32,7 @@ pub async fn dispatch_authorized_to_data_plane(
     // The write lease lives until the dispatch returns its outcome.
     let (authorized, _lease) = checked.into_parts();
     let user_roles = authorized.identity().role_names();
+    let requester = Some(ReadRequester::for_statement(authorized.identity()));
     let task = authorized.into_physical_task();
     dispatch_to_data_plane_inner(
         shared,
@@ -37,6 +40,7 @@ pub async fn dispatch_authorized_to_data_plane(
             tenant_id: task.tenant_id,
             database_id: task.database_id,
             vshard_id: task.vshard_id,
+            stream: connection_stream::current(),
             plan: task.plan,
             trace_id,
             event_source: crate::event::EventSource::User,
@@ -50,6 +54,7 @@ pub async fn dispatch_authorized_to_data_plane(
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            requester,
         },
     )
     .await
@@ -64,6 +69,7 @@ pub async fn dispatch_authorized_autocommit_write(
     // The write lease lives until the dispatch returns its outcome.
     let (authorized, _lease) = checked.into_parts();
     let user_roles = authorized.identity().role_names();
+    let requester = Some(ReadRequester::for_statement(authorized.identity()));
     let task = authorized.into_physical_task();
     dispatch_to_data_plane_inner(
         shared,
@@ -71,6 +77,7 @@ pub async fn dispatch_authorized_autocommit_write(
             tenant_id: task.tenant_id,
             database_id: task.database_id,
             vshard_id: task.vshard_id,
+            stream: connection_stream::current(),
             plan: task.plan,
             trace_id,
             event_source: crate::event::EventSource::User,
@@ -82,9 +89,11 @@ pub async fn dispatch_authorized_autocommit_write(
                 commit_hlc: None,
                 change_position: None,
                 system_ordinal: None,
+                config_pins: None,
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            requester,
         },
     )
     .await
@@ -106,6 +115,7 @@ pub(crate) async fn dispatch_authorized_autocommit_write_with_source(
     // The write lease lives until the dispatch returns its outcome.
     let (authorized, _lease) = checked.into_parts();
     let user_roles = authorized.identity().role_names();
+    let requester = Some(ReadRequester::for_statement(authorized.identity()));
     let task = authorized.into_physical_task();
     dispatch_to_data_plane_inner(
         shared,
@@ -113,6 +123,7 @@ pub(crate) async fn dispatch_authorized_autocommit_write_with_source(
             tenant_id: task.tenant_id,
             database_id: task.database_id,
             vshard_id: task.vshard_id,
+            stream: connection_stream::current(),
             plan: task.plan,
             trace_id,
             event_source,
@@ -124,9 +135,11 @@ pub(crate) async fn dispatch_authorized_autocommit_write_with_source(
                 commit_hlc: None,
                 change_position: None,
                 system_ordinal: None,
+                config_pins: None,
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            requester,
         },
     )
     .await
@@ -176,6 +189,8 @@ pub(crate) async fn dispatch_to_data_plane_with_source(
             tenant_id,
             database_id,
             vshard_id,
+            // A statement's internal plumbing keeps its connection's stream.
+            stream: connection_stream::current(),
             plan,
             trace_id,
             event_source,
@@ -194,6 +209,8 @@ pub(crate) async fn dispatch_to_data_plane_with_source(
             // state. It publishes no change event.
             change_feed: ChangeFeedOwner::Unowned,
             read_route: ReadRoute::Owned,
+            // Trusted internal plumbing runs for no user.
+            requester: None,
         },
     )
     .await
@@ -232,6 +249,7 @@ pub(crate) async fn dispatch_trusted_internal_write_to_data_plane(
             tenant_id,
             database_id,
             vshard_id,
+            stream: connection_stream::current(),
             plan,
             trace_id,
             event_source,
@@ -248,6 +266,8 @@ pub(crate) async fn dispatch_trusted_internal_write_to_data_plane(
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            // A trusted internal write runs for no user.
+            requester: None,
         },
     )
     .await
@@ -279,6 +299,8 @@ pub(crate) async fn dispatch_replayed_write_to_data_plane(
             tenant_id,
             database_id,
             vshard_id,
+            // A replay orders against no client connection.
+            stream: RequestStream::Internal,
             plan,
             trace_id,
             event_source,
@@ -293,6 +315,8 @@ pub(crate) async fn dispatch_replayed_write_to_data_plane(
             },
             read_route: ReadRoute::Owned,
             change_feed: ChangeFeedOwner::Unowned,
+            // A replayed write runs for no user.
+            requester: None,
         },
     )
     .await
@@ -317,18 +341,23 @@ pub(crate) async fn dispatch_autocommit_write(
         tenant_id,
         database_id,
         vshard_id,
+        stream,
         plan,
         trace_id,
         event_source,
         txn_id,
         user_roles,
     } = write;
+    // The write carries its roles, not its identity: the requester is named
+    // by those roles.
+    let requester = Some(ReadRequester::for_roles(user_roles.clone()));
     dispatch_to_data_plane_inner(
         shared,
         DataPlaneDispatch {
             tenant_id,
             database_id,
             vshard_id,
+            stream,
             plan,
             trace_id,
             event_source,
@@ -342,9 +371,11 @@ pub(crate) async fn dispatch_autocommit_write(
                 commit_hlc: None,
                 change_position: None,
                 system_ordinal: None,
+                config_pins: None,
             },
             change_feed: ChangeFeedOwner::LocalApply,
             read_route: ReadRoute::Owned,
+            requester,
         },
     )
     .await
@@ -370,6 +401,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
         tenant_id,
         database_id,
         vshard_id,
+        stream,
         plan,
         trace_id,
         event_source,
@@ -378,12 +410,16 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
         mut durability,
         read_route,
         change_feed,
+        requester,
     } = params;
     let owner = RecordOwner {
         tenant_id,
         database_id,
         vshard_id,
     };
+    let mut spill_guard = crate::control::server::exchange::PlanSpillGuard::new(
+        std::sync::Arc::clone(&shared.spill_quota),
+    );
     // A write that carries its own records is never a query. Only a query
     // plan holds Exchange nodes, and resolving one fans it out to the cores,
     // so a record-carrying query will reach the cores before any close.
@@ -418,6 +454,8 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
                 trace_id,
                 txn_id: None,
                 linearizable: read_route == ReadRoute::Owned,
+                requester: requester.as_ref(),
+                allow_local_spill: true,
             },
         )
         .await?;
@@ -425,6 +463,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
             crate::control::server::exchange::Resolved::Plan(p)
                 if read_route == ReadRoute::Owned =>
             {
+                spill_guard.collect_from_plan(&p);
                 let scope = super::owner_read::OwnedReadScope {
                     tenant_id,
                     database_id,
@@ -438,7 +477,10 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
                     super::owner_read::OwnedRead::Served(response) => return Ok(response),
                 }
             }
-            crate::control::server::exchange::Resolved::Plan(p) => *p,
+            crate::control::server::exchange::Resolved::Plan(p) => {
+                spill_guard.collect_from_plan(&p);
+                *p
+            }
             crate::control::server::exchange::Resolved::Gathered(
                 resp,
                 _shard_watermarks,
@@ -458,6 +500,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
             tenant_id,
             database_id,
             vshard_id,
+            stream,
             plan,
             trace_id,
             event_source,
@@ -831,6 +874,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         );
 
@@ -1036,6 +1080,7 @@ mod tests {
     /// A KV put of `key` with surrogate `surrogate`.
     fn kv_put_plan(key: &[u8], surrogate: u32) -> crate::bridge::envelope::PhysicalPlan {
         crate::bridge::envelope::PhysicalPlan::Kv(nodedb_physical::physical_plan::KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "cache"),
             key: key.to_vec(),
             value: b"v1".to_vec(),
@@ -1054,6 +1099,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan,
             trace_id: crate::types::TraceId::ZERO,
             event_source: crate::event::EventSource::User,
@@ -1066,6 +1112,7 @@ mod tests {
                 commit_hlc: None,
                 change_position: None,
                 system_ordinal: None,
+                config_pins: None,
             },
             ordering: super::WriteOrdering::AlreadyOrdered,
             change_feed: super::ChangeFeedOwner::Unowned,

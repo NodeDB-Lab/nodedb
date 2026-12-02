@@ -261,6 +261,7 @@ mod tests {
     ) -> WriteSetEntry {
         let value =
             nodedb_types::json_to_msgpack(&serde_json::json!({"payload": payload})).expect("body");
+        let valid_interval = (version.valid_from_ms, version.valid_until_ms);
         WriteSetEntry::installed_put(
             surrogate,
             identity,
@@ -274,6 +275,7 @@ mod tests {
             crate::types::document_event::DocumentPutEvent {
                 new_value: value,
                 old_value: None,
+                valid_interval,
             },
         )
     }
@@ -348,6 +350,7 @@ mod tests {
                 crate::types::document_event::DocumentPutEvent {
                     new_value: vec![0x81, 0xa1, b'x', 1],
                     old_value: Some(vec![0x80]),
+                    valid_interval: (i64::MIN, i64::MAX),
                 },
             ),
             WriteSetEntry::installed_put(
@@ -357,6 +360,7 @@ mod tests {
                 crate::types::document_event::DocumentPutEvent {
                     new_value: vec![0x81, 0xa1, b'x', 1],
                     old_value: Some(vec![0x80]),
+                    valid_interval: (i64::MIN, i64::MAX),
                 },
             ),
         ];
@@ -387,7 +391,8 @@ mod tests {
                     first_event,
                     &crate::types::document_event::DocumentPutEvent {
                         new_value: vec![0x81, 0xa1, b'x', 1],
-                        old_value: Some(vec![0x80])
+                        old_value: Some(vec![0x80]),
+                        valid_interval: (i64::MIN, i64::MAX),
                     }
                 );
             }

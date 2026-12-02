@@ -27,6 +27,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::DescriptorVersionAnomaly { .. }
         | Error::CatalogIntegrityViolation { .. }
         | Error::CollectionUnstamped { .. }
+        | Error::ConstraintScope { .. }
         | Error::MaterializedSumResolutionMissing { .. }
         | Error::CascadeCycle { .. } => true,
         // A CRDT error is classified unless its Data-Plane verdict is a
@@ -80,6 +81,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::BackupKeyMismatch
         | Error::QuotaOvercommit { .. }
         | Error::PlanError { .. }
+        | Error::PolicyUnenforceable { .. }
         | Error::FeatureNotSupported { .. }
         | Error::UndefinedFunction { .. }
         | Error::UndefinedObject { .. }
@@ -89,7 +91,12 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::TextColumn { .. }
         | Error::AmbiguousColumn { .. }
         | Error::UngroupedColumn { .. }
+        | Error::AggregateInClause { .. }
+        | Error::InvalidColumnReference { .. }
+        | Error::UndefinedOperator { .. }
+        | Error::InvalidFromReference { .. }
         | Error::UnknownStrictField { .. }
+        | Error::ReservedStrictField { .. }
         | Error::DivisionByZero
         | Error::DataException { .. }
         | Error::MixedSrid { .. }
@@ -97,6 +104,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::NumericValueOutOfRange { .. }
         | Error::InvalidTextRepresentation { .. }
         | Error::DatatypeMismatch { .. }
+        | Error::CardinalityViolation { .. }
         | Error::InvalidDatetimeFormat { .. }
         | Error::InvalidArgumentForLogarithm { .. }
         | Error::InvalidArgumentForPowerFunction { .. }
@@ -144,7 +152,8 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::OllpExhausted { .. }
         | Error::MirrorReadOnly { .. }
         | Error::MirrorSyncTimeout { .. }
-        | Error::StaleReadNotLeader { .. } => false,
+        | Error::StaleReadNotLeader { .. }
+        | Error::WalReadOnly { .. } => false,
     }
 }
 

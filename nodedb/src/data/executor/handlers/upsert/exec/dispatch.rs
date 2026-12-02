@@ -12,7 +12,7 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::enforcement::write_hook::HookCtx;
 use crate::data::executor::task::ExecutionTask;
-use nodedb_physical::physical_plan::ResolvedSumTarget;
+use nodedb_physical::physical_plan::{ResolvedSumTarget, UpsertValidTime};
 use nodedb_types::Surrogate;
 
 use super::insert::InsertCtx;
@@ -39,6 +39,8 @@ pub(in crate::data::executor) struct UpsertParams<'a> {
     /// Join-key VALUE → target row surrogate for every materialized-sum target
     /// this upsert may touch, resolved on the Control Plane at plan time.
     pub resolved_sum_targets: &'a [ResolvedSumTarget],
+    /// The interval the row names and the change `DO UPDATE SET` makes.
+    pub valid_time: UpsertValidTime,
 }
 
 impl CoreLoop {
@@ -66,6 +68,7 @@ impl CoreLoop {
             returning,
             rls_filters,
             resolved_sum_targets,
+            valid_time,
         } = params;
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document", collection, surrogate,
@@ -128,6 +131,7 @@ impl CoreLoop {
                     hook_ctx: &hook_ctx,
                     strict_schema: strict_schema.as_ref(),
                     current_bytes,
+                    valid_time,
                 },
             ),
             Ok(None) => self.execute_upsert_insert(
@@ -144,6 +148,7 @@ impl CoreLoop {
                     database_id,
                     hook_ctx: &hook_ctx,
                     strict_schema: strict_schema.as_ref(),
+                    valid_time: valid_time.on_insert(),
                 },
             ),
             Err(e) => self.response_error(task, ErrorCode::from(e)),
@@ -271,6 +276,7 @@ mod tests {
                 returning: None,
                 rls_filters: &[],
                 resolved_sum_targets: &targets,
+                valid_time: Default::default(),
             },
         )
         .status
@@ -318,6 +324,7 @@ mod tests {
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
         .status
     }
@@ -345,6 +352,7 @@ mod tests {
                 returning: None,
                 rls_filters: &[],
                 resolved_sum_targets: &[],
+                valid_time: Default::default(),
             },
         );
         assert_eq!(resp.status, Status::Error);

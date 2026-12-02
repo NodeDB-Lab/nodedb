@@ -27,7 +27,15 @@
 //! marked, and the loop wakes again to retry it.
 //!
 //! A dropped definition notice marks its family the same way, and the
-//! session sends the family's full current set.
+//! session sends the family's full current set. A family is also owed on a
+//! new admin registration and on a notice the client refused. Those resyncs
+//! are requests, not drops, so they do not count toward the slow-consumer
+//! limit.
+//!
+//! An array frame the full array channel refused lags the session's array
+//! channel. Once the channel drains, the session runs a catch-up of each
+//! refused array from its cursor. Each catch-up counts as a drop-caused
+//! resync.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,8 +85,8 @@ const SLOW_CONSUMER_WINDOW: Duration = Duration::from_secs(60);
 const SLOW_CONSUMER_CLOSE_REASON: &str =
     "the client takes pushes slower than its collections change; reconnect to catch up";
 
-/// Resync the collections and definition families the session's queues
-/// dropped pushes of.
+/// Resync the collections, definition families and arrays the session owes:
+/// the ones its queues dropped pushes of, and the requested families.
 pub(super) async fn resync_dropped(
     ws: &mut Ws,
     session: &mut SyncSession,
@@ -111,40 +119,85 @@ pub(super) async fn resync_dropped(
         }
     }
 
-    let families = state
-        .crdt_sync_delivery
-        .take_admin_resync(&session.session_id);
+    let families = pending_families(state, session);
     let mut pending = families.into_iter();
-    while let Some(family) = pending.next() {
-        let step = resync_family(ws, session, channels, state, &family, &mut budget).await;
+    while let Some((family, cause)) = pending.next() {
+        let step = resync_family(ws, session, channels, state, family, cause, &mut budget).await;
         match step {
             Step::Done => {}
             Step::Retry(retry_at) => {
                 schedule_retry(channels, retry_at);
-                state
-                    .crdt_sync_delivery
-                    .mark_admin_resync(&session.session_id, &family);
+                owe_family(state, session, family, cause);
             }
             Step::Deferred(retry_at) => {
                 schedule_retry(channels, retry_at);
-                state
-                    .crdt_sync_delivery
-                    .mark_admin_resync(&session.session_id, &family);
-                for family in pending {
-                    state
-                        .crdt_sync_delivery
-                        .mark_admin_resync(&session.session_id, &family);
+                owe_family(state, session, family, cause);
+                for (family, cause) in pending {
+                    owe_family(state, session, family, cause);
                 }
                 break;
             }
             Step::Close => return Flow::Break,
         }
     }
-    Flow::Continue
+
+    match super::array_recovery::recover_arrays(ws, session, channels, state, &mut budget).await {
+        Step::Done => Flow::Continue,
+        Step::Retry(retry_at) | Step::Deferred(retry_at) => {
+            schedule_retry(channels, retry_at);
+            Flow::Continue
+        }
+        Step::Close => Flow::Break,
+    }
+}
+
+/// Why the session owes a resync. Only a drop counts toward the
+/// slow-consumer limit: it is the one cause a slow client produces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ResyncCause {
+    /// A full queue dropped a push.
+    Drop,
+    /// A new admin registration, or a notice the client refused.
+    Requested,
+}
+
+/// The definition families the session owes a resync of, each once. A
+/// family both dropped and requested resyncs as a drop.
+fn pending_families(
+    state: &SharedState,
+    session: &SyncSession,
+) -> Vec<(DefinitionFamily, ResyncCause)> {
+    let delivery = &state.crdt_sync_delivery;
+    let mut pending: Vec<(DefinitionFamily, ResyncCause)> = delivery
+        .take_admin_resync(&session.session_id)
+        .iter()
+        .filter_map(|name| DefinitionFamily::from_collection(name))
+        .map(|family| (family, ResyncCause::Drop))
+        .collect();
+    for family in delivery.take_admin_requested(&session.session_id) {
+        if !pending.iter().any(|(owed, _)| *owed == family) {
+            pending.push((family, ResyncCause::Requested));
+        }
+    }
+    pending
+}
+
+/// Owe the session `family` again, under the cause it was owed for.
+fn owe_family(
+    state: &SharedState,
+    session: &SyncSession,
+    family: DefinitionFamily,
+    cause: ResyncCause,
+) {
+    let delivery = &state.crdt_sync_delivery;
+    match cause {
+        ResyncCause::Drop => delivery.mark_admin_resync(&session.session_id, family.collection()),
+        ResyncCause::Requested => delivery.request_admin_resync(&session.session_id, family),
+    }
 }
 
 /// What one resync attempt left to do.
-enum Step {
+pub(super) enum Step {
     /// The mark is settled: the resync went out, or there is nothing to
     /// resync.
     Done,
@@ -176,7 +229,7 @@ fn requeue(
     }
 }
 
-fn schedule_retry(channels: &mut SessionChannels, retry_at: Instant) {
+pub(super) fn schedule_retry(channels: &mut SessionChannels, retry_at: Instant) {
     channels.resync_retry_at = Some(match channels.resync_retry_at {
         Some(at) => at.min(retry_at),
         None => retry_at,
@@ -185,7 +238,7 @@ fn schedule_retry(channels: &mut SessionChannels, retry_at: Instant) {
 
 /// Take one unit of the wake's resync budget and one snapshot token. The
 /// retry instant when either has none left.
-fn admit(session: &mut SyncSession, budget: &mut usize) -> Result<(), Instant> {
+pub(super) fn admit(session: &mut SyncSession, budget: &mut usize) -> Result<(), Instant> {
     if *budget == 0 {
         return Err(Instant::now() + RESYNC_RETRY_DELAY);
     }
@@ -254,7 +307,7 @@ async fn resync_collection(
         fence,
         "sync: collection resynced after the queue dropped pushes"
     );
-    record_resync(ws, session, channels).await
+    record_resync(ws, session, channels, ResyncCause::Drop).await
 }
 
 async fn resync_family(
@@ -262,12 +315,11 @@ async fn resync_family(
     session: &mut SyncSession,
     channels: &mut SessionChannels,
     state: &SharedState,
-    family: &str,
+    definitions: DefinitionFamily,
+    cause: ResyncCause,
     budget: &mut usize,
 ) -> Step {
-    let Some(definitions) = DefinitionFamily::from_collection(family) else {
-        return Step::Done;
-    };
+    let family = definitions.collection();
     // A principal no longer an admin gets no notice, so it gets no resync
     // of one either.
     let Some(tenant_id) = session
@@ -277,7 +329,7 @@ async fn resync_family(
     else {
         return Step::Done;
     };
-    if !super::register::is_tenant_admin(session) {
+    if !session.is_tenant_admin() {
         return Step::Done;
     }
     if let Err(retry_at) = admit(session, budget) {
@@ -309,7 +361,7 @@ async fn resync_family(
     if !send_frame(ws, session, &frame).await {
         return Step::Close;
     }
-    record_resync(ws, session, channels).await
+    record_resync(ws, session, channels, cause).await
 }
 
 /// Raise the fence of `name` to `fence`. A fence never moves back.
@@ -319,10 +371,14 @@ fn raise_fence(fences: &mut std::collections::HashMap<String, u64>, name: &str, 
 }
 
 /// Count a resync that went out. A session past [`SLOW_CONSUMER_RESYNCS`]
-/// in the window gets a close frame, and closes.
-async fn record_resync(ws: &mut Ws, session: &SyncSession, channels: &mut SessionChannels) -> Step {
-    let now = Instant::now();
-    if !note_resync(&mut channels.recent_resyncs, now) {
+/// drop-caused resyncs in the window gets a close frame, and closes.
+pub(super) async fn record_resync(
+    ws: &mut Ws,
+    session: &SyncSession,
+    channels: &mut SessionChannels,
+    cause: ResyncCause,
+) -> Step {
+    if !note_resync_of(cause, &mut channels.recent_resyncs, Instant::now()) {
         return Step::Done;
     }
     warn!(
@@ -331,6 +387,12 @@ async fn record_resync(ws: &mut Ws, session: &SyncSession, channels: &mut Sessio
         window_secs = SLOW_CONSUMER_WINDOW.as_secs(),
         "sync: closing a slow consumer"
     );
+    close_slow_consumer(ws, session).await
+}
+
+/// Send the slow-consumer close frame, close code 1013 (try again later).
+/// The client reconnects and catches up from its handshake.
+pub(super) async fn close_slow_consumer(ws: &mut Ws, session: &SyncSession) -> Step {
     let close = CloseFrame {
         code: CloseCode::Again,
         reason: Utf8Bytes::from_static(SLOW_CONSUMER_CLOSE_REASON),
@@ -338,6 +400,19 @@ async fn record_resync(ws: &mut Ws, session: &SyncSession, channels: &mut Sessio
     // The session closes whether or not the close frame goes out.
     send_message(ws, session, Message::Close(Some(close))).await;
     Step::Close
+}
+
+/// Record a resync of `cause` at `now`. Only a drop is recorded. Returns
+/// whether the window holds more than [`SLOW_CONSUMER_RESYNCS`].
+fn note_resync_of(
+    cause: ResyncCause,
+    recent: &mut std::collections::VecDeque<Instant>,
+    now: Instant,
+) -> bool {
+    match cause {
+        ResyncCause::Drop => note_resync(recent, now),
+        ResyncCause::Requested => false,
+    }
 }
 
 /// Record a resync at `now` and drop the ones older than the window.
@@ -370,6 +445,42 @@ mod tests {
             note_resync(&mut recent, Instant::now()),
             "one resync past the limit in the window closes the session"
         );
+    }
+
+    /// An admin session owes three requested family resyncs at connect.
+    /// Seven queue drops in the window after that leave it open: only the
+    /// drops count.
+    #[tokio::test(start_paused = true)]
+    async fn connect_resyncs_do_not_count_toward_a_slow_consumer() {
+        let mut recent = VecDeque::new();
+        for _ in DefinitionFamily::ALL {
+            assert!(!note_resync_of(
+                ResyncCause::Requested,
+                &mut recent,
+                Instant::now()
+            ));
+        }
+        for _ in 0..7 {
+            assert!(
+                !note_resync_of(ResyncCause::Drop, &mut recent, Instant::now()),
+                "seven drops after connect closed the session"
+            );
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(recent.len(), 7, "only the drops are recorded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_notice_resync_does_not_count() {
+        let mut recent = VecDeque::new();
+        for _ in 0..SLOW_CONSUMER_RESYNCS * 2 {
+            assert!(!note_resync_of(
+                ResyncCause::Requested,
+                &mut recent,
+                Instant::now()
+            ));
+        }
+        assert!(recent.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

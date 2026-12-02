@@ -113,6 +113,7 @@
 //! `handlers::transaction::redo_apply`). With no scope open this arm is
 //! restart replay, which folds only a never-durable record.
 
+use nodedb_physical::physical_plan::DeclaredColumn;
 use nodedb_types::Surrogate;
 use nodedb_wal::WalRecord;
 use nodedb_wal::record::RecordType;
@@ -122,6 +123,7 @@ use super::handlers::transaction::overlay::BitemporalStamp;
 use super::handlers::transaction::redo_apply::CommittedDocWrite;
 use super::wal_replay_redo_document_apply::{ReplayDocDelete, ReplayDocPut};
 use crate::data::executor::core_loop::write_note::KeyRepr;
+use crate::wal::redo::op_index::RedoOpIndex;
 use crate::wal::{DocumentDeleteRedo, DocumentPutRedo};
 
 impl CoreLoop {
@@ -132,16 +134,21 @@ impl CoreLoop {
     /// (leading `"kv_*"` discriminator) and graph (map-encoded edge payload)
     /// `Put`/`Delete` records fail the strict decode and are skipped for the
     /// KV / graph arms to handle.
+    ///
+    /// `ops` names each record's index among its redo record's ops. Restart
+    /// replay folds a never-durable record's op only above its fold ledger.
     pub(crate) fn replay_document_redo(
         &mut self,
         records: &[WalRecord],
+        ops: &RedoOpIndex,
         num_cores: usize,
         tombstones: &nodedb_wal::TombstoneSet,
     ) {
         let mut puts = 0usize;
         let mut deletes = 0usize;
 
-        for record in records {
+        for (position, record) in records.iter().enumerate() {
+            let op = ops.of(position);
             // A never-durable record's writes fold, as its install did.
             self.step_replay_fold(record, num_cores);
             if self.replay_halted() {
@@ -150,17 +157,14 @@ impl CoreLoop {
             let record_type = RecordType::from_raw(record.logical_record_type());
             let is_put = record_type == Some(RecordType::Put);
             let is_delete = record_type == Some(RecordType::Delete);
-            if !is_put && !is_delete {
+            if self.replay_document_index_step(record, record_type, num_cores, tombstones)
+                || (!is_put && !is_delete)
+            {
                 continue;
             }
 
-            let vshard_id = record.header.vshard_id as usize;
-            let target_core = if num_cores > 0 {
-                vshard_id % num_cores
-            } else {
-                0
-            };
-            if target_core != self.core_id {
+            let vshard = crate::types::VShardId::new(record.header.vshard_id);
+            if crate::types::core_for_vshard(vshard, num_cores) != self.core_id {
                 continue;
             }
 
@@ -316,32 +320,36 @@ impl CoreLoop {
                     self.observe_bitemporal_ordinal(s.sys_from);
                     self.apply_scope.bitemporal_stamps.insert(surrogate_u32, s);
                 }
-                let folds = self.redo_folds(record_lsn);
-                let applied = if folds {
-                    self.apply_committed_document_put(
-                        CommittedDocWrite {
-                            database_id,
-                            tenant_id,
-                            collection: &collection,
-                            document_id: &document_id,
-                            surrogate: surrogate_u32,
-                            record_lsn,
-                            clone_copy,
-                        },
-                        &value,
-                    )
-                } else {
-                    self.apply_document_put(
-                        ReplayDocPut {
-                            database_id,
-                            tenant_id,
-                            collection: &collection,
-                            surrogate: surrogate_u32,
-                            record_lsn,
-                        },
-                        &value,
-                    )
-                };
+                let folds = self.redo_folds_op(record_lsn, op);
+                // The body derives under the pins the record's install used.
+                let applied = self.under_replay_pins(record_lsn, false, |core| {
+                    if folds {
+                        core.apply_committed_document_put(
+                            CommittedDocWrite {
+                                database_id,
+                                tenant_id,
+                                collection: &collection,
+                                document_id: &document_id,
+                                surrogate: surrogate_u32,
+                                record_lsn,
+                                op,
+                                clone_copy,
+                            },
+                            &value,
+                        )
+                    } else {
+                        core.apply_document_put(
+                            ReplayDocPut {
+                                database_id,
+                                tenant_id,
+                                collection: &collection,
+                                surrogate: surrogate_u32,
+                                record_lsn,
+                            },
+                            &value,
+                        )
+                    }
+                });
                 if stamp.is_some() {
                     self.apply_scope.bitemporal_stamps.remove(&surrogate_u32);
                 }
@@ -410,7 +418,7 @@ impl CoreLoop {
                         },
                     );
                 }
-                let folds = self.redo_folds(record_lsn);
+                let folds = self.redo_folds_op(record_lsn, op);
                 let removed = if folds {
                     self.apply_committed_document_delete(CommittedDocWrite {
                         database_id,
@@ -419,6 +427,7 @@ impl CoreLoop {
                         document_id: &document_id,
                         surrogate: surrogate_u32,
                         record_lsn,
+                        op,
                         clone_copy: false,
                     })
                 } else {
@@ -428,6 +437,7 @@ impl CoreLoop {
                         collection: &collection,
                         document_id: &document_id,
                         surrogate: surrogate_u32,
+                        record_lsn,
                     })
                 };
                 if sys_from.is_some() {
@@ -463,14 +473,21 @@ impl CoreLoop {
 /// document record carries.
 fn is_kv_put_record(payload: &[u8]) -> bool {
     let discriminator = |disc: &str| disc == "kv_put" || disc == "kv_batch_put";
-    // Only the leading element decides: every KV put arity opens with its
-    // discriminator string, and a document record opens with its collection.
-    match zerompk::from_msgpack::<(String, String, Vec<u8>, Vec<u8>, u64, Option<u64>, u32)>(
-        payload,
-    ) {
+    // The payload decodes as a whole `kv_put` tuple, else as a whole
+    // `kv_batch_put` tuple. It is a KV record when the decoded tuple's
+    // discriminator names that shape. A document record decodes as neither.
+    match zerompk::from_msgpack::<crate::data::executor::wal_replay::kv_put::KvPutTuple>(payload) {
         Ok((disc, ..)) => discriminator(&disc),
         Err(_) => matches!(
-            zerompk::from_msgpack::<(String, String, Vec<(Vec<u8>, Vec<u8>)>, u64, Option<u64>, Vec<u32>)>(payload),
+            zerompk::from_msgpack::<(
+                String,
+                String,
+                Vec<(Vec<u8>, Vec<u8>)>,
+                u64,
+                Option<u64>,
+                Vec<u32>,
+                Vec<DeclaredColumn>,
+            )>(payload),
             Ok((disc, ..)) if discriminator(&disc)
         ),
     }
@@ -572,6 +589,7 @@ mod tests {
             5_000u64,
             Some(expire_at_ms),
             1u32,
+            Vec::<nodedb_physical::physical_plan::DeclaredColumn>::new(),
         ))
         .expect("encode kv put sub-record");
         RedoSubRecord {
@@ -591,6 +609,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         };
         WalRecord::new(WalRecordArgs {
             record_type: RecordType::TransactionRedo as u32,
@@ -939,6 +958,7 @@ mod tests {
                 row_changes: Vec::new(),
                 user_roles: Vec::new(),
                 sum_targets: Vec::new(),
+                pins: Default::default(),
             }
             .to_bytes()
             .expect("encode redo record"),

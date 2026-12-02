@@ -15,6 +15,7 @@ pub mod group_key_name;
 pub mod kv_counter_shape;
 pub mod kv_transfer_field;
 pub mod lateral;
+pub mod lateral_on;
 pub mod output_schema;
 pub mod output_schema_types;
 pub mod row_source;

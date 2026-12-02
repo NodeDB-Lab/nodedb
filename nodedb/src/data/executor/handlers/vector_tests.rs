@@ -48,6 +48,7 @@ fn make_task_with_lsn(lsn: u64) -> ExecutionTask {
         tenant_id: TenantId::new(1),
         database_id: DatabaseId::DEFAULT,
         vshard_id: VShardId::new(0),
+        stream: crate::bridge::envelope::RequestStream::Internal,
         plan: PhysicalPlan::Vector(VectorOp::Search {
             collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
             query_vector: Vec::new(),
@@ -77,6 +78,7 @@ fn make_task_with_lsn(lsn: u64) -> ExecutionTask {
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: crate::bridge::envelope::Admission::Exempt(
             crate::bridge::envelope::ExemptReason::Read,
         ),
@@ -322,4 +324,36 @@ fn a_sync_dimension_refusal_preserves_existing_vector_and_its_history() {
         h.core.vector_collections[&key].vector_for_surrogate(Surrogate::new(42)),
         Some(vec![1.0, 2.0, 3.0])
     );
+}
+
+#[test]
+fn vector_budget_and_producer_zero_errors_leave_seq_unconsumed() {
+    let mut h = make_core();
+    let task = make_task_with_lsn(11);
+    let prov = vector_prov(1);
+
+    let budget_resp =
+        h.core
+            .sync_or_error_response(&task, ErrorCode::ResourcesExhausted, "docs", Some(&prov));
+    assert!(matches!(
+        budget_resp.error_code.as_deref(),
+        Some(ErrorCode::ResourcesExhausted)
+    ));
+    assert_eq!(h.core.sync_hwm_value(7, 42), 0);
+
+    let zero_prov = SyncProvenance::default();
+    let zero_resp = h.core.execute_vector_insert(VectorInsertParams {
+        task: &task,
+        tid: 1,
+        collection: "docs",
+        vector: &[1.0],
+        dim: 2,
+        field_name: "",
+        surrogate: Surrogate::new(42),
+        provenance: Some(&zero_prov),
+    });
+    assert!(matches!(
+        zero_resp.error_code.as_deref(),
+        Some(ErrorCode::DataException { .. })
+    ));
 }

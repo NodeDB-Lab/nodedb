@@ -117,7 +117,8 @@ impl MaterializedSumIndex {
                         value_expr: def.value_expr.clone(),
                         // `target` is the collection the binding writes into,
                         // so its declared key names the target row.
-                        declared_primary_key: target.declared_primary_key.clone(),
+                        // A document target declares at most one key column.
+                        declared_primary_key: target.single_declared_key().map(str::to_string),
                     });
             }
         }

@@ -171,6 +171,7 @@ fn mutated_chain_guard_requires_actual_settled_head_for_capture() {
                 wal_lsn: None,
                 resolved_targets: &[],
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                valid_time: Default::default(),
             },
         )
         .unwrap();

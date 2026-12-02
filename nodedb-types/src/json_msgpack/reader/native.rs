@@ -238,7 +238,8 @@ mod tests {
     }
 
     /// A `u64` above `i64::MAX` writes as `uint64` and reads back as the same
-    /// `Decimal`. Every other decimal stays text.
+    /// `Decimal`. Every other decimal is the decimal ext and reads back as the
+    /// same decimal, scale kept.
     #[test]
     fn wide_u64_decimal_round_trips_as_uint64() {
         let wide = Value::from_u64(u64::MAX);
@@ -258,13 +259,25 @@ mod tests {
         assert_eq!(bytes[0], 0xCF);
         assert_eq!(value_from_msgpack(&bytes).unwrap(), just_above);
 
-        for text in ["5", "18446744073709551615.0", "18446744073709551616", "-1"] {
+        for text in [
+            "5",
+            "18446744073709551615.0",
+            "18446744073709551616",
+            "-1",
+            "1.50",
+        ] {
             let d = Value::Decimal(rust_decimal::Decimal::from_str_exact(text).unwrap());
             let bytes = value_to_msgpack(&d).unwrap();
+            assert_eq!(bytes[0], 0xD8, "{text} is the decimal ext");
+            assert!(
+                matches!(value_from_msgpack(&bytes).unwrap(),
+                    Value::Decimal(read) if read.to_string() == text),
+                "{text} reads back with its scale"
+            );
             assert_eq!(
-                value_from_msgpack(&bytes).unwrap(),
-                Value::String(text.to_string()),
-                "{text} stays text"
+                msgpack_to_json_string(&bytes).unwrap(),
+                format!("\"{text}\""),
+                "{text} renders as its text"
             );
         }
     }

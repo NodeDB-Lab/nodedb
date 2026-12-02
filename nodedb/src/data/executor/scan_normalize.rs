@@ -17,30 +17,6 @@ use crate::data::executor::handlers::columnar_read::flushed_segment::SegmentBloc
 use crate::engine::kv::KvScanParams;
 
 impl CoreLoop {
-    /// [`Self::scan_collection`] with row-level-security filters applied.
-    ///
-    /// `rls_filters` is the MessagePack `Vec<ScanFilter>` the planner injected
-    /// for this collection; empty means no policy applies and the scan is
-    /// returned unchanged. Callers that scan a collection directly — rather
-    /// than through a plan variant with its own filter slot — use this, so a
-    /// locally-scanned side of a join is filtered exactly as the same rows
-    /// would be if they arrived through a `Scan` plan.
-    ///
-    /// A filter that fails to deserialize is an error, never an empty filter
-    /// set: silently dropping security filters would return the unfiltered
-    /// rows.
-    pub fn scan_collection_with_rls(
-        &self,
-        did: u64,
-        tid: u64,
-        collection: &str,
-        limit: usize,
-        rls_filters: &[u8],
-    ) -> crate::Result<Vec<(String, Vec<u8>)>> {
-        let docs = self.scan_collection(did, tid, collection, limit)?;
-        self.retain_rows_matching(docs, rls_filters, "RLS filter (join side)")
-    }
-
     /// Keep the rows matching a MessagePack `Vec<ScanFilter>`.
     ///
     /// Empty `filter_bytes` keeps every row. A set that fails to deserialize is
@@ -187,6 +163,7 @@ impl CoreLoop {
         //    Mirrors the materializing path's `if !kv_docs.is_empty()`
         //    early-return: a KV collection with zero live rows falls through.
         let now_ms = crate::engine::kv::current_ms();
+        let kv_shape = self.kv_row_shape_of(did, tid, collection);
         let mut found = false;
         self.kv_engine.scan_for_each(
             KvScanParams {
@@ -203,7 +180,7 @@ impl CoreLoop {
             },
             |key, value| {
                 found = true;
-                let (key_str, mp) = kv_row_to_doc(key, value)?;
+                let (key_str, mp) = kv_row_to_doc_with_shape(key, value, kv_shape.as_shape())?;
                 f(&key_str, &mp)
             },
         )?;
@@ -247,7 +224,7 @@ impl CoreLoop {
     }
 
     /// Scan KV engine entries as object rows, each carrying its `key`
-    /// ([`kv_row_to_doc`]).
+    /// ([`kv_row_to_doc_with_shape`]).
     fn scan_kv(
         &self,
         did: u64,
@@ -256,6 +233,7 @@ impl CoreLoop {
         limit: usize,
     ) -> crate::Result<Vec<(String, Vec<u8>)>> {
         let now_ms = crate::engine::kv::current_ms();
+        let kv_shape = self.kv_row_shape_of(did, tid, collection);
         let (entries, _next_cursor) = self.kv_engine.scan(KvScanParams {
             database_id: did,
             tenant_id: tid,
@@ -270,7 +248,7 @@ impl CoreLoop {
         });
         entries
             .iter()
-            .map(|(key, value)| kv_row_to_doc(key, value))
+            .map(|(key, value)| kv_row_to_doc_with_shape(key, value, kv_shape.as_shape()))
             .collect()
     }
 
@@ -314,7 +292,7 @@ impl CoreLoop {
                     &columnar_key,
                     seg_id,
                     seg_bytes,
-                    schema.columns.len(),
+                    schema,
                     SegmentBlocks::Visible {
                         engine,
                         cut,
@@ -415,9 +393,10 @@ fn columnar_row_to_doc(
 // away from the scan orchestration above. Re-exported here because every
 // caller in this directory reaches them through `scan_normalize::` and the
 // split must not be visible to them.
+pub(in crate::data::executor) use super::kv_row_shape::kv_row_to_doc_with_shape;
 pub(in crate::data::executor) use super::row_shape::{
-    decoded_col_to_value, kv_row_to_doc, sparse_body_to_msgpack, sparse_row_to_doc,
-    sparse_row_to_native_doc, sparse_row_to_relational_doc,
+    decoded_col_to_value, sparse_body_to_msgpack, sparse_row_to_doc, sparse_row_to_native_doc,
+    sparse_row_to_relational_doc,
 };
 
 #[cfg(test)]

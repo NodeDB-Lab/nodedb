@@ -12,7 +12,7 @@ use nodedb_types::surrogate::Surrogate;
 use nodedb_types::value::Value;
 
 use crate::error::ColumnarError;
-use crate::pk_index::{RowLocation, encode_pk};
+use crate::pk_index::RowLocation;
 use crate::wal_record::{ColumnarWalRecord, encode_row_for_wal};
 
 use super::engine::{MutationEngine, MutationResult};
@@ -183,8 +183,7 @@ impl MutationEngine {
         pk_value: &Value,
         stamp: i64,
     ) -> Result<MutationResult, ColumnarError> {
-        self.require_primary_key()?;
-        let pk_bytes = encode_pk(pk_value);
+        let pk_bytes = self.encode_key(pk_value)?;
 
         let location = self
             .pk_index
@@ -361,8 +360,7 @@ impl MutationEngine {
         flushed_surrogate: Option<Surrogate>,
         stamp: i64,
     ) -> Result<MutationResult, ColumnarError> {
-        self.require_primary_key()?;
-        let old_pk_bytes = encode_pk(old_pk);
+        let old_pk_bytes = self.encode_key(old_pk)?;
         let old_location = self
             .pk_index
             .get(&old_pk_bytes)
@@ -444,6 +442,7 @@ mod tests {
     use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
 
     use super::*;
+    use crate::pk_index::encode_pk;
     use crate::versions::VersionCut;
 
     fn schema() -> ColumnarSchema {

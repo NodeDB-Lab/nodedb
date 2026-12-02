@@ -164,6 +164,21 @@ impl CoreLoop {
                 crate::wal::CrdtDeltaTarget::Document {
                     document_id,
                     surrogate,
+                } if payload.interval_only => {
+                    match self.replay_interval_only_row(
+                        &payload,
+                        record.header.lsn,
+                        database_id,
+                        tid,
+                        document_id,
+                    ) {
+                        Some(merged) => Some((document_id.as_str(), *surrogate, merged)),
+                        None => continue,
+                    }
+                }
+                crate::wal::CrdtDeltaTarget::Document {
+                    document_id,
+                    surrogate,
                 } => {
                     let surrogate = *surrogate;
                     let applied = match self.get_crdt_engine(database_id, tid) {
@@ -228,8 +243,8 @@ impl CoreLoop {
                             };
                             // A projected row that does not decode is a fault
                             // the replay records, never a skipped projection.
-                            match Self::encode_crdt_row(engine, collection, document_id) {
-                                Ok(body) => Some((document_id.as_str(), surrogate, body)),
+                            match Self::encode_merged_row(engine, collection, document_id) {
+                                Ok(merged) => Some((document_id.as_str(), surrogate, merged)),
                                 Err(error) => {
                                     self.replay_record_unapplied(
                                         "crdt",
@@ -404,47 +419,22 @@ impl CoreLoop {
                 }
             };
 
-            if let Some((document_id, surrogate, Some(bytes))) = projection {
-                let Some(qualified) = self.replay_qualified(
-                    "crdt",
-                    record.header.lsn,
+            // The projection runs under the record's ordinal, so it rewrites
+            // the version key its live apply wrote.
+            if let Some((document_id, surrogate, merged)) = projection
+                && !self.replay_crdt_projection(
+                    record,
+                    &payload,
                     database_id,
-                    collection.to_owned(),
-                ) else {
-                    continue;
-                };
-                let task = Self::replay_task(
                     tid,
-                    database_id,
-                    crate::types::VShardId::new(record.header.vshard_id),
-                    nodedb_physical::physical_plan::PhysicalPlan::Crdt(
-                        nodedb_physical::physical_plan::CrdtOp::ImportSnapshot {
-                            tenant_id: tid.as_u64(),
-                            collection: qualified,
-                            bytes: Vec::new(),
-                        },
-                    ),
-                    Some(crate::types::Lsn::new(record.header.lsn)),
-                );
-                // The delta is durable and installed, so a projection that
-                // does not land would leave the CRDT state ahead of the sparse
-                // store. Replay records the fault and stops instead.
-                if let Err(error) = self.materialize_synced_document(
-                    &task,
-                    tid.as_u64(),
-                    collection,
-                    document_id,
-                    surrogate,
-                    &bytes,
-                ) {
-                    self.replay_record_unapplied(
-                        "crdt",
-                        "projection",
-                        record.header.lsn,
-                        &error.to_string(),
-                    );
-                    continue;
-                }
+                    super::crdt_project::ReplayedRow {
+                        document_id,
+                        surrogate,
+                        merged,
+                    },
+                )
+            {
+                continue;
             }
             if let Some(provenance) = payload.provenance.as_ref() {
                 self.sync_commit(provenance);
@@ -917,6 +907,7 @@ mod crdt_replay_tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         };
         let (_, payload) = crate::control::server::wal_dispatch::encode_crdt_op_record(&plan)
             .expect("encode")
@@ -945,6 +936,125 @@ mod crdt_replay_tests {
                 .expect("sparse read")
                 .is_some(),
             "replay must project the row under the surrogate its record carries"
+        );
+    }
+
+    /// The WAL record the writer appends for an apply of `delta` to
+    /// `notes/doc` at `lsn`.
+    fn notes_apply_record(
+        tid: TenantId,
+        surrogate: nodedb_types::Surrogate,
+        delta: Vec<u8>,
+        lsn: u64,
+    ) -> nodedb_wal::WalRecord {
+        let db = DatabaseId::DEFAULT;
+        let plan = nodedb_physical::physical_plan::CrdtOp::Apply {
+            collection: nodedb_types::QualifiedCollection::new(db, "notes"),
+            document_id: "doc".into(),
+            delta,
+            peer_id: 5,
+            mutation_id: lsn,
+            surrogate,
+            provenance: None,
+            constraint_version_required: 0,
+            expected_frontier_digest: None,
+            valid_time: Default::default(),
+        };
+        let (_, payload) = crate::control::server::wal_dispatch::encode_crdt_op_record(&plan)
+            .expect("encode")
+            .expect("an apply writes a record");
+        nodedb_wal::WalRecord::new(nodedb_wal::WalRecordArgs {
+            record_type: RecordType::CrdtDelta as u32,
+            lsn,
+            tenant_id: tid.as_u64(),
+            vshard_id: 0,
+            database_id: db.as_u64(),
+            payload,
+            encryption_key: None,
+            preamble_bytes: None,
+        })
+        .expect("wal record")
+    }
+
+    /// Every stored version of the `notes` row `surrogate` names.
+    fn notes_versions(h: &CoreHarness, tid: TenantId, surrogate: nodedb_types::Surrogate) -> usize {
+        let key = crate::engine::document::store::StorageKey::for_surrogate(surrogate);
+        let mut versions = 0;
+        h.core
+            .sparse
+            .versioned_for_each_version(
+                DatabaseId::DEFAULT.as_u64(),
+                tid.as_u64(),
+                "notes",
+                |row, _, _| {
+                    if *row == key {
+                        versions += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("scan versions");
+        versions
+    }
+
+    /// A restart replays an upsert delta and then the delta that deletes the
+    /// row. Replay re-derives the tombstone its live apply wrote, so the row
+    /// stays deleted. A second replay of the delete imports nothing and adds
+    /// no version.
+    #[test]
+    fn a_replayed_delete_delta_tombstones_the_projected_row() {
+        let tid = TenantId::new(13);
+        let surrogate = nodedb_types::Surrogate::new(4_322);
+        let source = nodedb_crdt::state::CrdtState::new(5).expect("source state");
+        source
+            .upsert(
+                "notes",
+                "doc",
+                &[("body", LoroValue::String("gone".into()))],
+            )
+            .expect("write");
+        let upsert = source.export_snapshot().expect("snapshot");
+        let before_delete = source.oplog_version_vector();
+        source.delete("notes", "doc").expect("delete");
+        let delete = source
+            .export_updates_since(&before_delete)
+            .expect("delete delta");
+        let records = [
+            notes_apply_record(tid, surrogate, upsert, 4),
+            notes_apply_record(tid, surrogate, delete, 5),
+        ];
+
+        let mut h = make_core(0);
+        h.core
+            .replay_crdt_wal(&records, 1, &nodedb_wal::TombstoneSet::new());
+
+        assert!(!h.core.is_fail_stopped(), "the replay applies both records");
+        let sparse_key = crate::engine::document::store::StorageKey::for_surrogate(surrogate);
+        assert!(
+            h.core
+                .sparse
+                .get(
+                    DatabaseId::DEFAULT.as_u64(),
+                    tid.as_u64(),
+                    "notes",
+                    &sparse_key
+                )
+                .expect("sparse read")
+                .is_none(),
+            "the replayed delete closes the projected row"
+        );
+        assert_eq!(
+            notes_versions(&h, tid, surrogate),
+            2,
+            "the row holds its put version and its tombstone"
+        );
+
+        h.core
+            .replay_crdt_wal(&records[1..], 1, &nodedb_wal::TombstoneSet::new());
+        assert_eq!(
+            notes_versions(&h, tid, surrogate),
+            2,
+            "a delete replayed twice adds no version"
         );
     }
 
@@ -1152,16 +1262,20 @@ mod crdt_replay_tests {
                 .core
                 .get_crdt_engine(DatabaseId::DEFAULT, tid)
                 .expect("engine");
-            assert!(engine.set_collection_constraints(
-                "users",
-                1,
-                vec![nodedb_crdt::Constraint {
-                    name: "users_email_unique".into(),
-                    collection: "users".into(),
-                    field: "email".into(),
-                    kind: nodedb_crdt::ConstraintKind::Unique,
-                }],
-            ));
+            assert!(
+                engine
+                    .set_collection_constraints(
+                        "users",
+                        1,
+                        vec![nodedb_crdt::Constraint {
+                            name: "users_email_unique".into(),
+                            collection: "users".into(),
+                            field: "email".into(),
+                            kind: nodedb_crdt::ConstraintKind::Unique,
+                        }],
+                    )
+                    .expect("constraint install")
+            );
             engine.set_collection_policy_typed(
                 "users",
                 nodedb_crdt::policy::CollectionPolicy::strict(),
@@ -1201,16 +1315,20 @@ mod crdt_replay_tests {
             .core
             .get_crdt_engine(DatabaseId::DEFAULT, tid)
             .expect("engine");
-        assert!(engine.set_collection_constraints(
-            "users",
-            1,
-            vec![nodedb_crdt::Constraint {
-                name: "users_email_unique".into(),
-                collection: "users".into(),
-                field: "email".into(),
-                kind: nodedb_crdt::ConstraintKind::Unique,
-            }],
-        ));
+        assert!(
+            engine
+                .set_collection_constraints(
+                    "users",
+                    1,
+                    vec![nodedb_crdt::Constraint {
+                        name: "users_email_unique".into(),
+                        collection: "users".into(),
+                        field: "email".into(),
+                        kind: nodedb_crdt::ConstraintKind::Unique,
+                    }],
+                )
+                .expect("constraint install")
+        );
         engine
             .set_collection_policy_typed("users", nodedb_crdt::policy::CollectionPolicy::strict());
         h

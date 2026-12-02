@@ -33,6 +33,10 @@ enum CrdtRowWrite {
     Upsert { fields: Vec<u8>, partial: bool },
     /// Remove the row.
     Delete,
+    /// Remove every bound row in the batch.
+    DeleteMany(Vec<String>),
+    /// Remove every row of the collection. The write names no row.
+    Truncate,
 }
 
 impl StagedCrdtWrite {
@@ -60,6 +64,32 @@ impl StagedCrdtWrite {
                 surrogate: Some(_),
                 ..
             }) => (collection, document_id, CrdtRowWrite::Delete),
+            PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                collection,
+                targets,
+                ..
+            }) => {
+                let deleted: Vec<String> = targets
+                    .iter()
+                    .filter(|t| t.surrogate.is_some())
+                    .map(|t| t.document_id.clone())
+                    .collect();
+                if deleted.is_empty() {
+                    return None;
+                }
+                return Some(Self {
+                    collection: collection.as_str().to_string(),
+                    document_id: String::new(),
+                    write: CrdtRowWrite::DeleteMany(deleted),
+                });
+            }
+            PhysicalPlan::Crdt(CrdtOp::DocTruncate { collection, .. }) => {
+                return Some(Self {
+                    collection: collection.as_str().to_string(),
+                    document_id: String::new(),
+                    write: CrdtRowWrite::Truncate,
+                });
+            }
             _ => return None,
         };
         Some(Self {
@@ -69,8 +99,19 @@ impl StagedCrdtWrite {
         })
     }
 
-    fn same_row(&self, other: &Self) -> bool {
-        self.collection == other.collection && self.document_id == other.document_id
+    /// Whether this earlier write changes the row `other` writes. A
+    /// truncate changes every row of its collection.
+    fn reaches(&self, other: &Self) -> bool {
+        if self.collection != other.collection {
+            return false;
+        }
+        match &self.write {
+            CrdtRowWrite::Truncate => true,
+            CrdtRowWrite::DeleteMany(ids) => ids.iter().any(|id| id == &other.document_id),
+            CrdtRowWrite::Upsert { .. } | CrdtRowWrite::Delete => {
+                self.document_id == other.document_id
+            }
+        }
     }
 }
 
@@ -87,11 +128,11 @@ pub(super) fn predicted_upsert_row(
     let mut predicted = None;
     for write in earlier
         .iter()
-        .filter(|write| write.same_row(this))
+        .filter(|write| write.reaches(this))
         .chain(std::iter::once(this))
     {
         match &write.write {
-            CrdtRowWrite::Delete => {
+            CrdtRowWrite::Delete | CrdtRowWrite::DeleteMany(_) | CrdtRowWrite::Truncate => {
                 base = None;
                 predicted = None;
             }
@@ -163,6 +204,7 @@ mod tests {
             surrogate: Surrogate::new(9),
             partial,
             verb: CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         });
@@ -227,5 +269,64 @@ mod tests {
             rls_filters: Vec::new(),
         });
         assert!(StagedCrdtWrite::of_plan(&plan).is_none());
+    }
+
+    #[test]
+    fn doc_delete_many_reaches_every_bound_target_and_ignores_unbound_ones() {
+        use nodedb_physical::physical_plan::CrdtDeleteTarget;
+
+        let all_unbound = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: coll("tasks"),
+            targets: vec![CrdtDeleteTarget {
+                document_id: "t1".to_string(),
+                surrogate: None,
+            }],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(StagedCrdtWrite::of_plan(&all_unbound).is_none());
+
+        let mixed = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: coll("tasks"),
+            targets: vec![
+                CrdtDeleteTarget {
+                    document_id: "t1".to_string(),
+                    surrogate: Some(Surrogate::new(9)),
+                },
+                CrdtDeleteTarget {
+                    document_id: "t2".to_string(),
+                    surrogate: Some(Surrogate::new(10)),
+                },
+                CrdtDeleteTarget {
+                    document_id: "ghost".to_string(),
+                    surrogate: None,
+                },
+            ],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        let staged_delete = StagedCrdtWrite::of_plan(&mixed).expect("bound target");
+        let earlier = [
+            upsert("t1", &[("a", 1)], false),
+            upsert("t2", &[("a", 2)], false),
+            upsert("t3", &[("a", 3)], false),
+            staged_delete,
+        ];
+        // Both `t1` and `t2` were deleted in the batch, so a partial upsert clears `a`.
+        let r1 = predicted_upsert_row(None, &earlier, &upsert("t1", &[("b", 10)], true))
+            .expect("predict t1");
+        assert_eq!(field(&r1, "a"), None);
+        assert_eq!(field(&r1, "b"), Some(LoroValue::I64(10)));
+
+        let r2 = predicted_upsert_row(None, &earlier, &upsert("t2", &[("b", 20)], true))
+            .expect("predict t2");
+        assert_eq!(field(&r2, "a"), None);
+        assert_eq!(field(&r2, "b"), Some(LoroValue::I64(20)));
+
+        // Unrelated `t3` retains its field `a`.
+        let r3 = predicted_upsert_row(None, &earlier, &upsert("t3", &[("b", 30)], true))
+            .expect("predict t3");
+        assert_eq!(field(&r3, "a"), Some(LoroValue::I64(3)));
+        assert_eq!(field(&r3, "b"), Some(LoroValue::I64(30)));
     }
 }

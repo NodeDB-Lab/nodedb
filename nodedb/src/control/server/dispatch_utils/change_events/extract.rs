@@ -410,6 +410,23 @@ pub(super) fn extract_write_metadata(
             RowIdentity::from_user_key(document_id.clone()),
             ChangeOperation::Delete,
         )],
+        PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            ..
+        }) => targets
+            .iter()
+            .map(|target| {
+                (
+                    collection.to_string(),
+                    RowIdentity::from_user_key(target.document_id.clone()),
+                    ChangeOperation::Delete,
+                )
+            })
+            .collect(),
+        PhysicalPlan::Crdt(CrdtOp::DocTruncate { collection, .. }) => {
+            vec![(collection.to_string(), every_row(), ChangeOperation::Delete)]
+        }
         // Remaining CrdtOp variants are reads, history maintenance, or config/DDL.
         PhysicalPlan::Crdt(_) => Vec::new(),
 
@@ -458,6 +475,7 @@ mod tests {
                     rls_filters: Vec::new(),
                     resolved_sum_targets: Vec::new(),
                     rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                    valid_time: Default::default(),
                 }),
                 PhysicalPlan::Document(DocumentOp::PointDelete {
                     collection: QualifiedCollection::new(DatabaseId::DEFAULT, "users"),
@@ -723,6 +741,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         let meta = extract_write_metadata(&plan, TenantId::new(1));
         assert_eq!(
@@ -738,6 +757,7 @@ mod tests {
     #[test]
     fn kv_transfer_item_emits_two_change_events_across_collections() {
         let plan = PhysicalPlan::Kv(KvOp::TransferItem {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             source_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "inventory_a"),
             dest_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "inventory_b"),
             item_key: b"sword".to_vec(),

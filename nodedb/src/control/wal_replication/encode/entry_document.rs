@@ -32,10 +32,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // Resolved at plan time and copied onto the record: the applier can't
             // resolve the target row's identity itself — see `document`'s module doc.
             resolved_sum_targets,
+            valid_time,
         } => document::point_put(
             collection.as_str(),
             document_id,
-            value,
+            document::PutBody {
+                value,
+                valid_time: *valid_time,
+            },
             surrogate.as_u32(),
             resolved_sum_targets,
             WirePut {
@@ -58,11 +62,15 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // See `PointPut`.
             resolved_sum_targets,
             deferred_sum_targets,
+            valid_time,
         } => document::point_insert(
             collection.as_str(),
             document_id,
             value,
-            *if_absent,
+            document::InsertIntent {
+                if_absent: *if_absent,
+                valid_time: *valid_time,
+            },
             surrogate.as_u32(),
             SumFields {
                 resolved: resolved_sum_targets,
@@ -112,10 +120,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // Carried on the record so an applier can enforce NOT NULL on the
             // computed post-image — see `decode/document.rs`.
             declared_primary_key,
+            valid_time,
         } => document::point_update(
             collection.as_str(),
             document_id,
-            updates,
+            document::UpdateFields {
+                updates,
+                valid_time: *valid_time,
+            },
             surrogate.map(|s| s.as_u32()),
             resolved_sum_targets,
             WireReturning {
@@ -136,11 +148,17 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             rls_filters,
             // See `PointPut`.
             resolved_sum_targets,
+            valid_time,
+            on_conflict_valid_time,
         } => document::upsert(
             collection.as_str(),
             document_id,
             value,
-            on_conflict_updates,
+            document::UpsertConflict {
+                on_conflict_updates,
+                valid_time: *valid_time,
+                on_conflict_valid_time: *on_conflict_valid_time,
+            },
             surrogate.as_u32(),
             resolved_sum_targets,
             WireReturning {
@@ -159,13 +177,17 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             rls_filters,
             // See `PointPut`.
             resolved_sum_targets,
+            valid_times,
+            on_conflict_valid_time,
         } => document::batch_upsert(
             collection.as_str(),
             document::PageRows {
                 documents,
                 surrogates,
+                valid_times,
             },
             on_conflict_updates,
+            *on_conflict_valid_time,
             resolved_sum_targets,
             WireReturning {
                 returning: encode_returning(returning),
@@ -214,10 +236,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             declared_primary_key,
             // See `BulkDelete`.
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time,
         } => document::bulk_update(
             collection.as_str(),
             filters,
-            updates,
+            document::UpdateFields {
+                updates,
+                valid_time: *valid_time,
+            },
             resolved_sum_targets,
             encode_returning(returning),
             rls_filters,
@@ -234,12 +260,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // See `PointPut`.
             resolved_sum_targets,
             deferred_sum_targets,
+            valid_times,
         } => document::batch_insert(
             collection.as_str(),
             document::BatchRows {
                 documents,
                 surrogates,
                 if_absent: *if_absent,
+                valid_times,
             },
             resolved_sum_targets,
             deferred_sum_targets,
@@ -391,7 +419,41 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             declared_primary_key: declared_primary_key.as_deref(),
         }),
 
-        // Not a write — reads / scans / index DDL-metadata / system ops.
+        // A secondary index's entries derive from the rows every replica
+        // holds, so each replica builds or purges them at the same log
+        // position.
+        DocumentOp::BackfillIndex {
+            collection,
+            path,
+            is_array,
+            unique,
+            case_insensitive,
+            predicate,
+            owner,
+            fence,
+        } => ReplicatedWrite::DocIndexBuild {
+            collection: collection.as_str().to_owned(),
+            path: path.clone(),
+            is_array: *is_array,
+            unique: *unique,
+            case_insensitive: *case_insensitive,
+            predicate: predicate.clone(),
+            owner: owner.clone(),
+            fence: *fence,
+        },
+        DocumentOp::DropIndex {
+            collection,
+            field,
+            owner,
+            fence,
+        } => ReplicatedWrite::DocIndexRetire {
+            collection: collection.as_str().to_owned(),
+            field: field.clone(),
+            owner: owner.clone(),
+            fence: *fence,
+        },
+
+        // Not a write — reads / scans / collection config / system ops.
         DocumentOp::ResolveWrite(_)
         | DocumentOp::PointGet { .. }
         | DocumentOp::Scan { .. }
@@ -400,8 +462,6 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::EstimateCount { .. }
         | DocumentOp::MaterializeScan { .. }
-        | DocumentOp::Register { .. }
-        | DocumentOp::DropIndex { .. }
-        | DocumentOp::BackfillIndex { .. } => return None,
+        | DocumentOp::Register { .. } => return None,
     })
 }

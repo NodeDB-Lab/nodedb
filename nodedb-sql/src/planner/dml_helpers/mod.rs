@@ -34,7 +34,7 @@ pub(super) use insert_select_bind::{
     bind_insert_select_columns, insert_select_targets, name_insert_select_outputs,
 };
 pub use kv_counter::{KvCounterFreshRow, KvCounterKind, plan_kv_counter_fresh_row};
-pub(super) use kv_insert::build_kv_insert_plan;
+pub(super) use kv_insert::{build_kv_insert_plan, refuse_implicit_key_column};
 pub(crate) use object_value::OBJECT_FUNCTION;
 pub(super) use params::KvInsertParams;
 pub(super) use range_check::{

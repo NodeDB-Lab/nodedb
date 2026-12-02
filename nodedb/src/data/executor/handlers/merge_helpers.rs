@@ -16,7 +16,7 @@ use nodedb_physical::physical_plan::document::merge_types::{
 /// division/modulo-by-zero inside it fails the whole statement — the same
 /// behavior-flip rule 4 applies to WHERE/projection — rather than silently
 /// skipping to the next clause.
-pub(super) fn find_arm<'a>(
+pub(in crate::data::executor) fn find_arm<'a>(
     clauses: &'a [MergeClauseOp],
     kind: MergeClauseKindOp,
     context_doc: &serde_json::Value,
@@ -185,7 +185,7 @@ fn resolve_update_value(
 
 /// Build merged document: target fields at top level, source fields as
 /// `"alias.field"` qualified entries.
-pub(super) fn build_merged(
+pub(in crate::data::executor) fn build_merged(
     target: &serde_json::Value,
     source: &serde_json::Value,
     source_alias: &str,

@@ -9,6 +9,7 @@ mod outcome;
 mod peer_identity;
 mod refusal;
 mod signature;
+mod valid_time;
 
 pub(crate) use apply::{DeltaDispatchOutcome, DeltaSessionContext, apply_delta_and_finalize};
 pub(in crate::control::server::sync) use authorize::{

@@ -2,6 +2,8 @@
 
 //! Grouped output projection: the SELECT list restated over the group rows.
 
+use nodedb_query::working_field::is_working_field;
+
 use super::expression::{GroupRowNames, group_row_columns};
 use crate::aggregate_walk::contains_aggregate;
 use crate::error::{Result, SqlError};
@@ -11,6 +13,9 @@ use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
 use crate::planner::agg_naming::group_key_row_name;
 use crate::planner::aggregate_order::compute_output_order_by_item;
 use crate::planner::cp_projection::ast_calls_sequence_accessor;
+use crate::planner::group_key_bind::{
+    GroupKeyColumns, computed_key_row_names, require_grouped_columns,
+};
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;
@@ -110,8 +115,8 @@ impl<'a> GroupRow<'a> {
         })
     }
 
-    /// The renames and computed-key matches that read an expression over the
-    /// input relations from the finalized row.
+    /// The renames that read an expression over the input relations, with
+    /// its computed keys bound, from the finalized row.
     fn names(&self) -> GroupRowNames {
         GroupRowNames {
             renames: self
@@ -121,14 +126,42 @@ impl<'a> GroupRow<'a> {
                 .filter(|(from, to)| from != to)
                 .map(|(from, to)| (from.clone(), to.clone()))
                 .collect(),
-            computed_keys: self
-                .group_by
-                .iter()
-                .zip(&self.row_names)
-                .filter(|(key, _)| !matches!(key, SqlExpr::Column { .. }))
-                .map(|(key, name)| (format!("{key:?}"), name.clone()))
-                .collect(),
         }
+    }
+}
+
+/// The name the finalized group rows of `plan` carry the GROUP BY column
+/// `field` under. `field` names the column as the grouped input rows key
+/// it: bare, or `qualifier.column` over a join's merged rows. `None` when no
+/// GROUP BY key is that column.
+pub(crate) fn group_row_column(plan: &SqlPlan, field: &str) -> Result<Option<String>> {
+    let row = GroupRow::of(plan)?;
+    Ok(row
+        .group_by
+        .iter()
+        .zip(&row.row_names)
+        .find_map(|(key, row_name)| match key {
+            SqlExpr::Column { table, name } if names_field(table.as_deref(), name, field) => {
+                Some(row_name.clone())
+            }
+            _ => None,
+        }))
+}
+
+/// `expr`, an expression over the input relations with its computed GROUP
+/// BY keys bound, read from the finalized group rows of `plan`. Each column
+/// drops its qualifier and takes the name the rows carry it under. A
+/// reference to a scalar subquery's value keeps its working qualifier.
+pub(crate) fn group_row_expr(plan: &SqlPlan, expr: SqlExpr) -> Result<SqlExpr> {
+    Ok(group_row_columns(expr, &GroupRow::of(plan)?.names()))
+}
+
+/// Whether the column `table.name` is the input field `field`. A qualifier
+/// on only one side names the same column as none.
+fn names_field(table: Option<&str>, name: &str, field: &str) -> bool {
+    match field.rsplit_once('.') {
+        Some((qualifier, column)) => column == name && table.is_none_or(|table| table == qualifier),
+        None => field == name,
     }
 }
 
@@ -169,12 +202,24 @@ pub(super) fn aggregate_cp_projection(
             .cloned()
             .chain(row.aggregates.iter().map(|a| a.alias.clone())),
     );
+    // Over joins, validate column qualifiers against `row.group_by` before
+    // `group_row_columns` drops qualifiers, so `o.id` never matches a group
+    // key `u.id` merely because their bare column name matches.
+    let multi_table = scope.tables.len() > 1;
+    let pre_rename_readable: Vec<String> = computed_key_row_names(row.group_by)
+        .into_iter()
+        .chain(row.aggregates.iter().map(|a| a.alias.clone()))
+        .collect();
+    let multi_row_scope = multi_table.then(|| scope.with_output_names(pre_rename_readable.clone()));
+    let eval_scope = multi_row_scope.as_ref().unwrap_or(&row_scope);
     let readable: Vec<&str> = row
         .row_names
         .iter()
         .map(String::as_str)
         .chain(row.aggregates.iter().map(|a| a.alias.as_str()))
         .collect();
+    // A sub-expression equal to a computed key reads the key's row column.
+    let keys = GroupKeyColumns::new(row.group_by, eval_scope);
 
     let mut projection = Vec::with_capacity(items.len());
     for (item, slots) in items.iter().zip(by_item) {
@@ -186,13 +231,21 @@ pub(super) fn aggregate_cp_projection(
             | ast::SelectItem::QualifiedWildcard(..) => continue,
         };
         if ast_calls_sequence_accessor(expr) {
-            let cp_scope = row_scope.clone().allowing_cp_functions();
-            let converted = convert_expr(expr, &ColumnScope::Relations(&cp_scope))?;
+            let cp_scope = eval_scope.clone().allowing_cp_functions();
+            let converted = convert_expr(&keys.bind(expr), &ColumnScope::Relations(&cp_scope))?;
             if let Some(name) = first_sequence_accessor(&converted) {
                 if contains_aggregate(expr, functions) {
                     return Err(SqlError::SequencePerRowUnsupported {
                         name: name.to_string(),
                     });
+                }
+                if multi_table {
+                    require_grouped_columns(
+                        &converted,
+                        row.group_by,
+                        &pre_rename_readable,
+                        &cp_scope,
+                    )?;
                 }
                 let expr = group_row_columns(converted, &names);
                 require_group_row_columns(&expr, &readable)?;
@@ -206,7 +259,10 @@ pub(super) fn aggregate_cp_projection(
             }
             continue;
         }
-        let expr = computed_over_group_row(expr, &row, &row_scope, functions)?;
+        let expr = computed_over_group_row(expr, &row, &keys, eval_scope, functions)?;
+        if multi_table {
+            require_grouped_columns(&expr, row.group_by, &pre_rename_readable, eval_scope)?;
+        }
         let expr = group_row_columns(expr, &names);
         require_group_row_columns(&expr, &readable)?;
         projection.push(Projection::Computed { expr, alias });
@@ -254,14 +310,16 @@ fn item_reads_its_slots(
     }
 }
 
-/// `expr` with each aggregate call bound to the column the group row
-/// carries it under, converted against the group row's names.
+/// `expr` with each aggregate call and each computed GROUP BY key bound to
+/// the column the group row carries it under, converted against the group
+/// row's names.
 ///
 /// A SELECT item names input columns, never another item's output alias, so
 /// no alias substitution applies.
 fn computed_over_group_row(
     expr: &ast::Expr,
     row: &GroupRow<'_>,
+    keys: &GroupKeyColumns<'_>,
     row_scope: &TableScope,
     functions: &FunctionRegistry,
 ) -> Result<SqlExpr> {
@@ -279,21 +337,24 @@ fn computed_over_group_row(
             detail: format!("the grouped plan computes no aggregate for `{expr}`"),
         });
     }
-    convert_expr(&bound, &ColumnScope::Relations(row_scope))
+    convert_expr(&keys.bind(&bound), &ColumnScope::Relations(row_scope))
 }
 
 /// Refuse an item that reads a column the finalized group row does not
 /// carry: a column that is neither a GROUP BY key nor inside an aggregate.
+/// A scalar subquery's value is joined beside the group row under a working
+/// key, so an item reads it.
 ///
 /// A column inside a GROUP BY expression is not a key by itself. With
 /// `GROUP BY x / 0`, the item `x` reads no key, as PostgreSQL rules. The item
-/// `x / 0` reads the key, and `group_row_columns` has already rewritten it to
+/// `x / 0` reads the key, and the key binding has already rewritten it to
 /// the key's row column.
 fn require_group_row_columns(expr: &SqlExpr, readable: &[&str]) -> Result<()> {
     match referenced_columns(expr).into_iter().find(|column| {
-        !readable
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(column))
+        !is_working_field(column)
+            && !readable
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(column))
     }) {
         Some(column) => Err(SqlError::UngroupedColumn { column }),
         None => Ok(()),
@@ -309,4 +370,20 @@ fn slot_row_name(slot: AggOutputSlot, row: &GroupRow<'_>) -> Result<String> {
     .ok_or_else(|| SqlError::Unsupported {
         detail: format!("aggregate output slot {slot:?} names no output column"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_field;
+
+    /// A qualified field names a key of its qualifier or a bare key. A bare
+    /// field names a key of that column under any qualifier.
+    #[test]
+    fn a_field_names_its_group_key_column() {
+        assert!(names_field(None, "cust_id", "o.cust_id"));
+        assert!(names_field(Some("o"), "cust_id", "o.cust_id"));
+        assert!(names_field(None, "cust_id", "cust_id"));
+        assert!(!names_field(Some("u"), "cust_id", "o.cust_id"));
+        assert!(!names_field(None, "k", "o.cust_id"));
+    }
 }

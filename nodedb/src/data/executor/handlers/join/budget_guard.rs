@@ -7,9 +7,8 @@ use crate::data::executor::task::ExecutionTask;
 impl CoreLoop {
     /// Returns a `ResourcesExhausted` error response if the materialized join
     /// side `docs` exceeds the per-query byte `budget` (0 = unlimited), else
-    /// `None`. Centralizes the per-side memory bound shared by the hash,
-    /// sort-merge, and nested-loop join handlers so an unbounded join surfaces
-    /// a deterministic error instead of OOMing — never silently truncating.
+    /// `None`. The hash join checks a side a sub-plan produced here, so an
+    /// unbounded join surfaces a deterministic error instead of OOMing.
     pub(super) fn join_side_over_budget(
         &self,
         task: &ExecutionTask,

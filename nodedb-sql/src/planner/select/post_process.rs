@@ -55,11 +55,19 @@ pub(in crate::planner::select) fn post_process(
 /// Returns the projection the tail must apply: empty when the body already
 /// emits every sort column (nothing was added, so nothing needs stripping),
 /// otherwise the body's projection as it stood before widening.
+///
+/// A join or a LATERAL join emits merged rows, which carry every field of
+/// every side. Under a computed sort key such a body keeps all of them, and
+/// the tail sorts by the expression and then projects the SELECT list.
 fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec<Projection>> {
     if sort_keys.is_empty() {
         return Ok(Vec::new());
     }
     let variant = input.variant_name();
+    let merged_rows = matches!(
+        input,
+        SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_)
+    );
 
     let Some(projection) = body_projection_mut(input) else {
         // No SELECT-list projection to narrow rows with — every column the
@@ -85,6 +93,12 @@ fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec
                     widened = true;
                 }
             }
+            // Merged rows keep every field once the body drops its SELECT
+            // list, and the tail evaluates the expression over them.
+            _ if merged_rows => {
+                projection.clear();
+                return Ok(original);
+            }
             // A computed sort expression's column references cannot be
             // enumerated here, so there is no way to prove they survive a
             // narrowing body. Reject rather than sort by a value that
@@ -102,7 +116,44 @@ fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec
         }
     }
 
-    Ok(if widened { original } else { Vec::new() })
+    Ok(if widened {
+        read_evaluated_values(original)
+    } else {
+        Vec::new()
+    })
+}
+
+/// `projection`, which a body below still evaluates, with each evaluated
+/// entry reading the value the body wrote under its alias.
+///
+/// The body's rows hold each entry's value, not every column the entry
+/// reads. So a tail that restates the list reads the value and never
+/// evaluates the entry again. A renamed column reads its source column,
+/// which the body keeps. A Control-Plane entry evaluates after the rows
+/// return.
+pub(in crate::planner::select) fn read_evaluated_values(
+    projection: Vec<Projection>,
+) -> Vec<Projection> {
+    projection
+        .into_iter()
+        .map(|entry| match entry {
+            Projection::Computed {
+                expr: SqlExpr::Column { .. },
+                ..
+            }
+            | Projection::Column(_)
+            | Projection::CpComputed { .. }
+            | Projection::Star
+            | Projection::QualifiedStar(_) => entry,
+            Projection::Computed { alias, .. } => Projection::Computed {
+                expr: SqlExpr::Column {
+                    table: None,
+                    name: alias.clone(),
+                },
+                alias,
+            },
+        })
+        .collect()
 }
 
 /// Whether `projection` already emits the column `table.name`, under either its

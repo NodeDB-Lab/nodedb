@@ -1,186 +1,166 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Schema evolution for columnar timeseries partitions.
+//! Columns a timeseries partition or memtable predates.
 //!
-//! Each partition stores its own schema independently. When querying across
-//! partitions with different schemas:
-//! - Missing columns → NULL
-//! - Extra columns → ignored (not read)
-//! - Column type widening → cast-on-read (e.g., Int64 → Float64)
-//!
-//! No data rewrite needed for ADD/DROP/RENAME COLUMN.
+//! Each partition stores the columns its memtable held when it flushed.
+//! `ALTER ... ADD COLUMN` adds a column later, so a partition written before
+//! the ALTER does not hold it. Every read widens such a partition with the
+//! column, and every one of its rows holds the column's backfill: the DEFAULT
+//! the ALTER evaluated, or the column type's NULL cell. A live memtable takes
+//! the column the same way. No partition is rewritten.
 
-use super::columnar_memtable::{ColumnData, ColumnType, ColumnarSchema};
+use std::collections::HashMap;
 
-/// A column mapping from query schema to partition schema.
-#[derive(Debug)]
-pub enum ColumnMapping {
-    /// Column exists in partition at the given index.
-    Present(usize),
-    /// Column missing in this partition — fill with NULL.
-    Missing,
-    /// Column exists but needs type widening (e.g., Int64 → Float64).
-    Widen {
-        index: usize,
-        from: ColumnType,
-        to: ColumnType,
-    },
+use nodedb_types::timeseries::SymbolDictionary;
+
+use super::columnar_memtable::{
+    ColumnData, ColumnType, ColumnValue, ColumnarSchema, NULL_SYMBOL_ID,
+};
+
+/// One column `ALTER ... ADD COLUMN` added to a timeseries collection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddedTsColumn {
+    pub name: String,
+    /// The type the memtable stores the column as, from its declared type.
+    pub col_type: ColumnType,
+    /// The cell every row stored before the column existed holds.
+    pub fill: ColumnValue,
 }
 
-/// Build column mappings from a query schema against a partition schema.
+/// The added column `name`, declared as `declared_type`, typed as the
+/// memtable stores it, with `backfill` as the cell every older row holds.
 ///
-/// For each column in `query_schema`, determines where it lives in
-/// `partition_schema` (by name match).
-pub fn build_column_mappings(
-    query_schema: &ColumnarSchema,
-    partition_schema: &ColumnarSchema,
-) -> Vec<ColumnMapping> {
-    query_schema
-        .columns
-        .iter()
-        .map(|(q_name, q_type)| {
-            match partition_schema
-                .columns
-                .iter()
-                .position(|(p_name, _)| p_name == q_name)
-            {
-                Some(idx) => {
-                    let (_, p_type) = &partition_schema.columns[idx];
-                    // Every time kind shares one millisecond storage, so a
-                    // time column is present whatever kind either side names.
-                    if p_type == q_type || (p_type.is_time() && q_type.is_time()) {
-                        ColumnMapping::Present(idx)
-                    } else if can_widen(*p_type, *q_type) {
-                        ColumnMapping::Widen {
-                            index: idx,
-                            from: *p_type,
-                            to: *q_type,
-                        }
-                    } else {
-                        // Incompatible types — treat as missing.
-                        ColumnMapping::Missing
-                    }
-                }
-                None => ColumnMapping::Missing,
-            }
-        })
-        .collect()
-}
-
-/// Check if a column type can be widened (implicit cast).
-fn can_widen(from: ColumnType, to: ColumnType) -> bool {
-    matches!((from, to), (ColumnType::Int64, ColumnType::Float64))
-}
-
-/// Apply column mappings to produce query-schema-aligned data.
-///
-/// For each column in the query schema:
-/// - `Present(idx)` → copy from partition data
-/// - `Missing` → fill with NULL-equivalent (0 for numeric, 0 for symbol)
-/// - `Widen` → cast from source type
-pub fn apply_mappings(
-    mappings: &[ColumnMapping],
-    query_schema: &ColumnarSchema,
-    partition_data: &[ColumnData],
-    row_count: usize,
-) -> Vec<ColumnData> {
-    mappings
-        .iter()
-        .zip(query_schema.columns.iter())
-        .map(|(mapping, (_, q_type))| match mapping {
-            ColumnMapping::Present(idx) => partition_data[*idx].clone_data(),
-            ColumnMapping::Missing => null_column(*q_type, row_count),
-            ColumnMapping::Widen { index, from, to } => {
-                widen_column(&partition_data[*index], *from, *to, row_count)
-            }
-        })
-        .collect()
-}
-
-/// Create a NULL-equivalent column of the given type and length.
-fn null_column(ty: ColumnType, rows: usize) -> ColumnData {
-    ColumnData::nulls(ty, rows)
-}
-
-/// Widen a column from one type to another.
-fn widen_column(data: &ColumnData, _from: ColumnType, to: ColumnType, _rows: usize) -> ColumnData {
-    match (data, to) {
-        (ColumnData::Int64(vals), ColumnType::Float64) => {
-            ColumnData::Float64(vals.iter().map(|&v| v as f64).collect())
-        }
-        _ => {
-            // Unsupported widening — return NaN column.
-            let len = data.len();
-            null_column(to, len)
-        }
-    }
-}
-
-/// Schema diff for ALTER COLLECTION operations.
-#[derive(Debug)]
-pub enum SchemaChange {
-    AddColumn { name: String, col_type: ColumnType },
-    DropColumn { name: String },
-    RenameColumn { old_name: String, new_name: String },
-}
-
-/// Apply schema changes to produce a new schema version.
-/// Returns the new schema (metadata-only, no data rewrite).
-pub fn apply_schema_changes(
-    current: &ColumnarSchema,
-    changes: &[SchemaChange],
-) -> crate::Result<ColumnarSchema> {
-    let mut columns = current.columns.clone();
-    let mut timestamp_idx = current.timestamp_idx;
-
-    for change in changes {
-        match change {
-            SchemaChange::AddColumn { name, col_type } => {
-                if columns.iter().any(|(n, _)| n == name) {
-                    return Err(crate::Error::BadRequest {
-                        detail: format!("column '{name}' already exists"),
-                    });
-                }
-                columns.push((name.clone(), *col_type));
-            }
-            SchemaChange::DropColumn { name } => {
-                let idx = columns.iter().position(|(n, _)| n == name).ok_or_else(|| {
-                    crate::Error::BadRequest {
-                        detail: format!("column '{name}' not found"),
-                    }
-                })?;
-                if idx == timestamp_idx {
-                    return Err(crate::Error::BadRequest {
-                        detail: "cannot drop the designated timestamp column".into(),
-                    });
-                }
-                columns.remove(idx);
-                if idx < timestamp_idx {
-                    timestamp_idx -= 1;
-                }
-            }
-            SchemaChange::RenameColumn { old_name, new_name } => {
-                let idx = columns
-                    .iter()
-                    .position(|(n, _)| n == old_name)
-                    .ok_or_else(|| crate::Error::BadRequest {
-                        detail: format!("column '{old_name}' not found"),
-                    })?;
-                if columns.iter().any(|(n, _)| n == new_name) {
-                    return Err(crate::Error::BadRequest {
-                        detail: format!("column '{new_name}' already exists"),
-                    });
-                }
-                columns[idx].0 = new_name.clone();
-            }
-        }
-    }
-
-    Ok(ColumnarSchema {
-        codecs: vec![nodedb_codec::ColumnCodec::Auto; columns.len()],
-        columns,
-        timestamp_idx,
+/// A NULL backfill fills the type's NULL cell. `BadRequest` names the
+/// column and its stored type when `backfill` does not fit that type.
+/// The `ALTER` gate runs this before the catalog entry commits, and the
+/// register that follows runs the same rule, so the register never refuses.
+pub fn added_ts_column(
+    name: &str,
+    declared_type: &str,
+    backfill: &nodedb_types::Value,
+) -> crate::Result<AddedTsColumn> {
+    let col_type = super::declared_type::memtable_column_type(declared_type, false);
+    let fill = match backfill {
+        nodedb_types::Value::Null => super::resolved_ingest::empty_value(col_type),
+        value => super::value_cell::value_cell(name, col_type, value)?,
+    };
+    filled_column(name, col_type, &fill, 1)?;
+    Ok(AddedTsColumn {
+        name: name.to_string(),
+        col_type,
+        fill,
     })
+}
+
+/// Whether a column of `col_type` stores a NULL cell. An integer or time
+/// column has none: its empty cell is `0`.
+pub fn holds_null(col_type: ColumnType) -> bool {
+    super::resolved_ingest::empty_value(col_type) == ColumnValue::Null
+}
+
+/// A column of `rows` cells of `col_type` that each hold `fill`, with the
+/// dictionary a symbol or text column reads its ids from.
+///
+/// `Internal` when `fill` is not a cell of `col_type`: the added column's
+/// backfill and its declared type disagree.
+pub fn filled_column(
+    name: &str,
+    col_type: ColumnType,
+    fill: &ColumnValue,
+    rows: usize,
+) -> crate::Result<(ColumnData, Option<SymbolDictionary>)> {
+    let dictionary = col_type.is_dictionary().then(SymbolDictionary::new);
+    let data = match (fill, col_type) {
+        (ColumnValue::Null, _) => ColumnData::nulls(col_type, rows),
+        (ColumnValue::Timestamp(ms), ColumnType::Timestamp(_)) => {
+            ColumnData::Timestamp(vec![*ms; rows])
+        }
+        (ColumnValue::Float64(f), ColumnType::Float64) => ColumnData::Float64(vec![*f; rows]),
+        (ColumnValue::Int64(n), ColumnType::Int64) => ColumnData::Int64(vec![*n; rows]),
+        (ColumnValue::Symbol(text), ColumnType::Symbol | ColumnType::Text) => {
+            let mut dict = SymbolDictionary::new();
+            let id = dict
+                .resolve(text, NULL_SYMBOL_ID)
+                .ok_or_else(|| mismatch(name, col_type))?;
+            return Ok((ColumnData::Symbol(vec![id; rows]), Some(dict)));
+        }
+        (ColumnValue::Decimal(bytes), ColumnType::Decimal(_)) => {
+            ColumnData::Decimal(vec![Some(rust_decimal::Decimal::deserialize(*bytes)); rows])
+        }
+        (ColumnValue::Uuid(bytes), ColumnType::Uuid) => ColumnData::Uuid(vec![Some(*bytes); rows]),
+        (ColumnValue::Bool(b), ColumnType::Bool) => ColumnData::Bool(vec![Some(*b); rows]),
+        (
+            ColumnValue::Timestamp(_)
+            | ColumnValue::Float64(_)
+            | ColumnValue::Int64(_)
+            | ColumnValue::Symbol(_)
+            | ColumnValue::Decimal(_)
+            | ColumnValue::Uuid(_)
+            | ColumnValue::Bool(_),
+            _,
+        ) => return Err(mismatch(name, col_type)),
+    };
+    Ok((data, dictionary))
+}
+
+/// Append to one read partition every column of `added` it does not hold.
+///
+/// `schema`, `columns` and `sym_dicts` are the partition's schema, its
+/// columns in schema order, and the dictionary of each dictionary column by
+/// index. `rows` is the partition's row count. Each appended column holds its
+/// fill in every row.
+pub fn widen_partition(
+    schema: &mut ColumnarSchema,
+    columns: &mut Vec<Option<ColumnData>>,
+    sym_dicts: &mut HashMap<usize, SymbolDictionary>,
+    rows: usize,
+    added: &[AddedTsColumn],
+) -> crate::Result<()> {
+    let lacking = added_lacking(schema, added);
+    push_filled(columns, sym_dicts, rows, &lacking)?;
+    for column in lacking {
+        schema.columns.push((column.name.clone(), column.col_type));
+        schema.codecs.push(nodedb_codec::ColumnCodec::Auto);
+    }
+    Ok(())
+}
+
+/// The columns of `added` that `schema` does not hold, in order.
+pub fn added_lacking<'a>(
+    schema: &ColumnarSchema,
+    added: &'a [AddedTsColumn],
+) -> Vec<&'a AddedTsColumn> {
+    added
+        .iter()
+        .filter(|column| !schema.columns.iter().any(|(name, _)| *name == column.name))
+        .collect()
+}
+
+/// Append one filled column of `rows` cells per entry of `lacking` to
+/// `columns`, and each dictionary under the index its column takes.
+pub fn push_filled(
+    columns: &mut Vec<Option<ColumnData>>,
+    sym_dicts: &mut HashMap<usize, SymbolDictionary>,
+    rows: usize,
+    lacking: &[&AddedTsColumn],
+) -> crate::Result<()> {
+    for column in lacking {
+        let (data, dictionary) = filled_column(&column.name, column.col_type, &column.fill, rows)?;
+        if let Some(dict) = dictionary {
+            sym_dicts.insert(columns.len(), dict);
+        }
+        columns.push(Some(data));
+    }
+    Ok(())
+}
+
+fn mismatch(name: &str, col_type: ColumnType) -> crate::Error {
+    crate::Error::Internal {
+        detail: format!(
+            "timeseries column '{name}': its backfill is not a cell of its declared type \
+             {col_type:?}"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -190,171 +170,77 @@ mod tests {
 
     const MILLIS: ColumnType = ColumnType::Timestamp(TimeKind::Millis);
 
-    fn schema_v1() -> ColumnarSchema {
+    fn partition_schema() -> ColumnarSchema {
         ColumnarSchema {
             columns: vec![
                 ("timestamp".into(), MILLIS),
                 ("cpu".into(), ColumnType::Float64),
-                ("host".into(), ColumnType::Symbol),
             ],
             timestamp_idx: 0,
-            codecs: vec![nodedb_codec::ColumnCodec::Auto; 3],
-        }
-    }
-
-    fn schema_v2_added_column() -> ColumnarSchema {
-        ColumnarSchema {
-            columns: vec![
-                ("timestamp".into(), MILLIS),
-                ("cpu".into(), ColumnType::Float64),
-                ("host".into(), ColumnType::Symbol),
-                ("mem".into(), ColumnType::Float64),
-            ],
-            timestamp_idx: 0,
-            codecs: vec![nodedb_codec::ColumnCodec::Auto; 4],
+            codecs: vec![nodedb_codec::ColumnCodec::Auto; 2],
         }
     }
 
     #[test]
-    fn same_schema_maps_directly() {
-        let s = schema_v1();
-        let mappings = build_column_mappings(&s, &s);
-        assert_eq!(mappings.len(), 3);
-        assert!(matches!(mappings[0], ColumnMapping::Present(0)));
-        assert!(matches!(mappings[1], ColumnMapping::Present(1)));
-        assert!(matches!(mappings[2], ColumnMapping::Present(2)));
-    }
-
-    #[test]
-    fn missing_column_maps_to_null() {
-        let query = schema_v2_added_column(); // has "mem"
-        let partition = schema_v1(); // no "mem"
-        let mappings = build_column_mappings(&query, &partition);
-        assert_eq!(mappings.len(), 4);
-        assert!(matches!(mappings[3], ColumnMapping::Missing)); // "mem" missing
-    }
-
-    #[test]
-    fn apply_mappings_fills_nulls() {
-        let query = schema_v2_added_column();
-        let partition = schema_v1();
-        let mappings = build_column_mappings(&query, &partition);
-
-        let partition_data = vec![
-            ColumnData::Timestamp(vec![1000, 2000]),
-            ColumnData::Float64(vec![0.5, 0.7]),
-            ColumnData::Symbol(vec![0, 1]),
+    fn a_partition_takes_each_added_column_with_its_fill() {
+        let mut schema = partition_schema();
+        let mut columns = vec![
+            Some(ColumnData::Timestamp(vec![1000, 2000])),
+            Some(ColumnData::Float64(vec![0.5, 0.7])),
         ];
-
-        let result = apply_mappings(&mappings, &query, &partition_data, 2);
-        assert_eq!(result.len(), 4);
-        // "mem" column should be NaN-filled.
-        let mem = result[3].as_f64();
-        assert!(mem[0].is_nan());
-        assert!(mem[1].is_nan());
-    }
-
-    #[test]
-    fn widen_int64_to_float64() {
-        let query = ColumnarSchema {
-            columns: vec![
-                ("ts".into(), MILLIS),
-                ("val".into(), ColumnType::Float64), // query expects f64
-            ],
-            timestamp_idx: 0,
-            codecs: vec![nodedb_codec::ColumnCodec::Auto; 2],
-        };
-        let partition = ColumnarSchema {
-            columns: vec![
-                ("ts".into(), MILLIS),
-                ("val".into(), ColumnType::Int64), // partition has i64
-            ],
-            timestamp_idx: 0,
-            codecs: vec![nodedb_codec::ColumnCodec::Auto; 2],
-        };
-        let mappings = build_column_mappings(&query, &partition);
-        assert!(matches!(mappings[1], ColumnMapping::Widen { .. }));
-
-        let partition_data = vec![
-            ColumnData::Timestamp(vec![100]),
-            ColumnData::Int64(vec![42]),
+        let mut dicts = HashMap::new();
+        let added = [
+            AddedTsColumn {
+                name: "level".into(),
+                col_type: ColumnType::Int64,
+                fill: ColumnValue::Int64(5),
+            },
+            AddedTsColumn {
+                name: "zone".into(),
+                col_type: ColumnType::Text,
+                fill: ColumnValue::Symbol("north".into()),
+            },
+            AddedTsColumn {
+                name: "note".into(),
+                col_type: ColumnType::Text,
+                fill: ColumnValue::Null,
+            },
         ];
-        let result = apply_mappings(&mappings, &query, &partition_data, 1);
-        let val = result[1].as_f64();
-        assert!((val[0] - 42.0).abs() < f64::EPSILON);
-    }
+        widen_partition(&mut schema, &mut columns, &mut dicts, 2, &added).expect("widens");
 
-    /// A partition whose time column carries another kind still maps as
-    /// present: the kind is how a cell is read, not what is stored.
-    #[test]
-    fn time_column_maps_present_across_kinds() {
-        let query = ColumnarSchema {
-            columns: vec![(
-                "ts".into(),
-                ColumnType::Timestamp(TimeKind::Instant(nodedb_types::InstantKind::Naive)),
-            )],
-            timestamp_idx: 0,
-            codecs: vec![nodedb_codec::ColumnCodec::Auto; 1],
+        assert_eq!(schema.columns.len(), 5);
+        assert_eq!(schema.codecs.len(), 5);
+        assert!(matches!(&columns[2], Some(ColumnData::Int64(v)) if v == &vec![5, 5]));
+        let Some(ColumnData::Symbol(ids)) = &columns[3] else {
+            panic!("zone is a symbol column");
         };
-        let partition = ColumnarSchema {
-            columns: vec![("ts".into(), MILLIS)],
-            timestamp_idx: 0,
-            codecs: vec![nodedb_codec::ColumnCodec::Auto; 1],
+        let dict = dicts.get(&3).expect("zone has a dictionary");
+        assert!(ids.iter().all(|id| dict.get(*id) == Some("north")));
+        let Some(ColumnData::Symbol(nulls)) = &columns[4] else {
+            panic!("note is a symbol column");
         };
-        let mappings = build_column_mappings(&query, &partition);
-        assert!(matches!(mappings[0], ColumnMapping::Present(0)));
+        assert!(nulls.iter().all(|id| *id == NULL_SYMBOL_ID));
     }
 
     #[test]
-    fn add_column_schema_change() {
-        let s = schema_v1();
-        let changes = vec![SchemaChange::AddColumn {
-            name: "mem".into(),
+    fn a_column_the_partition_holds_is_left_as_stored() {
+        let mut schema = partition_schema();
+        let mut columns = vec![
+            Some(ColumnData::Timestamp(vec![1000])),
+            Some(ColumnData::Float64(vec![0.5])),
+        ];
+        let added = [AddedTsColumn {
+            name: "cpu".into(),
             col_type: ColumnType::Float64,
+            fill: ColumnValue::Float64(9.0),
         }];
-        let new_s = apply_schema_changes(&s, &changes).unwrap();
-        assert_eq!(new_s.columns.len(), 4);
-        assert_eq!(new_s.columns[3].0, "mem");
+        widen_partition(&mut schema, &mut columns, &mut HashMap::new(), 1, &added).expect("widens");
+        assert_eq!(schema.columns.len(), 2);
+        assert!(matches!(&columns[1], Some(ColumnData::Float64(v)) if v == &vec![0.5]));
     }
 
     #[test]
-    fn drop_column_schema_change() {
-        let s = schema_v1();
-        let changes = vec![SchemaChange::DropColumn {
-            name: "host".into(),
-        }];
-        let new_s = apply_schema_changes(&s, &changes).unwrap();
-        assert_eq!(new_s.columns.len(), 2);
-        assert!(new_s.columns.iter().all(|(n, _)| n != "host"));
-    }
-
-    #[test]
-    fn cannot_drop_timestamp() {
-        let s = schema_v1();
-        let changes = vec![SchemaChange::DropColumn {
-            name: "timestamp".into(),
-        }];
-        assert!(apply_schema_changes(&s, &changes).is_err());
-    }
-
-    #[test]
-    fn rename_column_schema_change() {
-        let s = schema_v1();
-        let changes = vec![SchemaChange::RenameColumn {
-            old_name: "cpu".into(),
-            new_name: "cpu_pct".into(),
-        }];
-        let new_s = apply_schema_changes(&s, &changes).unwrap();
-        assert_eq!(new_s.columns[1].0, "cpu_pct");
-    }
-
-    #[test]
-    fn duplicate_add_rejected() {
-        let s = schema_v1();
-        let changes = vec![SchemaChange::AddColumn {
-            name: "cpu".into(), // already exists
-            col_type: ColumnType::Float64,
-        }];
-        assert!(apply_schema_changes(&s, &changes).is_err());
+    fn a_fill_of_another_type_is_refused() {
+        assert!(filled_column("cpu", ColumnType::Float64, &ColumnValue::Bool(true), 3).is_err());
     }
 }

@@ -92,15 +92,7 @@ impl NodeDbPgHandler {
         )
         .map_err(typed)?;
         crate::control::server::session_auth::check_blacklist_and_status(&self.state, &request)
-            .map_err(|e| {
-                let (severity, code, message) =
-                    crate::control::server::pgwire::types::error_to_sqlstate(&e);
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    severity.to_owned(),
-                    code.to_owned(),
-                    message,
-                )))
-            })?;
+            .map_err(|e| crate::control::server::pgwire::types::error_to_pg(&e))?;
 
         // Backup and restore both operate on a whole tenant — authorize
         // against the tenant-scoped `Backup` permission. Superuser bypasses
@@ -231,7 +223,10 @@ impl CopyHandler for NodeDbCopyHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        if self.array_copy.take(self.connection_id.get()).is_some() {
+        if let Some(pending) = self.array_copy.take(self.connection_id.get()) {
+            self.sessions
+                .fail_transaction(SessionId::Connection(self.connection_id));
+            Box::pin(pending.rollback()).await;
             return sqlstate(ss::QUERY_CANCELED.0, "COPY aborted by the client");
         }
         cancel_restore(&self.restore_state, self.connection_id);

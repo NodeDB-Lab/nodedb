@@ -103,6 +103,8 @@
 //! 90  vector_dim
 //! 91  text_mode
 //! 92  allowed_ids
+//! 93  valid_from_ms
+//! 94  valid_until_ms
 //! ```
 
 mod field_count;

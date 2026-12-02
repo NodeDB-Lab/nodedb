@@ -16,6 +16,13 @@ pub(crate) const CRDT_SINGLE_DOCUMENT_DELTA: &str = "crdt_single_document_delta"
 /// into a terminal rejection.
 pub(crate) const CRDT_PENDING_DEPENDENCIES: &str = "crdt_pending_dependencies";
 
+/// Rejection name for an interval-only delta whose row does not exist.
+///
+/// Terminal: the delta carries no body, so it cannot create the row. The
+/// sync client reads it as the interval-only compensation constraint.
+pub(crate) const CRDT_INTERVAL_ONLY_ROW_MISSING: &str =
+    nodedb_types::sync::compensation::CompensationHint::INTERVAL_ONLY;
+
 /// Parameters for
 /// [`execute_crdt_apply`](crate::data::executor::core_loop::CoreLoop::execute_crdt_apply).
 pub(in crate::data::executor) struct CrdtApplyParams<'a> {
@@ -32,4 +39,9 @@ pub(in crate::data::executor) struct CrdtApplyParams<'a> {
     pub auth_seq_no: u64,
     pub delta_signature: [u8; 32],
     pub signing_required: bool,
+    /// The valid-time change the projected row version takes.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
+    /// The delta changes the row's valid interval only. Only a sync delta
+    /// sets it: `delta` is empty, and the apply re-projects the current row.
+    pub interval_only: bool,
 }

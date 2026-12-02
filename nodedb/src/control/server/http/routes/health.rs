@@ -146,6 +146,19 @@ pub async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
         return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body));
     }
 
+    // A WAL latched read-only after OutOfSpace / DurabilityLost / Sealed keeps
+    // reads serving, while all writes fail admission until restart.
+    if state.shared.wal.is_read_only() {
+        let body = json!({
+            "status": "degraded",
+            "reason": "wal_out_of_space",
+            "wal_read_only": true,
+            "node_id": state.shared.node_id,
+            "detail": state.shared.wal.read_only_detail(),
+        });
+        return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body));
+    }
+
     // A fail-stopped core refuses every request routed to it: its state is
     // unknown until restart. The other cores serve, so the node is degraded.
     if let Some(stops) = state
@@ -187,6 +200,7 @@ pub async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
     // A held window keeps the outcome floor below it by design, so it never
     // degrades readiness. The count shows how many restart replay will reach.
     body["held_windows"] = json!(state.shared.outcome_floor.held_windows());
+    body["wal_read_only"] = json!(false);
     // A node that lost its authorization lease refuses permission-checked
     // statements until it renews, and serves everything else. Checked once
     // the startup gate is green: boot holds the gateway until the first lease.
@@ -577,5 +591,25 @@ mod tests {
 
         assert_ne!(body["reason"], "outcome_floor_stuck");
         assert_eq!(body["held_windows"], 1);
+    }
+
+    #[tokio::test]
+    async fn healthz_reports_read_only_wal_as_503_degraded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = app_state(&dir);
+        let (before_status, before) = healthz_body(state.clone()).await;
+        assert_eq!(before_status, StatusCode::OK);
+        assert_eq!(before["wal_read_only"], false);
+
+        state
+            .shared
+            .wal
+            .trip_read_only_for_testing("WAL write failed: no space left on device");
+        let (status, body) = healthz_body(state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["reason"], "wal_out_of_space");
+        assert_eq!(body["wal_read_only"], true);
+        assert_eq!(body["detail"], "WAL write failed: no space left on device");
     }
 }

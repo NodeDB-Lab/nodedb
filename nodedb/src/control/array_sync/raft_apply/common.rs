@@ -122,6 +122,8 @@ pub(super) async fn submit_array_write(
             tenant_id,
             database_id,
             vshard_id: vshard,
+            // A Raft apply orders against no client connection.
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan,
             trace_id: TraceId::generate(),
             event_source,
@@ -150,6 +152,8 @@ pub(super) async fn submit_array_write(
                 // Every replica stamps the cell versions at the ordinal the
                 // entry's leader assigned.
                 system_ordinal,
+                // An array cell has no document config.
+                config_pins: None,
             },
             // Raft committed this entry at a fixed log index and every replica
             // applies it in that order; re-entering the write-admission gate
@@ -249,6 +253,8 @@ pub(super) fn build_array_request(
         tenant_id,
         database_id,
         vshard_id,
+        // A Raft apply orders against no client connection.
+        stream: crate::bridge::envelope::RequestStream::Internal,
         plan,
         deadline: std::time::Instant::now()
             + Duration::from_secs(state.tuning.network.default_deadline_secs),
@@ -265,6 +271,7 @@ pub(super) fn build_array_request(
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: crate::bridge::envelope::Admission::Exempt(
             crate::bridge::envelope::ExemptReason::AlreadyOrdered,
         ),

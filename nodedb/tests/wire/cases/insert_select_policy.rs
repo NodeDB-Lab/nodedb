@@ -10,17 +10,6 @@ use crate::harness::TestServer;
 
 const PASSWORD: &str = "insert-select-policy-9";
 
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE readwrite TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant readwrite to {user}: {e}"));
-}
-
 /// Run `sql` as `user`, returning `Err((sqlstate, message))` on refusal.
 async fn exec_as(server: &TestServer, user: &str, sql: &str) -> Result<(), (String, String)> {
     let (client, handle) = server
@@ -57,7 +46,7 @@ async fn source_read_policy_narrows_the_copy() {
         .exec("CREATE COLLECTION isp_dst")
         .await
         .expect("create target");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     server
         .exec(
             "CREATE RLS POLICY isp_src_owner ON isp_src FOR READ \
@@ -105,7 +94,7 @@ async fn key_value_source_read_policy_narrows_the_copy() {
         .exec("CREATE COLLECTION isp_kv_dst")
         .await
         .expect("create target");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     server
         .exec(
             "CREATE RLS POLICY isp_kv_owner ON isp_kv FOR READ \
@@ -145,7 +134,7 @@ async fn redacted_source_is_refused() {
         .exec("CREATE COLLECTION isp_leak")
         .await
         .expect("create target");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     server
         .exec(
             "CREATE REDACTION POLICY isp_mask ON isp_secret FOR ROLE readwrite \

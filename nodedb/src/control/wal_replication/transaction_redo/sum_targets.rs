@@ -20,6 +20,16 @@ use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan, RedoSumTargets, R
 /// core as well as the shipped task moving it.
 pub fn redo_sum_targets(plans: &[PhysicalPlan]) -> Vec<RedoSumTargets> {
     let mut by_collection: BTreeMap<String, RedoSumTargets> = BTreeMap::new();
+    extend_redo_sum_targets(&mut by_collection, plans);
+    by_collection.into_values().collect()
+}
+
+/// Fold `plans`'s sum targets into `by_collection`, one entry per source
+/// collection, deduplicating targets within each collection.
+pub(crate) fn extend_redo_sum_targets(
+    by_collection: &mut BTreeMap<String, RedoSumTargets>,
+    plans: &[PhysicalPlan],
+) {
     for plan in plans {
         let PhysicalPlan::Document(op) = plan else {
             continue;
@@ -46,7 +56,6 @@ pub fn redo_sum_targets(plans: &[PhysicalPlan]) -> Vec<RedoSumTargets> {
             }
         }
     }
-    by_collection.into_values().collect()
 }
 
 /// Whether `target` names a target collection its plan defers onto its own
@@ -186,6 +195,7 @@ mod tests {
             resolved_sum_targets: vec![target],
             deferred_sum_targets: vec![deferred.to_string()],
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 

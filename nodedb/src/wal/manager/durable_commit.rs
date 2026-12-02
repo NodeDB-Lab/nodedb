@@ -63,10 +63,19 @@ impl WalManager {
                     // advances to exactly what the fsync made durable, never past
                     // it.
                     let wal = std::sync::Arc::clone(&self.wal);
+                    let read_only = std::sync::Arc::clone(&self.read_only);
+                    let read_only_detail = std::sync::Arc::clone(&self.read_only_detail);
                     let join = tokio::task::spawn_blocking(move || -> crate::Result<(u64, u64)> {
                         let mut guard = wal.lock().unwrap_or_else(|p| p.into_inner());
                         let started = std::time::Instant::now();
-                        guard.sync().map_err(crate::Error::Wal)?;
+                        if let Err(err) = guard.sync() {
+                            super::read_only::record_terminal_wal_error(
+                                &read_only,
+                                &read_only_detail,
+                                &err,
+                            );
+                            return Err(crate::Error::Wal(err));
+                        }
                         let fsync_us =
                             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                         // `next_lsn()` is the next LSN to assign; the highest LSN
@@ -217,5 +226,34 @@ mod tests {
             h.await.expect("join");
         }
         assert!(wal.durable_lsn.load(Acquire) >= max.as_u64());
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    async fn wait_durable_out_of_space_flips_wal_read_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = open_wal(dir.path());
+        let lsn = wal
+            .appender(NO_APPLY_KEY)
+            .with_event_source(crate::event::EventSource::User)
+            .append_put(
+                TenantId::new(1),
+                VShardId::new(0),
+                DatabaseId::DEFAULT,
+                b"payload",
+            )
+            .expect("append");
+
+        let _fail = crate::fail_point::FailGuard::fail("wal::flush_out_of_space", "device full");
+        let err = wal
+            .wait_durable(lsn)
+            .await
+            .expect_err("wait_durable must surface OutOfSpace");
+        assert!(matches!(
+            err,
+            crate::Error::Wal(nodedb_wal::WalError::OutOfSpace { .. })
+        ));
+        assert!(wal.is_read_only());
+        assert!(wal.read_only_detail().is_some());
     }
 }

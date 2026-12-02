@@ -96,6 +96,46 @@ impl ColumnarMemtable {
         }
     }
 
+    /// Append `def`, a column `ALTER ... ADD COLUMN` added, to the schema.
+    ///
+    /// Every buffered row takes the column's backfill, or NULL when it has
+    /// none: the value the row reads once it is flushed to a segment that
+    /// predates the column. The schema version rises to the column's
+    /// `added_at_version`. A column the schema already holds is an error.
+    pub fn add_backfilled_column(
+        &mut self,
+        def: ColumnDef,
+    ) -> Result<(), crate::error::ColumnarError> {
+        if self.schema.columns.iter().any(|c| c.name == def.name) {
+            return Err(crate::error::ColumnarError::SchemaNotExtended {
+                collection: String::new(),
+                reason: format!("column '{}' is already in the memtable schema", def.name),
+            });
+        }
+        let value = crate::reader::backfill_of(&def)?;
+        let mut col = ColumnData::new(&def.column_type, def.nullable);
+        for _ in 0..self.row_count {
+            col.push(&value, &def.name, &def.column_type)?;
+        }
+        self.columns.push(col);
+        self.schema.version = self.schema.version.max(def.added_at_version);
+        self.schema.columns.push(def);
+        Ok(())
+    }
+
+    /// Take the `added_at_version` and backfill of every column of `schema`
+    /// this memtable's schema holds under the same name. No stored cell
+    /// changes.
+    pub(crate) fn adopt_column_metadata(&mut self, schema: &ColumnarSchema) {
+        for column in &mut self.schema.columns {
+            if let Some(def) = schema.columns.iter().find(|d| d.name == column.name) {
+                column.added_at_version = def.added_at_version;
+                column.backfill = def.backfill.clone();
+            }
+        }
+        self.schema.version = self.schema.version.max(schema.version);
+    }
+
     /// Add a new column to the schema, backfilling existing rows with nulls/defaults.
     pub fn add_column(&mut self, name: String, column_type: ColumnType, nullable: bool) {
         if self.schema.columns.iter().any(|c| c.name == name) {

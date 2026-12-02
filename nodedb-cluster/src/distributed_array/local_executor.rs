@@ -14,8 +14,8 @@
 
 use crate::distributed_array::merge::ArrayAggPartial;
 use crate::distributed_array::wire::{
-    ArrayShardAggReq, ArrayShardDeleteReq, ArrayShardElementwiseReq, ArrayShardMaintReq,
-    ArrayShardPutReq, ArrayShardSliceReq, ArrayShardSurrogateBitmapReq,
+    ArrayShardAggReq, ArrayShardElementwiseReq, ArrayShardMaintReq, ArrayShardSliceReq,
+    ArrayShardSurrogateBitmapReq,
 };
 use crate::error::Result;
 
@@ -53,22 +53,10 @@ pub struct ArrayElementwiseExec {
     pub read_vshards: Vec<u32>,
 }
 
-/// Result of a local shard write (put or delete): the LSN the coordinator
-/// acks with, plus the real cell count the Data Plane handler reported.
-///
-/// `affected` is read from the handler's `{"inserted": n}` / `{"deleted": n}`
-/// response payload — never the number of cells/coords named in the request,
-/// which for delete over-counts absent coordinates.
-pub struct ArrayShardWriteOutcome {
-    pub applied_lsn: u64,
-    pub affected: u64,
-}
-
 /// Execute array operations against the local Data Plane.
 ///
 /// `local_vshard_id` is the destination vShard from the validated RPC envelope.
-/// Implementations must preserve it when selecting a Data Plane core and when
-/// constructing write/WAL requests.
+/// Implementations must preserve it when selecting a Data Plane core.
 ///
 /// The implementor (in `nodedb`) routes the call through the SPSC bridge
 /// to the appropriate TPC core and returns the serialised zerompk result
@@ -138,35 +126,4 @@ pub trait ArrayLocalExecutor: Send + Sync + 'static {
     /// Returns the count the Data Plane handler answered with: `1` for a
     /// flush, the number of segments merged for a compaction.
     async fn exec_maint(&self, local_vshard_id: u32, req: &ArrayShardMaintReq) -> Result<u64>;
-
-    /// Apply a cell-batch write to the local array engine.
-    ///
-    /// `req.cells_msgpack` is a zerompk encoding of
-    /// `Vec<nodedb::engine::array::wal::ArrayPutCell>`. All cells belong to
-    /// the same routing bucket. The shard handler has already validated
-    /// that this shard owns the bucket; the executor dispatches directly to the
-    /// Data Plane without further routing checks.
-    ///
-    /// Returns the applied LSN plus the real cell count the Data Plane
-    /// handler reported, read from its `{"inserted": n}` response.
-    async fn exec_put(
-        &self,
-        local_vshard_id: u32,
-        req: &ArrayShardPutReq,
-    ) -> Result<ArrayShardWriteOutcome>;
-
-    /// Delete cells by exact coordinates from the local array engine.
-    ///
-    /// Takes the full `ArrayShardDeleteReq` (not just the coord bytes) so the
-    /// local executor can apply the original delete payload on the validated
-    /// `local_vshard_id`, mirroring [`Self::exec_put`].
-    ///
-    /// Returns the applied LSN (equal to `req.wal_lsn` on success) plus the
-    /// number of coords that existed and were removed, read from the Data
-    /// Plane handler's `{"deleted": n}` response.
-    async fn exec_delete(
-        &self,
-        local_vshard_id: u32,
-        req: &ArrayShardDeleteReq,
-    ) -> Result<ArrayShardWriteOutcome>;
 }

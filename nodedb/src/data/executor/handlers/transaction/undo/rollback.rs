@@ -3,7 +3,7 @@
 //! Rollback driver for the undo log.
 
 use super::graph_node::NodeLabelsUndo;
-use super::{UndoEntry, UndoError};
+use super::{TimerRestore, UndoEntry, UndoError};
 use crate::data::executor::core_loop::CoreLoop;
 
 impl CoreLoop {
@@ -36,19 +36,20 @@ impl CoreLoop {
             // diagnostics (makes it easier to correlate with the sub-plan that
             // produced this undo entry).
             let original_idx = total.saturating_sub(1 + rev_idx);
-            self.apply_undo_entry(did, tid, original_idx, entry)?;
+            self.apply_undo_entry(did, tid, original_idx, entry, TimerRestore::Exact)?;
         }
         Ok(())
     }
 
     /// Apply a single undo entry. An error is fatal: the shard's in-memory
     /// state is partially rolled back and must not serve writes.
-    fn apply_undo_entry(
+    pub(in crate::data::executor) fn apply_undo_entry(
         &mut self,
         did: u64,
         tid: u64,
         entry_index: usize,
         entry: UndoEntry,
+        timer: TimerRestore,
     ) -> Result<(), UndoError> {
         match entry {
             UndoEntry::ChainHead { collection, prior } => {
@@ -96,7 +97,7 @@ impl CoreLoop {
                 self.recharge_columnar_history(&collection_key);
                 Ok(())
             }
-            UndoEntry::TimeseriesIngest(_) => self.apply_undo_timeseries(entry_index, entry),
+            UndoEntry::TimeseriesIngest(_) => self.apply_undo_timeseries(entry_index, entry, timer),
             UndoEntry::ColumnarTruncate(undo) => {
                 self.apply_undo_columnar_truncate(entry_index, undo)
             }
@@ -105,6 +106,15 @@ impl CoreLoop {
             }
             UndoEntry::TimeseriesEndedInstall(undo) => {
                 self.apply_undo_ts_ended_install(entry_index, undo)
+            }
+            UndoEntry::TimeseriesTruncateFlush(undo) => {
+                self.apply_undo_ts_flush(entry_index, *undo, timer)
+            }
+            UndoEntry::TimeseriesInstallFlush(undo) => {
+                self.apply_undo_ts_install_flush(entry_index, *undo)
+            }
+            UndoEntry::ArrayInstallFlush(undo) => {
+                self.apply_undo_array_install_flush(entry_index, *undo)
             }
             UndoEntry::StatsRestore { .. } => self.apply_undo_stats(entry_index, entry),
             UndoEntry::MarkNodeDeleted { .. } => self.apply_undo_mark_node(entry_index, entry),
@@ -149,8 +159,9 @@ impl CoreLoop {
                 producer_id,
                 stream_id,
                 prior,
+                written,
             } => {
-                self.apply_undo_sync_hwm(producer_id, stream_id, prior);
+                self.apply_undo_sync_hwm(producer_id, stream_id, prior, written);
                 Ok(())
             }
             UndoEntry::NodeLabels {
@@ -351,6 +362,7 @@ mod tests {
             ),
             config,
         );
+        core.maintain_registered_paths_for_test();
         core.vector_params.insert(
             (
                 nodedb_types::DatabaseId::new(DB),
@@ -501,6 +513,7 @@ mod tests {
                 unique: crate::data::executor::enforcement::unique::UniqueJudge::Row,
                 wal_lsn: None,
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                valid_time: Default::default(),
             },
         )
         .unwrap();

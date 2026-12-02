@@ -297,6 +297,12 @@ pub(super) fn returning_target(plan: &PhysicalPlan) -> Option<ReturningTarget<'_
                 returning: Some(spec),
                 rls_filters,
                 ..
+            }
+            | CrdtOp::DocDeleteMany {
+                collection,
+                returning: Some(spec),
+                rls_filters,
+                ..
             } => Some(ReturningTarget::new(
                 spec,
                 rls_filters,

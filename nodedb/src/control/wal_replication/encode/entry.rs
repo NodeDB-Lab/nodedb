@@ -8,8 +8,10 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use nodedb_physical::physical_plan::MetaOp;
+
 use super::super::replicable_write::ReplicableWrite;
-use super::super::types::ReplicatedEntry;
+use super::super::types::{ReplicatedEntry, ReplicatedWrite};
 use super::{
     crdt, entry_array, entry_columnar_family, entry_document, entry_graph, entry_kv, vector,
 };
@@ -68,12 +70,26 @@ pub fn to_replicated_entry(
         PhysicalPlan::ClusterArray(_) => None,
         // Reads / query operators / metadata ops are never replicated writes.
         PhysicalPlan::Query(_) => None,
+        // A sync refusal is the one replicated meta op: every replica
+        // consumes the refused frame's sequence at its log position.
+        PhysicalPlan::Meta(MetaOp::SyncRefuse {
+            collection,
+            provenance,
+            violation,
+        }) => Some(ReplicatedWrite::SyncRefuse {
+            collection: collection.as_str().to_owned(),
+            provenance: provenance.clone(),
+            violation: violation.clone(),
+        }),
         PhysicalPlan::Meta(_) | PhysicalPlan::ClusterEvent(_) => None,
     };
 
-    // Array cell writes route by the array's own incarnation.
+    // Array cell writes route by the array's own incarnation. A sync refusal
+    // names no incarnation: it writes only the stream mark, so a collection
+    // dropped or missing on a replica never supersedes it.
     let collections = match plan {
         PhysicalPlan::Array(_) | PhysicalPlan::ClusterArray(_) => Vec::new(),
+        PhysicalPlan::Meta(MetaOp::SyncRefuse { .. }) => Vec::new(),
         PhysicalPlan::Vector(_)
         | PhysicalPlan::Graph(_)
         | PhysicalPlan::Document(_)
@@ -132,6 +148,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         assert!(
             to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
@@ -243,6 +260,38 @@ mod tests {
         }
     }
 
+    /// A sync refusal is the one meta op on the Raft wire. Every replica
+    /// decodes the same refusal of the same frame.
+    #[test]
+    fn a_sync_refusal_replicates_and_decodes_to_itself() {
+        let plan = PhysicalPlan::Meta(MetaOp::SyncRefuse {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "orders"),
+            provenance: nodedb_types::sync::wire::SyncProvenance {
+                producer_id: 4,
+                epoch: 2,
+                stream_id: 9,
+                seq: 17,
+            },
+            violation: nodedb_types::sync::violation::ViolationType::PermissionDenied,
+        });
+        let entry = to_replicated_entry(
+            TenantId::new(1),
+            DatabaseId::DEFAULT,
+            VShardId::new(0),
+            &plan,
+        )
+        .expect("encode must not error")
+        .expect("a sync refusal replicates");
+        assert!(matches!(entry.write, ReplicatedWrite::SyncRefuse { .. }));
+
+        let (_, (tenant, _, decoded, _)) =
+            crate::control::wal_replication::decode::decode_parsed_entry(&entry)
+                .expect("decode must not error")
+                .expect("the entry carries a plan");
+        assert_eq!(tenant, TenantId::new(1));
+        assert_eq!(decoded, plan);
+    }
+
     #[test]
     fn representative_handled_writes_still_replicate() {
         let tenant = TenantId::new(1);
@@ -259,6 +308,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         assert!(
             to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &point_put)
@@ -268,6 +318,7 @@ mod tests {
         );
 
         let kv_put = PhysicalPlan::Kv(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "kv"),
             key: vec![1],
             value: vec![2],

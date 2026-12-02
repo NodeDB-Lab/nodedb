@@ -6,8 +6,10 @@
 //! row to still be gone at apply.
 
 use nodedb_physical::physical_plan::{
-    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue,
+    DocumentResolveOutcome, ResolvedSumTarget, ReturningSpec, UpdateValue, UpsertValidTime,
 };
+
+use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use nodedb_types::{RlsWriteCheck, Surrogate};
 
 use super::context::{
@@ -33,6 +35,8 @@ pub(super) struct ResolveUpsert<'a> {
     pub rls_filters: &'a [u8],
     pub rls_write_check: &'a RlsWriteCheck,
     pub resolved_sum_targets: &'a [ResolvedSumTarget],
+    /// The interval the row names and the change `DO UPDATE SET` makes.
+    pub valid_time: UpsertValidTime,
 }
 
 impl CoreLoop {
@@ -53,6 +57,7 @@ impl CoreLoop {
             rls_filters,
             rls_write_check,
             resolved_sum_targets,
+            valid_time,
         } = args;
         let ctx = self.doc_resolve_ctx(task, tid, collection);
         let row_key = row_key_of(surrogate);
@@ -61,28 +66,48 @@ impl CoreLoop {
         let document_identity = RowIdentity::from_user_key(document_id);
 
         let existing = self.doc_resolve_read(&ctx, collection, &row_key)?;
+        let assigns = valid_time.conflict_assigns(!on_conflict_updates.is_empty());
         // A merge writes the `ON CONFLICT DO UPDATE SET` targets, else every
         // field of the incoming body. Typeguards judge those fields and the
         // fields a guard injects. An insert is judged whole.
-        let assigned: Vec<String> = if on_conflict_updates.is_empty() {
+        let assigned: Vec<String> = if assigns {
+            crate::data::executor::handlers::write_body::assigned_names(on_conflict_updates)
+        } else {
             match crate::data::executor::doc_format::decode_document_value(value) {
                 Ok(nodedb_types::Value::Object(fields)) => fields.into_keys().collect(),
                 _ => Vec::new(),
             }
-        } else {
-            crate::data::executor::handlers::write_body::assigned_names(on_conflict_updates)
         };
         let guards = if existing.is_some() {
             crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned)
         } else {
             crate::data::executor::enforcement::typeguard::GuardScope::Document
         };
+        // The resolve decides the interval once, from the version it read.
+        let change = if existing.is_some() {
+            valid_time.on_conflict(assigns)
+        } else {
+            valid_time.on_insert()
+        };
+        let valid = self
+            .resolve_valid_time(
+                ValidTimeRow {
+                    database_id: ctx.database_id,
+                    tid,
+                    collection,
+                    key: &row_key,
+                },
+                ctx.bitemporal,
+                change,
+            )
+            .map_err(ErrorCode::from)?;
         let (body, precondition) = match existing {
             Some(current_bytes) => {
                 let merged = self.merged_upsert_body(
                     &current_bytes,
                     value,
                     on_conflict_updates,
+                    assigns,
                     ctx.strict_schema.as_ref(),
                 )?;
                 (merged, Some(current_bytes))
@@ -121,8 +146,8 @@ impl CoreLoop {
                 value: &body,
                 bitemporal: ctx.bitemporal,
                 sys_from: self.bitemporal_ordinal(),
-                valid_from_ms: i64::MIN,
-                valid_until_ms: i64::MAX,
+                valid_from_ms: valid.from_ms,
+                valid_until_ms: valid.until_ms,
                 guards,
             })
             .map_err(ErrorCode::from)?
@@ -145,6 +170,7 @@ impl CoreLoop {
                     value: body,
                     precondition,
                     resolved_sum_targets,
+                    valid_time: valid,
                 },
             )?],
             response_payload,
@@ -158,9 +184,17 @@ impl CoreLoop {
         current_bytes: &[u8],
         value: &[u8],
         on_conflict_updates: &[(String, UpdateValue)],
+        assigns: bool,
         strict_schema: Option<&nodedb_types::columnar::StrictSchema>,
     ) -> Result<Vec<u8>, ErrorCode> {
         let existing = decode_stored_row(current_bytes, strict_schema)?;
-        Ok(merge_upsert_body(existing, value, on_conflict_updates, &self.crs_context())?.body)
+        Ok(merge_upsert_body(
+            existing,
+            value,
+            on_conflict_updates,
+            assigns,
+            &self.crs_context(),
+        )?
+        .body)
     }
 }

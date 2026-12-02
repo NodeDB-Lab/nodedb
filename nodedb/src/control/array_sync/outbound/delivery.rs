@@ -17,11 +17,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use super::lag::{LagSet, LaggedArrays};
+
 /// Capacity of each session's outbound frame channel.
 ///
 /// Large enough to buffer a burst of ops after reconnect without OOM
-/// risk. Older frames are dropped if the channel fills (Lite will
-/// catch up via snapshot when it reconnects).
+/// risk. A frame that finds the channel full is refused, and the session
+/// recovers its array with a catch-up once the channel drains.
 const CHANNEL_CAPACITY: usize = 1_024;
 
 /// An encoded binary frame ready to write to the WebSocket, with the array
@@ -50,9 +52,10 @@ impl ArrayFrame {
 /// `enqueue` from `ArrayFanout` after an op is applied.
 struct SessionDelivery {
     sender: mpsc::Sender<ArrayFrame>,
-    /// Once a frame is rejected for back-pressure, this session cannot safely
-    /// advance its cursor again until it reconnects and registers anew.
-    lagged: bool,
+    /// The arrays whose frames the full channel refused. While it holds any,
+    /// every frame is refused, so no cursor moves past a refused frame. The
+    /// session releases an array once it ran that array's catch-up.
+    lagged: LagSet,
 }
 
 pub struct ArrayDeliveryRegistry {
@@ -99,7 +102,7 @@ impl ArrayDeliveryRegistry {
             session_id.clone(),
             SessionDelivery {
                 sender: tx,
-                lagged: false,
+                lagged: LagSet::default(),
             },
         );
         self.sessions_registered.fetch_add(1, Ordering::Relaxed);
@@ -117,27 +120,31 @@ impl ArrayDeliveryRegistry {
 
     /// Enqueue a frame for delivery to `session_id`.
     ///
-    /// Uses `try_send` so callers are never blocked. A full channel marks the
-    /// session lagged: every later frame is rejected until unregister/register
-    /// creates a fresh channel. This prevents a later successful enqueue from
-    /// advancing a cursor past a frame that was not queued.
+    /// Uses `try_send` so callers are never blocked. A full channel lags the
+    /// session and records the frame's array. A lagged session refuses every
+    /// later frame and records its array too, so no later enqueue moves a
+    /// cursor past a refused frame. The session loop recovers each recorded
+    /// array with a catch-up, then [`Self::release_lagged`] ends the lag.
     pub fn enqueue(&self, session_id: &str, frame: ArrayFrame) -> bool {
         let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
         let Some(session) = sessions.get_mut(session_id) else {
             return false;
         };
-        if session.lagged {
+        if session.lagged.is_lagged() {
+            session.lagged.note(&frame.array);
+            self.frames_dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
 
         match session.sender.try_send(frame) {
             Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                session.lagged = true;
+            Err(mpsc::error::TrySendError::Full(frame)) => {
+                session.lagged.note(&frame.array);
                 self.frames_dropped.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     session = %session_id,
-                    "array_delivery: channel full — session marked lagged until reconnect"
+                    array = %frame.array,
+                    "array_delivery: channel full, session lagged until its catch-up runs"
                 );
                 false
             }
@@ -145,6 +152,34 @@ impl ArrayDeliveryRegistry {
                 debug!(session = %session_id, "array_delivery: session channel closed (disconnected)");
                 false
             }
+        }
+    }
+
+    /// The arrays the session's channel refused frames of. `Clear` for an
+    /// unknown session.
+    pub fn lagged_arrays(&self, session_id: &str) -> LaggedArrays {
+        let sessions = self.sessions.read().unwrap_or_else(|p| p.into_inner());
+        sessions
+            .get(session_id)
+            .map_or(LaggedArrays::Clear, |session| session.lagged.snapshot())
+    }
+
+    /// Whether the session's channel refuses every frame.
+    pub fn is_lagged(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.read().unwrap_or_else(|p| p.into_inner());
+        sessions
+            .get(session_id)
+            .is_some_and(|session| session.lagged.is_lagged())
+    }
+
+    /// Release the `recovered` arrays of a lagged session. The caller read
+    /// each array's cursor while the session was lagged, so its catch-up
+    /// covers every refused frame. The channel accepts frames again once no
+    /// refused array is left.
+    pub fn release_lagged(&self, session_id: &str, recovered: &[String]) {
+        let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.lagged.release(recovered);
         }
     }
 
@@ -188,6 +223,40 @@ mod tests {
         let reg = ArrayDeliveryRegistry::new();
         assert!(!reg.enqueue("ghost", frame(vec![0])));
         assert_eq!(reg.frames_dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_released_session_accepts_frames_again() {
+        let reg = ArrayDeliveryRegistry::with_test_capacity(1);
+        let mut rx = reg.register("s1".into());
+
+        assert!(reg.enqueue("s1", frame(vec![1])));
+        assert!(!reg.enqueue("s1", frame(vec![2])));
+        assert!(reg.is_lagged("s1"));
+        let LaggedArrays::Arrays(lagged) = reg.lagged_arrays("s1") else {
+            panic!("the refused array is recorded");
+        };
+        assert_eq!(lagged, vec!["arr".to_string()]);
+        assert_eq!(rx.recv().await, Some(frame(vec![1])));
+
+        reg.release_lagged("s1", &lagged);
+        assert!(!reg.is_lagged("s1"));
+        assert!(reg.enqueue("s1", frame(vec![3])));
+        assert_eq!(rx.recv().await, Some(frame(vec![3])));
+    }
+
+    #[test]
+    fn a_frame_refused_while_lagged_records_its_array() {
+        let reg = ArrayDeliveryRegistry::with_test_capacity(1);
+        let _rx = reg.register("s1".into());
+        assert!(reg.enqueue("s1", frame(vec![1])));
+        assert!(!reg.enqueue("s1", frame(vec![2])));
+        assert!(!reg.enqueue("s1", ArrayFrame::new("other", vec![3])));
+        let LaggedArrays::Arrays(mut lagged) = reg.lagged_arrays("s1") else {
+            panic!("the refused arrays are recorded");
+        };
+        lagged.sort();
+        assert_eq!(lagged, vec!["arr".to_string(), "other".to_string()]);
     }
 
     #[tokio::test]

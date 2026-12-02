@@ -163,9 +163,10 @@ impl HaltStep {
         state: CommitState,
     ) -> Self {
         match state {
-            CommitState::Staged | CommitState::AwaitingVerdict | CommitState::AwaitingRestage => {
-                Self::Stage
-            }
+            CommitState::StagingParts { .. }
+            | CommitState::Staged
+            | CommitState::AwaitingVerdict
+            | CommitState::AwaitingRestage => Self::Stage,
             CommitState::AwaitingRedoResolve | CommitState::AwaitingResolveTurn => Self::Resolve,
             CommitState::AwaitingRedoApply { .. } | CommitState::Following => Self::RedoApply,
             CommitState::AwaitingDrop => Self::Drop,

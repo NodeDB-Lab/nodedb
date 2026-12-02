@@ -34,16 +34,22 @@ impl CoreLoop {
     ///
     /// `Err` when replay cannot bring the core to the state the WAL holds: a
     /// redo group that does not reconstitute, a committed record an arm
-    /// cannot apply, or a sync HWM stream that does not decode. The core
-    /// applied nothing past the failure, and the caller must not serve it.
+    /// cannot apply, a sync HWM stream that does not decode, or a batched
+    /// install cursor boot cannot settle. The core applied nothing past the
+    /// failure, and the caller must not serve it.
+    ///
+    /// The batched install cursors are read before the passes and dropped
+    /// after them, an empty WAL included: replay completes each cursor's
+    /// record (see `redo_apply::batched::durable::boot`).
     pub fn replay_all_wal(
         &mut self,
         records: &[WalRecord],
         num_cores: usize,
         tombstones: &TombstoneSet,
     ) -> crate::Result<()> {
+        self.load_install_cursors()?;
         if records.is_empty() {
-            return Ok(());
+            return self.finish_replayed_installs(records);
         }
         let core_id = self.core_id;
 
@@ -78,10 +84,13 @@ impl CoreLoop {
         // Fatal on error: a redo group that cannot be reconstituted is a
         // committed transaction that cannot be applied, and continuing would
         // open the database with a hole in the replayed suffix.
-        let replayed = self.replay_engines_in_lsn_order(records, num_cores, tombstones);
+        // A committed record whose install has no outcome is judged at its
+        // place in the stream, as its live install would have judged it.
+        let replayed = self.replay_engines_judging(records, num_cores, tombstones);
         self.apply_scope.journaled = previous_journaled;
         // Replay is over: no arm applies a registered record again.
         self.record_stamps.clear();
+        self.forget_replay_pins();
         if let Err(e) = replayed {
             error!(
                 core_id,
@@ -112,7 +121,7 @@ impl CoreLoop {
                     );
                 }
                 self.install_sync_hwm_maps(maps);
-                Ok(())
+                self.finish_replayed_installs(records)
             }
             Err(e) => {
                 error!(
@@ -163,6 +172,7 @@ mod tests {
                 0u64,
                 None::<u64>,
                 1u32,
+                Vec::<nodedb_physical::physical_plan::DeclaredColumn>::new(),
             ))
             .expect("encode kv put"),
             encryption_key: None,
@@ -275,6 +285,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         }
         .to_bytes()
         .expect("encode redo")
@@ -305,6 +316,7 @@ mod tests {
                 redo,
                 collections: &[collection.to_string()],
                 sum_targets: &[],
+                pins: &Default::default(),
             },
         );
         assert_eq!(
@@ -325,6 +337,7 @@ mod tests {
                 0u64,
                 None::<u64>,
                 surrogate,
+                Vec::<nodedb_physical::physical_plan::DeclaredColumn>::new(),
             ))
             .expect("encode kv put"),
         }

@@ -156,6 +156,7 @@ mod tests {
                 ty: DdlColType::Int8,
             }],
             is_star: false,
+            star: Default::default(),
             cp_computed: Vec::new(),
             declared_key: None,
         };

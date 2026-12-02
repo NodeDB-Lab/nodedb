@@ -109,6 +109,8 @@ pub async fn crdt_apply(
         || Ok(true),
     )
     .map_err(ApiError::from)?;
+    crate::control::server::shared::write_admission::check_wal_writable(&state.shared)
+        .map_err(ApiError::from)?;
 
     // Decode and bound the external delta before allocating identity state.
     let delta = decode_bounded_delta(&body.delta)?;
@@ -136,6 +138,8 @@ pub async fn crdt_apply(
         // Local HTTP write, not a replicated peer sync — no constraint fence.
         constraint_version_required: 0,
         expected_frontier_digest: None,
+        // The HTTP delta names no valid time: the row keeps its interval.
+        valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
     });
 
     let task = PhysicalTask {

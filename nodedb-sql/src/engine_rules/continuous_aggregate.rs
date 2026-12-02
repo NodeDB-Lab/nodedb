@@ -131,6 +131,16 @@ impl EngineRules for ContinuousAggregateRules {
     fn accepts_undeclared_columns(&self) -> bool {
         false
     }
+
+    /// An aggregate row holds only its bucket, keys and outputs.
+    fn stores_bitemporal_columns(&self) -> bool {
+        false
+    }
+
+    /// An aggregate row has no stored key.
+    fn row_key_field(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +155,7 @@ mod tests {
                 collection: "cpu_1m".into(),
                 columns: vec![],
                 rows: vec![],
+                valid_time: vec![],
                 volatile_defaults: false,
                 if_absent: false,
                 column_schema: vec![],

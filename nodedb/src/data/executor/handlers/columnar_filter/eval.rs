@@ -157,21 +157,17 @@ pub(crate) fn eval_filters_bitmask(
                     "gte" => (rt.gte_f64)(slice, fv),
                     "lt" => (rt.lt_f64)(slice, fv),
                     "lte" => (rt.lte_f64)(slice, fv),
+                    // Exact equality: a cell both at least and at most `fv`.
                     "eq" => {
-                        // f64 equality — use epsilon range.
-                        let lo = fv - f64::EPSILON;
-                        let hi = fv + f64::EPSILON;
-                        let a = (rt.gte_f64)(slice, lo);
-                        let b = (rt.lte_f64)(slice, hi);
+                        let a = (rt.gte_f64)(slice, fv);
+                        let b = (rt.lte_f64)(slice, fv);
                         simd_filter::bitmask_and(&a, &b)
                     }
                     // A NaN cell is NULL: neither equal nor unequal. Every
                     // number is at least -inf; NaN is not.
                     "ne" => {
-                        let lo = fv - f64::EPSILON;
-                        let hi = fv + f64::EPSILON;
-                        let a = (rt.gte_f64)(slice, lo);
-                        let b = (rt.lte_f64)(slice, hi);
+                        let a = (rt.gte_f64)(slice, fv);
+                        let b = (rt.lte_f64)(slice, fv);
                         let eq = simd_filter::bitmask_and(&a, &b);
                         let not_null = (rt.gte_f64)(slice, f64::NEG_INFINITY);
                         simd_filter::bitmask_and(
@@ -278,8 +274,9 @@ fn eval_numeric_f64(v: f64, op: &str, fv: f64) -> Option<bool> {
         "gte" => v >= fv,
         "lt" => v < fv,
         "lte" => v <= fv,
-        "eq" => (v - fv).abs() < f64::EPSILON,
-        "ne" => (v - fv).abs() >= f64::EPSILON,
+        "eq" => v == fv,
+        // A NaN cell is NULL: neither equal nor unequal.
+        "ne" => !v.is_nan() && v != fv,
         _ => return None,
     })
 }
@@ -349,4 +346,21 @@ fn eval_symbol_filter(
     }
 
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Float `=` and `<>` compare exactly, as every other comparison path
+    /// does. A NaN cell is NULL, so it is neither equal nor unequal.
+    #[test]
+    fn float_equality_is_exact() {
+        assert_eq!(eval_numeric_f64(1e-20, "eq", 0.0), Some(false));
+        assert_eq!(eval_numeric_f64(1e-20, "ne", 0.0), Some(true));
+        assert_eq!(eval_numeric_f64(0.5, "eq", 0.5), Some(true));
+        assert_eq!(eval_numeric_f64(0.5, "ne", 0.5), Some(false));
+        assert_eq!(eval_numeric_f64(f64::NAN, "eq", 1.0), Some(false));
+        assert_eq!(eval_numeric_f64(f64::NAN, "ne", 1.0), Some(false));
+    }
 }

@@ -9,12 +9,18 @@ mod merge;
 mod surrogate_keys;
 mod update_delete;
 mod upsert;
+mod valid_time;
 mod vector_primary;
 mod write_checks;
 
 pub(super) use balanced_gate::document_collection_write_gates;
-pub(super) use insert::{ConvertInsertArgs, convert_insert, declared_primary_key_name};
-pub(crate) use insert::{DEFAULT_IDENTITY_COLUMN, build_columnar_schema};
+pub(super) use crdt_gate::document_collection_is_crdt;
+pub(super) use insert::{
+    ConvertInsertArgs, convert_insert, declared_key_columns_of, declared_primary_key_name,
+};
+pub(crate) use insert::{
+    DEFAULT_IDENTITY_COLUMN, build_columnar_schema, composite_identity_of, declared_key_columns,
+};
 pub(super) use kv_insert::convert_kv_insert;
 pub(super) use merge::{ConvertMergeArgs, convert_merge};
 pub(super) use surrogate_keys::{ArrayBatchRows, KeyBatch, plan_key_batches};

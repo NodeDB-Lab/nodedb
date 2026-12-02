@@ -8,10 +8,10 @@ use std::sync::Arc;
 use crate::bridge::envelope::Response;
 use crate::control::cluster::linearizable_read::{StatementDeadline, confirm_linearizable_read};
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::exchange::ReadScope;
 use crate::control::server::exchange::resolve::{
     DistributedReadCapture, Resolved, resolve_and_materialize,
 };
+use crate::control::server::exchange::{ReadRequester, ReadScope};
 use crate::control::server::shared::write_admission::{check_mirror_read, plan_is_write};
 use crate::types::TraceId;
 use nodedb_physical::physical_task::PhysicalTask;
@@ -43,52 +43,21 @@ impl NodeDbPgHandler {
             &task.plan,
             crate::bridge::envelope::PhysicalPlan::Document(
                 nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
+                    | nodedb_physical::physical_plan::DocumentOp::Merge {
+                        resolved_inserts: None,
+                        ..
+                    }
+                    | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
+                        source_rows: None,
+                        ..
+                    }
             )
         ) {
-            let authorized = self.authorize_for_dispatch(identity, &task)?;
-            return crate::control::insert_select::run_authorized_insert_select(
-                &self.state,
-                authorized,
-            )
-            .await;
-        }
-
-        // Autocommit `MERGE` orchestrates on the Control Plane (`control::merge_orchestrator`).
-        // In-transaction MERGE buffers for COMMIT replay and never reaches this method.
-        if matches!(
-            &task.plan,
-            crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::Merge {
-                    resolved_inserts: None,
-                    ..
-                }
-            )
-        ) {
-            let authorized = self.authorize_for_dispatch(identity, &task)?;
-            return crate::control::merge_orchestrator::run_authorized_merge(
-                &self.state,
-                authorized,
-            )
-            .await;
-        }
-
-        // Scans the source on its own core and ships raw rows into the plan (source's
-        // vShard can differ). In-transaction buffers for COMMIT replay instead.
-        if matches!(
-            &task.plan,
-            crate::bridge::envelope::PhysicalPlan::Document(
-                nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
-                    source_rows: None,
-                    ..
-                }
-            )
-        ) {
-            let authorized = self.authorize_for_dispatch(identity, &task)?;
-            return crate::control::update_from_join_orchestrator::run_authorized_update_from_join(
-                &self.state,
-                authorized,
-            )
-            .await;
+            return Err(crate::Error::Internal {
+                detail: "autocommit INSERT ... SELECT / MERGE / UPDATE ... FROM must execute \
+                         inside an implicit transaction"
+                    .into(),
+            });
         }
 
         // Can't replicate bare over Raft — a follower has no writing identity to decide
@@ -125,12 +94,18 @@ impl NodeDbPgHandler {
         }
 
         // Resolve derived Exchange plans before authorizing the dispatched task.
+        let mut spill_guard = crate::control::server::exchange::PlanSpillGuard::new(Arc::clone(
+            &self.state.spill_quota,
+        ));
+        let requester = ReadRequester::for_statement(identity);
         let scope = ReadScope {
             database_id: task.database_id,
             tenant_id: task.tenant_id,
             trace_id: TraceId::ZERO,
             txn_id: task.txn_id,
             linearizable,
+            requester: Some(&requester),
+            allow_local_spill: true,
         };
         match resolve_and_materialize(&self.state, identity, task.plan, scope).await? {
             Resolved::Gathered(resp, _watermarks, caps) => {
@@ -139,6 +114,7 @@ impl NodeDbPgHandler {
             }
             Resolved::Plan(resolved_plan) => {
                 let resolved_plan = *resolved_plan;
+                spill_guard.collect_from_plan(&resolved_plan);
                 task.plan = resolved_plan;
             }
             Resolved::Stream(stream) => {

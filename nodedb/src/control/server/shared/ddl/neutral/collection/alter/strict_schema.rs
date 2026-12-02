@@ -42,13 +42,32 @@ pub(super) fn load_strict_collection(
         ));
     }
 
-    let schema: nodedb_types::columnar::StrictSchema = coll
-        .timeseries_config
-        .as_deref()
-        .and_then(|s| sonic_rs::from_str(s).ok())
-        .ok_or_else(|| DdlError::internal("strict schema missing or malformed"))?;
-
+    let schema = stored_strict_schema(&coll)?;
     Ok((coll, schema))
+}
+
+/// The `StrictSchema` a strict collection's catalog entry stores in
+/// `timeseries_config`.
+///
+/// A strict entry with no schema, or one that does not decode, is catalog
+/// corruption. The error is `XX000` and names the collection.
+pub(super) fn stored_strict_schema(
+    coll: &StoredCollection,
+) -> Result<nodedb_types::columnar::StrictSchema, DdlError> {
+    let Some(config_json) = coll.timeseries_config.as_deref() else {
+        return Err(DdlError::internal(format!(
+            "catalog entry of strict collection '{}' holds no schema; restore the catalog \
+             from a backup",
+            coll.name
+        )));
+    };
+    sonic_rs::from_str(config_json).map_err(|e| {
+        DdlError::internal(format!(
+            "catalog entry of strict collection '{}' holds a schema that does not decode: {e}; \
+             restore the catalog from a backup",
+            coll.name
+        ))
+    })
 }
 
 /// Re-serialize `schema` into `coll.timeseries_config` and set
@@ -56,9 +75,16 @@ pub(super) fn load_strict_collection(
 pub(super) fn write_schema_back(
     coll: &mut StoredCollection,
     schema: nodedb_types::columnar::StrictSchema,
-) {
-    coll.collection_type = nodedb_types::CollectionType::strict(schema.clone());
-    coll.timeseries_config = sonic_rs::to_string(&schema).ok();
+) -> Result<(), DdlError> {
+    let config_json = sonic_rs::to_string(&schema).map_err(|e| {
+        DdlError::internal(format!(
+            "schema of strict collection '{}' does not serialize: {e}",
+            coll.name
+        ))
+    })?;
+    coll.collection_type = nodedb_types::CollectionType::strict(schema);
+    coll.timeseries_config = Some(config_json);
+    Ok(())
 }
 
 /// Retype a column's entry in `coll.fields`, the catalog's record of the

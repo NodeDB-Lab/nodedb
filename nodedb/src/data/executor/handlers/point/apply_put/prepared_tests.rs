@@ -41,6 +41,7 @@ fn params(body: &[u8], enforce: bool) -> PointPutParams<'_> {
         wal_lsn: None,
         resolved_targets: &[],
         guards: GuardScope::Document,
+        valid_time: Default::default(),
     }
 }
 fn generated(multiplier: i64) -> GeneratedColumnSpec {

@@ -17,6 +17,8 @@ pub fn changes_crdt_frontier(op: &CrdtOp) -> bool {
         | CrdtOp::ListMove { .. }
         | CrdtOp::DocUpsert { .. }
         | CrdtOp::DocDelete { .. }
+        | CrdtOp::DocDeleteMany { .. }
+        | CrdtOp::DocTruncate { .. }
         | CrdtOp::RestoreToVersion { .. } => true,
         CrdtOp::Read { .. }
         | CrdtOp::PreviewApply { .. }
@@ -64,6 +66,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         });
         assert_frontier_mutation(CrdtOp::ImportSnapshot {
             tenant_id: 1,
@@ -106,6 +109,7 @@ mod tests {
             surrogate,
             partial: false,
             verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         });
@@ -116,6 +120,20 @@ mod tests {
             returning: None,
             rls_filters: Vec::new(),
         });
+        assert_frontier_mutation(CrdtOp::DocDeleteMany {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),
+            targets: vec![nodedb_physical::physical_plan::CrdtDeleteTarget {
+                document_id: "id".into(),
+                surrogate: Some(surrogate),
+            }],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert_frontier_mutation(CrdtOp::DocTruncate {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),
+            restart_identity: false,
+            declared_primary_key: None,
+        });
 
         assert_frontier_read(CrdtOp::Read {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),
@@ -125,6 +143,7 @@ mod tests {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),
             document_id: "id".into(),
             delta: Vec::new(),
+            interval_only: false,
         });
         assert_frontier_read(CrdtOp::GetVersionVector {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, &collection()),

@@ -53,6 +53,7 @@ mod tests {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "tasks"),
             document_id: "task-1".to_string(),
             delta: vec![0x92, 0x01],
+            interval_only: false,
         });
 
         assert!(matches!(describe_plan(&plan), PlanKind::Execution));
@@ -120,6 +121,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::PointPut {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -131,6 +133,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BatchInsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -142,6 +145,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_times: Vec::new(),
             }),
             PhysicalPlan::Document(DocumentOp::Upsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -153,6 +157,8 @@ mod tests {
                 returning: spec(),
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_time: None,
+                on_conflict_valid_time: Default::default(),
             }),
             PhysicalPlan::Document(DocumentOp::BatchUpsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -163,6 +169,8 @@ mod tests {
                 returning: spec(),
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_times: Vec::new(),
+                on_conflict_valid_time: Default::default(),
             }),
         ];
         for plan in &plans {
@@ -187,6 +195,7 @@ mod tests {
         };
         let plans = [
             PhysicalPlan::Kv(KvOp::Insert {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 key: b"k".to_vec(),
                 value: Vec::new(),
@@ -196,6 +205,7 @@ mod tests {
                 rls_filters: Vec::new(),
             }),
             PhysicalPlan::Kv(KvOp::InsertIfAbsent {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 key: b"k".to_vec(),
                 value: Vec::new(),
@@ -205,6 +215,7 @@ mod tests {
                 rls_filters: Vec::new(),
             }),
             PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 key: b"k".to_vec(),
                 value: Vec::new(),
@@ -216,6 +227,7 @@ mod tests {
                 rls_filters: Vec::new(),
             }),
             PhysicalPlan::Kv(KvOp::Put {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 key: b"k".to_vec(),
                 value: Vec::new(),
@@ -226,6 +238,7 @@ mod tests {
                 provenance: None,
             }),
             PhysicalPlan::Kv(KvOp::BatchPut {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 entries: Vec::new(),
                 ttl_ms: 0,
@@ -255,6 +268,7 @@ mod tests {
 
     fn kv_put() -> PhysicalPlan {
         PhysicalPlan::Kv(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             key: b"k".to_vec(),
             value: Vec::new(),
@@ -281,6 +295,7 @@ mod tests {
     #[test]
     fn kv_insert_on_conflict_update_is_decided_by_op() {
         let plan = PhysicalPlan::Kv(KvOp::InsertOnConflictUpdate {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             key: b"k".to_vec(),
             value: Vec::new(),
@@ -323,6 +338,7 @@ mod tests {
             surrogate: nodedb_types::Surrogate::new(1),
             partial: matches!(verb, CrdtWriteVerb::Update),
             verb,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         })

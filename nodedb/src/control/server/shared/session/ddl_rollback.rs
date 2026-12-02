@@ -21,20 +21,24 @@ use super::ddl_buffer::DdlBuffer;
 type Target = (DatabaseId, u64, String);
 
 /// Re-derive every touched collection's Data-Plane registration from the
-/// committed catalog. Best-effort, like the rest of ROLLBACK: a failure is
-/// logged and the remaining collections are still restored.
-pub async fn restore_data_plane(state: &SharedState, buffered: &DdlBuffer) {
+/// committed catalog.
+///
+/// Every collection is restored, even after one fails. The first error is
+/// returned, naming its collection. A core that keeps a rolled-back shape
+/// holds it in `doc_configs` only: no live engine takes a column an open
+/// transaction added.
+pub async fn restore_data_plane(state: &SharedState, buffered: &DdlBuffer) -> crate::Result<()> {
     let catalog = state.credentials.catalog();
+    let mut first_error: Option<crate::Error> = None;
     for (database_id, tenant_id, name) in targets(buffered) {
         let committed = match catalog.get_committed_collection(database_id, tenant_id, &name) {
             Ok(committed) => committed,
             Err(error) => {
-                tracing::error!(
-                    collection = %name,
-                    tenant = tenant_id,
-                    %error,
-                    "rollback: catalog read failed, Data Plane keeps the rolled-back shape"
-                );
+                first_error.get_or_insert(restore_error(
+                    &name,
+                    "read the committed catalog",
+                    &error,
+                ));
                 continue;
             }
         };
@@ -55,14 +59,26 @@ pub async fn restore_data_plane(state: &SharedState, buffered: &DdlBuffer) {
             }
         };
         if let Err(error) = restored {
-            tracing::error!(
-                collection = %name,
-                tenant = tenant_id,
-                %error,
-                "rollback: Data Plane restoration failed; this node may serve the \
-                 rolled-back schema until the next DDL on this collection"
-            );
+            first_error.get_or_insert(restore_error(
+                &name,
+                "re-register the committed shape",
+                &error,
+            ));
         }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// The error a rollback reports when it cannot put `collection` back.
+fn restore_error(collection: &str, step: &str, cause: &crate::Error) -> crate::Error {
+    crate::Error::Internal {
+        detail: format!(
+            "rollback could not {step} of collection '{collection}': {cause}; this node \
+             serves the rolled-back shape until the next DDL on the collection"
+        ),
     }
 }
 

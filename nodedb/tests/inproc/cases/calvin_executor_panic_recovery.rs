@@ -119,6 +119,7 @@ fn stage_then_install(
         }),
         reads: Vec::new(),
         snapshot_ordinal: None,
+        pins: Default::default(),
     }));
     request.wal_lsn = Some(nodedb::types::Lsn::new(epoch * 10));
     tx.try_push(BridgeRequest::unfloored(request)).unwrap();
@@ -145,6 +146,7 @@ fn assert_panic_refusal(resp: &nodedb::bridge::envelope::Response) {
 #[cfg(feature = "failpoints")]
 fn kv_put_in(coll: &str, key: &[u8], value: &[u8]) -> PhysicalPlan {
     PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, coll),
         key: key.to_vec(),
         value: value.to_vec(),

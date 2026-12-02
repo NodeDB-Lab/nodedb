@@ -2,7 +2,7 @@
 
 //! `SqlPlan::Update` → `PhysicalTask` lowering.
 
-use nodedb_sql::types::{EngineType, Filter, SqlExpr, SqlValue};
+use nodedb_sql::types::{EngineType, Filter, SqlExpr, SqlValue, ValidIntervalAssign};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -26,6 +26,8 @@ pub(in crate::control::planner::sql_plan_convert) struct UpdateParams<'a> {
     pub collection: &'a str,
     pub engine: &'a EngineType,
     pub assignments: &'a [(String, SqlExpr)],
+    /// The valid-time change of the SET clause, apart from `assignments`.
+    pub valid_time: ValidIntervalAssign,
     pub filters: &'a [Filter],
     pub target_keys: &'a [SqlValue],
     pub returning: bool,
@@ -40,6 +42,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         collection,
         engine,
         assignments,
+        valid_time,
         filters,
         target_keys,
         returning: _returning,
@@ -57,20 +60,14 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     let filter_bytes = serialize_filters(filters)?;
     let updates = assignments_to_update_values(assignments)?;
 
-    // A declared PRIMARY KEY implies NOT NULL. Check before any engine
-    // dispatch so every engine is covered by one gate.
-    let declared_primary_key = super::super::declared_primary_key_name(ctx, collection_key)?;
-    if let Some(declared) = declared_primary_key.as_deref()
-        && assignments.iter().any(|(field, expr)| {
-            field == declared && matches!(expr, SqlExpr::Literal(SqlValue::Null))
-        })
-    {
-        return Err(crate::Error::RejectedConstraint {
-            collection: collection.to_string(),
-            constraint: "not_null".to_string(),
-            detail: format!("primary key '{declared}' cannot be set to NULL"),
-        });
-    }
+    // A declared PRIMARY KEY implies NOT NULL on every key column. Check
+    // before any engine dispatch so every engine is covered by one gate.
+    let declared_key = super::super::declared_key_columns_of(ctx, collection_key)?;
+    refuse_null_key_assignment(collection, &declared_key, assignments)?;
+    let declared_primary_key = match declared_key.as_slice() {
+        [single] => Some(single.clone()),
+        _ => None,
+    };
 
     if matches!(engine, EngineType::KeyValue) {
         if let Some((field, _)) = assignments
@@ -101,6 +98,8 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                 database_id: ctx.database_id,
                 plan: PhysicalPlan::Kv(KvOp::PredicateUpdate {
                     collection: qualified_collection.clone(),
+                    // Resolved from the catalog before the write is journaled.
+                    declared_columns: KvDeclaredColumns::pending(),
                     filters: filter_bytes,
                     updates: literal_updates,
                     rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
@@ -134,6 +133,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                 database_id: ctx.database_id,
                 plan: PhysicalPlan::Kv(KvOp::FieldSet {
                     collection: qualified_collection.clone(),
+                    declared_columns: KvDeclaredColumns::pending(),
                     key: key_bytes,
                     updates: field_updates,
                     surrogate,
@@ -168,6 +168,10 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         // An expression assignment evaluates per matched row on the Data Plane.
         // PK-targeted WHERE: convert target_keys to an Eq filter on the PK column.
         let effective_filter = pk_effective_filter(filter_bytes, target_keys)?;
+        // The columnar update reads valid time from its assignments.
+        let updates = assignments_to_update_values(
+            &nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time),
+        )?;
         return Ok(vec![PhysicalTask {
             tenant_id,
             vshard_id: vshard,
@@ -187,6 +191,9 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
 
     // CRDT UPDATE never falls through to `DocumentOp`, which will bypass convergence.
     let is_crdt = super::super::crdt_gate::document_collection_is_crdt(ctx, collection_key)?;
+    // A document version keeps the replaced version's interval except for
+    // the bounds this change names. A CRDT row carries the change on its op.
+    let valid_change = super::super::valid_time::document_change(&valid_time);
     if is_crdt && target_keys.is_empty() {
         return Err(crate::Error::BadRequest {
             detail: format!(
@@ -268,6 +275,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: valid_change,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
@@ -290,6 +298,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                     surrogate,
                     partial: true,
                     verb: CrdtWriteVerb::Update,
+                    valid_time: valid_change,
                     returning: None,
                     rls_filters: Vec::new(),
                 })
@@ -310,6 +319,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                     rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
                     resolved_sum_targets: Vec::new(),
                     declared_primary_key: declared_primary_key.clone(),
+                    valid_time: valid_change,
                 })
             };
             tasks.push(PhysicalTask {
@@ -355,10 +365,31 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                valid_time: valid_change,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
         }])
+    }
+}
+
+/// Refuse an assignment of `NULL` to any declared key column.
+fn refuse_null_key_assignment(
+    collection: &str,
+    declared_key: &[String],
+    assignments: &[(String, SqlExpr)],
+) -> crate::Result<()> {
+    let nulled = assignments.iter().find(|(field, expr)| {
+        declared_key.iter().any(|column| column == field)
+            && matches!(expr, SqlExpr::Literal(SqlValue::Null))
+    });
+    match nulled {
+        Some((field, _)) => Err(crate::Error::RejectedConstraint {
+            collection: collection.to_string(),
+            constraint: "not_null".to_string(),
+            detail: format!("primary key '{field}' cannot be set to NULL"),
+        }),
+        None => Ok(()),
     }
 }
 
@@ -431,6 +462,7 @@ mod tests {
             collection,
             engine: &EngineType::DocumentSchemaless,
             assignments,
+            valid_time: ValidIntervalAssign::default(),
             filters: &[],
             target_keys,
             returning,
@@ -468,6 +500,37 @@ mod tests {
                 assert!(
                     !fields.contains_key("id"),
                     "partial payload must carry only SET fields, got {fields:?}"
+                );
+            }
+            other => panic!("expected partial CrdtOp::DocUpsert, got {other:?}"),
+        }
+    }
+
+    /// A CRDT UPDATE carries its valid-time change on the op. The change
+    /// names only the bound the statement sets, so the other bound stays.
+    #[test]
+    fn update_of_valid_until_on_crdt_carries_a_partial_change() {
+        let (ctx, _dir) = ctx_with_catalog();
+        let keys = vec![SqlValue::String("k1".to_string())];
+        let mut params = update_params("crdt_coll", &[], &keys, false, &ctx);
+        params.valid_time = ValidIntervalAssign {
+            from_ms: None,
+            until_ms: Some(300),
+        };
+        let tasks = convert_update(params).expect("convert_update");
+        match &tasks[0].plan {
+            PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+                partial,
+                valid_time,
+                ..
+            }) => {
+                assert!(partial, "UPDATE SET must be a partial DocUpsert");
+                assert_eq!(
+                    *valid_time,
+                    ValidTimeChange {
+                        from_ms: None,
+                        until_ms: Some(300),
+                    }
                 );
             }
             other => panic!("expected partial CrdtOp::DocUpsert, got {other:?}"),
@@ -531,5 +594,36 @@ mod tests {
             }
             other => panic!("expected partial CrdtOp::DocUpsert, got {other:?}"),
         }
+    }
+    #[test]
+    fn a_null_assignment_to_any_composite_key_column_is_refused() {
+        let declared = vec!["region".to_string(), "id".to_string()];
+        let set = |field: &str, expr: SqlExpr| vec![(field.to_string(), expr)];
+        let refused = refuse_null_key_assignment(
+            "c",
+            &declared,
+            &set("id", SqlExpr::Literal(SqlValue::Null)),
+        );
+        assert!(matches!(
+            refused,
+            Err(crate::Error::RejectedConstraint { ref constraint, ref detail, .. })
+                if constraint == "not_null" && detail.contains("'id'")
+        ));
+        assert!(
+            refuse_null_key_assignment(
+                "c",
+                &declared,
+                &set("x", SqlExpr::Literal(SqlValue::Null)),
+            )
+            .is_ok()
+        );
+        assert!(
+            refuse_null_key_assignment(
+                "c",
+                &declared,
+                &set("id", SqlExpr::Literal(SqlValue::Int(2)))
+            )
+            .is_ok()
+        );
     }
 }

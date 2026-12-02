@@ -140,6 +140,7 @@ fn classify_point_put_as_insert() {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
     let info = classify_dml_write(&plan).unwrap();
     assert_eq!(info.collection, "orders");
@@ -190,6 +191,7 @@ fn classify_point_update() {
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     });
     let info = classify_dml_write(&plan).unwrap();
     assert_eq!(info.collection, "users");
@@ -693,6 +695,7 @@ fn classify_point_put_deserializes_json_value() {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
     let info = classify_dml_write(&plan).unwrap();
     let fields = info.new_fields.unwrap();
@@ -725,6 +728,7 @@ fn classify_point_put_deserializes_msgpack_value() {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
     let info = classify_dml_write(&plan).unwrap();
     let fields = info.new_fields.unwrap();

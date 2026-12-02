@@ -3,7 +3,7 @@
 //! A dense index per `crate::Error` variant.
 
 /// The number of `crate::Error` variants [`error_variant_index`] numbers.
-pub(super) const ERROR_VARIANT_COUNT: usize = 129;
+pub(super) const ERROR_VARIANT_COUNT: usize = 138;
 
 /// A dense index per `crate::Error` variant. Exhaustive, so a new variant
 /// fails to compile here until it gets an index, and
@@ -55,6 +55,7 @@ pub(crate) fn error_variant_index(err: &crate::Error) -> usize {
         E::BackupKeyMismatch => 43,
         E::QuotaOvercommit { .. } => 44,
         E::PlanError { .. } => 45,
+        E::PolicyUnenforceable { .. } => 136,
         E::FeatureNotSupported { .. } => 46,
         E::UndefinedFunction { .. } => 47,
         E::UndefinedObject { .. } => 48,
@@ -63,6 +64,7 @@ pub(crate) fn error_variant_index(err: &crate::Error) -> usize {
         E::TextColumn { .. } => 115,
         E::AmbiguousColumn { .. } => 51,
         E::UnknownStrictField { .. } => 52,
+        E::ReservedStrictField { .. } => 130,
         E::DivisionByZero => 53,
         E::DataException { .. } => 54,
         E::InvalidLimitValue { .. } => 55,
@@ -77,6 +79,7 @@ pub(crate) fn error_variant_index(err: &crate::Error) -> usize {
         E::ExecutionLimitExceeded { .. } => 62,
         E::LimitExceeded { .. } => 63,
         E::Wal(_) => 64,
+        E::WalReadOnly { .. } => 137,
         E::Dispatch { .. } => 65,
         E::DispatchCapacity { .. } => 66,
         E::Storage { .. } => 67,
@@ -128,14 +131,20 @@ pub(crate) fn error_variant_index(err: &crate::Error) -> usize {
         E::RestoreVerificationFailed { .. } => 113,
         E::BackupCaptureMoved { .. } => 114,
         E::CollectionUnstamped { .. } => 37,
+        E::ConstraintScope { .. } => 129,
         E::NumericValueOutOfRange { .. } => 116,
         E::InvalidTextRepresentation { .. } => 117,
         E::DatatypeMismatch { .. } => 118,
         E::InvalidDatetimeFormat { .. } => 119,
         E::DatetimeFieldOverflow { .. } => 120,
+        E::CardinalityViolation { .. } => 132,
         E::WrongObjectType { .. } => 123,
         E::MixedSrid { .. } => 124,
         E::UngroupedColumn { .. } => 125,
+        E::AggregateInClause { .. } => 134,
+        E::InvalidColumnReference { .. } => 131,
+        E::UndefinedOperator { .. } => 135,
+        E::InvalidFromReference { .. } => 133,
         E::UnknownSrid { .. } => 126,
         E::TxnSnapshotTooOld { .. } => 97,
         E::StorageQuotaExceeded { .. } => 127,

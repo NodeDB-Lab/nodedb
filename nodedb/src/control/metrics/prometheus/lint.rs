@@ -157,4 +157,26 @@ mod tests {
             "gauge metrics ending in _percent (use _ratio instead): {percent_violations:?}"
         );
     }
+
+    #[test]
+    fn spill_and_wal_floor_metrics_render_with_expected_types() {
+        let output = prometheus_output();
+        for (name, kind) in [
+            ("nodedb_txn_spill_bytes_total", "counter"),
+            ("nodedb_txn_spill_active_bytes", "gauge"),
+            ("nodedb_txn_spill_quota_rejections_total", "counter"),
+            ("nodedb_wal_floor_hold_count", "gauge"),
+            ("nodedb_wal_floor_lag_lsns", "gauge"),
+            ("nodedb_wal_floor_retained_bytes", "gauge"),
+            ("nodedb_wal_floor_backpressure_total", "counter"),
+        ] {
+            let type_line = format!("# TYPE {name} {kind}");
+            assert!(output.contains(&type_line), "missing {type_line}");
+            let sample_prefix = format!("{name} ");
+            assert!(
+                output.lines().any(|l| l.starts_with(&sample_prefix)),
+                "missing sample line for {name}"
+            );
+        }
+    }
 }

@@ -46,44 +46,33 @@ pub fn statement_fires_joined_body(state: &SharedState, tasks: &[PhysicalTask]) 
 }
 
 /// Whether a statement outside a transaction block runs in an implicit
-/// transaction. It does in five cases:
+/// transaction. It does in four cases:
 ///
 /// - It holds a predicate write that follows another write. A request of
 ///   several statements plans as one task set, and each later statement must
 ///   read the rows the earlier ones wrote, which only the block's staging scan
 ///   does.
 /// - It fires a joined body.
-/// - It is a `MERGE` into a collection an edge was ever written into. The
-///   MERGE then stages each removed row with its node's edge tasks, and
-///   COMMIT applies them together.
-/// - It is an `INSERT ... SELECT`, `UPDATE ... FROM` or `MERGE` that writes
-///   the source of a materialized sum whose target lives on another vShard.
-///   The expansion ships that balance on an `ApplyBalanceDelta` task homed
-///   on the target, and COMMIT applies it with the source rows.
-/// - It is an `INSERT ... SELECT`, `UPDATE ... FROM` or `MERGE` whose
-///   `RETURNING` list can fail. Each row it writes stages and answers from
-///   its staged image, so an error in the list rolls the statement back.
-///   The statement is bounded by the transaction staging budget.
-///
-/// A MERGE target name without its database's form is an error. The
-/// fallibility of a `RETURNING` list reads the columns the statement
-/// announced, so a caller runs this in their scope.
+/// - It is an `INSERT ... SELECT`, `MERGE`, or `UPDATE ... FROM`, whose writes
+///   stage into an implicit transaction and commit or roll back atomically.
+/// - An orchestrated write's `RETURNING` list can fail.
 pub fn statement_needs_implicit_txn(
     state: &SharedState,
     tasks: &[PhysicalTask],
 ) -> crate::Result<bool> {
-    if holds_ordered_predicate_write(tasks)
+    Ok(holds_ordered_predicate_write(tasks)
+        || tasks.iter().any(|task| {
+            matches!(
+                &task.plan,
+                PhysicalPlan::Document(
+                    DocumentOp::InsertSelect { .. }
+                        | DocumentOp::Merge { .. }
+                        | DocumentOp::UpdateFromJoin { .. }
+                )
+            )
+        })
         || statement_fires_joined_body(state, tasks)
-        || orchestrated_returning_can_fail(state, tasks)
-    {
-        return Ok(true);
-    }
-    for task in tasks {
-        if merges_into_edge_bearing(state, task)? || moves_cross_shard_sum(state, task) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        || orchestrated_returning_can_fail(state, tasks))
 }
 
 /// Whether a predicate write of `tasks` must read the writes ahead of it in the
@@ -109,86 +98,6 @@ fn is_balance_delta(plan: &PhysicalPlan) -> bool {
     )
 }
 
-/// Whether `task` is an unexpanded `INSERT ... SELECT`, `UPDATE ... FROM` or
-/// `MERGE` whose written collection drives a materialized sum with a
-/// cross-shard target. Its orchestrator applies on the written collection's
-/// vShard alone, so it cannot move that target. A catalog read error reads
-/// as a cross-shard sum, so the statement takes the transaction.
-fn moves_cross_shard_sum(state: &SharedState, task: &PhysicalTask) -> bool {
-    let PhysicalPlan::Document(op) = &task.plan else {
-        return false;
-    };
-    let written = match op {
-        DocumentOp::InsertSelect {
-            target_collection, ..
-        }
-        | DocumentOp::UpdateFromJoin {
-            target_collection,
-            source_rows: None,
-            ..
-        }
-        | DocumentOp::Merge {
-            target_collection,
-            resolved_inserts: None,
-            ..
-        } => target_collection.as_str(),
-        DocumentOp::UpdateFromJoin { .. }
-        | DocumentOp::Merge { .. }
-        | DocumentOp::PointGet { .. }
-        | DocumentOp::PointPut { .. }
-        | DocumentOp::PointInsert { .. }
-        | DocumentOp::PointDelete { .. }
-        | DocumentOp::PointUpdate { .. }
-        | DocumentOp::Upsert { .. }
-        | DocumentOp::BatchUpsert { .. }
-        | DocumentOp::BatchInsert { .. }
-        | DocumentOp::BulkUpdate { .. }
-        | DocumentOp::BulkDelete { .. }
-        | DocumentOp::Truncate { .. }
-        | DocumentOp::Scan { .. }
-        | DocumentOp::RangeScan { .. }
-        | DocumentOp::Register { .. }
-        | DocumentOp::IndexLookup { .. }
-        | DocumentOp::IndexedFetch { .. }
-        | DocumentOp::DropIndex { .. }
-        | DocumentOp::BackfillIndex { .. }
-        | DocumentOp::EstimateCount { .. }
-        | DocumentOp::MaterializeScan { .. }
-        | DocumentOp::ResolveWrite(_)
-        | DocumentOp::ResolvedWrite { .. }
-        | DocumentOp::ApplyBalanceDelta { .. } => return false,
-    };
-    crate::control::planner::materialized_sum::drives_cross_shard_sum(
-        state,
-        written,
-        task.tenant_id,
-        task.database_id,
-    )
-    .unwrap_or(true)
-}
-
-/// Whether `task` is a `MERGE` into an edge-bearing collection. A catalog
-/// read error reads as edge-bearing, so the MERGE takes the transaction
-/// that keeps its edges consistent. A target name without its database's
-/// form is an error.
-fn merges_into_edge_bearing(state: &SharedState, task: &PhysicalTask) -> crate::Result<bool> {
-    let PhysicalPlan::Document(DocumentOp::Merge {
-        target_collection, ..
-    }) = &task.plan
-    else {
-        return Ok(false);
-    };
-    let bare =
-        nodedb_types::CollectionKey::from_qualified(task.database_id, target_collection)?.name();
-    Ok(state
-        .credentials
-        .catalog()
-        .get_collection(task.database_id, task.tenant_id.as_u64(), bare)
-        .map_or(true, |coll| {
-            coll.is_some_and(|coll| coll.has_implicit_edges)
-        }))
-}
-
 /// The error for a statement that fires a joined body but plans a write its
 /// implicit transaction cannot hold: that write will apply at once and
 /// survive the transaction's rollback.
@@ -199,5 +108,115 @@ pub fn unbufferable_joined_statement() -> crate::Error {
                  transaction cannot hold. Write the rows with statements a transaction can \
                  stage, such as point writes by primary key."
             .into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_physical::physical_plan::RowSource;
+    use nodedb_physical::physical_task::PostSetOp;
+    use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Surrogate, TenantId};
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::types::VShardId;
+    use crate::wal::WalManager;
+
+    fn shared_state(dir: &tempfile::TempDir) -> std::sync::Arc<SharedState> {
+        let wal = std::sync::Arc::new(
+            WalManager::open_for_testing(&dir.path().join("joined.wal")).expect("wal"),
+        );
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+        SharedState::new(dispatcher, wal).expect("state")
+    }
+
+    fn task(plan: PhysicalPlan) -> PhysicalTask {
+        PhysicalTask {
+            tenant_id: TenantId::new(1),
+            vshard_id: VShardId::new(0),
+            database_id: DatabaseId::DEFAULT,
+            plan,
+            post_set_op: PostSetOp::None,
+            txn_id: None,
+        }
+    }
+
+    #[test]
+    fn autocommit_insert_select_needs_implicit_txn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = shared_state(&dir);
+        let insert_select = task(PhysicalPlan::Document(DocumentOp::InsertSelect {
+            target_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "dst"),
+            source: RowSource::whole_collection(QualifiedCollection::new(
+                DatabaseId::DEFAULT,
+                "src",
+            )),
+            returning: None,
+            rls_filters: Vec::new(),
+        }));
+        assert!(statement_needs_implicit_txn(&state, &[insert_select]).expect("classify"));
+    }
+
+    #[test]
+    fn autocommit_merge_and_update_from_need_implicit_txn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = shared_state(&dir);
+        let dst = QualifiedCollection::new(DatabaseId::DEFAULT, "dst");
+        let src = RowSource::whole_collection(QualifiedCollection::new(DatabaseId::DEFAULT, "src"));
+        let merge = task(PhysicalPlan::Document(DocumentOp::Merge {
+            target_collection: dst.clone(),
+            source: src.clone(),
+            source_alias: "s".into(),
+            target_join_col: "id".into(),
+            source_join_col: "id".into(),
+            clauses: Vec::new(),
+            returning: None,
+            resolved_inserts: None,
+            resolved_insert_identities: Vec::new(),
+            source_rows: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+            declared_primary_key: None,
+            target_system_time: nodedb_types::SystemTimeScope::Current,
+        }));
+        let update_from = task(PhysicalPlan::Document(DocumentOp::UpdateFromJoin {
+            target_collection: dst,
+            source: src,
+            source_alias: "s".into(),
+            target_join_col: "id".into(),
+            source_join_col: "id".into(),
+            updates: Vec::new(),
+            target_filters: Vec::new(),
+            returning: None,
+            source_rows: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+            declared_primary_key: None,
+            target_system_time: nodedb_types::SystemTimeScope::Current,
+        }));
+        assert!(statement_needs_implicit_txn(&state, &[merge]).expect("merge"));
+        assert!(statement_needs_implicit_txn(&state, &[update_from]).expect("update_from"));
+    }
+
+    #[test]
+    fn plain_point_insert_without_triggers_or_sums_stays_direct() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = shared_state(&dir);
+        let point = task(PhysicalPlan::Document(DocumentOp::PointInsert {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "dst"),
+            document_id: "k1".into(),
+            value: Vec::new(),
+            if_absent: false,
+            surrogate: Surrogate::new(1),
+            returning: None,
+            rls_filters: Vec::new(),
+            resolved_sum_targets: Vec::new(),
+            deferred_sum_targets: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
+        }));
+        assert!(!statement_needs_implicit_txn(&state, &[point]).expect("classify"));
     }
 }

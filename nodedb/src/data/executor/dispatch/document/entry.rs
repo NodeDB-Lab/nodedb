@@ -86,6 +86,7 @@ impl CoreLoop {
                 rls_write_check,
                 resolved_sum_targets,
                 deferred_sum_targets,
+                valid_times,
             } => self.execute_document_batch_insert(
                 task,
                 document::write::DocumentBatchInsertParams {
@@ -99,6 +100,7 @@ impl CoreLoop {
                     rls_write_check,
                     resolved_sum_targets,
                     deferred_sum_targets,
+                    valid_times,
                 },
             ),
 
@@ -118,6 +120,7 @@ impl CoreLoop {
                 resolved_sum_targets,
                 declared_primary_key,
                 system_time,
+                valid_time,
             } => {
                 if let Err(e) = autocommit_match_cut(system_time, "a predicate UPDATE") {
                     return self.response_error(task, e);
@@ -136,6 +139,7 @@ impl CoreLoop {
                         rls_write_check,
                         resolved_sum_targets,
                         declared_primary_key: declared_primary_key.as_deref(),
+                        valid_time: *valid_time,
                     },
                 )
             }
@@ -184,6 +188,8 @@ impl CoreLoop {
                 returning,
                 rls_filters,
                 resolved_sum_targets,
+                valid_time,
+                on_conflict_valid_time,
             } => self.execute_upsert(
                 task,
                 upsert::UpsertParams {
@@ -197,6 +203,10 @@ impl CoreLoop {
                     returning: returning.as_ref(),
                     rls_filters,
                     resolved_sum_targets,
+                    valid_time: nodedb_physical::physical_plan::UpsertValidTime {
+                        row: *valid_time,
+                        on_conflict: *on_conflict_valid_time,
+                    },
                 },
             ),
 
@@ -234,9 +244,19 @@ impl CoreLoop {
 
             DocumentOp::Register { .. } => self.dispatch_register(task, tid, op),
 
-            DocumentOp::DropIndex { collection, field } => {
-                self.execute_drop_document_index(task, tid, collection.as_str(), field)
-            }
+            DocumentOp::DropIndex {
+                collection,
+                field,
+                owner,
+                fence,
+            } => self.execute_drop_document_index(
+                task,
+                tid,
+                collection.as_str(),
+                field,
+                owner,
+                *fence,
+            ),
 
             DocumentOp::Merge { .. } => self.dispatch_merge(task, tid, op, false),
 
@@ -263,6 +283,8 @@ impl CoreLoop {
                 unique,
                 case_insensitive,
                 predicate,
+                owner,
+                fence,
             } => self.execute_backfill_index(
                 task,
                 document::index_maintenance::BackfillIndexParams {
@@ -271,8 +293,11 @@ impl CoreLoop {
                     path,
                     is_array: *is_array,
                     unique: *unique,
+                    judge_unique: true,
                     case_insensitive: *case_insensitive,
                     predicate: predicate.as_deref(),
+                    owner,
+                    fence: *fence,
                 },
             ),
 

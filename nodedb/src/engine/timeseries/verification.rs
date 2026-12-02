@@ -246,32 +246,46 @@ mod tests {
             .write_partition("ts-v2", &d2.view(), 86_400_000, 0, None)
             .unwrap();
 
-        // Query with V2 schema against V1 partition → "mem" should be NaN.
-        let v1_schema =
+        // A V1 partition read after "mem" was added holds it as the added
+        // column's fill: NaN, the float NULL, without a DEFAULT.
+        let mut v1_schema =
             ColumnarSegmentReader::read_schema(&tmp.path().join("ts-v1"), None).unwrap();
-        let mappings = build_column_mappings(&schema_v2, &v1_schema);
-
-        let v1_data = vec![
-            ColumnarSegmentReader::read_column(
-                &tmp.path().join("ts-v1"),
-                "timestamp",
-                MILLIS,
-                None,
-            )
-            .unwrap(),
-            ColumnarSegmentReader::read_column(
-                &tmp.path().join("ts-v1"),
-                "cpu",
-                ColumnType::Float64,
-                None,
-            )
-            .unwrap(),
+        let mut v1_data = vec![
+            Some(
+                ColumnarSegmentReader::read_column(
+                    &tmp.path().join("ts-v1"),
+                    "timestamp",
+                    MILLIS,
+                    None,
+                )
+                .unwrap(),
+            ),
+            Some(
+                ColumnarSegmentReader::read_column(
+                    &tmp.path().join("ts-v1"),
+                    "cpu",
+                    ColumnType::Float64,
+                    None,
+                )
+                .unwrap(),
+            ),
         ];
-
-        let result = apply_mappings(&mappings, &schema_v2, &v1_data, 10);
-        assert_eq!(result.len(), 3);
-        // "mem" column should be NaN for V1 partition.
-        let mem_vals = result[2].as_f64();
+        let added = [AddedTsColumn {
+            name: "mem".into(),
+            col_type: ColumnType::Float64,
+            fill: ColumnValue::Null,
+        }];
+        widen_partition(
+            &mut v1_schema,
+            &mut v1_data,
+            &mut std::collections::HashMap::new(),
+            10,
+            &added,
+        )
+        .unwrap();
+        assert_eq!(v1_data.len(), 3);
+        assert_eq!(v1_schema.columns.len(), schema_v2.columns.len());
+        let mem_vals = v1_data[2].as_ref().unwrap().as_f64();
         assert_eq!(mem_vals.len(), 10);
         assert!(mem_vals[0].is_nan());
 

@@ -156,6 +156,7 @@ impl RetryableSchemaChange for Error {
             | Error::BackupKeyMismatch
             | Error::QuotaOvercommit { .. }
             | Error::PlanError { .. }
+            | Error::PolicyUnenforceable { .. }
             | Error::FeatureNotSupported { .. }
             | Error::UndefinedFunction { .. }
             | Error::UndefinedObject { .. }
@@ -165,7 +166,12 @@ impl RetryableSchemaChange for Error {
             | Error::TextColumn { .. }
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
+            | Error::AggregateInClause { .. }
+            | Error::InvalidColumnReference { .. }
+            | Error::UndefinedOperator { .. }
+            | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }
+            | Error::ReservedStrictField { .. }
             | Error::DivisionByZero
             | Error::DataException { .. }
             | Error::MixedSrid { .. }
@@ -173,6 +179,7 @@ impl RetryableSchemaChange for Error {
             | Error::NumericValueOutOfRange { .. }
             | Error::InvalidTextRepresentation { .. }
             | Error::DatatypeMismatch { .. }
+            | Error::CardinalityViolation { .. }
             | Error::InvalidDatetimeFormat { .. }
             | Error::InvalidArgumentForLogarithm { .. }
             | Error::InvalidArgumentForPowerFunction { .. }
@@ -215,6 +222,7 @@ impl RetryableSchemaChange for Error {
             | Error::RemoteTyped { .. }
             | Error::DescriptorVersionAnomaly { .. }
             | Error::CollectionUnstamped { .. }
+            | Error::ConstraintScope { .. }
             | Error::CatalogIntegrityViolation { .. }
             | Error::DataPlane(_)
             | Error::Promql(_)
@@ -239,7 +247,8 @@ impl RetryableSchemaChange for Error {
             | Error::OllpExhausted { .. }
             | Error::MirrorReadOnly { .. }
             | Error::MirrorSyncTimeout { .. }
-            | Error::StaleReadNotLeader { .. } => None,
+            | Error::StaleReadNotLeader { .. }
+            | Error::WalReadOnly { .. } => None,
         }
     }
 }

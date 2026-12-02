@@ -89,7 +89,9 @@ pub async fn handle_use_database(
     // available so reservations, GAP_FREE handles, overlays, buffered NOTIFYs,
     // and ordinary transaction cursors receive their established cleanup.
     if sessions.transaction_state(session_id) != TransactionState::Idle {
-        lifecycle::run_rollback(sessions, session_id, identity, state, dp).await;
+        lifecycle::run_rollback(sessions, session_id, identity, state, dp)
+            .await
+            .map_err(|e| error_to_pg_in_context("rollback of the open transaction", &e))?;
     }
 
     // LISTEN handles are database-scoped authority. Remove their receivers from

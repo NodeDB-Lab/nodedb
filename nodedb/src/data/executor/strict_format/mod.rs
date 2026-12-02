@@ -10,10 +10,11 @@ mod declared;
 mod decode;
 mod encode;
 mod render;
+mod reserved;
 
 pub(crate) use coerce::{coerce_value, float_to_i64};
 pub(crate) use declared::{
-    coerce_declared, coerce_declared_body, coerce_declared_doc, coerce_declared_row,
+    coerce_declared, coerce_declared_body, coerce_declared_doc, coerce_declared_row, stores_as,
 };
 pub(crate) use decode::{
     binary_tuple_columns_to_msgpack, binary_tuple_to_json, binary_tuple_to_msgpack,
@@ -24,3 +25,4 @@ pub(super) use encode::{
     value_to_binary_tuple_bitemporal,
 };
 pub(crate) use render::strict_row_to_msgpack;
+pub(crate) use reserved::refuse_reserved_strict_field;

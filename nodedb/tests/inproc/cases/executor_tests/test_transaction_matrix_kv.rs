@@ -23,6 +23,7 @@ use super::helpers::*;
 
 fn kv_put(key: &[u8], value: &[u8]) -> PhysicalPlan {
     PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
         collection: nodedb_types::QualifiedCollection::new(
             nodedb_types::DatabaseId::DEFAULT,
             "kv_coll",
@@ -61,6 +62,7 @@ fn doc_put_conflict_seed(coll: &str) -> PhysicalPlan {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -76,6 +78,7 @@ fn doc_insert_conflict(coll: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -236,6 +239,7 @@ fn rollback_matrix_kv_batch_put_then_doc_fail() {
         &mut rx,
         vec![
             PhysicalPlan::Kv(KvOp::BatchPut {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: nodedb_types::QualifiedCollection::new(
                     nodedb_types::DatabaseId::DEFAULT,
                     "kv_coll",

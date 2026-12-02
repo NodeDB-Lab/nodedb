@@ -34,6 +34,7 @@ pub mod list_ops;
 pub mod loro_value;
 pub mod policy;
 pub mod pre_validate;
+pub mod reserved_fields;
 pub mod row_lookup;
 pub mod signing;
 pub mod state;
@@ -48,7 +49,7 @@ pub use policy::{
     CollectionPolicy, ConflictPolicy, PolicyRegistry, PolicyResolution, ResolvedAction,
 };
 pub use row_lookup::RowLookup;
-pub use signing::{DeltaSigner, DeviceRegistry};
+pub use signing::{DeltaSigner, DeviceRegistry, SignedSyncDelta};
 pub use state::{
     CrdtDeltaPreview, CrdtDeltaPreviewLimits, CrdtState, ImportAdmission, TrackedImport,
     WriteSetImport,

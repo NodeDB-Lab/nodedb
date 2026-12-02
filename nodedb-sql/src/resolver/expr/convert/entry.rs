@@ -10,6 +10,7 @@ use crate::resolver::expr::functions::convert_function_depth;
 use crate::resolver::expr::int_width::check_at_int_width;
 use crate::types::*;
 
+use super::null_safe::{self, Truth};
 use super::{builtins, identifier, literals, operators, predicates};
 
 /// Maximum AST nesting depth accepted by `convert_expr`.
@@ -21,8 +22,13 @@ const MAX_CONVERT_DEPTH: usize = 128;
 /// An integer operation whose PostgreSQL result type is `smallint` or
 /// `integer` converts to a cast of itself to that type, so its result is
 /// checked at that width.
+///
+/// Every comparison in the result is typed against `scope`, as PostgreSQL
+/// types it: see [`crate::planner::compare_type::type_comparisons`].
 pub fn convert_expr(expr: &Expr, scope: &ColumnScope<'_>) -> Result<SqlExpr> {
-    convert_expr_depth(expr, &mut 0, scope)
+    let mut converted = convert_expr_depth(expr, &mut 0, scope)?;
+    crate::planner::compare_type::type_comparisons(&mut converted, scope)?;
+    Ok(converted)
 }
 
 /// Internal recursive helper that carries a depth counter to enforce
@@ -59,6 +65,28 @@ fn convert_expr_inner(expr: &Expr, depth: &mut usize, scope: &ColumnScope<'_>) -
         Expr::Nested(inner) => convert_expr_depth(inner, depth, scope),
         Expr::IsNull(inner) => predicates::convert_is_null(inner, false, depth, scope),
         Expr::IsNotNull(inner) => predicates::convert_is_null(inner, true, depth, scope),
+        Expr::IsDistinctFrom(left, right) => {
+            null_safe::convert_is_distinct(left, right, false, depth, scope)
+        }
+        Expr::IsNotDistinctFrom(left, right) => {
+            null_safe::convert_is_distinct(left, right, true, depth, scope)
+        }
+        Expr::IsTrue(inner) => null_safe::convert_is_truth(inner, Truth::True, false, depth, scope),
+        Expr::IsNotTrue(inner) => {
+            null_safe::convert_is_truth(inner, Truth::True, true, depth, scope)
+        }
+        Expr::IsFalse(inner) => {
+            null_safe::convert_is_truth(inner, Truth::False, false, depth, scope)
+        }
+        Expr::IsNotFalse(inner) => {
+            null_safe::convert_is_truth(inner, Truth::False, true, depth, scope)
+        }
+        Expr::IsUnknown(inner) => {
+            null_safe::convert_is_truth(inner, Truth::Unknown, false, depth, scope)
+        }
+        Expr::IsNotUnknown(inner) => {
+            null_safe::convert_is_truth(inner, Truth::Unknown, true, depth, scope)
+        }
         Expr::InList {
             expr,
             list,

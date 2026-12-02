@@ -137,9 +137,14 @@ pub(crate) async fn dispatch_on_this_node(
     tenant_id: TenantId,
     database_id: DatabaseId,
     vshard_id: VShardId,
-    plan: PhysicalPlan,
+    mut plan: PhysicalPlan,
     txn_id: Option<TxnId>,
 ) -> crate::Result<Response> {
+    // This dispatch skips the write funnel, so a KV write's declared columns
+    // resolve here, before the core.
+    crate::control::planner::kv_declared_columns::resolve_kv_declared_columns(
+        state, tenant_id, &mut plan,
+    )?;
     let req_id = RequestId::new(state.request_id_counter.fetch_add(1, Ordering::Relaxed));
     let deadline = StatementDeadline::of_statement(state);
     let req = Request {
@@ -147,6 +152,8 @@ pub(crate) async fn dispatch_on_this_node(
         tenant_id,
         vshard_id,
         database_id,
+        // Maintenance orders against no client connection.
+        stream: crate::bridge::envelope::RequestStream::Internal,
         plan,
         deadline: deadline.instant(),
         priority: Priority::Normal,
@@ -162,6 +169,7 @@ pub(crate) async fn dispatch_on_this_node(
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: crate::bridge::envelope::Admission::Exempt(
             crate::bridge::envelope::ExemptReason::AlreadyOrdered,
         ),

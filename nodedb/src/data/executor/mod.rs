@@ -2,6 +2,7 @@
 
 mod applied_prefix;
 pub(crate) mod array_checkpoint;
+mod array_install_flush;
 #[cfg(test)]
 mod cascade_journal_tests;
 pub(crate) mod checkpoint_decode_error;
@@ -19,7 +20,9 @@ mod graph_label_apply;
 mod graph_label_checkpoint;
 pub mod handlers;
 mod identity_column;
+pub(crate) mod ingest_valid_time;
 pub(crate) mod kv_checkpoint;
+pub(in crate::data::executor) mod kv_row_shape;
 pub(super) mod msgpack_utils;
 #[cfg(test)]
 mod record_ordinal_tests;
@@ -53,9 +56,12 @@ mod wal_replay_columnar_dml;
 mod wal_replay_columnar_image;
 mod wal_replay_columnar_restore;
 mod wal_replay_columnar_truncate;
+mod wal_replay_document_index;
 mod wal_replay_fts;
 mod wal_replay_graph_labels;
 mod wal_replay_kv_atomic;
+#[cfg(test)]
+mod wal_replay_kv_declared_tests;
 mod wal_replay_kv_expiry;
 mod wal_replay_kv_field;
 mod wal_replay_kv_incr;

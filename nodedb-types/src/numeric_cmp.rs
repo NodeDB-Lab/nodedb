@@ -4,9 +4,8 @@
 //!
 //! - An integer reads as an exact `i128`. `i128` holds every `i64` and
 //!   every `u64`.
-//! - A fractional `Decimal` reads as an exact `Decimal`. A `DECIMAL` cell is
-//!   stored as its text, so numeric text with a fraction reads as a
-//!   `Decimal` too.
+//! - A fractional `Decimal` reads as an exact `Decimal`. Numeric text with
+//!   a fraction reads as a `Decimal` too.
 //! - A float reads as an `f64`.
 //! - Integer and decimal pairs compare exactly. An integer against a float
 //!   compares exactly.

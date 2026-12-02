@@ -16,6 +16,11 @@ use crate::bridge::scan_filter::ScanFilter;
 
 /// Rename each aggregate output column from its canonical alias to the
 /// user alias, where the two differ.
+///
+/// Two aggregates with one canonical alias share one computed column, as
+/// `count(*) AS a, count(*) AS b` does. Each user alias receives a copy of
+/// it. The canonical column stays only when an aggregate keeps it as its
+/// output name.
 pub(in crate::data::executor::handlers) fn apply_user_aliases_to_rows(
     rows: &mut [Value],
     aggregates: &[AggregateSpec],
@@ -33,13 +38,29 @@ pub(in crate::data::executor::handlers) fn apply_user_aliases_to_rows(
     if renames.is_empty() {
         return;
     }
+    let kept: Vec<&str> = aggregates
+        .iter()
+        .filter(|agg| {
+            agg.user_alias
+                .as_deref()
+                .is_none_or(|alias| alias == agg.alias)
+        })
+        .map(|agg| agg.alias.as_str())
+        .collect();
 
     for row in rows {
         if let Value::Object(obj) = row {
-            for (from, to) in &renames {
-                if let Some(value) = obj.remove(*from) {
-                    obj.insert((*to).to_string(), value);
+            let copies: Vec<(&str, Value)> = renames
+                .iter()
+                .filter_map(|(from, to)| obj.get(*from).map(|value| (*to, value.clone())))
+                .collect();
+            for (from, _) in &renames {
+                if !kept.contains(from) {
+                    obj.remove(*from);
                 }
+            }
+            for (to, value) in copies {
+                obj.insert(to.to_string(), value);
             }
         }
     }
@@ -281,5 +302,29 @@ mod tests {
         apply_user_aliases_to_rows(&mut rows, std::slice::from_ref(&spec));
         assert_eq!(column(&rows, "total"), vec![Value::Float(f64::INFINITY)]);
         assert_eq!(column(&rows, "sum(v)"), vec![Value::Null]);
+    }
+
+    /// Two user aliases of one canonical aggregate each receive its value.
+    /// An aggregate that keeps the canonical name keeps it too.
+    #[test]
+    fn user_aliases_of_one_canonical_column_each_receive_it() {
+        let spec = |user_alias: Option<&str>| AggregateSpec {
+            function: "count".into(),
+            alias: "count(*)".into(),
+            user_alias: user_alias.map(str::to_owned),
+            field: "*".into(),
+            expr: None,
+            param: None,
+        };
+        let mut rows = vec![row(&[("count(*)", Value::Integer(2))])];
+        apply_user_aliases_to_rows(&mut rows, &[spec(Some("a")), spec(Some("b"))]);
+        assert_eq!(column(&rows, "a"), vec![Value::Integer(2)]);
+        assert_eq!(column(&rows, "b"), vec![Value::Integer(2)]);
+        assert_eq!(column(&rows, "count(*)"), vec![Value::Null]);
+
+        let mut rows = vec![row(&[("count(*)", Value::Integer(2))])];
+        apply_user_aliases_to_rows(&mut rows, &[spec(None), spec(Some("b"))]);
+        assert_eq!(column(&rows, "count(*)"), vec![Value::Integer(2)]);
+        assert_eq!(column(&rows, "b"), vec![Value::Integer(2)]);
     }
 }

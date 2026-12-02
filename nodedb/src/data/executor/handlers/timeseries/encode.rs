@@ -480,11 +480,22 @@ mod tests {
             rmpv::Value::Integer(ABOVE.into())
         );
         assert_eq!(*cell(&cells, "last(v)"), rmpv::Value::Integer(AT.into()));
-        // PostgreSQL: avg over these bigints is numeric 9007199254740992.5000,
-        // carried as its text like every decimal cell.
+        // PostgreSQL: avg over these bigints is numeric 9007199254740992.5000.
+        // It is the decimal ext, and its JSON is that text, scale kept.
+        let rmpv::Value::Ext(ext_type, payload) = cell(&cells, "avg(v)") else {
+            panic!("avg is the decimal ext");
+        };
         assert_eq!(
-            *cell(&cells, "avg(v)"),
-            rmpv::Value::String("9007199254740992.5000".into())
+            nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload),
+            Some(nodedb_types::Value::Decimal(
+                "9007199254740992.5000".parse().expect("decimal")
+            ))
+        );
+        let mut avg = vec![0xD8, *ext_type as u8];
+        avg.extend_from_slice(payload);
+        assert_eq!(
+            nodedb_types::msgpack_to_json_string(&avg).expect("json"),
+            r#""9007199254740992.5000""#
         );
     }
 
@@ -496,11 +507,10 @@ mod tests {
             a.feed_int(1_700_000_000_000_000_001);
             a.feed_int(i64::MAX);
         });
-        let want = 3_400_000_000_000_000_003_i128 + i128::from(i64::MAX);
-        assert_eq!(
-            *cell(&cells, "sum(v)"),
-            rmpv::Value::String(want.to_string().into())
-        );
+        // A sum past `i64` that fits `u64` is that exact integer, as
+        // `value_to_msgpack` writes it.
+        let want = 3_400_000_000_000_000_003_u64 + i64::MAX as u64;
+        assert_eq!(*cell(&cells, "sum(v)"), rmpv::Value::Integer(want.into()));
         assert_eq!(
             *cell(&cells, "min(v)"),
             rmpv::Value::Integer(1_700_000_000_000_000_001_i64.into())

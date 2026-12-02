@@ -105,6 +105,7 @@ fn request(plan: PhysicalPlan, wal_lsn: Option<crate::types::Lsn>) -> Request {
         tenant_id: TenantId::new(TID),
         database_id: DatabaseId::DEFAULT,
         vshard_id: VShardId::new(0),
+        stream: crate::bridge::envelope::RequestStream::Internal,
         plan,
         deadline: Instant::now() + Duration::from_secs(5),
         priority: Priority::Normal,
@@ -120,6 +121,7 @@ fn request(plan: PhysicalPlan, wal_lsn: Option<crate::types::Lsn>) -> Request {
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: Admission::Admitted,
     }
 }
@@ -141,6 +143,7 @@ fn register(core: &mut CoreLoop) {
         key(LEDGER),
         CollectionConfig::new(LEDGER).with_bitemporal(true),
     );
+    core.maintain_registered_paths_for_test();
     core.vector_params.insert(
         key(&format!("{ORDERS}:emb")),
         crate::engine::vector::hnsw::HnswParams::default(),
@@ -187,6 +190,7 @@ fn put(collection: &str, id: &str, surrogate: u32, value: Vec<u8>) -> PhysicalPl
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -202,6 +206,7 @@ fn insert(id: &str, surrogate: u32, value: Vec<u8>, if_absent: bool) -> Physical
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -222,6 +227,7 @@ fn update(
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     })
 }
 
@@ -259,6 +265,7 @@ fn bulk_update(owner: &str, note: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        valid_time: Default::default(),
     })
 }
 

@@ -319,7 +319,9 @@ pub fn touched_collections(plan: &PhysicalPlan) -> Vec<String> {
                 | ListDelete { collection, .. }
                 | ListMove { collection, .. }
                 | DocUpsert { collection, .. }
-                | DocDelete { collection, .. } => out.push(collection.as_str().to_owned()),
+                | DocDelete { collection, .. }
+                | DocDeleteMany { collection, .. }
+                | DocTruncate { collection, .. } => out.push(collection.as_str().to_owned()),
 
                 // `ImportSnapshot` is a whole-tenant Loro import and
                 // `SetConstraints` / `DropConstraints` install validator rules —
@@ -365,19 +367,32 @@ pub fn touched_collections(plan: &PhysicalPlan) -> Vec<String> {
                     out.push(right_collection.as_str().to_owned());
                 }
 
+                // A LATERAL join reads its inner collection, its outer side and
+                // each ON subquery. The two plans recurse like an Exchange child.
                 LateralTopK {
-                    inner_collection, ..
+                    outer_plan,
+                    inner_collection,
+                    on_subqueries,
+                    ..
+                }
+                | LateralLoop {
+                    outer_plan,
+                    inner_collection,
+                    on_subqueries,
+                    ..
                 } => {
                     out.push(inner_collection.as_str().to_owned());
+                    out.extend(touched_collections(outer_plan));
+                    for on in on_subqueries {
+                        out.extend(touched_collections(&on.plan));
+                    }
                 }
 
-                LateralLoop {
-                    inner_collection, ..
-                } => {
-                    out.push(inner_collection.as_str().to_owned());
+                // UnbudgetedScan / Exchange: recurse into the child plan for collection extraction.
+                UnbudgetedScan(inner) => {
+                    let child_collections = touched_collections(inner);
+                    out.extend(child_collections);
                 }
-
-                // Exchange: recurse into the child plan for collection extraction.
                 Exchange(op) => {
                     let child_collections = touched_collections(&op.child);
                     out.extend(child_collections);
@@ -442,6 +457,7 @@ mod tests {
     #[test]
     fn kv_transfer_item_extracts_both_collections() {
         let plan = PhysicalPlan::Kv(nodedb_physical::physical_plan::KvOp::TransferItem {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             source_collection: nodedb_types::QualifiedCollection::new(
                 nodedb_types::DatabaseId::DEFAULT,
                 "from_col",

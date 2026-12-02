@@ -33,5 +33,5 @@ mod abort;
 mod apply;
 mod apply_support;
 mod delete_arms;
-pub(super) mod plan;
+pub(in crate::data::executor) mod plan;
 mod resolve;

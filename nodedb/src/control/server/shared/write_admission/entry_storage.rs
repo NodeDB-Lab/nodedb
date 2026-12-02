@@ -105,6 +105,7 @@ mod tests {
             },
             count: 4,
             len: 1 << 20,
+            keys: Default::default(),
         }
     }
 
@@ -121,10 +122,12 @@ mod tests {
                     row_changes: Vec::new(),
                     user_roles: Vec::new(),
                     sum_targets: Vec::new(),
+                    pins: Default::default(),
                 },
                 sum_targets: Vec::new(),
                 identities: Vec::new(),
                 reads: Vec::new(),
+                pins: Default::default(),
             },
         ))
     }

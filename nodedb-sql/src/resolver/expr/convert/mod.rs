@@ -6,6 +6,7 @@ pub mod builtins;
 pub mod entry;
 pub mod identifier;
 pub mod literals;
+pub mod null_safe;
 pub mod operators;
 pub mod predicates;
 mod typed_literal;

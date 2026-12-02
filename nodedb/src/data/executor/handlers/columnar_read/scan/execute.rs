@@ -2,6 +2,8 @@
 
 //! The columnar base scan entry point.
 
+use std::cell::Cell;
+
 use nodedb_types::value::Value;
 
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -13,7 +15,10 @@ use crate::data::executor::handlers::columnar_read::convert::row_to_projected_va
 use crate::data::executor::handlers::columnar_read::filter::{
     decode_rls_filters, row_matches_filters_and_policy,
 };
-use crate::data::executor::handlers::columnar_read::scan_flushed::FlushedScanCtx;
+use crate::data::executor::handlers::columnar_read::scan_flushed::{
+    FlushedScanCtx, charge_columnar_row,
+};
+use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::transaction::overlay::{
     ColumnarMatchedRow, ColumnarOverlayMergeParams,
 };
@@ -97,20 +102,13 @@ impl CoreLoop {
         // A no-LIMIT SQL `SELECT * FROM <columnar>` or `<spatial>` arrives as
         // `limit == usize::MAX`, and the budget bound applies to it. `LIMIT 0`
         // arrives as `0` and returns no rows.
-        let scan_budget_bytes = self.query_tuning.max_scan_result_bytes;
+        //
+        // Such a scan charges each matched row's encoded projection to the
+        // byte budget. A scan past it is `ResourcesExhausted`, never a prefix.
+        let scan_budget_bytes = self.effective_scan_budget_bytes();
         let unbounded = limit == usize::MAX;
-        let limit = if unbounded {
-            // Bound the materialized row count to a ceiling derived from the
-            // memory budget (+1 row to detect "more exist") so the scan does
-            // not pull the whole memtable into the `matched` Vec.
-            crate::data::executor::handlers::scan_budget::fetch_limit_for(
-                limit,
-                0,
-                scan_budget_bytes,
-            )
-        } else {
-            limit
-        };
+        let budget_cell = Cell::new(RowBudget::new(scan_budget_bytes));
+        let budget = (unbounded && scan_budget_bytes != 0).then_some(&budget_cell);
 
         // Scan-quiesce gate.
         let _scan_guard =
@@ -136,7 +134,17 @@ impl CoreLoop {
             }
         };
 
-        let schema = engine.schema();
+        // A transaction that added a column reads it on every row. A stored
+        // row reads the column's backfill, a staged row carries its own value.
+        // Only the transaction that added the column sees it.
+        let pending = match self.columnar_pending_layout(&engine_key, txn_id) {
+            Ok(pending) => pending,
+            Err(e) => return self.response_error(task, e),
+        };
+        let schema = pending.as_ref().map_or(engine.schema(), |(wide, _)| wide);
+        let pending_cells: &[Value] = pending
+            .as_ref()
+            .map_or(&[][..], |(_, cells)| cells.as_slice());
 
         let filter_predicates: Vec<ScanFilter> = if !filters.is_empty() {
             match zerompk::from_msgpack(filters) {
@@ -208,6 +216,7 @@ impl CoreLoop {
                 ts_valid_from_idx,
                 ts_valid_until_idx,
                 cut,
+                budget,
             },
             &mut matched,
         ) {
@@ -232,10 +241,11 @@ impl CoreLoop {
         // loop stops at the limit or the deadline, like the flushed pass.
         if !block_skipped && (!sort_keys.is_empty() || matched.len() < limit) {
             for scanned in engine.scan_memtable_versions(cut) {
-                let (_, row_surrogate, row) = match scanned {
+                let (_, row_surrogate, mut row) = match scanned {
                     Ok(scanned) => scanned,
                     Err(e) => return self.response_error(task, crate::Error::from(e)),
                 };
+                row.extend_from_slice(pending_cells);
                 // Row-boundary prefilter: skip this row when its surrogate is
                 // absent from the bitmap. Rows without a recorded surrogate
                 // are always included when no prefilter is active; when a
@@ -294,6 +304,9 @@ impl CoreLoop {
                         return self.response_error(task, e);
                     }
                 };
+                if let Err(e) = charge_columnar_row(budget, &obj) {
+                    return self.response_error(task, e);
+                }
                 matched.push((row_surrogate, row, obj));
                 if sort_keys.is_empty() && matched.len() >= limit {
                     break;
@@ -461,6 +474,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             // Plan is irrelevant: `execute_columnar_scan` is called directly
             // with `ColumnarScanParams` and only reads `database_id`/`tenant_id`.
             plan: PhysicalPlan::Meta(nodedb_physical::physical_plan::MetaOp::Compact),
@@ -478,6 +492,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: crate::bridge::envelope::Admission::Exempt(
                 crate::bridge::envelope::ExemptReason::Read,
             ),

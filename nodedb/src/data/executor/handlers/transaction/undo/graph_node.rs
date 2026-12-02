@@ -194,6 +194,7 @@ mod tests {
             ),
             CollectionConfig::new(COLL).with_index("status"),
         );
+        core.maintain_registered_paths_for_test();
     }
 
     fn doc_bytes() -> Vec<u8> {
@@ -226,6 +227,7 @@ mod tests {
                 unique: crate::data::executor::enforcement::unique::UniqueJudge::Row,
                 wal_lsn: None,
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                valid_time: Default::default(),
             },
         )
         .unwrap();

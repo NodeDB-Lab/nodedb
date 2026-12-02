@@ -19,6 +19,7 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::task::ExecutionTask;
 use nodedb_crdt::state::RowWrite;
+use nodedb_physical::physical_plan::ValidTimeChange;
 
 /// The block list a list op targets, and the document it lives in.
 pub(in crate::data::executor) struct CrdtListTarget<'a> {
@@ -140,6 +141,8 @@ impl CoreLoop {
             document_id: target.document_id,
             surrogate: target.surrogate,
             index_text: true,
+            // A block-list op names no valid time: the row keeps its interval.
+            valid_time: ValidTimeChange::default(),
         };
         let landed = self
             .predict_row_body(task, &row, write)

@@ -30,7 +30,8 @@ pub(super) use crate::control::cluster::data_plane_error_wire::execution_error_t
 /// Exchange is coordinator-resolved before cross-node dispatch, so a remote
 /// executor must never receive one. This walks the realistic nesting points —
 /// the `Exchange.child` box, the four `HashJoin` child/bitmap boxes, and the
-/// `LateralTopK` / `LateralLoop` `outer_plan` box — and treats every other
+/// `LateralTopK` / `LateralLoop` `outer_plan` box and ON subquery plans — and
+/// treats every other
 /// variant as an Exchange-free leaf. Carriers are matched explicitly (no
 /// catch-all) so a future plan variant that boxes a child plan fails to compile
 /// here rather than silently bypassing the guard.
@@ -39,6 +40,7 @@ pub(super) fn plan_contains_exchange(plan: &PhysicalPlan) -> bool {
         // Query operations may embed child plans that themselves carry Exchange.
         PhysicalPlan::Query(query_op) => match query_op {
             QueryOp::Exchange(op) => plan_contains_exchange(&op.child),
+            QueryOp::UnbudgetedScan(inner) => plan_contains_exchange(inner),
             QueryOp::HashJoin {
                 left_input,
                 right_input,
@@ -49,8 +51,21 @@ pub(super) fn plan_contains_exchange(plan: &PhysicalPlan) -> bool {
                 .into_iter()
                 .flatten()
                 .any(|child| plan_contains_exchange(child)),
-            QueryOp::LateralTopK { outer_plan, .. } => plan_contains_exchange(outer_plan),
-            QueryOp::LateralLoop { outer_plan, .. } => plan_contains_exchange(outer_plan),
+            QueryOp::LateralTopK {
+                outer_plan,
+                on_subqueries,
+                ..
+            }
+            | QueryOp::LateralLoop {
+                outer_plan,
+                on_subqueries,
+                ..
+            } => {
+                plan_contains_exchange(outer_plan)
+                    || on_subqueries
+                        .iter()
+                        .any(|on| plan_contains_exchange(&on.plan))
+            }
             // PostProcess wraps a materialized child that, before coordinator
             // resolution, still carries an `Exchange{Gather}` — recurse so an
             // unresolved PostProcess is correctly flagged as Exchange-bearing.

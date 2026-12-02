@@ -93,6 +93,7 @@ fn row_at_limit(schema: StorageMode) -> WriteSetEntry {
         DocumentPutEvent {
             new_value: image(MAX_ROW_IMAGE_BYTES),
             old_value: Some(image(MAX_OLD_EVENT_IMAGE_BYTES)),
+            valid_interval: (i64::MIN, i64::MAX),
         },
     )
 }

@@ -9,8 +9,9 @@ use super::kind::PlanKind;
 
 pub(super) fn describe_query(op: &QueryOp) -> PlanKind {
     match op {
-        // Exchange means the plan wasn't yet resolved — recurse into the child.
+        // Exchange / UnbudgetedScan mean the plan wasn't yet resolved/unwrapped — recurse.
         QueryOp::Exchange(exchange) => describe_plan(&exchange.child),
+        QueryOp::UnbudgetedScan(inner) => describe_plan(inner),
 
         // PostProcess reshapes a multi-row subquery; its kind is the child's.
         QueryOp::PostProcess { input, .. } => describe_plan(input),

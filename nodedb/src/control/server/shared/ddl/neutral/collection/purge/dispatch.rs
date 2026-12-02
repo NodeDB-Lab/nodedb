@@ -62,6 +62,7 @@ pub async fn dispatch_unregister_collection(
                 tenant_id: tenant,
                 database_id: database,
                 vshard_id: VShardId::new(core_id as u32),
+                stream: crate::control::server::shared::session::connection_stream::current(),
                 plan: PhysicalPlan::Meta(MetaOp::UnregisterCollection {
                     tenant_id,
                     // The Data Plane keys the collection's state by its
@@ -86,6 +87,7 @@ pub async fn dispatch_unregister_collection(
                 resolved_now_ms: None,
                 commit_hlc: None,
                 system_ordinal: None,
+                config_pins: None,
                 admission: crate::bridge::envelope::Admission::Exempt(
                     crate::bridge::envelope::ExemptReason::AlreadyOrdered,
                 ),

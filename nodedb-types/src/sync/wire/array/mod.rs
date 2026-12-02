@@ -10,6 +10,7 @@
 
 pub mod ack;
 pub mod advisory_refused;
+pub mod catchup_complete;
 pub mod catchup_request;
 pub mod delta;
 pub mod delta_batch;
@@ -21,6 +22,7 @@ pub mod snapshot_chunk;
 
 pub use ack::ArrayAckMsg;
 pub use advisory_refused::{ArrayAdvisoryKind, ArrayAdvisoryRefusedMsg};
+pub use catchup_complete::ArrayCatchupCompleteMsg;
 pub use catchup_request::ArrayCatchupRequestMsg;
 pub use delta::ArrayDeltaMsg;
 pub use delta_batch::ArrayDeltaBatchMsg;

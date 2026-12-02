@@ -26,13 +26,12 @@ use super::sparse_body_format::SparseBodyFormatRef;
 /// # Errors
 ///
 /// A native body whose row does not encode back.
+#[cfg(test)]
 pub(in crate::data::executor) fn kv_row_to_doc(
     key: &[u8],
     value: &[u8],
 ) -> crate::Result<(String, Vec<u8>)> {
-    let key_str = String::from_utf8_lossy(key).to_string();
-    let mp = msgpack_scan::kv_row_msgpack(&key_str, value)?;
-    Ok((key_str, mp))
+    super::kv_row_shape::kv_row_to_doc_with_shape(key, value, msgpack_scan::KvRowShape::default())
 }
 
 /// Normalize one sparse-store row's bytes to the row body readers decode: a

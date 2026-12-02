@@ -10,51 +10,84 @@
 //!
 //! - At the header, the scheduler opens an assembly: how many parts target
 //!   this vShard, per the header's manifest.
-//! - Each part is kept by its index in the transaction. A part delivered
+//! - Each part is kept by its index in the transaction (spilling to disk via
+//!   [`PartSpillStore`] past `parts_spill_threshold_bytes`). A part delivered
 //!   again is ignored. Parts can arrive in any order.
-//! - Once every part arrived, the scheduler reads them in index order. A
-//!   part names each task's homes, so only the tasks that route here
-//!   decode. Each keeps its index in the whole transaction.
-//! - A task too large for one part travels as a run of chunk parts with
-//!   consecutive indexes. Every chunk targets the task's homes, so a home
-//!   receives the whole run. The task decodes from its joined chunks.
-//! - The assembly reads only the parts' contents, never their arrival
-//!   order. A part that cannot be read therefore fails the transaction on
-//!   every replica alike.
-//! - A txn whose locks are granted before its parts arrived waits in
-//!   `awaiting`, holding its locks. It counts as unfinished, so every later
-//!   whole-collection resolve on this vShard waits for it.
-//! - Once every part that targets this vShard arrived, the txn stages with
-//!   its local tasks as `local_plans`. The class stays shared, and its
-//!   manifest keeps the whole-transaction facts the dispatch reads.
-//! - An abandoned txn stages nothing. It releases its locks and completes
-//!   when its locks are granted, or at once when it already holds them.
+//! - Once every part arrived, [`validate_and_scope_parts`] validates every
+//!   part and derives `SliceScope` / pins / returning mappings in O(1 part) RAM
+//!   without copying all parts into `LocalPlans`.
+//! - The assembly stays in [`PartsState`] until the txn completes, so followers,
+//!   promotions, and restages stream parts on demand from `PartSpillStore`.
+//! - An abandoned txn deletes its spill file and stages nothing.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use nodedb_cluster::calvin::types::{SequencedTxn, TaskChunk, TxnIdWire};
 use tracing::warn;
 
-use super::parts_assemble::{ReceivedPart, assemble};
+use super::parts_assemble::{StreamedSliceMeta, validate_and_scope_parts};
 use super::parts_error::PartsError;
+use super::parts_spill::{
+    PartBatch, PartEntry, PartReader, PartSpillStore, ReceivedPart, StoredPart,
+};
 use super::scheduler::Scheduler;
 use crate::control::cluster::calvin::scheduler::lock_manager::TxnId;
+use crate::data::executor::handlers::spill::SpillQuotaTracker;
+use crate::types::{DatabaseId, TenantId};
+
+#[derive(Debug, Clone)]
+pub(super) enum AssemblySpillError {
+    QuotaExceeded {
+        tenant_id: u64,
+        used: u64,
+        requested: u64,
+        limit: u64,
+    },
+    Other(String),
+}
+
+impl AssemblySpillError {
+    pub(super) fn to_parts_error(&self) -> PartsError {
+        match self {
+            Self::QuotaExceeded {
+                tenant_id,
+                used,
+                requested,
+                limit,
+            } => PartsError::SpillQuotaExceeded {
+                tenant_id: *tenant_id,
+                used: *used,
+                requested: *requested,
+                limit: *limit,
+            },
+            Self::Other(detail) => PartsError::SpillFailed {
+                detail: detail.clone(),
+            },
+        }
+    }
+}
 
 /// The parts one multi-part txn owes this vShard, and the ones that arrived.
 #[derive(Debug)]
-struct Assembly {
-    database_id: crate::types::DatabaseId,
+pub(super) struct Assembly {
+    pub(super) database_id: DatabaseId,
+    pub(super) tenant_id: TenantId,
     /// How many parts target this vShard.
-    expected: u32,
+    pub(super) expected: u32,
     /// Every part that arrived, by its index in the txn.
-    received: BTreeMap<u32, ReceivedPart>,
+    pub(super) received: BTreeMap<u32, ReceivedPart>,
+    /// Cumulative raw part bytes received for this txn.
+    pub(super) received_bytes: usize,
     /// The sequencer abandoned the txn: it stages nothing.
-    abandoned: bool,
+    pub(super) abandoned: bool,
+    /// Deferred spill error captured while receiving a part.
+    pub(super) spill_error: Option<AssemblySpillError>,
 }
 
 impl Assembly {
-    fn is_complete(&self) -> bool {
+    pub(super) fn is_complete(&self) -> bool {
         self.received.len() >= self.expected as usize
     }
 }
@@ -66,17 +99,39 @@ struct AwaitingParts {
     lock_owner: TxnId,
 }
 
-/// The multi-part txns this vShard participates in and has not staged.
+/// The multi-part txns this vShard participates in while in flight.
 #[derive(Debug, Default)]
 pub(in crate::control::cluster::calvin::scheduler::driver::core) struct PartsState {
-    assemblies: BTreeMap<TxnId, Assembly>,
+    pub(super) assemblies: BTreeMap<TxnId, Assembly>,
     awaiting: BTreeMap<TxnId, AwaitingParts>,
+    pub(super) spill: PartSpillStore,
     /// The inputs a closed gate still takes (see [`super::parts_lane`]).
     pub(in crate::control::cluster::calvin::scheduler::driver::core) lane:
         super::parts_lane::PartsLane,
 }
 
 impl PartsState {
+    pub(in crate::control::cluster::calvin::scheduler::driver::core) fn new(
+        data_dir: Option<&Path>,
+        vshard_id: u32,
+        spill_threshold_bytes: usize,
+    ) -> Self {
+        Self {
+            assemblies: BTreeMap::new(),
+            awaiting: BTreeMap::new(),
+            spill: PartSpillStore::new(data_dir, vshard_id, spill_threshold_bytes),
+            lane: Default::default(),
+        }
+    }
+
+    pub(in crate::control::cluster::calvin::scheduler::driver::core) fn with_spill_quota(
+        mut self,
+        spill_quota: Arc<SpillQuotaTracker>,
+    ) -> Self {
+        self.spill = self.spill.with_spill_quota(spill_quota);
+        self
+    }
+
     /// Whether `txn_id` holds its locks and waits for parts.
     pub(in crate::control::cluster::calvin::scheduler::driver::core) fn is_awaiting(
         &self,
@@ -92,13 +147,14 @@ impl PartsState {
         self.awaiting.len()
     }
 
-    /// Whether the assembly of `txn` is open: its header was taken here and
-    /// its parts are not all assembled.
+    /// Whether the assembly of `txn` is open and still expecting parts.
     pub(in crate::control::cluster::calvin::scheduler::driver::core) fn has_assembly(
         &self,
         txn: TxnId,
     ) -> bool {
-        self.assemblies.contains_key(&txn)
+        self.assemblies
+            .get(&txn)
+            .is_some_and(|assembly| !assembly.abandoned && !assembly.is_complete())
     }
 
     /// The lowest txn that holds its locks and waits for parts.
@@ -106,6 +162,15 @@ impl PartsState {
         &self,
     ) -> Option<TxnId> {
         self.awaiting.keys().next().copied()
+    }
+
+    /// Remove `txn_id`'s assembly and delete any spill file backing it.
+    pub(in crate::control::cluster::calvin::scheduler::driver::core) fn remove_assembly(
+        &mut self,
+        txn_id: TxnId,
+    ) {
+        self.assemblies.remove(&txn_id);
+        self.spill.remove(txn_id);
     }
 
     /// Stop waiting for the parts of `txn_id`, which finished without them:
@@ -116,8 +181,32 @@ impl PartsState {
         txn_id: TxnId,
     ) -> Option<TxnId> {
         let awaiting = self.awaiting.remove(&txn_id)?;
-        self.assemblies.remove(&txn_id);
+        self.remove_assembly(txn_id);
         Some(awaiting.lock_owner)
+    }
+
+    /// Stream the next non-empty local part batch of `txn_id` after `next_after`.
+    pub(super) fn read_next_local_batch(
+        &self,
+        txn_id: TxnId,
+        database_id: DatabaseId,
+        vshard_id: u32,
+        next_after: &mut Option<u32>,
+    ) -> Result<Option<PartBatch>, PartsError> {
+        let assembly = self.assemblies.get(&txn_id).ok_or(PartsError::NoAssembly)?;
+        if let Some(err) = &assembly.spill_error {
+            return Err(err.to_parts_error());
+        }
+        let mut reader = PartReader::new(
+            &assembly.received,
+            self.spill.spill_path(txn_id),
+            database_id,
+            vshard_id,
+            *next_after,
+        );
+        let batch = reader.next_non_empty_batch()?;
+        *next_after = reader.next_after();
+        Ok(batch)
     }
 }
 
@@ -138,39 +227,57 @@ impl Scheduler {
             .entry(txn_id)
             .or_insert_with(|| Assembly {
                 database_id: txn.tx_class.database_id,
+                tenant_id: txn.tx_class.tenant_id,
                 expected: manifest.parts_for(vshard_id),
                 received: BTreeMap::new(),
+                received_bytes: 0,
                 abandoned: false,
+                spill_error: None,
             });
+    }
+
+    /// Stream-validate all parts of `txn` in O(1 part) RAM and return its slice
+    /// metadata.
+    pub(super) fn validate_multi_part(
+        &self,
+        txn: &SequencedTxn,
+        txn_id: TxnId,
+    ) -> Result<StreamedSliceMeta, PartsError> {
+        let assembly = self
+            .parts
+            .assemblies
+            .get(&txn_id)
+            .ok_or(PartsError::NoAssembly)?;
+        validate_and_scope_parts(
+            txn,
+            &assembly.received,
+            self.parts.spill.spill_path(txn_id),
+            assembly.spill_error.as_ref(),
+            assembly.database_id,
+            self.vshard_id,
+        )
     }
 
     /// Pass a ready txn to the dispatch, or hold it until its parts arrived.
     ///
-    /// A multi-part txn with every part that targets this vShard is
-    /// assembled here. One still missing parts waits with its locks. An
-    /// abandoned one completes here. One whose part cannot be read votes
-    /// abort on its rejected plans.
-    ///
-    /// Returns the txn to dispatch: a single-entry txn, or a multi-part one
-    /// with every part that targets this vShard assembled. `None` means
-    /// nothing dispatches: the txn waits for parts, or it completed.
+    /// A complete multi-part txn is validated in a streaming pass; its
+    /// assembly remains in [`PartsState`] (and on disk if spilled) until the
+    /// txn completes, without allocating `LocalPlans`.
     pub(in crate::control::cluster::calvin::scheduler::driver::core) fn gate_on_parts(
         &mut self,
-        mut txn: SequencedTxn,
+        txn: SequencedTxn,
         txn_id: TxnId,
         lock_owner: TxnId,
     ) -> Option<SequencedTxn> {
         if txn.tx_class.multi_part.is_none() {
             return Some(txn);
         }
-        // Intake opens the assembly before the locks, and only this gate or
-        // an abandonment of a txn holding its locks closes it.
         let (abandoned, missing) = match self.parts.assemblies.get(&txn_id) {
             Some(assembly) => (assembly.abandoned, !assembly.is_complete()),
             None => (false, false),
         };
         if abandoned {
-            self.parts.assemblies.remove(&txn_id);
+            self.parts.remove_assembly(txn_id);
             self.on_unpending_txn_complete(txn_id, lock_owner);
             return None;
         }
@@ -180,26 +287,10 @@ impl Scheduler {
                 .insert(txn_id, AwaitingParts { txn, lock_owner });
             return None;
         }
-        let vshard_id = self.vshard_id;
-        let assembled = match self.parts.assemblies.remove(&txn_id) {
-            Some(assembly) => assemble(
-                &mut txn,
-                assembly.database_id,
-                &assembly.received,
-                vshard_id,
-            ),
-            None => Err(PartsError::NoAssembly),
-        };
-        match assembled {
-            Ok(()) => Some(txn),
+        match self.validate_multi_part(&txn, txn_id) {
+            Ok(_) => Some(txn),
             Err(detail) => {
-                let error = crate::Error::Internal {
-                    detail: format!(
-                        "calvin multi-part txn {}/{} for vshard {}: {detail}",
-                        txn_id.epoch, txn_id.position, self.vshard_id
-                    ),
-                };
-                self.reject_plan(txn, txn_id, lock_owner, &error);
+                self.reject_parts_error(txn, txn_id, lock_owner, &detail);
                 None
             }
         }
@@ -207,9 +298,7 @@ impl Scheduler {
 
     /// Receive part `index` of `txn`, whose first task is the txn's task
     /// `first_task`. `chunk` is set on a part that holds one byte range of
-    /// that task. The part is kept by its index, so any delivery order
-    /// assembles alike. A part this vShard already holds, or of a txn it
-    /// holds no assembly for, is ignored.
+    /// that task.
     pub(in crate::control::cluster::calvin::scheduler::driver::core) fn receive_part(
         &mut self,
         txn: TxnIdWire,
@@ -222,32 +311,55 @@ impl Scheduler {
         let Some(assembly) = self.parts.assemblies.get_mut(&txn_id) else {
             return;
         };
-        // A catch-up replay delivers the parts that follow an abandonment.
         if assembly.abandoned || assembly.is_complete() || assembly.received.contains_key(&index) {
             return;
         }
-        assembly.received.insert(
-            index,
-            ReceivedPart {
+        if let Err(err) = self.parts.spill.store_part(
+            txn_id,
+            assembly.tenant_id,
+            &mut assembly.received_bytes,
+            &mut assembly.received,
+            PartEntry {
+                index,
                 first_task,
                 plans,
                 chunk,
             },
-        );
+        ) {
+            let captured = match &err {
+                PartsError::SpillQuotaExceeded {
+                    tenant_id,
+                    used,
+                    requested,
+                    limit,
+                } => AssemblySpillError::QuotaExceeded {
+                    tenant_id: *tenant_id,
+                    used: *used,
+                    requested: *requested,
+                    limit: *limit,
+                },
+                other => AssemblySpillError::Other(other.to_string()),
+            };
+            assembly.spill_error.get_or_insert(captured);
+            self.parts.spill.remove(txn_id);
+            // Insert a marker entry so missing count still closes cleanly instead
+            // of stalling awaiting locks when spill fails.
+            assembly.received.insert(
+                index,
+                ReceivedPart {
+                    first_task,
+                    stored: StoredPart::InMemory(Arc::new(Vec::new())),
+                    chunk,
+                },
+            );
+        }
         let complete = assembly.is_complete();
         if complete && let Some(awaiting) = self.parts.awaiting.remove(&txn_id) {
             self.dispatch_or_barrier(awaiting.txn, txn_id, awaiting.lock_owner);
         }
     }
 
-    /// The sequencer abandoned `txn`: it lost parts. A txn holding its locks
-    /// completes at once. One still waiting for locks completes when granted.
-    ///
-    /// An abandonment that follows every part targeting this vShard is
-    /// ignored. The sequencer applies an abandonment only while the txn is
-    /// open, and a catch-up replay delivers one it ignored. Here the verdict
-    /// decides instead: the registry holds `Abort(PartsLost)` when the
-    /// sequencer applied the abandonment, and the staged txn reads it.
+    /// The sequencer abandoned `txn`: it lost parts.
     pub(in crate::control::cluster::calvin::scheduler::driver::core) fn receive_parts_abandoned(
         &mut self,
         txn: TxnIdWire,
@@ -260,6 +372,8 @@ impl Scheduler {
             return;
         }
         assembly.abandoned = true;
+        assembly.received.clear();
+        self.parts.spill.remove(txn_id);
         warn!(
             vshard_id = self.vshard_id,
             epoch = txn_id.epoch,
@@ -267,587 +381,8 @@ impl Scheduler {
             "calvin scheduler: multi-part txn abandoned before its parts arrived"
         );
         if let Some(awaiting) = self.parts.awaiting.remove(&txn_id) {
-            self.parts.assemblies.remove(&txn_id);
+            self.parts.remove_assembly(txn_id);
             self.on_unpending_txn_complete(txn_id, awaiting.lock_owner);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use nodedb_cluster::calvin::types::{
-        MultiPartPlans, PartStreamId, PartTasksBuilder, SchedulerInput, VShardParts,
-    };
-    use nodedb_cluster::calvin::{AbortReason, CalvinCompletionRegistry, SequencerEntry};
-    use nodedb_physical::physical_plan::wire as plan_wire;
-    use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan};
-    use nodedb_types::QualifiedCollection;
-
-    use super::*;
-    use crate::bridge::dispatch::CoreChannelDataSide;
-    use crate::bridge::envelope::Status;
-    use crate::control::cluster::calvin::scheduler::driver::core::owed::OwedKind;
-    use crate::control::cluster::calvin::scheduler::driver::core::test_proposer::{
-        CapturingProposer, lead_data_group,
-    };
-    use crate::control::cluster::calvin::scheduler::driver::core::test_support::{
-        build_test_scheduler_with_data_side, make_local_write_txn, staged_response,
-        test_coll_vshard,
-    };
-    use crate::control::cluster::calvin::scheduler::driver::types::CommitState;
-    use crate::types::DatabaseId;
-
-    fn truncate_of(collection: &str) -> PhysicalPlan {
-        PhysicalPlan::Document(DocumentOp::Truncate {
-            collection: QualifiedCollection::new(DatabaseId::DEFAULT, collection),
-            restart_identity: false,
-            resolved_sum_targets: Vec::new(),
-            declared_primary_key: None,
-        })
-    }
-
-    fn truncate_plan() -> PhysicalPlan {
-        truncate_of("test_coll")
-    }
-
-    /// The vShard a bare collection of the default database homes to.
-    fn home_of(collection: &str) -> u32 {
-        nodedb_types::CollectionKey::from_bare(DatabaseId::DEFAULT, collection)
-            .vshard()
-            .as_u32()
-    }
-
-    /// The plan bytes of one whole-task part: each task's bytes and its home.
-    fn part_tasks(tasks: &[(Vec<u8>, u32)]) -> Vec<u8> {
-        let mut builder = PartTasksBuilder::new();
-        for (bytes, home) in tasks {
-            builder.push(bytes, &[*home]).expect("push a task");
-        }
-        builder.take().expect("encode the part")
-    }
-
-    fn encoded(plan: &PhysicalPlan) -> Vec<u8> {
-        plan_wire::encode(plan).expect("encode one task")
-    }
-
-    /// A single-entry truncate of `test_coll` at `(epoch, position)`. Each
-    /// test's epoch holds two txns on this vShard, so the epoch folds only
-    /// once both completed.
-    fn plain_write(epoch: u64, position: u32) -> SequencedTxn {
-        let mut txn = make_local_write_txn(epoch, position);
-        txn.epoch_vshard_txn_count = 2;
-        txn
-    }
-
-    /// The header of a txn of `parts` parts carrying `tasks` tasks, every
-    /// part targeting the `test_coll` vShard.
-    fn header(epoch: u64, position: u32, parts: u32, tasks: u32) -> SequencedTxn {
-        let mut txn = plain_write(epoch, position);
-        let class = std::sync::Arc::make_mut(&mut txn.tx_class);
-        class.plans = Vec::new();
-        class.multi_part = Some(MultiPartPlans {
-            stream: PartStreamId { node: 1, seq: 1 },
-            part_count: parts,
-            total_tasks: tasks,
-            user_write: true,
-            client_write: true,
-            per_vshard: vec![VShardParts {
-                vshard: test_coll_vshard(),
-                parts,
-            }],
-        });
-        txn
-    }
-
-    /// The header of a two-part txn: one truncate task per part.
-    fn two_part_header(epoch: u64, position: u32) -> SequencedTxn {
-        header(epoch, position, 2, 2)
-    }
-
-    fn part(epoch: u64, position: u32, index: u32, plans: Vec<u8>) -> SchedulerInput {
-        SchedulerInput::TxnPart {
-            txn: TxnIdWire { epoch, position },
-            index,
-            first_task: index,
-            plans: Arc::new(plans),
-            chunk: None,
-        }
-    }
-
-    fn chunk_part(
-        epoch: u64,
-        index: u32,
-        task: u32,
-        bytes: &[u8],
-        offset: u64,
-        total_len: u64,
-    ) -> SchedulerInput {
-        SchedulerInput::TxnPart {
-            txn: TxnIdWire { epoch, position: 0 },
-            index,
-            first_task: task,
-            plans: Arc::new(bytes.to_vec()),
-            chunk: Some(TaskChunk { offset, total_len }),
-        }
-    }
-
-    fn one_truncate() -> Vec<u8> {
-        part_tasks(&[(encoded(&truncate_plan()), test_coll_vshard())])
-    }
-
-    /// One whole-task part, index 0, from task 0.
-    fn one_part(plans: Vec<u8>) -> BTreeMap<u32, ReceivedPart> {
-        BTreeMap::from([(
-            0,
-            ReceivedPart {
-                first_task: 0,
-                plans: Arc::new(plans),
-                chunk: None,
-            },
-        )])
-    }
-
-    /// Three collections that home to three distinct vShards.
-    fn three_homes() -> [(String, u32); 3] {
-        let mut found: Vec<(String, u32)> = Vec::new();
-        for i in 0u32..1024 {
-            let name = format!("c_{i}");
-            let home = home_of(&name);
-            if found.iter().all(|(_, seen)| *seen != home) {
-                found.push((name, home));
-            }
-            if found.len() == 3 {
-                break;
-            }
-        }
-        found
-            .try_into()
-            .expect("three collections over distinct vShards")
-    }
-
-    /// A scheduler on the `test_coll` vShard that leads its data group and
-    /// captures its proposals.
-    fn leading_scheduler() -> (
-        Scheduler,
-        tempfile::TempDir,
-        CoreChannelDataSide,
-        Arc<CapturingProposer>,
-    ) {
-        let (mut scheduler, dir, data_side) = build_test_scheduler_with_data_side(
-            test_coll_vshard(),
-            CalvinCompletionRegistry::new_detached(),
-        );
-        let proposer = CapturingProposer::accepting();
-        scheduler.sequencer_proposer = proposer.clone();
-        lead_data_group(&mut scheduler);
-        (scheduler, dir, data_side, proposer)
-    }
-
-    /// Whether a truncate of `test_coll` reached the Data Plane. Drains the
-    /// request ring.
-    fn truncate_reached_data_plane(data_side: &mut CoreChannelDataSide) -> bool {
-        let mut reached = false;
-        while let Ok(request) = data_side.request_rx.try_pop() {
-            reached |= request.inner.plan == truncate_plan();
-        }
-        reached
-    }
-
-    /// `txn_id` is rejected before it stages. It waits in `pending` for its
-    /// verdict with a stage error, owes a `PlanRejected` vote, and holds its
-    /// locks: `next`, on the same key, waits behind it. At the abort verdict
-    /// it drops, marks its position applied, and frees its locks, so `next`
-    /// stages.
-    async fn rejected_then_dropped_at_its_verdict(
-        scheduler: &mut Scheduler,
-        data_side: &mut CoreChannelDataSide,
-        proposer: &CapturingProposer,
-        txn_id: TxnId,
-        next: SequencedTxn,
-    ) {
-        let pending = scheduler
-            .pending
-            .get(&txn_id)
-            .expect("waits for its verdict");
-        assert_eq!(pending.commit_state, CommitState::AwaitingVerdict);
-        assert!(pending.stage_error.is_some(), "the rejection is recorded");
-        assert!(!scheduler.parts.is_awaiting(txn_id));
-        assert!(scheduler.owed.contains_key(&(txn_id, OwedKind::Vote)));
-        assert!(proposer.accepted().contains(&SequencerEntry::AbortVote {
-            epoch: txn_id.epoch,
-            position: txn_id.position,
-            vshard: test_coll_vshard(),
-            reason: AbortReason::PlanRejected,
-            refusal: None,
-        }));
-        assert!(!scheduler.applied.is_applied(txn_id.epoch, txn_id.position));
-
-        let next_id = TxnId::new(next.epoch, next.position);
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(next)));
-        assert!(
-            scheduler.blocked.contains_key(&next_id),
-            "the rejected txn holds its locks"
-        );
-
-        scheduler.registry.note_verdict(
-            nodedb_cluster::calvin::TxnId::new(txn_id.epoch, txn_id.position),
-            nodedb_cluster::calvin::VerdictOutcome::Abort(AbortReason::PlanRejected.into()),
-        );
-        scheduler.resume_on_verdict(txn_id, false);
-        assert_eq!(
-            scheduler.pending.get(&txn_id).map(|p| p.commit_state),
-            Some(CommitState::AwaitingDrop)
-        );
-        assert!(
-            !truncate_reached_data_plane(data_side),
-            "no plan of the rejected txn stages"
-        );
-        assert!(!scheduler.applied.is_applied(txn_id.epoch, txn_id.position));
-
-        scheduler.finish_drop(txn_id, &staged_response(Status::Ok, None));
-        assert!(!scheduler.pending.contains_key(&txn_id));
-        assert!(scheduler.applied.is_applied(txn_id.epoch, txn_id.position));
-        assert!(
-            proposer.accepted().iter().any(|entry| matches!(
-                entry,
-                SequencerEntry::CompletionAck { epoch, position, .. }
-                    if *epoch == txn_id.epoch && *position == txn_id.position
-            )),
-            "the dropped txn acks"
-        );
-        assert!(!scheduler.blocked.contains_key(&next_id));
-        assert!(
-            scheduler.pending.contains_key(&next_id),
-            "the freed locks let the next txn stage"
-        );
-    }
-
-    /// A txn whose locks are granted before its parts holds them and waits.
-    /// It stages once the last part that targets this vShard arrived, with
-    /// every local task of every part.
-    #[tokio::test]
-    async fn a_multi_part_txn_stages_once_every_part_arrived() {
-        let (mut scheduler, _dir, _data_side) = build_test_scheduler_with_data_side(
-            test_coll_vshard(),
-            CalvinCompletionRegistry::new_detached(),
-        );
-        let txn_id = TxnId::new(3, 0);
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(two_part_header(3, 0))));
-        assert!(
-            scheduler.parts.is_awaiting(txn_id),
-            "locks held, parts missing"
-        );
-        assert!(!scheduler.pending.contains_key(&txn_id));
-
-        scheduler.process_scheduler_input(part(3, 0, 0, one_truncate()));
-        assert!(
-            scheduler.parts.is_awaiting(txn_id),
-            "one part still missing"
-        );
-
-        scheduler.process_scheduler_input(part(3, 0, 1, one_truncate()));
-        assert!(!scheduler.parts.is_awaiting(txn_id));
-        let pending = scheduler.pending.get(&txn_id).expect("staged");
-        let plans = plan_wire::decode_batch(pending.txn.plans()).expect("decode");
-        assert_eq!(plans.len(), 2, "both parts' tasks stage together");
-    }
-
-    /// A task split over two chunk parts decodes whole once both arrived,
-    /// and stages beside the whole task of the part before it.
-    #[tokio::test]
-    async fn a_task_split_over_chunk_parts_stages_whole() {
-        let (mut scheduler, _dir, _data_side) = build_test_scheduler_with_data_side(
-            test_coll_vshard(),
-            CalvinCompletionRegistry::new_detached(),
-        );
-        let txn_id = TxnId::new(7, 0);
-        let task = zerompk::to_msgpack_vec(&truncate_plan()).expect("encode one task");
-        let half = task.len() / 2;
-        let total = task.len() as u64;
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(header(7, 0, 3, 2))));
-        scheduler.process_scheduler_input(part(7, 0, 0, one_truncate()));
-        scheduler.process_scheduler_input(chunk_part(7, 1, 1, &task[..half], 0, total));
-        assert!(scheduler.parts.is_awaiting(txn_id), "the task is half here");
-        scheduler.process_scheduler_input(chunk_part(7, 2, 1, &task[half..], half as u64, total));
-
-        let pending = scheduler.pending.get(&txn_id).expect("staged");
-        let plans = plan_wire::decode_batch(pending.txn.plans()).expect("decode");
-        assert_eq!(plans, vec![truncate_plan(), truncate_plan()]);
-    }
-
-    /// Chunk parts that arrive out of order, and again, assemble exactly as
-    /// in order: the assembly reads parts by index, never by arrival. A
-    /// replica whose live channel and catch-up replay interleave its parts
-    /// stages the same plans as every other replica.
-    #[tokio::test]
-    async fn chunk_parts_out_of_order_and_repeated_stage_whole() {
-        let (mut scheduler, _dir, _data_side) = build_test_scheduler_with_data_side(
-            test_coll_vshard(),
-            CalvinCompletionRegistry::new_detached(),
-        );
-        let txn_id = TxnId::new(9, 0);
-        let task = zerompk::to_msgpack_vec(&truncate_plan()).expect("encode one task");
-        let third = task.len() / 3;
-        let total = task.len() as u64;
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(header(9, 0, 3, 1))));
-        scheduler.process_scheduler_input(chunk_part(
-            9,
-            1,
-            0,
-            &task[third..2 * third],
-            third as u64,
-            total,
-        ));
-        scheduler.process_scheduler_input(chunk_part(9, 0, 0, &task[..third], 0, total));
-        scheduler.process_scheduler_input(chunk_part(
-            9,
-            1,
-            0,
-            &task[third..2 * third],
-            third as u64,
-            total,
-        ));
-        assert!(scheduler.parts.is_awaiting(txn_id), "one chunk missing");
-        scheduler.process_scheduler_input(chunk_part(
-            9,
-            2,
-            0,
-            &task[2 * third..],
-            2 * third as u64,
-            total,
-        ));
-
-        let pending = scheduler.pending.get(&txn_id).expect("staged");
-        let plans = plan_wire::decode_batch(pending.txn.plans()).expect("decode");
-        assert_eq!(plans, vec![truncate_plan()]);
-    }
-
-    /// A chunk that skips bytes rejects the txn before it stages. It votes
-    /// abort and drops at the verdict.
-    #[tokio::test]
-    async fn a_chunk_that_skips_bytes_is_rejected_before_it_stages() {
-        let (mut scheduler, _dir, mut data_side, proposer) = leading_scheduler();
-        let txn_id = TxnId::new(8, 0);
-        let task = zerompk::to_msgpack_vec(&truncate_plan()).expect("encode one task");
-        let total = task.len() as u64;
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(header(8, 0, 2, 1))));
-        scheduler.process_scheduler_input(chunk_part(8, 0, 0, &task[..2], 0, total));
-        scheduler.process_scheduler_input(chunk_part(8, 1, 0, &task[3..], 3, total));
-
-        rejected_then_dropped_at_its_verdict(
-            &mut scheduler,
-            &mut data_side,
-            &proposer,
-            txn_id,
-            plain_write(8, 1),
-        )
-        .await;
-    }
-
-    /// A late part that does not decode rejects the txn before it stages:
-    /// the earlier part's task never reaches the Data Plane. The txn votes
-    /// abort and drops at the verdict.
-    #[tokio::test]
-    async fn a_late_part_that_fails_rejects_the_txn_before_the_earlier_parts_stage() {
-        let (mut scheduler, _dir, mut data_side, proposer) = leading_scheduler();
-        let txn_id = TxnId::new(3, 0);
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(two_part_header(3, 0))));
-        scheduler.process_scheduler_input(part(3, 0, 0, one_truncate()));
-        scheduler.process_scheduler_input(part(3, 0, 1, vec![0xc1, 0xff, 0x00]));
-
-        rejected_then_dropped_at_its_verdict(
-            &mut scheduler,
-            &mut data_side,
-            &proposer,
-            txn_id,
-            plain_write(3, 1),
-        )
-        .await;
-    }
-
-    /// An abandoned txn holding its locks completes at once and frees them.
-    #[tokio::test]
-    async fn an_abandoned_txn_holding_its_locks_completes_and_frees_them() {
-        let (mut scheduler, _dir, _data_side) = build_test_scheduler_with_data_side(
-            test_coll_vshard(),
-            CalvinCompletionRegistry::new_detached(),
-        );
-        let txn_id = TxnId::new(4, 0);
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(two_part_header(4, 0))));
-        scheduler.process_scheduler_input(part(4, 0, 0, one_truncate()));
-        scheduler.process_scheduler_input(SchedulerInput::PartsAbandoned {
-            txn: TxnIdWire {
-                epoch: 4,
-                position: 0,
-            },
-        });
-
-        assert!(!scheduler.parts.is_awaiting(txn_id));
-        assert!(!scheduler.pending.contains_key(&txn_id));
-        assert!(scheduler.applied.is_applied(4, 0));
-        // A part that arrives after the abandonment is ignored.
-        scheduler.process_scheduler_input(part(4, 0, 1, one_truncate()));
-        assert!(!scheduler.pending.contains_key(&txn_id));
-
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(plain_write(4, 1))));
-        assert!(scheduler.pending.contains_key(&TxnId::new(4, 1)));
-    }
-
-    /// An abandonment after every part that targets this vShard is ignored:
-    /// a catch-up replay delivers one the sequencer ignored. A part replayed
-    /// after an abandonment the sequencer applied is ignored too.
-    #[tokio::test]
-    async fn an_abandonment_after_the_last_local_part_leaves_the_txn_to_its_verdict() {
-        let (mut scheduler, _dir, _data_side) = build_test_scheduler_with_data_side(
-            test_coll_vshard(),
-            CalvinCompletionRegistry::new_detached(),
-        );
-        let holder = TxnId::new(6, 0);
-        let multi = TxnId::new(6, 1);
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(plain_write(6, 0))));
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(two_part_header(6, 1))));
-        scheduler.process_scheduler_input(part(6, 1, 0, one_truncate()));
-        scheduler.process_scheduler_input(part(6, 1, 1, one_truncate()));
-        scheduler.process_scheduler_input(SchedulerInput::PartsAbandoned {
-            txn: TxnIdWire {
-                epoch: 6,
-                position: 1,
-            },
-        });
-
-        scheduler.pending.remove(&holder);
-        scheduler.on_unpending_txn_complete(holder, holder);
-        assert!(
-            scheduler.pending.contains_key(&multi),
-            "stages with its parts"
-        );
-    }
-
-    /// An abandoned txn still waiting for its locks completes when they are
-    /// granted, and stages nothing.
-    #[tokio::test]
-    async fn an_abandoned_txn_waiting_for_locks_completes_when_granted() {
-        let (mut scheduler, _dir, _data_side) = build_test_scheduler_with_data_side(
-            test_coll_vshard(),
-            CalvinCompletionRegistry::new_detached(),
-        );
-        let holder = TxnId::new(5, 0);
-        let multi = TxnId::new(5, 1);
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(plain_write(5, 0))));
-        assert!(scheduler.pending.contains_key(&holder));
-        scheduler.process_scheduler_input(SchedulerInput::Txn(Box::new(two_part_header(5, 1))));
-        assert!(
-            scheduler.blocked.contains_key(&multi),
-            "waits for the holder's locks"
-        );
-        scheduler.process_scheduler_input(SchedulerInput::PartsAbandoned {
-            txn: TxnIdWire {
-                epoch: 5,
-                position: 1,
-            },
-        });
-        assert!(
-            scheduler.blocked.contains_key(&multi),
-            "still waits for its locks"
-        );
-
-        scheduler.pending.remove(&holder);
-        scheduler.on_unpending_txn_complete(holder, holder);
-        assert!(!scheduler.blocked.contains_key(&multi));
-        assert!(!scheduler.pending.contains_key(&multi), "stages nothing");
-        assert!(scheduler.applied.is_applied(5, 1));
-    }
-
-    /// Assembly keeps the class shared with the header and every other
-    /// vShard's copy. The local plans live on this copy alone.
-    #[test]
-    fn assembly_leaves_the_class_shared() {
-        let mut header = header(10, 0, 1, 2);
-        std::sync::Arc::make_mut(&mut header.tx_class).set_body_plans(vec![1]);
-        let mut copy = header.clone();
-        let plans = part_tasks(&[
-            (encoded(&truncate_plan()), test_coll_vshard()),
-            (encoded(&truncate_plan()), test_coll_vshard()),
-        ]);
-        assemble(
-            &mut copy,
-            DatabaseId::DEFAULT,
-            &one_part(plans),
-            test_coll_vshard(),
-        )
-        .expect("assembles");
-
-        assert!(Arc::ptr_eq(&copy.tx_class, &header.tx_class));
-        assert!(!copy.plans().is_empty());
-        assert_eq!(copy.body_plans(), &[1]);
-        assert!(header.local_plans.is_none());
-        let plans = plan_wire::decode_batch(copy.plans()).expect("decode");
-        assert_eq!(plans, vec![truncate_plan(), truncate_plan()]);
-    }
-
-    /// A part of three tasks over three homes: each target decodes only its
-    /// own task. A task's bytes that do not decode fail only its own home.
-    #[test]
-    fn each_target_decodes_only_its_own_tasks() {
-        let homes = three_homes();
-        let plans: Vec<PhysicalPlan> = homes.iter().map(|(name, _)| truncate_of(name)).collect();
-        let part = part_tasks(&[
-            (encoded(&plans[0]), homes[0].1),
-            (encoded(&plans[1]), homes[1].1),
-            (encoded(&plans[2]), homes[2].1),
-        ]);
-        for (at, (_, home)) in homes.iter().enumerate() {
-            let mut txn = header(11, 0, 1, 3);
-            assemble(
-                &mut txn,
-                DatabaseId::DEFAULT,
-                &one_part(part.clone()),
-                *home,
-            )
-            .expect("assembles");
-            let local = plan_wire::decode_batch(txn.plans()).expect("decode");
-            assert_eq!(local, vec![plans[at].clone()], "home {home}");
-            let task = u32::try_from(at).expect("a small index");
-            assert_eq!(txn.task_index(0), Some(task), "home {home}");
-        }
-
-        let broken = part_tasks(&[
-            (encoded(&plans[0]), homes[0].1),
-            (vec![0xc1], homes[1].1),
-            (encoded(&plans[2]), homes[2].1),
-        ]);
-        for (at, (_, home)) in homes.iter().enumerate() {
-            let mut txn = header(12, 0, 1, 3);
-            let assembled = assemble(
-                &mut txn,
-                DatabaseId::DEFAULT,
-                &one_part(broken.clone()),
-                *home,
-            );
-            match at {
-                1 => assert!(
-                    matches!(assembled, Err(PartsError::TaskUndecodable { task: 1, .. })),
-                    "the undecodable task fails its home"
-                ),
-                _ => assert!(assembled.is_ok(), "home {home} never decodes task 1"),
-            }
-        }
-    }
-
-    /// A task whose routing differs from the homes its part names fails.
-    #[test]
-    fn a_task_routed_off_its_named_homes_fails() {
-        let homes = three_homes();
-        let part = part_tasks(&[(encoded(&truncate_of(&homes[0].0)), homes[1].1)]);
-        let mut txn = header(13, 0, 1, 1);
-        let assembled = assemble(&mut txn, DatabaseId::DEFAULT, &one_part(part), homes[1].1);
-        assert!(matches!(
-            assembled,
-            Err(PartsError::HomesMismatch { part: 0, task: 0 })
-        ));
-        assert!(
-            txn.local_plans.is_none(),
-            "a failure leaves the txn as it was"
-        );
     }
 }

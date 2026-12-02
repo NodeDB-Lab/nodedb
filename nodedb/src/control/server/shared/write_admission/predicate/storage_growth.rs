@@ -47,7 +47,12 @@ fn removes_data(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::Text(TextOp::FtsDeleteDoc { .. })
             | PhysicalPlan::Spatial(SpatialOp::Delete { .. })
             | PhysicalPlan::Timeseries(TimeseriesOp::Truncate { .. })
-            | PhysicalPlan::Crdt(CrdtOp::ListDelete { .. } | CrdtOp::DocDelete { .. })
+            | PhysicalPlan::Crdt(
+                CrdtOp::ListDelete { .. }
+                    | CrdtOp::DocDelete { .. }
+                    | CrdtOp::DocDeleteMany { .. }
+                    | CrdtOp::DocTruncate { .. },
+            )
             | PhysicalPlan::Vector(
                 VectorOp::Delete { .. }
                     | VectorOp::DeleteBySurrogate { .. }
@@ -82,7 +87,7 @@ fn removes_data(plan: &PhysicalPlan) -> bool {
 }
 
 /// A write-class plan that stores no new row: a schema install, an index
-/// drop, a TTL change, a guard read, or a derived-state fold.
+/// drop, a TTL change, a guard read, a derived-state fold, or a sync refusal.
 fn adds_no_row(plan: &PhysicalPlan) -> bool {
     matches!(
         plan,
@@ -101,6 +106,7 @@ fn adds_no_row(plan: &PhysicalPlan) -> bool {
             | PhysicalPlan::Columnar(ColumnarOp::ResolveDml { .. })
             | PhysicalPlan::Document(DocumentOp::ApplyBalanceDelta { .. })
             | PhysicalPlan::Timeseries(TimeseriesOp::RefreshAggregate { .. })
+            | PhysicalPlan::Meta(MetaOp::SyncRefuse { .. })
     )
 }
 
@@ -116,6 +122,8 @@ fn internal_maintenance(plan: &PhysicalPlan) -> bool {
                 | MetaOp::ApplyTransactionRedo { .. }
                 | MetaOp::RestoreRedo(_)
                 | MetaOp::CalvinExecuteStatic { .. }
+                | MetaOp::CalvinStagePart { .. }
+                | MetaOp::CalvinStageFinish { .. }
                 | MetaOp::CalvinExecutePassive { .. }
                 | MetaOp::CalvinExecuteActive { .. }
                 | MetaOp::CalvinDrop { .. }
@@ -157,6 +165,7 @@ mod tests {
 
     fn put() -> PhysicalPlan {
         PhysicalPlan::Kv(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: collection(),
             key: b"k".to_vec(),
             value: b"v".to_vec(),

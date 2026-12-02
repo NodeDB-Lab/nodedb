@@ -269,6 +269,8 @@ fn crdt_read_key(op: &CrdtOp) -> ReadKey {
         | CrdtOp::ListMove { .. }
         | CrdtOp::DocUpsert { .. }
         | CrdtOp::DocDelete { .. }
+        | CrdtOp::DocDeleteMany { .. }
+        | CrdtOp::DocTruncate { .. }
         | CrdtOp::PreviewApply { .. } => ReadKey::Predicate,
     }
 }
@@ -276,6 +278,7 @@ fn crdt_read_key(op: &CrdtOp) -> ReadKey {
 fn query_read_key(op: &QueryOp) -> ReadKey {
     match op {
         QueryOp::Exchange(_)
+        | QueryOp::UnbudgetedScan(_)
         | QueryOp::ProviderScan { .. }
         | QueryOp::PostProcess { .. }
         | QueryOp::SetOp { .. }
@@ -335,6 +338,8 @@ fn meta_read_key(op: &MetaOp) -> ReadKey {
         | MetaOp::QueryLastValues { .. }
         | MetaOp::QueryLastValue { .. }
         | MetaOp::CalvinExecuteStatic { .. }
+        | MetaOp::CalvinStagePart { .. }
+        | MetaOp::CalvinStageFinish { .. }
         | MetaOp::CalvinExecutePassive { .. }
         | MetaOp::CalvinExecuteActive { .. }
         | MetaOp::RebuildIndex { .. }
@@ -350,7 +355,10 @@ fn meta_read_key(op: &MetaOp) -> ReadKey {
         | MetaOp::CalvinResolve { .. }
         | MetaOp::ReadRedoStreamPage { .. }
         | MetaOp::ApplyTransactionRedo { .. }
-        | MetaOp::RestoreRedo(_) => ReadKey::Predicate,
+        | MetaOp::RestoreRedo(_)
+        | MetaOp::SyncRefuse { .. }
+        | MetaOp::StageSourcePage { .. }
+        | MetaOp::ClassifyStagedWrite { .. } => ReadKey::Predicate,
     }
 }
 

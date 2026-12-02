@@ -55,9 +55,11 @@ pub(crate) fn convert_collection_type(
             // built-in `id` field, but `CREATE COLLECTION` may have
             // declared an explicit `PRIMARY KEY` column instead (e.g.
             // `sku STRING PRIMARY KEY`); fall back to `id` when absent.
+            // A schemaless collection declares at most one key column:
+            // CREATE refuses a composite key on it.
             let pk_name = stored
-                .declared_primary_key
-                .clone()
+                .single_declared_key()
+                .map(str::to_string)
                 .unwrap_or_else(|| "id".to_string());
             // `stored.fields` carries every declared column by name, the pk
             // included, so its DEFAULT clause is recovered the same way the
@@ -119,42 +121,53 @@ pub(crate) fn convert_collection_type(
             // favor of a String surrogate (which would make every insert fail a
             // type check). With no declared `id`, synthesize a UUID_V7 String
             // surrogate primary key.
-            let declared_pk = stored
-                .fields
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(pk_name));
-            let mut columns = Vec::new();
-            if !profile.is_timeseries() {
-                let (pk_type, pk_default, pk_raw) = match declared_pk {
-                    // A declared `id` keeps whatever DEFAULT the DDL gave it.
-                    // Dropping it here would accept the declaration and then
-                    // ignore it on every insert — the column would read back
-                    // empty with nothing to point at as the cause.
-                    Some((_, type_str)) => (
-                        parse_type_str(type_str),
-                        declared_default(type_str),
-                        Some(type_str.clone()),
-                    ),
-                    None => (SqlDataType::String, Some("UUID_V7".into()), None),
-                };
-                let pk_int_width = pk_raw.as_deref().and_then(IntWidth::from_declared_type);
-                let pk_float_width = pk_raw.as_deref().and_then(FloatWidth::from_declared_type);
-                columns.push(ColumnInfo {
-                    name: pk_name.into(),
-                    data_type: pk_type,
-                    nullable: false,
-                    is_primary_key: true,
-                    default: pk_default,
-                    raw_type: pk_raw,
-                    int_width: pk_int_width,
-                    float_width: pk_float_width,
-                });
+            //
+            // The column list is the storage order `build_columnar_schema`
+            // lays out. The declared fields keep DDL order, a declared `id`
+            // included. A synthesized `id` comes first.
+            // A second field that differs from `id` only in case adds no
+            // column: the collection carries one key.
+            //
+            // Storage keys the rows by the declared PRIMARY KEY when the DDL
+            // names one. A declared `sku` key stores no `id` column, so none
+            // is synthesized here.
+            let keyed = !profile.is_timeseries();
+            // A declared key, one column or a composite, is stored as the
+            // declared columns. With none, the key is `id`.
+            let listed = |identity: &str| {
+                stored
+                    .fields
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(identity))
+            };
+            let declared_pk = if stored.declared_primary_key.is_empty() {
+                listed(pk_name)
+            } else {
+                stored.declared_primary_key.iter().all(|key| listed(key))
+            };
+            let mut columns = Vec::with_capacity(stored.fields.len() + 1);
+            if keyed && !declared_pk {
+                columns.push(columnar_key_column(pk_name, None));
             }
+            let mut key_placed = false;
             for (name, type_str) in &stored.fields {
-                if !profile.is_timeseries() && name.eq_ignore_ascii_case(pk_name) {
-                    continue;
+                if !stored.declared_primary_key.is_empty() {
+                    if keyed
+                        && stored
+                            .declared_primary_key
+                            .iter()
+                            .any(|key| key.eq_ignore_ascii_case(name))
+                    {
+                        columns.push(columnar_key_column(name, Some(type_str.as_str())));
+                    } else {
+                        columns.push(declared_column_info(name, type_str));
+                    }
+                } else if !keyed || !name.eq_ignore_ascii_case(pk_name) {
+                    columns.push(declared_column_info(name, type_str));
+                } else if !key_placed {
+                    columns.push(columnar_key_column(pk_name, Some(type_str.as_str())));
+                    key_placed = true;
                 }
-                columns.push(declared_column_info(name, type_str));
             }
             let pk = if profile.is_timeseries() {
                 None
@@ -186,6 +199,28 @@ pub(crate) fn declared_column_info(name: &str, type_str: &str) -> ColumnInfo {
         raw_type: Some(type_str.to_string()),
         int_width: IntWidth::from_declared_type(type_str),
         float_width: FloatWidth::from_declared_type(type_str),
+    }
+}
+
+/// The key column of a non-timeseries columnar collection.
+///
+/// `declared` is the DDL text of a declared `id` column. That column keeps its
+/// declared type and DEFAULT, so an `id INT PRIMARY KEY` stays INT. With no
+/// declared `id`, the key is a String surrogate that defaults to `UUID_V7`.
+fn columnar_key_column(name: &str, declared: Option<&str>) -> ColumnInfo {
+    let (data_type, default) = match declared {
+        Some(type_str) => (parse_type_str(type_str), declared_default(type_str)),
+        None => (SqlDataType::String, Some("UUID_V7".into())),
+    };
+    ColumnInfo {
+        name: name.to_string(),
+        data_type,
+        nullable: false,
+        is_primary_key: true,
+        default,
+        raw_type: declared.map(str::to_string),
+        int_width: declared.and_then(IntWidth::from_declared_type),
+        float_width: declared.and_then(FloatWidth::from_declared_type),
     }
 }
 
@@ -260,6 +295,11 @@ fn convert_column_type(ct: &nodedb_types::columnar::ColumnType) -> SqlDataType {
 /// A token that names no known type resolves to `SqlDataType::String`, the
 /// widest rendering a catalog column can fall back to.
 fn parse_type_str(s: &str) -> SqlDataType {
+    // `any` is a field with no declared type: an untyped `DEFINE FIELD`, or
+    // a field a schemaless insert named. It carries no plan-time type.
+    if nodedb_types::columnar::is_untyped_declared_type(s) {
+        return SqlDataType::Unknown;
+    }
     match nodedb_types::columnar::ColumnType::from_declared_type(s) {
         Some(declared) => declared_column_type_to_sql(declared),
         None => SqlDataType::String,
@@ -296,229 +336,5 @@ fn declared_column_type_to_sql(declared: nodedb_types::columnar::ColumnType) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use nodedb_types::CollectionType;
-
-    use super::{SqlDataType, convert_collection_type, parse_type_str};
-    use crate::control::security::catalog::StoredCollection;
-
-    /// The planner reads a cell as an instant for exactly the declared types
-    /// `ColumnType::is_instant` names, which is the same predicate the Data
-    /// Plane scales emission by. Pinning the equivalence here is what a
-    /// comment could not do: a spelling added to one side and not the other
-    /// fails this test instead of shipping a millisecond value labelled as
-    /// microseconds.
-    #[test]
-    fn parse_type_str_reads_exactly_the_instant_declared_types_as_timestamps() {
-        use nodedb_types::columnar::ColumnType;
-        for declared in [
-            "TIMESTAMP",
-            "TIMESTAMPTZ",
-            "timestamp",
-            "TIMESTAMP TIME_KEY",
-            "TIMESTAMPTZ NOT NULL",
-            "SYSTEM_TIMESTAMP",
-            "BIGINT TIME_KEY",
-            "INT",
-            "TEXT",
-            "GEOMETRY",
-            "DECIMAL(10, 2)",
-            "VECTOR(768)",
-            "SOMETHING_ELSE",
-            "",
-        ] {
-            let is_instant =
-                ColumnType::from_declared_type(declared).is_some_and(|ty| ty.is_instant());
-            assert_eq!(
-                is_instant,
-                parse_type_str(declared) == SqlDataType::Timestamp,
-                "{declared}: the instant predicate and the planner type must agree"
-            );
-        }
-    }
-
-    /// `SMALLINT`/`INT2` are valid PostgreSQL wire-width integer keywords
-    /// that must resolve to the same `SqlDataType::Int64` arm as
-    /// `INT`/`INTEGER`/`INT4`/`INT8`/`BIGINT` — previously they were unlisted
-    /// and fell through to the `_ => SqlDataType::String` default, which is
-    /// what produced the wire OID 25 (text) bug for `SMALLINT` columns.
-    #[test]
-    fn parse_type_str_smallint_and_int2_map_to_int64() {
-        assert_eq!(parse_type_str("SMALLINT"), SqlDataType::Int64);
-        assert_eq!(parse_type_str("INT2"), SqlDataType::Int64);
-        // Case-insensitivity, matching every other arm in this function.
-        assert_eq!(parse_type_str("smallint"), SqlDataType::Int64);
-        assert_eq!(parse_type_str("int2"), SqlDataType::Int64);
-    }
-
-    /// A declared `DECIMAL(p,s)` field carries its typmod to the planner, so
-    /// the schemaless and key-value write paths fit values to it.
-    #[test]
-    fn parse_type_str_keeps_the_decimal_typmod() {
-        let typmod = nodedb_types::columnar::DecimalTypmod::new(5, 2).expect("valid typmod");
-        assert_eq!(
-            parse_type_str("DECIMAL(5, 2) NOT NULL"),
-            SqlDataType::Decimal(Some(typmod))
-        );
-        assert_eq!(
-            parse_type_str("NUMERIC(5,2)"),
-            SqlDataType::Decimal(Some(typmod))
-        );
-        assert_eq!(parse_type_str("DECIMAL"), SqlDataType::Decimal(None));
-    }
-
-    /// Every float spelling `FloatWidth::from_declared_type` recognizes must
-    /// also resolve to `SqlDataType::Float64` here — `FLOAT4`/`FLOAT8` were
-    /// rejected by DDL entirely, and a spelling this function does not list
-    /// falls through to `_ => SqlDataType::String` and advertises OID 25.
-    #[test]
-    fn parse_type_str_maps_every_float_spelling_to_float64() {
-        for declared in [
-            "FLOAT",
-            "FLOAT4",
-            "FLOAT8",
-            "FLOAT32",
-            "FLOAT64",
-            "DOUBLE",
-            "DOUBLE PRECISION",
-            "REAL",
-        ] {
-            assert_eq!(
-                parse_type_str(declared),
-                SqlDataType::Float64,
-                "{declared} must resolve to Float64"
-            );
-            assert!(
-                nodedb_types::columnar::FloatWidth::from_declared_type(declared).is_some(),
-                "{declared} must also resolve to a declared FloatWidth"
-            );
-        }
-    }
-
-    /// A strict column advertises the numeric width its schema column
-    /// declares, the width the Data Plane enforces on write. The catalog
-    /// `fields` text plays no part.
-    #[test]
-    fn strict_columns_take_their_width_from_the_schema() {
-        use nodedb_types::columnar::{
-            ColumnDef, ColumnType, DocumentMode, FloatWidth, IntWidth, StrictSchema,
-        };
-
-        let schema = StrictSchema::new(vec![
-            ColumnDef::nullable("r", ColumnType::Float64).with_declared_width("REAL"),
-            ColumnDef::nullable("d", ColumnType::Float64).with_declared_width("DOUBLE"),
-            ColumnDef::nullable("f", ColumnType::Float64).with_declared_width("FLOAT"),
-            ColumnDef::nullable("s", ColumnType::Int64).with_declared_width("SMALLINT"),
-        ])
-        .expect("nullable numeric columns are a valid strict schema");
-
-        let mut stored = StoredCollection::new(1, "coll", "owner");
-        stored.collection_type = CollectionType::Document(DocumentMode::Strict(schema));
-
-        let (_, columns, _) = convert_collection_type(&stored);
-        let width_of = |name: &str| {
-            let column = columns
-                .iter()
-                .find(|c| c.name == name)
-                .unwrap_or_else(|| panic!("column {name} must be present"));
-            (column.int_width, column.float_width)
-        };
-        assert_eq!(width_of("r"), (None, Some(FloatWidth::F32)));
-        assert_eq!(width_of("d"), (None, Some(FloatWidth::F64)));
-        // Bare FLOAT is double precision, not single.
-        assert_eq!(width_of("f"), (None, Some(FloatWidth::F64)));
-        assert_eq!(width_of("s"), (Some(IntWidth::I16), None));
-    }
-
-    /// A columnar (or spatial, which shares the same non-timeseries
-    /// synthetic-PK path) collection whose DDL declares an explicit
-    /// `id` field must not surface two `id` columns to the planner —
-    /// the synthetic primary-key column and the user-declared field
-    /// must collapse into a single entry.
-    fn assert_single_id_column(collection_type: CollectionType) {
-        let mut stored = StoredCollection::new(1, "coll", "owner");
-        stored.collection_type = collection_type;
-        stored.fields = vec![
-            ("id".to_string(), "STRING".to_string()),
-            ("ID".to_string(), "STRING".to_string()),
-            ("name".to_string(), "STRING".to_string()),
-        ];
-
-        let (_, columns, _) = convert_collection_type(&stored);
-        let id_count = columns
-            .iter()
-            .filter(|c| c.name.eq_ignore_ascii_case("id"))
-            .count();
-        assert_eq!(
-            id_count,
-            1,
-            "expected exactly one `id` column, got: {:?}",
-            columns.iter().map(|c| &c.name).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn columnar_declared_id_field_does_not_duplicate_synthetic_pk() {
-        assert_single_id_column(CollectionType::columnar());
-    }
-
-    #[test]
-    fn spatial_declared_id_field_does_not_duplicate_synthetic_pk() {
-        assert_single_id_column(CollectionType::spatial("geom"));
-    }
-
-    /// A columnar collection that declares an explicitly typed `id` primary
-    /// key (`id INT PRIMARY KEY`) must surface that column with the declared
-    /// type — not the String surrogate default. Collapsing it to String makes
-    /// every integer insert fail a type check.
-    #[test]
-    fn declared_typed_id_pk_keeps_its_declared_type() {
-        let mut stored = StoredCollection::new(1, "coll", "owner");
-        stored.collection_type = CollectionType::columnar();
-        stored.fields = vec![
-            ("id".to_string(), "INT".to_string()),
-            ("v".to_string(), "INT".to_string()),
-        ];
-
-        let (_, columns, pk) = convert_collection_type(&stored);
-        let id_col = columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case("id"))
-            .expect("id column present");
-        assert!(id_col.is_primary_key, "declared id must remain the pk");
-        assert_eq!(
-            id_col.data_type,
-            SqlDataType::Int64,
-            "declared `id INT` pk must keep its INT type, not the String surrogate"
-        );
-        assert!(
-            id_col.default.is_none(),
-            "a client-supplied typed id pk must not carry the UUID_V7 surrogate default"
-        );
-        assert_eq!(pk.as_deref(), Some("id"));
-    }
-
-    /// A strict or KV structured column is `Json`, so it advertises `json`
-    /// and reads back as JSON text. A `BYTEA` column stays `Bytes`.
-    #[test]
-    fn structured_schema_columns_are_json() {
-        use nodedb_types::columnar::ColumnType;
-        for structured in [
-            ColumnType::Json,
-            ColumnType::Array,
-            ColumnType::Set,
-            ColumnType::Range,
-            ColumnType::Record,
-        ] {
-            assert_eq!(
-                super::convert_column_type(&structured),
-                SqlDataType::Json,
-                "{structured}"
-            );
-        }
-        assert_eq!(
-            super::convert_column_type(&ColumnType::Bytes),
-            SqlDataType::Bytes
-        );
-    }
-}
+#[path = "type_convert_tests.rs"]
+mod tests;

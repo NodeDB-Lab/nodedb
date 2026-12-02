@@ -8,9 +8,7 @@
 use std::sync::Arc;
 
 use nodedb_cluster::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
-use nodedb_cluster::distributed_array::coordinator::{
-    ArrayCoordinator, ArrayWriteCoordParams, coord_delete, coord_put,
-};
+use nodedb_cluster::distributed_array::coordinator::ArrayCoordinator;
 use nodedb_cluster::distributed_array::rpc::ShardRpcDispatch;
 use nodedb_cluster::distributed_array::wire::{
     ArrayShardAggReq, ArrayShardMaintOp, ArrayShardSliceReq,
@@ -24,7 +22,6 @@ use crate::control::cluster::array_cluster_helpers::{
 use crate::control::server::shared::session::pending_shard_reads::ShardReads;
 use crate::control::server::shared::session::read_set::EngineTag;
 use crate::control::state::SharedState;
-use crate::data::executor::response_codec;
 use crate::types::TxnId;
 use nodedb_physical::physical_plan::ClusterArrayOp;
 use zerompk;
@@ -100,15 +97,12 @@ impl ClusterArrayExecutor {
         }
     }
 
-    /// Execute a `ClusterArrayOp` and return raw response bytes ready to be
-    /// returned to the client. The response format mirrors local `ArrayOp`
-    /// responses so downstream decode logic is unchanged.
+    /// Execute a read or maintenance `ClusterArrayOp` and return raw response
+    /// bytes matching the local `ArrayOp` format.
     ///
-    /// `txn_id` is the reading transaction's id. A `Slice`/`Agg` inside a
-    /// transaction block carries it to every shard so each shard folds its
-    /// own staged cells into the result. A `Put`/`Delete` never runs here
-    /// inside a transaction block: the staging gate fans it out per shard
-    /// (`session::array_fanout_stage`) before it reaches this executor.
+    /// `txn_id` is the reading transaction's id so each shard folds its staged
+    /// cells into `Slice` and `Agg`. `Put` and `Delete` run through Calvin
+    /// dispatch or transaction staging and are rejected here.
     pub(crate) async fn execute(
         &self,
         op: &ClusterArrayOp,
@@ -193,27 +187,15 @@ impl ClusterArrayExecutor {
                 .await
             }
 
-            ClusterArrayOp::Put {
-                array_id_msgpack,
-                cells,
-                wal_lsn,
-                prefix_bits,
-                ..
-            } => {
-                self.execute_put(array_id_msgpack, cells, *wal_lsn, *prefix_bits)
-                    .await
-            }
+            ClusterArrayOp::Put { .. } => Err(crate::Error::Internal {
+                detail: "ClusterArrayOp::Put must execute through Calvin autocommit dispatch"
+                    .to_owned(),
+            }),
 
-            ClusterArrayOp::Delete {
-                array_id_msgpack,
-                coords,
-                wal_lsn,
-                prefix_bits,
-                ..
-            } => {
-                self.execute_delete(array_id_msgpack, coords, *wal_lsn, *prefix_bits)
-                    .await
-            }
+            ClusterArrayOp::Delete { .. } => Err(crate::Error::Internal {
+                detail: "ClusterArrayOp::Delete must execute through Calvin autocommit dispatch"
+                    .to_owned(),
+            }),
 
             ClusterArrayOp::Flush {
                 array_id,
@@ -366,78 +348,6 @@ impl ClusterArrayExecutor {
         )?;
         zerompk::to_msgpack_vec(&rows).map_err(encode_err)
     }
-
-    async fn execute_put(
-        &self,
-        array_id_msgpack: &[u8],
-        cells: &[(u64, Vec<u8>)],
-        wal_lsn: u64,
-        prefix_bits: u8,
-    ) -> crate::Result<Vec<u8>> {
-        let params = ArrayWriteCoordParams {
-            source_node: self.source_node,
-            timeout_ms: ARRAY_RPC_TIMEOUT_MS,
-        };
-        let resps = coord_put(
-            &params,
-            array_id_msgpack.to_vec(),
-            prefix_bits,
-            wal_lsn,
-            cells,
-            &self.dispatch,
-            &self.circuit_breaker,
-        )
-        .await
-        .map_err(coord_err)?;
-
-        // Sum each shard's real `affected` count — never `cells.len()`, which
-        // counts cells named in the request, not cells the Data Plane
-        // actually wrote. `{"inserted": n}` matches what the local
-        // `ArrayOp::Put` handler emits, so `extract_affected_count` reads both.
-        let affected: u64 = resps.iter().map(|r| r.affected).sum();
-        // Every cell of a put writes one cell version, a repeated coordinate
-        // included. Fewer means a shard dropped cells it acknowledged.
-        if affected != cells.len() as u64 {
-            return Err(crate::Error::Internal {
-                detail: format!(
-                    "array put: the shards wrote {affected} of {} cells",
-                    cells.len()
-                ),
-            });
-        }
-        response_codec::encode_count("inserted", affected as usize)
-    }
-
-    async fn execute_delete(
-        &self,
-        array_id_msgpack: &[u8],
-        coords: &[(u64, Vec<u8>)],
-        wal_lsn: u64,
-        prefix_bits: u8,
-    ) -> crate::Result<Vec<u8>> {
-        let params = ArrayWriteCoordParams {
-            source_node: self.source_node,
-            timeout_ms: ARRAY_RPC_TIMEOUT_MS,
-        };
-        let resps = coord_delete(
-            &params,
-            array_id_msgpack.to_vec(),
-            prefix_bits,
-            wal_lsn,
-            coords,
-            &self.dispatch,
-            &self.circuit_breaker,
-        )
-        .await
-        .map_err(coord_err)?;
-
-        // Sum each shard's real `affected` count — never `coords.len()`,
-        // which counts coordinates named, not coordinates that existed and
-        // were removed. A DELETE of an absent coordinate must answer 0, and
-        // `{"deleted": n}` matches the local `ArrayOp::Delete` handler.
-        let affected: u64 = resps.iter().map(|r| r.affected).sum();
-        response_codec::encode_count("deleted", affected as usize)
-    }
 }
 
 /// Note every vShard a cluster array read covered, for the running request's
@@ -455,4 +365,68 @@ pub(super) fn note_array_reads(array_id: &nodedb_array::types::ArrayId, read_vsh
             .iter()
             .collect(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use nodedb_array::types::ArrayId;
+    use nodedb_cluster::wire::VShardEnvelope;
+    use nodedb_types::TenantId;
+
+    use super::*;
+
+    struct RejectDispatch;
+
+    #[async_trait]
+    impl ShardRpcDispatch for RejectDispatch {
+        async fn call(
+            &self,
+            _req: VShardEnvelope,
+            _timeout_ms: u64,
+        ) -> nodedb_cluster::error::Result<VShardEnvelope> {
+            unreachable!("ClusterArrayExecutor must refuse Put and Delete before any shard RPC")
+        }
+    }
+
+    fn test_executor() -> ClusterArrayExecutor {
+        ClusterArrayExecutor {
+            dispatch: Arc::new(RejectDispatch),
+            circuit_breaker: Arc::new(CircuitBreaker::new(CircuitBreakerConfig::default())),
+            source_node: 1,
+            total_shards: VSHARD_COUNT,
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_put_and_delete() {
+        let exec = test_executor();
+        let array_id = ArrayId::new(TenantId::new(1), "grid");
+
+        let put = ClusterArrayOp::Put {
+            array_id: array_id.clone(),
+            array_id_msgpack: Vec::new(),
+            cells: Vec::new(),
+            wal_lsn: 0,
+            prefix_bits: 8,
+        };
+        let put_err = exec
+            .execute(&put, None)
+            .await
+            .expect_err("executor must refuse ClusterArrayOp::Put");
+        assert!(matches!(put_err, crate::Error::Internal { .. }));
+
+        let delete = ClusterArrayOp::Delete {
+            array_id,
+            array_id_msgpack: Vec::new(),
+            coords: Vec::new(),
+            wal_lsn: 0,
+            prefix_bits: 8,
+        };
+        let del_err = exec
+            .execute(&delete, None)
+            .await
+            .expect_err("executor must refuse ClusterArrayOp::Delete");
+        assert!(matches!(del_err, crate::Error::Internal { .. }));
+    }
 }

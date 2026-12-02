@@ -35,6 +35,7 @@
 //! - A resolved write locks the rows it names, as a row write does.
 //! - A CRDT sync delta locks its document's id key, as a CRDT row write does.
 //! - A text or spatial index write locks its collection `Intent`.
+//! - A sync refusal locks its collection `Intent`. It writes no row.
 //! - A transaction batch takes the keys of every plan it carries.
 //! - Any other write locks every collection it writes `Exclusive`.
 //!
@@ -144,6 +145,8 @@ pub(super) fn is_calvin_apply(plan: &PhysicalPlan) -> bool {
         plan,
         PhysicalPlan::Meta(
             MetaOp::CalvinExecuteStatic { .. }
+                | MetaOp::CalvinStagePart { .. }
+                | MetaOp::CalvinStageFinish { .. }
                 | MetaOp::CalvinExecutePassive { .. }
                 | MetaOp::CalvinExecuteActive { .. }
                 | MetaOp::CalvinDrop { .. }
@@ -170,6 +173,11 @@ fn plan_key_sets(plan: &PhysicalPlan) -> crate::Result<(Vec<EngineKeySet>, bool)
             collection.as_str(),
             surrogates.iter().map(|surrogate| surrogate.as_u32()),
         ),
+        // A sync refusal writes no row. Its collection `Intent` orders it as
+        // an append of its stream orders.
+        PhysicalPlan::Meta(MetaOp::SyncRefuse { collection, .. }) => {
+            keys.rows(collection.as_str(), []);
+        }
         PhysicalPlan::Meta(MetaOp::TransactionBatch { plans, .. }) => {
             let mut sets = Vec::new();
             for inner in plans.iter().filter(|inner| is_write_plan(inner)) {
@@ -324,6 +332,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 
@@ -356,6 +365,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_times: vec![Default::default(); 2],
         });
         let (keys, sequenced) = keys_of(&plan);
         assert!(sequenced);
@@ -491,6 +501,7 @@ mod tests {
             surrogate: Surrogate::new(7),
             partial: true,
             verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         });
@@ -504,6 +515,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         });
         let (held, upsert_sequenced) = keys_of(&upsert);
         let (requested, delta_sequenced) = keys_of(&delta);
@@ -667,6 +679,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         });
 
         // The scheduler expands a transaction's write keys by the same rule.

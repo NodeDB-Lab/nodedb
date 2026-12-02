@@ -47,6 +47,11 @@ fn added_status() -> StrictSchema {
     let mut status = ColumnDef::nullable("status", ColumnType::String);
     status.added_at_version = 2;
     status.default = Some("'ready'".into());
+    // The ALTER stores the evaluated DEFAULT as the backfill older rows read.
+    status.backfill = Some(
+        nodedb_types::columnar::ColumnBackfill::from_value(&Value::String("ready".into()))
+            .expect("encodes"),
+    );
     schema.columns.push(status);
     schema
 }
@@ -80,6 +85,7 @@ fn register(core: &mut CoreLoop, schema: StrictSchema) {
             .with_index("status")
             .with_index("obsolete"),
     );
+    core.maintain_registered_paths_for_test();
 }
 #[test]
 fn old_strict_image_after_add_keeps_raw_bytes_and_default_equality_index() {
@@ -233,9 +239,18 @@ fn equal_raw_old_tuple_reapplies_current_native_vector_and_sparse_defaults() {
     let mut embedding = ColumnDef::nullable("embedding", ColumnType::Vector(3));
     embedding.added_at_version = 2;
     embedding.default = Some("'[1,0,0]'".into());
+    // The ALTER stores the evaluated DEFAULT as the backfill older rows read.
+    embedding.backfill = Some(
+        nodedb_types::columnar::ColumnBackfill::from_value(&Value::String("[1,0,0]".into()))
+            .expect("encodes"),
+    );
     let mut terms = ColumnDef::nullable("terms", ColumnType::SparseVector);
     terms.added_at_version = 2;
     terms.default = Some("'{3: 1.0}'".into());
+    terms.backfill = Some(
+        nodedb_types::columnar::ColumnBackfill::from_value(&Value::String("{3: 1.0}".into()))
+            .expect("encodes"),
+    );
     current.columns.extend([embedding, terms]);
     core.doc_configs.insert(
         key(),

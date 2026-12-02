@@ -158,6 +158,7 @@ mod tests {
             surrogate: Surrogate::new(41),
             partial: false,
             verb: CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         })
@@ -168,6 +169,23 @@ mod tests {
             collection: qualified(CRDT),
             document_id: id.to_owned(),
             surrogate,
+            returning: None,
+            rls_filters: Vec::new(),
+        })
+    }
+
+    fn crdt_delete_many(targets: &[(&str, Option<Surrogate>)]) -> PhysicalPlan {
+        PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: qualified(CRDT),
+            targets: targets
+                .iter()
+                .map(
+                    |(id, surrogate)| nodedb_physical::physical_plan::CrdtDeleteTarget {
+                        document_id: (*id).to_owned(),
+                        surrogate: *surrogate,
+                    },
+                )
+                .collect(),
             returning: None,
             rls_filters: Vec::new(),
         })
@@ -244,6 +262,20 @@ mod tests {
             vec![crdt_upsert("x")],
             vec![crdt_upsert("y")]
         ));
+        assert!(higher_waits(
+            vec![crdt_upsert("x")],
+            vec![crdt_delete_many(&[
+                ("x", None),
+                ("z", Some(Surrogate::new(2)))
+            ])]
+        ));
+        assert!(!higher_waits(
+            vec![crdt_upsert("y")],
+            vec![crdt_delete_many(&[
+                ("x", None),
+                ("z", Some(Surrogate::new(2)))
+            ])]
+        ));
     }
 
     /// A collection-wide write can store or remove any document, so a
@@ -276,6 +308,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 
@@ -304,6 +337,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         })
     }
 
@@ -332,6 +366,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_times: vec![Default::default(); 2],
         });
         assert!(higher_waits(vec![batch], vec![doc_delete("x", None)]));
     }
@@ -524,6 +559,7 @@ mod tests {
     #[test]
     fn an_unroutable_write_is_refused() {
         let plan = PhysicalPlan::Kv(KvOp::TransferItem {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             source_collection: qualified("a"),
             dest_collection: qualified("b"),
             item_key: b"k".to_vec(),
@@ -557,6 +593,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: None,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Timeseries(TimeseriesOp::RefreshAggregate {
                 collection: qualified("metrics"),

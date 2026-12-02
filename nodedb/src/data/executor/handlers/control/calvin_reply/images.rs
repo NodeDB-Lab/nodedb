@@ -167,7 +167,8 @@ impl CoreLoop {
                     .zip(rows)
                     .map(|(key, row)| (key.as_slice(), row.bytes.as_slice()))
                     .collect();
-                kv_stored_docs(&stored).map_err(ErrorCode::from)
+                let kv_shape = self.kv_row_shape_of(at.database_id, at.tid, at.collection);
+                kv_stored_docs(&stored, kv_shape.as_shape()).map_err(ErrorCode::from)
             }
             RowEngine::Vector => {
                 let keys: Vec<StorageKey> = rows

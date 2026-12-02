@@ -10,7 +10,9 @@ use sqlparser::ast::{self, Visit, Visitor};
 use super::super::ast_helpers::{
     flatten_and_expr, qualified_ident_pair, strip_and_convert_filters,
 };
+use super::super::declared_type_coerce::coerce_assignments_to_declared_types;
 use super::super::dml_helpers::{
+    check_declared_float_ranges_in_assignments, check_declared_int_ranges_in_assignments,
     extract_table_name_from_table_with_joins, refuse_vector_primary_shape,
 };
 use super::update_delete::convert_assignments;
@@ -133,7 +135,23 @@ pub(super) fn plan_update_from(
     let value_scope = join_scope
         .clone()
         .with_column_naming(ColumnNaming::JoinWriteRow);
-    let assigns = convert_assignments(&update.assignments, &target_scope, &value_scope)?;
+    let mut assigns = convert_assignments(&update.assignments, &target_scope, &value_scope)?;
+    // Each value reads the joined source row at run time, which the plan
+    // cannot carry as a typed interval.
+    for column in assigns.iter().flat_map(|(target, _)| target.split(',')) {
+        crate::valid_time::refuse_valid_column(&target_name, "UPDATE ... FROM", column)?;
+    }
+    // A constant SET value writes the target row as `UPDATE ... SET` does, so
+    // it carries the same declared-type contract. A value that reads either
+    // row stays an expression.
+    coerce_assignments_to_declared_types(
+        &target_info.columns,
+        &mut assigns,
+        target_info.primary_key.as_deref(),
+        &catalog.crs_context(),
+    )?;
+    check_declared_int_ranges_in_assignments(&target_info.columns, &assigns)?;
+    check_declared_float_ranges_in_assignments(&target_info.columns, &assigns)?;
 
     // Split the WHERE clause into the one equi-join predicate linking target
     // and source (required), the conjuncts over the source only, and the
@@ -474,6 +492,7 @@ mod tests {
                 id,
                 column("v", SqlDataType::String),
                 column("flag", SqlDataType::Bool),
+                column("emb", SqlDataType::Vector(2)),
             ],
             primary_key: Some("id".into()),
             has_auto_tier: false,
@@ -584,6 +603,31 @@ mod tests {
             ),
             "a source column reads the source's merged-row field: {:?}",
             assignments[0].1
+        );
+    }
+
+    /// A constant `ARRAY[...]` folds to the float array its declared
+    /// `VECTOR(2)` column stores. A source read stays an expression.
+    #[test]
+    fn a_constant_set_value_takes_the_declared_type() {
+        let plan = plan("UPDATE t SET emb = ARRAY[0.0, 1.0], v = s.v FROM s WHERE t.id = s.id")
+            .expect("plans");
+        let SqlPlan::UpdateFrom { assignments, .. } = plan else {
+            panic!("expected UpdateFrom, got {plan:?}");
+        };
+        assert!(
+            matches!(
+                &assignments[0].1,
+                SqlExpr::Literal(SqlValue::Array(items))
+                    if *items == [SqlValue::Float(0.0), SqlValue::Float(1.0)]
+            ),
+            "{:?}",
+            assignments[0].1
+        );
+        assert!(
+            matches!(&assignments[1].1, SqlExpr::Column { .. }),
+            "{:?}",
+            assignments[1].1
         );
     }
 

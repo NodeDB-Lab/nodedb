@@ -287,7 +287,15 @@ mod tests {
         assert!(cfg.server.ports.resp.is_none());
         assert!(cfg.server.ports.ilp.is_none());
         assert!(cfg.server.data_plane_cores >= 1);
-        assert_eq!(cfg.server.memory_limit, 1024 * 1024 * 1024);
+        assert_eq!(
+            cfg.server.memory_limit,
+            super::super::memory_detect::default_memory_limit()
+        );
+        assert!(cfg.server.memory_limit >= super::super::memory_detect::MIN_MEMORY_LIMIT);
+        let budgets = cfg.engines.to_byte_budgets(cfg.server.memory_limit);
+        for &engine in nodedb_mem::EngineId::ALL {
+            assert!(budgets.get(engine) > 0, "{engine} has a zero byte budget");
+        }
     }
 
     #[test]
@@ -589,6 +597,32 @@ mod tests {
         std::fs::remove_file(&path).ok();
         assert_eq!(cfg.tuning.calvin.max_redo_entry_bytes, 65_536);
         assert_eq!(cfg.tuning.calvin.max_open_redo_bytes, 1_048_576);
+    }
+
+    #[test]
+    fn from_file_rejects_a_redo_stream_batch_below_its_floor() {
+        let path = write_temp_config(
+            "nodedb-domain-redo-batch-small.toml",
+            "[tuning.calvin]\nredo_stream_batch_bytes = 1024\n",
+        );
+        let err = ServerConfig::from_file(&path).unwrap_err();
+        std::fs::remove_file(&path).ok();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tuning.calvin.redo_stream_batch_bytes"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn from_file_reads_the_redo_stream_batch() {
+        let path = write_temp_config(
+            "nodedb-domain-redo-batch-ok.toml",
+            "[tuning.calvin]\nredo_stream_batch_bytes = 16384\n",
+        );
+        let cfg = ServerConfig::from_file(&path).expect("valid redo stream batch");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(cfg.tuning.calvin.redo_stream_batch_bytes, 16_384);
     }
 
     /// Every shipped default satisfies every bound the gate enforces.

@@ -102,6 +102,13 @@ impl CompensationHint {
     /// itself and one that is permanently refused.
     pub const PEER_ID_COLLISION: &'static str = "peer_id_collision";
 
+    /// `Custom::constraint` of a refused interval-only delta.
+    ///
+    /// Origin names it when the delta carries bytes, names no bound, or
+    /// targets a row that does not exist. The client rolls the row's
+    /// interval back, as for any other rejected write.
+    pub const INTERVAL_ONLY: &'static str = "interval_only";
+
     /// Whether this refusal says the producer's Loro peer id is unusable.
     pub fn is_peer_id_collision(&self) -> bool {
         matches!(

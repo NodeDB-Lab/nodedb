@@ -5,6 +5,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use nodedb_query::msgpack_scan::kv_row_msgpack;
 
+use nodedb_types::sync::violation::ViolationType;
+
+use super::super::authz_refusal::SyncRefusalDispatcher;
 use super::*;
 use crate::bridge::envelope::{ErrorCode, SyncHold};
 
@@ -12,6 +15,8 @@ use crate::bridge::envelope::{ErrorCode, SyncHold};
 struct MockDispatcher {
     applied: Arc<Mutex<Vec<KvPushWrite>>>,
     skipped: Arc<Mutex<Vec<u64>>>,
+    /// The seq of every frame a sync refusal consumed.
+    refused: Arc<Mutex<Vec<u64>>>,
     answer: fn(&KvPushWrite) -> crate::Result<Vec<u8>>,
     skip_answer: fn(SyncProvenance) -> crate::Result<Vec<u8>>,
 }
@@ -21,6 +26,7 @@ impl MockDispatcher {
         Self {
             applied: Arc::new(Mutex::new(Vec::new())),
             skipped: Arc::new(Mutex::new(Vec::new())),
+            refused: Arc::new(Mutex::new(Vec::new())),
             answer,
             skip_answer: |provenance| {
                 Ok(
@@ -51,6 +57,20 @@ impl KvPushDispatcher for MockDispatcher {
     ) -> crate::Result<Vec<u8>> {
         self.skipped.lock().expect("skipped").push(provenance.seq);
         (self.skip_answer)(provenance)
+    }
+}
+
+#[async_trait]
+impl SyncRefusalDispatcher for MockDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        self.refused.lock().expect("refused").push(provenance.seq);
+        super::super::test_support::mock_refused(provenance, violation)
     }
 }
 
@@ -267,4 +287,62 @@ async fn unresolved_skip_never_returns_terminal_rejection() {
     assert!(session.handle_kv_push(&msg, &mock).await.is_none());
     mock.skip_answer = |_| Ok(Vec::new());
     assert!(session.handle_kv_push(&msg, &mock).await.is_none());
+}
+
+/// A resent push whose content Origin refuses names a frame the stream
+/// consumed earlier. Its skip answers a duplicate, and the ack reports it.
+#[tokio::test]
+async fn a_refused_content_push_the_stream_consumed_earlier_reports_duplicate() {
+    let mut session = authenticated();
+    let mut mock = MockDispatcher::answering(applied_at);
+    mock.skip_answer = |provenance| {
+        Ok(
+            zerompk::to_msgpack_vec(&nodedb_types::sync::wire::SyncAckResult::acked(
+                AckStatus::Duplicate,
+                provenance.seq,
+            ))
+            .expect("encode skip ack"),
+        )
+    };
+    let msg = put_msg("k1", b"not a row".to_vec(), 5);
+
+    let ack = ack_of(session.handle_kv_push(&msg, &mock).await);
+
+    assert_eq!(ack.status, AckStatus::Duplicate);
+    assert!(ack.accepted);
+    assert!(ack.reject_reason.is_none());
+    assert_eq!(ack.applied_seq, 5);
+    assert_eq!(session.mutations_deduplicated, 1);
+    assert_eq!(session.mutations_rejected, 0);
+}
+
+/// A push refused for a missing grant consumes its sequence: the ack
+/// rejects it at that sequence, and the session answers the next push.
+#[tokio::test]
+async fn an_authorization_refusal_rejects_and_the_next_push_is_answered() {
+    let mut session = authenticated();
+    let mock = MockDispatcher::answering(|_| {
+        Err(crate::Error::RejectedAuthz {
+            tenant_id: TenantId::new(0),
+            resource: "collection 'cfg'".into(),
+        })
+    });
+    let msg = put_msg("k1", kv_row_msgpack("k1", b"v1").expect("row"), 5);
+
+    let ack = ack_of(session.handle_kv_push(&msg, &mock).await);
+
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+    assert!(!ack.accepted);
+    assert_eq!(ack.applied_seq, 5);
+    assert_eq!(
+        ack.reject_reason.as_deref(),
+        Some(ViolationType::PermissionDenied.to_string().as_str())
+    );
+    assert_eq!(*mock.refused.lock().expect("refused"), vec![5]);
+    assert!(mock.skipped.lock().expect("skipped").is_empty());
+
+    let next = put_msg("k2", kv_row_msgpack("k2", b"v2").expect("row"), 6);
+    let ack = ack_of(session.handle_kv_push(&next, &mock).await);
+    assert_eq!(ack.applied_seq, 6);
+    assert_eq!(*mock.refused.lock().expect("refused"), vec![5, 6]);
 }

@@ -56,9 +56,13 @@ pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
 ///
 /// The index files a field by the JSON text of the stored value. Bytes are
 /// the JSON text of the bytes value, its base64, so a probe on a bytea
-/// literal finds the row that stores those bytes. Every other value is
-/// [`sql_value_to_string`], which already matches the stored JSON text.
+/// literal finds the row that stores those bytes. A decimal is its
+/// normalized text, the key a stored decimal files under. Every other value
+/// is [`sql_value_to_string`], which already matches the stored JSON text.
 pub(crate) fn sql_value_to_index_text(v: &SqlValue) -> String {
+    if let SqlValue::Decimal(d) = v {
+        return d.normalize().to_string();
+    }
     if let SqlValue::Bytes(bytes) = v
         && let Ok(encoded) =
             nodedb_types::value_to_msgpack(&nodedb_types::Value::Bytes(bytes.clone()))

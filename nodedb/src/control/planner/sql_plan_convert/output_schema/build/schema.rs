@@ -25,10 +25,9 @@ use crate::control::server::response_shape::schema::{
 };
 use crate::control::server::response_shape::types::DdlColType;
 
-use super::super::columns::{
-    column_types_for, declared_key_for, ordered_columns_for, schema_from_projection,
-};
+use super::super::columns::schema_from_star_sides;
 use super::super::cte_types::{CatalogRef, CteTypesCatalog};
+use super::super::lateral_star::{LateralInner, lateral_star_sides};
 use super::super::returning::build_returning_schema;
 use super::aggregate::{AggregateShape, aggregate_schema, timeseries_group_schema};
 use super::constant::constant_schema;
@@ -131,28 +130,45 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             projection,
             ..
         }) => {
-            let types = column_types_for(catalog, database_id, collection)?;
-            let ordered_cols = ordered_columns_for(catalog, database_id, collection)?;
-            OutputSchema {
-                declared_key: declared_key_for(catalog, database_id, collection)?,
-                ..schema_from_projection(projection, &types, &ordered_cols)
-            }
+            // A star over a closed relation expands into its storage order.
+            super::whole_row::collection_star(collection, projection, catalog, database_id)?
         }
         SqlPlan::Join {
             left,
             right,
+            join_type,
             projection,
             ..
         } => {
             // Each projected column resolves against the catalog of the side
             // it came from, keyed on the qualified name the join executor
             // emits (`orders.ts`). A bare name two sides declare differently
-            // cannot be attributed and stays `Text`. A star here has no
-            // single catalog to expand against, so no ordered columns are
-            // supplied.
+            // cannot be attributed and stays `Text`. A star expands side by
+            // side, left first, when every side is closed. Otherwise its
+            // columns come from the rows, and a qualified star reads only the
+            // keys its qualifier prefixes.
             let types =
                 super::super::join_types::join_column_types(left, right, catalog, database_id)?;
-            schema_from_projection(projection, &types, &[])
+            // A semi or anti join's star lists its left side alone.
+            let sides = super::super::join_types::join_star_sides(
+                left,
+                right,
+                *join_type,
+                catalog,
+                database_id,
+            )?
+            .unwrap_or_default();
+            // A star read from a semi join's rows leads with the left
+            // relation's key, as a star over that relation alone does.
+            OutputSchema {
+                declared_key: super::super::join_types::join_identity(
+                    left,
+                    *join_type,
+                    catalog,
+                    database_id,
+                )?,
+                ..schema_from_star_sides(projection, &types, &sides)
+            }
         }
         SqlPlan::ConstantResult {
             columns,
@@ -179,19 +195,25 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             },
         )?,
         // Set operations take their column names/types from the first
-        // (left) branch, matching standard SQL set-op semantics.
+        // (left) branch, matching standard SQL set-op semantics. The
+        // set-operation resolver evaluates each branch's Control-Plane
+        // columns over that branch's rows, so the shaper evaluates none.
         SqlPlan::Union { inputs, .. } => match inputs.first() {
-            Some(first) => {
-                build_output_schema(std::slice::from_ref(first), catalog, database_id, returning)?
-            }
+            Some(first) => OutputSchema {
+                cp_computed: Vec::new(),
+                ..build_output_schema(std::slice::from_ref(first), catalog, database_id, returning)?
+            },
             None => OutputSchema::default(),
         },
-        SqlPlan::Intersect { left, .. } | SqlPlan::Except { left, .. } => build_output_schema(
-            std::slice::from_ref(left.as_ref()),
-            catalog,
-            database_id,
-            returning,
-        )?,
+        SqlPlan::Intersect { left, .. } | SqlPlan::Except { left, .. } => OutputSchema {
+            cp_computed: Vec::new(),
+            ..build_output_schema(
+                std::slice::from_ref(left.as_ref()),
+                catalog,
+                database_id,
+                returning,
+            )?
+        },
         SqlPlan::RecursiveValue(RecursiveValuePlan { columns, .. }) => OutputSchema {
             columns: columns
                 .iter()
@@ -202,6 +224,7 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
                 })
                 .collect(),
             is_star: false,
+            star: Default::default(),
             cp_computed: Vec::new(),
             declared_key: None,
         },
@@ -224,40 +247,71 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
         }
         // A post-processor's projected shape is its outer projection over the
         // body's announced columns. An empty projection (SELECT *) inherits
-        // the body's columns.
+        // the body's columns. A body that keeps every field under no SELECT
+        // list announces the columns a star over it announces.
         SqlPlan::Subquery {
             input, projection, ..
         } => {
-            let body = build_output_schema(
-                std::slice::from_ref(input.as_ref()),
-                catalog,
-                database_id,
-                returning,
-            )?;
+            let body = match super::whole_row::whole_row_schema(input, catalog, database_id)? {
+                Some(body) => body,
+                None => build_output_schema(
+                    std::slice::from_ref(input.as_ref()),
+                    catalog,
+                    database_id,
+                    returning,
+                )?,
+            };
             if projection.is_empty() {
                 body
             } else {
-                // The tail names a body column by its output name or by the
-                // key the body emits it under. A name announced twice keeps
-                // its first type.
-                let mut types = HashMap::new();
-                for column in &body.columns {
-                    types
-                        .entry(column.display_name.clone())
-                        .or_insert(column.ty);
-                    types.entry(column.lookup_key.clone()).or_insert(column.ty);
-                }
-                schema_from_projection(projection, &types, &body.columns)
+                super::tail_star::tail_schema(projection, body)
             }
         }
-        SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })
-        | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. }) => {
-            // No single source collection spans both outer and inner rows;
-            // default every projected field to `Text` rather than picking
-            // one side's catalog arbitrarily. A star has no single catalog to
-            // expand against, so no ordered columns are supplied.
-            let types = HashMap::new();
-            schema_from_projection(projection, &types, &[])
+        // No single source collection spans both outer and inner rows, so
+        // every named field stays `Text`. A star expands side by side, outer
+        // first, when both sides are closed. Otherwise its columns come from
+        // the rows, and a qualified star reads only its qualifier's keys.
+        SqlPlan::LateralTopK(LateralTopKPlan {
+            outer,
+            outer_alias,
+            inner_collection,
+            inner_projection,
+            lateral_alias,
+            projection,
+            ..
+        }) => {
+            let sides = lateral_star_sides(
+                outer,
+                outer_alias.as_deref(),
+                Some(LateralInner {
+                    collection: inner_collection,
+                    projection: inner_projection,
+                }),
+                lateral_alias,
+                catalog,
+                database_id,
+            )?
+            .unwrap_or_default();
+            schema_from_star_sides(projection, &HashMap::new(), &sides)
+        }
+        SqlPlan::LateralLoop(LateralLoopPlan {
+            outer,
+            outer_alias,
+            inner,
+            lateral_alias,
+            projection,
+            ..
+        }) => {
+            let sides = lateral_star_sides(
+                outer,
+                outer_alias.as_deref(),
+                LateralInner::of_loop(inner),
+                lateral_alias,
+                catalog,
+                database_id,
+            )?
+            .unwrap_or_default();
+            schema_from_star_sides(projection, &HashMap::new(), &sides)
         }
         // A cell read announces the columns its rows carry: every dim, then
         // the requested attrs, each typed from the array schema.
@@ -354,6 +408,7 @@ fn array_columns_schema(columns: &[nodedb_sql::types::ColumnInfo]) -> OutputSche
             })
             .collect(),
         is_star: false,
+        star: Default::default(),
         cp_computed: Vec::new(),
         declared_key: None,
     }
@@ -606,6 +661,37 @@ mod tests {
         .expect("schema derives");
         assert_eq!(types_of(&schema), [DdlColType::Int8, DdlColType::Float8]);
         assert_eq!(schema.declared_key, None);
+    }
+
+    /// A star over two tails over a read with no SELECT list, the shape of
+    /// `DISTINCT ON`, keeps the collection's declared column order.
+    #[test]
+    fn a_star_over_whole_row_tails_keeps_the_declared_order() {
+        let tail = |input: SqlPlan| SqlPlan::Subquery {
+            input: Box::new(input),
+            filters: Vec::new(),
+            projection: vec![Projection::Star],
+            window_functions: Vec::new(),
+            sort_keys: Vec::new(),
+            offset: 0,
+            distinct: false,
+            limit: None,
+        };
+        let plans = vec![tail(tail(scan_plan("metrics", Vec::new())))];
+        let schema = build_output_schema(
+            &plans,
+            &TypedCatalog,
+            nodedb_types::DatabaseId::DEFAULT,
+            None,
+        )
+        .expect("schema derives");
+        let names: Vec<&str> = schema
+            .columns
+            .iter()
+            .map(|c| c.display_name.as_str())
+            .collect();
+        assert_eq!(names, ["region", "n", "amount"]);
+        assert!(schema.is_star && schema.star.expanded, "{schema:?}");
     }
 
     /// A post-processor tail types its projection from the body it reads.

@@ -6,6 +6,7 @@
 //! Anything reasoning about the persisted row (RLS gate, resolve pass) must
 //! go through here, not the submitted values.
 
+use nodedb_types::columnar::schema::{TS_SYSTEM, TS_VALID_FROM, TS_VALID_UNTIL};
 use nodedb_types::datetime::NdbDateTime;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
@@ -35,10 +36,13 @@ fn ilp_string(text: &str) -> String {
 
 /// Nanoseconds per millisecond — line protocol timestamps are nanoseconds, the
 /// stored time column is milliseconds.
-const NANOS_PER_MILLI: i64 = 1_000_000;
+pub(super) const NANOS_PER_MILLI: i64 = 1_000_000;
 
 /// Nanoseconds per microsecond — a typed instant carries epoch microseconds.
 const NANOS_PER_MICRO: i64 = 1_000;
+
+/// Microseconds per millisecond. A temporal column stores milliseconds.
+const MICROS_PER_MILLI: i64 = 1_000;
 
 /// The ISO 8601 text of a typed instant, for a non-time column that stores
 /// it: the ILP line carries it as a string field, the same way a client
@@ -84,6 +88,50 @@ pub(super) fn parse_ts_string_to_nanos(s: &str) -> Option<i64> {
     None
 }
 
+/// Whether `column` is `_ts_system`, `_ts_valid_from` or `_ts_valid_until`.
+fn is_temporal_column(column: &str) -> bool {
+    [TS_SYSTEM, TS_VALID_FROM, TS_VALID_UNTIL].contains(&column)
+}
+
+/// The ILP field a temporal cell travels as. Each value keeps its own kind,
+/// so the temporal gate judges the value the client sent. An integer is
+/// milliseconds, and a typed instant converts to its millisecond. A NULL
+/// cell names no value, as in every other column.
+fn msgpack_temporal_field(key: &str, val: &MsgpackValue) -> Option<String> {
+    match val {
+        MsgpackValue::Int(ms) => Some(format!("{key}={ms}i")),
+        MsgpackValue::UInt(ms) => Some(format!("{key}={ms}u")),
+        MsgpackValue::Instant(micros) => {
+            Some(format!("{key}={}i", micros.div_euclid(MICROS_PER_MILLI)))
+        }
+        MsgpackValue::Float(f) => Some(format!("{key}={f}")),
+        MsgpackValue::Str(s) => Some(format!("{key}={}", ilp_string(s))),
+        MsgpackValue::Bool(b) => Some(format!("{key}={b}")),
+        MsgpackValue::Null => None,
+    }
+}
+
+/// [`msgpack_temporal_field`] for a JSON cell. A JSON integer stays an
+/// integer field, never a float. An array or an object travels as its JSON
+/// text, so the gate refuses it.
+fn json_temporal_field(key: &str, val: &sonic_rs::Value) -> Option<String> {
+    if val.is_null() {
+        None
+    } else if let Some(ms) = val.as_i64() {
+        Some(format!("{key}={ms}i"))
+    } else if let Some(ms) = val.as_u64() {
+        Some(format!("{key}={ms}u"))
+    } else if let Some(f) = val.as_f64() {
+        Some(format!("{key}={f}"))
+    } else if let Some(b) = val.as_bool() {
+        Some(format!("{key}={b}"))
+    } else if let Some(s) = val.as_str() {
+        Some(format!("{key}={}", ilp_string(s)))
+    } else {
+        Some(format!("{key}={}", ilp_string(&val.to_string())))
+    }
+}
+
 /// One line's accumulated fields and timestamp, rendered into `buf`.
 fn push_line(buf: &mut String, measurement: &str, fields: &[String], timestamp_ns: Option<i64>) {
     if fields.is_empty() {
@@ -123,6 +171,10 @@ pub(in crate::data::executor) fn msgpack_rows_to_ilp(
                 continue;
             }
 
+            if is_temporal_column(key) {
+                fields.extend(msgpack_temporal_field(key, val));
+                continue;
+            }
             let declared = exact_type(exact, key);
             match val {
                 // A DECIMAL float travels as its shortest decimal text, so
@@ -284,6 +336,10 @@ pub(in crate::data::executor) fn json_rows_to_ilp(
                 continue;
             }
 
+            if is_temporal_column(key) {
+                fields.extend(json_temporal_field(key, val));
+                continue;
+            }
             // A DECIMAL number travels as text: an integer exactly, a float
             // as its shortest decimal text.
             let decimal_text = if matches!(exact_type(exact, key), Some(ColumnType::Decimal(_))) {
@@ -312,32 +368,6 @@ pub(in crate::data::executor) fn json_rows_to_ilp(
     Ok(ilp_buf)
 }
 
-/// Split `batch` into lines, giving every timestamp-less line the batch's
-/// `default_timestamp_ms` — otherwise each replica would stamp its own clock.
-pub(in crate::data::executor) fn stamp_timestamps(
-    batch: &str,
-    default_timestamp_ms: i64,
-) -> Result<Vec<String>, IlpError> {
-    let mut stamped = Vec::new();
-    for raw in batch.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let parsed = ilp::parse_batch(line)?;
-        let has_timestamp = parsed
-            .lines()
-            .first()
-            .is_some_and(|l| l.timestamp_ns.is_some());
-        if has_timestamp {
-            stamped.push(line.to_string());
-        } else {
-            stamped.push(format!("{line} {}", default_timestamp_ms * NANOS_PER_MILLI));
-        }
-    }
-    Ok(stamped)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +377,29 @@ mod tests {
 
     fn instant() -> MsgpackValue {
         MsgpackValue::Instant(EARLY_MICROS)
+    }
+
+    /// A temporal cell keeps its own kind on the line: an integer stays an
+    /// integer field, a typed instant becomes its millisecond, and text is
+    /// never read as a number.
+    #[test]
+    fn a_temporal_cell_keeps_its_kind() {
+        let rows = vec![vec![
+            ("_ts_valid_from".to_string(), instant()),
+            ("_ts_valid_until".to_string(), MsgpackValue::Str("5".into())),
+            ("_ts_system".to_string(), MsgpackValue::Int(7)),
+        ]];
+        let ilp = msgpack_rows_to_ilp(&rows, "m", None, &[]).expect("ilp");
+        assert_eq!(
+            ilp,
+            "m _ts_valid_from=1583402400000i,_ts_valid_until=\"5\",_ts_system=7i\n"
+        );
+        let rows: sonic_rs::Array =
+            sonic_rs::from_str(r#"[{"_ts_valid_from":1000,"_ts_valid_until":2.5}]"#).expect("json");
+        assert_eq!(
+            json_rows_to_ilp(&rows, "m", None, &[]).expect("ilp"),
+            "m _ts_valid_from=1000i,_ts_valid_until=2.5\n"
+        );
     }
 
     /// A typed instant under the declared time key is the line's timestamp —
@@ -526,26 +579,5 @@ mod tests {
             msgpack_rows_to_ilp(&rows, "m", Some("ts"), &[]).expect("ilp"),
             "m v=1i\n"
         );
-    }
-
-    /// A line without a timestamp takes the batch default; one that carries its
-    /// own keeps it byte for byte.
-    #[test]
-    fn stamping_fills_only_the_lines_that_carry_no_timestamp() {
-        let batch = "cpu,owner=alice value=1i\ncpu,owner=alice value=2i 1700000000000000000\n";
-        let stamped = stamp_timestamps(batch, 7).expect("stamp");
-        assert_eq!(
-            stamped,
-            vec![
-                "cpu,owner=alice value=1i 7000000".to_string(),
-                "cpu,owner=alice value=2i 1700000000000000000".to_string(),
-            ]
-        );
-    }
-
-    /// A malformed line is reported rather than passed through unstamped.
-    #[test]
-    fn a_malformed_line_is_reported() {
-        assert!(stamp_timestamps("cpu\n", 0).is_err());
     }
 }

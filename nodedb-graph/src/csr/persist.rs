@@ -221,7 +221,9 @@ impl CsrIndex {
             .map(|(i, l)| (l.clone(), i as u32))
             .collect();
         let node_count = snap.nodes.len();
-        let access_counts = (0..node_count).map(|_| std::cell::Cell::new(0)).collect();
+        let access_counts = (0..node_count)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect();
         let buffer_out_weights = if snap.buffer_out_weights.len() == node_count {
             snap.buffer_out_weights
         } else {
@@ -324,7 +326,9 @@ impl CsrIndex {
             .collect();
 
         let node_count = snap.nodes.len();
-        let access_counts = (0..node_count).map(|_| std::cell::Cell::new(0)).collect();
+        let access_counts = (0..node_count)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect();
 
         let buffer_out_weights = if snap.buffer_out_weights.len() == node_count {
             snap.buffer_out_weights

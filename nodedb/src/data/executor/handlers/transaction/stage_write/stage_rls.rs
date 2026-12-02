@@ -107,11 +107,7 @@ impl CoreLoop {
                     return Ok(values);
                 };
                 let pk_bytes =
-                    engine
-                        .encode_pk_from_row(&values)
-                        .map_err(|e| ErrorCode::Internal {
-                            detail: format!("columnar insert: pk encode failed: {e}"),
-                        })?;
+                    super::stage_columnar_schema::staged_row_pk(engine, schema, &values)?;
                 // A prior row that does not read refuses the statement: the
                 // policy would otherwise decide against no prior row.
                 self.read_columnar_row_by_pk(engine_key, &pk_bytes)
@@ -149,6 +145,12 @@ impl CoreLoop {
             &values,
             &mut merged,
         );
+        crate::data::executor::ingest_valid_time::check_merged_interval(
+            &engine_key.2,
+            schema,
+            &merged,
+        )
+        .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
         Ok(merged)
     }
 }

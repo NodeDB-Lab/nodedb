@@ -7,4 +7,10 @@ pub mod entry;
 pub mod grouped;
 pub mod keyed;
 
-pub(in crate::data::executor::handlers::transaction::resolve) use entry::StagedRowCollections;
+pub(in crate::data::executor::handlers::transaction::resolve) use entry::{
+    StagedRowCollections, StreamedRowCollections,
+};
+pub(in crate::data::executor::handlers::transaction::resolve) use grouped::{
+    ArrayChangeTargets, TimeseriesChangeTargets,
+};
+pub(in crate::data::executor::handlers::transaction::resolve) use keyed::CrdtChangeTargets;

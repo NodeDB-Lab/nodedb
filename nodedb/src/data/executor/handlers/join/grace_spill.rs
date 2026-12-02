@@ -29,8 +29,8 @@
 //! ## Why partitioning is correct
 //!
 //! Identical reasoning to `grace_partitioner`: [`partition_hash`] hashes the
-//! SAME canonical key identity that [`HashIndex`] matches on, with a fixed
-//! seed, so any pair that *could* match co-locates in one partition.
+//! route key of the values [`HashIndex`] matches on, with a fixed seed, so
+//! any pair that *could* match co-locates in one partition.
 //! Cross / keyless joins are cartesian products and run as a single partition.
 //!
 //! ## Why the doc id is dropped
@@ -45,15 +45,22 @@
 //! [`SpillPartitionWriter`] writes through io_uring when a ring opens, else
 //! through a buffered file. A partition past its budget always spills, so
 //! the join keeps its memory bound on every platform and under ring limits.
+//!
+//! [`SpillPartitionWriter`]: super::spill::SpillPartitionWriter
 
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use super::grace_null_aware::NullAwareFacts;
 use super::grace_partitioner::{GraceSpec, partition_hash};
-use super::grace_repartition::{FrameStreamReader, PartitionSource, repartition_side};
+use super::grace_repartition::{PartitionSource, repartition_side};
+use super::grace_side::{SideState, for_each_source_row, push_row, side_source};
 use super::hash::{HashIndex, NULL_AWARE_ANTI, ProbeParams, probe_hash_index};
 use super::merge_join_docs_binary;
-use super::spill::SpillPartitionWriter;
+use crate::bridge::envelope::ErrorCode;
+use crate::data::executor::deadline::DeadlineCheck;
+use crate::data::executor::handlers::scan_budget::RowBudget;
+use crate::data::executor::handlers::spill::SpillLease;
 
 /// Maximum recursive re-partition depth before a skewed partition is declared
 /// unsplittable.
@@ -74,37 +81,12 @@ const MAX_DEPTH: u32 = 4;
 /// spill writers).
 const SUB_P: usize = 16;
 
-/// One join side's streaming partition state: P in-memory buffers, their running
-/// byte totals, and a lazily-created spill writer per partition.
-///
-/// A partition is "in-memory" while its `spiller` is `None` and "spilled" once
-/// the writer is `Some` — after which `buffers[p]` is empty and all further rows
-/// for that partition append straight to disk.
-struct SideState {
-    /// Per-partition in-memory rows: `(empty id, value bytes)`.
-    buffers: Vec<Vec<(String, Vec<u8>)>>,
-    /// Per-partition running in-memory byte total (value bytes only).
-    bytes: Vec<usize>,
-    /// Per-partition spill writer — `None` until the partition starts spilling.
-    spillers: Vec<Option<SpillPartitionWriter>>,
-}
-
-impl SideState {
-    fn new(partitions: usize) -> Self {
-        Self {
-            buffers: vec![vec![]; partitions],
-            bytes: vec![0; partitions],
-            // `SpillPartitionWriter` is not `Clone`, so `vec![None; n]` won't
-            // compile here — build the Vec with an iterator instead.
-            spillers: (0..partitions).map(|_| None).collect(),
-        }
-    }
-}
-
 /// Streaming grace-hash partition spiller.
 ///
 /// `!Send` — holds [`SpillPartitionWriter`]s, which wrap `!Send` / TPC-owned
 /// io_uring writers. Lives entirely inside one Data-Plane core.
+///
+/// [`SpillPartitionWriter`]: super::spill::SpillPartitionWriter
 // Consumed by `drive_grace_build` (build-side stream + over-budget spill).
 pub(super) struct PartitionedSpiller {
     /// Number of partitions (P ≥ 1; forced to 1 for cross / keyless joins).
@@ -148,13 +130,14 @@ pub(super) struct PartitionedSpiller {
     null_aware: Option<NullAwareFacts>,
     build: SideState,
     probe: SideState,
+    lease: SpillLease,
 }
 
 impl PartitionedSpiller {
     /// Create a spiller for one join.
     ///
     /// `partitions` is clamped to 1 when the join is a cartesian product
-    /// (`spec.join_type == "cross"`) or keyless (either key list empty): hash-
+    /// (`is_cross_product(spec.join_type)`) or keyless (either key list empty): hash-
     /// partitioning by key would break the cross product, so everything must
     /// share one partition.
     pub(super) fn new(
@@ -163,11 +146,12 @@ impl PartitionedSpiller {
         per_partition_budget: usize,
         materialize_cap: usize,
         spill_dir: PathBuf,
+        lease: SpillLease,
     ) -> Self {
         let build_keys: Vec<String> = spec.build_keys.iter().map(|s| s.to_string()).collect();
         let probe_keys: Vec<String> = spec.probe_keys.iter().map(|s| s.to_string()).collect();
 
-        let partitions = if spec.join_type == "cross"
+        let partitions = if super::hash::is_cross_product(spec.join_type)
             || build_keys.is_empty()
             || probe_keys.is_empty()
             || partitions == 0
@@ -192,6 +176,7 @@ impl PartitionedSpiller {
             null_aware: (spec.join_type == NULL_AWARE_ANTI).then(NullAwareFacts::default),
             build: SideState::new(partitions),
             probe: SideState::new(partitions),
+            lease,
         }
     }
 
@@ -210,6 +195,7 @@ impl PartitionedSpiller {
             self.per_partition_budget,
             &self.spill_dir,
             "build",
+            &mut self.lease,
         )
     }
 
@@ -230,6 +216,7 @@ impl PartitionedSpiller {
             self.per_partition_budget,
             &self.spill_dir,
             "probe",
+            &mut self.lease,
         )
     }
 
@@ -259,7 +246,16 @@ impl PartitionedSpiller {
     /// if a build row is unmatched within its terminal sub-partition it is
     /// globally unmatched, and the existing per-partition
     /// `probe_hash_index(emit_unmatched_right=..)` emits exactly the right set.
-    pub(super) fn finish_and_probe(self) -> crate::Result<Vec<Vec<u8>>> {
+    ///
+    /// Each emitted row is charged to `output_budget` when one is given. Once
+    /// it is past its limit no partition is probed further, and the caller
+    /// fails the join.
+    pub(super) fn finish_and_probe(
+        self,
+        output_budget: Option<&Cell<RowBudget>>,
+        deadline: &DeadlineCheck,
+    ) -> crate::Result<Vec<Vec<u8>>> {
+        let budget_passed = || output_budget.is_some_and(|b| b.get().exceeded());
         // `x NOT IN (s)` with a NULL in a non-empty `s` is never true.
         if self
             .null_aware
@@ -287,6 +283,7 @@ impl PartitionedSpiller {
             probe_keys,
             build,
             probe,
+            mut lease,
         } = self;
 
         // Build &str views once (per call, not per-row).
@@ -319,9 +316,9 @@ impl PartitionedSpiller {
             });
         }
 
-        // A composite `NOT IN` holds its NULL-bearing probe rows: one pass over
-        // every partition's build rows decides each before the partitions are
-        // probed and consumed.
+        // `NOT IN` holds the probe rows a build row outside their partition
+        // can reject: one pass over every partition's build rows decides each
+        // before the partitions are probed and consumed.
         if let Some(facts) = null_aware.as_mut()
             && facts.holds_probes()
         {
@@ -333,7 +330,16 @@ impl PartitionedSpiller {
         let mut results: Vec<Vec<u8>> = Vec::new();
         if let Some(facts) = null_aware {
             for row in facts.surviving_probes() {
-                results.push(merge_join_docs_binary(&row, None, &probe_collection, "")?);
+                let merged = merge_join_docs_binary(&row, None, &probe_collection, "")?;
+                if let Some(cell) = output_budget {
+                    let mut budget = cell.get();
+                    let fits = budget.charge(merged.len()).is_ok();
+                    cell.set(budget);
+                    if !fits {
+                        return Ok(results);
+                    }
+                }
+                results.push(merged);
             }
         }
         // `next_repartition_id` names the per-level sub-directory so re-partition
@@ -343,6 +349,12 @@ impl PartitionedSpiller {
         let mut next_repartition_id: u64 = 0;
 
         while let Some(item) = queue.pop() {
+            if deadline.expired_now() {
+                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            }
+            if budget_passed() {
+                break;
+            }
             // Only a SPILLED build side is a re-partition candidate: its rows
             // stream back frame by frame rather than held whole. An IN-MEMORY
             // source is at or below its budget by construction, since a
@@ -375,6 +387,8 @@ impl PartitionedSpiller {
                     index_collection: &index_collection,
                     join_filters: None,
                     emit_unmatched_right,
+                    output_budget,
+                    deadline,
                 })?;
                 results.append(&mut part);
                 continue;
@@ -405,6 +419,7 @@ impl PartitionedSpiller {
                 SUB_P,
                 &sub_dir,
                 "build",
+                &mut lease,
             )?;
             let probe_subs = repartition_side(
                 item.probe,
@@ -413,6 +428,7 @@ impl PartitionedSpiller {
                 SUB_P,
                 &sub_dir,
                 "probe",
+                &mut lease,
             )?;
 
             // Enqueue SUB_P new items at depth+1. `repartition_side` always
@@ -433,28 +449,6 @@ impl PartitionedSpiller {
     }
 }
 
-/// Call `f` on every row of `source` without consuming it: an in-memory
-/// source by reference, a spilled one streamed frame by frame.
-fn for_each_source_row(
-    source: &PartitionSource,
-    mut f: impl FnMut(&[u8]) -> crate::Result<()>,
-) -> crate::Result<()> {
-    match source {
-        PartitionSource::InMemory(rows) => {
-            for (_, row) in rows {
-                f(row)?;
-            }
-        }
-        PartitionSource::Spilled(path) => {
-            let mut reader = FrameStreamReader::open(path)?;
-            while let Some(row) = reader.next_row()? {
-                f(&row)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// One unit of join work: a build + probe (sub-)partition pair sharing a hash
 /// seed, plus the recursion depth that produced it.
 struct WorkItem {
@@ -473,651 +467,6 @@ fn new_seed_for(depth: u32) -> u64 {
     (depth as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// Convert a top-level partition's `(spiller, in_mem)` pair into a
-/// [`PartitionSource`].
-///
-/// A spilled partition is `finish()`ed to its on-disk path (a spilled source);
-/// a non-spilled partition's already-resident rows become an in-memory source
-/// (≤budget by construction, since it never crossed the spill threshold).
-fn side_source(
-    spiller: Option<SpillPartitionWriter>,
-    in_mem: Vec<(String, Vec<u8>)>,
-) -> crate::Result<PartitionSource> {
-    match spiller {
-        Some(writer) => Ok(PartitionSource::Spilled(writer.finish()?)),
-        None => Ok(PartitionSource::InMemory(in_mem)),
-    }
-}
-
-/// Push one row into `side` partition `p`, spilling the partition if it grows
-/// past `budget` (and a writer can be created).
-fn push_row(
-    side: &mut SideState,
-    p: usize,
-    value: &[u8],
-    budget: usize,
-    spill_dir: &std::path::Path,
-    side_tag: &str,
-) -> crate::Result<()> {
-    // Already spilling → append straight to disk, no RAM growth.
-    if let Some(w) = side.spillers[p].as_mut() {
-        w.append_row(value)?;
-        return Ok(());
-    }
-
-    // In-memory path.
-    side.buffers[p].push((String::new(), value.to_vec()));
-    side.bytes[p] += value.len();
-
-    // Budget == 0 means "never spill" (pure in-memory).
-    if budget == 0 || side.bytes[p] <= budget {
-        return Ok(());
-    }
-
-    // Over budget: spill this partition. Drain everything buffered into the
-    // writer, then free the RAM.
-    let path = spill_dir.join(format!("p{p}.{side_tag}.spill"));
-    let mut w = SpillPartitionWriter::create(&path)?;
-    for (_, row) in side.buffers[p].drain(..) {
-        w.append_row(&row)?;
-    }
-    side.bytes[p] = 0;
-    side.spillers[p] = Some(w);
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A side of a join: `(doc_id, raw msgpack bytes)` pairs.
-    type DocSet = Vec<(String, Vec<u8>)>;
-
-    /// Build a msgpack map fixture via the same helper the other join tests use
-    /// (`nodedb_types::json_to_msgpack`), NOT serde_json directly.
-    fn msgpack_row(fields: &[(&str, serde_json::Value)]) -> Vec<u8> {
-        let mut map = serde_json::Map::new();
-        for (k, v) in fields {
-            map.insert((*k).to_string(), v.clone());
-        }
-        nodedb_types::json_to_msgpack(&serde_json::Value::Object(map)).unwrap()
-    }
-
-    /// Sort a result set so it can be compared as a MULTISET (duplicates
-    /// preserved, order irrelevant).
-    fn as_multiset(mut rows: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-        rows.sort();
-        rows
-    }
-
-    /// Single-key fixtures: matches, non-matches, DUPLICATE keys (count must be
-    /// preserved), and a row MISSING the key field on each side.
-    fn single_key_fixtures() -> (DocSet, DocSet) {
-        let build = vec![
-            (
-                "b1".into(),
-                msgpack_row(&[("k", serde_json::json!(1)), ("rv", serde_json::json!("r1"))]),
-            ),
-            (
-                "b2".into(),
-                msgpack_row(&[
-                    ("k", serde_json::json!(1)),
-                    ("rv", serde_json::json!("r1dup")),
-                ]),
-            ), // dup key 1
-            (
-                "b3".into(),
-                msgpack_row(&[("k", serde_json::json!(2)), ("rv", serde_json::json!("r2"))]),
-            ),
-            (
-                "b4".into(),
-                msgpack_row(&[("k", serde_json::json!(9)), ("rv", serde_json::json!("r9"))]),
-            ), // no match
-            (
-                "b5".into(),
-                msgpack_row(&[("rv", serde_json::json!("r-nokey"))]),
-            ), // missing key
-        ];
-        let probe = vec![
-            (
-                "p1".into(),
-                msgpack_row(&[("k", serde_json::json!(1)), ("lv", serde_json::json!("l1"))]),
-            ),
-            (
-                "p2".into(),
-                msgpack_row(&[
-                    ("k", serde_json::json!(1)),
-                    ("lv", serde_json::json!("l1dup")),
-                ]),
-            ), // dup key 1
-            (
-                "p3".into(),
-                msgpack_row(&[("k", serde_json::json!(2)), ("lv", serde_json::json!("l2"))]),
-            ),
-            (
-                "p4".into(),
-                msgpack_row(&[("k", serde_json::json!(7)), ("lv", serde_json::json!("l7"))]),
-            ), // no match
-            (
-                "p5".into(),
-                msgpack_row(&[("lv", serde_json::json!("l-nokey"))]),
-            ), // missing key
-        ];
-        (build, probe)
-    }
-
-    const ALL_JOIN_TYPES: [&str; 7] = ["inner", "left", "right", "full", "semi", "anti", "cross"];
-
-    /// Drive a `PartitionedSpiller` end to end for one join, returning its
-    /// output. Each side's rows are fed one at a time via push_*.
-    fn run_spiller(
-        build: &[(String, Vec<u8>)],
-        probe: &[(String, Vec<u8>)],
-        partitions: usize,
-        per_partition_budget: usize,
-        materialize_cap: usize,
-        spill_dir: PathBuf,
-        spec: &GraceSpec,
-    ) -> Vec<Vec<u8>> {
-        let mut spiller = PartitionedSpiller::new(
-            spec,
-            partitions,
-            per_partition_budget,
-            materialize_cap,
-            spill_dir,
-        );
-        for (_, v) in build {
-            spiller.push_build(v).unwrap();
-        }
-        for (_, v) in probe {
-            spiller.push_probe(v).unwrap();
-        }
-        spiller.finish_and_probe().unwrap()
-    }
-
-    /// Like [`run_spiller`] but returns the raw `Result` so tests can assert the
-    /// depth-cap error path without unwrapping.
-    fn run_spiller_result(
-        build: &[(String, Vec<u8>)],
-        probe: &[(String, Vec<u8>)],
-        partitions: usize,
-        per_partition_budget: usize,
-        materialize_cap: usize,
-        spill_dir: PathBuf,
-        spec: &GraceSpec,
-    ) -> crate::Result<Vec<Vec<u8>>> {
-        let mut spiller = PartitionedSpiller::new(
-            spec,
-            partitions,
-            per_partition_budget,
-            materialize_cap,
-            spill_dir,
-        );
-        for (_, v) in build {
-            spiller.push_build(v)?;
-        }
-        for (_, v) in probe {
-            spiller.push_probe(v)?;
-        }
-        spiller.finish_and_probe()
-    }
-
-    // Round-trip and spill tests, run on Linux where the io_uring backend
-    // is the one under test.
-    #[cfg(target_os = "linux")]
-    mod io_tests {
-        use super::super::super::grace_partitioner::grace_join_in_memory;
-        use super::*;
-
-        /// budget = 1 forces EVERY partition to spill; assert the spilling path
-        /// is multiset-equivalent to the in-memory reference for every join
-        /// type and a couple of partition counts.
-        #[test]
-        fn spilling_matches_in_memory_reference_all_join_types() {
-            let (build, probe) = single_key_fixtures();
-            let build_keys = ["k"];
-            let probe_keys = ["k"];
-
-            for jt in ALL_JOIN_TYPES {
-                let spec = GraceSpec {
-                    build_keys: &build_keys,
-                    probe_keys: &probe_keys,
-                    join_type: jt,
-                    limit: usize::MAX,
-                    probe_collection: "l",
-                    index_collection: "r",
-                    emit_unmatched_right: true,
-                };
-                // partitions=4 matches the reference's own clamp rules
-                let want = as_multiset(
-                    grace_join_in_memory(build.clone(), probe.clone(), 4, &spec).unwrap(),
-                );
-
-                for p in [1usize, 4] {
-                    let dir = tempfile::tempdir().unwrap();
-                    let got = run_spiller(
-                        &build,
-                        &probe,
-                        p,
-                        /* per_partition_budget */ 1, // force spill to disk
-                        // materialize_cap large → NO re-partition. This test is a
-                        // spill→materialize→probe correctness oracle (== in-memory
-                        // reference), not a re-partition test.
-                        /* materialize_cap */
-                        64 * 1024 * 1024,
-                        dir.path().to_path_buf(),
-                        &spec,
-                    );
-                    assert_eq!(
-                        want,
-                        as_multiset(got),
-                        "SPILLING join_type={jt} partitions={p} multiset mismatch"
-                    );
-                }
-            }
-        }
-
-        /// Composite-key spilling equivalence for inner + left.
-        #[test]
-        fn spilling_matches_reference_composite_key() {
-            let build = vec![
-                (
-                    "b1".into(),
-                    msgpack_row(&[
-                        ("a", serde_json::json!(1)),
-                        ("b", serde_json::json!("x")),
-                        ("rv", serde_json::json!("r1")),
-                    ]),
-                ),
-                (
-                    "b2".into(),
-                    msgpack_row(&[
-                        ("a", serde_json::json!(1)),
-                        ("b", serde_json::json!("y")),
-                        ("rv", serde_json::json!("r2")),
-                    ]),
-                ),
-                (
-                    "b3".into(),
-                    msgpack_row(&[
-                        ("a", serde_json::json!(1)),
-                        ("b", serde_json::json!("x")),
-                        ("rv", serde_json::json!("r1dup")),
-                    ]),
-                ), // dup composite
-            ];
-            let probe = vec![
-                (
-                    "p1".into(),
-                    msgpack_row(&[
-                        ("a", serde_json::json!(1)),
-                        ("b", serde_json::json!("x")),
-                        ("lv", serde_json::json!("l1")),
-                    ]),
-                ),
-                (
-                    "p2".into(),
-                    msgpack_row(&[
-                        ("a", serde_json::json!(5)),
-                        ("b", serde_json::json!("z")),
-                        ("lv", serde_json::json!("nomatch")),
-                    ]),
-                ),
-            ];
-            let build_keys = ["a", "b"];
-            let probe_keys = ["a", "b"];
-
-            for jt in ["inner", "left"] {
-                let spec = GraceSpec {
-                    build_keys: &build_keys,
-                    probe_keys: &probe_keys,
-                    join_type: jt,
-                    limit: usize::MAX,
-                    probe_collection: "l",
-                    index_collection: "r",
-                    emit_unmatched_right: true,
-                };
-                let want = as_multiset(
-                    grace_join_in_memory(build.clone(), probe.clone(), 4, &spec).unwrap(),
-                );
-                for p in [1usize, 4] {
-                    let dir = tempfile::tempdir().unwrap();
-                    // budget=1 forces spill; materialize_cap large → no re-partition.
-                    // Spill→materialize→probe correctness oracle for composite keys.
-                    let got = run_spiller(
-                        &build,
-                        &probe,
-                        p,
-                        1,
-                        64 * 1024 * 1024,
-                        dir.path().to_path_buf(),
-                        &spec,
-                    );
-                    assert_eq!(
-                        want,
-                        as_multiset(got),
-                        "SPILLING composite join_type={jt} partitions={p}"
-                    );
-                }
-            }
-        }
-
-        /// Non-spilling path (huge budget) must also match the reference — this
-        /// confirms the pure in-memory branch of the spiller is equivalent.
-        #[test]
-        fn non_spilling_matches_in_memory_reference() {
-            let (build, probe) = single_key_fixtures();
-            let build_keys = ["k"];
-            let probe_keys = ["k"];
-
-            for jt in ALL_JOIN_TYPES {
-                let spec = GraceSpec {
-                    build_keys: &build_keys,
-                    probe_keys: &probe_keys,
-                    join_type: jt,
-                    limit: usize::MAX,
-                    probe_collection: "l",
-                    index_collection: "r",
-                    emit_unmatched_right: true,
-                };
-                let want = as_multiset(
-                    grace_join_in_memory(build.clone(), probe.clone(), 4, &spec).unwrap(),
-                );
-                for p in [1usize, 4] {
-                    let dir = tempfile::tempdir().unwrap();
-                    let got = run_spiller(
-                        &build,
-                        &probe,
-                        p,
-                        /* per_partition_budget */ 64 * 1024 * 1024, // never spill
-                        /* materialize_cap */ 64 * 1024 * 1024, // never re-partition
-                        dir.path().to_path_buf(),
-                        &spec,
-                    );
-                    assert_eq!(
-                        want,
-                        as_multiset(got),
-                        "NON-SPILLING join_type={jt} partitions={p} multiset mismatch"
-                    );
-                }
-            }
-        }
-
-        /// SKEWED build with DISTINCT keys forced into ONE top-level partition
-        /// (partitions=1) under a tiny per-partition budget so the partition
-        /// spills and is oversized → the work queue RE-PARTITIONS it. With
-        /// distinct keys the re-partition genuinely splits the data, so the join
-        /// must COMPLETE with the full, correct result (multiset-equal to the
-        /// in-memory reference). This is the regression guard against the old
-        /// whole-partition materialization OOM.
-        #[test]
-        fn skewed_distinct_keys_completes_via_repartition() {
-            // 200 distinct build keys, each matching one probe key → 200 inner
-            // matches. partitions=1 funnels them all into one partition; a 1-byte
-            // budget forces that partition to spill and be oversized, triggering
-            // recursive re-partition.
-            const N: i64 = 200;
-            let build: Vec<(String, Vec<u8>)> = (0..N)
-                .map(|k| {
-                    (
-                        format!("b{k}"),
-                        msgpack_row(&[
-                            ("k", serde_json::json!(k)),
-                            ("rv", serde_json::json!(format!("r{k}"))),
-                        ]),
-                    )
-                })
-                .collect();
-            let probe: Vec<(String, Vec<u8>)> = (0..N)
-                .map(|k| {
-                    (
-                        format!("p{k}"),
-                        msgpack_row(&[
-                            ("k", serde_json::json!(k)),
-                            ("lv", serde_json::json!(format!("l{k}"))),
-                        ]),
-                    )
-                })
-                .collect();
-
-            let build_keys = ["k"];
-            let probe_keys = ["k"];
-
-            for jt in ["inner", "left", "right", "full"] {
-                let spec = GraceSpec {
-                    build_keys: &build_keys,
-                    probe_keys: &probe_keys,
-                    join_type: jt,
-                    limit: usize::MAX,
-                    probe_collection: "l",
-                    index_collection: "r",
-                    emit_unmatched_right: true,
-                };
-                let want = as_multiset(
-                    grace_join_in_memory(build.clone(), probe.clone(), 1, &spec).unwrap(),
-                );
-                let dir = tempfile::tempdir().unwrap();
-                // materialize_cap sizing (the property under test is RE-PARTITION
-                // that COMPLETES). Each build row is a small msgpack map
-                // (`{k: int, rv: "rN"}`, ~15-20 bytes); on disk a Spilled source's
-                // `size_bytes` is the file length = Σ (4-byte frame header + row
-                // bytes). For N=200 that whole single partition is ≈ 200 × ~22 ≈
-                // ~4.4 KiB. We pick 1024:
-                //   (a) < ~4.4 KiB whole-partition bytes  → top-level partition is
-                //       oversized → it RE-PARTITIONS its 200 DISTINCT keys; and
-                //   (b) ≫ one sub-partition's bytes: SUB_P=16 spreads ~200 distinct
-                //       keys to ~12-13 rows (~290 bytes) per sub-partition, well
-                //       under 1024 → every sub-partition fits at depth 1, far below
-                //       MAX_DEPTH → the join COMPLETES with the full correct result.
-                let got = run_spiller(
-                    &build,
-                    &probe,
-                    /* partitions */ 1,
-                    /* per_partition_budget */ 1, // force spill + oversize
-                    /* materialize_cap */ 1024,
-                    dir.path().to_path_buf(),
-                    &spec,
-                );
-                assert_eq!(
-                    want.len(),
-                    N as usize,
-                    "fixture sanity: expected {N} matches for inner-style join_type={jt}"
-                );
-                assert_eq!(
-                    want,
-                    as_multiset(got),
-                    "SKEWED-DISTINCT join_type={jt}: re-partition must produce the full result"
-                );
-            }
-        }
-
-        /// IDENTICAL-key skew: every build (and probe) row carries the SAME join
-        /// key, so it is unsplittable at every seed/depth. Under a tiny budget the
-        /// single partition spills, is oversized, and re-partition keeps routing
-        /// every row into one sub-partition forever → the depth cap MUST surface
-        /// `MemoryExhausted` rather than OOM or panic.
-        #[test]
-        fn identical_key_skew_hits_depth_cap_error() {
-            // Many rows, all key=1. Enough that the partition stays oversized
-            // past every re-partition level (each row > the 1-byte budget on its
-            // own, so the sub-partition can never fit).
-            const N: i64 = 500;
-            let build: Vec<(String, Vec<u8>)> = (0..N)
-                .map(|i| {
-                    (
-                        format!("b{i}"),
-                        msgpack_row(&[
-                            ("k", serde_json::json!(1)),
-                            ("rv", serde_json::json!(format!("r{i}"))),
-                        ]),
-                    )
-                })
-                .collect();
-            let probe: Vec<(String, Vec<u8>)> = (0..N)
-                .map(|i| {
-                    (
-                        format!("p{i}"),
-                        msgpack_row(&[
-                            ("k", serde_json::json!(1)),
-                            ("lv", serde_json::json!(format!("l{i}"))),
-                        ]),
-                    )
-                })
-                .collect();
-
-            let build_keys = ["k"];
-            let probe_keys = ["k"];
-            let spec = GraceSpec {
-                build_keys: &build_keys,
-                probe_keys: &probe_keys,
-                join_type: "inner",
-                limit: usize::MAX,
-                probe_collection: "l",
-                index_collection: "r",
-                emit_unmatched_right: true,
-            };
-
-            let dir = tempfile::tempdir().unwrap();
-            // materialize_cap smaller than the whole identical-key partition
-            // (N=500 rows × ~26 framed bytes ≈ ~13 KiB). 1024 keeps the partition
-            // oversized; because every row carries the SAME key it is unsplittable
-            // — re-partition routes all rows into one sub-partition at every seed,
-            // so it stays > 1024 at every level → MAX_DEPTH → MemoryExhausted.
-            let result = run_spiller_result(
-                &build,
-                &probe,
-                /* partitions */ 1,
-                /* per_partition_budget */ 1,
-                /* materialize_cap */ 1024,
-                dir.path().to_path_buf(),
-                &spec,
-            );
-            match result {
-                Err(crate::Error::MemoryExhausted { engine }) => {
-                    assert_eq!(engine, "grace-join", "depth-cap error engine tag");
-                }
-                other => panic!(
-                    "identical-key skew must hit the depth cap with MemoryExhausted, got {other:?}"
-                ),
-            }
-        }
-
-        /// `NOT IN` over a forced spill (every partition spills) matches the
-        /// whole-build-side in-memory result: a NULL in the build side, an
-        /// empty build side, and the plain case, with NULL and missing probe
-        /// keys in every case.
-        #[test]
-        fn null_aware_anti_spilling_matches_in_memory() {
-            let (plain_build, probe) = single_key_fixtures();
-            // `single_key_fixtures` carries a missing-key build row (`b5`).
-            // Drop it for the plain case so only the NULL case holds a NULL.
-            let non_null_build: Vec<(String, Vec<u8>)> = plain_build
-                .iter()
-                .filter(|(id, _)| id != "b5")
-                .cloned()
-                .collect();
-            let mut null_build = non_null_build.clone();
-            null_build.push((
-                "bn".into(),
-                msgpack_row(&[
-                    ("k", serde_json::Value::Null),
-                    ("rv", serde_json::json!("rn")),
-                ]),
-            ));
-            let mut probe = probe;
-            probe.push((
-                "pn".into(),
-                msgpack_row(&[
-                    ("k", serde_json::Value::Null),
-                    ("lv", serde_json::json!("ln")),
-                ]),
-            ));
-            let build_keys = ["k"];
-            let probe_keys = ["k"];
-            let spec = GraceSpec {
-                build_keys: &build_keys,
-                probe_keys: &probe_keys,
-                join_type: NULL_AWARE_ANTI,
-                limit: usize::MAX,
-                probe_collection: "l",
-                index_collection: "r",
-                emit_unmatched_right: true,
-            };
-            let cases: [(&str, DocSet, usize); 4] = [
-                ("plain", non_null_build, 1),
-                ("null in build", null_build, 0),
-                ("missing key in build", plain_build, 0),
-                ("empty build", Vec::new(), probe.len()),
-            ];
-            for (name, build, expected_rows) in cases {
-                let want = as_multiset(
-                    grace_join_in_memory(build.clone(), probe.clone(), 4, &spec).unwrap(),
-                );
-                assert_eq!(want.len(), expected_rows, "{name}: in-memory row count");
-                for p in [1usize, 4, 16] {
-                    let dir = tempfile::tempdir().unwrap();
-                    let got = run_spiller(
-                        &build,
-                        &probe,
-                        p,
-                        /* per_partition_budget */ 1,
-                        /* materialize_cap */ 64 * 1024 * 1024,
-                        dir.path().to_path_buf(),
-                        &spec,
-                    );
-                    assert_eq!(want, as_multiset(got), "{name} partitions={p}");
-                }
-            }
-        }
-
-        /// A composite `NOT IN` over a forced spill matches the in-memory
-        /// row comparison, with NULL-bearing rows on both sides.
-        #[test]
-        fn composite_null_aware_anti_spilling_matches_in_memory() {
-            let tuple = |id: &str, a: serde_json::Value, b: serde_json::Value| {
-                (id.to_owned(), msgpack_row(&[("a", a), ("b", b)]))
-            };
-            use serde_json::{Value::Null, json};
-            let build = vec![
-                tuple("b1", json!(2), Null),
-                tuple("b2", json!(5), json!(6)),
-                tuple("b3", json!(7), json!(8)),
-            ];
-            let probe = vec![
-                tuple("p1", json!(1), json!(1)), // kept: (2,NULL) differs on a
-                tuple("p2", json!(2), json!(9)), // dropped: (2,NULL) unknown
-                tuple("p3", json!(5), Null),     // dropped: (5,6) unknown
-                tuple("p4", json!(9), Null),     // kept
-                tuple("p5", json!(7), json!(8)), // dropped: exact match
-                tuple("p6", Null, Null),         // dropped: unknown against all
-            ];
-            let build_keys = ["a", "b"];
-            let probe_keys = ["a", "b"];
-            let spec = GraceSpec {
-                build_keys: &build_keys,
-                probe_keys: &probe_keys,
-                join_type: NULL_AWARE_ANTI,
-                limit: usize::MAX,
-                probe_collection: "l",
-                index_collection: "r",
-                emit_unmatched_right: true,
-            };
-            let want =
-                as_multiset(grace_join_in_memory(build.clone(), probe.clone(), 4, &spec).unwrap());
-            assert_eq!(want.len(), 2, "p1 and p4");
-            for p in [1usize, 4, 16] {
-                let dir = tempfile::tempdir().unwrap();
-                let got = run_spiller(
-                    &build,
-                    &probe,
-                    p,
-                    /* per_partition_budget */ 1,
-                    /* materialize_cap */ 64 * 1024 * 1024,
-                    dir.path().to_path_buf(),
-                    &spec,
-                );
-                assert_eq!(want, as_multiset(got), "partitions={p}");
-            }
-        }
-    }
-}
+#[path = "grace_spill_tests.rs"]
+mod tests;

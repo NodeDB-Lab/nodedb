@@ -15,7 +15,7 @@ use super::super::types::{
     CalvinRedoMeta, RedoBody, RedoContent, ReplicatedEventSource, ReplicatedWrite,
 };
 use crate::control::surrogate::CarriedIdentity;
-use crate::wal::RedoStreamId;
+use crate::wal::{RedoStreamId, RedoStreamKeys};
 
 /// A decoded `TransactionRedo` entry.
 #[derive(Debug, Clone)]
@@ -35,6 +35,9 @@ pub struct ChunkedRedo {
     pub count: u32,
     /// How many bytes the chunks hold in all.
     pub len: u64,
+    /// What the content touches beside `collections`, as the proposer
+    /// declared it.
+    keys: RedoStreamKeys,
     collections: Vec<String>,
     event_source: ReplicatedEventSource,
     origin: RedoOrigin,
@@ -60,12 +63,19 @@ impl ChunkedRedo {
             reads: Vec::new(),
             snapshot_ordinal: self.snapshot_ordinal,
             adds_storage: false,
+            // The install reads the pins from the content header.
+            pins: Default::default(),
         }
     }
 
     /// Every collection the transaction wrote.
     pub fn collections(&self) -> &[String] {
         &self.collections
+    }
+
+    /// What the content touches beside the collections it wrote.
+    pub fn keys(&self) -> &RedoStreamKeys {
+        &self.keys
     }
 
     /// The Calvin meta of a committed Calvin slice's redo.
@@ -103,6 +113,7 @@ fn payload_of(
         reads: content.reads,
         snapshot_ordinal,
         adds_storage: false,
+        pins: content.pins,
     }
 }
 
@@ -132,18 +143,22 @@ pub fn decode_transaction_redo(write: &ReplicatedWrite) -> crate::Result<Decoded
             calvin.clone(),
             *snapshot_ordinal,
         ))),
-        RedoBody::Chunked { stream, count, len } => {
-            DecodedTransactionRedo::Chunked(Box::new(ChunkedRedo {
-                stream: *stream,
-                count: *count,
-                len: *len,
-                collections: collections.clone(),
-                event_source: *event_source,
-                origin: *origin,
-                calvin: calvin.clone(),
-                snapshot_ordinal: *snapshot_ordinal,
-            }))
-        }
+        RedoBody::Chunked {
+            stream,
+            count,
+            len,
+            keys,
+        } => DecodedTransactionRedo::Chunked(Box::new(ChunkedRedo {
+            stream: *stream,
+            count: *count,
+            len: *len,
+            keys: keys.clone(),
+            collections: collections.clone(),
+            event_source: *event_source,
+            origin: *origin,
+            calvin: calvin.clone(),
+            snapshot_ordinal: *snapshot_ordinal,
+        })),
     })
 }
 
@@ -188,6 +203,7 @@ mod tests {
                 row_changes: Vec::new(),
                 user_roles: vec!["approver".into()],
                 sum_targets: Vec::new(),
+                pins: Default::default(),
             },
             collections: vec!["accounts".into(), "entries".into()],
             incarnation_names: vec![
@@ -214,6 +230,25 @@ mod tests {
             }],
             snapshot_ordinal: Some(1_700_000_000_000_000_123),
             adds_storage: false,
+            pins: nodedb_physical::physical_plan::RedoPins {
+                configs: vec![std::sync::Arc::new(
+                    nodedb_physical::physical_plan::ConfigPin {
+                        key: nodedb_physical::physical_plan::ConfigPinKey {
+                            database_id: DatabaseId::new(5),
+                            tenant_id: TenantId::new(1),
+                            collection: "5/entries".into(),
+                        },
+                        digest: 17,
+                        wire: vec![1, 2, 3].into(),
+                    },
+                )],
+                crs: Some(std::sync::Arc::new(
+                    nodedb_physical::physical_plan::CrsPin {
+                        digest: 18,
+                        bytes: vec![0x90].into(),
+                    },
+                )),
+            },
         }
     }
 
@@ -247,6 +282,8 @@ mod tests {
         assert_eq!(decoded.collections, original.collections);
         assert_eq!(decoded.sum_targets, original.sum_targets);
         assert_eq!(decoded.identities, original.identities);
+        // The pins reach every replica's apply.
+        assert_eq!(decoded.pins, original.pins);
         assert_eq!(decoded.event_source, EventSource::Trigger);
         assert_eq!(decoded.origin, RedoOrigin::Restore);
         // The reads and the snapshot reach every replica's apply.
@@ -357,6 +394,17 @@ mod tests {
                 other => panic!("expected a chunk, got {other:?}"),
             })
             .collect();
+        assert_eq!(
+            *chunked.keys(),
+            crate::wal::StreamKeysWalk::of_frames(&joined).expect("walk"),
+            "the decoded entry declares the keys its content walks to"
+        );
+        let declared = chunked.keys().declared().expect("the keys fit the entry");
+        assert_eq!(declared.reads, vec!["accounts".to_string()]);
+        assert_eq!(
+            declared.sum_collections,
+            vec!["accounts".to_string(), "entries".to_string()]
+        );
         let content = RedoContent::from_framed(&joined).expect("content");
         assert_eq!(content.redo, original.redo);
         assert_eq!(content.sum_targets, original.sum_targets);
@@ -377,6 +425,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(content.reads, original.reads);
+        assert_eq!(content.pins, original.pins);
         // The final entry's own fields travel on the marker payload.
         let marker = chunked.marker_payload(content.redo);
         assert_eq!(marker.event_source, EventSource::Trigger);
@@ -389,7 +438,9 @@ mod tests {
         let original = payload();
         let plan = original.apply_plan().expect("plan builds");
         let nodedb_physical::physical_plan::PhysicalPlan::Meta(
-            nodedb_physical::physical_plan::MetaOp::ApplyTransactionRedo { redo, origin, .. },
+            nodedb_physical::physical_plan::MetaOp::ApplyTransactionRedo {
+                redo, origin, pins, ..
+            },
         ) = plan
         else {
             panic!("apply plan must be ApplyTransactionRedo");
@@ -397,6 +448,8 @@ mod tests {
         let redo = RedoRecord::from_bytes(&redo).expect("redo decodes");
         assert_eq!(redo, original.redo);
         assert_eq!(origin, RedoOrigin::Restore);
+        // The core receives the pins on the apply plan.
+        assert_eq!(pins, original.pins);
     }
 
     #[test]

@@ -73,10 +73,16 @@ impl EngineRules for KvRules {
     }
 
     fn plan_update(&self, p: UpdateParams) -> Result<Vec<SqlPlan>> {
+        crate::valid_time::refuse_assign(
+            &p.collection,
+            crate::valid_time::KV_WRITE,
+            &p.valid_time,
+        )?;
         Ok(vec![SqlPlan::Update {
             collection: p.collection,
             engine: EngineType::KeyValue,
             assignments: p.assignments,
+            valid_time: p.valid_time,
             filters: p.filters,
             target_keys: p.target_keys,
             returning: p.returning,
@@ -157,6 +163,16 @@ impl EngineRules for KvRules {
     /// The key/value/ttl shape is fixed.
     fn accepts_undeclared_columns(&self) -> bool {
         false
+    }
+
+    /// A KV entry holds only its key, value and TTL.
+    fn stores_bitemporal_columns(&self) -> bool {
+        false
+    }
+
+    /// A read row carries the stored key bytes under `key`, beside the body.
+    fn row_key_field(&self) -> Option<&'static str> {
+        Some("key")
     }
 
     /// The key/value/ttl triple is the engine's fixed shape, so a collection

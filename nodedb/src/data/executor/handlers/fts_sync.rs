@@ -11,7 +11,7 @@
 
 use tracing::warn;
 
-use crate::bridge::envelope::Response;
+use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::sync_gate::{SyncAdmit, ack_status_from_admit};
 use crate::data::executor::task::ExecutionTask;
@@ -84,18 +84,7 @@ impl CoreLoop {
         if let Some(refusal) =
             super::unbound_surrogate::refuse_unbound("fts", collection, surrogate)
         {
-            if let Some(prov) = provenance.filter(|prov| prov.producer_id != 0) {
-                return self.sync_reject_response(
-                    task,
-                    nodedb_types::sync::violation::ViolationType::SchemaViolation {
-                        field: "doc_id".to_owned(),
-                        reason: crate::error_from_data_plane::data_plane_code_to_public(refusal)
-                            .to_string(),
-                    },
-                    prov,
-                );
-            }
-            return self.response_error(task, refusal);
+            return self.sync_or_error_response(task, refusal, "doc_id", provenance);
         }
 
         // ── Engine write ────────────────────────────────────────────────────
@@ -130,7 +119,7 @@ impl CoreLoop {
                     error = %e,
                     "FtsIndexDoc: inverted index write failed"
                 );
-                self.response_error(task, e)
+                self.sync_or_error_response(task, ErrorCode::from(e), collection, provenance)
             }
         }
     }
@@ -217,7 +206,7 @@ impl CoreLoop {
                     error = %e,
                     "FtsDeleteDoc: inverted index removal failed"
                 );
-                self.response_error(task, e)
+                self.sync_or_error_response(task, ErrorCode::from(e), collection, provenance)
             }
         }
     }
@@ -346,3 +335,78 @@ pub(in crate::data::executor) struct SyncedFrame<'a> {
 #[cfg(test)]
 #[path = "fts_sync_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod deterministic_refusal_tests {
+    use nodedb_types::Surrogate;
+    use nodedb_types::sync::violation::ViolationType;
+    use nodedb_types::sync::wire::SyncProvenance;
+
+    use crate::bridge::envelope::ErrorCode;
+    use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+
+    #[test]
+    fn ordinal_overflow_rejects_terminally_while_storage_and_producer_zero_stay_raw() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let fields = vec![("body".to_string(), "hello".to_string())];
+        core.install_synced_text(0, 1, "notes", Surrogate::new(9), &fields, i64::MAX)
+            .expect("seed max ordinal");
+
+        let prov = SyncProvenance {
+            producer_id: 7,
+            epoch: 1,
+            stream_id: 1,
+            seq: 1,
+        };
+        let rejected =
+            core.execute_fts_index_doc(&task, 1, "notes", Surrogate::new(9), &fields, Some(&prov));
+        assert!(
+            matches!(
+                rejected.error_code.as_deref(),
+                Some(ErrorCode::SyncRejected {
+                    violation: ViolationType::SchemaViolation { .. },
+                    applied_seq: 1,
+                    ..
+                })
+            ),
+            "{:?}",
+            rejected.error_code
+        );
+
+        let zero_prov = SyncProvenance::default();
+        let zero_err = core.execute_fts_index_doc(
+            &task,
+            1,
+            "notes",
+            Surrogate::new(9),
+            &fields,
+            Some(&zero_prov),
+        );
+        assert!(matches!(
+            zero_err.error_code.as_deref(),
+            Some(ErrorCode::NumericValueOutOfRange { .. })
+        ));
+
+        let storage_err = core.sync_or_error_response(
+            &task,
+            ErrorCode::from(crate::Error::Storage {
+                engine: "inverted".into(),
+                detail: "io fault".into(),
+            }),
+            "notes",
+            Some(&SyncProvenance {
+                producer_id: 7,
+                epoch: 1,
+                stream_id: 1,
+                seq: 2,
+            }),
+        );
+        assert!(matches!(
+            storage_err.error_code.as_deref(),
+            Some(ErrorCode::Internal { .. })
+        ));
+        assert_eq!(core.sync_hwm_value(7, 1), 1);
+    }
+}

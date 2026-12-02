@@ -42,6 +42,7 @@ impl CoreLoop {
         // Same single-equality pushdown the read scan uses, so an indexed
         // predicate narrows the candidate set instead of walking the table.
         let probe = crate::data::executor::handlers::kv::scan::eq_index_probe(&predicates);
+        let kv_shape = self.kv_row_shape_of(did, tid, collection);
 
         let mut cursor: Vec<u8> = Vec::new();
         let mut matched: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -61,8 +62,12 @@ impl CoreLoop {
             for (key, value) in entries {
                 if !predicates.is_empty() {
                     let (_key_str, row) =
-                        crate::data::executor::scan_normalize::kv_row_to_doc(&key, &value)
-                            .map_err(ErrorCode::from)?;
+                        crate::data::executor::scan_normalize::kv_row_to_doc_with_shape(
+                            &key,
+                            &value,
+                            kv_shape.as_shape(),
+                        )
+                        .map_err(ErrorCode::from)?;
                     match ScanFilter::all_match_binary(&predicates, &row, &crs) {
                         Ok(true) => {}
                         Ok(false) => continue,
@@ -101,12 +106,17 @@ impl CoreLoop {
                 detail: format!("kv predicate dml on '{collection}': filter decode: {e}"),
             })?
         };
+        let kv_shape = self.kv_row_shape_of(did, tid, collection);
         let mut matched = Vec::new();
         for (key, value) in self.kv_engine.collection_rows_at(did, tid, collection, at) {
             if !predicates.is_empty() {
                 let (_key_str, row) =
-                    crate::data::executor::scan_normalize::kv_row_to_doc(&key, &value)
-                        .map_err(ErrorCode::from)?;
+                    crate::data::executor::scan_normalize::kv_row_to_doc_with_shape(
+                        &key,
+                        &value,
+                        kv_shape.as_shape(),
+                    )
+                    .map_err(ErrorCode::from)?;
                 if !ScanFilter::all_match_binary(&predicates, &row, &crs)
                     .map_err(ErrorCode::from)?
                 {

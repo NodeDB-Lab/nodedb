@@ -334,6 +334,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,

@@ -92,6 +92,12 @@ impl NativeClient {
         collection: &str,
         edge_id: &EdgeId,
     ) -> NodeDbResult<()> {
+        if edge_id.seq != 0 {
+            return Err(NodeDbError::bad_request(format!(
+                "graph_delete_edge: EdgeId seq must be 0, got {}",
+                edge_id.seq
+            )));
+        }
         let mut conn = self.pool.acquire().await?;
         let resp = conn
             .send(
@@ -139,14 +145,22 @@ impl NativeClient {
         if edges.is_empty() {
             return Ok(0);
         }
-        let keys = edges
+        let keys: Vec<EdgeKey> = edges
             .iter()
-            .map(|id| EdgeKey {
-                src: id.src.clone(),
-                dst: id.dst.clone(),
-                label: id.label.clone(),
+            .map(|id| {
+                if id.seq != 0 {
+                    return Err(NodeDbError::bad_request(format!(
+                        "graph_delete_edges: EdgeId seq must be 0, got {}",
+                        id.seq
+                    )));
+                }
+                Ok(EdgeKey {
+                    src: id.src.clone(),
+                    dst: id.dst.clone(),
+                    label: id.label.clone(),
+                })
             })
-            .collect();
+            .collect::<NodeDbResult<_>>()?;
         let payload = zerompk::to_msgpack_vec(&EdgeDeleteBatch { edges: keys })
             .map_err(|e| NodeDbError::serialization("msgpack", format!("EdgeDeleteBatch: {e}")))?;
         self.send_edge_batch(OpCode::EdgeDeleteBatch, collection, payload)
@@ -307,5 +321,53 @@ mod tests {
     fn build_sql_as_of() {
         let sql = build_native_graph_stats_sql(Some("g"), Some(999));
         assert_eq!(sql, "SHOW GRAPH STATS 'g' AS OF SYSTEM TIME 999");
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn graph_delete_edge_rejects_nonzero_seq() {
+        let client = NativeClient::connect_as(
+            "127.0.0.1:1",
+            nodedb_types::protocol::AuthMethod::Trust {
+                username: "test".into(),
+            },
+        );
+        let edge_id = EdgeId::try_with_seq(
+            NodeId::try_new("alice").expect("valid"),
+            NodeId::try_new("bob").expect("valid"),
+            "KNOWS",
+            1,
+        )
+        .expect("valid");
+        let err = client
+            .graph_delete_edge_impl("social", &edge_id)
+            .await
+            .expect_err("non-zero seq must be rejected");
+        assert_eq!(err.code(), nodedb_types::error::ErrorCode::BAD_REQUEST);
+        assert!(err.message().contains("seq must be 0"));
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn graph_delete_edges_rejects_nonzero_seq() {
+        let client = NativeClient::connect_as(
+            "127.0.0.1:1",
+            nodedb_types::protocol::AuthMethod::Trust {
+                username: "test".into(),
+            },
+        );
+        let edge_id = EdgeId::try_with_seq(
+            NodeId::try_new("alice").expect("valid"),
+            NodeId::try_new("bob").expect("valid"),
+            "KNOWS",
+            2,
+        )
+        .expect("valid");
+        let err = client
+            .graph_delete_edges_impl("social", &[edge_id])
+            .await
+            .expect_err("non-zero seq must be rejected");
+        assert_eq!(err.code(), nodedb_types::error::ErrorCode::BAD_REQUEST);
+        assert!(err.message().contains("seq must be 0"));
     }
 }

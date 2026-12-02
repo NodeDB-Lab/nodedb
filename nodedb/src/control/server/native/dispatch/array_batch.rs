@@ -5,9 +5,10 @@
 //! dispatches them as `COPY <array> FROM STDIN` does. The frame cap bounds
 //! one request.
 //!
-//! Outside a transaction block each chunk of the request commits on its
-//! own, and a bad cell stops the request with the committed row count.
-//! Inside a block the request stages whole or aborts the block.
+//! Inside a transaction block the request stages into the caller's
+//! transaction; outside one it runs in an implicit transaction that commits
+//! atomically at the end, so a bad cell rolls back the batch and commits
+//! 0 cells.
 //!
 //! As for the edge batch opcodes, the tenant quota is checked first, and a
 //! configured `max_batch_size` caps the cells of one request.
@@ -16,7 +17,7 @@ use nodedb_types::protocol::{ArrayPutBatch, NativeResponse, TextFields};
 
 use crate::control::server::shared::ddl::DdlResult;
 use crate::control::server::shared::ddl::neutral::collection::copy_from::{
-    ArrayLoadCtx, ArrayLoader, LoadInput,
+    ArrayLoadCtx, ArrayLoader, LoadInput, run_array_load_in_txn,
 };
 use crate::control::server::shared::session::DmlTxnCtx;
 
@@ -62,11 +63,16 @@ pub(crate) async fn handle_array_put_batch(
         txn_ctx: &txn_ctx,
     };
     let _request = ctx.state.tenant_request_guard(ctx.tenant_id());
-    let result = async {
-        let mut loader = ArrayLoader::open(&load, array, LoadInput::Cells)?;
-        loader.feed_cells(&load, &batch.dims, &batch.attrs).await?;
-        loader.finish(&load).await
-    }
+    let mut state = (array, &batch);
+    let result = run_array_load_in_txn(&load, &mut state, |(array, batch), load_ctx| {
+        Box::pin(async move {
+            let mut loader = ArrayLoader::open(load_ctx, array, LoadInput::Cells)?;
+            loader
+                .feed_cells(load_ctx, &batch.dims, &batch.attrs)
+                .await?;
+            loader.finish(load_ctx).await
+        })
+    })
     .await
     .map(|rows| {
         vec![DdlResult::Status {

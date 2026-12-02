@@ -14,7 +14,7 @@ use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
 use crate::control::server::exchange::full_scan::{ScanSide, full_scan_plan_for_collection};
 use crate::control::server::exchange::read_scope::ReadScope;
 use crate::control::server::exchange::resolve::capture::DistributedReadCapture;
-use crate::control::server::exchange::resolve::join_input::resolve_join_input;
+use crate::control::server::exchange::resolve::join_input::{JoinInputSpill, resolve_join_input};
 use crate::control::state::SharedState;
 
 use super::aggregate_input_arm::{AggregateFields, resolve_aggregate_input};
@@ -22,7 +22,7 @@ use super::entry::Resolved;
 
 /// The outcome of [`txn_aggregate`]: the rewritten aggregate, or the plan
 /// unchanged when no rewrite applies.
-pub(super) enum TxnRewrite {
+pub(in crate::control::server::exchange::resolve) enum TxnRewrite {
     Resolved(Resolved),
     Unchanged(Box<PhysicalPlan>),
 }
@@ -35,9 +35,9 @@ pub(super) enum TxnRewrite {
 /// policy; they move onto the scan, which applies them per row before the
 /// staged rows are folded. A current read outside a transaction, or any
 /// other plan, comes back unchanged.
-pub(super) async fn txn_aggregate(
+pub(in crate::control::server::exchange::resolve) async fn txn_aggregate(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     plan: PhysicalPlan,
 ) -> crate::Result<TxnRewrite> {
@@ -136,9 +136,10 @@ pub(super) async fn txn_aggregate(
 /// scan.
 pub(super) async fn txn_join_side(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     side: ScanSide<'_>,
+    spill: JoinInputSpill,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
     if (ctx.txn_id.is_none() && side.system_time().is_current()) || side.collection().is_empty() {
         return Ok(None);
@@ -153,5 +154,5 @@ pub(super) async fn txn_join_side(
             mode: nodedb_physical::physical_plan::ExchangeMode::Broadcast,
         },
     ));
-    resolve_join_input(state, ctx, Some(Box::new(gathered)), captures).await
+    resolve_join_input(state, ctx, Some(Box::new(gathered)), captures, spill).await
 }

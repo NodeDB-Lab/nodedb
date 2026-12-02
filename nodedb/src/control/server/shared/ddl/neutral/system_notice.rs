@@ -55,6 +55,8 @@ impl SystemNotice<'_> {
             prior_payload: None,
             audience: DeltaAudience::TenantAdmins,
             op,
+            // A definition row has no valid interval: it holds for all time.
+            valid_interval: (i64::MIN, i64::MAX),
             lsn: 0,
             tenant_id: self.tenant_id,
             peer_id: self.state.node_id,

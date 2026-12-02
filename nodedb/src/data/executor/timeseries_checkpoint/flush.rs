@@ -152,6 +152,7 @@ mod tests {
                     tenant_id: TenantId::new(TID),
                     database_id: DatabaseId::DEFAULT,
                     vshard_id: VShardId::new(0),
+                    stream: crate::bridge::envelope::RequestStream::Internal,
                     plan,
                     deadline: Instant::now() + Duration::from_secs(5),
                     priority: Priority::Normal,
@@ -167,6 +168,7 @@ mod tests {
                     resolved_now_ms: None,
                     commit_hlc: None,
                     system_ordinal: None,
+                    config_pins: None,
                     admission: crate::bridge::envelope::Admission::Admitted,
                 }))
                 .expect("push request");
@@ -477,6 +479,7 @@ mod tests {
             collection: COLL.to_string(),
             system_from: None,
             erase_history: false,
+            provenance: None,
         })
         .expect("encode truncate");
         wal_record(
@@ -615,6 +618,7 @@ mod tests {
                 rows: crate::types::replay_stamp::ReplayStamp::through(5)
                     .union(&crate::types::replay_stamp::ReplayStamp::naming(10)),
                 truncates: crate::types::replay_stamp::ReplayStamp::default(),
+                partial: crate::types::partial_record::PartialRecords::default(),
             },
         );
         let records = [

@@ -105,7 +105,7 @@ pub async fn define_field(
                 // carries field behavior (defaults, asserts, generated). Both
                 // must stay in sync.
                 let resolved_type = if def.field_type.is_empty() {
-                    "any".to_string()
+                    nodedb_types::columnar::UNTYPED_DECLARED_TYPE.to_string()
                 } else {
                     def.field_type.clone()
                 };

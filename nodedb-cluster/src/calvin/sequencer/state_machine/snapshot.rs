@@ -170,6 +170,7 @@ mod tests {
             total_tasks: 2,
             user_write: true,
             client_write: true,
+            edge_write: false,
             per_vshard: vec![VShardParts { vshard, parts: 2 }],
         });
         let batch = EpochBatch {

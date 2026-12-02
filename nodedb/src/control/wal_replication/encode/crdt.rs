@@ -43,6 +43,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             provenance,
             constraint_version_required,
             expected_frontier_digest,
+            valid_time,
         } => apply(ApplyFields {
             collection: collection.as_str(),
             document_id,
@@ -52,6 +53,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             constraint_version_required: *constraint_version_required,
             expected_frontier_digest: *expected_frontier_digest,
             surrogate: surrogate.as_u32(),
+            valid_time: *valid_time,
         }),
         CrdtOp::ApplyAuthenticated {
             collection,
@@ -69,6 +71,8 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             auth_seq_no,
             delta_signature,
             signing_required,
+            valid_time,
+            interval_only,
         } => ReplicatedWrite::CrdtApplyAuthenticated {
             collection: collection.to_string(),
             document_id: document_id.clone(),
@@ -83,6 +87,8 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             delta_signature: *delta_signature,
             signing_required: *signing_required,
             surrogate: surrogate.as_u32(),
+            valid_time: *valid_time,
+            interval_only: *interval_only,
         },
         CrdtOp::ImportSnapshot {
             tenant_id,
@@ -139,6 +145,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             surrogate,
             partial,
             verb,
+            valid_time,
             returning,
             rls_filters,
         } => ReplicatedWrite::CrdtDocUpsert {
@@ -148,6 +155,7 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             fields: fields.clone(),
             partial: *partial,
             verb: *verb,
+            valid_time: *valid_time,
             returning: super::entry::encode_returning(returning),
             rls_filters: rls_filters.clone(),
         },
@@ -161,6 +169,26 @@ pub(super) fn encode(op: &CrdtOp) -> Option<ReplicatedWrite> {
             collection.as_str(),
             document_id,
             surrogate.map(|s| s.as_u32()),
+            super::entry::encode_returning(returning),
+            rls_filters,
+        ),
+        CrdtOp::DocTruncate {
+            collection,
+            restart_identity,
+            declared_primary_key,
+        } => ReplicatedWrite::CrdtDocTruncate {
+            collection: collection.as_str().to_owned(),
+            restart_identity: *restart_identity,
+            declared_primary_key: declared_primary_key.clone(),
+        },
+        CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            returning,
+            rls_filters,
+        } => doc_delete_many(
+            collection.as_str(),
+            targets,
             super::entry::encode_returning(returning),
             rls_filters,
         ),
@@ -225,6 +253,7 @@ pub(super) struct ApplyFields<'a> {
     pub constraint_version_required: u64,
     pub expected_frontier_digest: Option<[u8; 32]>,
     pub surrogate: u32,
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
 }
 
 pub(super) fn apply(fields: ApplyFields<'_>) -> ReplicatedWrite {
@@ -237,6 +266,7 @@ pub(super) fn apply(fields: ApplyFields<'_>) -> ReplicatedWrite {
         constraint_version_required,
         expected_frontier_digest,
         surrogate,
+        valid_time,
     } = fields;
     match expected_frontier_digest {
         Some(expected_frontier_digest) => ReplicatedWrite::CrdtApplyFenced {
@@ -248,6 +278,7 @@ pub(super) fn apply(fields: ApplyFields<'_>) -> ReplicatedWrite {
             constraint_version_required,
             expected_frontier_digest,
             surrogate,
+            valid_time,
         },
         None => ReplicatedWrite::CrdtApply {
             collection: collection.to_owned(),
@@ -257,6 +288,7 @@ pub(super) fn apply(fields: ApplyFields<'_>) -> ReplicatedWrite {
             provenance,
             constraint_version_required,
             surrogate,
+            valid_time,
         },
     }
 }
@@ -337,6 +369,23 @@ pub(super) fn doc_delete(
         collection: collection.to_owned(),
         document_id: document_id.to_owned(),
         surrogate,
+        returning,
+        rls_filters: rls_filters.to_vec(),
+    }
+}
+
+pub(super) fn doc_delete_many(
+    collection: &str,
+    targets: &[nodedb_physical::physical_plan::CrdtDeleteTarget],
+    returning: Option<Vec<u8>>,
+    rls_filters: &[u8],
+) -> ReplicatedWrite {
+    ReplicatedWrite::CrdtDocDeleteMany {
+        collection: collection.to_owned(),
+        targets: targets
+            .iter()
+            .map(|t| (t.document_id.clone(), t.surrogate.map(|s| s.as_u32())))
+            .collect(),
         returning,
         rls_filters: rls_filters.to_vec(),
     }

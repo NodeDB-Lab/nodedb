@@ -149,6 +149,11 @@ impl CoreLoop {
                     wal_lsn: task.wal_lsn(),
                     resolved_targets: resolved_sum_targets,
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                    // The planner refuses a MERGE that names a valid-time
+                    // column: an inserted row is valid for all time.
+                    valid_time: nodedb_physical::physical_plan::ValidTimeChange::replace_with(
+                        nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME,
+                    ),
                 },
             ) {
                 Ok(prepared) => prepared,

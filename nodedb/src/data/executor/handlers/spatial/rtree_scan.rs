@@ -5,6 +5,7 @@ use tracing::debug;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::doc_format;
 use crate::data::executor::handlers::columnar_read::filter::decode_rls_filters;
 use crate::data::executor::handlers::spatial_refine::{
@@ -224,8 +225,12 @@ impl CoreLoop {
 
         // 5. Exact predicate refinement on each candidate's body at the
         // read's cut.
+        let deadline = DeadlineCheck::for_task(task);
         let mut results = Vec::new();
         for doc_id in &candidates {
+            if deadline.expired() {
+                return self.response_error(task, ErrorCode::DeadlineExceeded);
+            }
             if results.len() >= limit {
                 break;
             }
@@ -355,6 +360,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan,
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -370,6 +376,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: crate::bridge::envelope::Admission::Exempt(
                 crate::bridge::envelope::ExemptReason::Read,
             ),

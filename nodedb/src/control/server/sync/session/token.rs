@@ -17,7 +17,7 @@ use super::state::SyncSession;
 
 /// Build a failed `TokenRefreshAckMsg` carrying `message` in `error`, so every
 /// refusal branch below produces the same envelope shape.
-fn refusal_ack(message: &str) -> Option<SyncFrame> {
+pub(super) fn refusal_ack(message: &str) -> Option<SyncFrame> {
     let ack = TokenRefreshAckMsg {
         success: false,
         error: Some(message.into()),

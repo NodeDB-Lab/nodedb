@@ -2,17 +2,24 @@
 
 //! Server-side cursor methods on SessionStore.
 
+use crate::control::server::response_shape::types::{ShapedRow, ShapedRows};
+
 use super::connection::SessionId;
 use super::state::CursorState;
 use super::store::SessionStore;
 
+/// `rows` under the columns of `result`, the cursor's whole result set.
+fn page(result: &ShapedRows, rows: Vec<ShapedRow>) -> ShapedRows {
+    ShapedRows::from_rows(result.columns.clone(), result.column_types.clone(), rows)
+}
+
 impl SessionStore {
-    /// Declare a cursor with pre-fetched results.
+    /// Declare a cursor over `result`, its pre-fetched, shaped result set.
     pub fn declare_cursor(
         &self,
         addr: impl Into<SessionId>,
         name: String,
-        rows: Vec<String>,
+        result: ShapedRows,
         scrollable: bool,
         with_hold: bool,
     ) {
@@ -20,7 +27,7 @@ impl SessionStore {
             session.cursors.insert(
                 name,
                 CursorState {
-                    rows,
+                    result,
                     position: 0,
                     scrollable,
                     with_hold,
@@ -35,7 +42,7 @@ impl SessionStore {
         addr: impl Into<SessionId>,
         name: &str,
         count: usize,
-    ) -> crate::Result<(Vec<String>, bool)> {
+    ) -> crate::Result<(ShapedRows, bool)> {
         self.write_session(addr, |session| {
             let cursor = session
                 .cursors
@@ -44,12 +51,12 @@ impl SessionStore {
                     detail: format!("cursor \"{name}\" does not exist"),
                 })?;
 
+            let total = cursor.result.rows.len();
             let start = cursor.position;
-            let end = (start + count).min(cursor.rows.len());
-            let rows: Vec<String> = cursor.rows[start..end].to_vec();
+            let end = (start + count).min(total);
+            let rows = page(&cursor.result, cursor.result.rows[start..end].to_vec());
             cursor.position = end;
-            let exhausted = end >= cursor.rows.len();
-            Ok((rows, exhausted))
+            Ok((rows, end >= total))
         })
         .unwrap_or_else(|| {
             Err(crate::Error::BadRequest {
@@ -63,7 +70,7 @@ impl SessionStore {
         &self,
         addr: impl Into<SessionId>,
         name: &str,
-    ) -> crate::Result<Vec<String>> {
+    ) -> crate::Result<ShapedRows> {
         self.write_session(addr, |session| {
             let cursor = session
                 .cursors
@@ -72,8 +79,11 @@ impl SessionStore {
                     detail: format!("cursor \"{name}\" does not exist"),
                 })?;
 
-            let rows = cursor.rows[cursor.position..].to_vec();
-            cursor.position = cursor.rows.len();
+            let rows = page(
+                &cursor.result,
+                cursor.result.rows[cursor.position..].to_vec(),
+            );
+            cursor.position = cursor.result.rows.len();
             Ok(rows)
         })
         .unwrap_or_else(|| {
@@ -89,7 +99,7 @@ impl SessionStore {
         addr: impl Into<SessionId>,
         name: &str,
         count: usize,
-    ) -> crate::Result<Vec<String>> {
+    ) -> crate::Result<ShapedRows> {
         self.write_session(addr, |session| {
             let cursor = session
                 .cursors
@@ -108,10 +118,10 @@ impl SessionStore {
 
             let end = cursor.position;
             let start = end.saturating_sub(count);
-            let mut rows: Vec<String> = cursor.rows[start..end].to_vec();
+            let mut rows: Vec<ShapedRow> = cursor.result.rows[start..end].to_vec();
             rows.reverse(); // PostgreSQL FETCH BACKWARD returns rows in reverse order.
             cursor.position = start;
-            Ok(rows)
+            Ok(page(&cursor.result, rows))
         })
         .unwrap_or_else(|| {
             Err(crate::Error::BadRequest {
@@ -144,7 +154,7 @@ impl SessionStore {
 
             let old_pos = cursor.position;
             if forward {
-                cursor.position = (cursor.position + count).min(cursor.rows.len());
+                cursor.position = (cursor.position + count).min(cursor.result.rows.len());
             } else {
                 cursor.position = cursor.position.saturating_sub(count);
             }

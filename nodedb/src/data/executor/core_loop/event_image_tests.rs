@@ -90,16 +90,20 @@ fn a_corrupt_prior_row_withholds_the_old_image_and_names_the_fault() {
     let task = make_default_task();
     core.emit_put_event(
         &task,
-        TID,
-        COLL,
-        RowIdentity::from_user_key("r1"),
-        &tuple("bob"),
-        Some(CORRUPT),
+        crate::data::executor::core_loop::event_emit::PutEvent {
+            tid: TID,
+            collection: COLL,
+            identity: RowIdentity::from_user_key("r1"),
+            new_stored: &tuple("bob"),
+            prior_stored: Some(CORRUPT),
+            valid_interval: (100, 200),
+        },
     );
     let emitted = drain(&mut events);
     assert_eq!(emitted.len(), 1);
     let event = &emitted[0];
     assert_eq!(event.op, WriteOp::Update);
+    assert_eq!(event.valid_interval, Some((100, 200)));
     assert_eq!(event.image_fault, Some(ImageFault::Old));
     assert!(
         event.old_value.is_none(),
@@ -156,6 +160,11 @@ fn an_older_tuple_event_uses_defaults_from_its_acceptance_schema() {
     };
     let mut added = ColumnDef::nullable("status", ColumnType::String).with_default("'ready'");
     added.added_at_version = 2;
+    // The ALTER stores the evaluated DEFAULT as the backfill older rows read.
+    added.backfill = Some(
+        nodedb_types::columnar::ColumnBackfill::from_value(&Value::String("ready".into()))
+            .expect("encodes"),
+    );
     schema.columns.push(added);
     schema.version = 2;
     let row = WriteSetRow {

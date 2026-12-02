@@ -321,6 +321,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Vector(VectorOp::Search {
                 collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
                 query_vector: Vec::new(),
@@ -350,6 +351,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         })
     }

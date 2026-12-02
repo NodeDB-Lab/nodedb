@@ -20,6 +20,7 @@ use nodedb_types::value::Value;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::ingest_valid_time::{IngestTemporal, RowOrigin, value_time};
 use crate::data::executor::task::ExecutionTask;
 
 use super::row_ingest::{RowIngestOutcome, RowIngestParams};
@@ -62,6 +63,13 @@ impl CoreLoop {
             ));
         }
 
+        // A restored version carries its own stamps, so its `_ts_system`
+        // and its interval stand as stored.
+        let temporal = IngestTemporal {
+            collection: &engine_key.2,
+            bitemporal,
+            origin: RowOrigin::Stored,
+        };
         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(ndb_rows.len());
         for (row_idx, (row, version)) in ndb_rows.iter().zip(restored_versions).enumerate() {
             let Value::Object(obj) = row else {
@@ -75,7 +83,7 @@ impl CoreLoop {
                     },
                 ));
             };
-            let mut values = schema_row_values(schema, bitemporal, obj)
+            let mut values = schema_row_values(schema, &temporal, obj)
                 .map_err(|e| self.response_error(task, ErrorCode::from(e)))?;
             // A bitemporal version's `_ts_system` is its `sys_from`.
             if bitemporal
@@ -171,28 +179,28 @@ impl CoreLoop {
 
 /// The cells of `obj` in schema column order, each coerced to its column.
 ///
-/// On a bitemporal collection the three reserved columns fill in when
-/// absent: `_ts_system` takes `0` until the caller stamps it, and
-/// `_ts_valid_from` / `_ts_valid_until` default to the open interval
-/// `[i64::MIN, i64::MAX)`. A client never sets its own `_ts_system`.
+/// The temporal columns pass `temporal` first ([`IngestTemporal::row_bounds`]):
+/// a value that is not a time, an empty interval and a client `_ts_system`
+/// refuse the row. On a bitemporal collection `_ts_system` takes `0` until
+/// the caller stamps it, and absent valid bounds take the open interval
+/// `[i64::MIN, i64::MAX)`.
 pub(in crate::data::executor) fn schema_row_values(
     schema: &ColumnarSchema,
-    bitemporal: bool,
+    temporal: &IngestTemporal<'_>,
     obj: &HashMap<String, Value>,
 ) -> crate::Result<Vec<Value>> {
+    let bounds = temporal.row_bounds(
+        obj.iter()
+            .map(|(name, value)| (name.as_str(), value_time(value))),
+    )?;
+    let bitemporal = temporal.bitemporal;
     schema
         .columns
         .iter()
         .map(|col| match col.name.as_str() {
             TS_SYSTEM if bitemporal => Ok(Value::Integer(0)),
-            TS_VALID_FROM if bitemporal => Ok(match obj.get(TS_VALID_FROM) {
-                Some(Value::Integer(i)) => Value::Integer(*i),
-                _ => Value::Integer(i64::MIN),
-            }),
-            TS_VALID_UNTIL if bitemporal => Ok(match obj.get(TS_VALID_UNTIL) {
-                Some(Value::Integer(i)) => Value::Integer(*i),
-                _ => Value::Integer(i64::MAX),
-            }),
+            TS_VALID_FROM if bitemporal => Ok(Value::Integer(bounds.valid_from_or_min())),
+            TS_VALID_UNTIL if bitemporal => Ok(Value::Integer(bounds.until_or_max())),
             _ => ndb_field_to_value(obj.get(&col.name), col),
         })
         .collect()

@@ -77,6 +77,14 @@ pub fn current_sequence_values() -> Option<Arc<crate::control::sequence::Session
     sessions.sequence_values(session_id)
 }
 
+/// The open transaction of the session the running statement belongs to.
+/// `None` outside a statement scope, outside a transaction block, or when
+/// the session is gone.
+pub fn current_txn_id() -> Option<crate::types::TxnId> {
+    let (sessions, session_id) = with_scope(None, |scope| scope.read_session.borrow().clone())?;
+    sessions.tx_id(session_id)
+}
+
 /// Whether a read of the running statement confirms leadership first.
 pub fn linearizable() -> bool {
     current().requires_leader()

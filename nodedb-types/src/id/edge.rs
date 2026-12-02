@@ -12,12 +12,10 @@ use super::node::NodeId;
 
 /// Identifies a graph edge. Returned by `graph_insert_edge`.
 ///
-/// An edge is uniquely identified by `(src, dst, label, seq)`. The `seq`
-/// field disambiguates parallel edges — multiple edges that share the same
-/// `(src, dst, label)` bucket. `seq = 0` means "the first (or only) edge
-/// in this bucket". The engine-side allocator that assigns monotonically
-/// increasing `seq` values is a follow-up TODO; until it is wired in,
-/// callers use `seq = 0` via `EdgeId::try_first`.
+/// An edge is uniquely identified by `(src, dst, label)` with bitemporal
+/// versioning. Re-inserting the same triple writes a new version of that edge
+/// rather than adding a parallel edge. The `seq` field is reserved
+/// wire-compatibility metadata and is always `0`.
 ///
 /// # Wire format
 /// Serialization uses the **structured fields** (serde / zerompk).
@@ -55,7 +53,7 @@ pub struct EdgeId {
 }
 
 impl EdgeId {
-    /// Create an `EdgeId` for the first (or only) edge in a `(src, dst, label)` bucket.
+    /// Create an `EdgeId` for `(src, dst, label)` with `seq = 0`.
     ///
     /// Validates the label against the same rules as `NodeId::try_new`. Returns
     /// `Err(IdError)` if the label is empty, too long, or contains a NUL byte.
@@ -76,6 +74,7 @@ impl EdgeId {
     ///
     /// Validates the label against the same rules as `NodeId::try_new`. Returns
     /// `Err(IdError)` if the label is empty, too long, or contains a NUL byte.
+    #[deprecated(note = "edges are uniquely identified by (src, dst, label); seq is always 0")]
     pub fn try_with_seq(
         src: NodeId,
         dst: NodeId,
@@ -250,6 +249,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn edge_id_parallel_edges_distinguished_by_seq() {
         let a = EdgeId::try_first(
             NodeId::try_new("x").expect("v"),
@@ -270,6 +270,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn edge_id_display_fromstr_roundtrip() {
         let e = EdgeId::try_first(
             NodeId::try_new("alice").expect("v"),
@@ -306,7 +307,20 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn edge_id_serde_roundtrip() {
+        let e0 = EdgeId::try_first(
+            NodeId::try_new("src").expect("v"),
+            NodeId::try_new("dst").expect("v"),
+            "EDGE",
+        )
+        .expect("valid");
+        let bytes0 = zerompk::to_msgpack_vec(&e0).expect("msgpack serialization must succeed");
+        let decoded0: EdgeId =
+            zerompk::from_msgpack(&bytes0).expect("msgpack deserialization must succeed");
+        assert_eq!(e0, decoded0);
+        assert_eq!(decoded0.seq, 0);
+
         let e = EdgeId::try_with_seq(
             NodeId::try_new("src").expect("v"),
             NodeId::try_new("dst").expect("v"),

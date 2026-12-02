@@ -110,21 +110,6 @@ pub(super) fn write_map_header(buf: &mut Vec<u8>, len: usize) {
     }
 }
 
-/// Order two rows' typed join key values, key by key, with the stored-column
-/// sort order. Plain and native rows compare alike, since both read through
-/// their object format into the same values.
-pub(super) fn compare_join_keys(
-    a: &[nodedb_types::Value],
-    b: &[nodedb_types::Value],
-) -> std::cmp::Ordering {
-    use crate::data::executor::handlers::document::sort::compare::compare_column_values;
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| compare_column_values(a, b))
-        .find(|order| order.is_ne())
-        .unwrap_or(std::cmp::Ordering::Equal)
-}
-
 /// Filter a binary msgpack row against ScanFilter predicates.
 ///
 /// The merged join row keys every field `qualifier.column`. The planner

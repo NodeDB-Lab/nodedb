@@ -119,7 +119,10 @@ mod tests {
             func_name: func.into(),
             args: vec![],
             partition_by: vec![],
-            order_by: vec![(SqlExpr::Column("n".into()), true)],
+            order_by: vec![crate::window::WindowOrderKey::new(
+                SqlExpr::Column("n".into()),
+                true,
+            )],
             frame: WindowFrame::default(),
         }
     }
@@ -139,6 +142,47 @@ mod tests {
             .unwrap();
         assert_eq!(col(&rows[0], "rn"), json!(1));
         assert_eq!(col(&rows[4], "rn"), json!(5));
+    }
+
+    /// `NULLS FIRST` on an ascending key and `NULLS LAST` on a descending
+    /// key each override the direction's default.
+    #[test]
+    fn row_number_reads_the_null_placement() {
+        let nullable = || {
+            vec![
+                row("a", json!({"n": 2})),
+                row("b", json!({"n": null})),
+                row("c", json!({"n": 1})),
+            ]
+        };
+        for (ascending, nulls_first, expected) in [
+            (true, true, [3, 1, 2]),
+            (true, false, [2, 3, 1]),
+            (false, false, [1, 3, 2]),
+            (false, true, [2, 1, 3]),
+        ] {
+            let mut rows = nullable();
+            let spec = WindowFuncSpec {
+                alias: "rn".into(),
+                func_name: "row_number".into(),
+                args: vec![],
+                partition_by: vec![],
+                order_by: vec![crate::window::WindowOrderKey {
+                    expr: SqlExpr::Column("n".into()),
+                    ascending,
+                    nulls_first,
+                }],
+                frame: WindowFrame::default(),
+            };
+            evaluate_window_functions(&mut rows, &[spec], &nodedb_crs::CrsContext::builtin_only())
+                .unwrap();
+            let numbers: Vec<serde_json::Value> = rows.iter().map(|r| col(r, "rn")).collect();
+            let expected: Vec<serde_json::Value> = expected.iter().map(|n| json!(n)).collect();
+            assert_eq!(
+                numbers, expected,
+                "ascending {ascending}, nulls_first {nulls_first}"
+            );
+        }
     }
 
     #[test]
@@ -168,7 +212,10 @@ mod tests {
             func_name: "sum".into(),
             args: vec![SqlExpr::Column("salary".into())],
             partition_by: vec![SqlExpr::Column("dept".into())],
-            order_by: vec![(SqlExpr::Column("salary".into()), true)],
+            order_by: vec![crate::window::WindowOrderKey::new(
+                SqlExpr::Column("salary".into()),
+                true,
+            )],
             frame: WindowFrame::default(),
         };
         evaluate_window_functions(&mut rows, &[spec], &nodedb_crs::CrsContext::builtin_only())
@@ -331,7 +378,10 @@ mod tests {
             func_name: "rank".into(),
             args: vec![],
             partition_by: vec![SqlExpr::Column("dept".into())],
-            order_by: vec![(SqlExpr::Column("salary".into()), false)],
+            order_by: vec![crate::window::WindowOrderKey::new(
+                SqlExpr::Column("salary".into()),
+                false,
+            )],
             frame: WindowFrame::default(),
         };
         evaluate_window_functions(&mut rows, &[spec], &nodedb_crs::CrsContext::builtin_only())

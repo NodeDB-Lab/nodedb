@@ -93,11 +93,11 @@ pub(super) async fn execute_planned(
         database_id,
         scope.auth(),
         ctx.sessions.tx_id(ctx.peer_addr),
-        &clean_sql,
+        clean_sql,
     )
     .await
     .and_then(|()| {
-        enforce_statement_enum_labels(ctx.state, ctx.tenant_id(), database_id, &clean_sql)
+        enforce_statement_enum_labels(ctx.state, ctx.tenant_id(), database_id, clean_sql)
     }) {
         return resp(ddl_result_to_native(seq, Err(error)));
     }
@@ -119,7 +119,7 @@ pub(super) async fn execute_planned(
             state: ctx.state,
             query_ctx: ctx.query_ctx,
             scope: &scope,
-            sql: &clean_sql,
+            sql: clean_sql,
             trace_id: TraceId::ZERO,
         },
         ctx.sessions.tx_id(ctx.peer_addr),

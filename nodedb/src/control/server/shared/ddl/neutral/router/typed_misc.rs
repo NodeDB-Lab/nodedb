@@ -70,21 +70,32 @@ pub(super) async fn try_typed(
             format,
             delimiter,
             header,
-        }) => Some(
-            collection::copy_to_file(
+        }) => {
+            // The export's Control-Plane columns read the session's sequences,
+            // as the same SELECT on this session reads them.
+            let sequences = crate::control::sequence::SessionSequenceAccess::for_session(
                 state,
-                identity,
-                source,
-                path,
-                collection::CopyToOptions {
-                    format: format.as_ref(),
-                    delimiter: *delimiter,
-                    header: *header,
-                },
+                txn_ctx.sessions.sequence_values(txn_ctx.session_id),
                 database_id,
+                identity.tenant_id,
+            );
+            Some(
+                collection::copy_to_file(
+                    state,
+                    identity,
+                    source,
+                    path,
+                    collection::CopyToOptions {
+                        format: format.as_ref(),
+                        delimiter: *delimiter,
+                        header: *header,
+                    },
+                    database_id,
+                    &sequences,
+                )
+                .await,
             )
-            .await,
-        ),
+        }
 
         NodedbStatement::Misc(MiscStmt::CreateSpatialRefSys {
             srid,

@@ -7,7 +7,7 @@
 
 use nodedb_types::QualifiedCollection;
 
-use super::{ColumnarOp, DocumentOp, KvOp, PhysicalPlan, TimeseriesOp, VectorOp};
+use super::{ColumnarOp, CrdtOp, DocumentOp, KvOp, PhysicalPlan, TimeseriesOp, VectorOp};
 
 impl PhysicalPlan {
     /// The collection this plan truncates and its `RESTART IDENTITY` flag, or
@@ -38,6 +38,11 @@ impl PhysicalPlan {
             | PhysicalPlan::Timeseries(TimeseriesOp::Truncate {
                 collection,
                 restart_identity,
+            })
+            | PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+                collection,
+                restart_identity,
+                ..
             }) => Some((collection, *restart_identity)),
             PhysicalPlan::Document(_)
             | PhysicalPlan::Kv(_)
@@ -96,6 +101,7 @@ mod tests {
             restart_identity: true,
             system_from: None,
             erase_history: false,
+            provenance: None,
         });
         let (c, restart) = plan.truncate_target().expect("columnar truncate target");
         assert_eq!(c.as_str(), "t");
@@ -111,6 +117,18 @@ mod tests {
         let (c, restart) = plan.truncate_target().expect("timeseries truncate target");
         assert_eq!(c.as_str(), "t");
         assert!(!restart);
+    }
+
+    #[test]
+    fn crdt_doc_truncate_reports_collection_and_flag() {
+        let plan = PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+            collection: coll(),
+            restart_identity: true,
+            declared_primary_key: None,
+        });
+        let (c, restart) = plan.truncate_target().expect("crdt truncate target");
+        assert_eq!(c.as_str(), "t");
+        assert!(restart);
     }
 
     #[test]

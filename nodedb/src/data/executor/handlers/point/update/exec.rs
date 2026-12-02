@@ -14,10 +14,13 @@ use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use crate::data::executor::handlers::rls_write_gate;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::document::store::{RowIdentity, StorageKey};
-use nodedb_physical::physical_plan::{ResolvedSumTarget, ReturningSpec, StorageMode, UpdateValue};
+use nodedb_physical::physical_plan::{
+    ResolvedSumTarget, ReturningSpec, StorageMode, UpdateValue, ValidTimeChange,
+};
 use nodedb_types::Surrogate;
 
 use super::persist::PointUpdatePersist;
@@ -46,6 +49,9 @@ pub(in crate::data::executor) struct PointUpdateParams<'a> {
     /// Declared `PRIMARY KEY` column of a schemaless collection, `None`
     /// otherwise — see `PointUpdateImage::declared_primary_key`.
     pub declared_primary_key: Option<&'a str>,
+    /// The valid-time change of the SET clause. The new version keeps the
+    /// current version's interval except for the bounds this names.
+    pub valid_time: ValidTimeChange,
 }
 
 impl CoreLoop {
@@ -65,6 +71,7 @@ impl CoreLoop {
             rls_write_check,
             resolved_sum_targets,
             declared_primary_key,
+            valid_time,
         } = params;
         // A key unbound in this database names no row here.
         let Some(surrogate) = surrogate else {
@@ -100,8 +107,9 @@ impl CoreLoop {
             });
         let is_strict = strict_schema.is_some();
 
-        // Reject direct updates to generated columns.
-        if let Some(config) = self.doc_configs.get(&config_key)
+        // Reject direct updates to generated columns. Each rule reads the
+        // judged config: a pinned write judges by its proposer's rules.
+        if let Some(config) = self.judged_doc_config(&config_key)
             && let Err(e) = crate::data::executor::handlers::generated::check_generated_readonly(
                 updates,
                 &config.enforcement.generated_columns,
@@ -114,7 +122,7 @@ impl CoreLoop {
         // immutable. A hash-chained collection is refused here for the reason
         // its links exist: `VERIFY_HASH_CHAIN` reports a rewritten row as a
         // break, so an admitted update reads as tampering.
-        if let Some(config) = self.doc_configs.get(&config_key)
+        if let Some(config) = self.judged_doc_config(&config_key)
             && let Err(e) = crate::data::executor::enforcement::append_only::check_point_update(
                 collection,
                 &config.enforcement,
@@ -141,7 +149,7 @@ impl CoreLoop {
                 // and delete each check the one image they have; update has
                 // both, and skipping either admits a write put and delete
                 // both refuse.
-                if let Some(config) = self.doc_configs.get(&config_key)
+                if let Some(config) = self.judged_doc_config(&config_key)
                     && let Some(ref pl) = config.enforcement.period_lock
                     && let Err(e) = self.check_period_lock_at(
                         database_id,
@@ -155,6 +163,22 @@ impl CoreLoop {
                     return self.response_error(task, e);
                 }
 
+                // The new version keeps the stored version's interval except
+                // for the bounds the SET clause names.
+                let valid = match self.resolve_valid_time(
+                    ValidTimeRow {
+                        database_id,
+                        tid,
+                        collection,
+                        key: &storage_key,
+                    },
+                    bitemporal,
+                    valid_time,
+                ) {
+                    Ok(valid) => valid,
+                    Err(e) => return self.response_error(task, ErrorCode::from(e)),
+                };
+
                 let updated_bytes = match self.build_point_update_image(PointUpdateImage {
                     config_key: &config_key,
                     current_bytes: &current_bytes,
@@ -162,6 +186,7 @@ impl CoreLoop {
                     is_strict,
                     bitemporal,
                     sys_from: sys_from_for_encode,
+                    valid,
                     declared_primary_key,
                 }) {
                     Ok(bytes) => bytes,
@@ -171,7 +196,7 @@ impl CoreLoop {
                 // The POST-image half of the period-lock check: refuses an
                 // update that assigns the period column into a closed period,
                 // even when the pre-image lived in an open one.
-                if let Some(config) = self.doc_configs.get(&config_key)
+                if let Some(config) = self.judged_doc_config(&config_key)
                     && let Some(ref pl) = config.enforcement.period_lock
                     && let Err(e) = self.check_period_lock_at(
                         database_id,
@@ -221,7 +246,11 @@ impl CoreLoop {
                 let image = match self.capture_stored_document(
                     &config_key,
                     &updated_bytes,
-                    crate::bridge::envelope::RowVersion::open(sys_from_for_encode),
+                    crate::bridge::envelope::RowVersion {
+                        sys_from: sys_from_for_encode,
+                        valid_from_ms: valid.from_ms,
+                        valid_until_ms: valid.until_ms,
+                    },
                 ) {
                     Ok(image) => image,
                     Err(error) => return self.response_error(task, error),
@@ -413,6 +442,7 @@ mod tests {
             resolved_sum_targets: &targets,
             deferred_sum_targets: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
         .status
     }
@@ -445,6 +475,7 @@ mod tests {
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &targets,
                 declared_primary_key: None,
+                valid_time: Default::default(),
             },
         );
         assert_eq!(resp.status, Status::Ok);
@@ -488,6 +519,7 @@ mod tests {
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &targets,
                 declared_primary_key: None,
+                valid_time: Default::default(),
             },
         );
         assert_eq!(resp.status, Status::Ok);
@@ -523,6 +555,7 @@ mod tests {
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
         .status
     }
@@ -550,6 +583,7 @@ mod tests {
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &[],
                 declared_primary_key: None,
+                valid_time: Default::default(),
             },
         );
         assert_eq!(resp.status, Status::Error);
@@ -606,6 +640,7 @@ mod tests {
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         assert_eq!(inserted.status, Status::Ok);
 
@@ -625,6 +660,7 @@ mod tests {
                     rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     resolved_sum_targets: &[],
                     declared_primary_key: None,
+                    valid_time: Default::default(),
                 },
             )
             .status

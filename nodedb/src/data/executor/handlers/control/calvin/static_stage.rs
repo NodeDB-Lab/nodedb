@@ -8,7 +8,7 @@ use tracing::{debug, info_span};
 
 use crate::bridge::envelope::{ErrorCode, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::commit_pending::PendingCommit;
+use crate::data::executor::core_loop::commit_pending::{PendingCommit, StagedPlans};
 use crate::data::executor::handlers::control::calvin_reply::CalvinStaging;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TenantId;
@@ -84,6 +84,7 @@ impl CoreLoop {
         // the epoch's time anchor and the transaction's ordinal, so every
         // replica stages the same images.
         let prev_epoch_ms = self.epoch_system_ms;
+        let prev_tenant = self.active_tenant.replace(*tenant_id);
         self.epoch_system_ms = Some(epoch_system_ms);
         self.apply_scope.calvin_txn_ordinal =
             Some(nodedb_types::calvin_txn_ordinal(epoch_system_ms, position));
@@ -103,6 +104,7 @@ impl CoreLoop {
         }));
         self.apply_scope.calvin_txn_ordinal = None;
         self.epoch_system_ms = prev_epoch_ms;
+        self.active_tenant = prev_tenant;
         let (reply, images) = match stage_result {
             Ok(Ok(parts)) => parts,
             Ok(Err(error)) => {
@@ -154,10 +156,11 @@ impl CoreLoop {
         self.calvin.commit_pending.insert(
             (epoch, position, vshard_id),
             PendingCommit {
-                plans: plans.to_vec(),
+                plans: StagedPlans::Inline(plans.to_vec()),
                 tenant_id: *tenant_id,
                 epoch_system_ms,
                 reply,
+                spill_lease: None,
             },
         );
 
@@ -179,7 +182,7 @@ impl CoreLoop {
 impl CoreLoop {
     /// Tell the transaction overlay the source `plan` stages under: `Trigger`
     /// for a body's plan, else the transaction's own.
-    fn begin_calvin_plan_staging(
+    pub(super) fn begin_calvin_plan_staging(
         &mut self,
         task: &ExecutionTask,
         txn_id: crate::types::TxnId,
@@ -526,6 +529,7 @@ mod tests {
                     rls_filters: Vec::new(),
                     resolved_sum_targets: Vec::new(),
                     rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                    valid_time: Default::default(),
                 },
             )],
             CalvinSnapshot {

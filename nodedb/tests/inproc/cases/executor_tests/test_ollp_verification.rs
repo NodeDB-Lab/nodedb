@@ -83,6 +83,7 @@ fn insert_active(ctx: &mut TestCtx, id: &str) {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 }
@@ -116,6 +117,7 @@ fn insert_active_edge(ctx: &mut TestCtx, id: &str, from: &str, to: &str, etype: 
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 }
@@ -152,6 +154,7 @@ fn bulk_update_plan(predicted: Option<Vec<u32>>) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        valid_time: Default::default(),
     })
 }
 

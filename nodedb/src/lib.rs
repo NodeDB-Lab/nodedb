@@ -2,6 +2,9 @@
 
 // Library code propagates errors; tests may unwrap.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+// Deep async layout queries (e.g. raster COPY driver) exceed the default 128
+// limit on the workspace MSRV (Rust 1.94).
+#![recursion_limit = "256"]
 
 //! NodeDB server core: pgwire / HTTP / native transports, the SQL planner
 //! integration, the SPSC bridge to the Data Plane, all storage engines,
@@ -30,7 +33,9 @@ mod error_from_data_plane;
 mod error_from_eval;
 mod error_from_graph;
 mod error_from_spatial;
+mod error_from_valid_time;
 pub mod event;
+pub(crate) mod sync_refusal_classify;
 // The fail-point framework lives in `nodedb-types` so crates below this one
 // (`nodedb-wal` in particular) inject into the same process-wide registry.
 // `nodedb_types::fail_point` resolves in both the type namespace (the module,

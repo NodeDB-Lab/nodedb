@@ -14,8 +14,7 @@
 //!   arithmetic gives it: an overflow is `Infinity`, `Infinity` plus
 //!   `-Infinity` is NaN, as in PostgreSQL.
 //! - A numeric string is the number it spells: an integer, or a `Decimal`
-//!   when it has a fraction. A `DECIMAL` cell is stored as its text, so this
-//!   keeps a `DECIMAL` column exact.
+//!   when it has a fraction, so decimal text adds exactly.
 //! - SUM with only integer inputs is an `Integer` when the total fits `i64`.
 //!   A larger total is a `Decimal`.
 //! - SUM with a numeric input and no float input is a `Decimal`: the exact

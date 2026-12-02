@@ -62,6 +62,14 @@ pub trait EngineRules {
     /// read of an undeclared name resolves to NULL instead of raising
     /// `SqlError::UnknownColumn`.
     fn accepts_undeclared_columns(&self) -> bool;
+    /// True when a bitemporal collection on this engine stores `_ts_system`,
+    /// `_ts_valid_from` and `_ts_valid_until` as its first three row columns.
+    /// A `SELECT *` then returns the triple ahead of the declared columns.
+    fn stores_bitemporal_columns(&self) -> bool;
+    /// The field a read row carries the stored key under, whatever the key
+    /// column is named. `None` when the row carries the key under its own
+    /// column name.
+    fn row_key_field(&self) -> Option<&'static str>;
     /// Columns every collection on this engine carries whether or not the
     /// DDL declares them. A reference to one resolves like a declared column.
     fn implicit_columns(&self) -> &'static [&'static str] {

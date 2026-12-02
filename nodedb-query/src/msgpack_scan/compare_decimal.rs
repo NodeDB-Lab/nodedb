@@ -2,12 +2,11 @@
 
 //! Numeric comparison for a `DECIMAL` column's MessagePack cells.
 //!
-//! MessagePack has no decimal type. A `DECIMAL` cell is the string of its
-//! canonical text, except an integral one above `i64::MAX`, which is a
-//! `uint64`. One column therefore holds strings and integers side by side.
-//! [`compare_field_bytes`] ranks numbers before strings and orders strings
-//! by their bytes, so `5` sorts after `9223372036854775808` and `10` before
-//! `9`. A caller that knows the column is `DECIMAL` compares through here.
+//! A `DECIMAL` cell is the decimal ext, except an integral one above
+//! `i64::MAX`, which is a `uint64`. A cell written as decimal text also
+//! reads as its decimal here. [`compare_field_bytes`] orders text by its
+//! bytes, so `10` sorts before `9` there. A caller that knows the column is
+//! `DECIMAL` compares through here.
 
 use std::cmp::Ordering;
 use std::str::FromStr;
@@ -17,9 +16,12 @@ use rust_decimal::Decimal;
 use super::compare::compare_field_bytes;
 use super::reader::{read_f64, read_integer, read_str};
 
-/// The decimal a MessagePack cell at `offset` stands for: a decimal string,
-/// an integer, or a finite float. `None` for any other cell.
+/// The decimal a MessagePack cell at `offset` stands for: the decimal ext, a
+/// decimal string, an integer, or a finite float. `None` for any other cell.
 pub fn decimal_reading(buf: &[u8], offset: usize) -> Option<Decimal> {
+    if let Some(nodedb_types::Value::Decimal(d)) = super::reader::read_value(buf, offset) {
+        return Some(d);
+    }
     if let Some(text) = read_str(buf, offset) {
         return Decimal::from_str(text.trim())
             .or_else(|_| Decimal::from_scientific(text.trim()))

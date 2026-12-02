@@ -52,6 +52,10 @@ pub(super) fn decode_doc_put(payload: &[u8]) -> crate::Result<Option<DocPut>> {
         event: crate::types::document_event::DocumentPutEvent {
             new_value: put.value,
             old_value: None,
+            // An unstamped put stores its version valid for all time.
+            valid_interval: put.stamp.as_ref().map_or((i64::MIN, i64::MAX), |stamp| {
+                (stamp.valid_from_ms, stamp.valid_until_ms)
+            }),
         },
         stamps: put.stamp.map(|stamp| {
             (

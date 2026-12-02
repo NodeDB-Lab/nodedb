@@ -11,18 +11,19 @@ use nodedb_types::Surrogate;
 
 use super::super::array_read_rows::is_cluster_array_read;
 
-use crate::control::server::exchange::full_scan::{ScanSide, read_set_scan_plan};
-use crate::control::server::exchange::gather::gather_all_vshards;
+use crate::control::server::exchange::gather::{gather_all_vshards, stream_to_response};
 use crate::control::server::exchange::gather_outcome::GatherOutcome;
 use crate::control::server::exchange::owning_core::gather_single_owning_core;
-use crate::control::server::exchange::resolve::capture::DistributedReadCapture;
+use crate::control::server::exchange::resolve::capture::{
+    DistributedReadCapture, push_collection_capture, unmaterialized_probe_collection,
+};
 use crate::control::server::response_translate::hit_key::parse_surrogate_hex;
 use crate::control::server::response_translate::pk_resolve::resolve_surrogate_pks;
 use crate::control::server::response_translate::vector::filter_vector_hits;
 use crate::control::server::shared::authorization::gathered_sources;
 use crate::control::state::SharedState;
 use crate::data::executor::response_codec::{
-    flatten_hybrid_hits_to_relational_rows, flatten_rows_in_context,
+    RowContext, flatten_hybrid_hits_to_relational_rows, flatten_rows_in_context,
     flatten_vector_hits_to_relational_rows, hybrid_hit_surrogates, vector_hit_surrogates,
 };
 
@@ -63,6 +64,16 @@ enum HitShape {
     None,
 }
 
+fn peel_shape_wrappers(mut plan: &PhysicalPlan) -> &PhysicalPlan {
+    loop {
+        match plan {
+            PhysicalPlan::Query(QueryOp::Exchange(ex)) => plan = &ex.child,
+            PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => plan = inner,
+            _ => return plan,
+        }
+    }
+}
+
 /// Whether `plan` emits vector or hybrid search hits, which need their
 /// document body and primary key resolved before any relational operator
 /// reads them.
@@ -70,7 +81,7 @@ pub(in crate::control::server::exchange::resolve) fn emits_search_hits(
     plan: &PhysicalPlan,
 ) -> bool {
     matches!(
-        classify_hit_shape(plan),
+        classify_hit_shape(peel_shape_wrappers(plan)),
         HitShape::Vector | HitShape::Hybrid
     )
 }
@@ -161,147 +172,66 @@ pub(crate) fn provider_scan_of_rows(rows: Vec<u8>, sources: Vec<GatheredSource>)
         distinct: false,
         // Filled rows: the cut they were read at is already applied.
         system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: None,
     })
 }
 
-/// Rows of a materialized child, or a resolution the caller returns as-is.
-pub(in crate::control::server::exchange::resolve) enum ChildRows {
-    /// The child's rows, flattened to the bare relational row shape a
-    /// `ProviderScan{provider: None}` consumes, and the requirements of the
-    /// child they came from.
-    Rows {
-        rows: Vec<u8>,
-        sources: Vec<GatheredSource>,
-    },
-    /// The child resolved to a root `Gathered` / `Stream` result. The caller
-    /// returns it unchanged.
-    Passthrough(Resolved),
+/// A `ProviderScan` referencing a coordinator-spilled `[u32 LE len][row-bytes]`
+/// frame file on local disk. Never sent over the wire.
+pub(crate) fn provider_scan_of_spill(
+    spill_path: std::path::PathBuf,
+    sources: Vec<GatheredSource>,
+) -> PhysicalPlan {
+    PhysicalPlan::Query(QueryOp::ProviderScan {
+        provider: None,
+        rows: Vec::new(),
+        sources,
+        filters: Vec::new(),
+        projection: Vec::new(),
+        computed_columns: Vec::new(),
+        window_functions: Vec::new(),
+        sort_keys: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        system_time: nodedb_types::SystemTimeScope::Current,
+        spill_path: Some(spill_path.to_string_lossy().into_owned()),
+    })
 }
 
-/// Materialize a coordinator-side child plan into relational rows.
-///
-/// Unwraps the converter's `Exchange{Gather}` wrapper, resolves any Exchange
-/// nested inside the body (a `HashJoin` build-side `Broadcast`), gathers the
-/// body across all vShards, finalizes a partial-aggregate payload, and
-/// flattens hit-shaped payloads (vector / hybrid) to columned rows with the
-/// surrogate resolved to the user PK. An in-transaction read records the
-/// child's base collection in `captures` on the vShards it read.
-pub(in crate::control::server::exchange::resolve) async fn materialize_child_rows(
-    state: &SharedState,
-    ctx: ReadScope,
-    captures: &mut Vec<DistributedReadCapture>,
-    input: PhysicalPlan,
-) -> crate::Result<ChildRows> {
-    let ReadScope {
-        database_id,
-        tenant_id,
-        trace_id,
-        txn_id,
-        ..
-    } = ctx;
+/// Rows of a materialized child, flattened to bare relational rows alongside
+/// its authorization requirements.
+pub(in crate::control::server::exchange::resolve) struct ChildRows {
+    pub rows: Vec<u8>,
+    pub sources: Vec<GatheredSource>,
+}
 
-    // The rows replace `input` in the plan, so they carry its requirements
-    // into the authorization of the resolved plan.
-    let sources = gathered_sources(&input, database_id)?;
+struct HitMeta {
+    kind: HitShape,
+    row_context: RowContext,
+    cut: Option<(Vec<u8>, usize)>,
+    collection: String,
+}
 
-    // The converter wraps a sharded body in `Exchange{Gather}`; unwrap
-    // it so the child is the real body plan (a plain body has no
-    // wrapper and routes to its owning vShard directly).
-    let (child, as_aggregate) = match input {
-        PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp {
-            child,
-            mode: ExchangeMode::Gather { as_aggregate },
-        })) => (*child, as_aggregate),
-        other => (other, false),
-    };
-
-    // Resolve any Exchange nested inside the child first (e.g. a
-    // `HashJoin` build-side `Broadcast`) so the plan gathered below is
-    // self-contained — no Exchange can reach a Data-Plane core.
-    let child = match Box::pin(resolve_exchange(state, ctx, child, captures)).await? {
-        Resolved::Plan(p) => *p,
-        // The unwrapped body is not itself a root Gather / stream;
-        // surface these without dropping the caller's tail.
-        Resolved::Gathered(resp, wms, caps) => {
-            return Ok(ChildRows::Passthrough(Resolved::Gathered(resp, wms, caps)));
-        }
-        Resolved::Stream(s) => return Ok(ChildRows::Passthrough(Resolved::Stream(s))),
-    };
-
-    // Classify the body's row shape so the gathered payload is
-    // flattened correctly:
-    //  - `Vector`  → vector/sparse/multivec hits (`{id, distance,
-    //    doc_id, body}`): merge the document `body` to top-level and
-    //    resolve the surrogate to the user PK.
-    //  - `Hybrid`  → RRF fusion hits (`{doc_id: hex, <score alias>}`,
-    //    no body): resolve `doc_id` to the user PK as `id`.
-    //  - `None`    → flat storage rows (document / text `{id, data}`,
-    //    columnar, spatial) or computed rows: the ordinary storage
-    //    flatten already exposes every column.
-    // `collection` and `hit_kind` are captured before the gather
-    // consumes `child`.
-    let hit_kind = classify_hit_shape(&child);
-    // The row shape storage rows arrive in, from the child plan.
-    let row_context = crate::bridge::envelope::describe_row_context(&child);
-    let hit_cut = vector_hit_cut(&child);
-    // Extract the collection from the hit op directly: `collection()`
-    // has no arm for sparse / multi-vector search, so it will yield
-    // `None` and the PK resolver will be handed an empty collection.
-    let hit_collection = hit_collection_name(&child);
-
-    // Record the child's single base collection in the in-transaction
-    // read-set on the vShards it read (mirrors the root Gather arm). Autocommit reads skip the catalog lookup.
-    let probe_collection: Option<String> = if txn_id.is_some() {
-        hit_collection.clone()
-    } else {
-        None
-    };
-
-    // A coordinator-local body (a `ProviderScan` carrying embedded rows, a
-    // nested `PostProcess`) reads no per-shard collection. It runs exactly
-    // once on the coordinator vshard: fanning it to every core returns its
-    // rows once per core.
-    let coordinator_local = child.collection().is_none()
-        && !child.is_sharded_source()
-        && !plan_contains_cluster_partitioned_leaf(&child);
-    let outcome: GatherOutcome = if coordinator_local {
-        gather_single_owning_core(
-            state,
-            tenant_id,
-            database_id,
-            child,
-            nodedb_types::CollectionKey::from_bare(database_id, "").vshard(),
-            trace_id,
-            txn_id,
-        )
-        .await?
-    } else {
-        gather_all_vshards(state, child, ctx).await?
-    };
-
-    // A collection the catalog no longer holds records an absence read.
-    if let Some(coll) = probe_collection {
-        let scan_plan = read_set_scan_plan(
-            state,
-            database_id,
-            tenant_id,
-            ScanSide::read_set_only(&coll),
-        )?;
-        captures.push(DistributedReadCapture {
-            scan_plan,
-            read_vshards: outcome.read_vshards.clone(),
-        });
+fn hit_meta(plan: &PhysicalPlan) -> HitMeta {
+    let inner = peel_shape_wrappers(plan);
+    HitMeta {
+        kind: classify_hit_shape(inner),
+        row_context: crate::bridge::envelope::describe_row_context(inner),
+        cut: vector_hit_cut(inner),
+        collection: hit_collection_name(inner).unwrap_or_default(),
     }
+}
 
-    // Flatten to the bare relational row shape the `ProviderScan` tail
-    // consumes, resolving surrogate→PK for hit-shaped bodies via the
-    // catalog so `SELECT id` returns the user PK, not the surrogate. A
-    // cluster array read's rows pass through unflattened.
-    let coll = hit_collection.unwrap_or_default();
-    let rows = match hit_kind {
+async fn flatten_child_payload(
+    state: &SharedState,
+    ctx: ReadScope<'_>,
+    meta: &HitMeta,
+    merged: Vec<u8>,
+) -> crate::Result<Vec<u8>> {
+    match meta.kind {
         HitShape::Vector => {
-            let merged = outcome.merged_rows(as_aggregate)?;
-            let merged = match &hit_cut {
+            let merged = match &meta.cut {
                 Some((rls_filters, top_k)) => filter_vector_hits(
                     &merged,
                     rls_filters,
@@ -310,31 +240,178 @@ pub(in crate::control::server::exchange::resolve) async fn materialize_child_row
                 )?,
                 None => merged,
             };
-            // Every surrogate the flatten can ask for resolves in one batch.
             let wanted = vector_hit_surrogates(&merged)
                 .into_iter()
                 .map(Surrogate::new);
-            let keys = resolve_surrogate_pks(state, database_id, tenant_id, &coll, wanted).await?;
+            let keys = resolve_surrogate_pks(
+                state,
+                ctx.database_id,
+                ctx.tenant_id,
+                &meta.collection,
+                wanted,
+            )
+            .await?;
             flatten_vector_hits_to_relational_rows(&merged, |surrogate| {
                 keys.get(Surrogate::new(surrogate)).map(str::to_owned)
-            })?
+            })
         }
         HitShape::Hybrid => {
-            let merged = outcome.merged_rows(as_aggregate)?;
             let wanted = hybrid_hit_surrogates(&merged)
                 .into_iter()
                 .map(Surrogate::new);
-            let keys = resolve_surrogate_pks(state, database_id, tenant_id, &coll, wanted).await?;
-            flatten_hybrid_hits_to_relational_rows(&merged, |key| {
+            let keys = resolve_surrogate_pks(
+                state,
+                ctx.database_id,
+                ctx.tenant_id,
+                &meta.collection,
+                wanted,
+            )
+            .await?;
+            Ok(flatten_hybrid_hits_to_relational_rows(&merged, |key| {
                 keys.get(parse_surrogate_hex(key)?).map(str::to_owned)
-            })
+            }))
         }
-        HitShape::ArrayRows => outcome.merged_array()?,
-        HitShape::None => {
-            flatten_rows_in_context(&outcome.merged_rows(as_aggregate)?, row_context)?
+        HitShape::ArrayRows => Ok(merged),
+        HitShape::None => flatten_rows_in_context(&merged, meta.row_context),
+    }
+}
+
+async fn finish_child_rows(
+    state: &SharedState,
+    ctx: ReadScope<'_>,
+    meta: &HitMeta,
+    payload: Vec<u8>,
+    sources: Vec<GatheredSource>,
+) -> crate::Result<ChildRows> {
+    let rows = flatten_child_payload(state, ctx, meta, payload).await?;
+    Ok(ChildRows { rows, sources })
+}
+
+/// Materialize a coordinator-side child plan into relational rows.
+///
+/// Unwraps `Exchange{Gather}` / `Exchange{Broadcast}`, resolves any Exchange
+/// nested inside the body, gathers the body across all vShards, finalizes
+/// a partial-aggregate payload, and flattens hit-shaped payloads to columned
+/// rows with the surrogate resolved to the user PK. An in-transaction read
+/// records each base collection in `captures` on the vShards it read.
+pub(in crate::control::server::exchange::resolve) async fn materialize_child_rows(
+    state: &SharedState,
+    ctx: ReadScope<'_>,
+    captures: &mut Vec<DistributedReadCapture>,
+    input: PhysicalPlan,
+) -> crate::Result<ChildRows> {
+    let sources = gathered_sources(&input, ctx.database_id)?;
+
+    let (child, as_aggregate) = match input {
+        PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp {
+            child,
+            mode: ExchangeMode::Gather { as_aggregate },
+        })) => (*child, as_aggregate),
+        PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp {
+            child,
+            mode: ExchangeMode::Broadcast,
+        })) => (*child, false),
+        other => (other, false),
+    };
+
+    let orig_meta = hit_meta(&child);
+    let mut child_captures = Vec::new();
+    let child = match Box::pin(resolve_exchange(state, ctx, child, &mut child_captures)).await? {
+        Resolved::Plan(p) => {
+            captures.extend(child_captures);
+            match Box::pin(super::txn_source_arm::txn_aggregate(
+                state, ctx, captures, *p,
+            ))
+            .await?
+            {
+                super::txn_source_arm::TxnRewrite::Unchanged(plan) => *plan,
+                super::txn_source_arm::TxnRewrite::Resolved(Resolved::Plan(plan)) => *plan,
+                super::txn_source_arm::TxnRewrite::Resolved(Resolved::Gathered(
+                    resp,
+                    _wms,
+                    caps,
+                )) => {
+                    captures.extend(caps);
+                    return finish_child_rows(
+                        state,
+                        ctx,
+                        &orig_meta,
+                        resp.payload.to_vec(),
+                        sources,
+                    )
+                    .await;
+                }
+                super::txn_source_arm::TxnRewrite::Resolved(Resolved::Stream(stream)) => {
+                    let resp = stream_to_response(stream).await?;
+                    return finish_child_rows(
+                        state,
+                        ctx,
+                        &orig_meta,
+                        resp.payload.to_vec(),
+                        sources,
+                    )
+                    .await;
+                }
+            }
+        }
+        Resolved::Gathered(resp, _wms, caps) => {
+            captures.extend(child_captures);
+            captures.extend(caps);
+            return finish_child_rows(state, ctx, &orig_meta, resp.payload.to_vec(), sources).await;
+        }
+        Resolved::Stream(stream) => {
+            captures.extend(child_captures);
+            let resp = stream_to_response(stream).await?;
+            return finish_child_rows(state, ctx, &orig_meta, resp.payload.to_vec(), sources).await;
         }
     };
-    Ok(ChildRows::Rows { rows, sources })
+
+    let meta = hit_meta(&child);
+    let probe_collection = ctx
+        .txn_id
+        .is_some()
+        .then(|| unmaterialized_probe_collection(&child))
+        .flatten();
+
+    let coordinator_local = (child.collection().is_none()
+        || matches!(
+            &child,
+            PhysicalPlan::Query(QueryOp::Aggregate { input: Some(_), .. })
+        ))
+        && !child.is_sharded_source()
+        && !plan_contains_cluster_partitioned_leaf(&child);
+    let _spill_guard = crate::control::server::exchange::PlanSpillGuard::from_plan(
+        std::sync::Arc::clone(&state.spill_quota),
+        &child,
+    );
+    let outcome: GatherOutcome = if coordinator_local {
+        gather_single_owning_core(
+            state,
+            ctx.tenant_id,
+            ctx.database_id,
+            child,
+            nodedb_types::CollectionKey::from_bare(ctx.database_id, "").vshard(),
+            ctx.trace_id,
+            ctx.txn_id,
+        )
+        .await?
+    } else {
+        gather_all_vshards(state, child, ctx).await?
+    };
+
+    push_collection_capture(
+        state,
+        ctx,
+        probe_collection.as_deref(),
+        &outcome.read_vshards,
+        captures,
+    )?;
+
+    let merged = match meta.kind {
+        HitShape::ArrayRows => outcome.merged_array()?,
+        _ => outcome.merged_rows(as_aggregate)?,
+    };
+    finish_child_rows(state, ctx, &meta, merged, sources).await
 }
 
 /// Resolve a `QueryOp::PostProcess` node: materialize the child's rows on the
@@ -344,7 +421,7 @@ pub(in crate::control::server::exchange::resolve) async fn materialize_child_row
 /// gathered here, so the relational tail never runs per-shard.
 pub(super) async fn resolve_post_process(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     fields: PostProcessFields,
 ) -> crate::Result<Resolved> {
@@ -360,10 +437,7 @@ pub(super) async fn resolve_post_process(
         distinct,
     } = fields;
 
-    let (rows, sources) = match materialize_child_rows(state, ctx, captures, *input).await? {
-        ChildRows::Rows { rows, sources } => (rows, sources),
-        ChildRows::Passthrough(resolved) => return Ok(resolved),
-    };
+    let ChildRows { rows, sources } = materialize_child_rows(state, ctx, captures, *input).await?;
     Ok(Resolved::Plan(Box::new(PhysicalPlan::Query(
         QueryOp::ProviderScan {
             provider: None,
@@ -379,6 +453,7 @@ pub(super) async fn resolve_post_process(
             distinct,
             // Filled rows: the child was read at its own cuts.
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         },
     ))))
 }

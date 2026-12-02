@@ -68,17 +68,24 @@ use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 
-/// The client identity of a columnar row: the schema's primary-key value
-/// when the row carries one that stringifies, else the decimal surrogate.
+/// The client identity of a columnar row: the value of a single-column
+/// primary key when it stringifies, else the decimal surrogate. A composite
+/// key has no one-value string form, so its row takes the surrogate.
 pub(super) fn columnar_row_identity(
     schema: &ColumnarSchema,
     row: &[Value],
     surrogate: u32,
 ) -> RowIdentity {
-    schema
+    let mut key_columns = schema
         .columns
         .iter()
-        .position(|c| c.primary_key)
+        .enumerate()
+        .filter(|(_, c)| c.primary_key);
+    let single = match (key_columns.next(), key_columns.next()) {
+        (Some((idx, _)), None) => Some(idx),
+        _ => None,
+    };
+    single
         .and_then(|idx| row.get(idx))
         .and_then(value_to_pk_string)
         .map(RowIdentity::from_user_key)
@@ -142,7 +149,7 @@ impl CoreLoop {
             collection.to_string(),
         );
 
-        let schema = match self.columnar_engine_schema(task, tid, collection) {
+        let schema = match self.columnar_engine_schema(task, tid, txn_id, collection) {
             Ok(s) => s,
             Err(resp) => return resp,
         };
@@ -225,7 +232,7 @@ impl CoreLoop {
         // Column-name -> index resolution needs the schema; the resolver
         // already validates the engine + PK requirement and clones the schema,
         // but fetch it once here for the update application below.
-        let schema = match self.columnar_engine_schema(task, tid, collection) {
+        let schema = match self.columnar_engine_schema(task, tid, txn_id, collection) {
             Ok(s) => s,
             Err(resp) => return resp,
         };
@@ -347,7 +354,7 @@ impl CoreLoop {
         filter_bytes: &[u8],
         system_as_of: Option<i64>,
     ) -> Result<Vec<(u32, Vec<Value>)>, Response> {
-        let schema = self.columnar_engine_schema(task, tid, collection)?;
+        let schema = self.columnar_engine_schema(task, tid, txn_id, collection)?;
 
         let filter_predicates: Vec<ScanFilter> = if filter_bytes.is_empty() {
             Vec::new()
@@ -379,14 +386,27 @@ impl CoreLoop {
         // appends below.
         let mut matched: Vec<ColumnarMatchedRow> = Vec::new();
         let crs = self.crs_context();
-        let predicates = block_predicates(&schema, &filter_predicates, &[]);
+        // A stored row reads the backfill of each column the transaction added.
+        let pending_cells = match self.columnar_pending_layout(&coll_key, Some(txn_id)) {
+            Ok(layout) => layout.map(|(_, cells)| cells).unwrap_or_default(),
+            Err(e) => return Err(self.response_error(task, e)),
+        };
+        // The engine's blocks hold no pending column, so no block predicate
+        // names one. The row filter below decides such a predicate.
+        let engine_columns = schema.columns.len().saturating_sub(pending_cells.len());
+        let mut predicates = block_predicates(&schema, &filter_predicates, &[]);
+        predicates.retain(|p| p.col_idx < engine_columns);
         let base = self.for_each_columnar_row_at(
             &coll_key,
             system_as_of,
             &predicates,
             "columnar_txn_dml_resolve",
             |row| {
-                let CurrentColumnarRow { surrogate, values } = row;
+                let CurrentColumnarRow {
+                    surrogate,
+                    mut values,
+                } = row;
+                values.extend_from_slice(&pending_cells);
                 if !filter_predicates.is_empty()
                     && !row_matches_filters(&values, &schema, &filter_predicates, &crs)?
                 {
@@ -426,43 +446,6 @@ impl CoreLoop {
             .into_iter()
             .filter_map(|(surrogate, row, _)| surrogate.map(|s| (s.0, row)))
             .collect())
-    }
-
-    /// Fetch and clone the columnar engine schema for `collection`, enforcing
-    /// the same PRIMARY KEY requirement the durable columnar mutation handlers
-    /// enforce (`execute_columnar_update` / `execute_columnar_delete`) so a
-    /// no-PK columnar UPDATE/DELETE fails at the statement inside a
-    /// transaction exactly as it fails in autocommit — keeping statement-time
-    /// success/failure aligned with COMMIT replay.
-    pub(super) fn columnar_engine_schema(
-        &self,
-        task: &ExecutionTask,
-        tid: u64,
-        collection: &str,
-    ) -> Result<ColumnarSchema, Response> {
-        let engine_key = (
-            task.request.database_id,
-            TenantId::new(tid),
-            collection.to_string(),
-        );
-        let Some(engine) = self.columnar_engines.get(&engine_key) else {
-            return Err(self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: format!("columnar engine not found for collection '{collection}'"),
-                },
-            ));
-        };
-        let schema = engine.schema().clone();
-        if !schema.columns.iter().any(|c| c.primary_key) {
-            return Err(self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: "columnar UPDATE/DELETE requires a PRIMARY KEY column".into(),
-                },
-            ));
-        }
-        Ok(schema)
     }
 
     /// Encode the shared `{"affected": N}` payload columnar predicate DML

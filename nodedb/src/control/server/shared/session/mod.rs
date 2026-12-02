@@ -8,6 +8,8 @@ mod commit_calvin;
 mod commit_fence;
 pub mod conn_scope;
 pub mod connection;
+pub mod connection_alloc;
+pub mod connection_stream;
 pub mod cross_shard_mode;
 mod cursor;
 pub mod cursor_spill;
@@ -21,9 +23,10 @@ pub mod deadline;
 pub mod ephemeral_sequence;
 pub mod expand_pages;
 pub mod expander_stage;
+pub mod forwarded_stream;
 pub mod hold_owner;
 mod hot_key;
-mod leader_forward;
+pub(crate) mod leader_forward;
 pub mod lifecycle;
 mod listen;
 mod live;
@@ -50,6 +53,7 @@ pub mod statement_timeout;
 mod store;
 pub mod temp_tables;
 mod transaction;
+mod txn_ctx;
 pub mod txn_expand;
 pub mod txn_snapshot;
 
@@ -59,6 +63,7 @@ pub mod prepared_cache;
 pub use self::connection::{
     ConnectionId, ConnectionIdError, ConnectionMetadata, ConnectionRegistrationError, SessionId,
 };
+pub use self::connection_alloc::{ConnectionAllocationError, ConnectionIdAllocator};
 pub use self::cross_shard_mode::{CrossShardTxnMode, parse_value as parse_cross_shard_value};
 pub use self::deadline::{
     StatementDeadline, statement_budget, statement_deadline, statement_deadline_ms,
@@ -81,7 +86,8 @@ pub use self::staging_gate::{
 };
 pub(crate) use self::state::now_unix_ms;
 pub use self::state::{
-    ConnSession, CursorState, PendingFieldInference, PendingOffsetCommit, TransactionState,
+    ConnSession, CursorState, DpStagedMarker, PendingFieldInference, PendingOffsetCommit,
+    TransactionState,
 };
 pub use self::statement_timeout::{InvalidStatementTimeout, parse_statement_timeout};
 pub use self::store::SessionStore;

@@ -5,8 +5,8 @@
 //! Exhaustive over [`PhysicalPlan`] and every engine's own op enum (one
 //! module per engine). Each variant resolves to one outcome: **Inject**
 //! (op reads rows, plan carries a filter slot), **Refuse** (protected read
-//! with no filter slot, or a write whose post-image isn't carried —
-//! `Error::PlanError`), **Admit** (write carries its image in full, policy
+//! with no filter slot, `Error::PlanError`, or a write whose post-image
+//! isn't carried, `Error::PolicyUnenforceable`), **Admit** (write carries its image in full, policy
 //! evaluated, violation → `Error::RejectedAuthz`), or **No-op** (DDL/
 //! maintenance, no stored row touched). A write is never a silent no-op.
 //!
@@ -237,20 +237,20 @@ pub(super) mod test_support {
         store
     }
 
-    /// Assert the injector refused the write with a typed plan error naming
-    /// `collection`.
+    /// Assert the injector refused the write with a typed policy refusal
+    /// naming `collection`.
     pub(in crate::control::planner::rls_injection) fn assert_write_refused(
         result: crate::Result<()>,
         collection: &str,
     ) {
         match result {
-            Err(crate::Error::PlanError { detail }) => {
+            Err(crate::Error::PolicyUnenforceable { detail }) => {
                 assert!(
                     detail.contains(collection) && detail.contains("write policy"),
                     "refusal must name the collection and the write policy; got {detail}"
                 )
             }
-            other => panic!("expected PlanError write refusal, got {other:?}"),
+            other => panic!("expected PolicyUnenforceable write refusal, got {other:?}"),
         }
     }
 

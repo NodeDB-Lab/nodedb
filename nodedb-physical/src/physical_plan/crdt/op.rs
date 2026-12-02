@@ -4,9 +4,26 @@
 
 use nodedb_types::{QualifiedCollection, Surrogate};
 
-use crate::physical_plan::document::ReturningSpec;
+use crate::physical_plan::document::{ReturningSpec, ValidTimeChange};
 
 use super::write_verb::CrdtWriteVerb;
+
+/// One document target inside [`CrdtOp::DocDeleteMany`].
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub struct CrdtDeleteTarget {
+    pub document_id: String,
+    /// `None` when the key is unbound in its database: no row matches.
+    pub surrogate: Option<Surrogate>,
+}
 
 /// CRDT engine physical operations.
 #[derive(
@@ -54,6 +71,10 @@ pub enum CrdtOp {
         constraint_version_required: u64,
         /// Optional preview fence. `None` applies without a fence.
         expected_frontier_digest: Option<[u8; 32]>,
+        /// The valid-time change the row version this delta writes takes.
+        /// The default keeps the stored interval, and a fresh row gets all
+        /// time. A CRDT row body never carries valid time, so it rides here.
+        valid_time: ValidTimeChange,
     },
 
     /// External sync delta carrying server-derived identity and catalog-owned
@@ -74,6 +95,13 @@ pub enum CrdtOp {
         auth_seq_no: u64,
         delta_signature: [u8; 32],
         signing_required: bool,
+        /// The valid-time change from the delta's envelope interval. See
+        /// `Apply::valid_time`.
+        valid_time: ValidTimeChange,
+        /// The delta changes the row's valid interval only. `delta` is
+        /// empty, and the apply writes a new version of the existing row
+        /// with its current body and `valid_time`. A missing row refuses it.
+        interval_only: bool,
     },
 
     /// Import a per-collection Loro snapshot into the tenant CRDT engine.
@@ -230,6 +258,10 @@ pub enum CrdtOp {
         partial: bool,
         /// The SQL statement that produced this write; decides the command tag.
         verb: CrdtWriteVerb,
+        /// The valid-time change the row version this write stores takes.
+        /// The default keeps the stored interval, and a fresh row gets all
+        /// time. A CRDT row body never carries valid time, so it rides here.
+        valid_time: ValidTimeChange,
         /// When `Some`, return the STORED post-image of the upserted row —
         /// projected per spec. Carried across replication so a replay
         /// re-executes this write for the originating request, not just for
@@ -271,5 +303,45 @@ pub enum CrdtOp {
         collection: QualifiedCollection,
         document_id: String,
         delta: Vec<u8>,
+        /// The previewed write changes the row's valid interval only. `delta`
+        /// is empty, and both images are the row as it is.
+        interval_only: bool,
+    },
+
+    /// Remove every row of a CRDT document collection: `TRUNCATE` on a
+    /// `crdt = true` collection.
+    ///
+    /// Each live row leaves the sparse store with its full cascade. Its row
+    /// in the collection's Loro document takes a tombstone, and a delete
+    /// event names it. The Data Plane enumerates the rows at apply time, so
+    /// every replica removes the rows its own log holds at that point.
+    ///
+    /// Appended to preserve every existing enum discriminator.
+    DocTruncate {
+        collection: QualifiedCollection,
+        /// `TRUNCATE ... RESTART IDENTITY`. The Control Plane resets the
+        /// collection's sequences after the commit.
+        restart_identity: bool,
+        /// The collection's declared `PRIMARY KEY` column, when it has one.
+        /// Names the column each removed row's identity is read from.
+        declared_primary_key: Option<String>,
+    },
+
+    /// Delete a batch of document rows by key: tombstone each bound target in
+    /// the collection's Loro doc and remove it from the sparse document store.
+    ///
+    /// Appended to preserve every existing enum discriminator.
+    DocDeleteMany {
+        collection: QualifiedCollection,
+        targets: Vec<CrdtDeleteTarget>,
+        /// When `Some`, return the STORED pre-image of each deleted row —
+        /// projected per spec. Carried across replication — see
+        /// `DocUpsert::returning`.
+        #[serde(default)]
+        returning: Option<ReturningSpec>,
+        /// RLS read filters gating the rows `returning` emits — same contract
+        /// as `DocUpsert::rls_filters`.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
     },
 }

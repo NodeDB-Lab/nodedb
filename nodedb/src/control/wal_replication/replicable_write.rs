@@ -171,6 +171,7 @@ mod tests {
                 rls_write_check: RlsWriteCheck::from_injected(vec![1, 2, 3]),
                 resolved_sum_targets: Vec::new(),
                 deferred_sum_targets: Vec::new(),
+                valid_time: Default::default(),
             });
         assert!(ReplicableWrite::decide_for_replication(&plan).is_ok());
     }

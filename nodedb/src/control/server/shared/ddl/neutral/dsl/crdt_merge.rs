@@ -118,6 +118,8 @@ pub async fn crdt_merge(
         // Server-side merge result, not a replicated peer sync — no fence.
         constraint_version_required: 0,
         expected_frontier_digest: None,
+        // A merge keeps the target row's interval.
+        valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
     });
     let task = PhysicalTask {
         tenant_id,

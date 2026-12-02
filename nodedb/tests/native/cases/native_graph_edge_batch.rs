@@ -219,6 +219,39 @@ async fn a_request_over_the_edge_cap_is_refused_whole() {
     );
 }
 
+/// A native batch judges each edge's valid time by the rule SQL uses. An
+/// UNTIL without a VALID_TIME and an empty interval refuse the whole batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_edge_with_a_bad_valid_interval_is_refused_whole() {
+    let server = NativeTestServer::start().await;
+    let mut client = Client::connect(&server).await;
+    client.sql("CREATE COLLECTION nb_valid").await;
+
+    let mut until_alone = writes(2);
+    until_alone[1].valid_until_ms = Some(2_000);
+    let mut empty = writes(2);
+    empty[1].valid_from_ms = Some(2_000);
+    empty[1].valid_until_ms = Some(2_000);
+    for (what, edges, phrase) in [
+        ("an UNTIL alone", until_alone, "UNTIL needs VALID_TIME"),
+        ("an empty interval", empty, "UNTIL must be after VALID_TIME"),
+    ] {
+        let response = client.put("nb_valid", edges).await;
+        assert_eq!(
+            response.status,
+            ResponseStatus::Error,
+            "{what} must be refused: {response:?}"
+        );
+        let error = response.error.expect("a refusal carries its error");
+        assert!(error.message.contains(phrase), "{what}: {error:?}");
+        assert!(error.message.contains("nb_valid"), "{what}: {error:?}");
+    }
+    assert!(
+        client.neighbors("nb_valid", "src0", "out").await.is_empty(),
+        "a refused batch writes none of its edges"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_malformed_request_names_its_fault() {
     let server = NativeTestServer::start().await;

@@ -945,6 +945,7 @@ mod tests {
             upper: upper.map(|b| b.to_vec()),
             limit: 0,
             rls_filters: Vec::new(),
+            with_valid_time: false,
         })
     }
 

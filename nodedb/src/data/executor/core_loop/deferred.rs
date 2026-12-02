@@ -24,6 +24,9 @@ pub(in crate::data::executor) struct DeferredWrite {
     pub source: EventSource,
     pub new_value: Option<Vec<u8>>,
     pub old_value: Option<Vec<u8>>,
+    /// The stored valid interval of the version an insert or update wrote.
+    /// `None` for a delete.
+    pub valid_interval: Option<(i64, i64)>,
     /// The image that did not render; its slot above is `None`.
     pub image_fault: Option<crate::event::image_fault::ImageFault>,
 }
@@ -68,6 +71,7 @@ impl CoreLoop {
                 old_value: write.old_value.map(|v| Arc::from(v.as_slice())),
                 system_time_ms,
                 valid_time_ms,
+                valid_interval: write.valid_interval,
                 user_id: None,
                 statement_digest: None,
                 commit_hlc,

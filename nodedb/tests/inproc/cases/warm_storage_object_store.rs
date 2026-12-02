@@ -255,13 +255,14 @@ async fn snapshot_bytes_roundtrip_write_and_restore() {
         snapshot_store: &store,
         cold_store: None,
         encryption_key: &encryption_key,
+        wal_first_lsn: None,
     };
     let result = execute_restore(&data_dir, &source).await.unwrap();
     assert_eq!(result.snapshot_id, meta.snapshot_id);
     assert_eq!(result.cores_restored, 1);
     assert_eq!(result.applied_high_lsn.as_u64(), 99);
-    // Four captured files plus the WAL seed segment.
-    assert_eq!(result.files_restored, 5);
+    // Four captured files plus the WAL seed segment and data_plane_cores marker.
+    assert_eq!(result.files_restored, 6);
 
     for (path, bytes) in [
         ("sparse/core-0.redb", b"sparse".as_slice()),

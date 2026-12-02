@@ -21,11 +21,14 @@
 
 mod array;
 mod array_restore;
+mod array_stamp;
 mod crdt;
 mod crdt_admission;
 mod crdt_doc;
+mod crdt_interval;
 mod crdt_list;
 mod crdt_ordered;
+mod crdt_project;
 mod kv;
 pub(in crate::data::executor) mod kv_put;
 mod kv_restore;

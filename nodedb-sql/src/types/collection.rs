@@ -89,6 +89,19 @@ impl CollectionInfo {
     pub fn open_schema_for(engine: EngineType) -> bool {
         crate::engine_rules::resolve_engine_rules(engine).accepts_undeclared_columns()
     }
+
+    /// True when every row stores `_ts_system`, `_ts_valid_from` and
+    /// `_ts_valid_until` at positions 0 to 2, ahead of `columns`.
+    pub fn stores_bitemporal_columns(&self) -> bool {
+        self.bitemporal
+            && crate::engine_rules::resolve_engine_rules(self.engine).stores_bitemporal_columns()
+    }
+
+    /// The field a read row carries the stored key under, when that field
+    /// is not the key column's own name.
+    pub fn row_key_field(&self) -> Option<&'static str> {
+        crate::engine_rules::resolve_engine_rules(self.engine).row_key_field()
+    }
 }
 
 /// Secondary index metadata surfaced to the SQL planner.

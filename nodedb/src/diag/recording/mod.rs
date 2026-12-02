@@ -10,6 +10,7 @@
 
 mod array_sync;
 mod audit;
+mod boot_judge;
 mod calvin_frozen;
 mod catalog;
 mod change_feed;
@@ -23,6 +24,7 @@ mod event_image;
 mod held_entry;
 mod index_rebuild;
 mod ingest;
+mod install_fence;
 mod kv_expiry;
 mod lease;
 mod mirror;
@@ -36,6 +38,7 @@ mod retention;
 mod shared;
 mod spill;
 mod storage_bytes;
+mod sync_frame;
 mod vector;
 mod vector_build;
 mod version_cleanup;
@@ -46,6 +49,7 @@ pub use audit::{
     audit_flush_not_persisted, audit_prune_not_applied, audit_wal_append_failed,
     audit_wal_not_truncated, security_bus_lagged, security_bus_rows_not_recorded,
 };
+pub use boot_judge::{redo_boundary_missing, redo_event_source_unknown};
 pub use calvin_frozen::calvin_frozen_reply_store_failed;
 pub use catalog::{
     catalog_apply_orphan_row, consumer_group_offsets_retained, metadata_apply_wedged,
@@ -61,7 +65,7 @@ pub use crdt::{
     constraint_install_deferred, crdt_dead_letter_not_enqueued, crdt_dead_letter_not_restored,
     crdt_dead_letter_not_stored, history_compaction_not_applied,
 };
-pub use crs::custom_crs_set_not_applied;
+pub use crs::{custom_crs_set_digest_unencoded, custom_crs_set_not_applied};
 pub use cut_barrier::cut_barrier_not_placed;
 pub use data_plane::{
     calvin_apply_halted, calvin_completion_timeout, calvin_stage_refused_internal,
@@ -71,12 +75,14 @@ pub use data_plane::{
 pub use event_image::{strict_row_image_unrendered, timeseries_row_image_undecodable};
 pub use held_entry::{apply_panicked, held_entry_debt_not_recorded, redo_entry_malformed};
 pub use index_rebuild::{
-    IndexRebuildTarget, TextIndexStepTarget, index_rebuild_not_installed, text_index_step_owed,
+    DocIndexStepTarget, IndexRebuildTarget, TextIndexStepTarget, doc_index_step_deferred,
+    index_rebuild_not_installed, text_index_step_owed,
 };
 pub use ingest::{
     ilp_invalid_utf8_drop, ilp_killed_session_lines_refused, ilp_line_read_drop,
     wal_catchup_record_misnamed,
 };
+pub use install_fence::{stored_collection_name_malformed, stream_key_undeclared};
 pub use kv_expiry::kv_reap_entry_unusable;
 pub use lease::{
     ddl_cleanup_not_completed, descriptor_drain_not_ended, descriptor_lease_not_renewed,
@@ -95,8 +101,7 @@ pub use raft_apply::{
 pub use read_cut::ordinal_reservation_leaked;
 pub use recovery::{
     batch_insert_without_surrogates, fts_index_update_failed, orphaned_index_entry_after_delete,
-    replay_record_unapplied, strict_row_undecodable, wal_archival_failed_truncation_held,
-    write_acked_without_durability,
+    strict_row_undecodable, wal_archival_failed_truncation_held, write_acked_without_durability,
 };
 pub use redo_stream::{
     redo_abandon_given_up, redo_changes_unstaged, redo_snapshot_debt_not_recorded,
@@ -109,6 +114,7 @@ pub use storage_bytes::{
     storage_bytes_residue, storage_bytes_sample_failed, storage_bytes_underflow,
     storage_share_peer_skipped,
 };
+pub use sync_frame::{sync_frame_body_undecodable, sync_frame_undecodable};
 pub use vector::vector_index_not_applied;
 pub use vector_build::{
     VectorBuildTarget, vector_build_failed, vector_builder_disconnected,

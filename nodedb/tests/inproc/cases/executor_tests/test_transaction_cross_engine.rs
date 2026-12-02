@@ -37,6 +37,7 @@ fn transaction_edge_put_committed() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
     send_ok(
@@ -56,6 +57,7 @@ fn transaction_edge_put_committed() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -78,6 +80,7 @@ fn transaction_edge_put_committed() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Graph(GraphOp::EdgePut {
                 collection: nodedb_types::QualifiedCollection::new(
@@ -138,6 +141,7 @@ fn a_refused_transaction_leaves_no_edge() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
     send_ok(
@@ -157,6 +161,7 @@ fn a_refused_transaction_leaves_no_edge() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -231,6 +236,7 @@ fn a_refused_transaction_leaves_neither_doc_nor_edge() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
     send_ok(
@@ -250,6 +256,7 @@ fn a_refused_transaction_leaves_neither_doc_nor_edge() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -272,6 +279,7 @@ fn a_refused_transaction_leaves_neither_doc_nor_edge() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Graph(GraphOp::EdgePut {
                 collection: nodedb_types::QualifiedCollection::new(

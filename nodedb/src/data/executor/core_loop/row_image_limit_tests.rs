@@ -110,6 +110,7 @@ fn insert(value: Vec<u8>) -> DocumentOp {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     }
 }
 
@@ -124,6 +125,7 @@ fn put(value: Vec<u8>) -> DocumentOp {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     }
 }
 
@@ -140,6 +142,7 @@ fn update(field: &str, value: String) -> DocumentOp {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     }
 }
 
@@ -154,6 +157,8 @@ fn upsert(value: Vec<u8>) -> DocumentOp {
         returning: None,
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
+        valid_time: None,
+        on_conflict_valid_time: Default::default(),
     }
 }
 
@@ -317,6 +322,13 @@ fn strict_mode_with_added_column() -> StorageMode {
     };
     let mut added = ColumnDef::nullable("added", ColumnType::String);
     added.default = Some(format!("'{}'", "d".repeat(1000)));
+    // The ALTER stores the evaluated DEFAULT as the backfill older rows read.
+    added.backfill = Some(
+        nodedb_types::columnar::ColumnBackfill::from_value(&nodedb_types::Value::String(
+            "d".repeat(1000),
+        ))
+        .expect("encodes"),
+    );
     added.added_at_version = 2;
     schema.columns.push(added);
     schema.version = 2;

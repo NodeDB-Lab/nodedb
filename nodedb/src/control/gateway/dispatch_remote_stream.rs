@@ -73,6 +73,10 @@ pub(super) async fn dispatch_remote_stream(
         trace_id,
         txn_id: None,
         linearizable,
+        // A streamed route is a single-collection scan. It holds no set
+        // operation, so no requester evaluates a computed column here.
+        requester: None,
+        allow_local_spill: false,
     };
     let plan = match Box::pin(crate::control::server::exchange::resolve_exchange_in_plan(
         shared, plan, scope,
@@ -135,6 +139,8 @@ pub(super) async fn dispatch_remote_stream(
         vshard_id: scoped_vshard,
         read_groups,
         user_roles,
+        // The leg keeps the client's stream on the leader's cores.
+        stream: crate::control::server::shared::session::forwarded_stream::current_on_wire(),
     });
 
     debug!(

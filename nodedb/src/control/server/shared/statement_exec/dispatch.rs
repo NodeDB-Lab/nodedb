@@ -17,7 +17,7 @@ use crate::control::gateway::router::is_task_vshard_scoped;
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::{AuthenticatedIdentity, Permission, required_permission};
 use crate::control::server::exchange::resolve::{Resolved, resolve_and_materialize};
-use crate::control::server::exchange::{DistributedReadCapture, ReadScope};
+use crate::control::server::exchange::{DistributedReadCapture, ReadRequester, ReadScope};
 use crate::control::server::shared::authorization::{AuthorizedTask, authorize_task_set};
 use crate::control::server::shared::clone_read::{
     CloneReadInterceptParams, CloneReadOutcome, maybe_intercept_clone_read,
@@ -47,9 +47,9 @@ impl DispatchedTask {
 }
 
 /// Authorize one task with no clone-write check. Used only for the
-/// Control-Plane orchestrated plans (`InsertSelect`, `Merge`,
-/// `UpdateFromJoin`, a governed predicate resolution, array DDL, a cluster
-/// array op), which are never clone-write shapes.
+/// Control-Plane orchestrated plans (`Merge`, `UpdateFromJoin`, a governed
+/// predicate resolution, array DDL, a cluster array op), which are never
+/// clone-write shapes.
 pub(crate) fn authorize_one_task(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -82,65 +82,25 @@ pub(crate) async fn dispatch_statement_task(
     identity: &AuthenticatedIdentity,
     mut task: PhysicalTask,
 ) -> crate::Result<DispatchedTask> {
-    if let PhysicalPlan::Document(DocumentOp::InsertSelect { .. }) = &task.plan {
-        let authorized = authorize_one_task(state, identity, &task)?;
-        let response =
-            crate::control::insert_select::run_authorized_insert_select(state, authorized).await?;
-        return Ok(DispatchedTask::answered(response));
-    }
-
-    // Autocommit `MERGE` orchestrates on the Control Plane.
-    if let PhysicalPlan::Document(DocumentOp::Merge {
-        target_collection: _,
-        source: _,
-        source_alias: _,
-        target_join_col: _,
-        source_join_col: _,
-        clauses: _,
-        returning: _,
-        resolved_inserts: None,
-        resolved_insert_identities: _,
-        source_rows: _,
-        rls_filters: _,
-        rls_write_check: _,
-        resolved_sum_targets: _,
-        declared_primary_key: _,
-        target_system_time: _,
-    }) = &task.plan
-    {
-        let authorized = authorize_one_task(state, identity, &task)?;
-        let response =
-            crate::control::merge_orchestrator::run_authorized_merge(state, authorized).await?;
-        return Ok(DispatchedTask::answered(response));
-    }
-
-    // Autocommit `UPDATE ... FROM <source>` scans the source on its own core
-    // and ships it into the plan, since the source's vShard can live on a
-    // different core.
-    if let PhysicalPlan::Document(DocumentOp::UpdateFromJoin {
-        target_collection: _,
-        source: _,
-        source_alias: _,
-        target_join_col: _,
-        source_join_col: _,
-        updates: _,
-        target_filters: _,
-        returning: _,
-        source_rows: None,
-        rls_filters: _,
-        rls_write_check: _,
-        resolved_sum_targets: _,
-        declared_primary_key: _,
-        target_system_time: _,
-    }) = &task.plan
-    {
-        let authorized = authorize_one_task(state, identity, &task)?;
-        let response =
-            crate::control::update_from_join_orchestrator::run_authorized_update_from_join(
-                state, authorized,
-            )
-            .await?;
-        return Ok(DispatchedTask::answered(response));
+    if matches!(
+        &task.plan,
+        PhysicalPlan::Document(
+            DocumentOp::InsertSelect { .. }
+                | DocumentOp::Merge {
+                    resolved_inserts: None,
+                    ..
+                }
+                | DocumentOp::UpdateFromJoin {
+                    source_rows: None,
+                    ..
+                }
+        )
+    ) {
+        return Err(crate::Error::Internal {
+            detail: "autocommit INSERT ... SELECT / MERGE / UPDATE ... FROM must execute inside \
+                     an implicit transaction"
+                .into(),
+        });
     }
 
     // A governed predicate resolves to a concrete row set before proposing.
@@ -195,12 +155,17 @@ pub(crate) async fn dispatch_statement_task(
         });
     }
 
+    let mut spill_guard =
+        crate::control::server::exchange::PlanSpillGuard::new(Arc::clone(&state.spill_quota));
+    let requester = ReadRequester::for_statement(identity);
     let scope = ReadScope {
         database_id: task.database_id,
         tenant_id: task.tenant_id,
         trace_id: TraceId::ZERO,
         txn_id: task.txn_id,
         linearizable,
+        requester: Some(&requester),
+        allow_local_spill: true,
     };
     match resolve_and_materialize(state, identity, task.plan, scope).await? {
         Resolved::Gathered(response, _watermarks, distributed_reads) => {
@@ -210,6 +175,7 @@ pub(crate) async fn dispatch_statement_task(
             });
         }
         Resolved::Plan(resolved_plan) => {
+            spill_guard.collect_from_plan(&resolved_plan);
             task.plan = *resolved_plan;
         }
         // A materialized statement gathers the stream into one response.

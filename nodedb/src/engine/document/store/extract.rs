@@ -90,6 +90,16 @@ fn rmpv_scalar_to_string(val: &rmpv::Value) -> Option<String> {
         rmpv::Value::Boolean(b) => Some(b.to_string()),
         rmpv::Value::F32(f) => Some(f.to_string()),
         rmpv::Value::F64(f) => Some(f.to_string()),
+        rmpv::Value::Binary(b) => Some(base64_encode(b)),
+        // A decimal files under its normalized text, so `1.5` and `1.50`
+        // share one key. A probe on a decimal literal reads the same text.
+        rmpv::Value::Ext(ext_type, payload) => {
+            match nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload)? {
+                nodedb_types::Value::Decimal(d) => Some(d.normalize().to_string()),
+                nodedb_types::Value::Uuid(u) => Some(u),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -155,32 +165,20 @@ pub(crate) fn rmpv_to_json(val: &rmpv::Value) -> serde_json::Value {
             }
             serde_json::Value::Object(obj)
         }
-        rmpv::Value::Ext(_, _) => serde_json::Value::Null,
+        // An instant, a UUID or a decimal renders as its JSON text. Any
+        // other ext has no JSON form.
+        rmpv::Value::Ext(ext_type, payload) => {
+            let typed = match nodedb_types::json_msgpack::instant_from_ext(*ext_type, payload) {
+                Some((kind, micros)) => Some(kind.from_micros(micros)),
+                None => nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload),
+            };
+            typed.map_or(serde_json::Value::Null, serde_json::Value::from)
+        }
     }
 }
 
 fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        result.push(CHARS[((n >> 18) & 0x3F) as usize] as char);
-        result.push(CHARS[((n >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[((n >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(n & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD_NO_PAD, data)
 }
 
 #[cfg(test)]
@@ -231,5 +229,14 @@ mod tests {
         assert_eq!(recovered["array"][0], 1);
         assert_eq!(recovered["array"][1], "two");
         assert_eq!(recovered["nested"]["a"]["b"], 3);
+    }
+
+    #[test]
+    fn binary_values_extract_and_render_as_unpadded_base64() {
+        let raw = rmpv::Value::Binary(vec![1, 2]);
+        assert_eq!(rmpv_scalar_to_string(&raw).as_deref(), Some("AQI"));
+        assert_eq!(rmpv_to_json(&raw), serde_json::json!("AQI"));
+        let full = rmpv::Value::Binary(vec![1, 2, 255]);
+        assert_eq!(rmpv_scalar_to_string(&full).as_deref(), Some("AQL/"));
     }
 }

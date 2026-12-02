@@ -372,6 +372,7 @@ async fn handle_scan(cmd: &RespCommand, session: &RespSession, state: &SharedSta
         sort_keys: Vec::new(),
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        sync_envelopes: false,
     });
 
     match dispatch_kv(state, session, plan).await {
@@ -412,6 +413,7 @@ async fn handle_keys(cmd: &RespCommand, session: &RespSession, state: &SharedSta
         sort_keys: Vec::new(),
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        sync_envelopes: false,
     });
 
     match dispatch_kv(state, session, plan).await {
@@ -445,6 +447,7 @@ async fn handle_dbsize(session: &RespSession, state: &SharedState) -> RespValue 
         sort_keys: Vec::new(),
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        sync_envelopes: false,
     });
 
     match dispatch_kv(state, session, plan).await {

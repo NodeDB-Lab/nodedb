@@ -8,6 +8,9 @@ use nodedb_types::Value;
 use nodedb_types::columnar::StrictSchema;
 
 use crate::bridge::envelope::ErrorCode;
+use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::doc_config_key::DocConfigKey;
+use crate::data::executor::handlers::transaction::redo_apply::fit_stored_rewrite;
 use crate::data::executor::handlers::upsert::merge::{apply_on_conflict_updates, merge_values};
 
 /// The merged row an upsert stores, as the MessagePack body
@@ -40,12 +43,14 @@ pub(in crate::data::executor) fn decode_stored_row(
 }
 
 /// Merge the incoming `value` into `existing`: the `ON CONFLICT DO UPDATE
-/// SET` assignments evaluated against `existing` when there are any, else
-/// the plain field merge `UPSERT INTO` uses.
+/// SET` assignments evaluated against `existing` when `assigns`, else the
+/// plain field merge `UPSERT INTO` uses. `assigns` holds for a `DO UPDATE
+/// SET` that names only valid-time columns, which leaves the fields alone.
 pub(in crate::data::executor) fn merge_upsert_body(
     existing: Value,
     value: &[u8],
     on_conflict_updates: &[(String, UpdateValue)],
+    assigns: bool,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<MergedUpsert, ErrorCode> {
     let new_val =
@@ -54,18 +59,18 @@ pub(in crate::data::executor) fn merge_upsert_body(
                 detail: "failed to decode upsert value from msgpack".into(),
             }
         })?;
-    let assigned: Vec<String> = if on_conflict_updates.is_empty() {
+    let assigned: Vec<String> = if assigns {
+        crate::data::executor::handlers::write_body::assigned_names(on_conflict_updates)
+    } else {
         match &new_val {
             Value::Object(fields) => fields.keys().cloned().collect(),
             _ => Vec::new(),
         }
-    } else {
-        crate::data::executor::handlers::write_body::assigned_names(on_conflict_updates)
     };
-    let merged = if on_conflict_updates.is_empty() {
-        merge_values(existing, new_val)
-    } else {
+    let merged = if assigns {
         apply_on_conflict_updates(existing, &new_val, on_conflict_updates, crs)?
+    } else {
+        merge_values(existing, new_val)
     };
     // The merged row as a MessagePack body: `apply_point_put` encodes the
     // strict Binary Tuple, and stamps a bitemporal version, itself.
@@ -73,6 +78,34 @@ pub(in crate::data::executor) fn merge_upsert_body(
         detail: "failed to encode merged upsert value".into(),
     })?;
     Ok(MergedUpsert { body, assigned })
+}
+
+impl CoreLoop {
+    /// Fit `merged`, an upsert's body over the stored row `stored` of
+    /// `key`, to the schema its rewrite encodes under, as an update's
+    /// rewrite does. The upsert's assigned fields stay. A schemaless row
+    /// passes unchanged. `Err` refuses an upsert whose pin is older than the
+    /// stored layout (`StalePinnedSchema`).
+    pub(in crate::data::executor) fn fit_merged_upsert(
+        &self,
+        key: &DocConfigKey,
+        stored: &[u8],
+        merged: &mut MergedUpsert,
+    ) -> Result<(), ErrorCode> {
+        let Some(schema) = self.write_rewrite_schema(key, stored)? else {
+            return Ok(());
+        };
+        let mut doc = crate::data::executor::doc_format::decode_document_value(&merged.body)
+            .map_err(ErrorCode::from)?;
+        let Value::Object(fields) = &mut doc else {
+            return Ok(());
+        };
+        fit_stored_rewrite(schema, fields, &merged.assigned);
+        merged.body = zerompk::to_msgpack_vec(&doc).map_err(|error| ErrorCode::Internal {
+            detail: format!("failed to encode merged upsert value: {error}"),
+        })?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +178,7 @@ mod tests {
             decode_stored_row(&stored, None).expect("stored native row"),
             &incoming,
             &[],
+            false,
             &core.crs_context(),
         )
         .expect("merged row");
@@ -156,7 +190,7 @@ mod tests {
         }
         assert_eq!(fields.get("status"), Some(&Value::String("ready".into())));
         assert_eq!(fields.get("count"), Some(&Value::Integer(2)));
-        let duplicate = merge_upsert_body(decoded, &incoming, &[], &core.crs_context())
+        let duplicate = merge_upsert_body(decoded, &incoming, &[], false, &core.crs_context())
             .expect("duplicate merge");
         assert_eq!(
             crate::data::executor::doc_format::decode_document_value(&duplicate.body)

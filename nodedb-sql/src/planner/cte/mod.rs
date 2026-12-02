@@ -3,6 +3,7 @@
 //! CTE (WITH clause) and WITH RECURSIVE planning.
 
 pub mod inline;
+mod inline_lateral;
 mod join_link;
 mod recursive_scan;
 mod recursive_value;

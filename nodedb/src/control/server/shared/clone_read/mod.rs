@@ -8,6 +8,8 @@
 
 mod dispatch;
 mod entry;
+mod kv_read;
+mod kv_scan;
 mod merge;
 mod set_op;
 mod shadow;

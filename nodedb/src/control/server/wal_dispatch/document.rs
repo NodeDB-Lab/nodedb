@@ -148,6 +148,9 @@ pub(super) fn wal_append_document_op(
             rls_write_check: _,
             // Plan-time materialized-sum resolution is not part of the applied record.
             resolved_sum_targets: _,
+            // The stamped image the apply journals carries the interval.
+            // Replay skips this unstamped forward record.
+            valid_time: _,
         } => {
             // A versioned row's stamp is decided at apply, so its write set
             // carries the stamped image and cancels this record.
@@ -171,6 +174,9 @@ pub(super) fn wal_append_document_op(
             // See `PointPut`.
             resolved_sum_targets: _,
             deferred_sum_targets: _,
+            // The stamped image the apply journals carries the interval.
+            // Replay skips this unstamped forward record.
+            valid_time: _,
         } => {
             // An `if_absent` insert that finds the row writes nothing: its
             // write set cancels this record, as it does for a versioned row.
@@ -229,11 +235,56 @@ pub(super) fn wal_append_document_op(
         // Resolved on the Control Plane into `BatchInsert` pages; the Data
         // Plane refuses it.
         DocumentOp::InsertSelect { .. } => None,
-        // Collection config and derived index entries: the catalog holds the
-        // config, and the index entries derive from the journalled rows.
-        DocumentOp::Register { .. }
-        | DocumentOp::DropIndex { .. }
-        | DocumentOp::BackfillIndex { .. } => None,
+        // Collection config: the catalog holds it.
+        DocumentOp::Register { .. } => None,
+        // A secondary index's build and purge journal themselves. Replay runs
+        // each at its LSN, against the rows stored below it.
+        DocumentOp::BackfillIndex {
+            collection,
+            path,
+            is_array,
+            unique,
+            case_insensitive,
+            predicate,
+            owner,
+            fence,
+        } => {
+            let record = crate::wal::DocumentIndexBuildRecord {
+                collection: collection.as_str().to_owned(),
+                path: path.clone(),
+                is_array: *is_array,
+                unique: *unique,
+                case_insensitive: *case_insensitive,
+                predicate: predicate.clone(),
+                owner: owner.clone(),
+                fence: *fence,
+            };
+            Some(wal.append_document_index_build(
+                tenant_id,
+                vshard_id,
+                database_id,
+                &record.to_bytes()?,
+            )?)
+        }
+        DocumentOp::DropIndex {
+            collection,
+            field,
+            owner,
+            fence,
+        } => {
+            let record = crate::wal::DocumentIndexRetireRecord {
+                collection: collection.as_str().to_owned(),
+                field: field.clone(),
+                owner: owner.clone(),
+                fence: *fence,
+            };
+            Some(wal.append_document_index_retire(
+                tenant_id,
+                vshard_id,
+                database_id,
+                &record.to_bytes()?,
+            )?)
+        }
     };
     Ok(appended)
 }
@@ -278,6 +329,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
 
         let outcome = super::super::wal_append_if_write(
@@ -332,6 +384,76 @@ mod tests {
             "PointDelete must produce a durable LSN"
         );
         let _ = last_record_of_type(&wal, nodedb_wal::record::RecordType::Delete);
+    }
+
+    #[test]
+    fn index_build_appends_its_own_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = open_wal(dir.path());
+        let plan = PhysicalPlan::Document(DocumentOp::BackfillIndex {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "users"),
+            path: "$.email".to_string(),
+            is_array: false,
+            unique: true,
+            case_insensitive: false,
+            predicate: Some("active = true".to_string()),
+            owner: nodedb_physical::physical_plan::DocIndexOwner::Named("by_email".into()),
+            fence: nodedb_physical::physical_plan::DocIndexFence {
+                incarnation: nodedb_types::Hlc::new(5, 0),
+                descriptor_version: 3,
+            },
+        });
+        let outcome = super::super::wal_append_if_write(
+            &wal,
+            TenantId::new(1),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &plan,
+        )
+        .expect("append");
+        assert!(outcome.lsn.is_some(), "an index build journals a record");
+        let record = last_record_of_type(&wal, nodedb_wal::record::RecordType::DocumentIndexBuild);
+        let decoded =
+            crate::wal::DocumentIndexBuildRecord::from_bytes(&record.payload).expect("decode");
+        assert_eq!(decoded.collection, "users");
+        assert_eq!(decoded.path, "$.email");
+        assert!(decoded.unique);
+        assert_eq!(decoded.predicate.as_deref(), Some("active = true"));
+        assert_eq!(
+            decoded.owner,
+            nodedb_physical::physical_plan::DocIndexOwner::Named("by_email".into())
+        );
+        assert_eq!(decoded.fence.descriptor_version, 3);
+    }
+
+    #[test]
+    fn index_purge_appends_its_own_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = open_wal(dir.path());
+        let plan = PhysicalPlan::Document(DocumentOp::DropIndex {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "users"),
+            field: "$.email".to_string(),
+            owner: nodedb_physical::physical_plan::DocIndexOwner::Declared,
+            fence: nodedb_physical::physical_plan::DocIndexFence::default(),
+        });
+        let outcome = super::super::wal_append_if_write(
+            &wal,
+            TenantId::new(1),
+            VShardId::new(0),
+            DatabaseId::DEFAULT,
+            &plan,
+        )
+        .expect("append");
+        assert!(outcome.lsn.is_some(), "an index purge journals a record");
+        let record = last_record_of_type(&wal, nodedb_wal::record::RecordType::DocumentIndexRetire);
+        let decoded =
+            crate::wal::DocumentIndexRetireRecord::from_bytes(&record.payload).expect("decode");
+        assert_eq!(decoded.collection, "users");
+        assert_eq!(decoded.field, "$.email");
+        assert_eq!(
+            decoded.owner,
+            nodedb_physical::physical_plan::DocIndexOwner::Declared
+        );
     }
 
     #[test]

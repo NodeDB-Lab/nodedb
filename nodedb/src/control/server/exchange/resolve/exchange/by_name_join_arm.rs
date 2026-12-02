@@ -15,7 +15,7 @@ use nodedb_types::SystemTimeScope;
 use crate::control::server::exchange::full_scan::ScanSide;
 use crate::control::server::exchange::read_scope::ReadScope;
 use crate::control::server::exchange::resolve::capture::DistributedReadCapture;
-use crate::control::server::exchange::resolve::join_input::resolve_join_input;
+use crate::control::server::exchange::resolve::join_input::{JoinInputSpill, resolve_join_input};
 use crate::control::state::SharedState;
 
 use super::entry::Resolved;
@@ -36,18 +36,20 @@ struct Side<'a> {
 /// read policy moves onto that scan.
 async fn resolve_side(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     side: Side<'_>,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
+    let no_spill = JoinInputSpill::default();
     if side.input.is_some() {
-        return resolve_join_input(state, ctx, side.input, captures).await;
+        return resolve_join_input(state, ctx, side.input, captures, no_spill).await;
     }
     let embedded = txn_join_side(
         state,
         ctx,
         captures,
         ScanSide::join_side(side.collection, side.rls_filters, &[]).at(side.system_time),
+        no_spill,
     )
     .await?;
     if embedded.is_some() {
@@ -60,7 +62,7 @@ async fn resolve_side(
 /// other plan comes back unchanged.
 pub(super) async fn resolve_by_name_join(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     plan: PhysicalPlan,
 ) -> crate::Result<Resolved> {

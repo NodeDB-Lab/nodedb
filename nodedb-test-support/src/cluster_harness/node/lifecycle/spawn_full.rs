@@ -203,12 +203,15 @@ impl TestClusterNode {
             // No stream is open yet: the store with the test's bounds
             // replaces the default one before any entry applies.
             if let Some(limits) = config.redo_chunk_limits {
-                state.redo_chunks = Arc::new(
+                let mut store =
                     nodedb::control::wal_replication::transaction_redo::RedoChunkStore::new(
                         Arc::clone(&wal),
                         limits,
-                    ),
-                );
+                    );
+                if let Some(ref metrics) = state.system_metrics {
+                    store = store.with_metrics(Arc::clone(metrics));
+                }
+                state.redo_chunks = Arc::new(store);
             }
             // Consumer offsets, job history, MV state and the array-sync
             // stores live in the data directory in the production layout. A
@@ -221,12 +224,16 @@ impl TestClusterNode {
             // `[tuning]` section. A walk coordinator's visit cap reads it.
             state.tuning.graph = graph_tuning.clone();
             state.tuning.query = query_tuning.clone();
+            state
+                .spill_quota
+                .set_default_limit(query_tuning.max_tenant_spill_bytes);
             if let Some(network) = &config.network_tuning {
                 state.tuning.network = network.clone();
             }
             // Fixed test KEK so backup tests produce encrypted envelopes.
             state.backup_kek = Some(Arc::new([0x42u8; 32]));
             state.backup_storage = config.backup_storage.clone().map(Arc::new);
+            state.jwks_registry = config.jwks_registry.clone();
             // Webhook sinks in tests listen on loopback. The `[egress]` policy
             // admits `http://localhost` there, as an operator allow-lists a
             // private sink.
@@ -276,6 +283,7 @@ impl TestClusterNode {
                     core_array_catalog: shared.array_catalog.clone(),
                     event_producer,
                     core_metrics: shared.system_metrics.clone(),
+                    spill_quota: Some(shared.spill_quota.clone()),
                     governor: shared.governor.clone(),
                     replay,
                     graph_tuning: graph_tuning.clone(),

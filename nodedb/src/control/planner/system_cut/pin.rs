@@ -296,9 +296,12 @@ mod tests {
             inner_filters: Vec::new(),
             inner_order_by: Vec::new(),
             inner_limit: 1,
+            inner_computed: Vec::new(),
             correlation_keys: Vec::new(),
             lateral_alias: "l".to_string(),
             projection: Vec::new(),
+            join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join: false,
             inner_system_time: SystemTimeScope::AsOf(1_800_000_000_000),
         });
@@ -462,6 +465,7 @@ mod tests {
                 system_time: current,
             }),
             PhysicalPlan::Kv(KvOp::PredicateUpdate {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: collection(),
                 filters: Vec::new(),
                 updates: Vec::new(),

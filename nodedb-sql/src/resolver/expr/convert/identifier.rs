@@ -12,7 +12,7 @@ use crate::types::*;
 /// SQL-standard niladic functions: written without parentheses. Parsers
 /// emit them as bare identifiers; we promote them to function calls so
 /// they fold to a value at plan time instead of resolving to a column.
-fn is_zero_arg_keyword_function(name: &str) -> bool {
+pub(crate) fn is_zero_arg_keyword_function(name: &str) -> bool {
     matches!(
         name,
         "current_timestamp"

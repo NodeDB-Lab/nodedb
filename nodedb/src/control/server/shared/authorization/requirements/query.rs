@@ -65,22 +65,31 @@ pub(super) fn collect_query_requirements<'a>(
             }
             true
         }
+        // Each ON subquery plan reads its own collections, so each is
+        // authorized beside the outer side.
         PhysicalPlan::Query(QueryOp::LateralTopK {
             outer_plan,
             inner_collection,
+            on_subqueries,
             ..
         })
         | PhysicalPlan::Query(QueryOp::LateralLoop {
             outer_plan,
             inner_collection,
+            on_subqueries,
             ..
         }) => {
             add_read(inner_collection.as_str(), out);
             pending.push(outer_plan);
+            pending.extend(on_subqueries.iter().map(|on| &*on.plan));
             true
         }
         PhysicalPlan::Query(QueryOp::Exchange(exchange)) => {
             pending.push(&exchange.child);
+            true
+        }
+        PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => {
+            pending.push(inner);
             true
         }
         // Recurse into the post-processor's materialized child so the wrapped

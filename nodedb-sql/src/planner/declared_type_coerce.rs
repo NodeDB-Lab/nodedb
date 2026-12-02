@@ -14,7 +14,7 @@
 //! float — so the stored cell always matches what the column declared.
 //!
 //! Two engines have no typed schema — key-value and document-schemaless. The
-//! Data Plane re-types only their declared integer, float, and `DECIMAL(p,s)`
+//! Data Plane re-types only their declared integer, float, and decimal
 //! columns, and stores every other value as handed. Left uncoerced, a column declared
 //! `REAL` / `DOUBLE` holds the string `"1.5"` while `RowDescription` advertises
 //! float4 / float8, and the pgwire encoder — which correctly refuses to encode
@@ -69,19 +69,22 @@
 //! # Relation to the Data Plane rule
 //!
 //! The key-value and document-schemaless write paths re-type every value
-//! stored under a declared integer, float, or `DECIMAL(p,s)` column on the
+//! stored under a declared integer, float, or decimal column on the
 //! Data Plane, through the strict encoder's `coerce_value` and the declared
-//! width. That rule covers computed values, which this pass never sees. This
-//! pass still runs for literals: it refuses a bad literal at plan time with
-//! the column named, and the DDL `DEFAULT` gate and the predicate coercion
-//! share it. Fitting is idempotent, so a literal fitted here is unchanged by
-//! the Data Plane pass and is never rounded twice.
+//! width. That rule covers computed values, which this pass never sees.
+//!
+//! This pass still runs for literals and for constants folded at plan time.
+//! It refuses a bad value at plan time with the column named. The DDL
+//! `DEFAULT` gate and the predicate coercion share it. Fitting is idempotent,
+//! so a value fitted here is unchanged by the Data Plane pass.
 
+use nodedb_crs::CrsContext;
 use nodedb_types::columnar::DecimalTypmod;
 use nodedb_types::datetime::NdbDateTime;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
+use super::assignment_fold::fold_write_constant;
 use super::declared_vector_coerce::{coerce_to_vector, declared_vector_dim};
 use super::dml_helpers::{check_declared_float_ranges, check_declared_int_ranges};
 use crate::error::{Result, SqlError};
@@ -162,33 +165,41 @@ pub(super) fn coerce_rows_to_declared_types(
     Ok(())
 }
 
-/// [`coerce_row_to_declared_types`] for `SET col = <literal>` assignments.
+/// [`coerce_row_to_declared_types`] for `SET col = <expr>` assignments.
 ///
-/// Only literal assignments carry a value at plan time; a computed assignment
-/// (`SET n = n + 1`) is evaluated by the engine, which re-types the result by
-/// the same numeric rule before it stores the row. `exempt_column` carries the same primary-key exemption, for the
-/// same reason: `SET pk = <literal>` rewrites the row's identity, which the
-/// engines derive from the literal's own rendering.
+/// A constant assignment carries a value at plan time. A literal, a constant
+/// `ARRAY[...]`, a negated literal, and constant arithmetic all fold through
+/// [`fold_write_constant`]. The folded value is coerced as an `INSERT` row
+/// cell is, and replaces the expression as a literal.
+///
+/// A computed assignment (`SET n = n + 1`) stays an expression. The engine
+/// evaluates it and re-types the result by the same numeric rule before it
+/// stores the row.
+///
+/// `exempt_column` carries the primary-key exemption, for the same reason as
+/// on `VALUES`. `SET pk = <literal>` rewrites the row's identity, which the
+/// engines derive from the literal's own rendering. Its expression is left
+/// exactly as written.
 pub(super) fn coerce_assignments_to_declared_types(
     declared_columns: &[ColumnInfo],
     assignments: &mut [(String, SqlExpr)],
     exempt_column: Option<&str>,
+    crs: &CrsContext<'_>,
 ) -> Result<()> {
     for (name, expr) in assignments.iter_mut() {
         if is_exempt(exempt_column, name.as_str()) {
             continue;
         }
-        let SqlExpr::Literal(value) = expr else {
-            continue;
-        };
         let Some(column) = declared_columns
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(name.as_str()))
         else {
             continue;
         };
-        let taken = std::mem::replace(value, SqlValue::Null);
-        *value = coerce_for_column(name.as_str(), column, taken)?;
+        let Some(value) = fold_write_constant(expr, crs)? else {
+            continue;
+        };
+        *expr = SqlExpr::Literal(coerce_for_column(name.as_str(), column, value)?);
     }
     Ok(())
 }
@@ -214,10 +225,10 @@ fn coerce_for_column(name: &str, column: &ColumnInfo, value: SqlValue) -> Result
 /// Coerce one literal to `declared`, returning it unchanged when the declared
 /// type imposes no representation of its own.
 ///
-/// The one rule for a literal bound for a declared column, on the write side
-/// (`VALUES`, `SET`) and on the read side (`predicate_coerce`, for a literal
-/// compared against the column), so a row is found by the same literal that
-/// stored it.
+/// The one rule for a literal bound for a declared column on the write side
+/// (`VALUES`, `SET`). The read side reads a numeric literal compared with an
+/// instant column through it too (`compare_type`), so a row is found by the
+/// same epoch literal that stored it.
 pub(crate) fn coerce_value(
     column: &str,
     value: SqlValue,
@@ -644,7 +655,7 @@ mod tests {
         }
 
         let mut assignments = vec![("d".to_string(), SqlExpr::Literal(decimal("123456.789")))];
-        let err = coerce_assignments_to_declared_types(&columns, &mut assignments, None)
+        let err = coerce_assignments_to_declared_types(&columns, &mut assignments, None, &crs())
             .expect_err("SET past precision is refused");
         assert!(matches!(err, SqlError::DecimalOutOfRange { .. }), "{err:?}");
 
@@ -827,7 +838,7 @@ mod tests {
             "at".to_string(),
             SqlExpr::Literal(SqlValue::Int(1_583_402_400_000)),
         )];
-        coerce_assignments_to_declared_types(&columns, &mut assignments, None)
+        coerce_assignments_to_declared_types(&columns, &mut assignments, None, &crs())
             .expect("an integer assignment is epoch milliseconds");
         match &assignments[0].1 {
             SqlExpr::Literal(value) => assert_eq!(*value, SqlValue::Timestamp(early())),
@@ -871,7 +882,7 @@ mod tests {
             ("id".to_string(), SqlExpr::Literal(decimal("1.5"))),
             ("r".to_string(), SqlExpr::Literal(decimal("1.5"))),
         ];
-        coerce_assignments_to_declared_types(&columns, &mut assignments, Some("id"))
+        coerce_assignments_to_declared_types(&columns, &mut assignments, Some("id"), &crs())
             .expect("both assignments are representable");
         let literal = |expr: &SqlExpr| match expr {
             SqlExpr::Literal(value) => value.clone(),
@@ -946,6 +957,136 @@ mod tests {
         ])
     }
 
+    fn crs() -> CrsContext<'static> {
+        CrsContext::builtin_only()
+    }
+
+    /// The `ARRAY[...]` expression an assignment resolves to, one literal
+    /// element per item of `value`.
+    fn array_expr(value: SqlValue) -> SqlExpr {
+        let SqlValue::Array(items) = value else {
+            panic!("expected an array value, got {value:?}");
+        };
+        SqlExpr::ArrayLiteral(items.into_iter().map(SqlExpr::Literal).collect())
+    }
+
+    /// The failing case from a strict `VECTOR(2)` column:
+    /// `SET emb = ARRAY[0.0, 1.0]` reaches storage as floats, not decimals.
+    #[test]
+    fn an_array_assignment_on_a_vector_column_folds_to_floats() {
+        let columns = [column("emb", SqlDataType::Vector(2))];
+        let mut assignments = vec![(
+            "emb".to_string(),
+            array_expr(SqlValue::Array(vec![decimal("0.0"), decimal("1.0")])),
+        )];
+        coerce_assignments_to_declared_types(&columns, &mut assignments, None, &crs())
+            .expect("SET ARRAY[0.0, 1.0] coerces");
+        assert!(
+            matches!(
+                &assignments[0].1,
+                SqlExpr::Literal(SqlValue::Array(items))
+                    if *items == [SqlValue::Float(0.0), SqlValue::Float(1.0)]
+            ),
+            "{:?}",
+            assignments[0].1
+        );
+    }
+
+    /// A text element in `SET emb = ARRAY[...]` is refused with the typed
+    /// vector error a `VALUES` row gives.
+    #[test]
+    fn an_array_assignment_refuses_a_text_element_as_values_does() {
+        let columns = [column("emb", SqlDataType::Vector(2))];
+        let value = SqlValue::Array(vec![decimal("0.1"), SqlValue::String("abc".into())]);
+        let values_err = coerced(&columns, "emb", value.clone()).expect_err("VALUES refuses");
+        let mut assignments = vec![("emb".to_string(), array_expr(value))];
+        let set_err =
+            coerce_assignments_to_declared_types(&columns, &mut assignments, None, &crs())
+                .expect_err("SET refuses");
+        assert!(
+            matches!(
+                set_err,
+                SqlError::VectorElementNotNumeric { ref column, dim: 2, .. } if column == "emb"
+            ),
+            "{set_err}"
+        );
+        assert_eq!(set_err.to_string(), values_err.to_string());
+    }
+
+    /// The element count is the engine's check, on `VALUES` and `SET` alike.
+    /// A three-element array for `VECTOR(2)` passes both paths as the same
+    /// float array, so both reach the engine's one dimension error.
+    #[test]
+    fn a_mismatched_dimension_array_takes_the_values_path() {
+        let columns = [column("emb", SqlDataType::Vector(2))];
+        let values = coerced(&columns, "emb", fractional_vector()).expect("VALUES passes");
+        let mut assignments = vec![("emb".to_string(), array_expr(fractional_vector()))];
+        coerce_assignments_to_declared_types(&columns, &mut assignments, None, &crs())
+            .expect("SET passes");
+        assert!(matches!(&assignments[0].1, SqlExpr::Literal(v) if *v == values));
+    }
+
+    /// A negated literal folds and coerces, as in a `VALUES` row.
+    #[test]
+    fn a_negated_literal_assignment_folds_and_coerces() {
+        let columns = [column("r", SqlDataType::Float64)];
+        let mut assignments = vec![(
+            "r".to_string(),
+            SqlExpr::UnaryOp {
+                op: crate::types::UnaryOp::Neg,
+                expr: Box::new(SqlExpr::Literal(decimal("1.5"))),
+            },
+        )];
+        coerce_assignments_to_declared_types(&columns, &mut assignments, None, &crs())
+            .expect("SET -1.5 coerces");
+        assert!(matches!(
+            &assignments[0].1,
+            SqlExpr::Literal(SqlValue::Float(f)) if *f == -1.5
+        ));
+    }
+
+    /// `SET n = n + 1` reads the row, so it stays an expression for the
+    /// engine.
+    #[test]
+    fn a_computed_assignment_stays_an_expression() {
+        let columns = [column("n", SqlDataType::Int64)];
+        let computed = SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::Column {
+                table: None,
+                name: "n".into(),
+            }),
+            op: crate::types::BinaryOp::Add,
+            right: Box::new(SqlExpr::Literal(SqlValue::Int(1))),
+        };
+        let mut assignments = vec![("n".to_string(), computed)];
+        coerce_assignments_to_declared_types(&columns, &mut assignments, None, &crs())
+            .expect("a computed assignment is not an error");
+        assert!(
+            matches!(
+                &assignments[0].1,
+                SqlExpr::BinaryOp { left, op: crate::types::BinaryOp::Add, right }
+                    if matches!(left.as_ref(), SqlExpr::Column { name, .. } if name == "n")
+                        && matches!(right.as_ref(), SqlExpr::Literal(SqlValue::Int(1)))
+            ),
+            "{:?}",
+            assignments[0].1
+        );
+    }
+
+    /// The primary key keeps its array expression as written.
+    #[test]
+    fn an_exempt_key_assignment_is_not_folded() {
+        let columns = [column("id", SqlDataType::Vector(3))];
+        let mut assignments = vec![("id".to_string(), array_expr(fractional_vector()))];
+        coerce_assignments_to_declared_types(&columns, &mut assignments, Some("id"), &crs())
+            .expect("an exempt key is never re-typed");
+        assert!(
+            matches!(&assignments[0].1, SqlExpr::ArrayLiteral(items) if items.len() == 3),
+            "{:?}",
+            assignments[0].1
+        );
+    }
+
     /// A strict or KV `VECTOR(3)` column turns every element into a float on
     /// the `VALUES`, `SET`, and DEFAULT paths alike.
     #[test]
@@ -960,8 +1101,18 @@ mod tests {
             "embedding".to_string(),
             SqlExpr::Literal(fractional_vector()),
         )];
-        coerce_assignments_to_declared_types(&columns, &mut assignments, None)
+        coerce_assignments_to_declared_types(&columns, &mut assignments, None, &crs())
             .expect("SET coerces");
+        assert!(matches!(
+            &assignments[0].1,
+            SqlExpr::Literal(value) if *value == float_vector()
+        ));
+
+        // `SET embedding = ARRAY[...]` resolves to an array expression, not a
+        // literal. It folds and coerces as the `VALUES` row does.
+        let mut assignments = vec![("embedding".to_string(), array_expr(fractional_vector()))];
+        coerce_assignments_to_declared_types(&columns, &mut assignments, None, &crs())
+            .expect("SET ARRAY[...] coerces");
         assert!(matches!(
             &assignments[0].1,
             SqlExpr::Literal(value) if *value == float_vector()

@@ -212,7 +212,8 @@ impl<'a> SegmentReader<'a> {
     /// The blocks whose statistics can match every predicate. A block one
     /// predicate's statistics rule out holds no row the conjunction admits,
     /// so no column of it is decoded. A predicate on a column the segment
-    /// does not hold rules nothing out.
+    /// does not hold rules nothing out here. [`Self::select_schema_blocks`]
+    /// decides it against the column's backfill.
     pub fn select_blocks(&self, predicates: &[ScanPredicate]) -> BlockSelection {
         BlockSelection::from_fn(self.block_count(), |block| {
             !predicates.iter().any(|pred| {
@@ -243,7 +244,7 @@ impl<'a> SegmentReader<'a> {
 
     /// Shared implementation for column reading with predicate pushdown,
     /// optional delete bitmap masking, and an optional block selection.
-    fn read_column_impl(
+    pub(super) fn read_column_impl(
         &self,
         col_idx: usize,
         predicates: &[ScanPredicate],

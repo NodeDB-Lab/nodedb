@@ -26,6 +26,7 @@ use tracing::{error, warn};
 use crate::bridge::dispatch::BridgeResponse;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::control::metrics::CoreFailStopReport;
+use crate::data::executor::task::ExecutionTask;
 
 use super::CoreLoop;
 
@@ -50,6 +51,29 @@ pub(in crate::data::executor) enum FailStopCause {
     /// then failed on the CRDT document or left another row than predicted.
     /// The projection is ahead of the document.
     CrdtWriteAfterProjection,
+    /// A durable store that recovery reads before replay cannot be read.
+    /// Replay without it applies the record wrongly.
+    StoreUnreadable,
+    /// A journalled task's held events cannot be spilled or read back, so
+    /// the events its durable writes owe cannot all leave.
+    HeldEventsUnkept,
+    /// A batched install's durable progress cannot be stored or dropped, so
+    /// a crash cannot complete its record.
+    InstallProgressUnpersisted,
+    /// A batched install's cursor names no record the WAL holds. Its durable
+    /// effects have no record to complete them.
+    InstallCursorOrphaned,
+    /// A task's journal window left or returned to the core with a commit
+    /// unpersisted or another window open. One task's durability or events
+    /// would land in another's window.
+    JournalWindowLeaked,
+    /// A slice of a parked batched install panicked outside its arms. What
+    /// the slice changed is unknown.
+    InstallPanicked,
+    /// Boot could not judge a committed record with no outcome: its validate
+    /// failed for a reason of this node, not of the record. Applying or
+    /// cancelling the record would decide it without a verdict.
+    BootJudgeUnreadable,
 }
 
 impl FailStopCause {
@@ -61,6 +85,13 @@ impl FailStopCause {
             Self::ReplayRecordUnapplied => "replay_record_unapplied",
             Self::WriteSetUnpersisted => "write_set_unpersisted",
             Self::CrdtWriteAfterProjection => "crdt_write_after_projection",
+            Self::StoreUnreadable => "store_unreadable",
+            Self::HeldEventsUnkept => "held_events_unkept",
+            Self::InstallProgressUnpersisted => "install_progress_unpersisted",
+            Self::InstallCursorOrphaned => "install_cursor_orphaned",
+            Self::JournalWindowLeaked => "journal_window_leaked",
+            Self::InstallPanicked => "install_panicked",
+            Self::BootJudgeUnreadable => "boot_judge_unreadable",
         }
     }
 }
@@ -140,8 +171,8 @@ impl CoreLoop {
         }
     }
 
-    /// Refuse every queued request of a fail-stopped core. Returns how many
-    /// were refused.
+    /// Refuse every queued request of a fail-stopped core, and every request
+    /// waiting behind its install fence. Returns how many were refused.
     pub(in crate::data::executor) fn refuse_queued_while_stopped(&mut self) -> usize {
         let Some((cause, _)) = self.fail_stop.cause() else {
             return 0;
@@ -151,25 +182,36 @@ impl CoreLoop {
             self.core_id,
             cause.label()
         );
-        let mut refused = 0;
+        // Waiters left the queue before every task still queued, so they
+        // are refused first.
+        let waiters = self.take_fence_waiters();
+        let mut refused = waiters.len();
+        for task in waiters {
+            self.refuse_stopped(&task, &detail);
+        }
         while let Some(task) = self.task_queue.pop_front() {
-            self.drop_journal_group(task.request_id().as_u64());
-            let response = self.response_error(
-                &task,
-                ErrorCode::CoreFailStopped {
-                    core_id: self.core_id,
-                    detail: detail.clone(),
-                },
-            );
-            if let Err(e) = self
-                .response_tx
-                .try_push(BridgeResponse { inner: response })
-            {
-                warn!(core = self.core_id, error = %e, "failed to send a fail-stop refusal");
-            }
+            self.refuse_stopped(&task, &detail);
             refused += 1;
         }
         refused
+    }
+
+    /// Answer `task` that this fail-stopped core never runs.
+    fn refuse_stopped(&mut self, task: &ExecutionTask, detail: &str) {
+        self.drop_journal_group(task.request_id().as_u64());
+        let response = self.response_error(
+            task,
+            ErrorCode::CoreFailStopped {
+                core_id: self.core_id,
+                detail: detail.to_owned(),
+            },
+        );
+        if let Err(e) = self
+            .response_tx
+            .try_push(BridgeResponse { inner: response })
+        {
+            warn!(core = self.core_id, error = %e, "failed to send a fail-stop refusal");
+        }
     }
 }
 

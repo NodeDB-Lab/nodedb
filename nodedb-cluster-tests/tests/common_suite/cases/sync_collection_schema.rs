@@ -63,8 +63,9 @@ fn descriptor(
         fields: Vec::new(),
         primary: PrimaryEngine::Document,
         vector_primary: None,
-        declared_primary_key: None,
+        declared_primary_key: Vec::new(),
         descriptor_version: 0,
+        added_columns: Vec::new(),
     }
 }
 

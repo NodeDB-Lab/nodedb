@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Shared row-copy machinery for `INSERT ... SELECT`, used by both the
-//! autocommit orchestrator and the statement-time staged expander: assign a
+//! paged DP-staging driver and the statement-time staged expander: assign a
 //! fresh target-keyed surrogate to each shaped source row and emit
 //! `(target_doc_id, value, surrogate)`.
 //!

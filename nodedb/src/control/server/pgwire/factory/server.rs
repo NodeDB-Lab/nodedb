@@ -84,6 +84,14 @@ impl NodeDbPgHandlerFactory {
         }
     }
 
+    /// The request stream of accepted connection `id`, named by this node.
+    pub(crate) fn request_stream(
+        &self,
+        id: ConnectionId,
+    ) -> crate::bridge::envelope::RequestStream {
+        crate::bridge::envelope::RequestStream::client(self.state.node_id, id)
+    }
+
     pub(crate) fn register_connection(
         &self,
         context: PgConnectionContext,
@@ -208,6 +216,8 @@ impl NodeDbPgHandlerFactory {
         {
             warn!(connection_id = id.get(), %peer_addr, "pgwire restore cleanup panicked");
         }
+        // Dropping an in-flight `ArrayCopyPending` invokes `OwnedSystemTxn::drop`,
+        // which spawns async overlay rollback teardown if uncommitted.
         if std::panic::catch_unwind(AssertUnwindSafe(|| self.array_copy.cancel(id.get()))).is_err()
         {
             warn!(connection_id = id.get(), %peer_addr, "pgwire array COPY cleanup panicked");

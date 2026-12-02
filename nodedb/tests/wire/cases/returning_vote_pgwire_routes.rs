@@ -7,7 +7,7 @@
 
 use crate::harness::TestServer;
 
-use super::returning_vote_row_level_security::{PASSWORD, create_user, policed};
+use super::returning_vote_row_level_security::{PASSWORD, policed};
 use super::returning_vote_single_shard::{create, rows_of};
 use super::returning_vote_single_shard_engines::admitted_txns;
 use super::returning_vote_single_shard_pgwire::fails_on_both;
@@ -18,7 +18,7 @@ use super::returning_vote_single_shard_pgwire::fails_on_both;
 async fn a_refused_insert_fails_with_insufficient_privilege() {
     let server = TestServer::start().await;
     let user = "rvp_rls_user";
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     policed(&server, "rvp_rls", user).await;
     let (client, handle) = server
         .connect_as(user, PASSWORD)

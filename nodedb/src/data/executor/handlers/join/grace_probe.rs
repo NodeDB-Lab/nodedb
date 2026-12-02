@@ -12,11 +12,16 @@
 //! probe rows come from a local-collection scan (local join) or a staged shuffle
 //! file (cross-node shuffle-join consumer) — only the source variant differs.
 
+use std::cell::Cell;
+
 use super::grace_partitioner::GraceSpec;
 use super::hash::{HashIndex, ProbeParams, emit_unmatched_right_into, probe_rows_into};
 use super::row_source::RowSource;
+use super::scalar_left::JoinProbeFault;
+use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::scan_budget::budget_exceeded;
+use crate::data::executor::deadline::DeadlineCheck;
+use crate::data::executor::handlers::scan_budget::{RowBudget, budget_exceeded};
 
 impl CoreLoop {
     /// Stream the probe (left) side against an in-memory `HashIndex` built over
@@ -41,6 +46,8 @@ impl CoreLoop {
         build_docs: &[(String, Vec<u8>)],
         spec: &GraceSpec<'_>,
         budget: usize,
+        output_budget: Option<&Cell<RowBudget>>,
+        deadline: &DeadlineCheck,
     ) -> crate::Result<Vec<Vec<u8>>> {
         let index = HashIndex::build(build_docs, spec.build_keys)?;
 
@@ -62,7 +69,7 @@ impl CoreLoop {
                      batch_bytes: &mut usize,
                      results: &mut Vec<Vec<u8>>,
                      index_matched: &mut [bool]|
-         -> Result<(), nodedb_query::EvalError> {
+         -> Result<(), JoinProbeFault> {
             if batch.is_empty() {
                 return Ok(());
             }
@@ -81,6 +88,8 @@ impl CoreLoop {
                     index_collection: spec.index_collection,
                     join_filters: None,
                     emit_unmatched_right: spec.emit_unmatched_right,
+                    output_budget,
+                    deadline,
                 },
                 results,
                 index_matched,
@@ -91,6 +100,9 @@ impl CoreLoop {
         };
 
         probe_source.for_each(self, |id, bytes| {
+            if deadline.expired() {
+                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            }
             batch_bytes = batch_bytes
                 .saturating_add(bytes.len())
                 .saturating_add(id.len());
@@ -133,6 +145,8 @@ impl CoreLoop {
                     index_collection: spec.index_collection,
                     join_filters: None,
                     emit_unmatched_right: spec.emit_unmatched_right,
+                    output_budget,
+                    deadline,
                 },
                 &mut results,
                 &index_matched,

@@ -87,6 +87,7 @@ pub async fn create_timeseries(
         created_at: now,
         deactivated_at_ns: 0,
         storage_conversion: None,
+        added_columns: Vec::new(),
         // Stamped by the metadata applier at commit time.
         descriptor_version: 0,
         constraint_version: 0,
@@ -125,7 +126,7 @@ pub async fn create_timeseries(
         cloned_from: None,
         clone_status: nodedb_types::CloneStatus::default(),
         has_implicit_edges: false,
-        declared_primary_key: None,
+        declared_primary_key: Vec::new(),
     };
 
     crate::control::catalog_entry::persist_collection_replicated(state, &coll)

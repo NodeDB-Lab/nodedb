@@ -32,7 +32,10 @@ pub fn pg_class(
         r.insert("relpages".into(), Value::Integer(0));
         r.insert("relkind".into(), Value::String("r".into()));
         r.insert("relnatts".into(), Value::Integer(coll.fields.len() as i64));
-        r.insert("relchecks".into(), Value::Integer(0));
+        r.insert(
+            "relchecks".into(),
+            Value::Integer(coll.check_constraints.len() as i64),
+        );
         r.insert("relhasindex".into(), Value::Bool(has_index));
         r.insert("relisshared".into(), Value::Bool(false));
         r.insert("relpersistence".into(), Value::String("p".into()));

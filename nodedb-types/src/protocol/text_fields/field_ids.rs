@@ -98,3 +98,5 @@ pub(super) const FID_LIST_FIELDS: u16 = 89;
 pub(super) const FID_VECTOR_DIM: u16 = 90;
 pub(super) const FID_TEXT_MODE: u16 = 91;
 pub(super) const FID_ALLOWED_IDS: u16 = 92;
+pub(super) const FID_VALID_FROM_MS: u16 = 93;
+pub(super) const FID_VALID_UNTIL_MS: u16 = 94;

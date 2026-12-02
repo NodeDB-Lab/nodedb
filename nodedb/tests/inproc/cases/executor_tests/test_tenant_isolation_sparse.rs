@@ -33,6 +33,7 @@ fn sparse_point_get_isolated() {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 
@@ -108,16 +109,12 @@ fn sparse_range_scan_isolated() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
 
-    // Tenant B range-scans — must get zero results.
-    let resp_b = send_raw_as_tenant(
-        &mut core,
-        &mut tx,
-        &mut rx,
-        TENANT_B,
+    let scan = || {
         PhysicalPlan::Document(DocumentOp::RangeScan {
             collection: nodedb_types::QualifiedCollection::new(
                 nodedb_types::DatabaseId::DEFAULT,
@@ -128,8 +125,20 @@ fn sparse_range_scan_isolated() {
             upper: None,
             limit: 100,
             rls_filters: Vec::new(),
-        }),
-    );
+            with_valid_time: false,
+        })
+    };
+
+    // Tenant A's scan with no field reads every row it wrote, so the empty
+    // result below is isolation and not an empty scan.
+    let resp_a = send_raw_as_tenant(&mut core, &mut tx, &mut rx, TENANT_A, scan());
+    assert_eq!(resp_a.status, Status::Ok);
+    let json_a: serde_json::Value =
+        serde_json::from_str(&payload_json(&resp_a.payload)).expect("tenant A rows decode");
+    assert_eq!(json_a.as_array().map(Vec::len), Some(5), "{json_a}");
+
+    // Tenant B range-scans — must get zero results.
+    let resp_b = send_raw_as_tenant(&mut core, &mut tx, &mut rx, TENANT_B, scan());
     assert_eq!(resp_b.status, Status::Ok);
     let json_b = payload_json(&resp_b.payload);
     // Empty scan should return empty array or empty payload.

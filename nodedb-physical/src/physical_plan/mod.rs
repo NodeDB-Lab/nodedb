@@ -14,11 +14,16 @@ pub mod cluster_event;
 pub mod collection;
 pub mod columnar;
 pub mod crdt;
+pub mod doc_config_canon;
+pub mod doc_config_wire;
 pub mod document;
+pub mod document_pin_needs;
 pub mod exchange;
 pub mod gathered_source;
 pub mod graph;
+pub mod join_type;
 pub mod kv;
+pub mod lateral_on;
 pub mod meta;
 pub mod meta_calvin;
 pub mod meta_restore;
@@ -28,6 +33,7 @@ pub mod meta_version_purge;
 pub mod plan;
 pub mod query;
 pub mod redo_origin;
+pub mod redo_pins;
 pub mod redo_stream_page;
 pub mod resolve_part;
 pub mod returning_accessor;
@@ -36,6 +42,7 @@ pub mod routing;
 pub mod set_op;
 pub mod sort_key;
 pub mod spatial;
+pub mod staged_classify;
 pub mod streaming;
 pub mod text;
 pub mod tiering;
@@ -53,15 +60,20 @@ pub use calvin_reply::{CalvinInstall, CalvinReplySpec, CalvinResolvedPart};
 pub use cluster_array::ClusterArrayOp;
 pub use cluster_event::{ClusterEventOp, MAX_REMOTE_CDC_COMMITTED_OFFSETS};
 pub use columnar::{ColumnarInsertIntent, ColumnarOp};
-pub use crdt::{CrdtOp, CrdtWriteVerb, decode_fields_body, encode_fields_body};
+pub use crdt::{CrdtDeleteTarget, CrdtOp, CrdtWriteVerb, decode_fields_body, encode_fields_body};
+pub use doc_config_canon::CanonError;
+pub use doc_config_wire::{DocConfigWire, DocConfigWireError};
 pub use document::{
-    BalancedDef, DeclaredColumn, DocumentOp, DocumentPageSource, DocumentResolveOutcome,
-    DocumentResolvedMutation, EnforcementOptions, GeneratedColumnSpec, IndexProbe,
-    MaterializedSumBinding, OllpPredictedEdge, PeriodLockConfig, QuerySource, RedoSumTargets,
-    RegisteredIndex, RegisteredIndexState, ResolvedSumTarget, ReturningColumns, ReturningItem,
-    ReturningSpec, RowSource, StorageConversion, StorageMode, SumTargetKey, TextFieldSet,
-    TimeseriesSchema, UpdateValue, resolved_sum_surrogate,
+    BalancedDef, DeclaredColumn, DocIndexFence, DocIndexOwner, DocumentOp, DocumentPageSource,
+    DocumentResolveOutcome, DocumentResolvedMutation, EmptyValidTime, EnforcementOptions,
+    GeneratedColumnSpec, IndexProbe, MaterializedSumBinding, OllpPredictedEdge, PendingColumns,
+    PeriodLockConfig, QuerySource, RedoSumTargets, RegisteredIndex, RegisteredIndexState,
+    ResolvedSumTarget, ReturningColumns, ReturningItem, ReturningSpec, RowSource,
+    StorageConversion, StorageMode, SumTargetKey, TOP_LEVEL_BUILD_PATH, TextFieldSet,
+    TimeseriesSchema, UpdateValue, UpsertValidTime, ValidTimeBounds, ValidTimeChange,
+    ValidTimeRowMissing, resolved_sum_surrogate, row_valid_time,
 };
+pub use document_pin_needs::{DocumentPinNeeds, document_pin_needs};
 pub use exchange::{ExchangeMode, ExchangeOp};
 pub use gathered_source::GatheredSource;
 pub use graph::{
@@ -69,10 +81,12 @@ pub use graph::{
     GraphOp, GraphReadScope, GraphSystemCut, RagBindingRow, RagLegs, RagStage, RagTextHit,
     RagVectorHit, WccSuperstepPlan, WccSuperstepResult,
 };
+pub use join_type::{ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_CROSS_JOIN, SCALAR_LEFT_JOIN};
 pub use kv::{
-    KvBatchIntent, KvCounterShape, KvOp, KvResolveOutcome, KvResolvedMutation, SortedIndexRead,
-    SortedIndexSpec, TransferAmount,
+    KvBatchIntent, KvColumnsPending, KvCounterShape, KvDeclaredColumns, KvOp, KvResolveOutcome,
+    KvResolvedMutation, SortedIndexRead, SortedIndexSpec, TransferAmount,
 };
+pub use lateral_on::{LateralOnSubquery, LateralOnTest};
 pub use meta::MetaOp;
 pub use meta_restore::{
     RestoredArrayCells, RestoredEdgeVersion, RestoredIdentity, RestoredKvKey, RestoredNodeLabels,
@@ -84,12 +98,14 @@ pub use meta_version_purge::{MirrorHistoryFloor, PURGE_REMAINING_KEY, RetainedHi
 pub use plan::PhysicalPlan;
 pub use query::{AggregateSpec, GroupKeySpec, JoinProjection, QueryOp};
 pub use redo_origin::RedoOrigin;
+pub use redo_pins::{ConfigPin, ConfigPinKey, CrsPin, PinnedWrite, RedoPins, pin_digest};
 pub use redo_stream_page::{RedoStreamPage, RedoStreamSection};
 pub use resolve_part::{RejectedLines, ResolvedTxnOpen, ResolvedTxnPart};
 pub use routing::plan_contains_cluster_partitioned_leaf;
 pub use set_op::SetOpKind;
 pub use sort_key::SortKeySpec;
 pub use spatial::{SpatialOp, SpatialPredicate};
+pub use staged_classify::StagedClassifyPage;
 pub use text::{ScoreScanBound, ScoreScanOrder, TextOp, TextRebuildProgress, TextScoreSpec};
 pub use tiering::{TierRead, TierSegment, TierSource, TieringError, TieringPlan};
 pub use timeseries::{
@@ -101,4 +117,6 @@ pub use vector::{
     VectorResolvedMutation, VectorWriteTargets,
 };
 pub use wire::{decode, encode};
-pub use written_collections::written_collections;
+pub use written_collections::{
+    pin_required_collections, restored_collections, written_collections,
+};

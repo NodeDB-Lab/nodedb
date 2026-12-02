@@ -45,6 +45,7 @@ use crate::rpc_codec::{
     auth_envelope,
 };
 use crate::transport::auth_context::AuthContext;
+use crate::transport::client::faults::TransportFaults;
 use crate::transport::peer_identity_store::PeerIdentityStore;
 use crate::transport::rpc_handler::RaftRpcHandler;
 use crate::wire_version::handshake_io::{local_version_range, perform_version_handshake_server};
@@ -65,6 +66,8 @@ use super::stream_identity::{reject_peer_identity, verify_stream_identity};
 struct QuicChunkSink<'a> {
     send: &'a mut quinn::SendStream,
     auth: &'a AuthContext,
+    faults: &'a TransportFaults,
+    caller_node_id: u64,
 }
 
 impl ChunkSink for QuicChunkSink<'_> {
@@ -77,6 +80,7 @@ impl ChunkSink for QuicChunkSink<'_> {
         // not on this streaming path.
         _read_vshards: Vec<u32>,
     ) -> Result<()> {
+        self.faults.check_not_severed(self.caller_node_id)?;
         let rpc = RaftRpc::ExecuteStreamChunk(ExecuteStreamChunk {
             payload,
             watermark_lsn,
@@ -104,6 +108,7 @@ pub(crate) async fn handle_connection<H: RaftRpcHandler, S: PeerIdentityStore + 
     handler: Arc<H>,
     auth: Arc<AuthContext>,
     identity_store: Arc<S>,
+    faults: Arc<TransportFaults>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     // Extract the peer cert once per connection; it does not change.
@@ -189,6 +194,7 @@ pub(crate) async fn handle_connection<H: RaftRpcHandler, S: PeerIdentityStore + 
             handler: handler.clone(),
             auth: auth.clone(),
             identity_store: identity_store.clone(),
+            faults: faults.clone(),
             peer_cert_der: peer_cert_der.clone(),
             conn: conn.clone(),
             shutdown: shutdown.clone(),
@@ -210,6 +216,7 @@ struct StreamContext<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized> {
     handler: Arc<H>,
     auth: Arc<AuthContext>,
     identity_store: Arc<S>,
+    faults: Arc<TransportFaults>,
     peer_cert_der: Option<Vec<u8>>,
     conn: quinn::Connection,
     shutdown: watch::Receiver<bool>,
@@ -229,6 +236,7 @@ async fn handle_stream<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
         handler,
         auth,
         identity_store,
+        faults,
         peer_cert_der,
         conn,
         mut shutdown,
@@ -294,10 +302,13 @@ async fn handle_stream<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
                 let sink = QuicChunkSink {
                     send: &mut send,
                     auth: &auth,
+                    faults: &faults,
+                    caller_node_id: fields.from_node_id,
                 };
                 handler.handle_rpc_streaming(req, sink).await
             };
 
+            faults.check_not_severed(fields.from_node_id)?;
             let end_rpc = RaftRpc::ExecuteStreamEnd(ExecuteStreamEnd { error: terminal });
             write_rpc_frame(&mut send, &auth, &end_rpc, "stream end").await?;
             finish_stream(&mut send, "stream response")?;
@@ -317,13 +328,19 @@ async fn handle_stream<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
 
         // 4d onward. One-shot RPCs: one request, one response, no further
         //     frames on `recv`.
-        let request =
-            match stream_dispatch::try_handle_oneshot_rpc(&*handler, request, &mut send, &auth)
-                .await?
-            {
-                None => return Ok::<(), ClusterError>(()),
-                Some(req) => req,
-            };
+        let request = match stream_dispatch::try_handle_oneshot_rpc(
+            &*handler,
+            request,
+            &mut send,
+            &auth,
+            &faults,
+            fields.from_node_id,
+        )
+        .await?
+        {
+            None => return Ok::<(), ClusterError>(()),
+            Some(req) => req,
+        };
 
         // A handler error is answered with a typed `RequestRefused`, never a
         // dropped stream. The MAC verified, so the sender is genuine and its
@@ -340,6 +357,7 @@ async fn handle_stream<H: RaftRpcHandler, S: PeerIdentityStore + ?Sized>(
 
         // 5. Wrap the response in its own envelope. `from = local_node_id`,
         //    `seq = next outbound seq scoped to the caller`.
+        faults.check_not_severed(fields.from_node_id)?;
         reply_and_finish(&mut send, &auth, &response, "response").await
     };
 

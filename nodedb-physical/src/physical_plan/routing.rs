@@ -56,6 +56,11 @@ pub fn plan_contains_cluster_partitioned_leaf(plan: &PhysicalPlan) -> bool {
                     .unwrap_or(false)
         }
 
+        // Recurse through UnbudgetedScan wrapper.
+        PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => {
+            plan_contains_cluster_partitioned_leaf(inner)
+        }
+
         // Recurse through Exchange wrapper (child is the real plan).
         PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp { child, .. })) => {
             plan_contains_cluster_partitioned_leaf(child)
@@ -73,10 +78,21 @@ pub fn plan_contains_cluster_partitioned_leaf(plan: &PhysicalPlan) -> bool {
             inputs.iter().any(plan_contains_cluster_partitioned_leaf)
         }
 
-        // Recurse through lateral outer plans.
-        PhysicalPlan::Query(QueryOp::LateralTopK { outer_plan, .. })
-        | PhysicalPlan::Query(QueryOp::LateralLoop { outer_plan, .. }) => {
+        // Recurse through lateral outer plans and ON subquery plans.
+        PhysicalPlan::Query(QueryOp::LateralTopK {
+            outer_plan,
+            on_subqueries,
+            ..
+        })
+        | PhysicalPlan::Query(QueryOp::LateralLoop {
+            outer_plan,
+            on_subqueries,
+            ..
+        }) => {
             plan_contains_cluster_partitioned_leaf(outer_plan)
+                || on_subqueries
+                    .iter()
+                    .any(|on| plan_contains_cluster_partitioned_leaf(&on.plan))
         }
 
         // Graph traversal / query ops are cluster-partitioned (node-id routed).
@@ -170,6 +186,7 @@ impl PhysicalPlan {
             // Coordinator-local: the resolver materializes every branch and
             // merges on the coordinator, so the node itself is never fanned out.
             PhysicalPlan::Query(QueryOp::SetOp { .. }) => false,
+            PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => inner.is_sharded_source(),
             _ => self.is_sharded_source_leaf(),
         }
     }

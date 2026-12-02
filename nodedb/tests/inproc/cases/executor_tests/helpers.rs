@@ -81,6 +81,7 @@ pub fn make_request(plan: PhysicalPlan) -> Request {
         request_id: RequestId::new(1),
         tenant_id: TenantId::new(1),
         vshard_id: VShardId::new(0),
+        stream: nodedb::bridge::envelope::RequestStream::Internal,
         database_id: nodedb::types::DatabaseId::DEFAULT,
         plan,
         deadline: Instant::now() + Duration::from_secs(5),
@@ -97,6 +98,7 @@ pub fn make_request(plan: PhysicalPlan) -> Request {
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: nodedb::bridge::envelope::Admission::Admitted,
     }
 }
@@ -278,6 +280,9 @@ pub fn register_text_fields(
             declared_key: None,
             text_fields: nodedb_physical::physical_plan::TextFieldSet::all_readable(fields),
             incarnation: nodedb_types::Hlc::ZERO,
+            digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
         }),
     );
 }

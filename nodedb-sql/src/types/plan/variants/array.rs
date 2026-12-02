@@ -2,6 +2,7 @@
 
 //! ND sparse array plan payloads.
 
+use super::super::valid_interval::ValidInterval;
 use crate::temporal::TemporalScope;
 use crate::types_array;
 
@@ -44,6 +45,9 @@ pub struct AlterArrayPlan {
 pub struct InsertArrayPlan {
     pub name: String,
     pub rows: Vec<types_array::ArrayInsertRow>,
+    /// The valid time every inserted cell takes. `None` gives each cell
+    /// all valid time, `[i64::MIN, i64::MAX)`.
+    pub valid_time: Option<ValidInterval>,
 }
 
 /// Payload of [`SqlPlan::DeleteArray`](crate::types::SqlPlan::DeleteArray).

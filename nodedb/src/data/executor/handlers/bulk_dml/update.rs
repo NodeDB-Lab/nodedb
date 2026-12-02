@@ -43,6 +43,8 @@ pub(in crate::data::executor) struct BulkUpdateParams<'a> {
     /// Declared `PRIMARY KEY` column of a schemaless collection, `None`
     /// otherwise — see `ProjectUpdateRows::declared_primary_key`.
     pub declared_primary_key: Option<&'a str>,
+    /// See `DocumentOp::BulkUpdate::valid_time`.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
 }
 
 impl CoreLoop {
@@ -71,6 +73,7 @@ impl CoreLoop {
             rls_write_check,
             resolved_sum_targets,
             declared_primary_key,
+            valid_time,
         } = params;
         debug!(core = self.core_id, %collection, has_returning = returning.is_some(), "bulk update");
 
@@ -80,7 +83,9 @@ impl CoreLoop {
             crate::types::TenantId::new(tid),
             collection.to_string(),
         );
-        if let Some(config) = self.doc_configs.get(&config_key)
+        // Each rule reads the judged config: a pinned write judges by its
+        // proposer's rules.
+        if let Some(config) = self.judged_doc_config(&config_key)
             && let Err(error) = crate::data::executor::enforcement::append_only::check_point_update(
                 collection,
                 &config.enforcement,
@@ -88,7 +93,7 @@ impl CoreLoop {
         {
             return self.response_error(task, error);
         }
-        if let Some(config) = self.doc_configs.get(&config_key)
+        if let Some(config) = self.judged_doc_config(&config_key)
             && let Err(e) = super::super::generated::check_generated_readonly(
                 updates,
                 &config.enforcement.generated_columns,
@@ -153,6 +158,7 @@ impl CoreLoop {
             strict_schema: strict_schema.as_ref(),
             declared_primary_key,
             bitemporal_sys_from: Some(sys_from),
+            valid_time,
         }) {
             Ok(projected) => projected,
             Err(e) => return self.response_error(task, e),
@@ -197,7 +203,11 @@ impl CoreLoop {
             let image = match self.capture_stored_document(
                 &config_key,
                 &row.updated_bytes,
-                crate::bridge::envelope::RowVersion::open(sys_from),
+                crate::bridge::envelope::RowVersion {
+                    sys_from,
+                    valid_from_ms: row.valid.from_ms,
+                    valid_until_ms: row.valid.until_ms,
+                },
             ) {
                 Ok(image) => image,
                 Err(error) => return self.response_error(task, error),
@@ -394,6 +404,7 @@ mod tests {
                     rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     resolved_sum_targets: &[],
                     declared_primary_key: None,
+                    valid_time: Default::default(),
                 },
             );
             assert!(matches!(
@@ -450,6 +461,7 @@ mod tests {
                 rls_write_check: &policy,
                 resolved_sum_targets: &[],
                 declared_primary_key: None,
+                valid_time: Default::default(),
             },
         );
 

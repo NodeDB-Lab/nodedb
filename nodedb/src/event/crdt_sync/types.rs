@@ -32,6 +32,11 @@ pub struct OutboundDelta {
     pub audience: DeltaAudience,
     /// Write operation type.
     pub op: DeltaOp,
+    /// The stored valid interval `(valid_from_ms, valid_until_ms)` of the
+    /// row version an upsert reflects. The `RowPush` frame carries it
+    /// beside the post-image. A delete carries `[i64::MIN, i64::MAX)`, and
+    /// the receiver reads no interval from it.
+    pub valid_interval: (i64, i64),
     /// WAL LSN on the source node. Used for ordering and dedup.
     pub lsn: u64,
     /// Tenant context.
@@ -78,14 +83,15 @@ pub enum DefinitionFamily {
 
 impl DefinitionFamily {
     /// Every family.
-    pub const ALL: [Self; 3] = [Self::AlertRules, Self::RetentionPolicies, Self::Schedules];
+    pub const ALL: [Self; nodedb_types::sync::wire::DEFINITION_FAMILIES.len()] =
+        [Self::AlertRules, Self::RetentionPolicies, Self::Schedules];
 
     /// The pseudo-collection name the family's notices carry.
     pub const fn collection(self) -> &'static str {
         match self {
-            Self::AlertRules => "_alert_rules",
-            Self::RetentionPolicies => "_retention_policies",
-            Self::Schedules => "_schedules",
+            Self::AlertRules => nodedb_types::sync::wire::DEFINITION_FAMILIES[0],
+            Self::RetentionPolicies => nodedb_types::sync::wire::DEFINITION_FAMILIES[1],
+            Self::Schedules => nodedb_types::sync::wire::DEFINITION_FAMILIES[2],
         }
     }
 
@@ -131,6 +137,11 @@ pub struct LiteSessionHandle {
     /// Definition families whose notices the session's full admin queue
     /// dropped. The session sends the family's full current set.
     pub admin_resync: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Definition families whose full current set the session owes for a
+    /// cause other than a drop: a new admin registration, or a notice the
+    /// client refused. One entry per family, so it holds at most three.
+    pub admin_requested:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<DefinitionFamily>>>,
     /// Channel for pushing deltas to the session writer task.
     pub sender: tokio::sync::mpsc::Sender<OutboundDelta>,
     /// Channel for pushing control frames (`CollectionPurged`,
@@ -177,6 +188,7 @@ mod tests {
             prior_payload: Some(vec![5, 6]),
             audience: DeltaAudience::Subscribers,
             op: DeltaOp::Upsert,
+            valid_interval: (100, 200),
             lsn: 1500,
             tenant_id: 1,
             peer_id: 42,
@@ -190,6 +202,7 @@ mod tests {
         assert_eq!(decoded.op, DeltaOp::Upsert);
         assert_eq!(decoded.prior_payload, Some(vec![5, 6]));
         assert_eq!(decoded.audience, DeltaAudience::Subscribers);
+        assert_eq!(decoded.valid_interval, (100, 200));
     }
 
     #[test]
@@ -204,5 +217,24 @@ mod tests {
         let config = DeliveryConfig::default();
         assert_eq!(config.max_queue_per_session, 10_000);
         assert_eq!(config.drain_interval_ms, 50);
+    }
+
+    #[test]
+    fn definition_families_match_wire_constant() {
+        let names: Vec<&str> = DefinitionFamily::ALL
+            .into_iter()
+            .map(DefinitionFamily::collection)
+            .collect();
+        assert_eq!(
+            names.as_slice(),
+            &nodedb_types::sync::wire::DEFINITION_FAMILIES
+        );
+        for (name, family) in nodedb_types::sync::wire::DEFINITION_FAMILIES
+            .into_iter()
+            .zip(DefinitionFamily::ALL)
+        {
+            assert_eq!(DefinitionFamily::from_collection(name), Some(family));
+        }
+        assert_eq!(DefinitionFamily::from_collection("unknown"), None);
     }
 }

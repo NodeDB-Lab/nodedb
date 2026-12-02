@@ -33,6 +33,10 @@ pub struct WalAppendOutcome {
     /// write's `expire_at_ms`, or a timeseries ingest's untimed rows. `None`
     /// for every other write.
     pub resolved_now_ms: Option<u64>,
+    /// The record is a stream marker. Its batched install makes effects
+    /// durable before the write's ack barrier, so the record must be durable
+    /// before the install starts.
+    pub stream_marker: bool,
 }
 
 /// Inputs for [`wal_append`]: the write's target coordinates, the plan whose
@@ -127,6 +131,7 @@ pub fn wal_append(req: WalAppendRequest<'_>) -> crate::Result<WalAppendOutcome> 
     } = req;
     let wal = wal.with_event_source(event_source);
     let mut resolved_now_ms: Option<u64> = None;
+    let mut stream_marker = false;
     // Every engine routes through one exhaustive per-engine match (no `_`
     // catch-all anywhere, enforced by `deny(wildcard_enum_match_arm)`), so a
     // future write variant of any engine fails to compile until its durability
@@ -188,17 +193,47 @@ pub fn wal_append(req: WalAppendRequest<'_>) -> crate::Result<WalAppendOutcome> 
             super::spatial::wal_append_spatial_op(wal, tenant_id, vshard_id, database_id, op)?
         }
         // A committed transaction's redo record: one `TransactionRedo` WAL
-        // record per apply, on every replica, in apply order.
+        // record per apply, on every replica, in apply order. Its commit
+        // boundary lands right below it, so boot can validate a record whose
+        // install has no outcome. A Calvin slice's stage vote validated it,
+        // so it carries none. The instant retention is judged at is fixed
+        // here once: the boundary and the dispatched install both carry it.
         PhysicalPlan::Meta(nodedb_physical::physical_plan::MetaOp::ApplyTransactionRedo {
             redo,
             sum_targets,
+            origin,
+            calvin,
+            reads,
+            snapshot_ordinal,
+            pins,
             ..
-        }) => Some(wal.append_transaction_redo_bytes(
-            tenant_id,
-            vshard_id,
-            database_id,
-            &super::redo_marker::redo_wal_payload(redo, sum_targets)?,
-        )?),
+        }) => {
+            let payload = super::redo_marker::redo_wal_payload(redo, sum_targets, pins)?;
+            stream_marker = payload.stream_marker;
+            if calvin.is_some() {
+                Some(wal.append_transaction_redo_bytes(
+                    tenant_id,
+                    vshard_id,
+                    database_id,
+                    &payload.bytes,
+                )?)
+            } else {
+                let judged_at_ms = redo_judged_instant_ms(wal.system_ordinal());
+                resolved_now_ms = u64::try_from(judged_at_ms).ok();
+                Some(wal.append_bounded_transaction_redo_bytes(
+                    tenant_id,
+                    vshard_id,
+                    database_id,
+                    &payload.bytes,
+                    crate::wal::CommitBoundary {
+                        origin: *origin,
+                        snapshot_ordinal: *snapshot_ordinal,
+                        reads: reads.clone(),
+                        judged_at_ms,
+                    },
+                )?)
+            }
+        }
         // NotAWrite — reads / query ops / control commands. `Meta` durable
         // writes (WAL append, transaction batch, Calvin apply) are logged on
         // their own dedicated paths, never through this autocommit oracle;
@@ -214,7 +249,24 @@ pub fn wal_append(req: WalAppendRequest<'_>) -> crate::Result<WalAppendOutcome> 
     Ok(WalAppendOutcome {
         lsn: appended,
         resolved_now_ms,
+        stream_marker,
     })
+}
+
+/// The instant a committed redo's install judges retention at, in ms since
+/// the Unix epoch: the millisecond of the system-time ordinal its records
+/// carry, else the wall clock now.
+fn redo_judged_instant_ms(system_ordinal: Option<i64>) -> i64 {
+    system_ordinal.map_or_else(
+        || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| {
+                    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+                })
+        },
+        nodedb_types::ordinal_to_ms,
+    )
 }
 
 #[cfg(test)]
@@ -258,6 +310,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         }
         .to_bytes()
         .expect("encode redo");
@@ -270,6 +323,7 @@ mod tests {
                 reads: Vec::new(),
                 snapshot_ordinal: None,
                 calvin: None,
+                pins: Default::default(),
             },
         );
 

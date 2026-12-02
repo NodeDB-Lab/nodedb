@@ -208,18 +208,19 @@ fn load_columnar_schema_seed_at(
     let all = crate::bootstrap::constraint_reconcile::load_collections(&catalog)
         .map_err(|source| CatalogSeedError::load(SEED, catalog_path, source))?;
 
-    Ok(all
-        .into_iter()
-        .filter(|(_, coll)| coll.is_active && coll.collection_type.is_columnar_family())
-        .filter_map(|(database_id, coll)| {
-            let schema = crate::control::planner::sql_plan_convert::dml::build_columnar_schema(
-                &coll.fields,
-                coll.declared_primary_key.as_deref().unwrap_or(
-                    crate::control::planner::sql_plan_convert::dml::DEFAULT_IDENTITY_COLUMN,
-                ),
-            );
-            // Empty fields are a schemaless collection. Other fields that build no schema are a bad catalog row.
-            if schema.is_none() && !coll.fields.is_empty() {
+    let mut seed = Vec::new();
+    for (database_id, coll) in all {
+        if !coll.is_active || !coll.collection_type.is_columnar_family() {
+            continue;
+        }
+        let schema = crate::control::planner::sql_plan_convert::dml::build_columnar_schema(
+            &coll.fields,
+            &coll.declared_primary_key,
+            crate::control::planner::sql_plan_convert::dml::DEFAULT_IDENTITY_COLUMN,
+        );
+        // Empty fields are a schemaless collection. Other fields that build no schema are a bad catalog row.
+        let Some(schema) = schema else {
+            if !coll.fields.is_empty() {
                 tracing::error!(
                     collection = %coll.name,
                     tenant_id = coll.tenant_id,
@@ -227,15 +228,39 @@ fn load_columnar_schema_seed_at(
                      the collection has no seeded schema, so check its column names and types"
                 );
             }
-            let schema = schema?;
-            Some((
-                database_id,
-                TenantId::new(coll.tenant_id),
-                coll.name.clone(),
-                schema,
-            ))
-        })
-        .collect())
+            continue;
+        };
+        // The added columns carry the version and backfill a segment written
+        // before each one reads. A seed without them reads such a segment's
+        // added column as an error.
+        let schema = schema
+            .with_added_columns(&coll.added_columns)
+            .map_err(|e| {
+                CatalogSeedError::load(
+                    SEED,
+                    catalog_path,
+                    crate::Error::Internal {
+                        detail: format!(
+                            "columnar collection '{}' of tenant {}: its added columns do not fit \
+                         its declared fields: {e}",
+                            coll.name, coll.tenant_id
+                        ),
+                    },
+                )
+            })?;
+        // A core keys its engines and configs by the qualified name a plan
+        // carries, so a collection outside the default database seeds under
+        // `{database}/{name}`.
+        seed.push((
+            database_id,
+            TenantId::new(coll.tenant_id),
+            nodedb_types::QualifiedCollection::new(database_id, &coll.name)
+                .as_str()
+                .to_string(),
+            schema,
+        ));
+    }
+    Ok(seed)
 }
 
 /// Why boot refuses to seed the cores from the catalog.
@@ -331,7 +356,7 @@ fn load_crs_set_seed_at(
 /// Result of [`spawn_data_plane_cores`]: the core thread handles plus each
 /// core's WAL-replay-completion signal.
 pub struct SpawnedDataPlaneCores {
-    /// Held only to keep the Data Plane core threads alive; never read.
+    /// OS thread handles for the Data Plane cores, passed to the liveness monitor.
     pub handles: Vec<std::thread::JoinHandle<()>>,
     /// Per-core one-shot that resolves when the core finishes `replay_all_wal`
     /// (before entering its event loop), carrying the replay's outcome: the
@@ -351,6 +376,7 @@ pub struct CoreSharedResources {
     pub quarantine_registry: Arc<QuarantineRegistry>,
     pub system_metrics: Arc<SystemMetrics>,
     pub maintenance_budget: Arc<crate::control::maintenance::MaintenanceBudgetTracker>,
+    pub spill_quota: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
     pub doc_config_seed: Arc<Vec<crate::data::executor::core_loop::DocConfigSeedEntry>>,
     pub vector_index_param_seed: Arc<Vec<nodedb_types::StoredVectorIndexParams>>,
     pub columnar_schema_seed: Arc<
@@ -386,6 +412,10 @@ pub fn spawn_data_plane_cores(
     dispatcher: &mut Dispatcher,
     resources: CoreSharedResources,
 ) -> anyhow::Result<SpawnedDataPlaneCores> {
+    crate::bootstrap::data_plane_cores::check_or_record_data_plane_cores(
+        &config.server.data_dir,
+        config.server.data_plane_cores,
+    )?;
     let CoreSharedResources {
         governor,
         quiesce,
@@ -395,6 +425,7 @@ pub fn spawn_data_plane_cores(
         quarantine_registry,
         system_metrics,
         maintenance_budget,
+        spill_quota,
         doc_config_seed,
         vector_index_param_seed,
         columnar_schema_seed,
@@ -413,6 +444,7 @@ pub fn spawn_data_plane_cores(
         vector: config.tuning.vector.clone(),
         checkpoint_interval: std::time::Duration::from_secs(config.checkpoint.interval_secs),
         commit_snapshot_window: config.tuning.network.snapshot_max_hold(),
+        redo_stream_batch_bytes: config.tuning.calvin.redo_stream_batch_bytes,
     };
 
     let mut core_handles = Vec::with_capacity(num_cores);
@@ -444,6 +476,7 @@ pub fn spawn_data_plane_cores(
             array_catalog: Arc::clone(&array_catalog),
             quarantine_registry: Arc::clone(&quarantine_registry),
             maintenance_budget: Arc::clone(&maintenance_budget),
+            spill_quota: Arc::clone(&spill_quota),
             doc_config_seed: Arc::clone(&doc_config_seed),
             vector_index_param_seed: Arc::clone(&vector_index_param_seed),
             columnar_schema_seed: Arc::clone(&columnar_schema_seed),

@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use pgwire::api::results::FieldInfo;
 use pgwire::api::stmt::QueryParser;
 use pgwire::api::{ClientInfo, Type};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::PgWireResult;
 
 use crate::config::auth::AuthMode;
 use crate::control::security::audit::ArcAuditEmitter;
@@ -192,7 +192,7 @@ impl NodeDbQueryParser {
     ) -> PgWireResult<Result<(), crate::Error>> {
         // Parse and Execute preserve RETURNING in the SQL AST.
         let (sql_without_on_deny, _) = crate::control::server::session_auth::extract_on_deny(sql);
-        let sql_for_planning = substitute_placeholders_with_null(&sql_without_on_deny);
+        let sql_for_planning = substitute_placeholders_with_null(sql_without_on_deny);
         let query_ctx =
             crate::control::planner::context::QueryContext::for_state_with_lease(&self.state);
         // Parse plans against this selected database, including RLS
@@ -291,8 +291,7 @@ impl NodeDbQueryParser {
         let param_types = Self::param_types_with_inference(sql, client_types, catalog);
 
         // Describe reads the same resolved response projection as Execute.
-        let (sql_without_on_deny, _) = crate::control::server::session_auth::extract_on_deny(sql);
-        let sql_stripped = sql_without_on_deny;
+        let (sql_stripped, _) = crate::control::server::session_auth::extract_on_deny(sql);
 
         // Parse and plan to get collection info for result schema.
         //
@@ -308,17 +307,23 @@ impl NodeDbQueryParser {
         // NULL. A width position then types the parameter as Execute types
         // it, and each output item takes the name Execute gives it.
         let describe_params = describe_params(&param_types);
-        let plans = match nodedb_sql::plan_sql_with_params(&sql_stripped, &describe_params, catalog)
+        let plans = match nodedb_sql::plan_sql_with_params(sql_stripped, &describe_params, catalog)
         {
             Ok(p) => p,
             Err(_) => {
-                let sql_for_inference = substitute_placeholders_with_null(&sql_stripped);
+                let sql_for_inference = substitute_placeholders_with_null(sql_stripped);
                 match nodedb_sql::plan_sql(&sql_for_inference, catalog) {
                     Ok(p) => p,
                     Err(_) => return (param_types, Vec::new()),
                 }
             }
         };
+        // Describe announces the keys Execute writes: a computed entry beside
+        // a star writes under its own key.
+        let plans: Vec<_> = plans
+            .into_iter()
+            .map(crate::control::planner::computed_row_key::rekey_statement_output)
+            .collect();
 
         // The RETURNING clause resolves against the planned target exactly as
         // it does at execute time, so Describe announces the same columns —
@@ -387,12 +392,9 @@ impl QueryParser for NodeDbQueryParser {
         if self.sessions.transaction_state(self.session_id) == TransactionState::Failed
             && !is_transaction_control_sql(sql)
         {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "25P02".to_owned(),
-                "current transaction is aborted, commands ignored until end of transaction block"
-                    .to_owned(),
-            ))));
+            return Err(error_to_pg(
+                &nodedb_types::NodeDbError::transaction_aborted().into(),
+            ));
         }
         let database_id = self
             .sessions

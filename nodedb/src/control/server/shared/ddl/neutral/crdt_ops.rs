@@ -183,6 +183,8 @@ pub async fn crdt_apply(
         // Local pgwire write, not a replicated peer sync — no constraint fence.
         constraint_version_required: 0,
         expected_frontier_digest: None,
+        // The delta names no valid time: the row keeps its interval.
+        valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
     });
     let task = PhysicalTask {
         tenant_id,

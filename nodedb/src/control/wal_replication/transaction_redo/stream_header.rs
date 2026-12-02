@@ -120,6 +120,8 @@ async fn read_page(
             tenant_id: target.tenant_id,
             database_id: target.database_id,
             vshard_id: target.vshard_id,
+            // A replicated redo apply orders against no client connection.
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Meta(MetaOp::ReadRedoStreamPage {
                 stream: encoded.to_vec(),
                 section,
@@ -219,9 +221,12 @@ pub(crate) async fn streamed_payload(
 ) -> crate::Result<(TransactionRedoPayload, StreamedChanges)> {
     let StreamedFinal {
         chunked,
-        reference,
+        mut reference,
         mirror_database,
     } = streamed;
+    // The marker carries the keys the final entry declares, so its plan
+    // and its WAL record name them.
+    reference.keys = chunked.keys().clone();
     let stream = reference.stream;
     let mut changes = StreamedChanges::of_reference(&reference)?;
     let mut header: Option<RedoContentHeader> = None;
@@ -377,6 +382,7 @@ mod tests {
             cross_shard_applied: None,
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         };
         let mut out = Vec::new();
         push_frame(&mut out, RedoFrameTag::Header, &header).expect("header");
@@ -431,6 +437,7 @@ mod tests {
             publish_position: None,
             entry: None,
             stamp_floor: None,
+            keys: Default::default(),
         }
     }
 

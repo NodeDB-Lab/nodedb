@@ -7,9 +7,12 @@ pub mod array_slice;
 pub mod graph_rag;
 pub mod kernel;
 pub mod materialized;
+mod star;
+pub mod statement_rows;
 
 pub use graph_rag::shape_graph_rag;
 pub use kernel::shape_decoded_rows;
 pub use materialized::{
     ShapeOutcome, shape_payload_no_plan, shape_response_materialized, shape_returning_materialized,
 };
+pub use statement_rows::StatementShaper;

@@ -69,7 +69,14 @@ pub(crate) fn split_into_parts(
             })?;
     }
     let limits = SequencerConfig::default();
-    if tx_class.plans.len() <= limits.max_plans_bytes_per_txn
+    // One entry carries the plans beside the config pins and lock key sets.
+    let entry_bytes = tx_class
+        .plans
+        .len()
+        .saturating_add(tx_class.config_pins.len())
+        .saturating_add(tx_class.read_set.estimated_bytes())
+        .saturating_add(tx_class.write_set.estimated_bytes());
+    if entry_bytes <= limits.max_plans_bytes_per_txn
         && tx_class.participating_vshards().len() <= limits.max_participating_vshards_per_txn
     {
         return Ok(None);
@@ -145,6 +152,9 @@ pub(crate) fn plan_parts(
         total_tasks,
         user_write: crate::control::planner::calvin::write_class::plans_have_user_write(plans),
         client_write: (0..total_tasks).any(|task| body_plans.binary_search(&task).is_err()),
+        edge_write: plans
+            .iter()
+            .any(crate::control::planner::calvin::is_edge_write),
         per_vshard: per_vshard
             .into_iter()
             .map(|(vshard, parts)| VShardParts { vshard, parts })

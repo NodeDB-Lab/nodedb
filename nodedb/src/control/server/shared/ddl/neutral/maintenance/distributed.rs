@@ -35,6 +35,7 @@ pub fn dispatch_maintenance_to_all_cores(
         tenant_id,
         database_id,
         vshard_id: VShardId::new(0),
+        stream: crate::control::server::shared::session::connection_stream::current(),
         plan: PhysicalPlan::Meta(op),
         deadline: std::time::Instant::now() + MAINTENANCE_DEADLINE,
         priority: Priority::Background,
@@ -50,6 +51,7 @@ pub fn dispatch_maintenance_to_all_cores(
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: crate::bridge::envelope::Admission::Exempt(
             crate::bridge::envelope::ExemptReason::AlreadyOrdered,
         ),

@@ -19,8 +19,10 @@
 //! A put into an already aborted block is refused with SQLSTATE `25P02`, and
 //! the block stays aborted.
 
+use nodedb_types::columnar::schema::{TS_VALID_FROM, TS_VALID_UNTIL};
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
+use nodedb_types::value::Value;
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
@@ -95,6 +97,41 @@ impl NodeDbRemote {
         let scope = open_scope(&client, &target).await?;
         let written = replace(&client, &target, &insert).await;
         close_scope(&client, &target, scope, written).await
+    }
+
+    /// Replace the document's whole field set, valid over
+    /// `[valid_from_ms, valid_until_ms)`.
+    ///
+    /// The INSERT names `_ts_valid_from` / `_ts_valid_until` as bound BIGINT
+    /// parameters, so the server planner applies its valid-time rule. An
+    /// omitted bound is left out of the INSERT. Neither bound makes this
+    /// `document_put`.
+    pub(super) async fn document_put_with_valid_time_impl(
+        &self,
+        collection: &str,
+        mut doc: Document,
+        valid_from_ms: Option<i64>,
+        valid_until_ms: Option<i64>,
+    ) -> NodeDbResult<()> {
+        if valid_from_ms.is_none() && valid_until_ms.is_none() {
+            return self.document_put_impl(collection, doc).await;
+        }
+        for (column, bound) in [
+            (TS_VALID_FROM, valid_from_ms),
+            (TS_VALID_UNTIL, valid_until_ms),
+        ] {
+            if doc.fields.contains_key(column) {
+                return Err(NodeDbError::bad_request(format!(
+                    "document_put_with_valid_time '{collection}'/'{}': field '{column}' \
+                     is a valid-time column. Pass the bound as an argument and remove the field.",
+                    doc.id
+                )));
+            }
+            if let Some(ms) = bound {
+                doc.set(column, Value::Integer(ms));
+            }
+        }
+        self.document_put_impl(collection, doc).await
     }
 }
 

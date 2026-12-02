@@ -2,47 +2,76 @@
 
 //! Extract correlation predicates from a LATERAL subquery's WHERE clause.
 //!
-//! A correlated predicate is one where the left side references the outer
-//! table and the right side references the inner table (or vice versa).
-//! The outer table is identified by its alias or name.
+//! A correlated predicate is one where one side references an outer
+//! relation and the other side references the inner table. Each outer
+//! relation is identified by its alias or name.
 
 use sqlparser::ast::{self, Expr, SetExpr};
 
 use crate::parser::normalize::normalize_ident;
 
+/// A column of an outer relation that a correlation reads.
+#[derive(Debug, Clone)]
+pub struct OuterColumn {
+    /// The alias or name of the outer relation, as the subquery writes it.
+    pub table: String,
+    pub column: String,
+}
+
+impl OuterColumn {
+    /// The key an outer row holds this column under. A merged outer row
+    /// keys each field `qualifier.column`. A single relation's row keys it
+    /// bare.
+    pub fn row_key(&self, merged: bool) -> String {
+        if merged {
+            format!("{}.{}", self.table, self.column)
+        } else {
+            self.column.clone()
+        }
+    }
+}
+
 /// A single equi-correlation pair extracted from the subquery WHERE.
 ///
-/// `outer_col` is the column name on the outer (driving) side;
-/// `inner_col` is the column name on the inner (lateral) side.
+/// `outer` is the column on the outer (driving) side. `inner_col` is the
+/// column name on the inner (lateral) side.
 #[derive(Debug, Clone)]
 pub struct CorrelationEq {
-    pub outer_col: String,
+    pub outer: OuterColumn,
     pub inner_col: String,
+}
+
+/// A non-equi correlated predicate `inner_col <op> outer`.
+#[derive(Debug, Clone)]
+pub struct NonEquiCorrelation {
+    pub inner_col: String,
+    pub outer: OuterColumn,
 }
 
 /// Result of analysing a lateral subquery's WHERE clause.
 #[derive(Debug, Default)]
 pub struct CorrelationAnalysis {
-    /// Equi-join pairs `(outer_col, inner_col)` extracted from `inner.col = outer.col`.
+    /// Equi-join pairs extracted from `inner.col = outer.col`.
     pub equi_keys: Vec<CorrelationEq>,
-    /// Non-equi correlated predicates as `(inner_col, outer_col)`. Populated
-    /// as a routing signal (its presence forces the `LateralLoop` shape); the
-    /// predicates themselves are also retained verbatim in `remaining`.
-    pub non_equi: Vec<(String, String)>,
-    /// WHERE expression with the *equi* correlated predicates stripped (those
-    /// become join keys / correlation keys). Non-equi correlated predicates are
-    /// retained here: they lower to `*Column` scan filters whose outer operand
-    /// is bound per outer row by the Data Plane executor. `None` when nothing
-    /// remains.
+    /// Non-equi correlated predicates. Their presence forces the
+    /// `LateralLoop` shape. The predicates also stay verbatim in `remaining`.
+    pub non_equi: Vec<NonEquiCorrelation>,
+    /// WHERE expression with the equi correlated predicates stripped. Those
+    /// become join keys or correlation keys. Non-equi correlated predicates
+    /// stay here. They lower to `*Column` scan filters whose outer operand
+    /// the Data Plane binds per outer row. `None` when nothing remains.
     pub remaining: Option<Expr>,
 }
 
 /// Analyse the WHERE clause of a LATERAL subquery.
 ///
-/// `outer_alias` is the alias or name of the driving table (e.g. `"u"` for
-/// `FROM users u`). Any compound identifier `outer_alias.col` or `col = outer_alias.col`
-/// is treated as a correlation reference to the outer side.
-pub fn analyse_lateral_where(subquery: &ast::Query, outer_alias: &str) -> CorrelationAnalysis {
+/// `outer_relations` are the aliases or names of every relation before the
+/// LATERAL (e.g. `["u", "g"]` for `FROM users u JOIN tags g ON ...`). A
+/// compound identifier qualified by any of them is a correlation reference.
+pub fn analyse_lateral_where(
+    subquery: &ast::Query,
+    outer_relations: &[&str],
+) -> CorrelationAnalysis {
     let select = match subquery.body.as_ref() {
         SetExpr::Select(s) => s,
         _ => return CorrelationAnalysis::default(),
@@ -54,32 +83,38 @@ pub fn analyse_lateral_where(subquery: &ast::Query, outer_alias: &str) -> Correl
     let mut analysis = CorrelationAnalysis::default();
     analysis.remaining = extract_correlation_recursive(
         where_expr,
-        outer_alias,
+        outer_relations,
         &mut analysis.equi_keys,
         &mut analysis.non_equi,
     );
     analysis
 }
 
+/// Whether `qualifier` names one of `outer_relations`.
+fn is_outer(qualifier: &str, outer_relations: &[&str]) -> bool {
+    outer_relations
+        .iter()
+        .any(|relation| relation.eq_ignore_ascii_case(qualifier))
+}
+
 /// Walk the WHERE expression, extracting correlated predicates.
 ///
-/// Returns `None` when the expression was fully consumed; `Some(expr)` when
-/// a non-correlated residual remains.
+/// Returns `None` when the expression was fully consumed. Returns
+/// `Some(expr)` when a residual remains.
 fn extract_correlation_recursive(
     expr: &Expr,
-    outer_alias: &str,
+    outer_relations: &[&str],
     equi_keys: &mut Vec<CorrelationEq>,
-    non_equi: &mut Vec<(String, String)>,
+    non_equi: &mut Vec<NonEquiCorrelation>,
 ) -> Option<Expr> {
     match expr {
-        // AND: recurse both sides.
         Expr::BinaryOp {
             left,
             op: ast::BinaryOperator::And,
             right,
         } => {
-            let l = extract_correlation_recursive(left, outer_alias, equi_keys, non_equi);
-            let r = extract_correlation_recursive(right, outer_alias, equi_keys, non_equi);
+            let l = extract_correlation_recursive(left, outer_relations, equi_keys, non_equi);
+            let r = extract_correlation_recursive(right, outer_relations, equi_keys, non_equi);
             match (l, r) {
                 (None, None) => None,
                 (Some(e), None) | (None, Some(e)) => Some(e),
@@ -91,101 +126,100 @@ fn extract_correlation_recursive(
             }
         }
 
-        // Equi-predicate: check if one side is an outer reference.
         Expr::BinaryOp {
             left,
             op: ast::BinaryOperator::Eq,
             right,
-        } => {
-            let lp = compound_parts(left);
-            let rp = compound_parts(right);
-            match (lp, rp) {
-                (Some((lt, lc)), Some((rt, rc))) => {
-                    let lc_str = lc.as_str();
-                    let rc_str = rc.as_str();
-                    let lt_lower = lt.to_lowercase();
-                    let rt_lower = rt.to_lowercase();
-                    if lt_lower == outer_alias {
-                        // left = outer, right = inner
-                        equi_keys.push(CorrelationEq {
-                            outer_col: lc_str.to_string(),
-                            inner_col: rc_str.to_string(),
-                        });
-                        None
-                    } else if rt_lower == outer_alias {
-                        // right = outer, left = inner
-                        equi_keys.push(CorrelationEq {
-                            outer_col: rc_str.to_string(),
-                            inner_col: lc_str.to_string(),
-                        });
-                        None
-                    } else {
-                        // No outer reference — leave as-is.
-                        Some(expr.clone())
-                    }
-                }
-                _ => {
-                    // Try non-equi correlation detection. A correlated
-                    // non-equi predicate is recorded as a routing signal but
-                    // kept in the residual WHERE so it lowers to a runtime-bound
-                    // `*Column` scan filter.
-                    if is_correlated_expr(expr, outer_alias) {
-                        extract_non_equi_correlation(expr, outer_alias, non_equi);
-                    }
+        } => match (compound_parts(left), compound_parts(right)) {
+            (Some((lt, lc)), Some((rt, rc))) => {
+                if is_outer(&lt, outer_relations) {
+                    equi_keys.push(CorrelationEq {
+                        outer: OuterColumn {
+                            table: lt,
+                            column: lc,
+                        },
+                        inner_col: rc,
+                    });
+                    None
+                } else if is_outer(&rt, outer_relations) {
+                    equi_keys.push(CorrelationEq {
+                        outer: OuterColumn {
+                            table: rt,
+                            column: rc,
+                        },
+                        inner_col: lc,
+                    });
+                    None
+                } else {
                     Some(expr.clone())
                 }
             }
-        }
+            _ => {
+                // A correlated non-equi shape stays in the residual WHERE,
+                // where it lowers to a runtime-bound `*Column` filter.
+                if is_correlated_expr(expr, outer_relations) {
+                    extract_non_equi_correlation(expr, outer_relations, non_equi);
+                }
+                Some(expr.clone())
+            }
+        },
 
-        // Non-equi predicates referencing the outer table. Recorded as a
-        // routing signal and retained in the residual WHERE so the executor
-        // can bind the outer operand at runtime.
+        // A non-equi predicate over an outer relation stays in the residual
+        // WHERE, so the executor binds its outer operand per outer row.
         Expr::BinaryOp { .. } => {
-            if is_correlated_expr(expr, outer_alias) {
-                extract_non_equi_correlation(expr, outer_alias, non_equi);
+            if is_correlated_expr(expr, outer_relations) {
+                extract_non_equi_correlation(expr, outer_relations, non_equi);
             }
             Some(expr.clone())
         }
 
         Expr::Nested(inner) => {
-            extract_correlation_recursive(inner, outer_alias, equi_keys, non_equi)
+            extract_correlation_recursive(inner, outer_relations, equi_keys, non_equi)
         }
 
         _ => Some(expr.clone()),
     }
 }
 
-/// True when the expression references the outer table by alias.
-fn is_correlated_expr(expr: &Expr, outer_alias: &str) -> bool {
+/// True when the expression references an outer relation.
+fn is_correlated_expr(expr: &Expr, outer_relations: &[&str]) -> bool {
     match expr {
         Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-            normalize_ident(&parts[0]).eq_ignore_ascii_case(outer_alias)
+            is_outer(&normalize_ident(&parts[0]), outer_relations)
         }
         Expr::BinaryOp { left, right, .. } => {
-            is_correlated_expr(left, outer_alias) || is_correlated_expr(right, outer_alias)
+            is_correlated_expr(left, outer_relations) || is_correlated_expr(right, outer_relations)
         }
         _ => false,
     }
 }
 
-/// Extract a non-equi correlation from a binary predicate into `non_equi`.
-///
-/// Records `(inner_side, outer_side)` for the predicate.
+/// Record the non-equi correlation of a binary predicate in `non_equi`.
 fn extract_non_equi_correlation(
     expr: &Expr,
-    outer_alias: &str,
-    non_equi: &mut Vec<(String, String)>,
+    outer_relations: &[&str],
+    non_equi: &mut Vec<NonEquiCorrelation>,
 ) {
     let Expr::BinaryOp { left, right, .. } = expr else {
         return;
     };
-    let lp = compound_parts(left);
-    let rp = compound_parts(right);
-    if let (Some((lt, lc)), Some((rt, rc))) = (lp, rp) {
-        if rt.eq_ignore_ascii_case(outer_alias) {
-            non_equi.push((lc, rc));
-        } else if lt.eq_ignore_ascii_case(outer_alias) {
-            non_equi.push((rc, lc));
+    if let (Some((lt, lc)), Some((rt, rc))) = (compound_parts(left), compound_parts(right)) {
+        if is_outer(&rt, outer_relations) {
+            non_equi.push(NonEquiCorrelation {
+                inner_col: lc,
+                outer: OuterColumn {
+                    table: rt,
+                    column: rc,
+                },
+            });
+        } else if is_outer(&lt, outer_relations) {
+            non_equi.push(NonEquiCorrelation {
+                inner_col: rc,
+                outer: OuterColumn {
+                    table: lt,
+                    column: lc,
+                },
+            });
         }
     }
 }

@@ -43,8 +43,8 @@ pub(in crate::data::executor) struct EdgePutParams<'a> {
     pub properties: &'a [u8],
     pub src_surrogate: nodedb_types::Surrogate,
     pub dst_surrogate: nodedb_types::Surrogate,
-    /// Start of the edge's valid time, ms since epoch. `None` takes the
-    /// write's epoch time under Calvin, else the ordinal's wall time.
+    /// Start of the edge's valid time, ms since epoch. `None` makes the
+    /// edge valid from `i64::MIN`.
     pub valid_from_ms: Option<i64>,
     /// Exclusive end of the edge's valid time. `None` leaves it open.
     pub valid_until_ms: Option<i64>,
@@ -236,6 +236,7 @@ pub(super) mod test_support {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Graph(GraphOp::Neighbors {
                 node_id: "x".to_string(),
                 edge_labels: Vec::new(),
@@ -258,6 +259,7 @@ pub(super) mod test_support {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         })
     }

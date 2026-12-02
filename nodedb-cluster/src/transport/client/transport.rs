@@ -64,8 +64,8 @@ pub struct NexarTransport {
     /// inside the cluster transport and never crosses the SPSC bridge
     /// into the Data Plane.
     pub(super) agreed_versions: RwLock<HashMap<usize, crate::wire_version::WireVersion>>,
-    /// Peers this node refuses to send to. See [`super::sever`].
-    pub(super) severed: RwLock<std::collections::HashSet<u64>>,
+    /// Fault-injection controls for tests. See [`super::sever`] and [`super::faults`].
+    pub(super) faults: Arc<super::faults::TransportFaults>,
 }
 
 fn default_identity_store(creds: &TransportCredentials) -> Arc<dyn PeerIdentityStore> {
@@ -240,7 +240,7 @@ impl NexarTransport {
             local_spki_pin,
             bootstrap_peer_spki,
             agreed_versions: RwLock::new(HashMap::new()),
-            severed: RwLock::new(std::collections::HashSet::new()),
+            faults: Arc::new(super::faults::TransportFaults::new(node_id)),
         })
     }
 
@@ -608,9 +608,8 @@ pub(super) mod tests {
             _req: crate::rpc_codec::AssignSurrogateRequest,
         ) -> crate::rpc_codec::AssignSurrogateResponse {
             crate::rpc_codec::AssignSurrogateResponse {
-                surrogate: 0,
+                surrogates: Vec::new(),
                 error: None,
-                found: None,
             }
         }
 
@@ -764,6 +763,7 @@ pub(super) mod tests {
             vshard_id: None,
             read_groups: Vec::new(),
             user_roles: Vec::new(),
+            stream: None,
         });
 
         let stream = client.send_rpc_stream(1, req).await.unwrap();

@@ -112,6 +112,15 @@ pub struct SequencerConfig {
     ///
     /// Default: 16.
     pub max_dependent_read_passives_per_txn: usize,
+
+    /// Maximum total row lock keys across `read_set` and `write_set` in one
+    /// admitted transaction.
+    ///
+    /// Coordinators coarsen oversized collections before submission; the
+    /// sequencer enforces this cap at inbox admission as a safety ceiling.
+    ///
+    /// Default: 8 192.
+    pub max_lock_keys_per_txn: usize,
 }
 
 impl Default for SequencerConfig {
@@ -130,6 +139,7 @@ impl Default for SequencerConfig {
             tenant_inbox_quota: (inbox_capacity / 8).max(1),
             max_dependent_read_bytes_per_txn: 4 << 20,
             max_dependent_read_passives_per_txn: 16,
+            max_lock_keys_per_txn: 8_192,
         }
     }
 }
@@ -169,6 +179,7 @@ impl SequencerConfig {
                 "max_dependent_read_passives_per_txn",
                 self.max_dependent_read_passives_per_txn,
             ),
+            ("max_lock_keys_per_txn", self.max_lock_keys_per_txn),
         ];
         for (name, value) in caps {
             if *value < 1 {
@@ -198,6 +209,7 @@ mod tests {
         assert_eq!(cfg.tenant_inbox_quota, 10_000 / 8);
         assert_eq!(cfg.max_dependent_read_bytes_per_txn, 4 << 20);
         assert_eq!(cfg.max_dependent_read_passives_per_txn, 16);
+        assert_eq!(cfg.max_lock_keys_per_txn, 8_192);
     }
 
     #[test]

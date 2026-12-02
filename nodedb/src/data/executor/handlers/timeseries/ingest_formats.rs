@@ -2,11 +2,36 @@
 
 //! MessagePack + JSON ingest formats for timeseries.
 
+use nodedb_types::sync::wire::SyncProvenance;
+
 use super::ingest_dispatch::TimeseriesIngestParams;
 use super::msgpack_decode;
 use super::normalize;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+
+fn resolve_valid_measurement<'a>(
+    collection: &'a str,
+    provenance: Option<&SyncProvenance>,
+) -> Result<&'a str, ErrorCode> {
+    let measurement = collection
+        .split_once(':')
+        .map_or(collection, |(_, name)| name);
+    // Allows the optional `<db_id>/` db-qualifier slash alongside
+    // `[a-zA-Z0-9_-]` — it's a wire routing key, not the measurement.
+    if measurement
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/')
+    {
+        return Ok(measurement);
+    }
+    let detail = format!("invalid measurement name '{measurement}': only [a-zA-Z0-9_-/] allowed");
+    Err(if provenance.is_some_and(|p| p.producer_id != 0) {
+        ErrorCode::BadRequest { detail }
+    } else {
+        ErrorCode::Internal { detail }
+    })
+}
 
 /// Decode the canonical ILP row envelope used by the Calvin path.
 ///
@@ -78,45 +103,27 @@ impl CoreLoop {
             returning,
             rls_filters,
         } = params;
-        let measurement = collection
-            .split_once(':')
-            .map(|(_, name)| name)
-            .unwrap_or(collection);
-
-        // Allows the optional `<db_id>/` db-qualifier slash alongside
-        // `[a-zA-Z0-9_-]` — it's a wire routing key, not the measurement.
-        if !measurement
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/')
-        {
-            return self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: format!(
-                        "invalid measurement name '{measurement}': only [a-zA-Z0-9_-/] allowed"
-                    ),
-                },
-            );
-        }
+        let measurement = match resolve_valid_measurement(collection, provenance) {
+            Ok(m) => m,
+            Err(code) => return self.response_error(task, code),
+        };
 
         let rows = match msgpack_decode::decode_msgpack_rows(payload) {
             Ok(r) => r,
             Err(e) => {
-                return self.response_error(
+                return self.sync_malformed_or_internal(
                     task,
-                    ErrorCode::Internal {
-                        detail: format!("msgpack decode error: {e}"),
-                    },
+                    format!("msgpack decode error: {e}"),
+                    provenance,
                 );
             }
         };
 
         if rows.is_empty() {
-            return self.response_error(
+            return self.sync_malformed_or_internal(
                 task,
-                ErrorCode::Internal {
-                    detail: "empty msgpack rows array".into(),
-                },
+                "empty msgpack rows array".into(),
+                provenance,
             );
         }
 
@@ -141,11 +148,10 @@ impl CoreLoop {
             };
 
         if ilp_buf.is_empty() {
-            return self.response_error(
+            return self.sync_malformed_or_internal(
                 task,
-                ErrorCode::Internal {
-                    detail: "no valid rows in msgpack payload".into(),
-                },
+                "no valid rows in msgpack payload".into(),
+                provenance,
             );
         }
 
@@ -186,44 +192,26 @@ impl CoreLoop {
         let rows: sonic_rs::Array = match sonic_rs::from_slice(payload) {
             Ok(r) => r,
             Err(e) => {
-                return self.response_error(
+                return self.sync_malformed_or_internal(
                     task,
-                    ErrorCode::Internal {
-                        detail: format!("JSON parse error: {e}"),
-                    },
+                    format!("JSON parse error: {e}"),
+                    provenance,
                 );
             }
         };
 
         if rows.is_empty() {
-            return self.response_error(
+            return self.sync_malformed_or_internal(
                 task,
-                ErrorCode::Internal {
-                    detail: "empty JSON rows array".into(),
-                },
+                "empty JSON rows array".into(),
+                provenance,
             );
         }
 
-        let measurement = collection
-            .split_once(':')
-            .map(|(_, name)| name)
-            .unwrap_or(collection);
-
-        // Allows the optional `<db_id>/` db-qualifier slash alongside
-        // `[a-zA-Z0-9_-]` — it's a wire routing key, not the measurement.
-        if !measurement
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/')
-        {
-            return self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: format!(
-                        "invalid measurement name '{measurement}': only [a-zA-Z0-9_-/] allowed"
-                    ),
-                },
-            );
-        }
+        let measurement = match resolve_valid_measurement(collection, provenance) {
+            Ok(m) => m,
+            Err(code) => return self.response_error(task, code),
+        };
 
         // The declared TIME_KEY is resolved once per batch: it is a property
         // of the collection, not of any individual row.
@@ -246,11 +234,10 @@ impl CoreLoop {
             };
 
         if ilp_buf.is_empty() {
-            return self.response_error(
+            return self.sync_malformed_or_internal(
                 task,
-                ErrorCode::Internal {
-                    detail: "no valid rows in JSON payload".into(),
-                },
+                "no valid rows in JSON payload".into(),
+                provenance,
             );
         }
 

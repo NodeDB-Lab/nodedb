@@ -227,7 +227,7 @@ impl GraphTxnOverlay {
         }
         let collections = &mut self.collections;
         self.journal
-            .rollback(bound, &self.space, |undo| match undo {
+            .rollback(bound, &mut self.space, |undo| match undo {
                 GraphOverlayUndo::Edge {
                     coll_key,
                     key,

@@ -50,6 +50,7 @@ pub fn show_database_quota(
     let dims: &[(&str, u64)] = &[
         ("max_memory_bytes", record.max_memory_bytes),
         ("max_storage_bytes", record.max_storage_bytes),
+        ("max_spill_bytes", record.max_spill_bytes),
         ("max_qps", record.max_qps as u64),
         ("max_connections", record.max_connections as u64),
     ];

@@ -75,7 +75,7 @@ impl Scheduler {
             .plans
             .iter()
             .map(|plan| plan.plan_index)
-            .filter(|index| pending.returning.plan_indexes.contains(index))
+            .filter(|index| pending.returning.contains_global(*index))
             .collect();
         if local.is_empty() {
             return ReturningGate::Open;

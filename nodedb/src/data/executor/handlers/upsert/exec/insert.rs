@@ -29,6 +29,9 @@ pub(super) struct InsertCtx<'a> {
     pub database_id: u64,
     pub hook_ctx: &'a HookCtx<'a>,
     pub strict_schema: Option<&'a StrictSchema>,
+    /// The valid-time change the inserted version takes: the row's interval,
+    /// or all time when it names none.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
 }
 
 impl CoreLoop {
@@ -52,6 +55,7 @@ impl CoreLoop {
             database_id,
             hook_ctx,
             strict_schema,
+            valid_time,
         } = ctx;
 
         let storage_key = StorageKey::for_surrogate(surrogate);
@@ -104,6 +108,7 @@ impl CoreLoop {
                     wal_lsn: task.wal_lsn(),
                     resolved_targets: hook_ctx.resolved_targets,
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                    valid_time,
                 },
             )
             .and_then(|prepared| {

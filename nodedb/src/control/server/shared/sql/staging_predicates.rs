@@ -45,7 +45,7 @@ pub enum StagedWriteShape {
 /// stages it as, or `None` if the plan is not stageable. `None` covers: Document
 /// scans/reads, KV reads/autocommit-only resolve ops, Columnar/
 /// Timeseries/Spatial/Graph/Array reads and maintenance ops, Vector search, every
-/// `CrdtOp` other than the row writes `DocUpsert`/`DocDelete`, and every
+/// `CrdtOp` other than the row writes `DocUpsert`/`DocDelete`/`DocTruncate`, and every
 /// non-write-engine `PhysicalPlan` variant (`Text`, `Query`, `Meta`,
 /// `ClusterArray`, `ClusterEvent`). The single-node `ArrayOp::{Put, Delete}` stages
 /// here; the `ClusterArrayOp::{Put, Delete}` routing wrapper is not listed because
@@ -133,7 +133,10 @@ pub fn stageable_write_shape(plan: &PhysicalPlan) -> Option<StagedWriteShape> {
             CrdtWriteVerb::Upsert => StagedWriteShape::Upsert,
             CrdtWriteVerb::Update => StagedWriteShape::Update,
         }),
-        PhysicalPlan::Crdt(CrdtOp::DocDelete { .. }) => Some(StagedWriteShape::Delete),
+        PhysicalPlan::Crdt(CrdtOp::DocDelete { .. } | CrdtOp::DocDeleteMany { .. }) => {
+            Some(StagedWriteShape::Delete)
+        }
+        PhysicalPlan::Crdt(CrdtOp::DocTruncate { .. }) => Some(StagedWriteShape::Truncate),
         // `Apply`/`ApplyAuthenticated` are refused inside a transaction by
         // `route_in_tx_write`. The `List*` edits, snapshot import, constraint
         // and policy DDL, history ops, and reads buffer for COMMIT or run as
@@ -460,6 +463,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         });
         assert!(is_point_write(&point_update));
         assert!(is_stageable_write(&point_update));
@@ -500,6 +504,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         });
         assert!(is_stageable_write(&bulk_update));
         assert_eq!(
@@ -533,6 +538,7 @@ mod tests {
     #[test]
     fn is_stageable_write_accepts_the_kv_atomics_and_batch_put() {
         assert!(is_stageable_write(&kv_plan(KvOp::Incr {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             key: b"k".to_vec(),
             delta: 1,
@@ -542,6 +548,7 @@ mod tests {
             shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
         })));
         assert!(is_stageable_write(&kv_plan(KvOp::IncrFloat {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             key: b"k".to_vec(),
             delta: "1".into(),
@@ -550,6 +557,7 @@ mod tests {
             shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
         })));
         assert!(is_stageable_write(&kv_plan(KvOp::Cas {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             key: b"k".to_vec(),
             expected: vec![],
@@ -558,6 +566,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         })));
         assert!(is_stageable_write(&kv_plan(KvOp::GetSet {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             key: b"k".to_vec(),
             new_value: b"v".to_vec(),
@@ -566,6 +575,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         })));
         assert!(is_stageable_write(&kv_plan(KvOp::BatchPut {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             entries: vec![(b"k".to_vec(), b"v".to_vec())],
             ttl_ms: 0,
@@ -581,6 +591,7 @@ mod tests {
         let payload = nodedb_types::json_to_msgpack(&serde_json::json!({ "value": 5 })).unwrap();
         for op in [
             KvOp::Incr {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 key: b"k".to_vec(),
                 delta: 1,
@@ -590,6 +601,7 @@ mod tests {
                 shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
             },
             KvOp::IncrFloat {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 key: b"k".to_vec(),
                 delta: "1".into(),
@@ -598,6 +610,7 @@ mod tests {
                 shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
             },
             KvOp::Cas {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 key: b"k".to_vec(),
                 expected: vec![],
@@ -606,6 +619,7 @@ mod tests {
                 rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             },
             KvOp::GetSet {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 key: b"k".to_vec(),
                 new_value: b"v".to_vec(),
@@ -626,6 +640,7 @@ mod tests {
     fn staged_kv_put_is_the_upsert_tag() {
         let payload = nodedb_types::json_to_msgpack(&serde_json::json!({ "affected": 1 })).unwrap();
         let op = KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             key: b"k".to_vec(),
             value: Vec::new(),
@@ -645,6 +660,7 @@ mod tests {
     fn kv_write_shape_batch_put_is_insert() {
         let payload = nodedb_types::json_to_msgpack(&serde_json::json!({ "inserted": 2 })).unwrap();
         let batch = |intent| KvOp::BatchPut {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             entries: vec![(b"k".to_vec(), b"v".to_vec())],
             ttl_ms: 0,
@@ -911,6 +927,7 @@ mod tests {
     #[test]
     fn kv_write_shape_predicate_update_and_delete_stage_as_update_and_delete() {
         let update = KvOp::PredicateUpdate {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             filters: Vec::new(),
             updates: Vec::new(),
@@ -1007,6 +1024,7 @@ mod tests {
                 restart_identity: false,
                 system_from: None,
                 erase_history: false,
+                provenance: None,
             }),
             PhysicalPlan::Timeseries(TimeseriesOp::Truncate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "ts"),
@@ -1060,6 +1078,7 @@ mod tests {
             surrogate: nodedb_types::Surrogate(7),
             partial: verb == CrdtWriteVerb::Update,
             verb,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         })
@@ -1089,6 +1108,21 @@ mod tests {
         });
         assert!(is_stageable_write(&plan));
         assert_eq!(stageable_write_shape(&plan), Some(StagedWriteShape::Delete));
+
+        let batch = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "notes"),
+            targets: vec![nodedb_physical::physical_plan::CrdtDeleteTarget {
+                document_id: "a".into(),
+                surrogate: Some(nodedb_types::Surrogate(7)),
+            }],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(is_stageable_write(&batch));
+        assert_eq!(
+            stageable_write_shape(&batch),
+            Some(StagedWriteShape::Delete)
+        );
     }
 
     #[test]

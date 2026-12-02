@@ -121,12 +121,26 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             collection,
             is_update,
             rows,
-        } => columnar::bulk_dml_resolved(database_id, collection, *is_update, rows),
+            provenance,
+        } => columnar::bulk_dml_resolved(
+            database_id,
+            collection,
+            *is_update,
+            rows,
+            decode_sync_engines::decode_provenance(provenance)?,
+        ),
         ReplicatedWrite::ColumnarTruncate {
             collection,
             restart_identity,
             erase_history,
-        } => columnar::truncate(database_id, collection, *restart_identity, *erase_history),
+            provenance,
+        } => columnar::truncate(
+            database_id,
+            collection,
+            *restart_identity,
+            *erase_history,
+            decode_sync_engines::decode_provenance(provenance)?,
+        ),
         ReplicatedWrite::TimeseriesTruncate {
             collection,
             restart_identity,

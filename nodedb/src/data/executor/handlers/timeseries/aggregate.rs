@@ -94,10 +94,19 @@ impl CoreLoop {
         let num_aggs = aggregates.len();
         // A transaction that truncated the collection sees no committed row.
         let committed_visible = !staged.as_ref().is_some_and(|s| s.truncated);
+        // A transaction that added a column reads it on every committed row
+        // as its backfill, so its groups merge with the staged rows' groups.
+        let txn = task.request.txn_id;
+        let widened = match self.ts_txn_memtable(&key, txn) {
+            Ok(widened) => widened,
+            Err(e) => return self.response_error(task, e),
+        };
 
         // Phase 1: Aggregate memtable (on TPC core).
         let mut merged = if committed_visible
-            && let Some(mt) = self.columnar_memtables.get(&key)
+            && let Some(mt) = widened
+                .as_ref()
+                .or_else(|| self.columnar_memtables.get(&key))
             && !mt.is_empty()
         {
             match aggregate_memtable(
@@ -144,6 +153,10 @@ impl CoreLoop {
                 let io_metrics: &crate::data::io::IoMetrics = &self.io_metrics;
                 let quarantine =
                     self.ts_partition_quarantine(task.request.database_id, tid, collection);
+                let added = match self.ts_read_columns(&key, txn) {
+                    Ok(added) => added,
+                    Err(e) => return self.response_error(task, e),
+                };
                 let mut uring = self.uring_reader.try_borrow_mut().ok();
                 for dir in &partition_dirs {
                     let read = aggregate_partition(PartitionAggParams {
@@ -158,6 +171,7 @@ impl CoreLoop {
                         io_priority,
                         io_metrics: Some(io_metrics),
                         kek: self.segment_keks.ts_segment_kek.as_ref(),
+                        added: &added,
                     });
                     match account_partition_read(quarantine.as_ref(), dir, read) {
                         Ok(Some(part_result)) => merged.merge(&part_result),
@@ -175,6 +189,7 @@ impl CoreLoop {
                 super::staged_fold::StagedFold {
                     database_id: task.request.database_id,
                     tid,
+                    txn_id: txn,
                     collection,
                     rows: &staged.rows,
                     group_by,

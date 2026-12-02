@@ -194,6 +194,7 @@ async fn boot_node(options: BootOptions) -> Result<Node, BootError> {
         core_array_catalog: state.array_catalog.clone(),
         event_producer,
         core_metrics: state.system_metrics.clone(),
+        spill_quota: Some(Arc::clone(&state.spill_quota)),
         governor: state.governor.clone(),
         replay: None,
         graph_tuning: nodedb_types::config::tuning::GraphTuning::default(),

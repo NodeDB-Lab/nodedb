@@ -21,7 +21,7 @@ use super::snapshot_vote::CalvinSnapshot;
 use crate::bridge::envelope::{ErrorCode, Response, StageVote, Status};
 use crate::control::server::shared::ddl::sqlstate::error_code_to_sqlstate;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::commit_pending::PendingCommit;
+use crate::data::executor::core_loop::commit_pending::{PendingCommit, StagedPlans};
 use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::core_loop::tests::{make_core_with_dir, task_with_vshard};
 use crate::data::executor::handlers::control::calvin_reply::CalvinStaging;
@@ -56,6 +56,7 @@ fn declare(core: &mut CoreLoop, config: CollectionConfig) {
         (DatabaseId::DEFAULT, TenantId::new(TID), config.name.clone()),
         config,
     );
+    core.maintain_registered_paths_for_test();
 }
 
 /// `accounts` declares a UNIQUE index on `balance`, and `ledger` a BALANCED
@@ -99,6 +100,7 @@ fn insert(
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -158,6 +160,7 @@ fn restored_kv(value_len: usize) -> PhysicalPlan {
         row_changes: Vec::new(),
         user_roles: Vec::new(),
         sum_targets: Vec::new(),
+        pins: Default::default(),
     }
     .to_bytes()
     .expect("encode restored rows");
@@ -390,10 +393,11 @@ fn stage_and_judge(
     core.calvin.commit_pending.insert(
         (epoch, 0, vshard),
         PendingCommit {
-            plans: plans.to_vec(),
+            plans: StagedPlans::Inline(plans.to_vec()),
             tenant_id: tenant,
             epoch_system_ms: EPOCH_MS,
             reply,
+            spill_lease: None,
         },
     );
     Some(verdict)
@@ -488,6 +492,7 @@ fn charge() -> PhysicalPlan {
         )],
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -596,6 +601,7 @@ fn encoder_sizes(core: &CoreLoop, doc: &serde_json::Value) -> (usize, usize) {
             TARGET,
             Surrogate::new(4242),
             &submitted,
+            nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME,
         )
         .expect("stage encoder");
     let config_key = (DatabaseId::DEFAULT, TenantId::new(TID), TARGET.to_string());

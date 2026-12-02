@@ -106,6 +106,7 @@ pub(in crate::data::executor) fn calvin_redo() -> Vec<u8> {
         row_changes: Vec::new(),
         user_roles: Vec::new(),
         sum_targets: Vec::new(),
+        pins: Default::default(),
     }
     .to_bytes()
     .expect("encode redo")
@@ -162,6 +163,7 @@ fn restart_replay_applies_the_journalled_fold_rows_not_the_stamp() {
             redo: &redo,
             collections: &[SOURCE.to_string()],
             sum_targets: &sum_targets(),
+            pins: &Default::default(),
         },
     );
     assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);

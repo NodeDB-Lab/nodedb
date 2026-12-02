@@ -60,6 +60,11 @@ pub enum ViolationType {
     /// constraint violation: no rule was broken, the frame was unreadable.
     #[serde(rename = "malformed_delta")]
     MalformedDelta { detail: String },
+    /// The frame names a collection the server does not hold, so nothing of
+    /// it applied. The same frame names the same missing collection on every
+    /// resend.
+    #[serde(rename = "collection_not_found")]
+    CollectionNotFound { collection: String },
 }
 
 impl std::fmt::Display for ViolationType {
@@ -83,6 +88,9 @@ impl std::fmt::Display for ViolationType {
             }
             Self::ConstraintViolation { detail } => write!(f, "constraint:{detail}"),
             Self::MalformedDelta { detail } => write!(f, "malformed_delta:{detail}"),
+            Self::CollectionNotFound { collection } => {
+                write!(f, "collection_not_found:{collection}")
+            }
         }
     }
 }
@@ -124,6 +132,10 @@ impl ViolationType {
             Self::MalformedDelta { detail } => CompensationHint::Custom {
                 constraint: "malformed_delta".into(),
                 detail: detail.clone(),
+            },
+            Self::CollectionNotFound { collection } => CompensationHint::Custom {
+                constraint: "collection_not_found".into(),
+                detail: collection.clone(),
             },
         }
     }
@@ -240,6 +252,9 @@ mod tests {
             ViolationType::NotNullViolation { field: "f".into() },
             ViolationType::RlsPolicyViolation {
                 policy_name: "p".into(),
+            },
+            ViolationType::CollectionNotFound {
+                collection: "c".into(),
             },
         ]
         .map(|v| v.to_compensation_hint());

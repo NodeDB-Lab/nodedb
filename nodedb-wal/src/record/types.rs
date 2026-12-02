@@ -423,6 +423,34 @@ pub enum RecordType {
     ///
     /// Required: skipping it drops every row the redo writes.
     RedoStreamRef = 70 | 0x8000,
+
+    /// The commit boundary of one committed `TransactionRedo` record: who
+    /// committed it, its snapshot ordinal, its read set and the instant
+    /// retention is judged at. Payload: one `RedoBoundaryPiece` of the
+    /// encoded boundary, which names the redo record's LSN. A boundary
+    /// spreads over as many pieces as its size needs, right below its redo
+    /// record under one WAL lock. Boot validates a record whose install has
+    /// no outcome against it. No engine replays it.
+    ///
+    /// Required: skipping it applies a record boot can not validate.
+    RedoBoundary = 71 | 0x8000,
+
+    /// Document engine: build one secondary index from the rows the core
+    /// holds (`CREATE INDEX` on a document collection). Payload: the
+    /// collection, the index path, and its array, UNIQUE, case-fold and
+    /// partial-predicate options.
+    ///
+    /// Required: skipping it on replay leaves the index without the entries
+    /// of every row stored before the build.
+    DocumentIndexBuild = 72 | 0x8000,
+
+    /// Document engine: remove every entry of one secondary index field
+    /// (`DROP INDEX` on a document collection). Payload: the collection and
+    /// the field.
+    ///
+    /// Required: skipping it on replay leaves stale entries that a
+    /// re-created index of the same field serves.
+    DocumentIndexRetire = 73 | 0x8000,
 }
 
 impl RecordType {
@@ -484,6 +512,9 @@ impl RecordType {
             x if x == 68 | 0x8000 => Some(Self::GraphEdgeCut),
             x if x == 69 | 0x8000 => Some(Self::RedoChunk),
             x if x == 70 | 0x8000 => Some(Self::RedoStreamRef),
+            x if x == 71 | 0x8000 => Some(Self::RedoBoundary),
+            x if x == 72 | 0x8000 => Some(Self::DocumentIndexBuild),
+            x if x == 73 | 0x8000 => Some(Self::DocumentIndexRetire),
             _ => None,
         }
     }
@@ -523,6 +554,13 @@ mod tests {
         assert!(RecordType::is_required(RecordType::WriteAborted as u32));
         assert!(RecordType::is_required(RecordType::RedoChunk as u32));
         assert!(RecordType::is_required(RecordType::RedoStreamRef as u32));
+        assert!(RecordType::is_required(RecordType::RedoBoundary as u32));
+        assert!(RecordType::is_required(
+            RecordType::DocumentIndexBuild as u32
+        ));
+        assert!(RecordType::is_required(
+            RecordType::DocumentIndexRetire as u32
+        ));
     }
 
     #[test]
@@ -578,6 +616,9 @@ mod tests {
             RecordType::GraphEdgeCut,
             RecordType::RedoChunk,
             RecordType::RedoStreamRef,
+            RecordType::RedoBoundary,
+            RecordType::DocumentIndexBuild,
+            RecordType::DocumentIndexRetire,
         ] {
             assert_eq!(RecordType::from_raw(ty as u32), Some(ty));
         }

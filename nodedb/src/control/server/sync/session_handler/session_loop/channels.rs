@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use crate::control::array_sync::OriginArrayInbound;
 use crate::control::array_sync::outbound::ArrayFrame;
+use crate::control::array_sync::{ArrayRecovery, OriginArrayInbound};
 use crate::control::server::sync::definition_fanout::DefinitionFrame;
 use crate::control::server::sync::presence::PresenceFrame;
 use crate::event::crdt_sync::types::{ControlFrame, OutboundDelta};
@@ -38,6 +38,10 @@ pub(super) struct SessionChannels {
     pub array_inbound: Option<Arc<OriginArrayInbound>>,
     pub array_delivery: OutboundQueue<ArrayFrame>,
     pub array_delivery_registered: bool,
+    /// Catch-ups owed for arrays the full array channel refused frames of,
+    /// one per array. At most `MAX_LAGGED_ARRAYS`: past it the session
+    /// closes as a slow consumer.
+    pub array_recoveries: Vec<ArrayRecovery>,
 
     pub definition_sync: OutboundQueue<DefinitionFrame>,
     pub definition_sync_registered: bool,

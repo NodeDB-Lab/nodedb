@@ -66,7 +66,7 @@ impl NodeDbPgHandler {
         };
         let in_block =
             self.sessions.transaction_state(context.session_id) == TransactionState::InBlock;
-        self.dispatch_task_loop_in(tasks, context, in_block.then_some(&txn))
+        self.dispatch_task_loop_in(tasks, context, in_block.then_some(&txn), false)
             .await
     }
 
@@ -84,6 +84,7 @@ impl NodeDbPgHandler {
     ) -> PgWireResult<Vec<Response>> {
         let identity = context.identity.clone();
         let session_id = context.session_id;
+        let single_statement_implicit = tasks.len() == 1;
         let retry = !statement_fires_joined_body(&self.state, &tasks);
         let mut pacing = ImplicitRetry::new(&self.state, retry);
         loop {
@@ -106,8 +107,13 @@ impl NodeDbPgHandler {
                             shaping: context.shaping,
                             sum_target_reads: context.sum_target_reads.clone(),
                         };
-                        self.dispatch_task_loop_in(tasks.clone(), planned, Some(&txn_ctx))
-                            .await
+                        self.dispatch_task_loop_in(
+                            tasks.clone(),
+                            planned,
+                            Some(&txn_ctx),
+                            single_statement_implicit,
+                        )
+                        .await
                     }
                     Err(error) => Err(error_to_pg(&error)),
                 };
@@ -139,11 +145,16 @@ impl NodeDbPgHandler {
         let plan_kind = describe_plan(&task.plan);
         let identity = route.identity;
         let user_id: Option<Arc<str>> = Some(Arc::from(identity.username.as_str()));
-        let outcome = route_txn_task(route, task, events, |stage_task| {
+        let fut: std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<TxnTaskOutcome, StagingGateError>>
+                    + Send
+                    + '_,
+            >,
+        > = Box::pin(route_txn_task(route, task, events, move |stage_task| {
             self.dispatch_authorized_task(stage_task, user_id.clone(), identity, false)
-        })
-        .await
-        .map_err(|error| staging_error_to_pg(&error))?;
+        }));
+        let outcome = fut.await.map_err(|error| staging_error_to_pg(&error))?;
         Ok(match outcome {
             TxnTaskOutcome::Dispatch(task) => StatementTxnOutcome::Dispatch(task),
             TxnTaskOutcome::Buffered => StatementTxnOutcome::Write(HandledWrite::Opaque),

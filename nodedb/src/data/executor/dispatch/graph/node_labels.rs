@@ -189,6 +189,7 @@ mod tests {
             tenant_id: TenantId::new(TID),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Graph(op),
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -204,6 +205,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         })
     }

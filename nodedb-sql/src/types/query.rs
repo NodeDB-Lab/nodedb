@@ -38,6 +38,17 @@ pub enum JoinType {
     /// rejected unless the subquery is empty.
     AntiNullAware,
     Cross,
+    /// A cross join that attaches a scalar subquery's single value to each
+    /// outer row. Its output lists the outer side only. The right side
+    /// yields at most one row, and zero rows attach NULL.
+    ScalarCross,
+    /// A keyed left join that attaches a correlated scalar subquery's value
+    /// to each outer row. Its output lists the outer side only. More than
+    /// one match for an outer row is SQLSTATE `21000`, and no match attaches NULL.
+    ScalarLeft,
+    /// Correlated `NOT IN (subquery)`: the NULL rules apply per correlation
+    /// group. The value key comes last in the join keys.
+    AntiNullAwareCorrelated,
 }
 
 impl JoinType {
@@ -50,7 +61,9 @@ impl JoinType {
             Self::Semi => "semi",
             Self::Anti => "anti",
             Self::AntiNullAware => "anti_null_aware",
-            Self::Cross => "cross",
+            Self::Cross | Self::ScalarCross => "cross",
+            Self::ScalarLeft => "scalar_left",
+            Self::AntiNullAwareCorrelated => "anti_null_aware_correlated",
         }
     }
 }

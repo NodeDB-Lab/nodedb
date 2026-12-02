@@ -6,7 +6,7 @@ use nodedb_crs::CrsContext;
 use nodedb_types::DatabaseId;
 use thiserror::Error;
 
-use crate::types::CollectionInfo;
+use crate::types::{CollectionInfo, ColumnInfo};
 use crate::types_array::{ArrayAttrAst, ArrayDimAst, ArrayGeorefAst};
 
 /// Normalize the PostgreSQL identifier spelling accepted by `regclass` input.
@@ -193,6 +193,16 @@ pub trait SqlCatalog {
     /// reads a collection by name cannot read it.
     fn is_statement_relation(&self, _name: &str) -> bool {
         false
+    }
+
+    /// The columns a star over the statement relation `name` lists, in
+    /// order. `None` when `name` is no statement relation, or when the star
+    /// lists the relation's columns.
+    ///
+    /// A CTE over a vector search resolves the search cells `distance` and
+    /// `_surrogate` by name. Its star lists only the body's SELECT list.
+    fn statement_relation_star(&self, _name: &str) -> Option<Vec<ColumnInfo>> {
+        None
     }
 
     /// Look up an array by name. Returns `None` if no array with that

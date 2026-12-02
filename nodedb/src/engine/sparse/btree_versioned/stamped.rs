@@ -136,6 +136,85 @@ impl SparseEngine {
             body: decoded.body.to_vec(),
         }))
     }
+
+    /// The valid interval `(valid_from_ms, valid_until_ms)` of the current
+    /// version of `doc_id`, read inside `txn` so it sees the versions `txn`
+    /// staged. `None` when the row has no live current version.
+    pub fn versioned_current_validity_in_txn(
+        &self,
+        txn: &redb::WriteTransaction,
+        database_id: u64,
+        tenant: u64,
+        coll: &str,
+        doc_id: &StorageKey,
+    ) -> crate::Result<Option<(i64, i64)>> {
+        let row = RowRef {
+            database_id,
+            tenant,
+            coll,
+            doc_id,
+        };
+        validity_in_txn(txn, row, None)
+    }
+
+    /// The valid interval of the newest version of `doc_id` stored strictly
+    /// below the system-time ordinal `sys_from`, read inside `txn`. A
+    /// version at `sys_from` itself is not read, so a write that re-stamps
+    /// `sys_from` resolves against the same predecessor every time. `None`
+    /// when no live version sits below `sys_from`.
+    pub fn versioned_validity_below_in_txn(
+        &self,
+        txn: &redb::WriteTransaction,
+        database_id: u64,
+        tenant: u64,
+        coll: &str,
+        doc_id: &StorageKey,
+        sys_from: i64,
+    ) -> crate::Result<Option<(i64, i64)>> {
+        let Some(cutoff) = sys_from.checked_sub(1) else {
+            return Ok(None);
+        };
+        let row = RowRef {
+            database_id,
+            tenant,
+            coll,
+            doc_id,
+        };
+        validity_in_txn(txn, row, Some(cutoff))
+    }
+
+    /// [`Self::versioned_current_validity_in_txn`] read outside any write
+    /// transaction.
+    pub fn versioned_current_validity(
+        &self,
+        database_id: u64,
+        tenant: u64,
+        coll: &str,
+        doc_id: &StorageKey,
+    ) -> crate::Result<Option<(i64, i64)>> {
+        Ok(self
+            .versioned_get_stamped(database_id, tenant, coll, doc_id, None)?
+            .map(|version| (version.valid_from_ms, version.valid_until_ms)))
+    }
+}
+
+/// The valid interval of `row`'s version visible at `cutoff` (`None` =
+/// current), read inside `txn`. `None` when that version is not live.
+fn validity_in_txn(
+    txn: &redb::WriteTransaction,
+    row: RowRef<'_>,
+    cutoff: Option<i64>,
+) -> crate::Result<Option<(i64, i64)>> {
+    let t = txn
+        .open_table(DOCUMENTS_VERSIONED)
+        .map_err(|e| redb_err("open table", e))?;
+    let Some((_, guard)) = visible_version(&t, row, cutoff)? else {
+        return Ok(None);
+    };
+    let decoded = decode_value(guard.value())?;
+    Ok(decoded
+        .is_live()
+        .then_some((decoded.valid_from_ms, decoded.valid_until_ms)))
 }
 
 #[cfg(test)]
@@ -229,5 +308,25 @@ mod tests {
         );
         assert_eq!(get(None).map(|v| v.sys_from), Some(300));
         assert_eq!(get(Some(50)), None);
+    }
+
+    /// The validity below an ordinal skips a version stored at the ordinal
+    /// itself, so a re-stamp of that ordinal reads the same predecessor.
+    #[test]
+    fn the_validity_below_an_ordinal_skips_the_version_at_it() {
+        let (_dir, engine) = engine();
+        put(&engine, 9, 100, (100, 200), b"first");
+        put(&engine, 9, 300, (100, 300), b"moved");
+        let doc_id = StorageKey::for_surrogate(Surrogate::new(9));
+        let txn = engine.begin_write().expect("write txn");
+        let below = |sys_from| {
+            engine
+                .versioned_validity_below_in_txn(&txn, 0, 1, COLL, &doc_id, sys_from)
+                .expect("read")
+        };
+        assert_eq!(below(300), Some((100, 200)));
+        assert_eq!(below(301), Some((100, 300)));
+        assert_eq!(below(100), None);
+        assert_eq!(below(i64::MIN), None);
     }
 }

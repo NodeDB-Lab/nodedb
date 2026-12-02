@@ -36,6 +36,8 @@ pub(super) struct OverwriteCtx<'a> {
     /// The row's current stored bytes, already read by the probe in
     /// `execute_upsert` — this branch never re-reads it.
     pub current_bytes: Vec<u8>,
+    /// The interval the row names and the change `DO UPDATE SET` makes.
+    pub valid_time: nodedb_physical::physical_plan::UpsertValidTime,
 }
 
 impl CoreLoop {
@@ -61,7 +63,9 @@ impl CoreLoop {
             hook_ctx,
             strict_schema,
             current_bytes,
+            valid_time,
         } = ctx;
+        let assigns = valid_time.conflict_assigns(!on_conflict_updates.is_empty());
 
         let storage_key = StorageKey::for_surrogate(surrogate);
         // The plan's `document_id` is the row's client identity: the write
@@ -72,15 +76,33 @@ impl CoreLoop {
         // evaluated against the existing row, else the plain merge
         // `UPSERT INTO` uses. The fields the merge writes are the ones
         // typeguards judge.
+        let mut merged =
+            match decode_stored_row(&current_bytes, strict_schema).and_then(|existing| {
+                merge_upsert_body(
+                    existing,
+                    value,
+                    on_conflict_updates,
+                    assigns,
+                    &self.crs_context(),
+                )
+            }) {
+                Ok(merged) => merged,
+                Err(e) => return self.response_error(task, e),
+            };
+        // The merged row rewrites the stored one, so it encodes under the
+        // rewrite schema, as an update does.
+        let config_key = (
+            crate::types::DatabaseId::new(database_id),
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        if let Err(e) = self.fit_merged_upsert(&config_key, &current_bytes, &mut merged) {
+            return self.response_error(task, e);
+        }
         let MergedUpsert {
             body: merged_body,
             assigned,
-        } = match decode_stored_row(&current_bytes, strict_schema).and_then(|existing| {
-            merge_upsert_body(existing, value, on_conflict_updates, &self.crs_context())
-        }) {
-            Ok(merged) => merged,
-            Err(e) => return self.response_error(task, e),
-        };
+        } = merged;
 
         let identity_column = self.identity_column(database_id, tid, collection);
 
@@ -108,7 +130,7 @@ impl CoreLoop {
         // version's ordinal and inserts the new ones there. Its in-memory
         // undo joins this list, so an abort puts the prior nodes back.
         let mut memory_undo: Vec<UndoEntry> = Vec::new();
-        let mut outcome = match self
+        let put = self
             .prepare_point_put(
                 &txn,
                 PointPutParams {
@@ -127,6 +149,7 @@ impl CoreLoop {
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Assigned(
                         &assigned,
                     ),
+                    valid_time: valid_time.on_conflict(assigns),
                 },
             )
             .and_then(|prepared| {
@@ -140,7 +163,8 @@ impl CoreLoop {
                     &self.crs_context(),
                 )?;
                 self.apply_prepared_point_put(&txn, prepared)
-            }) {
+            });
+        let mut outcome = match put {
             Ok(o) => o,
             Err(e) => {
                 // Some rejections land after the row was cached;

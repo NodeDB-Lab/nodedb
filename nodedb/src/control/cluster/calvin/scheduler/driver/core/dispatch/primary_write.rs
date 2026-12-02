@@ -9,7 +9,9 @@ use nodedb_physical::physical_plan::PhysicalPlan;
 /// effect (an implicit graph edge, a cross-shard balance delta). Decided over
 /// the FULL plan set before it is sliced per vShard, because a slice alone
 /// cannot tell a lone derived participant from a derived-only statement.
-pub(super) fn txn_has_non_derived_write(plans: &[PhysicalPlan]) -> bool {
+pub(in crate::control::cluster::calvin::scheduler::driver::core) fn txn_has_non_derived_write(
+    plans: &[PhysicalPlan],
+) -> bool {
     crate::control::planner::calvin::write_class::plans_have_user_write(plans)
 }
 
@@ -35,7 +37,7 @@ pub(super) fn txn_has_non_derived_write(plans: &[PhysicalPlan]) -> bool {
 /// DELETE EDGE` DSL's Graph-only tx_class — every write slice is the user's
 /// write and deposits; first-wins coalescing then picks one identical count.
 /// An empty slice (validate-only read) is never primary.
-pub(super) fn plans_have_primary_write(
+pub(in crate::control::cluster::calvin::scheduler::driver::core) fn plans_have_primary_write(
     plans: &[PhysicalPlan],
     txn_has_non_derived_write: bool,
 ) -> bool {
@@ -51,7 +53,10 @@ pub(super) fn plans_have_primary_write(
 /// installs: a primary write that changes a tenant row. A slice that only
 /// installs schema, such as a constraint set the leader's write gate
 /// sequenced, changes no row, so a restore overwrites no write of it.
-pub(super) fn plans_raise_write_mark(plans: &[PhysicalPlan], has_primary_write: bool) -> bool {
+pub(in crate::control::cluster::calvin::scheduler::driver::core) fn plans_raise_write_mark(
+    plans: &[PhysicalPlan],
+    has_primary_write: bool,
+) -> bool {
     has_primary_write
         && plans
             .iter()
@@ -62,7 +67,9 @@ pub(super) fn plans_raise_write_mark(plans: &[PhysicalPlan], has_primary_write: 
 /// applied response is DATA-ROWs rather than a bare affected-count. Uses the
 /// SAME `describe_plan` classification the coordinator's response-shaping uses,
 /// so the two never disagree about which participant owns the returned rows.
-pub(super) fn plans_have_returning(plans: &[PhysicalPlan]) -> bool {
+pub(in crate::control::cluster::calvin::scheduler::driver::core) fn plans_have_returning(
+    plans: &[PhysicalPlan],
+) -> bool {
     use crate::control::server::response_shape::types::{PlanKind, describe_plan};
     plans
         .iter()
@@ -89,6 +96,7 @@ mod tests {
             constraints: Vec::new(),
         });
         let put = PhysicalPlan::Kv(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: collection(),
             key: b"k".to_vec(),
             value: b"v".to_vec(),

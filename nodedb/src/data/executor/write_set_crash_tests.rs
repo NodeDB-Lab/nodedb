@@ -190,6 +190,7 @@ fn request(plan: PhysicalPlan, origin: GroupOrigin) -> Request {
         tenant_id: TenantId::new(TID),
         database_id: DatabaseId::DEFAULT,
         vshard_id: VShardId::new(0),
+        stream: crate::bridge::envelope::RequestStream::Internal,
         plan,
         deadline: Instant::now() + Duration::from_secs(5),
         priority: Priority::Normal,
@@ -205,6 +206,7 @@ fn request(plan: PhysicalPlan, origin: GroupOrigin) -> Request {
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: Admission::Admitted,
     }
 }
@@ -226,6 +228,7 @@ fn put(note: &str) -> PhysicalPlan {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -242,6 +245,7 @@ fn update(note: &str) -> PhysicalPlan {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     })
 }
 
@@ -400,6 +404,7 @@ fn put_row(id: &str, surrogate: u32, note: &str) -> PhysicalPlan {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -420,6 +425,7 @@ fn target_row(note: &str, sys_from: i64) -> WriteSetEntry {
         crate::types::document_event::DocumentPutEvent {
             new_value: value,
             old_value: None,
+            valid_interval: (i64::MIN, i64::MAX),
         },
     )
     .in_collection(TOTALS.to_string())
@@ -524,6 +530,7 @@ fn calvin_install() -> PhysicalPlan {
         }),
         reads: Vec::new(),
         snapshot_ordinal: None,
+        pins: Default::default(),
     })
 }
 

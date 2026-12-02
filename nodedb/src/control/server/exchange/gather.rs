@@ -20,7 +20,7 @@ use crate::control::server::exchange::core_outcome::{
 };
 use crate::control::server::exchange::read_scope::ReadScope;
 use crate::control::server::result_stream::ResultStream;
-use crate::control::server::shared::session::statement_deadline;
+use crate::control::server::shared::session::{connection_stream, statement_deadline};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, Lsn, ReadConsistency, TenantId, TraceId, TxnId, VShardId};
 
@@ -155,6 +155,7 @@ pub(crate) fn eager_dispatch_to_cores(
             tenant_id,
             database_id,
             vshard_id,
+            stream: connection_stream::current(),
             plan: plan_for_core(core_id),
             deadline,
             priority: Priority::Normal,
@@ -170,6 +171,7 @@ pub(crate) fn eager_dispatch_to_cores(
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: crate::bridge::envelope::Admission::Exempt(
                 crate::bridge::envelope::ExemptReason::Read,
             ),
@@ -373,7 +375,7 @@ pub(crate) fn gather_all_cores_stream(
 pub(crate) async fn gather_all_vshards(
     state: &SharedState,
     plan: PhysicalPlan,
-    scope: ReadScope,
+    scope: ReadScope<'_>,
 ) -> crate::Result<GatherOutcome> {
     let ReadScope {
         database_id,
@@ -381,6 +383,7 @@ pub(crate) async fn gather_all_vshards(
         trace_id,
         txn_id,
         linearizable,
+        ..
     } = scope;
     let gateway = state.installed_gateway()?;
 

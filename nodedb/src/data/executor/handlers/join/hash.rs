@@ -2,14 +2,38 @@
 
 //! Hash join probe: emit join rows by probing a [`HashIndex`].
 
+use std::cell::Cell;
+
+use nodedb_query::join_match::ProbeScratch;
+
 pub(super) use super::hash_index::HashIndex;
+use super::scalar_left::JoinProbeFault;
 use super::{binary_row_matches_filters, merge_join_docs_binary};
+use crate::data::executor::deadline::DeadlineCheck;
+use crate::data::executor::handlers::scan_budget::RowBudget;
 
 /// The physical join type of a null-aware anti join: SQL `NOT IN
 /// (subquery)`. A NULL in the non-empty subquery rejects every outer row,
 /// and an outer NULL key is rejected unless the subquery is empty. Plain
 /// `"anti"` is `NOT EXISTS`, where NULL keys only fail to match.
 pub(super) const NULL_AWARE_ANTI: &str = "anti_null_aware";
+
+/// Whether a physical join type pairs every left row with every right row
+/// and so carries no key: a cross join or a scalar cross join.
+pub(super) fn is_cross_product(join_type: &str) -> bool {
+    join_type == "cross" || join_type == nodedb_physical::physical_plan::SCALAR_CROSS_JOIN
+}
+
+/// Whether a physical join type reads facts of the whole build side, so no
+/// hash partition of it answers alone. A cross product pairs every row.
+/// `NOT IN` reads every NULL key. A correlated `NOT IN` reads each group's
+/// NULL facts, and a scalar left join counts each probe row's matches.
+pub(super) fn reads_whole_build_side(join_type: &str) -> bool {
+    is_cross_product(join_type)
+        || join_type == NULL_AWARE_ANTI
+        || join_type == nodedb_physical::physical_plan::SCALAR_LEFT_JOIN
+        || join_type == nodedb_physical::physical_plan::ANTI_NULL_AWARE_CORRELATED_JOIN
+}
 
 /// The residual ON predicates of a join and the CRS context they evaluate in.
 #[derive(Clone, Copy)]
@@ -26,7 +50,7 @@ impl JoinResidual<'_> {
 }
 
 /// Whether `row` passes `residual`. A join without a residual admits it.
-fn residual_admits(
+pub(super) fn residual_admits(
     residual: Option<&JoinResidual<'_>>,
     row: &[u8],
 ) -> Result<bool, nodedb_query::EvalError> {
@@ -51,12 +75,41 @@ pub(super) struct ProbeParams<'a> {
     /// unmatched right-side rows. Other cores set this to `false` to avoid
     /// N× duplication of unmatched rows across cores.
     pub(super) emit_unmatched_right: bool,
+    /// The byte budget of a no-LIMIT join's output, shared across batches
+    /// and partitions. Each emitted row is charged to it. Once it is past
+    /// the limit no row is emitted, and the caller fails the join with
+    /// `ResourcesExhausted`. `None` charges nothing.
+    pub(super) output_budget: Option<&'a Cell<RowBudget>>,
+    pub(super) deadline: &'a DeadlineCheck,
+}
+
+impl ProbeParams<'_> {
+    /// Whether another row fits: under the row limit, with the output budget
+    /// not passed.
+    pub(super) fn has_room(&self, results: &[Vec<u8>]) -> bool {
+        results.len() < self.limit && !self.output_budget.is_some_and(|b| b.get().exceeded())
+    }
+
+    /// Charge `row` to the output budget and keep it. A row that takes the
+    /// budget past its limit is not kept. The budget records the excess.
+    pub(super) fn emit(&self, results: &mut Vec<Vec<u8>>, row: Vec<u8>) {
+        if let Some(cell) = self.output_budget {
+            let mut budget = cell.get();
+            let fits = budget.charge(row.len()).is_ok();
+            cell.set(budget);
+            if !fits {
+                return;
+            }
+        }
+        results.push(row);
+    }
 }
 
 /// Probe a hash index with probe-side documents and produce join results.
 ///
 /// Returns binary msgpack rows — no JSON decode.
-/// Matches keys by their canonical identity.
+/// Matches keys under the join match rule: every key pair `Equal` under
+/// `Value::sql_order`.
 ///
 /// This is the single-shot (fully-materialized probe side) entry point. It is
 /// composed from the streaming-friendly pieces [`probe_rows_into`] and
@@ -69,18 +122,42 @@ pub(super) struct ProbeParams<'a> {
 /// as an `EvalError` (surfaced to the client as SQLSTATE 22012) rather than
 /// folding to "no match": this fn is fallible and threads the error up to
 /// the bridge Response boundary.
-pub(super) fn probe_hash_index(
-    p: &ProbeParams<'_>,
-) -> Result<Vec<Vec<u8>>, nodedb_query::EvalError> {
+pub(super) fn probe_hash_index(p: &ProbeParams<'_>) -> Result<Vec<Vec<u8>>, JoinProbeFault> {
     let is_right = p.join_type == "right" || p.join_type == "full";
-    let is_cross = p.join_type == "cross";
+    let is_cross = is_cross_product(p.join_type);
+
+    // A scalar cross join over an empty scalar side attaches NULL: each left
+    // row passes with no right field. The caller refuses a side of more than
+    // one row before the probe.
+    if p.join_type == nodedb_physical::physical_plan::SCALAR_CROSS_JOIN && p.index_docs.is_empty() {
+        let mut results = Vec::new();
+        for (_, left_val) in p.probe_docs {
+            if p.deadline.expired() {
+                return Err(JoinProbeFault::DeadlineExceeded);
+            }
+            if !p.has_room(&results) {
+                return Ok(results);
+            }
+            let merged = merge_join_docs_binary(left_val, None, p.probe_collection, "")?;
+            if residual_admits(p.join_filters.as_ref(), &merged)? {
+                p.emit(&mut results, merged);
+            }
+        }
+        return Ok(results);
+    }
 
     // Cross join: cartesian product (no hash lookup needed).
     if is_cross {
         let mut results = Vec::new();
         for (_, left_val) in p.probe_docs {
+            if p.deadline.expired() {
+                return Err(JoinProbeFault::DeadlineExceeded);
+            }
             for (_, right_val) in p.index_docs {
-                if results.len() >= p.limit {
+                if p.deadline.expired() {
+                    return Err(JoinProbeFault::DeadlineExceeded);
+                }
+                if !p.has_room(&results) {
                     return Ok(results);
                 }
                 let merged = merge_join_docs_binary(
@@ -93,7 +170,7 @@ pub(super) fn probe_hash_index(
                 // predicate PROPAGATES here (SQLSTATE 22012) rather than
                 // folding to "no match".
                 if residual_admits(p.join_filters.as_ref(), &merged)? {
-                    results.push(merged);
+                    p.emit(&mut results, merged);
                 }
             }
         }
@@ -145,7 +222,7 @@ pub(super) fn probe_rows_into(
     p: &ProbeParams<'_>,
     results: &mut Vec<Vec<u8>>,
     index_matched: &mut [bool],
-) -> Result<(), nodedb_query::EvalError> {
+) -> Result<(), JoinProbeFault> {
     let is_left = p.join_type == "left" || p.join_type == "full";
     let is_right = p.join_type == "right" || p.join_type == "full";
     let is_semi = p.join_type == "semi";
@@ -157,25 +234,38 @@ pub(super) fn probe_rows_into(
         return Ok(());
     }
 
+    // One scratch serves every probe row of this call.
+    let mut scratch = ProbeScratch::default();
+    let mut filtered: Vec<usize> = Vec::new();
     for (_, value) in p.probe_docs {
+        if p.deadline.expired() {
+            return Err(JoinProbeFault::DeadlineExceeded);
+        }
         // For RIGHT/FULL joins, we must complete the full probe to populate
         // index_matched, even after we have enough result rows.
-        if !is_right && results.len() >= p.limit {
+        if !is_right && !p.has_room(results) {
             break;
         }
-        // A composite `NOT IN` compares row-wise: the row is dropped when
-        // some build tuple possibly equals it, else emitted as unmatched.
-        if null_aware && p.probe_keys.len() > 1 {
+        // `NOT IN` compares row-wise: the row is dropped when some build
+        // tuple possibly equals it, else emitted as unmatched. A NULL or
+        // incomparable pair, such as `5` against `true`, is UNKNOWN and
+        // drops the row. A residual ON predicate decides per pair below.
+        if null_aware && p.join_filters.is_none() {
             if !p
                 .index
-                .composite_not_in_rejects(value, p.probe_keys, p.index_docs)?
-                && results.len() < p.limit
+                .not_in_rejects(value, p.probe_keys, p.index_docs, &mut scratch)?
+                && p.has_room(results)
             {
-                results.push(merge_join_docs_binary(value, None, p.probe_collection, "")?);
+                p.emit(
+                    results,
+                    merge_join_docs_binary(value, None, p.probe_collection, "")?,
+                );
             }
             continue;
         }
-        let (null_key, candidate_indices) = p.index.probe_row(value, p.probe_keys, p.index_docs)?;
+        let null_key = p
+            .index
+            .probe_row(value, p.probe_keys, p.index_docs, &mut scratch)?;
         // `NULL NOT IN (s)` is unknown for a non-empty `s`: the row is
         // excluded. Over an empty `s` it is true, and the row is kept below.
         if null_aware && null_key && p.index.rows > 0 {
@@ -184,54 +274,66 @@ pub(super) fn probe_rows_into(
         // A closure can't use `?`, so filter with an explicit loop: a div-by-zero
         // in the residual ON predicate returns `Err` from this fn (SQLSTATE
         // 22012) instead of folding to "no match".
-        let mut matched_indices: Vec<usize> = Vec::new();
-        for index in candidate_indices {
-            let Some(residual) = p.join_filters.as_ref() else {
-                matched_indices.push(index);
-                continue;
-            };
-            let merged = merge_join_docs_binary(
-                value,
-                Some(&p.index_docs[index].1),
-                p.probe_collection,
-                p.index_collection,
-            )?;
-            if residual.admits(&merged)? {
-                matched_indices.push(index);
+        let matched_indices: &[usize] = match p.join_filters.as_ref() {
+            None => &scratch.matching.hits,
+            Some(residual) => {
+                filtered.clear();
+                for &index in &scratch.matching.hits {
+                    let merged = merge_join_docs_binary(
+                        value,
+                        Some(&p.index_docs[index].1),
+                        p.probe_collection,
+                        p.index_collection,
+                    )?;
+                    if residual.admits(&merged)? {
+                        filtered.push(index);
+                    }
+                }
+                &filtered
             }
-        }
+        };
 
         if !matched_indices.is_empty() {
             if is_semi {
-                if results.len() < p.limit {
-                    results.push(merge_join_docs_binary(value, None, p.probe_collection, "")?);
+                if p.has_room(results) {
+                    p.emit(
+                        results,
+                        merge_join_docs_binary(value, None, p.probe_collection, "")?,
+                    );
                 }
             } else if is_anti {
                 // Skip — has match.
             } else {
-                for &mi in &matched_indices {
+                for &mi in matched_indices {
+                    if p.deadline.expired() {
+                        return Err(JoinProbeFault::DeadlineExceeded);
+                    }
                     if is_right {
                         index_matched[mi] = true;
                     }
-                    if results.len() < p.limit {
-                        results.push(merge_join_docs_binary(
-                            value,
-                            Some(&p.index_docs[mi].1),
-                            p.probe_collection,
-                            p.index_collection,
-                        )?);
+                    if p.has_room(results) {
+                        p.emit(
+                            results,
+                            merge_join_docs_binary(
+                                value,
+                                Some(&p.index_docs[mi].1),
+                                p.probe_collection,
+                                p.index_collection,
+                            )?,
+                        );
                     }
                 }
             }
-        } else if is_anti && results.len() < p.limit {
-            results.push(merge_join_docs_binary(value, None, p.probe_collection, "")?);
-        } else if is_left && results.len() < p.limit {
-            results.push(merge_join_docs_binary(
-                value,
-                None,
-                p.probe_collection,
-                p.index_collection,
-            )?);
+        } else if is_anti && p.has_room(results) {
+            p.emit(
+                results,
+                merge_join_docs_binary(value, None, p.probe_collection, "")?,
+            );
+        } else if is_left && p.has_room(results) {
+            p.emit(
+                results,
+                merge_join_docs_binary(value, None, p.probe_collection, p.index_collection)?,
+            );
         }
     }
     Ok(())
@@ -248,18 +350,19 @@ pub(super) fn emit_unmatched_right_into(
     p: &ProbeParams<'_>,
     results: &mut Vec<Vec<u8>>,
     index_matched: &[bool],
-) -> Result<(), nodedb_query::EvalError> {
+) -> Result<(), JoinProbeFault> {
     for (i, (_, bytes)) in p.index_docs.iter().enumerate() {
-        if results.len() >= p.limit {
+        if p.deadline.expired() {
+            return Err(JoinProbeFault::DeadlineExceeded);
+        }
+        if !p.has_room(results) {
             break;
         }
         if !index_matched[i] {
-            results.push(merge_join_docs_binary(
-                &[],
-                Some(bytes),
-                "",
-                p.index_collection,
-            )?);
+            p.emit(
+                results,
+                merge_join_docs_binary(&[], Some(bytes), "", p.index_collection)?,
+            );
         }
     }
     Ok(())
@@ -295,6 +398,7 @@ mod tests {
         join_type: &str,
     ) -> usize {
         let index = HashIndex::build(build, &["k"]).expect("build");
+        let deadline = DeadlineCheck::none();
         probe_hash_index(&ProbeParams {
             probe_docs: probe,
             index: &index,
@@ -306,9 +410,51 @@ mod tests {
             index_collection: "r",
             join_filters: None,
             emit_unmatched_right: true,
+            output_budget: None,
+            deadline: &deadline,
         })
         .expect("probe")
         .len()
+    }
+
+    /// The output budget keeps every row that fits and records the row
+    /// that passes it. A budget that holds every row keeps them all.
+    #[test]
+    fn output_budget_stops_emission_and_records_the_excess() {
+        let docs: Vec<(String, Vec<u8>)> = (0..50)
+            .map(|i| (String::new(), native(&[("k", Value::Integer(i))])))
+            .collect();
+        let index = HashIndex::build(&docs, &["k"]).expect("build");
+        let deadline = DeadlineCheck::none();
+        let probe = |budget: &Cell<RowBudget>| {
+            probe_hash_index(&ProbeParams {
+                probe_docs: &docs,
+                index: &index,
+                index_docs: &docs,
+                probe_keys: &["k"],
+                join_type: "inner",
+                limit: usize::MAX,
+                probe_collection: "l",
+                index_collection: "r",
+                join_filters: None,
+                emit_unmatched_right: true,
+                output_budget: Some(budget),
+                deadline: &deadline,
+            })
+            .expect("probe")
+        };
+        let unlimited = Cell::new(RowBudget::new(0));
+        let all = probe(&unlimited);
+        assert_eq!(all.len(), 50);
+        let total: usize = all.iter().map(Vec::len).sum();
+
+        let exact = Cell::new(RowBudget::new(total));
+        assert_eq!(probe(&exact).len(), 50, "a budget at the total keeps all");
+        assert!(!exact.get().exceeded());
+
+        let short = Cell::new(RowBudget::new(total - 1));
+        assert!(probe(&short).len() < 50);
+        assert!(short.get().exceeded(), "the budget records the excess");
     }
 
     /// NULL and missing keys match nothing: inner and semi drop them, anti
@@ -383,6 +529,7 @@ mod tests {
         };
         let count = |outer: &[(String, Vec<u8>)], sub: &[(String, Vec<u8>)]| {
             let index = HashIndex::build(sub, &["a", "b"]).expect("build");
+            let deadline = DeadlineCheck::none();
             probe_hash_index(&ProbeParams {
                 probe_docs: outer,
                 index: &index,
@@ -394,6 +541,8 @@ mod tests {
                 index_collection: "r",
                 join_filters: None,
                 emit_unmatched_right: true,
+                output_budget: None,
+                deadline: &deadline,
             })
             .expect("probe")
             .len()
@@ -427,6 +576,35 @@ mod tests {
             "empty subquery keeps every row"
         );
         assert_eq!(count(&one(I(1), I(1)), &one(I(1), I(1))), 0, "exact match");
+    }
+
+    /// Keys join by `Value::sql_order`: text that reads as a number joins
+    /// it, and `NOT IN` drops a row an incomparable set value makes
+    /// UNKNOWN.
+    #[test]
+    fn keys_join_by_sql_order_and_not_in_rejects_unknown() {
+        let text = |s: &str| keyed(Value::String(s.into()));
+        let build = vec![text("5"), keyed(Value::Integer(5)), text("abc")];
+        assert_eq!(join_rows(&[text("5.0")], &build, "inner"), 1);
+        assert_eq!(join_rows(&[keyed(Value::Integer(5))], &build, "inner"), 2);
+        assert_eq!(join_rows(&[text("5")], &build, "inner"), 2);
+
+        let bools = vec![keyed(Value::Bool(true))];
+        assert_eq!(
+            join_rows(&[keyed(Value::Integer(5))], &bools, NULL_AWARE_ANTI),
+            0
+        );
+        assert_eq!(
+            join_rows(&[keyed(Value::Bool(false))], &bools, NULL_AWARE_ANTI),
+            1
+        );
+        assert_eq!(join_rows(&[keyed(Value::Integer(5))], &bools, "anti"), 1);
+        let numbers = vec![keyed(Value::Integer(6)), text("7")];
+        assert_eq!(
+            join_rows(&[keyed(Value::Integer(5))], &numbers, NULL_AWARE_ANTI),
+            1
+        );
+        assert_eq!(join_rows(&[text("6")], &numbers, NULL_AWARE_ANTI), 0);
     }
 
     #[test]

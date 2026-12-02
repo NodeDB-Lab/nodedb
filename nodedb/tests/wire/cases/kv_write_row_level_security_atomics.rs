@@ -32,21 +32,6 @@ use crate::harness::TestServer;
 
 const PASSWORD: &str = "kv-write-rls-secret-42";
 
-/// The least privilege that can run the DML under test, so a denial is the
-/// policy's doing and not the RBAC layer's.
-const ROLE: &str = "readwrite";
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
-}
-
 /// A field-addressed key-value collection seeded with one row owned by `user`
 /// and one owned by `alice`, plus a probing user that no policy restricts yet.
 async fn seed(server: &TestServer, collection: &str, user: &str) {
@@ -67,7 +52,7 @@ async fn seed(server: &TestServer, collection: &str, user: &str) {
             .await
             .unwrap_or_else(|e| panic!("seed {collection}/{key}: {e}"));
     }
-    create_user(server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
 }
 
 /// Restrict writes on `collection` to rows the authenticated principal owns.
@@ -228,7 +213,7 @@ async fn an_opaque_scalar_value_is_rejected_under_a_write_policy() {
         )
         .await
         .expect("create opaque collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "kv_rls_opaque_owner", "kv_rls_opaque").await;
 
     assert_rls_denied(
@@ -311,7 +296,7 @@ async fn the_kv_atomics_are_gated_by_the_write_policy() {
         )
         .await
         .expect("create atomics collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "kv_rls_atomic_owner", "kv_rls_atomic").await;
 
     for (what, sql) in [
@@ -393,7 +378,7 @@ async fn transfer_item_is_gated_on_both_sides() {
         )
         .await
         .expect("seed the moved row");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "kv_rls_move_owner", "kv_rls_move").await;
 
     assert_rls_denied(

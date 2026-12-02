@@ -54,7 +54,9 @@ impl DocShape {
         };
         Self {
             strict,
-            declared_primary_key: coll.declared_primary_key.clone(),
+            // A document row names its identity by one key column. A document
+            // collection declares at most one: CREATE refuses a composite key.
+            declared_primary_key: coll.single_declared_key().map(str::to_string),
             hash_chain: coll.hash_chain,
         }
     }

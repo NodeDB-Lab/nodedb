@@ -294,7 +294,7 @@ fn convert<E: From<SqlError>>(
     }
 }
 
-fn convert_binary_op(op: SBinaryOp) -> Result<QBinaryOp, SqlError> {
+pub(crate) fn convert_binary_op(op: SBinaryOp) -> Result<QBinaryOp, SqlError> {
     Ok(match op {
         SBinaryOp::Add => QBinaryOp::Add,
         SBinaryOp::Sub => QBinaryOp::Sub,
@@ -310,6 +310,8 @@ fn convert_binary_op(op: SBinaryOp) -> Result<QBinaryOp, SqlError> {
         SBinaryOp::And => QBinaryOp::And,
         SBinaryOp::Or => QBinaryOp::Or,
         SBinaryOp::Concat => QBinaryOp::Concat,
+        SBinaryOp::IsDistinctFrom => QBinaryOp::IsDistinctFrom,
+        SBinaryOp::IsNotDistinctFrom => QBinaryOp::IsNotDistinctFrom,
     })
 }
 

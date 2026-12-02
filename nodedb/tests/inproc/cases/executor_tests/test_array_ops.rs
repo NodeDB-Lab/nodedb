@@ -42,6 +42,7 @@ fn insert_product(
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
 }
@@ -131,6 +132,7 @@ fn array_contains_filter() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         }),
     );
 
@@ -174,6 +176,7 @@ fn array_contains_all_filter() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         }),
     );
 
@@ -217,6 +220,7 @@ fn array_overlap_filter() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         }),
     );
 
@@ -363,6 +367,7 @@ fn no_match_returns_zero() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         }),
     );
 

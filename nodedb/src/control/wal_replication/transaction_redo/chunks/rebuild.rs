@@ -240,6 +240,7 @@ mod tests {
         RedoChunkLimits {
             max_entry_bytes: 64 * 1024,
             max_open_bytes: 1 << 20,
+            max_wal_floor_lag_bytes: 0,
         }
     }
 

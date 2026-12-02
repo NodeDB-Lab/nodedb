@@ -80,6 +80,7 @@ pub(super) async fn run_dispatch_loop(
             sum_target_reads,
         },
         txn,
+        false,
     )
     .await;
     SqlOutcome::Response(Box::new(statement_result_to_native(seq, result)))

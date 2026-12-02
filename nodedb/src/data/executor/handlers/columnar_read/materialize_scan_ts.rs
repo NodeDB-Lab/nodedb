@@ -91,10 +91,20 @@ impl CoreLoop {
         let mut last_segment: u32 = start_segment;
         let mut last_row: u32 = start_row;
 
+        // A transaction that added a column reads it on every committed row
+        // as its backfill. Every other read sees the committed columns only.
+        let txn = task.request.txn_id;
+        let widened = match self.ts_txn_memtable(&engine_key, txn) {
+            Ok(widened) => widened,
+            Err(e) => return self.response_error(task, e),
+        };
+
         // ── Phase 1: memtable ────────────────────────────────────────────────
         // Always emit memtable rows before partition rows for stable ordering.
         if start_segment == 0
-            && let Some(mt) = self.columnar_memtables.get(&engine_key)
+            && let Some(mt) = widened
+                .as_ref()
+                .or_else(|| self.columnar_memtables.get(&engine_key))
             && !mt.is_empty()
         {
             let schema = mt.schema();
@@ -174,6 +184,11 @@ impl CoreLoop {
                 1
             };
 
+            let added = match self.ts_read_columns(&engine_key, txn) {
+                Ok(added) => added,
+                Err(e) => return self.response_error(task, e),
+            };
+
             'part_loop: for (part_id, part_dir) in &partition_dirs {
                 if *part_id < first_part_id {
                     continue;
@@ -182,16 +197,23 @@ impl CoreLoop {
                 // A partition that does not read refuses the scan, a missing
                 // directory included. Skipping it would hand the materializer
                 // a clone without its rows.
-                let TsPartitionColumns {
-                    schema,
-                    columns: col_data,
-                    sym_dicts,
-                } = match account_partition_read(
+                // A partition that predates a column `ALTER ... ADD COLUMN`
+                // added reads the column's backfill in every row.
+                let read = account_partition_read(
                     self.ts_partition_quarantine(task.request.database_id, tid, collection)
                         .as_ref(),
                     part_dir,
                     read_ts_partition(part_dir, SITE, self.segment_keks.ts_segment_kek.as_ref()),
-                ) {
+                )
+                .and_then(|mut partition| {
+                    partition.widen(&added)?;
+                    Ok(partition)
+                });
+                let TsPartitionColumns {
+                    schema,
+                    columns: col_data,
+                    sym_dicts,
+                } = match read {
                     Ok(partition) => partition,
                     Err(e) => return self.response_error(task, e),
                 };

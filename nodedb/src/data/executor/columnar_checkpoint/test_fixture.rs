@@ -68,6 +68,7 @@ fn make_task() -> ExecutionTask {
         tenant_id: TenantId::new(1),
         database_id: DatabaseId::DEFAULT,
         vshard_id: VShardId::new(0),
+        stream: crate::bridge::envelope::RequestStream::Internal,
         // Plan is irrelevant: `execute_columnar_scan` is called directly with
         // `ColumnarScanParams` and only reads `database_id` / `tenant_id`.
         plan: PhysicalPlan::Meta(nodedb_physical::physical_plan::MetaOp::Compact),
@@ -85,6 +86,7 @@ fn make_task() -> ExecutionTask {
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: crate::bridge::envelope::Admission::Exempt(
             crate::bridge::envelope::ExemptReason::Read,
         ),

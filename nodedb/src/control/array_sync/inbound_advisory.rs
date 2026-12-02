@@ -32,7 +32,7 @@ impl OriginArrayInbound {
                 crate::control::security::identity::Permission::Write,
             )
             .map_err(|reject| {
-                ArrayAdvisoryRefusedMsg::from_reject(ArrayAdvisoryKind::Ack, reject)
+                ArrayAdvisoryRefusedMsg::from_reject(ArrayAdvisoryKind::Ack, None, reject)
             })?;
         let replica_id = nodedb_array::sync::replica_id::ReplicaId::new(msg.replica_id);
         self.shared.array_ack_registry.record_in_database(
@@ -66,6 +66,7 @@ impl OriginArrayInbound {
             request: ArrayAdvisoryKind::CatchupRequest,
             reason,
             detail,
+            request_id: Some(msg.request_id),
         };
         let from_hlc = Hlc::from_bytes(&msg.from_hlc_bytes);
         let _authorization = self
@@ -75,7 +76,11 @@ impl OriginArrayInbound {
                 crate::control::security::identity::Permission::Read,
             )
             .map_err(|reject| {
-                ArrayAdvisoryRefusedMsg::from_reject(ArrayAdvisoryKind::CatchupRequest, reject)
+                ArrayAdvisoryRefusedMsg::from_reject(
+                    ArrayAdvisoryKind::CatchupRequest,
+                    Some(msg.request_id),
+                    reject,
+                )
             })?;
         if self
             .schemas
@@ -198,6 +203,7 @@ mod tests {
         );
         assert_eq!(rejection.request, ArrayAdvisoryKind::Ack);
         assert_eq!(rejection.array, ARRAY);
+        assert_eq!(rejection.request_id, None);
         assert_eq!(
             shared
                 .array_ack_registry
@@ -220,6 +226,7 @@ mod tests {
         let msg = ArrayCatchupRequestMsg {
             array: ARRAY.to_owned(),
             from_hlc_bytes: Hlc::ZERO.to_bytes(),
+            request_id: 77,
         };
 
         let rejection = inbound
@@ -232,6 +239,7 @@ mod tests {
         );
         assert_eq!(rejection.request, ArrayAdvisoryKind::CatchupRequest);
         assert_eq!(rejection.array, ARRAY);
+        assert_eq!(rejection.request_id, Some(77));
         assert!(
             shared
                 .array_subscriber_cursors
@@ -256,5 +264,27 @@ mod tests {
             frames_dropped,
             "denied catchup must not alter delivery backpressure state"
         );
+    }
+
+    #[tokio::test]
+    async fn catchup_for_absent_array_returns_advisory_refusal_with_request_id() {
+        let (inbound, shared, _directory) = inbound_with_opposite_permission(Permission::Read);
+        let session_id = "absent-catchup";
+        let mut delivery = shared.array_delivery.register(session_id.to_owned());
+        let msg = ArrayCatchupRequestMsg {
+            array: ARRAY.to_owned(),
+            from_hlc_bytes: Hlc::ZERO.to_bytes(),
+            request_id: 88,
+        };
+
+        let refusal = inbound
+            .handle_catchup_request(&msg, session_id)
+            .expect_err("absent array must return advisory refusal");
+
+        assert_eq!(refusal.array, ARRAY);
+        assert_eq!(refusal.request, ArrayAdvisoryKind::CatchupRequest);
+        assert_eq!(refusal.reason, ArrayRejectReason::ArrayUnknown);
+        assert_eq!(refusal.request_id, Some(88));
+        assert!(delivery.try_recv().is_err());
     }
 }

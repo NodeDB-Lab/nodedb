@@ -9,7 +9,9 @@ pub mod records;
 pub mod router;
 pub mod source;
 pub mod tail;
+pub mod txn;
 
 pub(crate) use dispatch::ArrayLoadCtx;
 pub(crate) use loader::{ArrayLoader, LoadInput};
 pub(crate) use source::TextFormat;
+pub(crate) use txn::run_array_load_in_txn;

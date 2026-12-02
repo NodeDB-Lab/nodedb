@@ -33,12 +33,33 @@ pub(super) fn add_columnar_keys(keys: &mut WriteKeys, op: &ColumnarOp) -> crate:
             keys.rows(collection.as_str(), surrogates.iter().map(|s| s.as_u32()));
             keys.whole_collection(collection.as_str());
         }
+        // A sync delete or truncate, as a sync insert above.
+        ColumnarOp::ResolvedDelete {
+            provenance: Some(_),
+            ..
+        }
+        | ColumnarOp::Truncate {
+            provenance: Some(_),
+            ..
+        } => {
+            return Err(unsequenced(
+                "a columnar delete with sync provenance is applied by the sync delete path",
+            ));
+        }
         // Predicate and primary-key writes carry no row surrogate.
         ColumnarOp::Update { collection, .. }
         | ColumnarOp::Delete { collection, .. }
         | ColumnarOp::ResolvedUpdate { collection, .. }
-        | ColumnarOp::ResolvedDelete { collection, .. }
-        | ColumnarOp::Truncate { collection, .. } => keys.whole_collection(collection.as_str()),
+        | ColumnarOp::ResolvedDelete {
+            collection,
+            provenance: None,
+            ..
+        }
+        | ColumnarOp::Truncate {
+            collection,
+            provenance: None,
+            ..
+        } => keys.whole_collection(collection.as_str()),
         ColumnarOp::Scan { .. }
         | ColumnarOp::MaterializeScan { .. }
         | ColumnarOp::ResolveDml { .. } => {

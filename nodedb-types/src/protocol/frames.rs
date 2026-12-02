@@ -124,6 +124,10 @@ pub struct ErrorPayload {
     /// no cause to report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<super::error_cause::ErrorCausePayload>,
+    /// The secondary line PostgreSQL sends as DETAIL, when the server holds
+    /// one. `None` when the error has no such line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// `skip_serializing_if` predicate for [`ErrorPayload::ndb_code`]: zero is the
@@ -197,6 +201,7 @@ impl NativeResponse {
                 ndb_code,
                 details: None,
                 cause: None,
+                detail: None,
             }),
             auth: None,
             warnings: Vec::new(),
@@ -208,6 +213,15 @@ impl NativeResponse {
     pub fn with_error_details(mut self, details: crate::error::ErrorDetails) -> Self {
         if let Some(payload) = self.error.as_mut() {
             payload.details = Some(details);
+        }
+        self
+    }
+
+    /// Attach the DETAIL line to an error response. A response with no error
+    /// payload is returned unchanged.
+    pub fn with_error_detail(mut self, detail: String) -> Self {
+        if let Some(payload) = self.error.as_mut() {
+            payload.detail = Some(detail);
         }
         self
     }

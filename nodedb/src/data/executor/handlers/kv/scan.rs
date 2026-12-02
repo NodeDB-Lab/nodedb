@@ -4,12 +4,12 @@
 
 use tracing::debug;
 
+use super::scan_read::{KeptRows, KvScanRead};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::{FilterOp, ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::scan_budget;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::kv::KvScanParams;
 use crate::engine::kv::current_ms;
 
 /// Parameters for the KV SCAN handler.
@@ -27,6 +27,8 @@ pub(in crate::data::executor) struct KvScanHandlerParams<'a> {
     pub surrogate_ceiling: Option<u32>,
     /// The system-time cut the base rows are read at.
     pub system_time: nodedb_types::SystemTimeScope,
+    /// Answer stamped sync envelopes keyed by each entry's own key.
+    pub sync_envelopes: bool,
 }
 
 impl CoreLoop {
@@ -49,9 +51,29 @@ impl CoreLoop {
             sort_keys,
             surrogate_ceiling,
             system_time,
+            sync_envelopes,
         } = params;
 
         debug!(core = self.core_id, %collection, count, "kv scan");
+
+        // An envelope carries the stored row whole, paired with its key in
+        // scan order. A projection or computed column reshapes the row. A
+        // sort reorders it away from its key.
+        if sync_envelopes
+            && (!projection.is_empty()
+                || !computed_columns_bytes.is_empty()
+                || !sort_keys.is_empty())
+        {
+            return self.response_error(
+                task,
+                ErrorCode::Unsupported {
+                    detail: format!(
+                        "kv scan of '{collection}': a sync envelope scan carries no projection, \
+                         computed column or sort key"
+                    ),
+                },
+            );
+        }
 
         // Scan-quiesce gate: refuse new scans against a draining
         // collection so the purge handler can unlink on-disk files
@@ -63,20 +85,6 @@ impl CoreLoop {
 
         let now_ms = current_ms();
 
-        // A no-LIMIT SQL `SELECT * FROM <kv>` arrives as `count == usize::MAX`.
-        // Bound the engine fetch to a row ceiling derived from the per-query
-        // memory budget (+1 row to detect "more exist") so the materialized
-        // `Vec` cannot grow to the whole collection. The RESP cursor
-        // pagination path always carries a finite `count`, so it is unaffected.
-        let scan_budget_bytes = self.query_tuning.max_scan_result_bytes;
-        let unbounded = count == usize::MAX;
-        let fetch_count = if unbounded {
-            // KV scans have no row offset (pagination is cursor-based).
-            scan_budget::fetch_limit_for(count, 0, scan_budget_bytes)
-        } else {
-            count
-        };
-
         // A malformed filter payload is an error. Reading it as "no filter"
         // would return every row of the collection.
         let filter_predicates = match decode_scan_filters(filters, "kv scan filter") {
@@ -84,117 +92,55 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
 
-        // A `Current` scan reads the live rows, with index pushdown for one
-        // equality conjunct. A past cut or an all-versions scan reads the
-        // versions there (see `scan_versioned.rs`). The post-scan filter
-        // below checks every predicate on every row either way.
-        let (mut entries, row_sys_from) = if system_time.is_temporal() {
-            let rows = self.kv_versioned_scan_rows(super::scan_versioned::VersionedScanArgs {
-                did,
-                tid,
-                collection,
-                cursor,
-                count: fetch_count,
-                now_ms,
-                match_pattern,
-                surrogate_ceiling,
-                system_time,
-            });
-            (rows.entries, rows.sys_from)
+        // A current scan and a transaction snapshot scan merge staged writes.
+        // A historical or all-versions scan reads stored history only.
+        let overlay_txn = task
+            .request
+            .txn_id
+            .filter(|_| system_time.merges_txn_overlay());
+
+        // The engine returns rows in slot order. With no sort, any `count`
+        // kept rows are the answer, so the read stops there. The filter, the
+        // clone ceiling and the overlay run inside the read, so only rows
+        // that survive them count. A sort needs every matching row first.
+        let keep = if sort_keys.is_empty() {
+            count
         } else {
-            let probe = eq_index_probe(&filter_predicates);
-            let (entries, _next_cursor) = self.kv_engine.scan(KvScanParams {
-                database_id: did,
-                tenant_id: tid,
-                collection,
-                cursor,
-                count: fetch_count,
-                now_ms,
-                match_pattern,
-                filter_field: probe.as_ref().map(|(field, _)| *field),
-                filter_value: probe.as_ref().map(|(_, key)| key.as_slice()),
-                surrogate_ceiling,
-            });
-            (entries, Vec::new())
+            usize::MAX
         };
+        let deadline = DeadlineCheck::for_task(task);
+        let kept = match self.kv_scan_read(KvScanRead {
+            did,
+            tid,
+            collection,
+            cursor,
+            keep,
+            now_ms,
+            match_pattern,
+            filters: &filter_predicates,
+            surrogate_ceiling,
+            system_time,
+            overlay_txn,
+            keep_keys: sync_envelopes,
+            budget_bytes: self.effective_scan_budget_bytes(),
+            deadline: &deadline,
+        }) {
+            Ok(kept) => kept,
+            Err(e) => return self.response_error(task, e),
+        };
+        let KeptRows {
+            rows: mut result_entries,
+            keys: result_keys,
+        } = kept;
 
-        // Read-your-own-writes: fold this transaction's staged KV writes
-        // into the base scan result before the shared filter/sort/encode
-        // pipeline below, which then treats merged and base rows alike.
-        // `matches` always accepts here -- the per-entry filter loop further
-        // down re-applies `filter_predicates` uniformly to every row
-        // (base or merged), so there is no need to duplicate that check
-        // in the merge itself. A current scan and a transaction snapshot
-        // scan merge staged writes. A historical or all-versions scan reads
-        // stored history only.
-        if let Some(txn_id) = task.request.txn_id
-            && system_time.merges_txn_overlay()
-        {
-            let coll_key = (
-                crate::types::DatabaseId::new(did),
-                crate::types::TenantId::new(tid),
-                collection.to_string(),
-            );
-            if let Err(e) = self.merge_kv_overlay_into_scan(
-                txn_id,
-                &coll_key,
-                &mut entries,
-                &|_key: &[u8], _value: &[u8]| true,
-            ) {
-                return self.response_error(task, e);
-            }
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
         }
 
-        // Bound an unbounded (no-LIMIT) scan by the memory budget. Sum the raw
-        // key+value bytes and surface a deterministic error if the result would
-        // exceed the budget rather than silently truncating it.
-        if unbounded {
-            let total = entries.iter().fold(0usize, |acc, (k, v)| {
-                acc.saturating_add(k.len()).saturating_add(v.len())
-            });
-            if scan_budget::budget_exceeded(total, scan_budget_bytes) {
-                return self.response_error(task, ErrorCode::ResourcesExhausted);
-            }
-        }
-
-        // Build results as raw msgpack — no serde_json::Value intermediary.
-        let mut result_entries: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
-        for (row, (k, v)) in entries.iter().enumerate() {
-            // The two storage shapes (msgpack map vs raw bytes) are resolved by
-            // the one shared shaper, so this scan, the streaming/materializing
-            // scans, and a write's `RETURNING` projection cannot disagree about
-            // what a KV row looks like. A private copy of that logic in this
-            // loop risks diverging from the others on the raw-bytes case.
-            let (_key_str, mut entry_mp) =
-                match crate::data::executor::scan_normalize::kv_row_to_doc(k, v) {
-                    Ok(doc) => doc,
-                    Err(e) => return self.response_error(task, e),
-                };
-            // An all-versions row carries the millisecond of the write that
-            // set it.
-            if let Some(&sys_from) = row_sys_from.get(row) {
-                entry_mp = match super::scan_versioned::with_ts_system(&entry_mp, sys_from) {
-                    Ok(stamped) => stamped,
-                    Err(e) => return self.response_error(task, e),
-                };
-            }
-
-            // Apply filter predicates post-scan (already works on raw msgpack).
-            if !filter_predicates.is_empty() {
-                match crate::bridge::scan_filter::ScanFilter::all_match_binary(
-                    &filter_predicates,
-                    &entry_mp,
-                    &crs,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(e) => {
-                        return self.response_error(task, ErrorCode::from(e));
-                    }
-                }
-            }
-
-            result_entries.push(entry_mp);
+        // An envelope scan carries no sort, so the read kept at most `count`
+        // rows, already in their final order.
+        if sync_envelopes {
+            return self.kv_sync_envelope_response(task, result_keys, result_entries);
         }
 
         result_entries = match self.apply_kv_projection_and_computed(
@@ -207,12 +153,19 @@ impl CoreLoop {
             Err(resp) => return resp,
         };
 
+        if deadline.expired_now() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
+
         if !sort_keys.is_empty()
             && let Err(e) =
                 super::super::sort_utils::sort_msgpack_rows(&mut result_entries, sort_keys, &crs)
         {
             return self.response_error(task, e);
         }
+
+        // The one row cut, after every stage that picks or orders rows.
+        result_entries.truncate(count);
 
         // Build response as flat msgpack array — same format as document/columnar scan.
         // RESP SCAN handles cursor pagination at its own handler layer.
@@ -226,6 +179,35 @@ impl CoreLoop {
             m.record_kv_scan();
         }
         self.response_with_payload(task, payload)
+    }
+
+    /// Answer a sync envelope scan: one stamped envelope per kept entry.
+    ///
+    /// `id` is the entry's key text, the same lossy text a KV row push
+    /// names. A body field named `key` never stands in for it. A KV row keeps
+    /// no valid interval, so each envelope names all time.
+    fn kv_sync_envelope_response(
+        &self,
+        task: &ExecutionTask,
+        keys: Vec<String>,
+        rows: Vec<Vec<u8>>,
+    ) -> Response {
+        use crate::data::executor::response_codec::{StampedRow, encode_stamped_document_rows};
+
+        let stamped: Vec<StampedRow> = keys
+            .into_iter()
+            .zip(rows)
+            .map(|(id, data)| StampedRow {
+                id,
+                data,
+                valid_from_ms: i64::MIN,
+                valid_until_ms: i64::MAX,
+            })
+            .collect();
+        if let Some(ref m) = self.metrics {
+            m.record_kv_scan();
+        }
+        self.response_with_payload(task, encode_stamped_document_rows(&stamped))
     }
 
     /// Apply projection and computed columns to a kv scan's raw msgpack rows.
@@ -317,7 +299,7 @@ mod tests {
     use super::*;
     use crate::engine::kv::index::kv_index_key;
     use crate::engine::kv::test_support::row_surrogate;
-    use crate::engine::kv::{KvEngine, KvPutParams, RegisterIndexParams};
+    use crate::engine::kv::{KvEngine, KvPutParams, KvScanParams, RegisterIndexParams};
     use nodedb_types::Value;
 
     fn eq(field: &str, value: Value) -> ScanFilter {
@@ -478,10 +460,15 @@ mod tests {
 
         let expected = keys(&["dt", "iso", "spaced"]);
         assert_eq!(probed(&engine, Value::DateTime(instant)), expected);
-        assert_eq!(
-            probed(&engine, Value::String("2024-01-02T03:04:05".into())),
-            expected
-        );
+        assert_eq!(matching(&engine, Value::DateTime(instant)), expected);
+
+        // A text literal probes the instant's key, so its candidates hold
+        // every spelling of the instant. The predicate keeps the typed
+        // instant and the same text, and drops another spelling: text
+        // against text compares as bytes.
+        let text = Value::String("2024-01-02T03:04:05".into());
+        assert_eq!(probed(&engine, text.clone()), expected);
+        assert_eq!(matching(&engine, text), keys(&["dt", "iso"]));
     }
 
     /// An update re-files a row under its new value's key and a delete

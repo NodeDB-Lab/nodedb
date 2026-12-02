@@ -7,6 +7,7 @@ use nodedb_physical::physical_plan::{PhysicalPlan, SetOpKind};
 
 use crate::control::server::exchange::resolve::capture::DistributedReadCapture;
 use crate::control::server::payload_merge::merge_payload_rows;
+use crate::control::server::response_shape::redaction::mask_source_collections;
 use crate::control::server::set_op_merge::{
     SetMergeMode, dedup_union_payloads, merge_set_op_payloads,
 };
@@ -14,7 +15,18 @@ use crate::control::state::SharedState;
 
 use super::entry::Resolved;
 use super::post_process_arm::{ChildRows, materialize_child_rows, provider_scan_of_rows};
+use super::set_op_stamp::{BranchStamper, Positions};
 use crate::control::server::exchange::read_scope::ReadScope;
+
+/// The fields of one `QueryOp::SetOp` node.
+pub(super) struct SetOpInputs {
+    pub inputs: Vec<PhysicalPlan>,
+    pub op: SetOpKind,
+    /// Each input's output column keys in SELECT-list order.
+    pub columns: Vec<Vec<String>>,
+    /// Each input's Control-Plane computed columns, msgpack-encoded.
+    pub computed: Vec<Vec<u8>>,
+}
 
 /// Resolve a `QueryOp::SetOp` node.
 ///
@@ -22,8 +34,14 @@ use crate::control::server::exchange::read_scope::ReadScope;
 /// concurrently, each into its own read-capture list. The captures are then
 /// appended to `captures` in branch order, so the in-transaction read-set
 /// sees every branch's base collection exactly once. A branch that resolves
-/// to a root `Gathered` / `Stream` result is returned as-is, the way the
-/// post-processor returns it.
+/// to a root `Gathered` / `Stream` result merges its rows like any other.
+///
+/// Each branch's rows are masked and its Control-Plane computed columns
+/// evaluate before the merge, in branch order, so a branch's rows carry its
+/// own values and a `UNION` compares them. A branch follows the plain SELECT
+/// order: the requester's redaction masks the stored cells, then the
+/// computed columns read them, with sequence accessors against the
+/// requester's session `currval` map. No later stage masks these rows again.
 ///
 /// The merged rows are embedded as a `ProviderScan{provider: None}` with an
 /// empty relational tail and every branch's requirements as its sources; the
@@ -31,40 +49,73 @@ use crate::control::server::exchange::read_scope::ReadScope;
 /// over these rows.
 pub(super) async fn resolve_set_op(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
-    inputs: Vec<PhysicalPlan>,
-    op: SetOpKind,
-    columns: Vec<Vec<String>>,
+    set: SetOpInputs,
 ) -> crate::Result<Resolved> {
+    let SetOpInputs {
+        inputs,
+        op,
+        columns,
+        computed,
+    } = set;
+    // Each branch is masked by its own sources, as a plain SELECT of it is.
+    // A nested set operation masks its own rows, so it adds no source here.
+    let mask_sources: Vec<Vec<(String, String)>> = inputs
+        .iter()
+        .map(|input| mask_source_collections(input, ctx.database_id))
+        .collect();
     let branches = inputs.into_iter().map(|input| async move {
         let mut branch_captures = Vec::new();
-        let rows = materialize_child_rows(state, ctx, &mut branch_captures, input).await?;
-        Ok::<_, crate::Error>((rows, branch_captures))
+        let ChildRows { rows, sources } =
+            materialize_child_rows(state, ctx, &mut branch_captures, input).await?;
+        Ok::<_, crate::Error>(((rows, sources), branch_captures))
     });
     let materialized = futures::future::try_join_all(branches).await?;
 
+    // Positional branches project onto the first branch's keys, which the
+    // statement's output schema announces. A schemaless `*` branch declares
+    // no positions, so every branch then keeps its own keys.
+    let output = positional_output(&columns, materialized.len());
+    let stamper = BranchStamper::new(state, ctx);
     let mut payloads = Vec::with_capacity(materialized.len());
     let mut sources = Vec::new();
-    for (rows, branch_captures) in materialized {
+    for (index, ((rows, branch_sources), branch_captures)) in materialized.into_iter().enumerate() {
         captures.extend(branch_captures);
-        match rows {
-            ChildRows::Rows {
-                rows,
-                sources: branch_sources,
-            } => {
-                payloads.push(rows);
-                sources.extend(branch_sources);
-            }
-            ChildRows::Passthrough(resolved) => return Ok(resolved),
-        }
+        let branch_computed = computed.get(index).map_or(&[][..], Vec::as_slice);
+        let branch_mask_sources = mask_sources.get(index).map_or(&[][..], Vec::as_slice);
+        let positions = output
+            .zip(columns.get(index))
+            .map(|(output, branch)| Positions {
+                branch: branch.as_slice(),
+                output,
+            });
+        payloads.push(stamper.stamp(rows, branch_computed, branch_mask_sources, positions)?);
+        sources.extend(branch_sources);
     }
 
+    // Projected rows all carry the output keys, so every branch compares
+    // under them.
+    let merge_columns = match output {
+        Some(output) => vec![output.to_vec(); payloads.len()],
+        None => columns.clone(),
+    };
     // The merged rows carry the requirements of every branch.
-    let merged = merge_set_op_rows(&payloads, op, &columns)?;
+    let merged = merge_set_op_rows(&payloads, op, &merge_columns)?;
     Ok(Resolved::Plan(Box::new(provider_scan_of_rows(
         merged, sources,
     ))))
+}
+
+/// Positional branches project onto the first branch's keys, or `None`
+/// when counts differ.
+fn positional_output(columns: &[Vec<String>], branches: usize) -> Option<&[String]> {
+    let first = columns.first()?;
+    let positional = columns.len() == branches
+        && columns
+            .iter()
+            .all(|branch| !branch.is_empty() && branch.len() == first.len());
+    positional.then_some(first.as_slice())
 }
 
 /// Merge materialized branch payloads with `op`. Each payload is one msgpack

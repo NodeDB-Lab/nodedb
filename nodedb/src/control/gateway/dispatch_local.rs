@@ -9,8 +9,9 @@ use crate::Error;
 use crate::bridge::envelope::{PhysicalPlan, Response};
 use crate::control::local_dispatch::reject_data_plane_error;
 use crate::control::server::dispatch_utils::{
-    AutocommitWrite, dispatch_autocommit_write, dispatch_routed_read_to_data_plane,
+    AutocommitWrite, RoutedRead, dispatch_autocommit_write, dispatch_routed_read_to_data_plane,
 };
+use crate::control::server::exchange::ReadRequester;
 use crate::control::server::shared::write_admission::plan_is_write;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, Lsn, TenantId, TraceId, TxnId, VShardId};
@@ -38,7 +39,7 @@ pub(super) struct LocalContext<'a> {
 /// Carries `txn_id` so the Data Plane can resolve this session transaction's
 /// staging overlay (read-your-own-writes) for in-block SQL and direct ops.
 pub(super) async fn dispatch_local(
-    route: TaskRoute,
+    mut route: TaskRoute,
     ctx: LocalContext<'_>,
 ) -> Result<DispatchOutcome, Error> {
     let LocalContext {
@@ -69,6 +70,14 @@ pub(super) async fn dispatch_local(
     {
         return Err(Error::CrdtApplyForbiddenInTransaction);
     }
+
+    // A KV write's declared columns resolve here, in place, before it is
+    // proposed or staged.
+    crate::control::planner::kv_declared_columns::resolve_kv_declared_columns(
+        shared,
+        tenant_id,
+        &mut route.plan,
+    )?;
 
     // A proposal carries resolved rows: the proposer resolves a timeseries
     // ingest before its entry exists.
@@ -194,6 +203,8 @@ async fn dispatch_local_plan(local: LocalPlan<'_>) -> Result<Response, Error> {
             tenant_id,
             database_id,
             vshard_id,
+            // The connection the statement runs on, or internal work.
+            stream: crate::control::server::shared::session::connection_stream::current(),
             plan,
             trace_id,
             event_source: crate::event::EventSource::User,
@@ -210,12 +221,17 @@ async fn dispatch_local_plan(local: LocalPlan<'_>) -> Result<Response, Error> {
     }
     dispatch_routed_read_to_data_plane(
         shared,
-        tenant_id,
-        database_id,
-        vshard_id,
-        plan,
-        trace_id,
-        txn_id,
+        RoutedRead {
+            tenant_id,
+            database_id,
+            vshard_id,
+            plan,
+            trace_id,
+            txn_id,
+            // The route carries the statement's roles: a set operation in the
+            // plan evaluates its computed columns for that requester.
+            requester: Some(ReadRequester::for_roles(user_roles.to_vec())),
+        },
     )
     .await
 }

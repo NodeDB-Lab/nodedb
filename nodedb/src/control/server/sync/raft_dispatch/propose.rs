@@ -37,7 +37,7 @@ use crate::event::EventSource;
 pub(crate) async fn propose_sync_plan(
     state: &SharedState,
     owner: RecordOwner,
-    plan: &PhysicalPlan,
+    mut plan: PhysicalPlan,
     event_source: EventSource,
     deadline: StatementDeadline,
     user_roles: Vec<String>,
@@ -48,6 +48,12 @@ pub(crate) async fn propose_sync_plan(
         vshard_id,
     } = owner;
     let proposer = state.async_raft_proposer()?;
+    // A KV write's declared columns resolve here, in place, before the entry
+    // exists.
+    crate::control::planner::kv_declared_columns::resolve_kv_declared_columns(
+        state, tenant_id, &mut plan,
+    )?;
+    let plan = &plan;
     // The entry carries resolved rows: a timeseries ingest resolves here, on
     // the proposer, before the entry exists.
     let resolved = crate::control::write_resolve::resolve_for_log(
@@ -111,8 +117,11 @@ pub(crate) async fn propose_sync_write(
     // commit instant is stamped once, before the first propose, so every
     // retry and every replica dates the write alike.
     entry.write_hlc = state.hlc_clock.now().wall_ns;
-    crate::control::wal_replication::stamp_metadata_floor(state, &mut entry);
+    // The catalog reads stamp in the order `stamp_catalog_reads` fixes:
+    // incarnations, then pins, then the floor, which covers both.
     crate::control::wal_replication::stamp_collection_incarnations(state, &mut entry)?;
+    crate::control::wal_replication::stamp_config_pins(state, &mut entry)?;
+    crate::control::wal_replication::stamp_metadata_floor(state, &mut entry);
     let idempotency_key = entry.idempotency_key;
     let data = entry.encode()?;
     let vshard_id = entry.vshard_id;

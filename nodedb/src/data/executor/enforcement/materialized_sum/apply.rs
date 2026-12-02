@@ -912,6 +912,7 @@ mod tests {
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &resolved,
                 declared_primary_key: None,
+                valid_time: Default::default(),
             },
         );
 
@@ -1081,6 +1082,7 @@ mod tests {
                 resolved_sum_targets: &resolved,
                 deferred_sum_targets: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_times: &vec![Default::default(); documents.len()],
             },
         );
 
@@ -1599,6 +1601,7 @@ mod tests {
                 )],
                 deferred_sum_targets: vec![REMOTE_TARGET.to_string()],
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         )];
 
@@ -1658,6 +1661,7 @@ mod tests {
                 resolved_sum_targets: vec![ResolvedSumTarget::new(TARGET, ACCOUNT_A, SURROGATE_A)],
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         )];
 
@@ -1705,6 +1709,7 @@ mod tests {
                 resolved_sum_targets: vec![ResolvedSumTarget::new(TARGET, ACCOUNT_A, SURROGATE_A)],
                 deferred_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         )];
 

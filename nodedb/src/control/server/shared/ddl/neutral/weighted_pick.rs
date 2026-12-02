@@ -192,6 +192,8 @@ pub async fn weighted_pick(
                 DatabaseId::DEFAULT,
                 "_system_random_audit",
             ),
+            // Resolved from the catalog before the write is journaled.
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
             key: audit_key_bytes,
             value: audit_value,
             ttl_ms: 0,
@@ -215,6 +217,7 @@ pub async fn weighted_pick(
                     "_system_random_audit",
                 )
                 .vshard(),
+                stream: crate::control::server::shared::session::connection_stream::current(),
                 plan: audit_plan,
                 trace_id: TraceId::ZERO,
                 event_source: crate::event::EventSource::User,
@@ -283,6 +286,7 @@ async fn scan_all_entries(
         sort_keys: Vec::new(),
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        sync_envelopes: false,
     });
     gate.inject_rls(&mut plan)?;
 

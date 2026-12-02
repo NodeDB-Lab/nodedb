@@ -12,8 +12,12 @@ use crate::control::state::SharedState;
 use super::collections::encode_row;
 
 pub fn pg_namespace() -> crate::Result<Vec<Vec<u8>>> {
-    let mut rows = Vec::with_capacity(2);
-    for (oid, name) in [(11i64, "pg_catalog"), (2200i64, "public")] {
+    let mut rows = Vec::with_capacity(3);
+    for (oid, name) in [
+        (11i64, "pg_catalog"),
+        (2200i64, "public"),
+        (13000i64, "information_schema"),
+    ] {
         let mut r: HashMap<String, Value> = HashMap::with_capacity(3);
         r.insert("oid".into(), Value::Integer(oid));
         r.insert("nspname".into(), Value::String(name.into()));

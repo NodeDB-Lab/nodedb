@@ -90,18 +90,24 @@ pub fn compare_json_optional(
     }
 }
 
-/// Check equality with type coercion.
+/// Check equality with type coercion, by the rule of
+/// `nodedb_types::Value::sql_order`.
 ///
-/// Handles `"5" == 5` by reading both sides as numbers when each has a
-/// numeric reading. A pair with an integer or decimal side compares
-/// exactly. A float pair is equal within `f64::EPSILON`.
+/// Handles `"5" == 5` by reading the string as a number against a number.
+/// A pair with an integer or decimal side compares exactly. Two strings
+/// are equal only as text, and a bool equals only the same bool.
 pub fn coerced_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     if a == b {
         return true;
     }
-    match (numeric_reading(a), numeric_reading(b)) {
-        (Some(na), Some(nb)) => numeric_eq(na, nb),
-        _ => false,
+    match (a, b) {
+        (serde_json::Value::Bool(_), _)
+        | (_, serde_json::Value::Bool(_))
+        | (serde_json::Value::String(_), serde_json::Value::String(_)) => false,
+        _ => match (numeric_reading(a), numeric_reading(b)) {
+            (Some(na), Some(nb)) => numeric_eq(na, nb),
+            _ => false,
+        },
     }
 }
 
@@ -163,11 +169,13 @@ mod tests {
         assert!(!coerced_eq(&json!(5), &json!("6")));
     }
 
+    /// A bool equals only the same bool. Two strings equal only as text.
     #[test]
-    fn coerced_eq_bool_numeric() {
-        assert!(coerced_eq(&json!(true), &json!(1)));
-        assert!(coerced_eq(&json!(false), &json!(0)));
-        assert!(!coerced_eq(&json!(true), &json!(0)));
+    fn coerced_eq_keeps_bools_and_text_apart_from_numbers() {
+        assert!(!coerced_eq(&json!(true), &json!(1)));
+        assert!(!coerced_eq(&json!(false), &json!(0)));
+        assert!(coerced_eq(&json!(true), &json!(true)));
+        assert!(!coerced_eq(&json!("1.0"), &json!("1")));
     }
 
     #[test]
@@ -288,7 +296,7 @@ mod tests {
             compare_json(&json!("NaN"), &json!("inf")),
             Ordering::Greater
         );
-        assert!(coerced_eq(&json!("NaN"), &json!("nan")));
+        assert!(!coerced_eq(&json!("NaN"), &json!("nan")));
         let mut values = [
             json!("NaN"),
             json!(2),
@@ -317,7 +325,8 @@ mod tests {
             ),
             Ordering::Greater
         );
-        assert!(coerced_eq(&json!("2.50"), &json!("2.5")));
+        assert!(!coerced_eq(&json!("2.50"), &json!("2.5")));
+        assert!(coerced_eq(&json!("2.50"), &json!(2.5)));
     }
 
     #[test]

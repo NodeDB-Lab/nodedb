@@ -163,7 +163,7 @@ impl CoreLoop {
 
 /// Bytes one rendered timeseries cell adds beyond its column name and its
 /// symbol text, at most: a `str 32` key header, and a value header with a
-/// fixed payload up to a UUID or a decimal as text.
+/// fixed payload up to a UUID as text. A decimal is the 18-byte decimal ext.
 const TS_CELL_BYTES: usize = 5 + 48;
 
 /// Bytes a rendered row adds beyond its cells, at most: a `map 32` header.

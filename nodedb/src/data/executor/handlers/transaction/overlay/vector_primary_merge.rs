@@ -48,7 +48,7 @@ pub(in crate::data::executor) enum SidecarRowShape {
 /// `identity_column` is the column a normalized row's identity renders under.
 /// A normalized row carries the staged vector under `vector_field`, as a
 /// committed row carries its node's vector.
-fn staged_vector_scan_body(
+pub(in crate::data::executor) fn staged_vector_scan_body(
     shape: SidecarRowShape,
     key: &StorageKey,
     body: &[u8],
@@ -249,10 +249,12 @@ fn sidecar_passes_payload_filters(
                 high_inclusive,
             } => doc.get(&field.to_ascii_lowercase()).is_some_and(|actual| {
                 low.as_ref().is_none_or(|low| {
-                    nodedb_query::value_ops::numeric_order(actual, low)
+                    actual
+                        .sql_order(low)
                         .is_some_and(|order| order.is_gt() || (order.is_eq() && *low_inclusive))
                 }) && high.as_ref().is_none_or(|high| {
-                    nodedb_query::value_ops::numeric_order(actual, high)
+                    actual
+                        .sql_order(high)
                         .is_some_and(|order| order.is_lt() || (order.is_eq() && *high_inclusive))
                 })
             }),

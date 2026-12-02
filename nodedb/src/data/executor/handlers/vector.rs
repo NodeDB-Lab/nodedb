@@ -52,7 +52,7 @@ pub(in crate::data::executor) struct VectorInsertParams<'a> {
 /// Parameters for the inner (non-gate) vector insert logic.
 ///
 /// Bundles the operation fields passed from `execute_vector_insert` to
-/// `execute_vector_insert_inner` on both the sync-apply and non-sync paths.
+/// `execute_vector_insert_write` on both the sync-apply and non-sync paths.
 pub(in crate::data::executor) struct VectorInsertInner<'a> {
     pub task: &'a ExecutionTask,
     pub tid: u64,
@@ -145,13 +145,15 @@ impl CoreLoop {
             surrogate,
         };
 
+        let sync_prov = provenance.filter(|p| p.producer_id != 0);
+        let field_label = if field_name.is_empty() {
+            collection
+        } else {
+            field_name
+        };
+
         // ── Sync idempotency gate (Data-Plane side) ──────────────────────────
         if let Some(prov) = provenance {
-            // Copy all provenance fields before mutable borrows for engine apply.
-            let producer_id = prov.producer_id;
-            let epoch = prov.epoch;
-            let stream_id = prov.stream_id;
-            let seq = prov.seq;
             let admit = self.sync_admit(prov);
             match admit {
                 SyncAdmit::Apply => {
@@ -159,7 +161,7 @@ impl CoreLoop {
                     // called after the engine write succeeds.
                 }
                 non_apply @ (SyncAdmit::Duplicate | SyncAdmit::Fenced | SyncAdmit::Gap { .. }) => {
-                    let current_hwm = self.sync_hwm_value(producer_id, stream_id);
+                    let current_hwm = self.sync_hwm_value(prov.producer_id, prov.stream_id);
                     return self.sync_ack_response(
                         task,
                         ack_status_from_admit(&non_apply),
@@ -167,42 +169,34 @@ impl CoreLoop {
                     );
                 }
             }
+        }
+        if let Some(sync) = sync_prov {
             // Deterministic validation consumes the admitted sequence without
             // installing a collection or changing any vector.
-            if let Err(error) = self.validate_sync_vector_insert(&inner) {
-                return self.sync_reject_response(
-                    task,
-                    nodedb_types::sync::violation::ViolationType::SchemaViolation {
-                        field: field_name.to_owned(),
-                        reason: crate::error_from_data_plane::data_plane_code_to_public(error)
-                            .to_string(),
-                    },
-                    prov,
-                );
+            if let Err(err) = self.validate_sync_vector_insert(&inner) {
+                return self.sync_or_error_response(task, err, field_label, Some(sync));
             }
-            let response = self.execute_vector_insert_inner(inner);
-            if response.status == crate::bridge::envelope::Status::Ok {
-                // Re-borrow prov by reconstructing from copied values; the borrow
-                // on `self` for `execute_vector_insert_inner` has ended.
-                let prov_copy = SyncProvenance {
-                    producer_id,
-                    epoch,
-                    stream_id,
-                    seq,
-                };
-                self.sync_commit(&prov_copy);
-                let applied_seq = self.sync_hwm_value(producer_id, stream_id);
-                return self.sync_ack_response(task, AckStatus::Applied, applied_seq);
-            }
-            return response;
-        }
-
-        if let Some(refusal) =
+        } else if let Some(refusal) =
             super::unbound_surrogate::refuse_unbound("vector", collection, surrogate)
         {
             return self.response_error(task, refusal);
         }
-        self.execute_vector_insert_inner(inner)
+
+        if let Err(err) = self.execute_vector_insert_write(inner) {
+            return self.sync_or_error_response(task, err, field_label, sync_prov);
+        }
+        // Record this write, so the newest-ordinal cache commit validation reads
+        // holds this insert. Post-mutation errors stay non-terminal.
+        if let Err(e) = self.note_surrogate_write(task, tid, collection, surrogate.as_u32()) {
+            return self.response_error(task, e);
+        }
+
+        if let Some(prov) = provenance {
+            self.sync_commit(prov);
+            let applied_seq = self.sync_hwm_value(prov.producer_id, prov.stream_id);
+            return self.sync_ack_response(task, AckStatus::Applied, applied_seq);
+        }
+        self.response_ok(task)
     }
 
     /// Check an admitted sync insert before creating or changing its index.
@@ -243,8 +237,11 @@ impl CoreLoop {
         Ok(())
     }
 
-    /// Inner insert logic shared by the sync and non-sync paths.
-    fn execute_vector_insert_inner(&mut self, args: VectorInsertInner<'_>) -> Response {
+    /// Pre-note write step shared by the sync and non-sync paths.
+    fn execute_vector_insert_write(
+        &mut self,
+        args: VectorInsertInner<'_>,
+    ) -> Result<(), ErrorCode> {
         let VectorInsertInner {
             task,
             tid,
@@ -255,7 +252,7 @@ impl CoreLoop {
             surrogate,
         } = args;
         if vector.len() != dim {
-            return self.response_error(task, dimension_mismatch(dim, vector.len()));
+            return Err(dimension_mismatch(dim, vector.len()));
         }
         let database_id = task.request.database_id.as_u64();
         let index_key = CoreLoop::vector_index_key(database_id, tid, collection, field_name);
@@ -267,25 +264,16 @@ impl CoreLoop {
         // The node's system time: the node it replaces ends there, so a read
         // at an earlier cut still finds the replaced vector.
         let ordinal = self.bitemporal_ordinal();
-        match self.get_or_create_vector_index(database_id, tid, collection, dim, field_name) {
-            Ok(collection_ref) => {
-                if let Err(e) = collection_ref.insert_at(vector.to_vec(), surrogate, ordinal) {
-                    return self.response_error(task, crate::Error::from(e));
-                }
-                if !defer_seal {
-                    self.settle_vector_collection(&index_key);
-                }
-                self.checkpoint_coordinator.mark_dirty("vector", 1);
-                // Record this write, so the newest-ordinal cache commit
-                // validation reads holds this insert.
-                if let Err(e) = self.note_surrogate_write(task, tid, collection, surrogate.as_u32())
-                {
-                    return self.response_error(task, e);
-                }
-                self.response_ok(task)
-            }
-            Err(err) => self.response_error(task, err),
+        let collection_ref =
+            self.get_or_create_vector_index(database_id, tid, collection, dim, field_name)?;
+        collection_ref
+            .insert_at(vector.to_vec(), surrogate, ordinal)
+            .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
+        if !defer_seal {
+            self.settle_vector_collection(&index_key);
         }
+        self.checkpoint_coordinator.mark_dirty("vector", 1);
+        Ok(())
     }
 
     /// Delete a vector by surrogate (sync inbound path).

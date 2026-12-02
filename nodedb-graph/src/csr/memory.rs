@@ -6,6 +6,8 @@
 //! hot/cold node identification via access counting, and CPU cache
 //! prefetch hints for BFS traversal optimization.
 
+use std::sync::atomic::Ordering;
+
 use super::index::CsrIndex;
 
 impl CsrIndex {
@@ -14,7 +16,7 @@ impl CsrIndex {
         let idx = node_id as usize;
         if idx < self.access_counts.len() {
             let c = &self.access_counts[idx];
-            c.set(c.get().saturating_add(1));
+            let _ = c.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1));
         }
     }
 
@@ -23,14 +25,17 @@ impl CsrIndex {
         self.access_counts
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.get() <= threshold)
+            .filter(|(_, c)| c.load(Ordering::Relaxed) <= threshold)
             .map(|(i, _)| i as u32)
             .collect()
     }
 
     /// Number of hot nodes (access count > 0).
     pub fn hot_node_count(&self) -> usize {
-        self.access_counts.iter().filter(|c| c.get() > 0).count()
+        self.access_counts
+            .iter()
+            .filter(|c| c.load(Ordering::Relaxed) > 0)
+            .count()
     }
 
     /// Current query epoch (incremented per traversal call).
@@ -40,7 +45,7 @@ impl CsrIndex {
 
     /// Reset access counters (called during compaction or periodically).
     pub fn reset_access_counts(&mut self) {
-        self.access_counts.iter().for_each(|c| c.set(0));
+        self.access_counts.iter_mut().for_each(|c| *c.get_mut() = 0);
         self.query_epoch = 0;
     }
 

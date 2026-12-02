@@ -42,12 +42,33 @@ impl SyncSession {
             return SyncFrame::try_encode(SyncMessageType::DeltaReject, &reject);
         }
 
-        if msg.delta.is_empty() {
+        // An interval-only delta carries no bytes, and every other delta
+        // carries some. Either mismatch is refused before any other check.
+        if msg.delta.is_empty() && !msg.interval_only {
             self.mutations_rejected += 1;
             let reject = DeltaRejectMsg {
                 mutation_id: msg.mutation_id,
                 reason: "empty delta".into(),
                 compensation: None,
+            };
+            return SyncFrame::try_encode(SyncMessageType::DeltaReject, &reject);
+        }
+        if msg.interval_only && !msg.delta.is_empty() {
+            self.mutations_rejected += 1;
+            let detail = format!(
+                "the interval-only delta for {}/{} carries {} delta bytes; send the interval \
+                 alone or clear the flag",
+                msg.collection,
+                msg.document_id,
+                msg.delta.len()
+            );
+            let reject = DeltaRejectMsg {
+                mutation_id: msg.mutation_id,
+                reason: detail.clone(),
+                compensation: Some(CompensationHint::Custom {
+                    constraint: CompensationHint::INTERVAL_ONLY.into(),
+                    detail,
+                }),
             };
             return SyncFrame::try_encode(SyncMessageType::DeltaReject, &reject);
         }
@@ -149,7 +170,7 @@ impl SyncSession {
             "delta push accepted"
         );
 
-        let clock_skew_warning_ms = compute_clock_skew_warning(msg.device_valid_time_ms);
+        let clock_skew_warning_ms = compute_clock_skew_warning(msg.device_sent_ms);
         if let Some(skew) = clock_skew_warning_ms {
             warn!(
                 session = %self.session_id,
@@ -229,11 +250,10 @@ impl SyncSession {
     }
 }
 
-/// Return `Some(skew_ms)` when the device-reported valid-time deviates
-/// from the Origin wall clock by more than 24 hours. Returning `None`
-/// inside tolerance keeps the ack payload small on the common path.
-fn compute_clock_skew_warning(device_valid_time_ms: Option<i64>) -> Option<i64> {
-    let device_ms = device_valid_time_ms?;
+/// Return `Some(skew_ms)` when the device send time deviates from the
+/// Origin wall clock by more than 24 hours. Returning `None` inside
+/// tolerance keeps the ack payload small on the common path.
+fn compute_clock_skew_warning(device_ms: i64) -> Option<i64> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -279,7 +299,10 @@ mod tests {
             delta_signature: [0; 32],
             collection_incarnation: nodedb_types::Hlc::ZERO,
             checksum: 0,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -308,7 +331,10 @@ mod tests {
             delta,
             peer_id: 1,
             mutation_id: 42,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -364,7 +390,10 @@ mod tests {
             delta,
             peer_id: 1,
             mutation_id: 42,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -398,7 +427,10 @@ mod tests {
             delta_signature: [0; 32],
             collection_incarnation: nodedb_types::Hlc::ZERO,
             checksum: 0,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -448,7 +480,10 @@ mod tests {
             delta_signature: [0; 32],
             collection_incarnation: nodedb_types::Hlc::ZERO,
             checksum,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -471,7 +506,10 @@ mod tests {
             delta_signature: [0; 32],
             collection_incarnation: nodedb_types::Hlc::ZERO,
             checksum,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -505,7 +543,10 @@ mod tests {
             delta_signature: [0; 32],
             collection_incarnation: nodedb_types::Hlc::ZERO,
             checksum: crc32c::crc32c(&delta),
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -545,7 +586,10 @@ mod tests {
             delta_signature: [0; 32],
             collection_incarnation: nodedb_types::Hlc::ZERO,
             checksum: valid_checksum,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -564,7 +608,10 @@ mod tests {
             delta_signature: [0; 32],
             collection_incarnation: nodedb_types::Hlc::ZERO,
             checksum: valid_checksum ^ 0xDEAD,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -591,7 +638,10 @@ mod tests {
             delta_signature: [0; 32],
             collection_incarnation: nodedb_types::Hlc::ZERO,
             checksum: 0,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -624,7 +674,10 @@ mod tests {
             delta,
             peer_id: 1,
             mutation_id: 42,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
@@ -733,18 +786,13 @@ mod tests {
     }
 
     #[test]
-    fn none_device_time_returns_none() {
-        assert_eq!(compute_clock_skew_warning(None), None);
-    }
-
-    #[test]
     fn within_tolerance_returns_none() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
         // 1 hour off — within 24h tolerance.
-        assert_eq!(compute_clock_skew_warning(Some(now - 3_600_000)), None);
+        assert_eq!(compute_clock_skew_warning(now - 3_600_000), None);
     }
 
     #[test]
@@ -755,7 +803,7 @@ mod tests {
             .as_millis() as i64;
         // 25 hours in the past.
         let device = now - 25 * 3_600_000;
-        let skew = compute_clock_skew_warning(Some(device)).expect("should warn");
+        let skew = compute_clock_skew_warning(device).expect("should warn");
         assert!(skew > 24 * 3_600_000);
     }
 
@@ -767,7 +815,7 @@ mod tests {
             .as_millis() as i64;
         // 25 hours in the future.
         let device = now + 25 * 3_600_000;
-        let skew = compute_clock_skew_warning(Some(device)).expect("should warn");
+        let skew = compute_clock_skew_warning(device).expect("should warn");
         assert!(skew < -24 * 3_600_000);
     }
 }

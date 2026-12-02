@@ -170,6 +170,10 @@ impl RegistryShuffleAggregator {
             tenant_id: TenantId::new(req.tenant_id),
             database_id: DatabaseId::from(req.database_id),
             vshard_id: crate::types::VShardId::new(0),
+            // The aggregate runs on the client stream the coordinator carried.
+            stream: crate::control::server::shared::session::forwarded_stream::received(
+                req.stream,
+            )?,
             plan,
             deadline: hop_deadline,
             priority: Priority::Normal,
@@ -185,6 +189,7 @@ impl RegistryShuffleAggregator {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: crate::bridge::envelope::Admission::Exempt(
                 crate::bridge::envelope::ExemptReason::Read,
             ),

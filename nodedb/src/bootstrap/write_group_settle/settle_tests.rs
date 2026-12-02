@@ -53,6 +53,7 @@ fn update_plan() -> PhysicalPlan {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     })
 }
 
@@ -72,6 +73,7 @@ fn stored_write_set(plan: &PhysicalPlan, origin: u64, body: &[u8]) -> WriteSetCa
         DocumentPutEvent {
             new_value: body.to_vec(),
             old_value: Some(body.to_vec()),
+            valid_interval: (i64::MIN, i64::MAX),
         },
     );
     let mut schemas = Vec::new();

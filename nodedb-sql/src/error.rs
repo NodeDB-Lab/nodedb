@@ -95,8 +95,49 @@ pub enum SqlError {
     )]
     UngroupedColumn { column: String },
 
+    /// An aggregate call sits in a clause that runs before the rows group,
+    /// such as WHERE or GROUP BY. PostgreSQL rejects the same input with
+    /// SQLSTATE `42803` (`grouping_error`).
+    #[error("aggregate functions are not allowed in {clause}")]
+    AggregateInClause { clause: &'static str },
+
+    /// A clause takes a value of a type it cannot use, such as a WHERE whose
+    /// value is no boolean. PostgreSQL rejects the same input with SQLSTATE
+    /// `42804` (`datatype_mismatch`).
+    #[error("{detail}")]
+    DatatypeMismatch { detail: String },
+
+    /// A clause names a column or expression it cannot take, such as
+    /// `DISTINCT ON` keys that do not match the leftmost ORDER BY keys.
+    /// PostgreSQL rejects the same input with SQLSTATE `42P10`
+    /// (`invalid_column_reference`). `secondary` holds the DETAIL line
+    /// PostgreSQL sends beside the message, when it sends one.
+    #[error("{detail}")]
+    InvalidColumnReference {
+        detail: String,
+        secondary: Option<String>,
+    },
+
+    /// A clause names a FROM-clause entry that is outside its scope, such as
+    /// an ON clause inside one comma item that names a relation of another.
+    /// PostgreSQL rejects the same input with SQLSTATE `42P01`
+    /// (`undefined_table`).
+    #[error("invalid reference to FROM-clause entry for table \"{table}\"")]
+    InvalidFromReference { table: String },
+
     #[error("type mismatch: {detail}")]
     TypeMismatch { detail: String },
+
+    /// A comparison of two typed operands whose types have no operator
+    /// between them, such as `integer = boolean`. PostgreSQL rejects the
+    /// same input with SQLSTATE `42883` (`undefined_function`). `left` and
+    /// `right` are the PostgreSQL type names.
+    #[error("operator does not exist: {left} {op} {right}")]
+    UndefinedOperator {
+        op: &'static str,
+        left: &'static str,
+        right: &'static str,
+    },
 
     /// An element of an array bound for a declared `VECTOR(dim)` column is
     /// not a number. Rendered as SQLSTATE `42804` (datatype_mismatch).
@@ -280,6 +321,21 @@ pub enum SqlError {
     )]
     PositionalKvInsertUnsupported { collection: String },
 
+    /// A write into a Key-Value collection names the implicit `key` column,
+    /// but the collection keys its rows by another primary-key column. The
+    /// stored body then holds a `key` cell that differs from the row's real
+    /// key, and every reader that names the row by that cell names it wrong.
+    #[error(
+        "KV collection '{collection}' keys its rows by primary-key column \
+         '{primary_key}', so column '{column}' is ambiguous: write the key \
+         through '{primary_key}', or rename the column"
+    )]
+    KvImplicitKeyColumn {
+        collection: String,
+        column: String,
+        primary_key: String,
+    },
+
     /// A descriptor the planner depends on is being drained by
     /// an in-flight DDL. Callers (pgwire handlers) should retry
     /// the whole statement after a short backoff. Propagated
@@ -382,6 +438,10 @@ pub enum SqlError {
         retention_expires_at_ns: u64,
         undrop_hint: String,
     },
+
+    /// A write sets valid time or system time the wrong way.
+    #[error(transparent)]
+    ValidTimeWrite(#[from] crate::valid_time::ValidTimeWriteError),
 }
 
 impl From<crate::catalog::SqlCatalogError> for SqlError {

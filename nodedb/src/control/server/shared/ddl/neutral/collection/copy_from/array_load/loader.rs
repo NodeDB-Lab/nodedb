@@ -9,13 +9,11 @@
 //! before the next row reads. A load holds one incomplete record and a few
 //! chunks, whatever the input size.
 //!
-//! Outside a transaction block each chunk commits on its own, as each row of
-//! a document `COPY` does. A bad row or a refused chunk stops the load, and
-//! the chunks before it stay committed. The refusal names the row and the
-//! committed row count. Inside a block every chunk stages into the
-//! transaction, and a refusal aborts the block, so the load commits or rolls
-//! back whole. A chunk that takes the staged redo past the WAL record cap is
-//! refused with `54000` before it stages.
+//! Every array load runs inside one transaction (the caller's explicit block,
+//! or an implicit transaction opened for the load). Every chunk stages into
+//! each shard's spill-backed overlay and commits atomically at `finish`, so
+//! a bad row or refused chunk rolls back the entire load and leaves 0 rows
+//! committed.
 
 use std::sync::Arc;
 
@@ -32,9 +30,7 @@ use crate::control::trigger::statement_txn::in_block;
 use super::super::entry::bulk_load_refusal;
 use super::chunker::{ARRAY_COPY_CHUNK_BYTES, ArrayChunker, Chunk};
 use super::decode::{RowError, wire_bound};
-use super::dispatch::{
-    ArrayLoadCtx, check_redo_cap, dispatch_chunk, record_over_cap, refuse, refuse_row,
-};
+use super::dispatch::{ArrayLoadCtx, dispatch_chunk, record_over_cap, refuse, refuse_row};
 use super::records::{RecordBoundary, check_delimiter};
 use super::router::CellRouter;
 use super::source::{RowSource, TextFormat, TextSlice};
@@ -54,10 +50,9 @@ pub(crate) enum LoadInput {
 /// wrong column count or an unparsable value, `23502` for a NULL in a NOT
 /// NULL column, `22003` for a coordinate outside its dim domain, `42703`
 /// for a header that does not name the schema's columns, `54000` for an
-/// incomplete record the memory governor refuses to hold or a block's redo
-/// over the WAL record cap, and the Data Plane's own class, such as `53200`
-/// under memory pressure. A row error names the row and how many rows
-/// committed.
+/// incomplete record the memory governor refuses to hold, and the Data
+/// Plane's own class, such as `53200` under memory pressure. A row error
+/// names the row and reports `(0 rows committed)`.
 pub(crate) struct ArrayLoader {
     target: LoadTarget,
     progress: LoadProgress,
@@ -68,8 +63,6 @@ pub(crate) struct ArrayLoader {
 struct LoadTarget {
     array: String,
     view: ArrayCatalogView,
-    /// Whether the load runs inside a transaction block.
-    in_txn: bool,
     label: &'static str,
 }
 
@@ -80,11 +73,6 @@ struct LoadProgress {
     chunker: ArrayChunker,
     /// Rows read and checked.
     rows: u64,
-    /// Rows of the committed chunks. Outside a block only.
-    committed: u64,
-    /// Cell bytes and chunks staged into the block's transaction.
-    staged_bytes: usize,
-    staged_chunks: usize,
 }
 
 /// A COPY stream's carried state between slices.
@@ -125,8 +113,7 @@ impl ArrayLoader {
         let router = CellRouter::for_array(ctx, array)?;
         let (label, text) = match input {
             LoadInput::Text(format) => {
-                check_delimiter(format.delimiter())
-                    .map_err(|e| refuse_row(e, format.label(), 0))?;
+                check_delimiter(format.delimiter()).map_err(|e| refuse_row(e, format.label()))?;
                 let stream = TextStream {
                     format,
                     boundary: RecordBoundary::new(format.format, format.delimiter()),
@@ -149,16 +136,12 @@ impl ArrayLoader {
             target: LoadTarget {
                 array: array.to_string(),
                 view,
-                in_txn: in_block(ctx.txn_ctx),
                 label,
             },
             progress: LoadProgress {
                 router,
                 chunker: ArrayChunker::new(ARRAY_COPY_CHUNK_BYTES),
                 rows: 0,
-                committed: 0,
-                staged_bytes: 0,
-                staged_chunks: 0,
             },
             text,
         })
@@ -185,9 +168,9 @@ impl ArrayLoader {
         let mut rest = bytes;
         if !stream.tail.is_empty() {
             let Some(end) = stream.boundary.scan(rest, true) else {
-                return stream.carry(rest, target.label, progress.committed);
+                return stream.carry(rest, target.label);
             };
-            stream.carry(&rest[..end], target.label, progress.committed)?;
+            stream.carry(&rest[..end], target.label)?;
             rest = &rest[end..];
             let carried = stream.tail.take();
             progress.take_records(ctx, target, stream, &carried).await?;
@@ -208,7 +191,7 @@ impl ArrayLoader {
             }
             None => rest,
         };
-        stream.carry(left, target.label, progress.committed)
+        stream.carry(left, target.label)
     }
 
     /// Load one native request's columns: one per dim, then one per attr,
@@ -222,8 +205,8 @@ impl ArrayLoader {
         let Self {
             target, progress, ..
         } = self;
-        let mut source = RowSource::cells(dims, attrs, &target.view)
-            .map_err(|e| refuse_row(e, target.label, progress.committed))?;
+        let mut source =
+            RowSource::cells(dims, attrs, &target.view).map_err(|e| refuse_row(e, target.label))?;
         progress.take_source(ctx, target, &mut source).await
     }
 
@@ -241,8 +224,7 @@ impl ArrayLoader {
             target, progress, ..
         } = self;
         for next in rows {
-            let (row_no, row) =
-                next.map_err(|e| refuse_row(e, target.label, progress.committed))?;
+            let (row_no, row) = next.map_err(|e| refuse_row(e, target.label))?;
             progress.take_row(ctx, target, row_no, row).await?;
         }
         Ok(())
@@ -253,9 +235,9 @@ impl ArrayLoader {
         &self.target.view
     }
 
-    /// `e` as this load's refusal, naming its input and committed row count.
+    /// `e` as this load's refusal, naming its input.
     pub(super) fn refuse(&self, e: RowError) -> DdlError {
-        refuse_row(e, self.target.label, self.progress.committed)
+        refuse_row(e, self.target.label)
     }
 
     /// Load the stream's last record and every chunk still pending. Returns
@@ -283,14 +265,13 @@ impl ArrayLoader {
 impl TextStream {
     /// Carry `bytes` of an incomplete record to the next slice. A record the
     /// memory governor refuses to hold stops the load.
-    fn carry(&mut self, bytes: &[u8], label: &str, committed: u64) -> Result<(), DdlError> {
+    fn carry(&mut self, bytes: &[u8], label: &str) -> Result<(), DdlError> {
         self.tail.extend(bytes).map_err(|refusal| {
             record_over_cap(
                 self.tail.len().saturating_add(bytes.len()),
                 &refusal,
                 self.next_record_no,
                 label,
-                committed,
             )
         })
     }
@@ -321,7 +302,7 @@ impl LoadProgress {
         let src = std::str::from_utf8(bytes).map_err(|e| {
             let row = stream.record_at(bytes, e.valid_up_to());
             let e = RowError::new(row, "22021", format!("input is not valid UTF-8: {e}"));
-            refuse_row(e, target.label, self.committed)
+            refuse_row(e, target.label)
         })?;
         let slice = TextSlice {
             src,
@@ -329,8 +310,8 @@ impl LoadProgress {
             first_record_no: stream.next_record_no,
             header_pending: &mut stream.header_pending,
         };
-        let mut source = RowSource::text(slice, &target.view)
-            .map_err(|e| refuse_row(e, target.label, self.committed))?;
+        let mut source =
+            RowSource::text(slice, &target.view).map_err(|e| refuse_row(e, target.label))?;
         self.take_source(ctx, target, &mut source).await?;
         stream.next_record_no = source.next_record_no();
         stream.ended = source.at_end_marker();
@@ -345,7 +326,7 @@ impl LoadProgress {
         source: &mut RowSource<'_, '_>,
     ) -> Result<(), DdlError> {
         while let Some(next) = source.next_row() {
-            let (row_no, row) = next.map_err(|e| refuse_row(e, target.label, self.committed))?;
+            let (row_no, row) = next.map_err(|e| refuse_row(e, target.label))?;
             self.take_row(ctx, target, row_no, row).await?;
         }
         Ok(())
@@ -359,14 +340,10 @@ impl LoadProgress {
         row_no: usize,
         row: ArrayInsertRow,
     ) -> Result<(), DdlError> {
-        let vshard = self.router.vshard(&row.coords).map_err(|e| {
-            refuse(
-                DdlError::from_error(&e),
-                row_no,
-                target.label,
-                self.committed,
-            )
-        })?;
+        let vshard = self
+            .router
+            .vshard(&row.coords)
+            .map_err(|e| refuse(DdlError::from_error(&e), row_no, target.label))?;
         self.rows += 1;
         let bound = wire_bound(&row);
         if let Some(chunk) = self.chunker.push(vshard, row_no, row, bound) {
@@ -375,28 +352,18 @@ impl LoadProgress {
         Ok(())
     }
 
-    /// Dispatch one chunk and await it. Outside a block it commits.
+    /// Dispatch one chunk into the load's transaction overlay.
     async fn dispatch(
-        &mut self,
+        &self,
         ctx: &ArrayLoadCtx<'_>,
         target: &LoadTarget,
         chunk: Chunk,
     ) -> Result<(), DdlError> {
-        let count = chunk.rows.len() as u64;
-        if target.in_txn {
-            self.staged_bytes += chunk.bytes;
-            self.staged_chunks += 1;
-            check_redo_cap(
-                &target.array,
-                self.rows,
-                self.staged_bytes,
-                self.staged_chunks,
-            )?;
+        if !in_block(ctx.txn_ctx) {
+            return Err(DdlError::internal(
+                "COPY: array chunk dispatch requires an active transaction",
+            ));
         }
-        dispatch_chunk(ctx, &target.array, chunk, target.label, self.committed).await?;
-        if !target.in_txn {
-            self.committed += count;
-        }
-        Ok(())
+        dispatch_chunk(ctx, &target.array, chunk, target.label).await
     }
 }

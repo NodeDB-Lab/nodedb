@@ -5,7 +5,9 @@
 //! plan, a sharded body is gathered, and one coordinator-local `Aggregate`
 //! task runs over the materialized rows.
 
-use nodedb_sql::types::{AggregateExpr, Filter, SqlExpr, SqlPlan};
+use nodedb_sql::types::{
+    AggregateExpr, Filter, LateralLoopPlan, LateralTopKPlan, SqlExpr, SqlPlan,
+};
 
 use crate::types::TenantId;
 use nodedb_physical::physical_plan::*;
@@ -89,12 +91,31 @@ pub(super) fn convert_input_sourced_aggregate(
 
 /// How the rows `input` produces key their fields.
 ///
-/// A join with no projection emits its merged rows, which key every field
-/// `qualifier.column`. Every other body emits rows keyed by output column
+/// A join or a LATERAL join with no projection emits its merged rows, which
+/// key every field `qualifier.column`. A tail with no projection over such a
+/// body keeps those keys. Every other body emits rows keyed by output column
 /// name.
 fn input_field_names(input: &SqlPlan) -> InputFieldNames {
-    match input {
-        SqlPlan::Join { projection, .. } if projection.is_empty() => InputFieldNames::Qualified,
-        _ => InputFieldNames::Bare,
+    if emits_merged_rows(input) {
+        InputFieldNames::Qualified
+    } else {
+        InputFieldNames::Bare
     }
+}
+
+/// Whether `input` emits merged rows keyed `qualifier.column`.
+fn emits_merged_rows(input: &SqlPlan) -> bool {
+    if let SqlPlan::Join { projection, .. }
+    | SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })
+    | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. }) = input
+    {
+        return projection.is_empty();
+    }
+    if let SqlPlan::Subquery {
+        input, projection, ..
+    } = input
+    {
+        return projection.is_empty() && emits_merged_rows(input);
+    }
+    false
 }

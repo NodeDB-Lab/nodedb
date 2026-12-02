@@ -41,6 +41,10 @@ pub struct CompactionResult {
 /// every row was purged. Apply the result with
 /// `MutationEngine::install_compacted_segment`.
 ///
+/// `schema` is the collection's current schema, and the new segment is
+/// written with it. A column the input segment predates is written with its
+/// backfill, or NULL, in every carried row.
+///
 /// When `kek` is `Some`, the output segment is wrapped in an AES-256-GCM
 /// SEGC envelope. The input segment must be plaintext (the caller is
 /// responsible for decrypting before passing to this function).
@@ -74,13 +78,15 @@ pub fn compact_segment(
         });
     }
 
-    // Read all columns without delete masking — we'll filter manually.
-    let col_count = reader.column_count();
+    // Read every column of the current schema without delete masking: the
+    // loop below filters. A column the segment predates reads its backfill,
+    // so the new segment stores that value in every carried row.
+    let col_count = schema.columns.len();
     // Reserve budget for the decoded-column pointer vec (each entry is a fat pointer).
     let _cols_guard = memory.reserve(col_count * std::mem::size_of::<usize>() * 3)?;
     let mut decoded_cols = Vec::with_capacity(col_count);
     for i in 0..col_count {
-        decoded_cols.push(reader.read_column(i)?);
+        decoded_cols.push(reader.read_schema_column(schema, i)?);
     }
 
     // Build a new memtable with every row that is not purged.
@@ -270,6 +276,60 @@ mod tests {
         assert_eq!(result.live_rows, 0);
         assert_eq!(result.removed_rows, 10);
         assert!(result.segment.is_none());
+    }
+
+    /// A segment written before `ALTER ... ADD COLUMN` compacts into a
+    /// segment of the current schema. Every carried row stores the added
+    /// column's backfill, and an added column without one stores NULL.
+    #[test]
+    fn compaction_writes_the_current_schema_with_the_backfill() {
+        let segment = write_segment(30);
+        let mut deletes = DeleteBitmap::new();
+        deletes.mark_deleted(0);
+
+        let mut region = ColumnDef::nullable("region", ColumnType::String);
+        region.added_at_version = 2;
+        region.backfill = Some(
+            nodedb_types::columnar::ColumnBackfill::from_value(&Value::String("north".into()))
+                .expect("encodes"),
+        );
+        let mut note = ColumnDef::nullable("note", ColumnType::String);
+        note.added_at_version = 3;
+        let schema = test_schema()
+            .with_added_columns(&[region, note])
+            .expect("widens");
+
+        let result = compact_segment(
+            &segment,
+            &deletes,
+            &SegmentVersions::new(),
+            &schema,
+            0,
+            &test_memory(),
+            None,
+        )
+        .expect("compact");
+        assert_eq!(result.live_rows, 29);
+
+        let new_seg = result.segment.as_ref().expect("segment");
+        let reader = SegmentReader::open(new_seg).expect("open");
+        assert_eq!(reader.column_count(), schema.columns.len());
+        let region_col = reader.read_column(3).expect("region is stored");
+        let note_col = reader.read_column(4).expect("note is stored");
+        for row in 0..29 {
+            assert_eq!(
+                crate::reader::decoded_cell_value(&region_col, row, &ColumnType::String)
+                    .expect("cell"),
+                Value::String("north".into()),
+                "row {row}"
+            );
+            assert_eq!(
+                crate::reader::decoded_cell_value(&note_col, row, &ColumnType::String)
+                    .expect("cell"),
+                Value::Null,
+                "row {row}"
+            );
+        }
     }
 
     #[test]

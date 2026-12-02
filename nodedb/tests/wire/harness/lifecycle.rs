@@ -45,6 +45,19 @@ impl TestServer {
         Self::connect_and_build(spawned, dir, AuthMode::Trust).await
     }
 
+    /// [`Self::start_multicores`] with `[tuning.query] max_scan_result_bytes`
+    /// lowered to `bytes`.
+    pub async fn start_multicores_with_max_scan_result_bytes(cores: usize, bytes: usize) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spawned = process::spawn(
+            dir.path(),
+            AuthMode::Trust,
+            TuningOverrides::max_scan_result_bytes(bytes),
+            cores,
+        );
+        Self::connect_and_build(spawned, dir, AuthMode::Trust).await
+    }
+
     /// A server with no `RETURNING` response limit: every limit is the
     /// largest value a config file holds.
     pub async fn start_with_unlimited_returning() -> Self {
@@ -262,6 +275,26 @@ impl TestServer {
         Self::connect_and_build(spawned, dir, AuthMode::Trust).await
     }
 
+    /// Spawn a single-core server with `[tuning.query] max_scan_result_bytes`
+    /// set to `scan_bytes` and `max_txn_overlay_bytes` set to `overlay_bytes`.
+    pub async fn start_with_scan_and_overlay_bytes(
+        scan_bytes: usize,
+        overlay_bytes: usize,
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spawned = process::spawn(
+            dir.path(),
+            AuthMode::Trust,
+            TuningOverrides {
+                max_scan_result_bytes: Some(scan_bytes),
+                max_txn_overlay_bytes: Some(overlay_bytes),
+                ..TuningOverrides::default()
+            },
+            1,
+        );
+        Self::connect_and_build(spawned, dir, AuthMode::Trust).await
+    }
+
     /// [`Self::start_with_max_redo_entry_bytes`] with `NODEDB_FAILPOINTS=spec`
     /// set on the server (see [`Self::start_with_failpoints`]).
     #[cfg(feature = "failpoints")]
@@ -328,7 +361,13 @@ impl TestServer {
     /// so a previous server's data is visible after boot. `dir` is not
     /// consumed — ownership stays with the caller.
     pub async fn open_on_path(dir: TestDataDir) -> (Self, TestDataDir) {
-        let spawned = process::spawn(dir.path(), AuthMode::Trust, TuningOverrides::none(), 1);
+        Self::open_on_path_multicores(dir, 1).await
+    }
+
+    /// Reopen an existing data directory with the same Data Plane core count
+    /// that originally initialized it.
+    pub async fn open_on_path_multicores(dir: TestDataDir, cores: usize) -> (Self, TestDataDir) {
+        let spawned = process::spawn(dir.path(), AuthMode::Trust, TuningOverrides::none(), cores);
         let placeholder = tempfile::tempdir().expect("placeholder tempdir");
         let server = Self::connect_and_build(spawned, placeholder, AuthMode::Trust).await;
         (server, dir)

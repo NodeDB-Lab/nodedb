@@ -16,20 +16,23 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::permission::PermissionStore;
 use crate::control::security::role::RoleStore;
 use crate::control::server::dispatch_utils::dispatch_to_data_plane_with_txn;
-use crate::control::server::response_shape::kv::apply_kv_wrap;
+use crate::control::server::response_shape::kv::{
+    apply_kv_wrap_for_state, kv_schema_for_collection,
+};
 use crate::control::server::response_shape::types::{PlanKind, describe_plan};
 use crate::control::server::shared::authorization::authorize_task_set;
 use crate::control::server::shared::plan_util::extract_collection;
 use crate::control::state::SharedState;
 use crate::types::TraceId;
 use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan};
-use nodedb_physical::physical_task::PhysicalTask;
+use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
+use super::kv_read::{SourceRows, source_rows};
+use super::kv_scan::{KvScanTail, read_kv_scans_as_envelopes, unwrap_envelopes_with_shape};
 use super::merge::{
-    filter_kv_tombstoned_rows, merge_msgpack_arrays, unwrap_single_row, wrap_single_map_as_array,
+    filter_source_rows, merge_msgpack_arrays, unwrap_single_row, wrap_single_map_as_array,
 };
 use super::shadow::{drop_shadowed_rows, plain_row_scan, row_keys};
-use crate::control::clone::resolver::filter_tombstoned_rows;
 
 /// Inputs for [`dispatch_augmented`] — one struct because the augmented
 /// read needs everything the authorizer and the dispatcher each need, which
@@ -73,6 +76,12 @@ pub(super) async fn dispatch_augmented(
             .map_err(crate::Error::from)?;
 
     let trace_id = TraceId::ZERO;
+    let (tenant_id, database_id) = (target_task.tenant_id, target_task.database_id);
+
+    // Every side of a plain KV scan reads as envelopes, named by the real
+    // key. The scan's relational tail runs on the merged rows.
+    let (target_task, source_tasks, kv_tail) =
+        read_kv_scans_as_envelopes(target_task, source_tasks)?;
 
     let row_scan = plain_row_scan(&target_task.plan);
     let declared_primary_key = match row_scan {
@@ -127,41 +136,35 @@ pub(super) async fn dispatch_augmented(
         if point_read_surrogate(&source_task.plan).is_some_and(|s| tombstoned.contains(&s)) {
             continue;
         }
+        let rows = source_rows(&source_task.plan)?;
+        // A KV point read is named by its plan key, so a tombstoned or
+        // shadowed one is skipped before it reads.
+        if let SourceRows::KvPoint(key) = rows {
+            let key = String::from_utf8_lossy(key);
+            if kv_tombstoned.contains(key.as_ref()) || shadowed.contains(key.as_ref()) {
+                continue;
+            }
+        }
         let source_resp = dispatch_one(state, source_task.clone(), trace_id).await?;
         reject_data_plane_error(&source_resp)?;
 
         // KvOp::Get: inject the primary key field for projection/column checks.
-        let normalized_payload = apply_kv_wrap(&source_task.plan, source_resp.payload.as_ref())?;
+        let normalized_payload = apply_kv_wrap_for_state(
+            state,
+            source_task.tenant_id,
+            &source_task.plan,
+            source_resp.payload.as_ref(),
+        )?;
         // KvOp::Get responses arrive as a single map; normalize to a
         // 1-element array so tombstone filters and merge work uniformly.
         let normalized_payload = wrap_single_map_as_array(normalized_payload);
-
-        // Post-normalization the input is always a valid array, so `None`
-        // signals upstream corruption — log and pass through unchanged.
-        let source_payload = match filter_tombstoned_rows(&normalized_payload, &tombstoned) {
-            Some(p) => p,
-            None => {
-                tracing::warn!(
-                    payload_len = normalized_payload.len(),
-                    "clone read: filter_tombstoned_rows received non-array msgpack payload after normalization — passing through unfiltered"
-                );
-                normalized_payload
-            }
-        };
-        let source_payload = if kv_tombstoned.is_empty() {
-            source_payload
-        } else {
-            match filter_kv_tombstoned_rows(&source_payload, &kv_tombstoned) {
-                Some(p) => p,
-                None => {
-                    tracing::warn!(
-                        payload_len = source_payload.len(),
-                        "clone read: filter_kv_tombstoned_rows received non-array msgpack payload after normalization — passing through unfiltered"
-                    );
-                    source_payload
-                }
-            }
-        };
+        let source_payload = filter_source_rows(
+            rows,
+            normalized_payload,
+            &tombstoned,
+            &kv_tombstoned,
+            target_collection_key,
+        )?;
 
         let source_payload = match row_scan {
             Some(shape) => drop_shadowed_rows(
@@ -182,6 +185,16 @@ pub(super) async fn dispatch_augmented(
         };
 
         merged_payload = merge_msgpack_arrays(&merged_payload, &source_payload)?;
+    }
+
+    if let Some(tail) = kv_tail {
+        let schema = kv_schema_for_collection(state, tenant_id, &tail.collection);
+        let shape = schema
+            .as_ref()
+            .map(nodedb_query::msgpack_scan::kv_row_shape_from_schema)
+            .unwrap_or_default();
+        let rows = unwrap_envelopes_with_shape(&merged_payload, shape)?;
+        merged_payload = apply_kv_tail(state, tenant_id, database_id, tail, rows).await?;
     }
 
     // A point read merges to at most one row; the target's row (pushed
@@ -235,6 +248,32 @@ async fn dispatch_one(
     .await
 }
 
+/// Apply a plain KV scan's tail to its merged `rows`, plain row maps. An
+/// empty tail returns the rows as they are.
+async fn apply_kv_tail(
+    state: &SharedState,
+    tenant_id: nodedb_types::TenantId,
+    database_id: nodedb_types::DatabaseId,
+    tail: KvScanTail,
+    rows: Vec<u8>,
+) -> crate::Result<Vec<u8>> {
+    if tail.is_empty() {
+        return Ok(rows);
+    }
+    // The tail reads no collection, so it runs on the coordinator's vShard.
+    let task = PhysicalTask {
+        tenant_id,
+        vshard_id: nodedb_types::CollectionKey::from_bare(database_id, "").vshard(),
+        database_id,
+        plan: tail.into_plan(rows),
+        post_set_op: PostSetOp::None,
+        txn_id: None,
+    };
+    let response = dispatch_one(state, task, TraceId::ZERO).await?;
+    reject_data_plane_error(&response)?;
+    Ok(response.payload.as_ref().to_vec())
+}
+
 /// The clone collection's declared primary key column, `None` for the default
 /// `id`. Target and source share it: a clone copies the source's descriptor.
 fn collection_primary_key(
@@ -249,7 +288,8 @@ fn collection_primary_key(
         .credentials
         .catalog()
         .get_collection(task.database_id, task.tenant_id.as_u64(), key.name())?
-        .and_then(|coll| coll.declared_primary_key))
+        // A document collection declares at most one key column.
+        .and_then(|coll| coll.single_declared_key().map(str::to_string)))
 }
 
 /// The source surrogate a rewritten document point-read fetches.

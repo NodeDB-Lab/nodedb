@@ -28,21 +28,6 @@ use crate::harness::TestServer;
 
 const PASSWORD: &str = "columnar-write-rls-secret-42";
 
-/// The least privilege that can run the DML under test, so a denial is the
-/// policy's doing and not the RBAC layer's.
-const ROLE: &str = "readwrite";
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
-}
-
 /// Restrict writes on `collection` to rows the authenticated principal owns.
 async fn write_policy(server: &TestServer, policy: &str, collection: &str) {
     server
@@ -74,7 +59,7 @@ async fn seed(server: &TestServer, collection: &str, user: &str) {
             .await
             .unwrap_or_else(|e| panic!("seed {collection}/{id}: {e}"));
     }
-    create_user(server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
 }
 
 /// Run `sql` as `user`, returning the server's error message on failure.
@@ -307,7 +292,7 @@ async fn spatial_engine_user_dml_is_gated() {
         )
         .await
         .expect("seed spatial row");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "spa_rls_owner", "spa_rls").await;
 
     assert_rls_denied(

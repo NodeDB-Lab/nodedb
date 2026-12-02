@@ -35,6 +35,7 @@ fn make_kv_put_request(
     let value_bytes = zerompk::to_msgpack_vec(&nodedb_types::Value::String("hello".into()))
         .expect("encode value");
     let plan = PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
         collection: QualifiedCollection::new(nodedb_types::id::DatabaseId::DEFAULT, collection),
         key: b"test-key".to_vec(),
         value: value_bytes,
@@ -61,6 +62,7 @@ fn make_kv_put_request(
         vshard_id: None,
         read_groups: Vec::new(),
         user_roles: Vec::new(),
+        stream: None,
     }
 }
 
@@ -174,6 +176,7 @@ async fn execute_request_read_carries_watermark_lsn() {
         vshard_id: None,
         read_groups: Vec::new(),
         user_roles: Vec::new(),
+        stream: None,
     };
 
     let resp = send_execute_request(transport, node1.listen_addr, req).await;
@@ -283,6 +286,7 @@ async fn execute_request_cross_node_dispatch() {
             let value_bytes = zerompk::to_msgpack_vec(&nodedb_types::Value::String("v1".into()))
                 .expect("encode value");
             let plan = PhysicalPlan::Kv(KvOp::Put {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: QualifiedCollection::new(
                     nodedb_types::id::DatabaseId::DEFAULT,
                     "cross_node_kv",
@@ -309,6 +313,7 @@ async fn execute_request_cross_node_dispatch() {
         vshard_id: None,
         read_groups: Vec::new(),
         user_roles: Vec::new(),
+        stream: None,
     };
 
     let resp = send_execute_request(sender_transport, target_addr, req).await;

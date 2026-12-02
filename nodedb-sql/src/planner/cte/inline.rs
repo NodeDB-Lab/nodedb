@@ -202,19 +202,12 @@ pub fn inline_cte(plan: &SqlPlan, cte_name: &str, cte_plan: &SqlPlan) -> SqlPlan
             })
         }
 
-        // A LATERAL plan side recurses. A top-k inner side is a collection
-        // name, and the planner refuses a CTE there.
         SqlPlan::LateralTopK(top_k) => {
-            let mut top_k = top_k.clone();
-            top_k.outer = Box::new(inline_cte(&top_k.outer, cte_name, cte_plan));
-            SqlPlan::LateralTopK(top_k)
+            SqlPlan::LateralTopK(super::inline_lateral::top_k(top_k, cte_name, cte_plan))
         }
-        SqlPlan::LateralLoop(lateral_loop) => {
-            let mut lateral_loop = lateral_loop.clone();
-            lateral_loop.outer = Box::new(inline_cte(&lateral_loop.outer, cte_name, cte_plan));
-            lateral_loop.inner = Box::new(inline_cte(&lateral_loop.inner, cte_name, cte_plan));
-            SqlPlan::LateralLoop(lateral_loop)
-        }
+        SqlPlan::LateralLoop(lateral_loop) => SqlPlan::LateralLoop(
+            super::inline_lateral::lateral_loop(lateral_loop, cte_name, cte_plan),
+        ),
 
         // No nested plan to recurse into. Listed in full so a new plan
         // variant fails to compile here. A `Scan` of another name lands here.
@@ -926,12 +919,15 @@ mod tests {
             outer: Box::new(scan_on_cte(Vec::new(), None)),
             outer_alias: Some("knn".to_string()),
             inner_collection: "events".to_string(),
+            inner_projection: Vec::new(),
             inner_filters: Vec::new(),
             inner_order_by: Vec::new(),
             inner_limit: 1,
             correlation_keys: vec![("id".to_string(), "user_id".to_string())],
             lateral_alias: "best".to_string(),
             projection: Vec::new(),
+            join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join: false,
             temporal: crate::TemporalScope::default(),
         });
@@ -955,6 +951,8 @@ mod tests {
             lateral_alias: "recent".to_string(),
             projection: Vec::new(),
             outer_row_cap: 10,
+            join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join: false,
         });
         match inline_cte(&plan, "knn", &vector_search_body()) {

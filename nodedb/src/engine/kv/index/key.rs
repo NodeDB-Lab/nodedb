@@ -8,18 +8,22 @@
 //!
 //! - number, or a string that reads as one: the number's bucket `f64`;
 //! - datetime, or a string that reads as an instant: its epoch microseconds;
+//! - a string that reads as a UUID: its canonical text;
 //! - any other string: its text;
 //! - bool: its value;
 //! - bytes: the bytes;
+//! - duration: its microseconds;
+//! - array: the key of each element, in order;
 //! - ND cell: one shared key.
 //!
 //! One key can hold values that are not equal, such as the strings `'1'`
 //! and `'1.0'`, so a probe's candidates are confirmed by the full predicate.
-//! NULL, and a value that equals nothing (array, object), get keys
-//! no probe asks for: a composite index still files the row under them.
+//! NULL, and a value that equals nothing (an object, or an array holding
+//! NULL or an object), get keys no probe asks for: a composite index still
+//! files the row under them.
 //!
-//! Every key starts with a type tag. Within the number and instant tags,
-//! byte order is value order.
+//! Every key starts with a type tag. Within the number, instant and duration
+//! tags, byte order is value order.
 
 use nodedb_types::Value;
 use nodedb_types::value::coerce::EqCoercedBucket;
@@ -34,6 +38,8 @@ const TAG_TEXT: u8 = 0x05;
 const TAG_CELL: u8 = 0x06;
 const TAG_UNCOMPARABLE: u8 = 0x07;
 const TAG_BYTES: u8 = 0x08;
+const TAG_DURATION: u8 = 0x09;
+const TAG_ARRAY: u8 = 0x0a;
 
 /// The key of a NULL or absent field.
 pub const NULL_KEY: &[u8] = &[TAG_NULL];
@@ -55,6 +61,16 @@ pub fn kv_probe_key(literal: &Value) -> Option<Vec<u8>> {
         .map(|bucket| bucket_key(&bucket))
 }
 
+/// `tag` then `value` as big-endian bytes with the sign bit flipped, so
+/// byte order is value order.
+fn signed_key(tag: u8, value: i64) -> Vec<u8> {
+    let ordered = (value as u64) ^ (1u64 << 63);
+    let mut key = Vec::with_capacity(9);
+    key.push(tag);
+    key.extend_from_slice(&ordered.to_be_bytes());
+    key
+}
+
 fn bucket_key(bucket: &EqCoercedBucket) -> Vec<u8> {
     match bucket {
         EqCoercedBucket::Bool(b) => vec![TAG_BOOL, u8::from(*b)],
@@ -64,15 +80,7 @@ fn bucket_key(bucket: &EqCoercedBucket) -> Vec<u8> {
             key.extend_from_slice(&number::encode_f64(f64::from_bits(*bits)));
             key
         }
-        EqCoercedBucket::Instant(micros) => {
-            // Flipping the sign bit orders the two's-complement value as
-            // unsigned bytes.
-            let ordered = (*micros as u64) ^ (1u64 << 63);
-            let mut key = Vec::with_capacity(9);
-            key.push(TAG_INSTANT);
-            key.extend_from_slice(&ordered.to_be_bytes());
-            key
-        }
+        EqCoercedBucket::Instant(micros) => signed_key(TAG_INSTANT, *micros),
         EqCoercedBucket::Text(text) => {
             let mut key = Vec::with_capacity(1 + text.len());
             key.push(TAG_TEXT);
@@ -80,6 +88,18 @@ fn bucket_key(bucket: &EqCoercedBucket) -> Vec<u8> {
             key
         }
         EqCoercedBucket::Cell => vec![TAG_CELL],
+        EqCoercedBucket::Duration(micros) => signed_key(TAG_DURATION, *micros),
+        // Each element key carries a length prefix, so two arrays share a
+        // key only when their element keys match one for one.
+        EqCoercedBucket::Array(items) => {
+            let mut key = vec![TAG_ARRAY];
+            for item in items {
+                let item_key = bucket_key(item);
+                key.extend_from_slice(&(item_key.len() as u32).to_be_bytes());
+                key.extend_from_slice(&item_key);
+            }
+            key
+        }
         EqCoercedBucket::Bytes(bytes) => {
             let mut key = Vec::with_capacity(1 + bytes.len());
             key.push(TAG_BYTES);

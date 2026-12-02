@@ -58,6 +58,7 @@ use super::returning_route::routes_for_returning;
 use super::route::calvin_route_keeps;
 use super::storage_quota::check_storage_quota;
 use super::tickets::AdmissionTicket;
+use super::wal_gate::check_wal_writable;
 
 /// The host side of [`DataProposeGate`]. Weak: `SharedState` outlives the
 /// Raft loop that holds the gate only while the node runs.
@@ -98,6 +99,7 @@ impl DataProposeGate for LeaderWriteGate {
             .map_err(gate_error)?;
         check_mirror_proposal(&state, &entry, || entry_writes_database(&entry))
             .map_err(gate_error)?;
+        check_wal_writable(&state).map_err(gate_error)?;
         admit_redo_stream(&state, &entry, deadline).map_err(gate_error)?;
         check_storage_quota(
             &state,

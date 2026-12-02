@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use pgwire::api::results::{Response, Tag};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::{PgWireError, PgWireResult};
 
 use crate::control::mirror::source::sync::{await_mirror_sync, sync_database_of};
 use crate::control::planner::calvin::{DispatchClass, classify_dispatch};
@@ -21,7 +21,6 @@ use crate::control::server::shared::statement_exec::{SeveralWrites, several_writ
 use crate::control::server::shared::write_admission::{all_writes_bufferable, plan_is_write};
 use crate::types::TenantId;
 
-use super::super::super::types::error_to_sqlstate;
 use super::super::core::NodeDbPgHandler;
 use super::dispatch_loop::DispatchTaskContext;
 use super::result_shaping::ResultShaping;
@@ -188,6 +187,7 @@ impl NodeDbPgHandler {
                 Some(described) => crate::control::server::response_shape::schema::OutputSchema {
                     columns: keyed_by_position(&described.columns, &output_schema),
                     is_star: described.is_star,
+                    star: described.star.clone(),
                     cp_computed: output_schema.cp_computed,
                     declared_key: output_schema.declared_key,
                 },
@@ -200,13 +200,13 @@ impl NodeDbPgHandler {
             crate::control::fail_gate::before_route(self.state.node_id).await;
 
             // A statement outside a transaction block whose writes fire a
-            // BEFORE, INSTEAD OF or SYNC AFTER body, a MERGE into an
-            // edge-bearing collection, an INSERT ... SELECT, UPDATE ... FROM
-            // or MERGE into the source of a cross-shard materialized sum, or
-            // one of those three whose RETURNING list can fail, runs in an
-            // implicit transaction, ahead of every autocommit route: its
-            // writes stage on their vShards' leaders and commit together at
-            // its end. A list's fallibility reads the announced columns.
+            // BEFORE, INSTEAD OF or SYNC AFTER body, an INSERT ... SELECT, a
+            // MERGE into an edge-bearing collection, an UPDATE ... FROM or
+            // MERGE into the source of a cross-shard materialized sum, or one
+            // of those whose RETURNING list can fail, runs in an implicit
+            // transaction, ahead of every autocommit route: its writes stage on
+            // their vShards' leaders and commit together at its end. A list's
+            // fallibility reads the announced columns.
             let tx_state = self.sessions.transaction_state(session_id);
             // An autocommit statement of several writes commits them as one,
             // ahead of the gateway gate: a forward applies its tasks one by
@@ -331,14 +331,7 @@ impl NodeDbPgHandler {
             let sum_read_vshards =
                 match crate::control::planner::calvin::read_vshards_of(&sum_target_reads) {
                     Ok(vshards) => vshards,
-                    Err(error) => {
-                        let (severity, code, message) = error_to_sqlstate(&error);
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            severity.to_owned(),
-                            code.to_owned(),
-                            message,
-                        ))));
-                    }
+                    Err(error) => return Err(sql_error(&error)),
                 };
             match classify_dispatch(&tasks, &sum_read_vshards) {
                 DispatchClass::SingleShard { .. } => {
@@ -375,13 +368,7 @@ impl NodeDbPgHandler {
                     // through Calvin. Anything else is refused, never applied.
                     if tx_state == TransactionState::InBlock {
                         if !all_writes_bufferable(&tasks) {
-                            let (severity, code, message) =
-                                error_to_sqlstate(&crate::Error::CrossShardInExplicitTransaction);
-                            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                                severity.to_owned(),
-                                code.to_owned(),
-                                message,
-                            ))));
+                            return Err(sql_error(&crate::Error::CrossShardInExplicitTransaction));
                         }
                         // Bufferable: fall through to the staging gate below.
                     } else {
@@ -441,14 +428,9 @@ impl NodeDbPgHandler {
     }
 }
 
-/// The client-facing form of an engine error.
+/// The client-facing form of an engine error, DETAIL line included.
 fn sql_error(error: &crate::Error) -> PgWireError {
-    let (severity, code, message) = error_to_sqlstate(error);
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        severity.to_owned(),
-        code.to_owned(),
-        message,
-    )))
+    crate::control::server::pgwire::types::error_to_pg(error)
 }
 
 /// The Describe-phase `described` columns, each reading the lookup key of

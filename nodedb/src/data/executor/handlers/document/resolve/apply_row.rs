@@ -30,6 +30,8 @@ pub(super) struct ApplyResolvedPut<'a> {
     pub precondition: Option<&'a [u8]>,
     pub resolved_sum_targets: &'a [ResolvedSumTarget],
     pub rls_write_check: &'a RlsWriteCheck,
+    /// The valid interval the resolve decided for the stored version.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeBounds,
 }
 
 pub(super) struct ApplyResolvedDelete<'a> {
@@ -90,6 +92,10 @@ impl CoreLoop {
                     } else {
                         GuardScope::InjectOnly
                     },
+                    // Every replica stores the interval the resolve decided.
+                    valid_time: nodedb_physical::physical_plan::ValidTimeChange::replace_with(
+                        put.valid_time,
+                    ),
                 },
             )?;
             rls_write_gate::admit_installed_row(

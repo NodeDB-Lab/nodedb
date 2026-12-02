@@ -68,6 +68,7 @@ fn configure_and_seed(core: &mut CoreLoop) {
         (DatabaseId::DEFAULT, TenantId::new(1), TARGET.into()),
         target,
     );
+    core.maintain_registered_paths_for_test();
     core.sparse
         .put(
             0,
@@ -99,6 +100,7 @@ fn configure_and_seed(core: &mut CoreLoop) {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: targets(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
             id,
         );
@@ -172,6 +174,7 @@ fn update(join: bool, replace_embedding: bool) -> DocumentOp {
             resolved_sum_targets: targets(),
             declared_primary_key: None,
             system_time: SystemTimeScope::Current,
+            valid_time: Default::default(),
         }
     }
 }

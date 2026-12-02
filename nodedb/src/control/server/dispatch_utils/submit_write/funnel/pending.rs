@@ -94,6 +94,7 @@ fn timeseries_retry(params: &SubmitWrite) -> Option<SubmitWrite> {
         commit_hlc,
         change_position: None,
         system_ordinal: None,
+        config_pins: None,
     } = &params.durability
     else {
         return None;
@@ -113,6 +114,7 @@ fn timeseries_retry(params: &SubmitWrite) -> Option<SubmitWrite> {
         tenant_id: params.tenant_id,
         database_id: params.database_id,
         vshard_id: params.vshard_id,
+        stream: params.stream,
         plan: params.plan.clone(),
         trace_id: params.trace_id,
         event_source: params.event_source,
@@ -125,6 +127,7 @@ fn timeseries_retry(params: &SubmitWrite) -> Option<SubmitWrite> {
             commit_hlc: *commit_hlc,
             change_position: None,
             system_ordinal: None,
+            config_pins: None,
         },
         ordering: WriteOrdering::Gate,
         change_feed,

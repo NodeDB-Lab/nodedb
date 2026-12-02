@@ -97,6 +97,7 @@ pub async fn alter_tenant(
     match field.as_str() {
         "max_memory_bytes" => record.max_memory_bytes = value,
         "max_storage_bytes" => record.max_storage_bytes = value,
+        "max_spill_bytes" => record.max_spill_bytes = value,
         "max_concurrent_requests" => record.max_concurrent_requests = value as u32,
         "max_qps" => record.max_qps = value as u32,
         "max_vector_dim" => record.max_vector_dim = value as u32,
@@ -108,7 +109,7 @@ pub async fn alter_tenant(
             return Err(ddl_err(
                 "42601",
                 format!(
-                    "unknown quota field: {other}. Valid: max_memory_bytes, max_storage_bytes, max_concurrent_requests, max_qps, max_vector_dim, max_graph_depth, deactivated_collection_retention_days"
+                    "unknown quota field: {other}. Valid: max_memory_bytes, max_storage_bytes, max_spill_bytes, max_concurrent_requests, max_qps, max_vector_dim, max_graph_depth, deactivated_collection_retention_days"
                 ),
             ));
         }

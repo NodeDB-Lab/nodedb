@@ -10,6 +10,7 @@ use sqlparser::ast::{self, GroupByExpr};
 
 use crate::error::Result;
 use crate::parser::normalize::normalize_ident;
+use crate::planner::group_key_bind::GroupKeyColumns;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;
@@ -51,7 +52,13 @@ pub fn convert_group_by_with_projection(
     );
     let key_scope = ColumnScope::Relations(&key_scope);
     match group_by {
-        GroupByExpr::All(_) => Ok(Vec::new()),
+        // The SELECT planner rewrites `GROUP BY ALL` to the keys it names
+        // before any clause plans. An unexpanded one names no key list.
+        GroupByExpr::All(_) => Err(crate::error::SqlError::Unsupported {
+            detail: "GROUP BY ALL reached key conversion without its SELECT-list keys; \
+                     list the grouping expressions"
+                .into(),
+        }),
         GroupByExpr::Expressions(exprs, _) => exprs
             .iter()
             .map(|e| {
@@ -80,7 +87,8 @@ fn is_self_alias(projection: &[ast::SelectItem], alias: &str) -> bool {
 }
 
 /// Refuse `GROUP BY n` when the SELECT list has no `n`-th expression, as
-/// PostgreSQL does. An integer key is never a constant group.
+/// PostgreSQL does, with SQLSTATE `42P10`. An integer key is never a
+/// constant group.
 ///
 /// A projection-less call (`convert_group_by`) has no SELECT list to check
 /// against and leaves the key as written.
@@ -100,8 +108,9 @@ fn reject_ordinal_out_of_range(expr: &ast::Expr, projection: &[ast::SelectItem])
     if in_range {
         return Ok(());
     }
-    Err(crate::error::SqlError::Unsupported {
+    Err(crate::error::SqlError::InvalidColumnReference {
         detail: format!("GROUP BY position {n} is not in select list"),
+        secondary: None,
     })
 }
 
@@ -163,36 +172,25 @@ pub fn group_by_output_aliases(
     group_by: &[SqlExpr],
     scope: &TableScope,
 ) -> Vec<Option<String>> {
-    group_by
-        .iter()
-        .map(|key| match key_column_name(key) {
-            Some(name) => projection_alias_for_column(projection, name),
-            None => projection_alias_for_expr(projection, key, scope),
-        })
+    let keys = GroupKeyColumns::new(group_by, scope);
+    (0..group_by.len())
+        .map(|index| projection_alias_for_key(projection, &keys, index))
         .collect()
 }
 
-/// The explicit alias of the projection item whose expression converts to
-/// the computed GROUP BY key `key`.
-///
-/// `SqlExpr` has no `PartialEq` (it can carry a subquery plan), so the match
-/// compares the `Debug` rendering. Both sides pass through `convert_expr`, so
-/// equal expressions render identically. An item that does not convert names
-/// no key.
-fn projection_alias_for_expr(
+/// The explicit alias of the projection item whose expression equals the
+/// computed GROUP BY key at `index`.
+fn projection_alias_for_key(
     projection: &[ast::SelectItem],
-    key: &SqlExpr,
-    scope: &TableScope,
+    keys: &GroupKeyColumns<'_>,
+    index: usize,
 ) -> Option<String> {
-    let rendered_key = format!("{key:?}");
     projection.iter().find_map(|item| match item {
-        ast::SelectItem::ExprWithAlias { expr, alias } => {
-            convert_expr(expr, &ColumnScope::Relations(scope))
-                .ok()
-                .filter(|converted| format!("{converted:?}") == rendered_key)
-                .map(|_| normalize_ident(alias))
+        ast::SelectItem::ExprWithAlias { expr, alias } if keys.is_key(expr, index) => {
+            Some(normalize_ident(alias))
         }
-        ast::SelectItem::UnnamedExpr(_)
+        ast::SelectItem::ExprWithAlias { .. }
+        | ast::SelectItem::UnnamedExpr(_)
         | ast::SelectItem::ExprWithAliases { .. }
         | ast::SelectItem::QualifiedWildcard(..)
         | ast::SelectItem::Wildcard(_) => None,
@@ -205,20 +203,6 @@ pub fn key_column_name(key: &SqlExpr) -> Option<&str> {
         SqlExpr::Column { name, .. } => Some(name.as_str()),
         _ => None,
     }
-}
-
-/// The explicit alias of the projection item that references bare column
-/// `col`, if any. Only `expr AS alias` items where `expr` is that column
-/// (bare or qualified) qualify; unaliased items yield `None`.
-fn projection_alias_for_column(projection: &[ast::SelectItem], col: &str) -> Option<String> {
-    for item in projection {
-        if let ast::SelectItem::ExprWithAlias { expr, alias } = item
-            && expr_column_name(expr).is_some_and(|n| n == col)
-        {
-            return Some(normalize_ident(alias));
-        }
-    }
-    None
 }
 
 /// The bare column name referenced by an `ast::Expr`, when it is a simple or

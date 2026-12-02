@@ -136,6 +136,7 @@ mod tests {
             cross_shard_applied: None,
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         };
         let mut out = Vec::new();
         push_frame(&mut out, RedoFrameTag::Header, &header).expect("header");
@@ -203,6 +204,7 @@ mod tests {
             publish_position: None,
             entry: None,
             stamp_floor: None,
+            keys: Default::default(),
         }
     }
 

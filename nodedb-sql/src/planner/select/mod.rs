@@ -6,31 +6,41 @@
 //! search patterns (vector, text, hybrid, spatial) directly from the AST
 //! instead of reverse-engineering an optimizer's output.
 
+mod aggregate_placement;
 mod array_cell_geom;
 mod array_from;
-mod comma_lateral;
+mod constant_select;
 mod cte_catalog;
 mod derived_from;
 mod derived_output;
+mod distinct_on_scan;
 mod entry;
 mod entry_ann;
+mod grouped_distinct;
+mod grouped_scalars;
 pub mod helpers;
+mod joined_windows;
+mod lateral_from;
 mod limit;
 mod order_by;
 mod post_process;
 mod query_tail;
 mod relation_leaf;
 mod select_stmt;
+mod subquery_wrap;
 mod text_call;
 mod text_options;
 mod where_search;
+mod where_type;
 
 pub(crate) use cte_catalog::CteCatalog;
 pub(crate) use derived_output::rekey_join_output;
 pub use entry::{plan_query, plan_statement_query};
+pub(crate) use grouped_scalars::{GroupedScalars, plan_grouped_scalars};
 pub use helpers::{
     convert_projection, convert_where_to_filters, extract_float, extract_func_args,
     extract_string_literal, qualified_name,
 };
-pub(crate) use order_by::select_output_aliases;
-pub(crate) use select_stmt::has_aggregation;
+pub(crate) use order_by::{select_output_aliases, sort_by_computed_expressions};
+pub(crate) use select_stmt::{has_aggregation, with_projection};
+pub(crate) use subquery_wrap::{split_scalar_reading_filters, wrap_subquery_joins_filtered};

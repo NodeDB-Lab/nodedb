@@ -141,17 +141,26 @@ impl CoreLoop {
             let PhysicalPlan::Meta(MetaOp::RestoreRedo(batch)) = plan else {
                 continue;
             };
-            for cells in &batch.arrays {
-                match self.ensure_array_open_for_replay(&cells.array_id)? {
-                    ArrayOpen::Ready => {}
-                    ArrayOpen::NoCatalogEntry => {
-                        return Err(crate::Error::Internal {
-                            detail: format!(
-                                "restore resolve: array '{}' has no catalog entry on this node",
-                                cells.array_id.name
-                            ),
-                        });
-                    }
+            self.open_restored_batch_arrays(batch)?;
+        }
+        Ok(())
+    }
+
+    /// Open every array a single `RestoreRedo` batch restores cells of.
+    pub(super) fn open_restored_batch_arrays(
+        &mut self,
+        batch: &nodedb_physical::physical_plan::RestoredRedo,
+    ) -> crate::Result<()> {
+        for cells in &batch.arrays {
+            match self.ensure_array_open_for_replay(&cells.array_id)? {
+                ArrayOpen::Ready => {}
+                ArrayOpen::NoCatalogEntry => {
+                    return Err(crate::Error::Internal {
+                        detail: format!(
+                            "restore resolve: array '{}' has no catalog entry on this node",
+                            cells.array_id.name
+                        ),
+                    });
                 }
             }
         }

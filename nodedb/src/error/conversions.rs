@@ -162,9 +162,15 @@ impl From<crate::engine::array::engine::ArrayEngineError> for Error {
 
 impl From<crate::data::executor::handlers::spill::SpillError> for Error {
     fn from(e: crate::data::executor::handlers::spill::SpillError) -> Self {
-        Error::Storage {
-            engine: "spill".into(),
-            detail: e.to_string(),
+        use crate::data::executor::handlers::spill::SpillError;
+        match e {
+            SpillError::QuotaExceeded { .. } => Error::ExecutionLimitExceeded {
+                detail: e.to_string(),
+            },
+            other => Error::Storage {
+                engine: "spill".into(),
+                detail: other.to_string(),
+            },
         }
     }
 }
@@ -179,6 +185,16 @@ impl From<crate::data::executor::handlers::transaction::overlay::ArrayOverlayMer
             ArrayOverlayMergeError::Array(e) => Error::Internal {
                 detail: format!("array overlay merge: {e}"),
             },
+        }
+    }
+}
+
+/// A journal window that cannot leave or return to its core. The core
+/// fail-stopped at the refusal, so the task answers an internal error.
+impl From<crate::data::executor::core_loop::journal_context::JournalSuspendError> for Error {
+    fn from(e: crate::data::executor::core_loop::journal_context::JournalSuspendError) -> Self {
+        Error::Internal {
+            detail: format!("journal window: {e}"),
         }
     }
 }

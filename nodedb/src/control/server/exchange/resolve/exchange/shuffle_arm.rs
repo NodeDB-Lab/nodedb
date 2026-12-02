@@ -25,7 +25,7 @@ use crate::control::server::exchange::read_scope::ReadScope;
 /// engine scans that fold the transaction's staged writes.
 pub(super) async fn resolve_shuffle(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     child: PhysicalPlan,
     keys: Vec<(String, String)>,
@@ -61,7 +61,7 @@ pub(super) async fn resolve_shuffle(
 /// writes; the shuffle producers read committed rows only.
 pub(super) async fn resolve_shuffle_aggregate(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     child: PhysicalPlan,
     keys: Vec<String>,

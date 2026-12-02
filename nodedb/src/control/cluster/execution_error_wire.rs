@@ -67,6 +67,9 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         crate::Error::DatatypeMismatch { detail } => TypedClusterError::DataPlane {
             code: DataPlaneErrorCode::DatatypeMismatch { detail },
         },
+        crate::Error::CardinalityViolation { detail } => TypedClusterError::DataPlane {
+            code: DataPlaneErrorCode::CardinalityViolation { detail },
+        },
         crate::Error::InvalidDatetimeFormat { detail } => TypedClusterError::DataPlane {
             code: DataPlaneErrorCode::InvalidDatetimeFormat { detail },
         },
@@ -119,6 +122,7 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::BackupKeyMismatch
         | crate::Error::QuotaOvercommit { .. }
         | crate::Error::PlanError { .. }
+        | crate::Error::PolicyUnenforceable { .. }
         | crate::Error::FeatureNotSupported { .. }
         | crate::Error::UndefinedFunction { .. }
         | crate::Error::UndefinedObject { .. }
@@ -128,7 +132,12 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::TextColumn { .. }
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
+        | crate::Error::AggregateInClause { .. }
+        | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::UndefinedOperator { .. }
+        | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
+        | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero
         | crate::Error::DataException { .. }
         | crate::Error::MixedSrid { .. }
@@ -170,6 +179,7 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::Ddl(_)
         | crate::Error::DescriptorVersionAnomaly { .. }
         | crate::Error::CollectionUnstamped { .. }
+        | crate::Error::ConstraintScope { .. }
         | crate::Error::CatalogIntegrityViolation { .. }
         | crate::Error::Promql(_)
         | crate::Error::DependentObjectsExist { .. }
@@ -194,7 +204,8 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::OllpExhausted { .. }
         | crate::Error::MirrorReadOnly { .. }
         | crate::Error::MirrorSyncTimeout { .. }
-        | crate::Error::StaleReadNotLeader { .. }) => numeric_typed(other),
+        | crate::Error::StaleReadNotLeader { .. }
+        | crate::Error::WalReadOnly { .. }) => numeric_typed(other),
     }
 }
 

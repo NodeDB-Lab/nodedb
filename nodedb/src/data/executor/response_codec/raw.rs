@@ -56,10 +56,10 @@ pub(crate) fn encode_raw_document_rows(rows: &[(String, Vec<u8>)]) -> crate::Res
 ///
 /// Body bytes keep their encoding, plain or native. A payload in no row
 /// shape, or an envelope without its `id` text or `data`, is a codec error.
-pub fn scan_rows_in_context(
-    bytes: &[u8],
-    context: RowContext,
-) -> crate::Result<Vec<(String, Vec<u8>)>> {
+fn visit_rows_in_context<F>(bytes: &[u8], context: RowContext, mut f: F) -> crate::Result<()>
+where
+    F: FnMut(Option<&str>, &[u8]) -> crate::Result<()>,
+{
     use nodedb_query::msgpack_scan::{
         array_header, extract_field, map_header, read_str, skip_value,
     };
@@ -70,9 +70,9 @@ pub fn scan_rows_in_context(
             bytes.len()
         ),
     };
-    let split = |row: &[u8], offset: usize| -> crate::Result<(String, Vec<u8>)> {
+    let visit_one = |row: &[u8], offset: usize, f: &mut F| -> crate::Result<()> {
         match context {
-            RowContext::Flat => Ok((String::new(), row.to_vec())),
+            RowContext::Flat => f(None, row),
             RowContext::ScanEnvelope => {
                 let id = extract_field(row, 0, "id")
                     .and_then(|(start, _)| read_str(row, start))
@@ -82,7 +82,7 @@ pub fn scan_rows_in_context(
                 let body = row
                     .get(start..end)
                     .ok_or_else(|| shape_error(offset, "a truncated scan envelope"))?;
-                Ok((id.to_owned(), body.to_vec()))
+                f(Some(id), body)
             }
         }
     };
@@ -91,10 +91,9 @@ pub fn scan_rows_in_context(
         if skip_value(bytes, 0) != Some(bytes.len()) {
             return Err(shape_error(0, "trailing bytes after one row"));
         }
-        return Ok(vec![split(bytes, 0)?]);
+        return visit_one(bytes, 0, &mut f);
     }
 
-    let mut rows = Vec::new();
     let mut pos = 0;
     while pos < bytes.len() {
         let (count, mut at) =
@@ -104,11 +103,36 @@ pub fn scan_rows_in_context(
             let row = bytes
                 .get(at..end)
                 .ok_or_else(|| shape_error(at, "a truncated row"))?;
-            rows.push(split(row, at)?);
+            visit_one(row, at, &mut f)?;
             at = end;
         }
         pos = at;
     }
+    Ok(())
+}
+
+/// Stream flattened row bodies out of a gathered chunk payload under `context`
+/// without allocating intermediate `Vec`s.
+pub fn for_each_flat_row_in_context<F>(
+    bytes: &[u8],
+    context: RowContext,
+    mut f: F,
+) -> crate::Result<()>
+where
+    F: FnMut(&[u8]) -> crate::Result<()>,
+{
+    visit_rows_in_context(bytes, context, |_, body| f(body))
+}
+
+pub fn scan_rows_in_context(
+    bytes: &[u8],
+    context: RowContext,
+) -> crate::Result<Vec<(String, Vec<u8>)>> {
+    let mut rows = Vec::new();
+    visit_rows_in_context(bytes, context, |id, body| {
+        rows.push((id.unwrap_or("").to_owned(), body.to_vec()));
+        Ok(())
+    })?;
     Ok(rows)
 }
 

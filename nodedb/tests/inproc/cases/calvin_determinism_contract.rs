@@ -71,6 +71,7 @@ fn make_request(plan: PhysicalPlan) -> Request {
         request_id: RequestId::new(1),
         tenant_id: TenantId::new(1),
         vshard_id: VShardId::new(0),
+        stream: nodedb::bridge::envelope::RequestStream::Internal,
         database_id: nodedb::types::DatabaseId::DEFAULT,
         plan,
         deadline: Instant::now() + Duration::from_secs(5),
@@ -87,6 +88,7 @@ fn make_request(plan: PhysicalPlan) -> Request {
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: nodedb::bridge::envelope::Admission::Admitted,
     }
 }
@@ -156,6 +158,7 @@ fn document_schemaless_non_bitemporal_byte_identical() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             })
         })
         .collect();
@@ -172,6 +175,7 @@ fn kv_no_ttl_byte_identical() {
     let ops: Vec<PhysicalPlan> = (0..100)
         .map(|i| {
             PhysicalPlan::Kv(KvOp::Put {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: nodedb_types::QualifiedCollection::new(
                     nodedb_types::DatabaseId::DEFAULT,
                     "kv_coll",
@@ -288,6 +292,7 @@ fn crdt_apply_byte_identical() {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: None,
+                valid_time: Default::default(),
             })
         })
         .collect();
@@ -332,6 +337,7 @@ fn document_bitemporal_byte_identical() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             })
         })
         .collect();
@@ -357,6 +363,7 @@ fn kv_with_ttl_byte_identical() {
     let ops: Vec<PhysicalPlan> = (0..100)
         .map(|i| {
             PhysicalPlan::Kv(KvOp::Put {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: nodedb_types::QualifiedCollection::new(
                     nodedb_types::DatabaseId::DEFAULT,
                     "kv_coll",

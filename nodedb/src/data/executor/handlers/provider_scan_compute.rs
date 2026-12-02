@@ -67,22 +67,31 @@ pub(in crate::data::executor) fn apply_windows_and_computed(
             .map_err(crate::Error::from)?;
     }
 
-    for (_, row) in &mut value_rows {
-        if computed_cols.is_empty() {
-            continue;
-        }
-        // Every computed column evaluates against the row as it stood before
-        // this loop, matching `apply_projection_msgpack`'s semantics: later computed
-        // columns never observe earlier ones' results.
-        let before = row.clone();
-        for cc in &computed_cols {
-            let already_present = matches!(row.get(&cc.alias), Some(v) if !v.is_null());
-            if already_present {
-                continue;
+    if !computed_cols.is_empty() {
+        let mut updates: Vec<(usize, nodedb_types::Value)> =
+            Vec::with_capacity(computed_cols.len());
+        for (_, row) in &mut value_rows {
+            // Every computed column evaluates against the row as it stood before
+            // this loop, matching `apply_projection_msgpack`'s semantics: later computed
+            // columns never observe earlier ones' results.
+            updates.clear();
+            for (idx, cc) in computed_cols.iter().enumerate() {
+                // A value under an internal computed key is that entry's value,
+                // computed below this scan. Any other name can be a stored
+                // column, which the entry's own value replaces.
+                let computed_below = cc.writes_internal_key()
+                    && matches!(row.get(&cc.alias), Some(v) if !v.is_null());
+                if computed_below {
+                    continue;
+                }
+                updates.push((idx, cc.expr.eval(row, crs)?));
             }
-            let v = cc.expr.eval(&before, crs)?;
             if let nodedb_types::Value::Object(obj) = row {
-                obj.insert(cc.alias.clone(), v);
+                for (idx, v) in updates.drain(..) {
+                    if let Some(cc) = computed_cols.get(idx) {
+                        obj.insert(cc.alias.clone(), v);
+                    }
+                }
             }
         }
     }
@@ -144,5 +153,49 @@ mod tests {
             assert_eq!(row.get(name), Some(value));
         }
         assert_eq!(row.get("copy"), Some(&decimal));
+    }
+
+    /// The value of `alias` after `expr` evaluates over `doc`.
+    fn computed(doc: Value, alias: &str, expr: nodedb_query::SqlExpr) -> Option<Value> {
+        let body = zerompk::to_msgpack_vec(&doc).expect("body");
+        let computed = zerompk::to_msgpack_vec(&vec![ComputedColumn {
+            alias: alias.into(),
+            expr,
+        }])
+        .expect("computed columns");
+        let rows = apply_windows_and_computed(
+            vec![body],
+            &[],
+            &computed,
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("computed rows");
+        let row = crate::data::executor::doc_format::decode_document_value(&rows[0]).expect("row");
+        row.get(alias).cloned()
+    }
+
+    /// An alias that names a stored column takes the entry's value. A value
+    /// under an internal key is the entry's own, computed below.
+    #[test]
+    fn only_an_internal_key_keeps_its_value() {
+        let doc = |key: &str| {
+            Value::Object(
+                [
+                    (key.to_string(), Value::String("stored".into())),
+                    ("qty".to_string(), Value::Integer(2)),
+                ]
+                .into_iter()
+                .collect(),
+            )
+        };
+        let qty = nodedb_query::SqlExpr::Column("qty".into());
+        assert_eq!(
+            computed(doc("k"), "k", qty.clone()),
+            Some(Value::Integer(2))
+        );
+        assert_eq!(
+            computed(doc("\u{0}0:k"), "\u{0}0:k", qty),
+            Some(Value::String("stored".into()))
+        );
     }
 }

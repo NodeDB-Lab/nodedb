@@ -163,7 +163,7 @@ impl<'a> PermCtx<'a> {
         if collection.as_str().is_empty() || self.tree_def(collection)?.is_none() {
             return Ok(());
         }
-        Err(crate::Error::PlanError {
+        Err(crate::Error::PolicyUnenforceable {
             detail: format!(
                 "permission tree on '{collection}' is not supported with this operation: {why}"
             ),
@@ -183,7 +183,7 @@ impl<'a> PermCtx<'a> {
         if !self.cache.has_tree_defs_for_tenant(self.tenant_id) {
             return Ok(());
         }
-        Err(crate::Error::PlanError {
+        Err(crate::Error::PolicyUnenforceable {
             detail: format!(
                 "a permission tree applies to this tenant and the plan names no collection, so \
                  this operation is not supported: {why}"

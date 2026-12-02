@@ -61,7 +61,7 @@ pub use data_propose::{
 };
 pub use execute::{
     DescriptorVersionEntry, ExecuteRequest, ExecuteResponse, ExecuteStreamChunk, ExecuteStreamEnd,
-    PLAN_DECODE_FAILED, TypedClusterError,
+    ForwardedStream, PLAN_DECODE_FAILED, TypedClusterError,
 };
 pub use frame_refusal::FrameRefusal;
 pub use header::{HEADER_SIZE, MAX_RPC_PAYLOAD_SIZE};
@@ -85,5 +85,8 @@ pub use shuffle::{
     ShuffleConsumeRequest, ShuffleConsumeResponse, ShuffleProduceRequest, ShuffleProduceResponse,
     ShufflePushChunk, ShufflePushEnd, ShufflePushRequest, SortKey,
 };
-pub use surrogate::{AssignSurrogateRequest, AssignSurrogateResponse};
+pub use surrogate::{
+    ASSIGN_SURROGATE_KEY_BUDGET, ASSIGN_SURROGATE_KEY_OVERHEAD, AssignSurrogateRequest,
+    AssignSurrogateResponse,
+};
 pub use vshard::VShardRefusal;

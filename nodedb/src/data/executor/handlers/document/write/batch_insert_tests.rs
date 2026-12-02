@@ -45,6 +45,7 @@ fn batch_task(documents: &[(String, Vec<u8>)], surrogates: &[Surrogate]) -> Exec
         tenant_id: TenantId::new(TID),
         database_id: DatabaseId::DEFAULT,
         vshard_id: VShardId::new(0),
+        stream: crate::bridge::envelope::RequestStream::Internal,
         plan: PhysicalPlan::Document(DocumentOp::BatchInsert {
             collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, COLL),
             documents: documents.to_vec(),
@@ -55,6 +56,7 @@ fn batch_task(documents: &[(String, Vec<u8>)], surrogates: &[Surrogate]) -> Exec
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_times: vec![Default::default(); documents.len()],
         }),
         deadline: Instant::now() + Duration::from_secs(5),
         priority: Priority::Normal,
@@ -70,6 +72,7 @@ fn batch_task(documents: &[(String, Vec<u8>)], surrogates: &[Surrogate]) -> Exec
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: crate::bridge::envelope::Admission::Admitted,
     })
 }
@@ -117,6 +120,7 @@ fn a_healthy_batch_commits_every_row_and_indexes_it() {
             rls_filters: &[],
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
+            valid_times: &vec![Default::default(); documents.len()],
         },
     );
 
@@ -163,6 +167,7 @@ fn insert_page(
             rls_filters: &[],
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
+            valid_times: &vec![Default::default(); documents.len()],
         },
     )
 }
@@ -284,6 +289,7 @@ fn a_row_that_cannot_be_indexed_fails_the_whole_batch() {
             rls_filters: &[],
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
+            valid_times: &vec![Default::default(); documents.len()],
         },
     );
 
@@ -344,6 +350,7 @@ fn a_refused_last_row_leaves_no_spatial_or_vector_trace() {
             rls_filters: &[],
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
+            valid_times: &vec![Default::default(); documents.len()],
         },
     );
 
@@ -397,6 +404,7 @@ fn a_batch_without_a_surrogate_per_row_is_refused_and_writes_nothing() {
             rls_filters: &[],
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
+            valid_times: &vec![Default::default(); documents.len()],
         },
     );
 
@@ -527,6 +535,7 @@ fn insert_select_page_credits_its_targets() {
             rls_filters: &[],
             resolved_sum_targets: &resolved,
             deferred_sum_targets: &[],
+            valid_times: &vec![Default::default(); documents.len()],
         },
     );
 
@@ -618,6 +627,7 @@ fn strict_batch_sums_installed_defaults_generated_and_coerced_amounts() {
             rls_filters: &[],
             resolved_sum_targets: &resolved,
             deferred_sum_targets: &[],
+            valid_times: &vec![Default::default(); documents.len()],
         },
     );
     assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
@@ -669,6 +679,7 @@ fn strict_unique_core(dir: &std::path::Path, default: bool) -> CoreLoop {
         (DatabaseId::DEFAULT, TenantId::new(TID), COLL.to_owned()),
         config,
     )]);
+    core.maintain_registered_paths_for_test();
     core
 }
 
@@ -692,6 +703,8 @@ fn strict_unique_page(
                 returning: None,
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_times: vec![None; documents.len()],
+                on_conflict_valid_time: Default::default(),
             },
         )
     } else {
@@ -773,6 +786,7 @@ fn target_unique_claims_use_the_complete_source_statement() {
         });
         core.doc_configs
             .insert(sum_config_key(SUM_TARGET), target.clone());
+        core.maintain_registered_paths_for_test();
         {
             let mut engine = DocumentEngine::new(&core.sparse, 0, TID);
             engine.register_collection(target);
@@ -809,6 +823,7 @@ fn target_unique_claims_use_the_complete_source_statement() {
                 rls_filters: &[],
                 resolved_sum_targets: &resolved,
                 deferred_sum_targets: &[],
+                valid_times: &vec![Default::default(); documents.len()],
             },
         );
         assert_eq!(
@@ -868,6 +883,8 @@ fn batch_upsert_policy_reads_the_materialized_stored_row() {
                 returning: None,
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
+                valid_times: vec![None; documents.len()],
+                on_conflict_valid_time: Default::default(),
             },
         );
         assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
@@ -909,6 +926,7 @@ fn policy_insert_page(
             rls_write_check: policy,
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
+            valid_times: &vec![Default::default(); documents.len()],
         },
     )
 }

@@ -11,7 +11,7 @@ use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::metering::{PlanMeteringInfo, meter_dispatch};
 use crate::control::server::shared::session::StatementDeadline;
-use crate::control::server::shared::write_admission::check_mirror_writable;
+use crate::control::server::shared::write_admission::{check_mirror_writable, check_wal_writable};
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -167,6 +167,9 @@ pub(crate) async fn apply_delta_and_finalize(
             compensation_hint_for_dispatch_error(&e),
         );
     }
+    if let Err(e) = check_wal_writable(shared) {
+        return DeltaDispatchOutcome::refused(frame_for_dispatch(delta_msg, &ack_frame, Err(e)));
+    }
 
     let audit = ArcAuditEmitter(std::sync::Arc::clone(&shared.audit));
     // RLS write policies are stored keyed by `db_qualified(database_id,
@@ -194,7 +197,7 @@ pub(crate) async fn apply_delta_and_finalize(
         )
         .with_type_guards_from(shared, database_id);
 
-    let (constraint_version_required, signing_required) = match shared
+    let (constraint_version_required, signing_required, bitemporal) = match shared
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id.as_u64(), &delta_msg.collection)
@@ -232,6 +235,7 @@ pub(crate) async fn apply_delta_and_finalize(
         Ok(Some(collection)) => (
             collection.constraint_version,
             collection.crdt_signing_required,
+            collection.bitemporal,
         ),
         Ok(None) => {
             return terminal_reject(
@@ -273,6 +277,14 @@ pub(crate) async fn apply_delta_and_finalize(
             CompensationHint::PermissionDenied,
         );
     }
+
+    // The signature covers the envelope interval, so the interval is judged
+    // only once the signature holds. It stamps every row version the delta
+    // writes and rides the replicated op, so replicas and replay agree.
+    let valid_time = match super::valid_time::admit_valid_time(delta_msg, bitemporal) {
+        Ok(valid_time) => valid_time,
+        Err(refused) => return refused,
+    };
 
     // Quota enforcement — reject before dispatch.
     if let Err(e) = shared.check_tenant_quota(tenant_id) {
@@ -381,6 +393,8 @@ pub(crate) async fn apply_delta_and_finalize(
         auth_seq_no: delta_msg.seq,
         delta_signature: delta_msg.delta_signature,
         signing_required,
+        valid_time,
+        interval_only: delta_msg.interval_only,
     });
 
     // Extracted before `plan` is moved into `authorize_sync_task` below, and
@@ -544,7 +558,10 @@ mod tests {
             peer_id: 1,
             mutation_id: 42,
             checksum: 0,
-            device_valid_time_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 1,
             epoch: 1,
             seq: 1,
@@ -651,5 +668,32 @@ mod tests {
         let reason = reject_reason(&outcome);
         assert!(reason.contains("read-only mirror"), "{reason}");
         assert!(reason.contains("mirror_db"), "{reason}");
+    }
+
+    /// A read-only WAL answers with a retryable `Gap` ack rather than a
+    /// terminal `DeltaReject`, so sync clients retain their sequence.
+    #[tokio::test]
+    async fn a_delta_on_a_read_only_wal_returns_a_retryable_gap_ack() {
+        let (state, _dir) = state_with_risk(RiskConfig::default());
+        grant_write(&state);
+        state.wal.trip_read_only_for_testing("device full");
+        let identity = pusher();
+
+        let outcome = apply_delta_and_finalize(&state, &delta(), ack(), session(&identity)).await;
+
+        let frame = outcome
+            .frame
+            .as_ref()
+            .expect("read-only WAL answers with a DeltaAck frame");
+        assert_eq!(frame.msg_type, SyncMessageType::DeltaAck);
+        let decoded = frame
+            .decode_body::<nodedb_types::sync::wire::DeltaAckMsg>()
+            .expect("decode DeltaAckMsg");
+        assert_eq!(
+            decoded.status,
+            nodedb_types::sync::wire::AckStatus::Gap {
+                expected: delta().seq
+            }
+        );
     }
 }

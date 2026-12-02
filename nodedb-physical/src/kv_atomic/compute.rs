@@ -98,11 +98,14 @@ fn column_i64(value: &Value) -> Option<i64> {
     }
 }
 
-/// The f64 an `INCR_FLOAT` reads from a typed column.
+/// The f64 an `INCR_FLOAT` reads from a typed column. A decimal column reads
+/// as its nearest `f64`, and the declared rule fits the sum back to its
+/// scale.
 fn column_f64(value: &Value) -> Option<f64> {
     match value {
         Value::Float(f) => Some(*f),
         Value::Integer(i) => Some(*i as f64),
+        Value::Decimal(d) => rust_decimal::prelude::ToPrimitive::to_f64(d),
         _ => None,
     }
 }
@@ -497,6 +500,14 @@ mod tests {
         let (new_f64, bytes) = incr_float(Some(&current), "1", &RAW).expect("incr_float");
         assert_eq!(new_f64, 2.5);
         assert_eq!(columns(&bytes).get("score"), Some(&Value::Float(2.5)));
+    }
+
+    #[test]
+    fn incr_float_reads_a_decimal_column() {
+        let current = row(&[("price", Value::Decimal("1.50".parse().expect("decimal")))]);
+        let (new_f64, bytes) = incr_float(Some(&current), "0.25", &RAW).expect("incr_float");
+        assert_eq!(new_f64, 1.75);
+        assert_eq!(columns(&bytes).get("price"), Some(&Value::Float(1.75)));
     }
 
     #[test]

@@ -50,26 +50,38 @@ impl CoreLoop {
             let PhysicalPlan::Meta(MetaOp::RestoreRedo(batch)) = plan else {
                 continue;
             };
-            let scope = self.restore_scope(database_id, tid, batch)?;
-            let applied = scope.applied;
-            let (rows, changes) = self.restored_row_ops(scope, batch)?;
-            for row in rows {
-                OpSink::push(sink, row);
-            }
-            for change in changes {
-                ChangeSink::push(sink, change);
-            }
-            let ops: &mut dyn OpSink = &mut *sink;
-            for edge in &batch.edges {
-                ops.push(restored_edge(edge, scope.edge_apply())?);
-            }
-            self.reassert_restored_edges(scope, &batch.edges, ops)?;
-            for node in &batch.node_labels {
-                restored_labels(node, applied, ops)?;
-            }
-            for cells in &batch.arrays {
-                ops.push(self.resolve_restored_array(scope, cells)?);
-            }
+            self.serialize_restored_batch(database_id, tid, batch, sink)?;
+        }
+        Ok(())
+    }
+
+    /// Push the rows, edge versions, and node labels of one `RestoreRedo` batch.
+    pub(super) fn serialize_restored_batch(
+        &self,
+        database_id: DatabaseId,
+        tid: u64,
+        batch: &RestoredRedo,
+        sink: &mut RedoSink,
+    ) -> crate::Result<()> {
+        let scope = self.restore_scope(database_id, tid, batch)?;
+        let applied = scope.applied;
+        let (rows, changes) = self.restored_row_ops(scope, batch)?;
+        for row in rows {
+            OpSink::push(sink, row);
+        }
+        for change in changes {
+            ChangeSink::push(sink, change);
+        }
+        let ops: &mut dyn OpSink = &mut *sink;
+        for edge in &batch.edges {
+            ops.push(restored_edge(edge, scope.edge_apply())?);
+        }
+        self.reassert_restored_edges(scope, &batch.edges, ops)?;
+        for node in &batch.node_labels {
+            restored_labels(node, applied, ops)?;
+        }
+        for cells in &batch.arrays {
+            ops.push(self.resolve_restored_array(scope, cells)?);
         }
         Ok(())
     }

@@ -284,6 +284,7 @@ fn announced_schema(
     Ok(OutputSchema {
         columns,
         is_star: false,
+        star: Default::default(),
         cp_computed: Vec::new(),
         declared_key: None,
     })

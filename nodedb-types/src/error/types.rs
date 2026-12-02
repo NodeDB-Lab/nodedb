@@ -112,7 +112,12 @@ impl NodeDbError {
                 | ErrorDetails::InvalidDatetimeFormat { .. }
                 | ErrorDetails::DatetimeFieldOverflow { .. }
                 | ErrorDetails::DatatypeMismatch { .. }
+                | ErrorDetails::CardinalityViolation { .. }
                 | ErrorDetails::ActiveSqlTransaction { .. }
+                | ErrorDetails::InFailedSqlTransaction
+                | ErrorDetails::NoActiveSqlTransaction
+                | ErrorDetails::InvalidSavepointSpecification { .. }
+                | ErrorDetails::InvalidTransactionState { .. }
                 | ErrorDetails::DependentObjectsExist { .. }
                 | ErrorDetails::InvalidLimitValue { .. }
                 | ErrorDetails::BackupTenantMismatch { .. }
@@ -264,6 +269,40 @@ mod tests {
         assert!(dependents.is_client_error());
         assert!(!dependents.is_retriable());
         assert_eq!(dependents.code(), ErrorCode::DEPENDENT_OBJECTS_EXIST);
+    }
+
+    /// Each transaction-state refusal is a client error that a retry does
+    /// not clear, and carries its own code.
+    #[test]
+    fn transaction_state_codes_classify() {
+        for (e, code) in [
+            (
+                NodeDbError::transaction_aborted(),
+                ErrorCode::IN_FAILED_SQL_TRANSACTION,
+            ),
+            (
+                NodeDbError::no_active_transaction("SAVEPOINT"),
+                ErrorCode::NO_ACTIVE_SQL_TRANSACTION,
+            ),
+            (
+                NodeDbError::unknown_savepoint("sp1"),
+                ErrorCode::INVALID_SAVEPOINT_SPECIFICATION,
+            ),
+            (
+                NodeDbError::invalid_transaction_state("COMMIT AND CHAIN"),
+                ErrorCode::INVALID_TRANSACTION_STATE,
+            ),
+        ] {
+            assert_eq!(e.code(), code);
+            assert_eq!(e.details().code(), code);
+            assert!(e.is_client_error(), "{e}");
+            assert!(!e.is_retriable(), "{e}");
+        }
+        assert!(
+            NodeDbError::unknown_savepoint("sp1")
+                .message()
+                .contains("\"sp1\"")
+        );
     }
 
     #[test]

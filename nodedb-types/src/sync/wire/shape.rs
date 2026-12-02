@@ -25,12 +25,20 @@ pub struct ShapeSnapshotMsg {
     /// Shape ID this snapshot belongs to.
     pub shape_id: String,
     /// Initial dataset: serialized document rows matching the shape.
+    ///
+    /// A document shape's rows are a MessagePack array of
+    /// `{id, data, valid_from_ms, valid_until_ms}` envelopes. The two bounds
+    /// are the stored valid interval of the row's current version.
     pub data: Vec<u8>,
     /// LSN at snapshot time — deltas after this LSN will follow.
     pub snapshot_lsn: u64,
     /// Number of documents in the snapshot.
     pub doc_count: usize,
 }
+
+/// Pseudo-collection names of the DDL-managed definition families synced
+/// through [`CollectionResyncMsg`] and admin row notices.
+pub const DEFINITION_FAMILIES: [&str; 3] = ["_alert_rules", "_retention_policies", "_schedules"];
 
 /// Collection replace (server → client, 0x25).
 ///
@@ -50,8 +58,9 @@ pub struct CollectionResyncMsg {
     pub collection: String,
     /// The held shapes the snapshot covers. Empty for a definition family.
     pub shape_ids: Vec<String>,
-    /// Every row the shapes match: a MessagePack array of `{id, data}`
-    /// envelopes, the shape snapshot's row form.
+    /// Every row the shapes match: a MessagePack array of
+    /// `{id, data, valid_from_ms, valid_until_ms}` envelopes, the shape
+    /// snapshot's row form.
     pub data: Vec<u8>,
     /// The WAL position of the serving node when the read began. The client
     /// re-bases its shapes' LSN tracking at it. `0` for a definition family,
@@ -76,8 +85,34 @@ pub struct ShapeDeltaMsg {
     pub operation: String,
     /// Delta payload (CRDT delta bytes or document value).
     pub delta: Vec<u8>,
+    /// The stored valid interval of each row the delta writes live.
+    ///
+    /// One delta can write several rows, so each row names its own bounds.
+    /// A row the delta removes is a tombstone and has no entry.
+    pub row_intervals: Vec<RowValidInterval>,
     /// WAL LSN of this mutation.
     pub lsn: u64,
+}
+
+/// The stored valid interval of one row version an outbound change reflects.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub struct RowValidInterval {
+    /// The row the interval belongs to.
+    pub document_id: String,
+    /// First valid instant, in ms since the Unix epoch. `i64::MIN` is
+    /// unbounded.
+    pub valid_from_ms: i64,
+    /// End of validity, exclusive. `i64::MAX` is open-ended.
+    pub valid_until_ms: i64,
 }
 
 /// Shape unsubscribe request (client → server, 0x23).

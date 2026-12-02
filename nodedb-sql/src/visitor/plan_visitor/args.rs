@@ -11,7 +11,8 @@ use crate::types::SqlPlan;
 use crate::types::filter::Filter;
 use crate::types::plan::{
     ArrayPrefilter, IndexPrefilter, IndexProbe, MergePlanClause, TextScoreColumn, TextSearchShape,
-    TimeseriesAggOutput, VectorAnnOptions, VectorPrimaryInsertIntent, VectorPrimaryRow, WriteRoute,
+    TimeseriesAggOutput, ValidInterval, ValidIntervalAssign, VectorAnnOptions,
+    VectorPrimaryInsertIntent, VectorPrimaryRow, WriteRoute,
 };
 use crate::types::query::{
     AggregateExpr, EngineType, JoinType, Projection, SortKey, SpatialPredicate, WindowSpec,
@@ -77,6 +78,8 @@ pub struct InsertVisitArgs<'a> {
     /// The lowering these rows take, decided by the engine's `EngineRules`.
     pub route: WriteRoute,
     pub rows: &'a [Vec<(String, SqlValue)>],
+    /// The valid-time interval of each row, one entry per row in row order.
+    pub valid_time: &'a [Option<ValidInterval>],
     pub if_absent: bool,
     pub column_schema: &'a [(String, String)],
     pub primary_key: Option<&'a str>,
@@ -90,9 +93,25 @@ pub struct UpsertVisitArgs<'a> {
     /// The lowering these rows take, decided by the engine's `EngineRules`.
     pub route: WriteRoute,
     pub rows: &'a [Vec<(String, SqlValue)>],
+    /// The valid-time interval of each row, one entry per row in row order.
+    pub valid_time: &'a [Option<ValidInterval>],
     pub on_conflict_updates: &'a [(String, SqlExpr)],
+    /// The valid-time change `DO UPDATE SET` makes to the existing row.
+    pub on_conflict_valid_time: ValidIntervalAssign,
     pub column_schema: &'a [(String, String)],
     pub primary_key: Option<&'a str>,
+}
+
+/// Parameters for [`super::trait_def::PlanVisitor::update`].
+pub struct UpdateVisitArgs<'a> {
+    pub collection: &'a str,
+    pub engine: EngineType,
+    pub assignments: &'a [(String, SqlExpr)],
+    /// The valid-time change of the SET clause, apart from `assignments`.
+    pub valid_time: ValidIntervalAssign,
+    pub filters: &'a [Filter],
+    pub target_keys: &'a [SqlValue],
+    pub returning: Option<&'a crate::types::ResolvedReturning>,
 }
 
 /// Parameters for [`super::trait_def::PlanVisitor::update_from`].
@@ -340,12 +359,17 @@ pub struct LateralTopKVisitArgs<'a> {
     pub outer: &'a SqlPlan,
     pub outer_alias: Option<&'a str>,
     pub inner_collection: &'a str,
+    /// The inner SELECT list, the columns `lateral_alias.*` exposes.
+    pub inner_projection: &'a [Projection],
     pub inner_filters: &'a [Filter],
     pub inner_order_by: &'a [SortKey],
     pub inner_limit: usize,
     pub correlation_keys: &'a [(String, String)],
     pub lateral_alias: &'a str,
     pub projection: &'a [Projection],
+    pub join_filters: &'a [Filter],
+    /// The ON subqueries a LEFT join tests per merged row.
+    pub on_subqueries: &'a [crate::types::LateralOnSubquery],
     pub left_join: bool,
     pub temporal: crate::temporal::TemporalScope,
 }
@@ -359,6 +383,9 @@ pub struct LateralLoopVisitArgs<'a> {
     pub lateral_alias: &'a str,
     pub projection: &'a [Projection],
     pub outer_row_cap: usize,
+    pub join_filters: &'a [Filter],
+    /// The ON subqueries a LEFT join tests per merged row.
+    pub on_subqueries: &'a [crate::types::LateralOnSubquery],
     pub left_join: bool,
 }
 

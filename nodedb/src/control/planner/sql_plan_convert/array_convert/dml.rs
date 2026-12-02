@@ -6,6 +6,7 @@ use nodedb_array::schema::ArraySchema;
 use nodedb_array::tile::TilePrefixMemo;
 use nodedb_array::types::ArrayId;
 use nodedb_array::types::coord::value::CoordValue;
+use nodedb_sql::types::ValidInterval;
 use nodedb_sql::types_array::{ArrayCoordLiteral, ArrayInsertRow};
 
 use crate::bridge::envelope::PhysicalPlan;
@@ -111,6 +112,7 @@ fn cell_identity(
 pub(in super::super) fn convert_insert_array(
     name: &str,
     rows: &[ArrayInsertRow],
+    valid_time: Option<ValidInterval>,
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<Vec<PhysicalTask>> {
@@ -119,10 +121,10 @@ pub(in super::super) fn convert_insert_array(
     let aid = ArrayId::in_database(tenant_id, ctx.database_id, name);
     let key = ctx.collection_key(name);
     let vshard = key.vshard();
-    // A cell's valid time opens at the statement's wall-clock instant. Its
-    // system time is the ordinal the owning core's apply stamps: the plan
-    // carries none (`ArrayPutCell::system_from_ms` stays 0).
-    let valid_now_ms = chrono::Utc::now().timestamp_millis();
+    // Every cell takes the statement's `VALID_TIME` interval, else all
+    // valid time. Its system time is the ordinal the owning core's apply
+    // stamps: the plan carries none (`ArrayPutCell::system_from_ms` stays 0).
+    let (valid_from_ms, valid_until_ms) = ValidInterval::stored_bounds(valid_time);
     let kept = ctx.prefetched.array_keys(key, rows);
 
     let mut partitioned: Vec<(u64, Vec<u8>)> = Vec::with_capacity(rows.len());
@@ -142,8 +144,8 @@ pub(in super::super) fn convert_insert_array(
             attrs,
             surrogate,
             system_from_ms: 0,
-            valid_from_ms: valid_now_ms,
-            valid_until_ms: i64::MAX,
+            valid_from_ms,
+            valid_until_ms,
         };
         let cell_bytes =
             zerompk::to_msgpack_vec(&cell).map_err(|e| crate::Error::Serialization {

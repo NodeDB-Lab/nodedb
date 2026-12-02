@@ -27,6 +27,7 @@ use crate::control::state::SharedState;
 
 use super::super::super::super::catalog::propose_and_apply_async;
 use super::super::super::super::result::{DdlError, DdlResult};
+use super::super::crdt_generated::refuse_crdt_generated_field;
 use super::super::enforcement::{
     parse_and_validate_balanced_clause, resolve_custom_type_columns, validate_hash_chain_flags,
     validate_hash_chain_storage,
@@ -250,6 +251,8 @@ pub async fn build_and_persist(
         flags.iter().any(|f| f == "HASH_CHAIN"),
     )?;
 
+    let field_defs = schemaless_generated_fields(&collection_type, &expanded_columns)?;
+
     let mut fields = expanded_columns.clone();
     if fields.is_empty() && !columnar_schema_columns.is_empty() {
         fields = columnar_schema_columns;
@@ -274,6 +277,9 @@ pub async fn build_and_persist(
         .map_err(|e| err(e.sqlstate(), e.to_string()))?;
 
     let crdt = resolve_crdt_flag(options, &collection_type)?;
+    for field_def in &field_defs {
+        refuse_crdt_generated_field(crdt, &field_def.name, field_def.is_generated)?;
+    }
     validate_hash_chain_storage(hash_chain, crdt).map_err(|e| err(e.sqlstate(), e.to_string()))?;
     validate_crdt_signing_storage(
         crdt_signing_required,
@@ -296,15 +302,13 @@ pub async fn build_and_persist(
     let partition_strategy =
         nodedb_types::PartitionStrategy::default_for_collection_type(&collection_type);
 
-    // Extract the declared PRIMARY KEY column name (if any) from the raw
-    // column list. Recorded on every engine so schemaless collections can
+    // Record every declared PRIMARY KEY column of the raw column list, in
+    // schema order. Recorded on every engine so schemaless collections can
     // key their document id off it instead of the hardcoded `id` field;
     // harmless for strict/KV, which already track the PK on their schema.
-    let declared_primary_key = expanded_columns.iter().find_map(|(col_name, type_str)| {
-        let (_, is_pk, _, _) =
-            nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_str);
-        is_pk.then(|| col_name.clone())
-    });
+    let declared_primary_key =
+        crate::control::planner::sql_plan_convert::dml::declared_key_columns(&expanded_columns);
+    refuse_unsupported_composite_key(&collection_type, &declared_primary_key)?;
 
     let coll = StoredCollection {
         tenant_id: tenant_id.as_u64(),
@@ -313,13 +317,14 @@ pub async fn build_and_persist(
         created_at: now,
         deactivated_at_ns: 0,
         storage_conversion: None,
+        added_columns: Vec::new(),
         descriptor_version: 0,
         constraint_version: 0,
         crdt_signing_required,
         modification_hlc: nodedb_types::Hlc::ZERO,
         incarnation: nodedb_types::Hlc::ZERO,
         fields,
-        field_defs: Vec::new(),
+        field_defs,
         event_defs: Vec::new(),
         collection_type,
         timeseries_config: schema_json,
@@ -376,4 +381,82 @@ pub async fn build_and_persist(
         outcome,
         collection: coll,
     })
+}
+
+/// The generated fields of a schemaless collection: one field definition per
+/// `GENERATED ALWAYS AS (expr)` column, computed on every write. A strict
+/// collection keeps its generated columns on its schema, so it has none.
+/// `ALTER ... ADD COLUMN` derives an added column's definition here too.
+pub(in crate::control::server::shared::ddl::neutral::collection) fn schemaless_generated_fields(
+    collection_type: &nodedb_types::CollectionType,
+    columns: &[(String, String)],
+) -> Result<Vec<crate::control::security::catalog::FieldDefinition>, DdlError> {
+    if !matches!(
+        collection_type,
+        nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
+    ) {
+        return Ok(Vec::new());
+    }
+    let mut defs = Vec::new();
+    for (name, type_str) in columns {
+        let clause = nodedb_sql::ddl_ast::collection_type::parse_generated_clause(type_str)
+            .map_err(|e| err("42601", e.to_string()))?;
+        if let Some(clause) = clause {
+            defs.push(crate::control::security::catalog::FieldDefinition {
+                name: name.clone(),
+                field_type: String::new(),
+                default_expr: String::new(),
+                value_expr: clause.expr_json,
+                assert_expr: String::new(),
+                readonly: false,
+                sequence_name: None,
+                is_generated: true,
+                generated_deps: clause.deps,
+            });
+        }
+    }
+    Ok(defs)
+}
+
+/// Refuse a composite PRIMARY KEY on an engine that keys a row by one value.
+///
+/// Only a plain columnar or spatial collection keys its rows by every key
+/// column. A document, key-value, or timeseries collection would key by one
+/// column and silently merge rows that share it.
+fn refuse_unsupported_composite_key(
+    collection_type: &nodedb_types::CollectionType,
+    declared_primary_key: &[String],
+) -> Result<(), DdlError> {
+    if declared_primary_key.len() < 2
+        || collection_type.is_plain_columnar()
+        || collection_type.is_spatial()
+    {
+        return Ok(());
+    }
+    Err(err(
+        "0A000",
+        format!(
+            "a composite PRIMARY KEY ({}) is supported only on columnar and spatial \
+             collections; declare one PRIMARY KEY column on this engine",
+            declared_primary_key.join(", ")
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod composite_key_tests {
+    use super::*;
+
+    fn key(columns: &[&str]) -> Vec<String> {
+        columns.iter().map(|c| c.to_string()).collect()
+    }
+
+    #[test]
+    fn a_composite_key_is_refused_off_the_columnar_engines() {
+        let document = nodedb_types::CollectionType::document();
+        assert!(refuse_unsupported_composite_key(&document, &key(&["a", "b"])).is_err());
+        assert!(refuse_unsupported_composite_key(&document, &key(&["a"])).is_ok());
+        let columnar = nodedb_types::CollectionType::columnar();
+        assert!(refuse_unsupported_composite_key(&columnar, &key(&["a", "b"])).is_ok());
+    }
 }

@@ -40,6 +40,7 @@ pub(crate) struct BackgroundLoopsInputs<'a> {
     pub(crate) watermark_store: Arc<nodedb::event::watermark::WatermarkStore>,
     pub(crate) trigger_dlq: Arc<std::sync::Mutex<nodedb::event::trigger::TriggerDlq>>,
     pub(crate) num_cores: usize,
+    pub(crate) core_handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 /// Start cluster Raft, spawn the descriptor lease
@@ -60,6 +61,7 @@ pub(crate) async fn spawn(
         watermark_store,
         trigger_dlq,
         num_cores,
+        core_handles,
     } = inputs;
     // Built before anything spawns, so a zero interval stops the boot here.
     let checkpoint = config.checkpoint.to_manager_config()?;
@@ -92,6 +94,9 @@ pub(crate) async fn spawn(
 
     // Start response poller (routes Data Plane responses to waiting sessions).
     bootstrap::background_loops::spawn_response_poller(shared, &shutdown_bus);
+
+    // Monitor Data Plane core OS threads and latch any unexpected exit/panic.
+    bootstrap::core_liveness_monitor::spawn_core_liveness_monitor(shared, core_handles);
 
     // Spawn all persistent background loops and subsystems, then transfer
     // Event Plane ownership to its shutdown supervisor. The supervisor's

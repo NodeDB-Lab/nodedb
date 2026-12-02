@@ -50,6 +50,7 @@ pub fn make_request(plan: PhysicalPlan) -> Request {
         tenant_id: TenantId::new(1),
         database_id: nodedb::types::DatabaseId::DEFAULT,
         vshard_id: VShardId::new(0),
+        stream: nodedb::bridge::envelope::RequestStream::Internal,
         plan,
         deadline: Instant::now() + Duration::from_secs(5),
         priority: Priority::Normal,
@@ -65,6 +66,7 @@ pub fn make_request(plan: PhysicalPlan) -> Request {
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: nodedb::bridge::envelope::Admission::Admitted,
     }
 }
@@ -154,6 +156,7 @@ pub fn doc_put(collection: &str, doc_id: &str, text: &str) -> PhysicalPlan {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -182,6 +185,7 @@ pub fn doc_conflict(collection: &str, doc_id: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -212,6 +216,7 @@ pub fn neighbors(_collection: &str, src: &str) -> PhysicalPlan {
 
 pub fn kv_put(key: &[u8], value: &[u8]) -> PhysicalPlan {
     PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
         collection: qualify("kv_coll"),
         key: key.to_vec(),
         value: value.to_vec(),
@@ -366,6 +371,7 @@ pub fn crdt_upsert(collection: &str, doc_id: &str, surrogate: u32) -> PhysicalPl
         surrogate: nodedb_types::Surrogate::new(surrogate),
         partial: false,
         verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+        valid_time: Default::default(),
         returning: None,
         rls_filters: Vec::new(),
     })
@@ -387,6 +393,7 @@ pub fn with_unique_refusal(mut plans: Vec<PhysicalPlan>) -> Vec<PhysicalPlan> {
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
     plans.push(insert.clone());
     plans.push(insert);

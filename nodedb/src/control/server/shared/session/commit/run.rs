@@ -12,6 +12,7 @@ use super::super::connection::SessionId;
 use super::super::outcome::{AbortReason, CommitOutcome, TxnDataPlane};
 use super::super::read_set::read_snapshot_ordinal;
 use super::super::reservation_release;
+use super::super::state::TransactionState;
 use super::super::store::SessionStore;
 use super::buffered_dispatch::BufferedCommit;
 use super::ddl_steps::{begin_ddl, compensate_finalized_ddl};
@@ -23,7 +24,9 @@ use super::single_shard::commit_publishes;
 ///
 /// Returns [`CommitOutcome::Committed`] once every durable batch has flushed
 /// and all post-commit side effects have fired, or [`CommitOutcome::Aborted`]
-/// with the reason the transport maps to its wire error.
+/// with the reason the transport maps to its wire error. COMMIT of an
+/// aborted block runs the ROLLBACK sequence and returns
+/// [`CommitOutcome::RolledBack`], as PostgreSQL does.
 pub async fn run_commit(
     sessions: &SessionStore,
     session_id: SessionId,
@@ -31,6 +34,18 @@ pub async fn run_commit(
     state: &SharedState,
     dp: &impl TxnDataPlane,
 ) -> CommitOutcome {
+    if sessions.transaction_state(session_id) == TransactionState::Failed {
+        return match super::super::lifecycle::run_rollback(
+            sessions, session_id, identity, state, dp,
+        )
+        .await
+        {
+            Ok(()) => CommitOutcome::RolledBack,
+            Err(e) => CommitOutcome::Aborted {
+                reason: AbortReason::Dispatch(e),
+            },
+        };
+    }
     // A cross-shard read made earlier in the same request as this COMMIT is
     // still pending in the connection scope. It joins the read-set first.
     super::super::pending_shard_reads::record_pending(sessions, session_id);
@@ -44,6 +59,7 @@ pub async fn run_commit(
     // buffered batch is flushed to Calvin as the COMMIT finalization (see
     // `run_commit_calvin`), then `sessions.commit` below drains the buffer.
     let buffered = sessions.buffered_tasks(session_id);
+    let dp_staged = sessions.dp_staged_markers(session_id);
     // The lines the statements reported rejected, to compare with COMMIT's.
     let ts_preview = super::ts_rejections::preview_by_collection(
         &buffered,
@@ -93,7 +109,7 @@ pub async fn run_commit(
     // must precede dispatch. The reserved objects are handled inline in each
     // branch below, not hoisted here: only the buffered-DML branch dispatches
     // anything afterward that can fail in a way compensation will undo.
-    if buffered.is_empty() {
+    if buffered.is_empty() && dp_staged.is_empty() {
         // Read-only interactive transaction: every read ran at the block's one
         // snapshot, so the reads are consistent with each other and the
         // transaction commits without validation.
@@ -166,6 +182,7 @@ pub async fn run_commit(
             state,
             dp,
             buffered: &buffered,
+            dp_staged: &dp_staged,
             read_set: &read_set,
             snapshot_ordinal,
             ts_preview: &ts_preview,
@@ -187,6 +204,7 @@ pub async fn run_commit(
         state,
         dp,
         buffered: &buffered,
+        dp_staged: &dp_staged,
         metering_scopes: &metering_scopes,
         deferred_effects,
     })
@@ -275,6 +293,80 @@ mod tests {
         assert!(!sessions.is_in_transaction_block(addr));
     }
 
+    /// COMMIT of an aborted block runs the ROLLBACK sequence: it reports
+    /// `RolledBack`, and the buffered write never dispatches.
+    #[tokio::test]
+    async fn commit_of_an_aborted_block_rolls_it_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = std::sync::Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("test.wal")).expect("wal"),
+        );
+        let (dispatcher, _data_sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        let sessions = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:5321".parse().expect("addr");
+        sessions.ensure_session(addr);
+        sessions.begin(addr).expect("begin");
+        assert!(sessions.buffer_write(
+            addr,
+            PhysicalTask {
+                tenant_id: TenantId::new(1),
+                vshard_id: VShardId::new(3),
+                database_id: DatabaseId::DEFAULT,
+                plan: crate::bridge::envelope::PhysicalPlan::Meta(
+                    nodedb_physical::physical_plan::MetaOp::WalAppend {
+                        payload: Vec::new()
+                    },
+                ),
+                post_set_op: nodedb_physical::physical_task::PostSetOp::None,
+                txn_id: None,
+            },
+        ));
+        sessions.fail_transaction(addr);
+        let id = SessionId::from(&addr);
+
+        struct DropOnlyDp;
+        impl TxnDataPlane for DropOnlyDp {
+            fn dispatch_no_wal<'a>(
+                &'a self,
+                task: PhysicalTask,
+            ) -> Pin<Box<dyn Future<Output = crate::Result<Response>> + Send + 'a>> {
+                Box::pin(async move {
+                    match task.plan {
+                        crate::bridge::envelope::PhysicalPlan::Meta(
+                            nodedb_physical::physical_plan::MetaOp::DropTxnOverlay { .. },
+                        ) => Ok(Response {
+                            request_id: nodedb_types::id::RequestId::new(1),
+                            status: crate::bridge::envelope::Status::Ok,
+                            attempt: 1,
+                            partial: false,
+                            payload: crate::bridge::envelope::Payload::empty(),
+                            watermark_lsn: nodedb_types::Lsn::ZERO,
+                            error_code: None,
+                            stage_vote: None,
+                            read_vshards: crate::types::ReadShards::new(),
+                            write_set: Vec::new(),
+                        }),
+                        other => Err(crate::Error::Internal {
+                            detail: format!(
+                                "unexpected plan dispatched on aborted commit: {other:?}"
+                            ),
+                        }),
+                    }
+                })
+            }
+
+            fn event_source(&self) -> crate::event::EventSource {
+                crate::event::EventSource::User
+            }
+        }
+
+        let outcome = run_commit(&sessions, id, &identity(), &state, &DropOnlyDp).await;
+        assert!(matches!(outcome, CommitOutcome::RolledBack));
+        assert_eq!(sessions.transaction_state(addr), TransactionState::Idle);
+        assert!(sessions.buffered_tasks(id).is_empty());
+    }
+
     /// A homed read enlists its home vShard: a write on one vShard and a
     /// homed read on another commit as one multi-participant transaction,
     /// on a single node too.
@@ -286,6 +378,7 @@ mod tests {
             database_id: DatabaseId::DEFAULT,
             plan: crate::bridge::envelope::PhysicalPlan::Kv(
                 nodedb_physical::physical_plan::KvOp::Put {
+                    declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                     collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                     key: b"k".to_vec(),
                     value: b"v".to_vec(),
@@ -310,5 +403,71 @@ mod tests {
                 panic!("a homed read on another vShard must enlist it")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn dp_staged_only_commit_enters_write_branch_and_checks_fence() {
+        use crate::control::lease::QueryLeaseScope;
+        use crate::control::security::catalog::StoredCollection;
+        use crate::control::server::shared::session::state::DpStagedMarker;
+        use nodedb_cluster::calvin::types::IncarnationKind;
+        use nodedb_cluster::{DescriptorId, DescriptorKind};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("dp-run.wal")).expect("wal"),
+        );
+        let (dispatcher, _data_sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+
+        let mut stored = StoredCollection::stamped_for_test(1, "orders", "owner");
+        stored.descriptor_version = 4;
+        state
+            .credentials
+            .catalog()
+            .put_collection(DatabaseId::DEFAULT, &stored)
+            .expect("put collection");
+        let desc = DescriptorId::new(
+            DatabaseId::DEFAULT.as_u64(),
+            1,
+            DescriptorKind::Collection,
+            "orders",
+        );
+        state.lease_refcount.increment(&desc, 3);
+        let stale = Arc::new(QueryLeaseScope::new(vec![(desc, 3)], &state).expect("stale scope"));
+
+        let sessions = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:5322".parse().expect("addr");
+        sessions.ensure_session(addr);
+        sessions.begin(addr).expect("begin");
+        assert!(sessions.record_dp_staged(
+            addr,
+            DpStagedMarker {
+                vshard_id: VShardId::new(3),
+                database_id: DatabaseId::DEFAULT,
+                collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "orders"),
+                incarnation_kind: IncarnationKind::Collection,
+                sum_targets: Vec::new(),
+                adds_storage: true,
+                lease_scope: Some(stale),
+            },
+        ));
+        let fenced = run_commit(
+            &sessions,
+            SessionId::from(&addr),
+            &identity(),
+            &state,
+            &UnreachedDp,
+        )
+        .await;
+        assert!(matches!(
+            fenced,
+            CommitOutcome::Aborted {
+                reason: AbortReason::SchemaChanged { .. }
+            }
+        ));
+        assert!(sessions.dp_staged_markers(addr).is_empty());
+        assert_eq!(sessions.transaction_state(addr), TransactionState::Idle);
     }
 }

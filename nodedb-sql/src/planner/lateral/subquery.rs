@@ -37,32 +37,44 @@ pub(super) fn extract_inner_collection(select: &sqlparser::ast::Select) -> Resul
         })
 }
 
-/// Extract filters from the inner SELECT that do NOT reference the outer alias.
+/// The name a qualified reference inside the subquery reaches the inner
+/// relation by: its alias, else its collection name. An alias hides the
+/// collection name, as in PostgreSQL.
+pub(super) fn inner_reference_name(select: &sqlparser::ast::Select) -> Result<String> {
+    match extract_inner_alias(select)? {
+        Some(alias) => Ok(alias),
+        None => extract_inner_collection(select),
+    }
+}
+
+/// Extract filters from the inner SELECT that reference none of
+/// `outer_relations`.
 pub(super) fn inner_non_correlated_filters(
     select: &sqlparser::ast::Select,
-    outer_alias: &str,
+    outer_relations: &[&str],
     scope: &TableScope,
 ) -> Result<Vec<Filter>> {
     let Some(where_expr) = &select.selection else {
         return Ok(Vec::new());
     };
-    let remaining = strip_outer_refs(where_expr, outer_alias);
+    let remaining = strip_outer_refs(where_expr, outer_relations);
     match remaining {
         Some(expr) => crate::planner::select::convert_where_to_filters(&expr, scope),
         None => Ok(Vec::new()),
     }
 }
 
-/// Remove all predicates referencing `outer_alias` from a WHERE expression.
-fn strip_outer_refs(expr: &ast::Expr, outer_alias: &str) -> Option<ast::Expr> {
+/// Remove all predicates referencing `outer_relations` from a WHERE
+/// expression.
+fn strip_outer_refs(expr: &ast::Expr, outer_relations: &[&str]) -> Option<ast::Expr> {
     match expr {
         ast::Expr::BinaryOp {
             left,
             op: ast::BinaryOperator::And,
             right,
         } => {
-            let l = strip_outer_refs(left, outer_alias);
-            let r = strip_outer_refs(right, outer_alias);
+            let l = strip_outer_refs(left, outer_relations);
+            let r = strip_outer_refs(right, outer_relations);
             match (l, r) {
                 (None, None) => None,
                 (Some(e), None) | (None, Some(e)) => Some(e),
@@ -74,24 +86,27 @@ fn strip_outer_refs(expr: &ast::Expr, outer_alias: &str) -> Option<ast::Expr> {
             }
         }
         ast::Expr::BinaryOp { left, right, .. } => {
-            if refs_outer(left, outer_alias) || refs_outer(right, outer_alias) {
+            if refs_outer(left, outer_relations) || refs_outer(right, outer_relations) {
                 None
             } else {
                 Some(expr.clone())
             }
         }
-        ast::Expr::Nested(inner) => strip_outer_refs(inner, outer_alias),
+        ast::Expr::Nested(inner) => strip_outer_refs(inner, outer_relations),
         _ => Some(expr.clone()),
     }
 }
 
-fn refs_outer(expr: &ast::Expr, outer_alias: &str) -> bool {
+fn refs_outer(expr: &ast::Expr, outer_relations: &[&str]) -> bool {
     match expr {
         ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-            normalize_ident(&parts[0]).eq_ignore_ascii_case(outer_alias)
+            let qualifier = normalize_ident(&parts[0]);
+            outer_relations
+                .iter()
+                .any(|relation| relation.eq_ignore_ascii_case(&qualifier))
         }
         ast::Expr::BinaryOp { left, right, .. } => {
-            refs_outer(left, outer_alias) || refs_outer(right, outer_alias)
+            refs_outer(left, outer_relations) || refs_outer(right, outer_relations)
         }
         _ => false,
     }

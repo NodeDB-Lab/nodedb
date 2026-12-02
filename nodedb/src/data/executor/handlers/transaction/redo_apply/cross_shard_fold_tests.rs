@@ -112,6 +112,7 @@ fn source_slice() -> Vec<PhysicalPlan> {
             resolved_sum_targets: vec![ResolvedSumTarget::new(TARGET, ACCOUNT, TARGET_SURROGATE)],
             deferred_sum_targets: vec![TARGET.to_string()],
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
         PhysicalPlan::Document(DocumentOp::PointDelete {
             collection,

@@ -50,6 +50,9 @@ fn register_schemaless_bitemporal(ctx: &mut TestCtx, collection: &str) {
             declared_key: None,
             text_fields: nodedb_physical::physical_plan::TextFieldSet::default(),
             incarnation: nodedb_types::Hlc::ZERO,
+            digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
         }),
     );
     assert_eq!(resp.status, Status::Ok, "register schemaless bitemporal");
@@ -88,6 +91,9 @@ fn register_strict_bitemporal(ctx: &mut TestCtx, collection: &str) {
             declared_key: None,
             text_fields: nodedb_physical::physical_plan::TextFieldSet::default(),
             incarnation: nodedb_types::Hlc::ZERO,
+            digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
         }),
     );
     assert_eq!(resp.status, Status::Ok, "register strict bitemporal");
@@ -111,6 +117,7 @@ fn put(ctx: &mut TestCtx, collection: &str, doc_id: &str, value: Vec<u8>, surrog
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     );
     assert_eq!(resp.status, Status::Ok, "PointPut {doc_id}");
@@ -160,6 +167,7 @@ fn range_scan_scores(
             upper: upper.map(|b| b.to_vec()),
             limit: 100,
             rls_filters: Vec::new(),
+            with_valid_time: false,
         }),
     );
     assert_eq!(resp.status, Status::Ok, "RangeScan status");

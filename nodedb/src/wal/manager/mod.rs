@@ -17,6 +17,7 @@ pub mod effect_stamp;
 pub mod encryption;
 pub mod floor_holds;
 pub mod ops;
+pub mod read_only;
 pub mod replay;
 pub mod stream_read;
 
@@ -24,3 +25,4 @@ pub use append_redo_chunk::{ChunkLsns, RedoChunkPlacement};
 pub use appender::{AppendSink, NO_APPLY_KEY, RecordedAppend, WalAppender};
 pub use core::WalManager;
 pub use floor_holds::{WalFloorHold, WalFloorHolds};
+pub use ops::WalFloorStats;

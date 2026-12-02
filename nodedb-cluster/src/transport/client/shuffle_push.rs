@@ -89,6 +89,7 @@ impl ShufflePushStream {
         target: u64,
         req: ShufflePushRequest,
     ) -> Result<Self> {
+        transport.faults.before_outbound_send(target).await?;
         let conn = transport.get_or_connect(target).await?;
         transport.verify_connection_target(&conn, target)?;
         let (mut send, _recv) = conn.open_bi().await.map_err(|e| ClusterError::Transport {

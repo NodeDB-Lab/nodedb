@@ -4,12 +4,12 @@
 //! the data-group log and as every replica applies it.
 
 use nodedb_physical::physical_plan::{
-    CalvinInstall, MetaOp, PhysicalPlan, RedoOrigin, RedoSumTargets,
+    CalvinInstall, MetaOp, PhysicalPlan, RedoOrigin, RedoPins, RedoSumTargets,
 };
 
 use nodedb_types::calvin::VersionedReadEntry;
 
-use crate::control::server::shared::write_admission::plan_adds_storage;
+use crate::control::server::shared::session::DpStagedMarker;
 use crate::control::state::SharedState;
 use crate::control::surrogate::{CarriedIdentity, collect_plan_identities};
 use crate::control::wal_replication::types::CalvinRedoMeta;
@@ -17,9 +17,12 @@ use crate::event::EventSource;
 use crate::types::{DatabaseId, TenantId};
 use crate::wal::RedoRecord;
 
+use super::dp_staged::merge_dp_staged;
+use super::pins::{PinScope, PinnedNames, redo_pins};
 use super::sum_targets::redo_sum_targets;
-use crate::control::planner::calvin::incarnation_names::{NamedIncarnation, incarnation_names};
-use nodedb_physical::physical_plan::written_collections;
+use crate::control::planner::calvin::incarnation_names::NamedIncarnation;
+use nodedb_cluster::calvin::types::IncarnationKind;
+use nodedb_physical::physical_plan::restored_collections;
 
 /// Everything a replica needs to apply one committed transaction's redo.
 #[derive(Debug, Clone)]
@@ -56,6 +59,9 @@ pub struct TransactionRedoPayload {
     /// submit classified it. A payload decoded from an entry reads `false`,
     /// because only the leader gate reads the flag.
     pub adds_storage: bool,
+    /// The config content the proposer pinned for every replica's validate.
+    /// Empty on a stream marker's payload: the content header carries them.
+    pub pins: RedoPins,
 }
 
 /// What a committed Calvin slice's redo carries beside its record, derived
@@ -68,27 +74,53 @@ pub struct CalvinSlice {
     pub identities: Vec<CarriedIdentity>,
     pub event_source: EventSource,
     pub origin: RedoOrigin,
+    /// The class's config pins the slice's writes and folds need, and the
+    /// CRS pin. Every replica's validate judges the slice under them.
+    pub pins: RedoPins,
     pub meta: CalvinRedoMeta,
 }
 
 impl TransactionRedoPayload {
-    /// The payload for a commit whose buffered write plans are `plans` and
-    /// whose resolved redo is `redo`, built on the node that resolved it.
+    /// The payload for a commit whose buffered write plans are `plans`,
+    /// DP-staged markers are `dp_staged`, and resolved redo is `redo`, built
+    /// on the node that resolved it.
     pub fn from_commit(
         state: &SharedState,
         database_id: DatabaseId,
         tenant_id: TenantId,
         redo: RedoRecord,
         plans: &[PhysicalPlan],
+        dp_staged: &[DpStagedMarker],
         event_source: EventSource,
     ) -> crate::Result<Self> {
+        let sum_targets = redo_sum_targets(plans);
+        let merged = merge_dp_staged(database_id, plans, dp_staged)?;
+        // Written user collections plus DP-staged sum targets. An array takes no pin.
+        let pinned_names = merged
+            .incarnation_names
+            .iter()
+            .filter(|(_, kind)| matches!(kind, IncarnationKind::Collection))
+            .map(|(name, _)| name.as_str())
+            .chain(merged.dp_sum_targets.iter().map(String::as_str));
+        let restored = restored_collections(plans);
+        let pins = redo_pins(
+            state,
+            PinScope {
+                database_id,
+                tenant_id,
+            },
+            PinnedNames {
+                written: pinned_names,
+                required: &merged.required,
+                restored: &restored,
+                sum_targets: &sum_targets,
+            },
+        )?;
         Ok(Self {
             redo,
-            collections: written_collections(plans),
-            incarnation_names: incarnation_names(plans, |plan| {
-                written_collections(std::slice::from_ref(plan))
-            }),
-            sum_targets: redo_sum_targets(plans),
+            collections: merged.collections,
+            incarnation_names: merged.incarnation_names,
+            sum_targets,
             identities: collect_plan_identities(
                 &state.surrogate_assigner,
                 database_id,
@@ -100,7 +132,8 @@ impl TransactionRedoPayload {
             calvin: None,
             reads: Vec::new(),
             snapshot_ordinal: None,
-            adds_storage: plans.iter().any(plan_adds_storage),
+            adds_storage: merged.adds_storage,
+            pins,
         })
     }
 
@@ -123,6 +156,7 @@ impl TransactionRedoPayload {
             identities,
             event_source,
             origin,
+            pins,
             meta,
         } = slice;
         Self {
@@ -137,6 +171,7 @@ impl TransactionRedoPayload {
             reads: Vec::new(),
             snapshot_ordinal: None,
             adds_storage: false,
+            pins,
         }
     }
 
@@ -163,6 +198,7 @@ impl TransactionRedoPayload {
             calvin: self.calvin_install()?,
             reads: self.reads.clone(),
             snapshot_ordinal: self.snapshot_ordinal,
+            pins: self.pins.clone(),
         }))
     }
 
@@ -214,6 +250,7 @@ mod tests {
                 row_changes: Vec::new(),
                 user_roles: Vec::new(),
                 sum_targets: Vec::new(),
+                pins: RedoPins::default(),
             },
             collections: vec!["orders".into()],
             incarnation_names: Vec::new(),
@@ -225,6 +262,7 @@ mod tests {
             reads: Vec::new(),
             snapshot_ordinal: None,
             adds_storage: false,
+            pins: RedoPins::default(),
         }
     }
 
@@ -330,5 +368,99 @@ mod tests {
             }
             other => panic!("apply plan must be ApplyTransactionRedo, got {other:?}"),
         }
+    }
+
+    fn commit_state() -> (std::sync::Arc<SharedState>, tempfile::TempDir) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let wal = std::sync::Arc::new(
+            crate::wal::WalManager::open_for_testing(&directory.path().join("pins.wal"))
+                .expect("wal"),
+        );
+        let (dispatcher, _data_sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        (state, directory)
+    }
+
+    fn empty_redo() -> RedoRecord {
+        payload(None, None).redo
+    }
+
+    fn commit_of(
+        state: &SharedState,
+        plans: &[PhysicalPlan],
+    ) -> crate::Result<TransactionRedoPayload> {
+        TransactionRedoPayload::from_commit(
+            state,
+            DatabaseId::DEFAULT,
+            TenantId::new(1),
+            empty_redo(),
+            plans,
+            &[],
+            EventSource::User,
+        )
+    }
+
+    fn delete_from(collection: &str) -> PhysicalPlan {
+        PhysicalPlan::Document(nodedb_physical::physical_plan::DocumentOp::PointDelete {
+            collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, collection),
+            document_id: "d1".into(),
+            surrogate: None,
+            pk_bytes: b"d1".to_vec(),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+        })
+    }
+
+    /// A commit that writes a collection with no catalog row cannot pin
+    /// it, so it is refused with `42P01`.
+    #[test]
+    fn a_commit_to_a_collection_with_no_row_is_refused() {
+        let (state, _dir) = commit_state();
+        let refused = commit_of(&state, &[delete_from("ghost")]).expect_err("refused");
+        assert!(
+            matches!(&refused, crate::Error::CollectionNotFound { collection, .. } if collection == "ghost"),
+            "{refused:?}"
+        );
+    }
+
+    /// An array has no document config. A commit that writes one with no
+    /// collection row of its name pins it nothing.
+    #[test]
+    fn a_commit_to_an_array_pins_no_config() {
+        let (state, _dir) = commit_state();
+        let array_delete = PhysicalPlan::Array(nodedb_physical::physical_plan::ArrayOp::Delete {
+            array_id: nodedb_array::types::ArrayId::new(TenantId::new(1), "grid"),
+            coords_msgpack: Vec::new(),
+            wal_lsn: 0,
+            provenance: None,
+            vshard_id: 0,
+        });
+        let committed = commit_of(&state, &[array_delete]).expect("commit");
+        assert!(committed.pins.pinned());
+        assert!(committed.pins.configs.is_empty());
+    }
+
+    /// An edge write accepts a collection with no catalog row, so a commit
+    /// that writes edges of one is not refused. Its collection takes no
+    /// pin.
+    #[test]
+    fn a_commit_to_an_edge_collection_with_no_row_commits() {
+        let (state, _dir) = commit_state();
+        let edge_put = PhysicalPlan::Graph(nodedb_physical::physical_plan::GraphOp::EdgePut {
+            collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "social"),
+            src_id: "alice".into(),
+            label: "follows".into(),
+            dst_id: "bob".into(),
+            properties: Vec::new(),
+            src_surrogate: nodedb_types::Surrogate::new(1),
+            dst_surrogate: nodedb_types::Surrogate::new(2),
+            valid_from_ms: None,
+            valid_until_ms: None,
+        });
+        let committed = commit_of(&state, &[edge_put]).expect("commit");
+        assert!(committed.pins.pinned());
+        assert!(committed.pins.configs.is_empty());
     }
 }

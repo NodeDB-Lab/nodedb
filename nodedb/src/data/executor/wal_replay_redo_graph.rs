@@ -332,6 +332,8 @@ impl CoreLoop {
                 tenant_id: crate::types::TenantId::new(tenant_id),
                 database_id,
                 vshard_id,
+                // A replay orders against no client connection.
+                stream: crate::bridge::envelope::RequestStream::Internal,
                 plan,
                 deadline: std::time::Instant::now()
                     + crate::data::executor::deadline::REPLAY_DEADLINE,
@@ -348,6 +350,7 @@ impl CoreLoop {
                 resolved_now_ms: None,
                 commit_hlc: None,
                 system_ordinal: None,
+                config_pins: None,
                 admission: crate::bridge::envelope::Admission::Exempt(
                     crate::bridge::envelope::ExemptReason::AlreadyOrdered,
                 ),
@@ -431,6 +434,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         };
         WalRecord::new(WalRecordArgs {
             record_type: RecordType::TransactionRedo as u32,

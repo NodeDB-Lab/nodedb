@@ -95,8 +95,9 @@ fn text_row_context(op: &TextOp) -> RowContext {
 
 fn query_row_context(op: &QueryOp) -> RowContext {
     match op {
-        // A gather answers its child's rows unchanged.
+        // A gather or unbudgeted scan wrapper answers its child's rows unchanged.
         QueryOp::Exchange(exchange) => describe_row_context(&exchange.child),
+        QueryOp::UnbudgetedScan(inner) => describe_row_context(inner),
 
         // A post-processing tail, a provider scan, a set op, a join or an
         // aggregate answers relational rows: the gather flattens envelopes
@@ -161,6 +162,7 @@ mod tests {
             inputs: vec![scan(), scan()],
             op: nodedb_physical::physical_plan::SetOpKind::UnionDistinct,
             columns: vec![Vec::new(), Vec::new()],
+            computed: vec![Vec::new(), Vec::new()],
         });
         assert_eq!(describe_row_context(&plan), RowContext::Flat);
     }

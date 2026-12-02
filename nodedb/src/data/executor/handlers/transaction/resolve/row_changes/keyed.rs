@@ -22,6 +22,65 @@ use crate::wal::{EVERY_ROW, RedoRowChange, RedoRowKind};
 
 type CollKey = (DatabaseId, TenantId, String);
 
+/// Collected CRDT change targets from a streamed or in-memory plan walk.
+#[derive(Default)]
+pub(in crate::data::executor::handlers::transaction::resolve) struct CrdtChangeTargets {
+    pub staged_collections: BTreeSet<String>,
+    pub list_rows: BTreeSet<(String, String)>,
+    pub imported: BTreeSet<String>,
+}
+
+impl CrdtChangeTargets {
+    pub(in crate::data::executor::handlers::transaction::resolve) fn observe(
+        &mut self,
+        op: &CrdtOp,
+    ) {
+        match op {
+            CrdtOp::DocUpsert { collection, .. }
+            | CrdtOp::DocDelete { collection, .. }
+            | CrdtOp::DocDeleteMany { collection, .. }
+            | CrdtOp::DocTruncate { collection, .. } => {
+                self.staged_collections.insert(collection.to_string());
+            }
+            CrdtOp::ListInsert {
+                collection,
+                document_id,
+                ..
+            }
+            | CrdtOp::ListDelete {
+                collection,
+                document_id,
+                ..
+            }
+            | CrdtOp::ListMove {
+                collection,
+                document_id,
+                ..
+            } => {
+                self.list_rows
+                    .insert((collection.to_string(), document_id.clone()));
+            }
+            CrdtOp::ImportSnapshot { collection, .. } => {
+                self.imported.insert(collection.to_string());
+            }
+            CrdtOp::Read { .. }
+            | CrdtOp::Apply { .. }
+            | CrdtOp::ApplyAuthenticated { .. }
+            | CrdtOp::SetConstraints { .. }
+            | CrdtOp::DropConstraints { .. }
+            | CrdtOp::ReadConstraints { .. }
+            | CrdtOp::SetPolicy { .. }
+            | CrdtOp::GetPolicy { .. }
+            | CrdtOp::ReadAtVersion { .. }
+            | CrdtOp::GetVersionVector { .. }
+            | CrdtOp::ExportDelta { .. }
+            | CrdtOp::RestoreToVersion { .. }
+            | CrdtOp::CompactAtVersion { .. }
+            | CrdtOp::PreviewApply { .. } => {}
+        }
+    }
+}
+
 impl CoreLoop {
     /// Document rows. A bitemporal collection's row existed when it has a
     /// current version.
@@ -47,53 +106,33 @@ impl CoreLoop {
         plans: &[PhysicalPlan],
         changes: &mut dyn ChangeSink,
     ) -> crate::Result<()> {
-        let mut staged_collections = BTreeSet::new();
-        let mut list_rows: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut imported = BTreeSet::new();
+        let mut targets = CrdtChangeTargets::default();
         for plan in plans {
-            let PhysicalPlan::Crdt(op) = plan else {
-                continue;
-            };
-            match op {
-                CrdtOp::DocUpsert { collection, .. } | CrdtOp::DocDelete { collection, .. } => {
-                    staged_collections.insert(collection.to_string());
-                }
-                CrdtOp::ListInsert {
-                    collection,
-                    document_id,
-                    ..
-                }
-                | CrdtOp::ListDelete {
-                    collection,
-                    document_id,
-                    ..
-                }
-                | CrdtOp::ListMove {
-                    collection,
-                    document_id,
-                    ..
-                } => {
-                    list_rows.insert((collection.to_string(), document_id.clone()));
-                }
-                CrdtOp::ImportSnapshot { collection, .. } => {
-                    imported.insert(collection.to_string());
-                }
-                // Reads, policy and constraint changes and history maintenance
-                // change no row. A raw delta is refused inside a transaction.
-                _ => {}
+            if let PhysicalPlan::Crdt(op) = plan {
+                targets.observe(op);
             }
         }
-        for collection in &staged_collections {
+        self.emit_crdt_row_changes(scope, &targets, changes)
+    }
+
+    /// Emit CRDT row changes from pre-collected targets.
+    pub(in crate::data::executor::handlers::transaction::resolve) fn emit_crdt_row_changes(
+        &self,
+        scope: ResolveScope,
+        targets: &CrdtChangeTargets,
+        changes: &mut dyn ChangeSink,
+    ) -> crate::Result<()> {
+        for collection in &targets.staged_collections {
             self.overlay_document_changes(scope, collection, changes)?;
         }
         // A list row a staged upsert or delete of its collection already
         // named takes no second entry.
         let overlay = self.txn_overlays.get(&scope.txn_id);
-        for (collection, document_id) in list_rows {
+        for (collection, document_id) in &targets.list_rows {
             let named = match overlay {
-                Some(overlay) if staged_collections.contains(&collection) => overlay
+                Some(overlay) if targets.staged_collections.contains(collection) => overlay
                     .get_by_doc_id(
-                        &coll_key(scope, &collection),
+                        &coll_key(scope, collection),
                         &RowIdentity::from_user_key(document_id.as_str()),
                     )?
                     .is_some(),
@@ -101,15 +140,15 @@ impl CoreLoop {
             };
             if !named {
                 changes.push(RedoRowChange {
-                    collection,
-                    row: document_id,
+                    collection: collection.clone(),
+                    row: document_id.clone(),
                     kind: RedoRowKind::Update,
                 });
             }
         }
-        for collection in imported {
+        for collection in &targets.imported {
             changes.push(RedoRowChange {
-                collection,
+                collection: collection.clone(),
                 row: EVERY_ROW.to_owned(),
                 kind: RedoRowKind::Update,
             });

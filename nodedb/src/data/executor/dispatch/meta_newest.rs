@@ -40,7 +40,7 @@ impl CoreLoop {
     /// the newest-ordinal cache, whether or not it finished: a partial purge
     /// removed versions too.
     #[cfg(test)]
-    pub(super) fn dispatch_meta(
+    pub(in crate::data::executor) fn dispatch_meta(
         &mut self,
         task: &ExecutionTask,
         tid: u64,

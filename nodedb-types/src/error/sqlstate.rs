@@ -47,6 +47,12 @@ pub const FEATURE_NOT_SUPPORTED: &str = "0A000";
 /// [`AmbiguousSqlstate`].
 pub const CANNOT_DROP_DEFAULT_DATABASE: AmbiguousSqlstate = AmbiguousSqlstate("0A000");
 
+// ── Class 21 — Cardinality Violation ─────────────────────────────────────────
+
+/// `21000` — `cardinality_violation` (a scalar subquery used as an
+/// expression returned more than one row)
+pub const CARDINALITY_VIOLATION: &str = "21000";
+
 // ── Class 22 — Data Exception ────────────────────────────────────────────────
 
 /// `22000` — `data_exception` (a function received a value it cannot compute
@@ -160,9 +166,21 @@ pub const INVALID_PASSWORD: &str = "28P01";
 /// credential-failure meaning of `28000` — see [`AmbiguousSqlstate`].
 pub const AUTH_TOKEN_EXPIRED: AmbiguousSqlstate = AmbiguousSqlstate("28000");
 
+/// `25000` — `invalid_transaction_state`: a transaction-control statement
+/// ran where the block state refuses it.
+pub const INVALID_TRANSACTION_STATE: &str = "25000";
+
 /// `active_sql_transaction`: the statement cannot run inside a transaction
 /// block.
 pub const ACTIVE_SQL_TRANSACTION: &str = "25001";
+
+/// `25P01` — `no_active_sql_transaction`: the statement needs a transaction
+/// block, and none is open.
+pub const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
+
+/// `25P02` — `in_failed_sql_transaction`: the block is aborted, and only
+/// ROLLBACK or ROLLBACK TO SAVEPOINT run until it ends.
+pub const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
 
 /// `25006` — `read_only_sql_transaction`: a write targeted a read-only
 /// database, such as an unpromoted mirror.
@@ -173,6 +191,12 @@ pub const READ_ONLY_SQL_TRANSACTION: &str = "25006";
 /// `2BP01` — `dependent_objects_still_exist`: a DROP names an object that
 /// other objects depend on.
 pub const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
+
+// ── Class 3B — Savepoint Exception ───────────────────────────────────────────
+
+/// `3B001` — `invalid_savepoint_specification`: the named savepoint does
+/// not exist in the transaction block.
+pub const INVALID_SAVEPOINT_SPECIFICATION: &str = "3B001";
 
 // ── Class 3D — Invalid Catalog Name ──────────────────────────────────────────
 
@@ -214,6 +238,11 @@ pub const AMBIGUOUS_COLUMN: &str = "42702";
 /// `42803` — `grouping_error`: a grouped SELECT list reads a column that is
 /// neither a GROUP BY key nor inside an aggregate.
 pub const GROUPING_ERROR: &str = "42803";
+
+/// `42P10` — `invalid_column_reference`: a clause names a column or
+/// expression it cannot take, such as `DISTINCT ON` keys that do not match
+/// the leftmost ORDER BY keys.
+pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
 
 /// `42804` — `datatype_mismatch` (a literal the declared column type cannot
 /// represent, such as a column `DEFAULT` refused at `CREATE`)
@@ -435,6 +464,7 @@ mod tests {
             WARNING,
             NO_DATA,
             FEATURE_NOT_SUPPORTED,
+            CARDINALITY_VIOLATION,
             DATA_EXCEPTION,
             NUMERIC_VALUE_OUT_OF_RANGE,
             INVALID_DATETIME_FORMAT,
@@ -462,8 +492,12 @@ mod tests {
             TYPE_GUARD_VIOLATION,
             INVALID_AUTHORIZATION,
             INVALID_PASSWORD,
+            INVALID_TRANSACTION_STATE,
             ACTIVE_SQL_TRANSACTION,
+            NO_ACTIVE_SQL_TRANSACTION,
+            IN_FAILED_SQL_TRANSACTION,
             READ_ONLY_SQL_TRANSACTION,
+            INVALID_SAVEPOINT_SPECIFICATION,
             DEPENDENT_OBJECTS_STILL_EXIST,
             SERIALIZATION_FAILURE,
             INSUFFICIENT_PRIVILEGE,
@@ -471,6 +505,7 @@ mod tests {
             UNDEFINED_COLUMN,
             AMBIGUOUS_COLUMN,
             GROUPING_ERROR,
+            INVALID_COLUMN_REFERENCE,
             UNDEFINED_OBJECT,
             DATATYPE_MISMATCH,
             WRONG_OBJECT_TYPE,
@@ -538,12 +573,17 @@ mod tests {
         assert_eq!(UNDEFINED_COLUMN, "42703");
         assert_eq!(AMBIGUOUS_COLUMN, "42702");
         assert_eq!(GROUPING_ERROR, "42803");
+        assert_eq!(INVALID_COLUMN_REFERENCE, "42P10");
         assert_eq!(UNDEFINED_TABLE, "42P01");
         assert_eq!(INSUFFICIENT_PRIVILEGE, "42501");
         assert_eq!(BAD_COPY_FILE_FORMAT, "22P04");
         assert_eq!(QUERY_CANCELED.0, "57014");
         assert_eq!(INTERNAL_ERROR, "XX000");
         assert_eq!(FEATURE_NOT_SUPPORTED, "0A000");
+        assert_eq!(INVALID_TRANSACTION_STATE, "25000");
+        assert_eq!(NO_ACTIVE_SQL_TRANSACTION, "25P01");
+        assert_eq!(IN_FAILED_SQL_TRANSACTION, "25P02");
+        assert_eq!(INVALID_SAVEPOINT_SPECIFICATION, "3B001");
     }
 
     #[test]

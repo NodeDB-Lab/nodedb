@@ -53,6 +53,15 @@ error_codes! {
     TRANSACTION_ROLLBACK = 1030;
     /// The statement cannot run inside an explicit transaction block.
     ACTIVE_SQL_TRANSACTION = 1031;
+    /// The transaction block is aborted. Only ROLLBACK or ROLLBACK TO
+    /// SAVEPOINT run until the block ends.
+    IN_FAILED_SQL_TRANSACTION = 1032;
+    /// The statement needs a transaction block, and none is open.
+    NO_ACTIVE_SQL_TRANSACTION = 1033;
+    /// The named savepoint does not exist in the transaction block.
+    INVALID_SAVEPOINT_SPECIFICATION = 1034;
+    /// A transaction-control statement ran where the block state refuses it.
+    INVALID_TRANSACTION_STATE = 1035;
 
     // Read path (1100–1199)
     COLLECTION_NOT_FOUND = 1100;
@@ -108,6 +117,8 @@ error_codes! {
     DATETIME_FIELD_OVERFLOW = 1214;
     /// A value whose type the target type cannot hold.
     DATATYPE_MISMATCH = 1215;
+    /// A scalar subquery used as an expression returned more than one row.
+    CARDINALITY_VIOLATION = 1216;
 
     // Engine ops (1300–1399)
     ARRAY = 1300;

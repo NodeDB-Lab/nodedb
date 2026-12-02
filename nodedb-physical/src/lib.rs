@@ -19,4 +19,5 @@ pub mod physical_task;
 pub mod visitor;
 
 pub use error::{ConvertError, FieldsBodyError};
+pub use physical_plan::StagedClassifyPage;
 pub use visitor::{PhysicalTaskVisitor, dispatch};

@@ -5,8 +5,8 @@
 //! - array DDL, which proposes a replicated catalog entry;
 //! - a cluster array op, which this node's array coordinator routes to the
 //!   shards that own its cells;
-//! - `INSERT ... SELECT`, an unresolved `MERGE` or `UPDATE ... FROM`, and a
-//!   governed columnar predicate write, which issue their own writes.
+//! - an unresolved `MERGE` or `UPDATE ... FROM`, and a governed columnar
+//!   predicate write, which issue their own writes.
 //!
 //! None of these is a clone-write shape, so each is authorized without the
 //! clone-write check.
@@ -59,50 +59,30 @@ pub(super) async fn run_orchestrated(
         }));
     }
 
-    let response = if let PhysicalPlan::Document(DocumentOp::InsertSelect { .. }) = &task.plan {
-        crate::control::insert_select::run_authorized_insert_select(shared, authorize()?).await
-    } else if let PhysicalPlan::Document(DocumentOp::Merge {
-        target_collection: _,
-        source: _,
-        source_alias: _,
-        target_join_col: _,
-        source_join_col: _,
-        clauses: _,
-        returning: _,
-        resolved_inserts: None,
-        resolved_insert_identities: _,
-        source_rows: _,
-        rls_filters: _,
-        rls_write_check: _,
-        resolved_sum_targets: _,
-        declared_primary_key: _,
-        target_system_time: _,
-    }) = &task.plan
-    {
-        crate::control::merge_orchestrator::run_authorized_merge(shared, authorize()?).await
-    } else if let PhysicalPlan::Document(DocumentOp::UpdateFromJoin {
-        target_collection: _,
-        source: _,
-        source_alias: _,
-        target_join_col: _,
-        source_join_col: _,
-        updates: _,
-        target_filters: _,
-        returning: _,
-        source_rows: None,
-        rls_filters: _,
-        rls_write_check: _,
-        resolved_sum_targets: _,
-        declared_primary_key: _,
-        target_system_time: _,
-    }) = &task.plan
-    {
-        crate::control::update_from_join_orchestrator::run_authorized_update_from_join(
-            shared,
-            authorize()?,
+    if matches!(
+        &task.plan,
+        PhysicalPlan::Document(
+            DocumentOp::InsertSelect { .. }
+                | DocumentOp::Merge {
+                    resolved_inserts: None,
+                    ..
+                }
+                | DocumentOp::UpdateFromJoin {
+                    source_rows: None,
+                    ..
+                }
         )
-        .await
-    } else if let Some(resolver) = crate::control::write_resolve::resolver_for_plan(&task.plan) {
+    ) {
+        return Err(gateway_error(crate::Error::Internal {
+            detail: "autocommit INSERT ... SELECT / MERGE / UPDATE ... FROM must execute inside \
+                     an implicit transaction"
+                .into(),
+        }));
+    }
+
+    let response = if let Some(resolver) =
+        crate::control::write_resolve::resolver_for_plan(&task.plan)
+    {
         crate::control::write_resolve::run_authorized_write_resolve(shared, authorize()?, resolver)
             .await
     } else {

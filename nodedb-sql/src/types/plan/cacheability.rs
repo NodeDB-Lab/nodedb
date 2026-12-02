@@ -153,10 +153,24 @@ impl SqlPlan {
                     eligibility.combine(plan.cache_eligibility())
                 }),
             Self::Subquery { input, .. } => input.cache_eligibility(),
-            Self::LateralTopK(LateralTopKPlan { outer, .. }) => outer.cache_eligibility(),
-            Self::LateralLoop(LateralLoopPlan { outer, inner, .. }) => {
-                outer.cache_eligibility().combine(inner.cache_eligibility())
-            }
+            Self::LateralTopK(LateralTopKPlan {
+                outer,
+                on_subqueries,
+                ..
+            }) => on_subqueries
+                .iter()
+                .fold(outer.cache_eligibility(), |eligibility, on| {
+                    eligibility.combine(on.plan.cache_eligibility())
+                }),
+            Self::LateralLoop(LateralLoopPlan {
+                outer,
+                inner,
+                on_subqueries,
+                ..
+            }) => on_subqueries.iter().fold(
+                outer.cache_eligibility().combine(inner.cache_eligibility()),
+                |eligibility, on| eligibility.combine(on.plan.cache_eligibility()),
+            ),
             Self::ConstantResult { .. }
             | Self::Scan { .. }
             | Self::PointGet { .. }
@@ -220,6 +234,7 @@ mod tests {
             collection: "docs".into(),
             engine,
             assignments: Vec::new(),
+            valid_time: Default::default(),
             filters: Vec::new(),
             target_keys,
             returning: None,

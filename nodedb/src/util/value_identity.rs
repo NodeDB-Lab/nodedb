@@ -45,13 +45,17 @@ pub fn canonical_text(values: &[Value]) -> crate::Result<String> {
 
 /// The identity of one row object, plain or native, compared by column
 /// name: a sorted set of name/value pairs. Column order and encoding do not
-/// change it.
+/// change it. A working key a plan adds for its own use is left out.
 pub fn named_row_identity(row: &[u8]) -> crate::Result<Vec<String>> {
     let view = ObjectView::new(row).map_err(|e| row_error(row, e))?;
     let mut parts = Vec::new();
     for entry in view.fields() {
         let (key, bytes) = entry.map_err(|e| row_error(row, e))?;
         let value = view.decode_value(bytes).map_err(|e| row_error(row, e))?;
+        // A working key is no part of the row a client sees.
+        if nodedb_query::working_field::is_working_field(key) {
+            continue;
+        }
         parts.push(canonical_text(&[
             Value::String(key.to_owned()),
             ordered(value),
@@ -98,6 +102,18 @@ mod tests {
         ]))
         .unwrap();
         assert_ne!(text, five);
+    }
+
+    /// A row a `DISTINCT ON` numbered equals the same row without the number.
+    #[test]
+    fn a_working_key_is_no_part_of_the_identity() {
+        let ranked = named_row_identity(&native(vec![
+            ("v", Value::Integer(5)),
+            ("\0\0distinct_on_row", Value::Integer(1)),
+        ]))
+        .unwrap();
+        let plain = named_row_identity(&native(vec![("v", Value::Integer(5))])).unwrap();
+        assert_eq!(ranked, plain);
     }
 
     #[test]

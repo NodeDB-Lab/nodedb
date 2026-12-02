@@ -5,6 +5,7 @@ use tracing::debug;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::doc_format;
 use crate::data::executor::handlers::spatial_refine::{
     SpatialHit, apply_predicate, extract_geometry, hit_rows, mixed_srid_error, project_doc,
@@ -63,33 +64,33 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, crate::Error::from(e)),
         };
 
+        let deadline = DeadlineCheck::for_task(task);
+
         // The predicate is evaluated after the read, so the read cannot stop
         // at a multiple of the limit: a match past that prefix would be
         // silently missed. Every row is read under the scan byte budget, and
         // a collection past it fails loudly.
-        let budget = self.query_tuning.max_scan_result_bytes;
-        let scan_limit =
-            crate::data::executor::handlers::scan_budget::fetch_limit_for(usize::MAX, 0, budget);
         let entries = match self.spatial_scan_rows(
             task.request.database_id.as_u64(),
             tid,
             collection,
-            scan_limit,
+            self.effective_scan_budget_bytes(),
             cut.at,
+            &deadline,
         ) {
             Ok(e) => e,
             Err(e) => {
                 return self.response_error(task, ErrorCode::from(e));
             }
         };
-        if crate::data::executor::handlers::scan_budget::scan_bytes_exceeded(&entries, budget) {
-            return self.response_error(task, ErrorCode::ResourcesExhausted);
-        }
 
         let identity_column =
             self.identity_column(task.request.database_id.as_u64(), tid, collection);
         let mut results = Vec::new();
         for (doc_id, doc_bytes) in &entries {
+            if deadline.expired() {
+                return self.response_error(task, ErrorCode::DeadlineExceeded);
+            }
             if results.len() >= limit {
                 break;
             }

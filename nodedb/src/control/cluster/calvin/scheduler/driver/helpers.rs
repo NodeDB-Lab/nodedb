@@ -61,8 +61,8 @@ pub(super) fn decode_lock_key(wire: &LockKeyWire) -> LockKey {
 
 /// The lock table a key expansion is for.
 ///
-/// Only graph lock pairs read the site. Every other key set locks on every
-/// participant.
+/// Graph lock pairs and explicit-vShard [`EngineKeySet::Collection`] entries
+/// read the site. Every other key set locks on every participant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LockSite {
     /// The lock table of one vShard: it locks the pairs homed on it.
@@ -255,8 +255,18 @@ fn add_key_set(
             }
         }
         // Each participating vShard's lock table holds the whole array on
-        // that vShard. A whole-collection key set covers the collection.
-        EngineKeySet::Array { .. } | EngineKeySet::Collection { .. } => {
+        // that vShard. A whole-collection key set locks on every participant
+        // when `vshards` is empty, or only on the named vShards otherwise.
+        EngineKeySet::Array { .. } => {
+            request(keys, whole, row_mode);
+            return;
+        }
+        EngineKeySet::Collection { vshards, .. } => {
+            if !vshards.is_empty()
+                && matches!(site, LockSite::On(v) if !vshards.as_slice().contains(&v))
+            {
+                return;
+            }
             request(keys, whole, row_mode);
             return;
         }
@@ -473,5 +483,74 @@ mod tests {
         assert_eq!(on(LockSite::On(3)), vec![(9, 9), (1, 2), (4, 5)]);
         assert_eq!(on(LockSite::On(5)), vec![(9, 9)]);
         assert_eq!(on(LockSite::Everywhere).len(), 5);
+    }
+
+    #[test]
+    fn collection_with_explicit_vshards_locks_only_on_named_sites() {
+        use nodedb_cluster::calvin::types::{
+            EngineKeySet, ReadWriteSet, SortedVec, VersionedReadSet,
+        };
+
+        let tx_class = TxClass::new(
+            ReadWriteSet::new(vec![EngineKeySet::Collection {
+                collection: "r".to_owned(),
+                vshards: SortedVec::new(vec![2]),
+            }]),
+            ReadWriteSet::new(vec![
+                EngineKeySet::Collection {
+                    collection: "g".to_owned(),
+                    vshards: SortedVec::new(vec![2, 3]),
+                },
+                EngineKeySet::Collection {
+                    collection: "all".to_owned(),
+                    vshards: SortedVec::new(Vec::new()),
+                },
+            ]),
+            Vec::new(),
+            TenantId::new(1),
+            None,
+            VersionedReadSet::default(),
+        )
+        .expect("valid TxClass");
+
+        let txn = SequencedTxn {
+            epoch: 1,
+            position: 0,
+            tx_class: Arc::new(tx_class),
+            epoch_system_ms: 1_700_000_000_000,
+            epoch_vshard_txn_count: 1,
+            lock_owner: None,
+            local_plans: None,
+        };
+
+        let key_g = LockKey::Collection {
+            collection: Arc::from("g"),
+        };
+        let key_r = LockKey::Collection {
+            collection: Arc::from("r"),
+        };
+        let key_all = LockKey::Collection {
+            collection: Arc::from("all"),
+        };
+
+        let on1 = expand_rw_set(&txn, LockSite::On(1));
+        assert!(!on1.contains_key(&key_g));
+        assert!(!on1.contains_key(&key_r));
+        assert_eq!(on1.get(&key_all), Some(&LockMode::Exclusive));
+
+        let on2 = expand_rw_set(&txn, LockSite::On(2));
+        assert_eq!(on2.get(&key_g), Some(&LockMode::Exclusive));
+        assert_eq!(on2.get(&key_r), Some(&LockMode::Shared));
+        assert_eq!(on2.get(&key_all), Some(&LockMode::Exclusive));
+
+        let on3 = expand_rw_set(&txn, LockSite::On(3));
+        assert_eq!(on3.get(&key_g), Some(&LockMode::Exclusive));
+        assert!(!on3.contains_key(&key_r));
+        assert_eq!(on3.get(&key_all), Some(&LockMode::Exclusive));
+
+        let everywhere = expand_rw_set(&txn, LockSite::Everywhere);
+        assert_eq!(everywhere.get(&key_g), Some(&LockMode::Exclusive));
+        assert_eq!(everywhere.get(&key_r), Some(&LockMode::Shared));
+        assert_eq!(everywhere.get(&key_all), Some(&LockMode::Exclusive));
     }
 }

@@ -38,6 +38,7 @@ fn multi_core_broadcast_inner_join() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -50,6 +51,7 @@ fn multi_core_broadcast_inner_join() {
             &mut core1.tx,
             &mut core1.rx,
             PhysicalPlan::Kv(KvOp::Put {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: nodedb_types::QualifiedCollection::new(
                     nodedb_types::DatabaseId::DEFAULT,
                     "prefs",
@@ -85,6 +87,7 @@ fn multi_core_broadcast_inner_join() {
             match_pattern: None,
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            sync_envelopes: false,
         }),
     );
 
@@ -138,6 +141,7 @@ fn multi_core_broadcast_inner_join() {
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             }))),
             left_bitmap: None,
             right_bitmap: None,
@@ -202,6 +206,7 @@ fn multi_core_broadcast_left_join() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -213,6 +218,7 @@ fn multi_core_broadcast_left_join() {
             &mut core1.tx,
             &mut core1.rx,
             PhysicalPlan::Kv(KvOp::Put {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: nodedb_types::QualifiedCollection::new(
                     nodedb_types::DatabaseId::DEFAULT,
                     "prefs",
@@ -247,6 +253,7 @@ fn multi_core_broadcast_left_join() {
             match_pattern: None,
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            sync_envelopes: false,
         }),
     );
 
@@ -288,6 +295,7 @@ fn multi_core_broadcast_left_join() {
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             }))),
             left_bitmap: None,
             right_bitmap: None,
@@ -339,6 +347,7 @@ fn multi_core_broadcast_merge_simulation() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -361,6 +370,7 @@ fn multi_core_broadcast_merge_simulation() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
         );
     }
@@ -373,6 +383,7 @@ fn multi_core_broadcast_merge_simulation() {
             &mut core0.tx,
             &mut core0.rx,
             PhysicalPlan::Kv(KvOp::Put {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: nodedb_types::QualifiedCollection::new(
                     nodedb_types::DatabaseId::DEFAULT,
                     "prefs",
@@ -394,6 +405,7 @@ fn multi_core_broadcast_merge_simulation() {
             &mut core1.tx,
             &mut core1.rx,
             PhysicalPlan::Kv(KvOp::Put {
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                 collection: nodedb_types::QualifiedCollection::new(
                     nodedb_types::DatabaseId::DEFAULT,
                     "prefs",
@@ -424,6 +436,7 @@ fn multi_core_broadcast_merge_simulation() {
         match_pattern: None,
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        sync_envelopes: false,
     });
     let payload0 = send_ok(
         &mut core0.core,
@@ -480,6 +493,7 @@ fn multi_core_broadcast_merge_simulation() {
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             }))),
             left_bitmap: None,
             right_bitmap: None,

@@ -9,55 +9,77 @@ use std::collections::HashSet;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::doc_format;
 use crate::data::executor::doc_format::encode_typed_resolved_body as encode_doc_body;
+use crate::data::executor::handlers::transaction::redo_apply::fit_stored_rewrite;
 use crate::engine::document::store::{RowIdentity, StorageKey};
 use nodedb_physical::physical_plan::document::merge_types::{
-    MergeActionOp, MergeClauseKind as MergeClauseKindOp,
+    MergeActionOp, MergeClauseKind as MergeClauseKindOp, MergeClauseOp,
 };
 
 use super::super::identity_guard::IdentitySnapshot;
+use super::super::join_source_map::JoinSource;
 use super::super::merge::MergeParams;
 use super::super::merge_helpers::{
     MergeTarget, build_insert_doc, build_merged, build_update_doc, find_arm,
 };
 
 /// A matched / not-matched-by-source UPDATE arm resolved to a rewrite.
-pub(super) struct MergeUpdate {
+pub(in crate::data::executor) struct MergeUpdate {
     /// Existing target row's storage key.
-    pub(super) key: StorageKey,
+    pub(in crate::data::executor) key: StorageKey,
     /// Post-update document as MessagePack (pre-strict-encoding).
-    pub(super) body: Vec<u8>,
+    pub(in crate::data::executor) body: Vec<u8>,
     /// The target row as it stood BEFORE the arm, as MessagePack. An UPDATE
     /// arm's materialized-sum delta is the difference between the two images —
     /// without both, the arm's whole new value gets credited on top.
-    pub(super) old_body: Vec<u8>,
+    pub(in crate::data::executor) old_body: Vec<u8>,
     /// The fields the arm assigns. Typeguards judge them and the fields a
     /// guard injects.
-    pub(super) assigned: Vec<String>,
+    pub(in crate::data::executor) assigned: Vec<String>,
     /// The row's place in the join's output order (see [`MergePlanActions`]).
-    pub(super) ordinal: u64,
+    pub(in crate::data::executor) ordinal: u64,
 }
 
 /// A matched / not-matched-by-source DELETE arm resolved to a removal.
-pub(super) struct MergeDelete {
-    pub(super) key: StorageKey,
+pub(in crate::data::executor) struct MergeDelete {
+    pub(in crate::data::executor) key: StorageKey,
     /// The deleted target row as MessagePack, so the Control-Plane expander can
     /// extract its primary key when rewriting the delete into a concrete
     /// `PointDelete` for an in-transaction MERGE at COMMIT.
-    pub(super) body: Vec<u8>,
+    pub(in crate::data::executor) body: Vec<u8>,
     /// The row's place in the join's output order (see [`MergePlanActions`]).
-    pub(super) ordinal: u64,
+    pub(in crate::data::executor) ordinal: u64,
 }
 
 /// A NOT-MATCHED INSERT arm resolved to a new row.
-pub(super) struct MergeInsert {
+pub(in crate::data::executor) struct MergeInsert {
     /// The source row's id (its position in the shipped source) — the key
     /// the orchestrator's surrogate map is keyed by. Unique per row, NULL
     /// join keys included.
-    pub(super) join_key: String,
+    pub(in crate::data::executor) join_key: String,
     /// New document as MessagePack (pre-strict-encoding).
-    pub(super) body: Vec<u8>,
+    pub(in crate::data::executor) body: Vec<u8>,
     /// The row's place in the join's output order (see [`MergePlanActions`]).
-    pub(super) ordinal: u64,
+    pub(in crate::data::executor) ordinal: u64,
+}
+
+/// Resolved target-row action returned by [`CoreLoop::classify_merge_target_row`].
+pub(in crate::data::executor) enum MergeTargetAction {
+    Update(MergeUpdate),
+    Delete(MergeDelete),
+}
+
+/// Shared read-only context for per-row MERGE classification.
+pub(in crate::data::executor) struct MergeRowCtx<'a> {
+    pub target_collection: &'a str,
+    pub source_alias: &'a str,
+    pub target_join_col: &'a str,
+    pub clauses: &'a [MergeClauseOp],
+    pub strict_schema: &'a Option<nodedb_types::columnar::StrictSchema>,
+    pub identity_column: &'a str,
+    pub config_key: &'a (crate::types::DatabaseId, crate::types::TenantId, String),
+    pub declared_primary_key: Option<&'a str>,
+    pub total_source_rows: u64,
+    pub crs: &'a nodedb_crs::CrsContext<'a>,
 }
 
 /// The full resolved action set of a MERGE against a consistent read snapshot.
@@ -71,6 +93,18 @@ pub(super) struct MergePlanActions {
     pub(super) updates: Vec<MergeUpdate>,
     pub(super) deletes: Vec<MergeDelete>,
     pub(super) inserts: Vec<MergeInsert>,
+}
+
+/// Extract `column` from a decoded target document, falling back to the
+/// trailing segment of a dotted column name (`alias.field`).
+fn target_join_field<'a>(
+    row: &'a nodedb_types::Value,
+    column: &str,
+) -> Option<&'a nodedb_types::Value> {
+    if let Some(v) = row.get(column) {
+        return Some(v);
+    }
+    column.rsplit_once('.').and_then(|(_, bare)| row.get(bare))
 }
 
 /// A stored target row: its typed value, which an arm's body is built
@@ -142,127 +176,58 @@ impl CoreLoop {
             params.target_cut,
         )?;
         let identity_column = self.identity_column(database_id, tid, params.target_collection);
+        let config_key = (
+            crate::types::DatabaseId::new(database_id),
+            crate::types::TenantId::new(tid),
+            params.target_collection.to_string(),
+        );
 
         let mut updates: Vec<MergeUpdate> = Vec::new();
         let mut deletes: Vec<MergeDelete> = Vec::new();
-        let mut matched_source_rows: HashSet<&str> = HashSet::new();
-        // Stand-in "no source row" document for NOT-MATCHED-BY-SOURCE arms,
-        // matching the legacy walk's `&serde_json::Value::Null`.
-        let null_source = serde_json::Value::Null;
+        let mut matched_source_rows: HashSet<u64> = HashSet::new();
         let crs = self.crs_context();
+        let row_ctx = MergeRowCtx {
+            target_collection: params.target_collection,
+            source_alias: params.source_alias,
+            target_join_col: params.target_join_col,
+            clauses: params.clauses,
+            strict_schema: &strict_schema,
+            identity_column: &identity_column,
+            config_key: &config_key,
+            declared_primary_key: params.declared_primary_key,
+            total_source_rows: u64::try_from(source.rows().len()).unwrap_or(u64::MAX),
+            crs: &crs,
+        };
 
-        let source_rows = source.rows().len();
         for (position, (key, bytes)) in target_docs.iter().enumerate() {
-            let key = *key;
-            let identity = key.to_identity();
-            let target = decode_target(&identity, bytes, &strict_schema, &identity_column)?;
-            let target_doc = &target.doc;
-            // The source row whose join key a WHERE `=` would match.
-            let (arm_kind, source_doc, ordinal): (MergeClauseKindOp, &serde_json::Value, usize) =
-                if let Some(source_row) = source.probe(target_doc.get(params.target_join_col)) {
-                    matched_source_rows.insert(source_row.id.as_str());
-                    (
-                        MergeClauseKindOp::Matched,
-                        &source_row.doc,
-                        source_row.index,
-                    )
-                } else {
-                    (
-                        MergeClauseKindOp::NotMatchedBySource,
-                        &null_source,
-                        source_rows.saturating_add(position),
-                    )
-                };
-            let ordinal = u64::try_from(ordinal).unwrap_or(u64::MAX);
-
-            // MATCHED selects against the merged doc; NOT-MATCHED-BY-SOURCE
-            // selects against the target alone (no source row).
-            let context = if arm_kind == MergeClauseKindOp::Matched {
-                build_merged(target_doc, source_doc, params.source_alias)
-            } else {
-                target_doc.clone()
-            };
-
-            if let Some(arm) = find_arm(params.clauses, arm_kind, &context, &crs)? {
-                match &arm.action {
-                    MergeActionOp::Update { updates: upd } => {
-                        // A strict target already refuses a NULL primary key
-                        // at encode time; the guard only needs to run here
-                        // for schemaless.
-                        let pk = if strict_schema.is_none() {
-                            params.declared_primary_key
-                        } else {
-                            None
-                        };
-                        let updated = build_update_doc(
-                            params.target_collection,
-                            MergeTarget {
-                                typed: &target.typed,
-                                doc: target_doc,
-                            },
-                            source_doc,
-                            params.source_alias,
-                            upd,
-                            pk,
-                            &crs,
-                        )?;
-                        IdentitySnapshot::capture(
-                            strict_schema.as_ref(),
-                            params.declared_primary_key,
-                            upd,
-                            target_doc,
-                        )
-                        .check_unchanged(
-                            params.target_collection,
-                            &serde_json::Value::from(updated.clone()),
-                        )?;
-                        updates.push(MergeUpdate {
-                            key,
-                            body: encode_doc_body(&updated)?,
-                            old_body: encode_doc_body(&target.typed)?,
-                            assigned: crate::data::executor::handlers::write_body::assigned_names(
-                                upd,
-                            ),
-                            ordinal,
-                        });
-                    }
-                    MergeActionOp::Delete => deletes.push(MergeDelete {
-                        key,
-                        body: encode_doc_body(&target.typed)?,
-                        ordinal,
-                    }),
-                    // INSERT is not a target-row arm; DoNothing is a no-op.
-                    MergeActionOp::Insert { .. } | MergeActionOp::DoNothing => {}
-                }
+            let (matched_idx, action) =
+                self.classify_merge_target_row(&row_ctx, &source, *key, bytes, position)?;
+            if let Some(idx) = matched_idx {
+                matched_source_rows.insert(idx);
+            }
+            match action {
+                Some(MergeTargetAction::Update(u)) => updates.push(u),
+                Some(MergeTargetAction::Delete(d)) => deletes.push(d),
+                None => {}
             }
         }
 
-        // Unmatched source rows → NOT-MATCHED INSERT arms. A source row whose
+        // Unmatched source rows -> NOT-MATCHED INSERT arms. A source row whose
         // join key is NULL matches no target row, so it is NOT MATCHED too.
         let mut inserts: Vec<MergeInsert> = Vec::new();
         for source_row in source.rows() {
-            if matched_source_rows.contains(source_row.id.as_str()) {
+            let src_idx = u64::try_from(source_row.index).unwrap_or(u64::MAX);
+            if matched_source_rows.contains(&src_idx) {
                 continue;
             }
-            if let Some(arm) = find_arm(
+            if let Some(ins) = classify_merge_insert_row(
                 params.clauses,
-                MergeClauseKindOp::NotMatched,
-                &source_row.doc,
+                params.source_alias,
                 &crs,
-            )? && let MergeActionOp::Insert { columns, values } = &arm.action
-            {
-                let body = encode_doc_body(&build_insert_doc(
-                    columns,
-                    values,
-                    &source_row.doc,
-                    params.source_alias,
-                    &crs,
-                )?)?;
-                inserts.push(MergeInsert {
-                    join_key: source_row.id.clone(),
-                    body,
-                    ordinal: u64::try_from(source_row.index).unwrap_or(u64::MAX),
-                });
+                src_idx,
+                &source_row.doc,
+            )? {
+                inserts.push(ins);
             }
         }
 
@@ -272,4 +237,169 @@ impl CoreLoop {
             inserts,
         })
     }
+
+    /// Classify one MERGE target row against `source` (and evaluate
+    /// `WHEN MATCHED` / `WHEN NOT MATCHED BY SOURCE` arms).
+    /// Returns `(matched_source_index, Option<MergeTargetAction>)`.
+    pub(in crate::data::executor) fn classify_merge_target_row(
+        &self,
+        ctx: &MergeRowCtx<'_>,
+        source: &JoinSource,
+        key: StorageKey,
+        bytes: &[u8],
+        not_matched_pos: usize,
+    ) -> crate::Result<(Option<u64>, Option<MergeTargetAction>)> {
+        let identity = key.to_identity();
+        let target = decode_target(&identity, bytes, ctx.strict_schema, ctx.identity_column)?;
+        let (arm_kind, matched_idx, source_doc, ordinal): (
+            MergeClauseKindOp,
+            Option<u64>,
+            &serde_json::Value,
+            u64,
+        ) = if let Some(source_row) =
+            source.probe(target_join_field(&target.typed, ctx.target_join_col))?
+        {
+            let idx = u64::try_from(source_row.index).unwrap_or(u64::MAX);
+            (MergeClauseKindOp::Matched, Some(idx), &source_row.doc, idx)
+        } else {
+            let ord = ctx
+                .total_source_rows
+                .saturating_add(u64::try_from(not_matched_pos).unwrap_or(u64::MAX));
+            (
+                MergeClauseKindOp::NotMatchedBySource,
+                None,
+                &serde_json::Value::Null,
+                ord,
+            )
+        };
+        let action =
+            self.eval_merge_target_arm(ctx, key, bytes, &target, arm_kind, source_doc, ordinal)?;
+        Ok((matched_idx, action))
+    }
+
+    /// Classify one MERGE target row whose join key is already known to match
+    /// no source row (such as a NULL or missing join key) under
+    /// `WHEN NOT MATCHED BY SOURCE`.
+    pub(in crate::data::executor) fn classify_merge_target_not_matched_by_source(
+        &self,
+        ctx: &MergeRowCtx<'_>,
+        key: StorageKey,
+        bytes: &[u8],
+        not_matched_pos: usize,
+    ) -> crate::Result<Option<MergeTargetAction>> {
+        let identity = key.to_identity();
+        let target = decode_target(&identity, bytes, ctx.strict_schema, ctx.identity_column)?;
+        let ordinal = ctx
+            .total_source_rows
+            .saturating_add(u64::try_from(not_matched_pos).unwrap_or(u64::MAX));
+        self.eval_merge_target_arm(
+            ctx,
+            key,
+            bytes,
+            &target,
+            MergeClauseKindOp::NotMatchedBySource,
+            &serde_json::Value::Null,
+            ordinal,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_merge_target_arm(
+        &self,
+        ctx: &MergeRowCtx<'_>,
+        key: StorageKey,
+        bytes: &[u8],
+        target: &DecodedTarget,
+        arm_kind: MergeClauseKindOp,
+        source_doc: &serde_json::Value,
+        ordinal: u64,
+    ) -> crate::Result<Option<MergeTargetAction>> {
+        let target_doc = &target.doc;
+        let context = if arm_kind == MergeClauseKindOp::Matched {
+            build_merged(target_doc, source_doc, ctx.source_alias)
+        } else {
+            target_doc.clone()
+        };
+
+        let Some(arm) = find_arm(ctx.clauses, arm_kind, &context, ctx.crs)? else {
+            return Ok(None);
+        };
+        match &arm.action {
+            MergeActionOp::Update { updates: upd } => {
+                let pk = if ctx.strict_schema.is_none() {
+                    ctx.declared_primary_key
+                } else {
+                    None
+                };
+                let mut updated = build_update_doc(
+                    ctx.target_collection,
+                    MergeTarget {
+                        typed: &target.typed,
+                        doc: target_doc,
+                    },
+                    source_doc,
+                    ctx.source_alias,
+                    upd,
+                    pk,
+                    ctx.crs,
+                )?;
+                IdentitySnapshot::capture(
+                    ctx.strict_schema.as_ref(),
+                    ctx.declared_primary_key,
+                    upd,
+                    target_doc,
+                )
+                .check_unchanged(
+                    ctx.target_collection,
+                    &serde_json::Value::from(updated.clone()),
+                )?;
+                let assigned = crate::data::executor::handlers::write_body::assigned_names(upd);
+                if let nodedb_types::Value::Object(fields) = &mut updated
+                    && let Some(schema) = self.write_rewrite_schema(ctx.config_key, bytes)?
+                {
+                    fit_stored_rewrite(schema, fields, &assigned);
+                }
+                Ok(Some(MergeTargetAction::Update(MergeUpdate {
+                    key,
+                    body: encode_doc_body(&updated)?,
+                    old_body: encode_doc_body(&target.typed)?,
+                    assigned,
+                    ordinal,
+                })))
+            }
+            MergeActionOp::Delete => Ok(Some(MergeTargetAction::Delete(MergeDelete {
+                key,
+                body: encode_doc_body(&target.typed)?,
+                ordinal,
+            }))),
+            MergeActionOp::Insert { .. } | MergeActionOp::DoNothing => Ok(None),
+        }
+    }
+}
+
+/// Evaluate `WHEN NOT MATCHED` for one unmatched source row.
+pub(in crate::data::executor) fn classify_merge_insert_row(
+    clauses: &[MergeClauseOp],
+    source_alias: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+    source_index: u64,
+    source_doc: &serde_json::Value,
+) -> crate::Result<Option<MergeInsert>> {
+    if let Some(arm) = find_arm(clauses, MergeClauseKindOp::NotMatched, source_doc, crs)?
+        && let MergeActionOp::Insert { columns, values } = &arm.action
+    {
+        let body = encode_doc_body(&build_insert_doc(
+            columns,
+            values,
+            source_doc,
+            source_alias,
+            crs,
+        )?)?;
+        return Ok(Some(MergeInsert {
+            join_key: source_index.to_string(),
+            body,
+            ordinal: source_index,
+        }));
+    }
+    Ok(None)
 }

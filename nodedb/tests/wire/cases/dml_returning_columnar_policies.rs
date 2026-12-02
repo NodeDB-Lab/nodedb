@@ -21,17 +21,6 @@ const PASSWORD: &str = "columnar-returning-secret-33";
 /// `FOR ROLE` binds against.
 const ROLE: &str = "readwrite";
 
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
-}
-
 /// Rows `user` sees from `sql`, each row's columns joined by `|`.
 async fn rows_as(server: &TestServer, user: &str, sql: &str) -> Vec<String> {
     let (client, handle) = server
@@ -68,7 +57,7 @@ async fn seed(server: &TestServer, collection: &str, user: &str) {
         ))
         .await
         .unwrap_or_else(|e| panic!("create {collection}: {e}"));
-    create_user(server, user).await;
+    server.create_user(user, PASSWORD, ROLE).await;
     server
         .exec(&format!(
             "CREATE RLS POLICY {collection}_owner ON {collection} FOR READ \

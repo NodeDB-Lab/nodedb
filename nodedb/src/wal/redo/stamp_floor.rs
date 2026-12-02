@@ -353,6 +353,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         }
     }
 
@@ -435,6 +436,7 @@ mod tests {
                 0u64,
                 None::<u64>,
                 4u32,
+                Vec::<nodedb_physical::physical_plan::DeclaredColumn>::new(),
             ))
             .expect("encode"),
         );
@@ -531,6 +533,7 @@ mod tests {
             collection: "m".into(),
             system_from: Some(20),
             erase_history: false,
+            provenance: None,
         };
         let mut redo = record(vec![
             sub(

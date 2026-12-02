@@ -396,7 +396,8 @@ pub fn find_materialized_sum_bindings<S: CollectionSource + ?Sized>(
                     value_expr: def.value_expr.clone(),
                     // `target_coll` is the collection the binding writes into,
                     // so its declared key names the target row.
-                    declared_primary_key: target_coll.declared_primary_key.clone(),
+                    // A document target declares at most one key column.
+                    declared_primary_key: target_coll.single_declared_key().map(str::to_string),
                 });
             }
         }

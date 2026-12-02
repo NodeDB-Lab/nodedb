@@ -12,18 +12,19 @@
 //! INSERT applies ([`RowIdentity::of_stored_row`]): the declared primary key's
 //! body value, else the `id` body value, else the storage surrogate. The rule
 //! reads only the row and the replicated collection descriptor, so every node
-//! derives the same keys, with no surrogate binding and no RPC. A KV row
-//! carries its key itself.
+//! derives the same keys, with no surrogate binding and no RPC. A KV row is
+//! named by its real KV key, never by a body field (see `kv_read`).
 //!
 //! Only a plain row scan qualifies. A projected, computed, or aggregated row
 //! does not carry the full body, and its `id` can be a user column.
 
 use std::collections::HashSet;
 
-use nodedb_physical::physical_plan::{DocumentOp, KvOp, PhysicalPlan, QueryOp};
+use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan, QueryOp};
 use nodedb_query::msgpack_scan;
 use nodedb_types::{RowIdentity, StorageKey};
 
+use super::kv_read::{KvRead, kv_leaf, kv_read};
 use crate::control::server::response_shape::kv::apply_kv_wrap;
 
 /// Which key a plain row scan's rows carry.
@@ -31,8 +32,14 @@ use crate::control::server::response_shape::kv::apply_kv_wrap;
 pub(super) enum RowScan {
     /// `{id, data}` rows: `id` is the storage key, `data` the full body.
     Document,
-    /// Rows carrying their KV `key`.
-    Kv,
+    /// Batch-get `{key, value}` rows. The response shaper pairs each row
+    /// with its plan key in `key`.
+    KvBatch,
+    /// A point read's one row, named by the key in its plan. The clone read
+    /// skips a shadowed source point read before dispatch.
+    KvPoint,
+    /// Stamped sync envelopes `{id, data, ...}`: `id` is the entry's KV key.
+    KvEnvelope,
 }
 
 /// The row shape of `plan` when it returns whole rows, else `None`.
@@ -65,12 +72,15 @@ pub(super) fn plain_row_scan(plan: &PhysicalPlan) -> Option<RowScan> {
         {
             Some(RowScan::Document)
         }
-        PhysicalPlan::Kv(KvOp::Get { .. } | KvOp::BatchGet { .. }) => Some(RowScan::Kv),
-        PhysicalPlan::Kv(KvOp::Scan {
-            projection,
-            computed_columns,
-            ..
-        }) if projection.is_empty() && computed_columns.is_empty() => Some(RowScan::Kv),
+        PhysicalPlan::Kv(op) => match kv_read(op) {
+            // A clone read reads a plain scan as envelopes. A bare row's
+            // `key` cell can be a body field, so it names no row.
+            KvRead::PlainScan(_) | KvRead::Unkeyed => None,
+            // An envelope scan carries no projection or computed column.
+            KvRead::EnvelopeScan => Some(RowScan::KvEnvelope),
+            KvRead::Point(_) => Some(RowScan::KvPoint),
+            KvRead::Batch => Some(RowScan::KvBatch),
+        },
         _ => None,
     }
 }
@@ -85,8 +95,18 @@ pub(super) fn row_keys(
     payload: &[u8],
     declared_primary_key: Option<&str>,
 ) -> crate::Result<HashSet<String>> {
-    let wrapped = super::merge::wrap_single_map_as_array(apply_kv_wrap(plan, payload)?);
     let mut keys = HashSet::new();
+    if shape == RowScan::KvPoint {
+        // A point read misses with an empty payload. Any row it answers is
+        // the plan key's row, whatever its body holds.
+        if let Some(KvRead::Point(key)) = kv_leaf(plan).map(kv_read)
+            && !payload.is_empty()
+        {
+            keys.insert(String::from_utf8_lossy(key).into_owned());
+        }
+        return Ok(keys);
+    }
+    let wrapped = super::merge::wrap_single_map_as_array(apply_kv_wrap(plan, payload)?);
     for_each_row(&wrapped, |row| {
         if let Some(key) = row_key(shape, row, declared_primary_key) {
             keys.insert(key);
@@ -146,11 +166,16 @@ fn for_each_row<'a>(payload: &'a [u8], mut visit: impl FnMut(&'a [u8])) -> usize
     count
 }
 
-/// One row's key. A document row without a parseable storage key, or a KV row
-/// without `key`, has none and is never shadowed.
+/// One row's key. A document row without a parseable storage key has none.
+/// A KV row without its key cell has none. Such a row is never shadowed here.
+/// A point read's row names no key in its bytes: its plan key does.
 fn row_key(shape: RowScan, row: &[u8], declared_primary_key: Option<&str>) -> Option<String> {
     match shape {
-        RowScan::Kv => msgpack_scan::extract_field(row, 0, "key")
+        RowScan::KvPoint => None,
+        RowScan::KvBatch => msgpack_scan::extract_field(row, 0, "key")
+            .and_then(|(start, _)| msgpack_scan::read_str(row, start))
+            .map(str::to_string),
+        RowScan::KvEnvelope => msgpack_scan::extract_field(row, 0, "id")
             .and_then(|(start, _)| msgpack_scan::read_str(row, start))
             .map(str::to_string),
         RowScan::Document => {
@@ -276,11 +301,80 @@ mod tests {
         ]));
 
         let plan = doc_scan(Vec::new());
-        let shadowed = row_keys(RowScan::Kv, &plan, &target, None).expect("keys");
-        let kept = drop_shadowed_rows(RowScan::Kv, &source, None, &shadowed).unwrap();
+        let shadowed = row_keys(RowScan::KvBatch, &plan, &target, None).expect("keys");
+        let kept = drop_shadowed_rows(RowScan::KvBatch, &source, None, &shadowed).unwrap();
         assert_eq!(
-            row_keys(RowScan::Kv, &plan, &kept, None).expect("keys"),
+            row_keys(RowScan::KvBatch, &plan, &kept, None).expect("keys"),
             HashSet::from(["k2".to_string()])
         );
+    }
+
+    fn kv_scan(sync_envelopes: bool) -> PhysicalPlan {
+        PhysicalPlan::Kv(nodedb_physical::physical_plan::KvOp::Scan {
+            collection: QualifiedCollection::new(nodedb_types::DatabaseId::new(1025), "kv"),
+            cursor: Vec::new(),
+            count: usize::MAX,
+            filters: Vec::new(),
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            match_pattern: None,
+            sort_keys: Vec::new(),
+            surrogate_ceiling: None,
+            system_time: nodedb_types::SystemTimeScope::Current,
+            sync_envelopes,
+        })
+    }
+
+    /// Envelopes shadow by their `id`. A body `key` cell names nothing.
+    #[test]
+    fn kv_envelopes_shadow_by_id_not_by_a_body_key() {
+        use crate::data::executor::response_codec::{StampedRow, encode_stamped_document_rows};
+        let envelope = |id: &str, body: &[(&str, &str)]| StampedRow {
+            id: id.into(),
+            data: msgpack_scan::build_str_map(body),
+            valid_from_ms: i64::MIN,
+            valid_until_ms: i64::MAX,
+        };
+        let plan = kv_scan(true);
+        let shape = plain_row_scan(&plan).expect("an envelope scan is a row scan");
+        assert_eq!(shape, RowScan::KvEnvelope);
+        let target = encode_stamped_document_rows(&[envelope("real", &[("v", "new")])]);
+        let source = encode_stamped_document_rows(&[
+            envelope("real", &[("key", "decoy"), ("v", "old")]),
+            envelope("other", &[("key", "real"), ("v", "kept")]),
+        ]);
+        let shadowed = row_keys(shape, &plan, &target, None).expect("keys");
+        assert_eq!(shadowed, HashSet::from(["real".to_string()]));
+        let kept = drop_shadowed_rows(shape, &source, None, &shadowed).unwrap();
+        assert_eq!(
+            row_keys(shape, &plan, &kept, None).expect("keys"),
+            HashSet::from(["other".to_string()])
+        );
+    }
+
+    /// A plain KV scan is never shadowed on its bare rows.
+    #[test]
+    fn a_plain_kv_scan_is_not_a_row_scan() {
+        assert_eq!(plain_row_scan(&kv_scan(false)), None);
+    }
+
+    /// A point read's row is named by its plan key, whatever its body holds.
+    #[test]
+    fn a_kv_point_read_is_named_by_its_plan_key() {
+        let plan = PhysicalPlan::Kv(nodedb_physical::physical_plan::KvOp::Get {
+            collection: QualifiedCollection::new(nodedb_types::DatabaseId::new(1025), "kv"),
+            key: b"real".to_vec(),
+            rls_filters: Vec::new(),
+            surrogate_ceiling: None,
+            system_time: nodedb_types::SystemTimeScope::Current,
+        });
+        let shape = plain_row_scan(&plan).expect("a point read is a row scan");
+        assert_eq!(shape, RowScan::KvPoint);
+        let body = msgpack_scan::build_str_map(&[("key", "decoy"), ("v", "new")]);
+        assert_eq!(
+            row_keys(shape, &plan, &body, None).expect("keys"),
+            HashSet::from(["real".to_string()])
+        );
+        assert!(row_keys(shape, &plan, &[], None).expect("keys").is_empty());
     }
 }

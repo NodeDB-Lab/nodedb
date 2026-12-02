@@ -5,9 +5,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use nodedb_physical::physical_plan::PhysicalPlan;
+use nodedb_physical::physical_plan::{PhysicalPlan, RedoPins};
 
 use super::status::Priority;
+use super::stream::RequestStream;
 use crate::event::types::EventSource;
 use crate::types::{
     DatabaseId, Lsn, ReadConsistency, RequestId, TenantId, TraceId, TxnId, VShardId,
@@ -30,6 +31,11 @@ pub struct Request {
 
     /// Target virtual shard.
     pub vshard_id: VShardId,
+
+    /// The ordered stream the request belongs to. Requests of one
+    /// `(stream, vshard_id)` keep their arrival order on a core. It has no
+    /// default, so every construction site names its stream.
+    pub stream: RequestStream,
 
     /// Opaque plan digest identifying the physical operation to execute.
     pub plan: PhysicalPlan,
@@ -116,6 +122,14 @@ pub struct Request {
     /// Every replica that applies the entry stamps the same ordinal. `None`
     /// for reads, control ops, and writes that stamp from the local clock.
     pub system_ordinal: Option<i64>,
+
+    /// The proposer's config pins for a replicated document write. Every
+    /// replica derives the write's row bodies and judges its rules under
+    /// them, so every replica stores the same row and reaches the same
+    /// verdict. A core refuses a pinned write that leaves a collection it
+    /// writes or folds into unpinned. `None` for reads, control ops and
+    /// unreplicated writes. A committed redo carries its pins in its body.
+    pub config_pins: Option<Arc<RedoPins>>,
 
     /// Write-admission decision for this request.
     ///
@@ -217,6 +231,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: RequestStream::Internal,
             plan: PhysicalPlan::Document(DocumentOp::PointGet {
                 collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "users"),
                 document_id: "doc-1".into(),
@@ -240,6 +255,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         }
     }
@@ -279,6 +295,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: RequestStream::Internal,
             plan: PhysicalPlan::Meta(MetaOp::Cancel {
                 target_request_id: RequestId::new(42),
             }),
@@ -296,6 +313,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         };
         match req.plan {

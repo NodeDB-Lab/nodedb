@@ -21,10 +21,9 @@
 
 use std::sync::LazyLock;
 
+use super::fold_value::{ndb_to_sql_value, sql_to_ndb_value};
 use nodedb_crs::CrsContext;
 use nodedb_query::numeric_div::{numeric_div, numeric_rem};
-use nodedb_types::Value;
-use sonic_rs;
 
 use crate::error::SqlError;
 use crate::functions::registry::{FunctionCategory, FunctionRegistry};
@@ -127,6 +126,20 @@ pub fn fold_constant_scoped(
             };
             fold_binary(l, *op, r)
         }
+        SqlExpr::UnaryOp {
+            op: UnaryOp::Not,
+            expr: inner,
+        } => match fold_constant_scoped(inner, registry, scope, crs)? {
+            Some(value) => super::predicate_fold::fold_not(value),
+            None => Ok(None),
+        },
+        SqlExpr::IsNull {
+            expr: inner,
+            negated,
+        } => match fold_constant_scoped(inner, registry, scope, crs)? {
+            Some(value) => super::predicate_fold::fold_is_null(&value, *negated),
+            None => Ok(None),
+        },
         SqlExpr::Function { name, args, .. } => {
             fold_function_call_scoped(name, args, registry, scope, crs)
         }
@@ -226,6 +239,9 @@ fn overflowed(detail: &str) -> SqlError {
 }
 
 fn fold_binary(l: SqlValue, op: BinaryOp, r: SqlValue) -> FoldResult {
+    if super::predicate_fold::is_predicate_op(op) {
+        return super::predicate_fold::fold_binary_predicate(l, op, r);
+    }
     if matches!(op, BinaryOp::Div | BinaryOp::Mod) && is_zero(&r) {
         return Err(SqlError::DivisionByZero);
     }
@@ -400,7 +416,7 @@ pub fn fold_function_call_scoped(
 /// The fold outcome of a constant evaluation that failed. Exhaustive on
 /// purpose: a new `EvalError` variant must be classified here rather than
 /// defaulting to "defer to a runtime that may not exist".
-fn eval_failure(e: nodedb_query::EvalError) -> FoldResult {
+pub(super) fn eval_failure(e: nodedb_query::EvalError) -> FoldResult {
     match e {
         nodedb_query::EvalError::DivisionByZero => Err(SqlError::DivisionByZero),
         e @ (nodedb_query::EvalError::VectorDimensionMismatch { .. }
@@ -430,64 +446,6 @@ fn eval_failure(e: nodedb_query::EvalError) -> FoldResult {
         | nodedb_query::EvalError::NumericSpecialValue { .. }) => Err(SqlError::ConstantOverflow {
             detail: e.to_string(),
         }),
-    }
-}
-
-fn sql_to_ndb_value(v: SqlValue) -> Value {
-    match v {
-        SqlValue::Null => Value::Null,
-        SqlValue::Bool(b) => Value::Bool(b),
-        SqlValue::Int(i) => Value::Integer(i),
-        SqlValue::Float(f) => Value::Float(f),
-        SqlValue::Decimal(d) => Value::Decimal(d),
-        SqlValue::String(s) => Value::String(s),
-        SqlValue::Bytes(b) => Value::Bytes(b),
-        SqlValue::Uuid(u) => Value::Uuid(u),
-        SqlValue::Array(a) => Value::Array(a.into_iter().map(sql_to_ndb_value).collect()),
-        SqlValue::Object(fields) => Value::Object(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key, sql_to_ndb_value(value)))
-                .collect(),
-        ),
-        SqlValue::Timestamp(dt) => Value::NaiveDateTime(dt),
-        SqlValue::Timestamptz(dt) => Value::DateTime(dt),
-        SqlValue::Geometry(g) => Value::Geometry(g),
-        SqlValue::Duration(d) => Value::Duration(d),
-    }
-}
-
-fn ndb_to_sql_value(v: Value) -> SqlValue {
-    match v {
-        Value::Null => SqlValue::Null,
-        Value::Bool(b) => SqlValue::Bool(b),
-        Value::Integer(i) => SqlValue::Int(i),
-        Value::Float(f) => SqlValue::Float(f),
-        Value::String(s) => SqlValue::String(s),
-        Value::Bytes(b) => SqlValue::Bytes(b),
-        Value::Array(a) => SqlValue::Array(a.into_iter().map(ndb_to_sql_value).collect()),
-        // TZ-aware DateTime → Timestamptz; naive → Timestamp.
-        Value::DateTime(dt) => SqlValue::Timestamptz(dt),
-        Value::NaiveDateTime(dt) => SqlValue::Timestamp(dt),
-        Value::Uuid(u) => SqlValue::Uuid(u),
-        Value::Ulid(s) | Value::Regex(s) => SqlValue::String(s),
-        Value::Duration(d) => SqlValue::String(d.to_human()),
-        Value::Decimal(d) => SqlValue::Decimal(d),
-        // A geometry keeps its SRID, Z and M through the fold.
-        Value::Geometry(g) => SqlValue::Geometry(g),
-        // Object results (ST_GeoHashDecode) reach the client as a
-        // JSON-encoded string column.
-        Value::Object(map) => sonic_rs::to_string(&map)
-            .map(SqlValue::String)
-            .unwrap_or(SqlValue::Null),
-        // Structured and opaque types collapse to Null — callers that
-        // need these go through the runtime expression path, not folding.
-        Value::Set(_) | Value::Range { .. } | Value::Record { .. } | Value::ArrayCell(_) => {
-            SqlValue::Null
-        }
-        // Value is #[non_exhaustive]; future variants collapse to Null in the
-        // constant-folding path — runtime expression evaluation handles them.
-        _ => SqlValue::Null,
     }
 }
 
@@ -649,6 +607,39 @@ mod tests {
         assert_eq!(
             fold_constant(&expr, &registry, &crs()),
             Ok(Some(SqlValue::Int(5)))
+        );
+    }
+
+    /// A predicate over constants folds in three-valued logic: `1 = 1` is
+    /// true, `NOT (1 = NULL)` is NULL and `NULL IS NULL` is true.
+    #[test]
+    fn fold_constant_predicates() {
+        let registry = FunctionRegistry::new();
+        let lit = |v: SqlValue| Box::new(SqlExpr::Literal(v));
+        let eq = |l: SqlValue, r: SqlValue| SqlExpr::BinaryOp {
+            left: lit(l),
+            op: BinaryOp::Eq,
+            right: lit(r),
+        };
+        assert_eq!(
+            fold_constant(&eq(SqlValue::Int(1), SqlValue::Int(1)), &registry, &crs()),
+            Ok(Some(SqlValue::Bool(true)))
+        );
+        let not_null_eq = SqlExpr::UnaryOp {
+            op: UnaryOp::Not,
+            expr: Box::new(eq(SqlValue::Int(1), SqlValue::Null)),
+        };
+        assert_eq!(
+            fold_constant(&not_null_eq, &registry, &crs()),
+            Ok(Some(SqlValue::Null))
+        );
+        let is_null = SqlExpr::IsNull {
+            expr: lit(SqlValue::Null),
+            negated: false,
+        };
+        assert_eq!(
+            fold_constant(&is_null, &registry, &crs()),
+            Ok(Some(SqlValue::Bool(true)))
         );
     }
 

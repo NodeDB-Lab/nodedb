@@ -6,7 +6,7 @@
 //! identity helper there (`resolve_doc_identity_with_declared`) so a row's
 //! surrogate is derived identically whichever statement wrote it.
 
-use nodedb_sql::types::{SqlExpr, SqlValue, WriteRoute};
+use nodedb_sql::types::{SqlExpr, SqlValue, ValidInterval, ValidIntervalAssign, WriteRoute};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -16,8 +16,9 @@ use nodedb_physical::physical_plan::*;
 use super::super::convert::ConvertContext;
 use super::super::value::{assignments_to_update_values, document_row_body, rows_to_msgpack_array};
 use super::insert::{
-    build_schema_bytes, columnar_row_surrogates, declared_primary_key_name, doc_identity_keys,
-    is_auto_rowid_pk, resolve_doc_identity_with_declared,
+    KeyParts, build_schema_bytes, columnar_row_surrogates, composite_key_columns,
+    declared_primary_key_name, doc_identity_keys, is_auto_rowid_pk, key_parts,
+    resolve_doc_identity_with_declared, schema_key_columns,
 };
 use super::key_assignment::check_assignments_keep_key;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
@@ -30,8 +31,14 @@ pub(in super::super) struct ConvertUpsertArgs<'a> {
     /// Rows with every declared DEFAULT already materialized and every
     /// literal coerced to its declared column type by the planner.
     pub rows: &'a [Vec<(String, SqlValue)>],
+    /// The valid interval each row names, one entry per row. A document row
+    /// carries it on its op. A columnar-family row already holds it as cells.
+    pub valid_time: &'a [Option<ValidInterval>],
     pub column_schema: &'a [(String, String)],
     pub on_conflict_updates: &'a [(String, SqlExpr)],
+    /// The valid-time change of `DO UPDATE SET`. A document op carries it.
+    /// A columnar-family route already holds it in `on_conflict_updates`.
+    pub on_conflict_valid_time: ValidIntervalAssign,
     pub primary_key: &'a str,
     pub tenant_id: TenantId,
     pub ctx: &'a ConvertContext,
@@ -44,8 +51,10 @@ pub(in super::super) fn convert_upsert(
         collection,
         route,
         rows,
+        valid_time,
         column_schema,
         on_conflict_updates,
+        on_conflict_valid_time,
         primary_key,
         tenant_id,
         ctx,
@@ -63,7 +72,7 @@ pub(in super::super) fn convert_upsert(
     // write checks. An explicit `ON CONFLICT DO UPDATE SET ...` cannot be
     // honored: CRDT conflict resolution IS the LWW full-replace `DocUpsert`
     // performs, so a caller-supplied merge clause has no place to run. Reject
-    // rather than silently ignore it.
+    // rather than silently ignore it. The rows' own intervals ride on the op.
     let gates = super::balanced_gate::document_collection_write_gates(ctx, key)?;
     // A write that supplies a generated column is refused, in its rows and
     // in its `ON CONFLICT DO UPDATE SET` targets.
@@ -74,7 +83,21 @@ pub(in super::super) fn convert_upsert(
         on_conflict_updates.iter().map(|(name, _)| name.as_str()),
     )?;
     let is_crdt = gates.crdt;
-    if is_crdt && !on_conflict_updates.is_empty() {
+    let row_valid_times = match route {
+        WriteRoute::Document => {
+            super::valid_time::document_row_intervals(user_collection, rows.len(), valid_time)?
+        }
+        WriteRoute::ColumnarFamily => Vec::new(),
+    };
+    let on_conflict_change = super::valid_time::document_change(&on_conflict_valid_time);
+    // A `DO UPDATE SET` that names only valid-time columns still runs as an
+    // update, so a CRDT collection refuses it as it refuses field assignments.
+    let conflict_assigns = UpsertValidTime {
+        row: None,
+        on_conflict: on_conflict_change,
+    }
+    .conflict_assigns(!on_conflict_updates.is_empty());
+    if is_crdt && conflict_assigns {
         return Err(crate::Error::BadRequest {
             detail: format!(
                 "UPSERT with ON CONFLICT DO UPDATE on CRDT collection '{collection}' is not \
@@ -106,10 +129,17 @@ pub(in super::super) fn convert_upsert(
     let paged = !is_crdt && rows.len() > 1 && matches!(route, WriteRoute::Document);
     let mut page_documents: Vec<(String, Vec<u8>)> = Vec::new();
     let mut page_surrogates: Vec<nodedb_types::Surrogate> = Vec::new();
+    let mut page_valid_times: Vec<Option<ValidTimeBounds>> = Vec::new();
 
-    for row in rows {
+    for (index, row) in rows.iter().enumerate() {
         match route {
             WriteRoute::Document => {
+                let bounds = row_valid_times.get(index).copied().ok_or_else(|| {
+                    crate::Error::from(ValidTimeRowMissing {
+                        index,
+                        carried: row_valid_times.len(),
+                    })
+                })?;
                 let value_bytes =
                     document_row_body(row, declared_pk.as_deref().unwrap_or(primary_key))?;
                 let (doc_id, surrogate) = resolve_doc_identity_with_declared(
@@ -129,6 +159,7 @@ pub(in super::super) fn convert_upsert(
                 if paged {
                     page_documents.push((doc_id, value_bytes));
                     page_surrogates.push(surrogate);
+                    page_valid_times.push(bounds);
                     continue;
                 }
                 let plan = if is_crdt {
@@ -139,6 +170,14 @@ pub(in super::super) fn convert_upsert(
                         surrogate,
                         partial: false,
                         verb: CrdtWriteVerb::Upsert,
+                        // A CRDT upsert merges the row whether or not the key
+                        // exists. Its interval replaces the stored one, and
+                        // a row that names none keeps it.
+                        valid_time: UpsertValidTime {
+                            row: bounds,
+                            on_conflict: ValidTimeChange::default(),
+                        }
+                        .on_conflict(false),
                         returning: None,
                         rls_filters: Vec::new(),
                     })
@@ -157,6 +196,8 @@ pub(in super::super) fn convert_upsert(
                         returning: None,
                         // Filled by the materialized-sum resolution pass.
                         resolved_sum_targets: Vec::new(),
+                        valid_time: bounds,
+                        on_conflict_valid_time: on_conflict_change,
                     })
                 };
                 tasks.push(PhysicalTask {
@@ -192,6 +233,8 @@ pub(in super::super) fn convert_upsert(
                 returning: None,
                 // Filled by the materialized-sum resolution pass.
                 resolved_sum_targets: Vec::new(),
+                valid_times: page_valid_times,
+                on_conflict_valid_time: on_conflict_change,
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,
@@ -205,9 +248,21 @@ pub(in super::super) fn convert_upsert(
         // under the conflicting row's surrogate. An assignment to the key
         // column must name the key it keeps. A row that names no key mints a
         // fresh one, so it never conflicts.
-        let key_column = declared_pk.as_deref().unwrap_or(primary_key);
-        for doc_id in doc_identity_keys(primary_key, declared_pk.as_deref(), &columnar_rows) {
-            check_assignments_keep_key(collection, key_column, on_conflict_updates, &doc_id)?;
+        let composite_key = composite_key_columns(ctx, key)?;
+        if composite_key.is_empty() {
+            let key_column = declared_pk.as_deref().unwrap_or(primary_key);
+            for doc_id in doc_identity_keys(primary_key, declared_pk.as_deref(), &columnar_rows) {
+                check_assignments_keep_key(collection, key_column, on_conflict_updates, &doc_id)?;
+            }
+        } else {
+            // A composite key is kept only when every key column keeps its part.
+            for row in &columnar_rows {
+                if let KeyParts::Present(parts) = key_parts(row, &composite_key) {
+                    for (column, part) in composite_key.iter().zip(&parts) {
+                        check_assignments_keep_key(collection, column, on_conflict_updates, part)?;
+                    }
+                }
+            }
         }
         let payload = rows_to_msgpack_array(&columnar_rows)?;
         let surrogates = columnar_row_surrogates(
@@ -216,9 +271,13 @@ pub(in super::super) fn convert_upsert(
             &columnar_rows,
             primary_key,
             declared_pk.as_deref(),
+            &composite_key,
         )?;
-        let schema_bytes =
-            build_schema_bytes(column_schema, declared_pk.as_deref().unwrap_or(primary_key));
+        let schema_bytes = build_schema_bytes(
+            column_schema,
+            &schema_key_columns(declared_pk.as_deref(), &composite_key),
+            primary_key,
+        );
         tasks.push(PhysicalTask {
             tenant_id,
             vshard_id: vshard,

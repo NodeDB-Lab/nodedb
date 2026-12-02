@@ -31,23 +31,8 @@ use crate::data::executor::handlers::columnar_mutation_apply::{
 use crate::data::executor::handlers::columnar_read::block_predicates::block_predicates;
 use crate::data::executor::handlers::columnar_read::filter::row_matches_filters;
 use crate::data::executor::handlers::columnar_read::flushed_segment::SegmentBlocks;
+use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
 use crate::data::executor::handlers::rls_write_gate::admit_columnar_row;
-
-/// Column index of the schema's primary-key column, or the standard
-/// "columnar UPDATE/DELETE requires a PRIMARY KEY column" error every
-/// columnar mutation path returns for a PK-less schema.
-pub(in crate::data::executor) fn require_pk_column_index(
-    schema: &ColumnarSchema,
-    op_name: &str,
-) -> crate::Result<usize> {
-    schema
-        .columns
-        .iter()
-        .position(|c| c.primary_key)
-        .ok_or_else(|| crate::Error::Internal {
-            detail: format!("columnar {op_name} requires a PRIMARY KEY column"),
-        })
-}
 
 /// One current row of a columnar collection.
 pub(in crate::data::executor) struct CurrentColumnarRow {
@@ -61,7 +46,7 @@ pub(in crate::data::executor) struct CurrentColumnarRow {
 pub(in crate::data::executor) struct ResolveUpdateRowsParams<'a> {
     pub key: &'a ColumnarEngineKey,
     pub schema: &'a ColumnarSchema,
-    pub pk_col_idx: usize,
+    pub key_columns: &'a ColumnarKeyColumns,
     pub filter_predicates: &'a [ScanFilter],
     pub updates: &'a [(String, UpdateValue)],
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
@@ -73,7 +58,7 @@ pub(in crate::data::executor) struct ResolveUpdateRowsParams<'a> {
 pub(in crate::data::executor) struct ResolveDeleteRowsParams<'a> {
     pub key: &'a ColumnarEngineKey,
     pub schema: &'a ColumnarSchema,
-    pub pk_col_idx: usize,
+    pub key_columns: &'a ColumnarKeyColumns,
     pub filter_predicates: &'a [ScanFilter],
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
     pub tid: u64,
@@ -119,7 +104,7 @@ impl CoreLoop {
                 key,
                 segment_id,
                 seg_bytes,
-                schema.columns.len(),
+                schema,
                 SegmentBlocks::Visible {
                     engine,
                     cut: VersionCut::Current,
@@ -176,9 +161,9 @@ impl CoreLoop {
     /// rule. The first row that fails any step is the statement's error.
     ///
     /// Mutates nothing. Returns `(old_primary_key, post_image)` pairs in match
-    /// order. `old_primary_key` is the row's PK value before `updates`
-    /// applies. It identifies the row to remove when the update assigns the
-    /// PK column a new value.
+    /// order. `old_primary_key` is the row's key before `updates` applies,
+    /// shaped as [`ColumnarKeyColumns::key_of`] gives it. It identifies the
+    /// row to remove when the update assigns a key column a new value.
     pub(in crate::data::executor) fn resolve_columnar_update_rows(
         &self,
         params: ResolveUpdateRowsParams<'_>,
@@ -186,7 +171,7 @@ impl CoreLoop {
         let ResolveUpdateRowsParams {
             key,
             schema,
-            pk_col_idx,
+            key_columns,
             filter_predicates,
             updates,
             rls_write_check,
@@ -202,7 +187,7 @@ impl CoreLoop {
             if !row_matches(&row, schema, filter_predicates, &crs)? {
                 return Ok(());
             }
-            let old_pk = pk_value(&row, pk_col_idx, collection)?;
+            let old_pk = key_columns.key_of(&row, collection)?;
             let new_row = assignments.apply(schema, row, &crs)?;
             admit_columnar_row(rls_write_check, &new_row, schema, tid, collection, &crs)?;
             resolved.push((old_pk, new_row));
@@ -213,8 +198,8 @@ impl CoreLoop {
 
     /// Match current rows against `filter_predicates` and decide each matched
     /// row's pre-image, the image a DELETE removes, against
-    /// `rls_write_check`. Mutates nothing. Returns matched primary-key values
-    /// in match order.
+    /// `rls_write_check`. Mutates nothing. Returns matched row keys in match
+    /// order. Each key has the shape [`ColumnarKeyColumns::key_of`] gives.
     pub(in crate::data::executor) fn resolve_columnar_delete_rows(
         &self,
         params: ResolveDeleteRowsParams<'_>,
@@ -222,7 +207,7 @@ impl CoreLoop {
         let ResolveDeleteRowsParams {
             key,
             schema,
-            pk_col_idx,
+            key_columns,
             filter_predicates,
             rls_write_check,
             tid,
@@ -237,7 +222,7 @@ impl CoreLoop {
                 return Ok(());
             }
             admit_columnar_row(rls_write_check, &row, schema, tid, collection, &crs)?;
-            pks.push(pk_value(&row, pk_col_idx, collection)?);
+            pks.push(key_columns.key_of(&row, collection)?);
             Ok(())
         })?;
         Ok(pks)
@@ -255,18 +240,6 @@ fn row_matches(
         return Ok(true);
     }
     row_matches_filters(row, schema, filter_predicates, crs).map_err(crate::Error::from)
-}
-
-/// The primary-key cell of `row`.
-fn pk_value(row: &[Value], pk_col_idx: usize, collection: &str) -> crate::Result<Value> {
-    row.get(pk_col_idx)
-        .cloned()
-        .ok_or_else(|| crate::Error::Internal {
-            detail: format!(
-                "columnar '{collection}': row holds {} cells, no primary-key cell {pk_col_idx}",
-                row.len()
-            ),
-        })
 }
 
 /// Whether the primary-key index binds `values` to `location`.

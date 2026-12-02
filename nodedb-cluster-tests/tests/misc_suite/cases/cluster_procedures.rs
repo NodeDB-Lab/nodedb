@@ -46,6 +46,7 @@ fn procedure_dml_creates_replicated_entry() {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
     let entry = encode_entry(
         TenantId::new(1),
@@ -105,6 +106,7 @@ fn procedure_writes_replicate_independently() {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             post_set_op: PostSetOp::None,
             txn_id: None,

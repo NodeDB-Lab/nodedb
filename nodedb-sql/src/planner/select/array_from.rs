@@ -200,6 +200,7 @@ impl RelationRead {
         let relation_catalog = CteCatalog {
             inner: ctx.catalog,
             relations: vec![(self.name.clone(), info)],
+            stars: Vec::new(),
         };
         let qualifier = crate::reserved::check_ast_identifier(&self.qualifier)?;
         let mut outer_select = ctx.select.clone();

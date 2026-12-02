@@ -83,6 +83,29 @@ impl TestServer {
         }
     }
 
+    /// Execute a SQL statement and return the column names of its row
+    /// description, in wire order. A statement with no rows still reports
+    /// the names its row description announces.
+    pub async fn query_column_names(&self, sql: &str) -> Result<Vec<String>, String> {
+        let client = self.client.as_ref();
+        let msgs = client
+            .simple_query(sql)
+            .await
+            .map_err(|e| pg_error_detail(&e))?;
+        for msg in msgs {
+            match msg {
+                tokio_postgres::SimpleQueryMessage::RowDescription(columns) => {
+                    return Ok(columns.iter().map(|c| c.name().to_string()).collect());
+                }
+                tokio_postgres::SimpleQueryMessage::Row(row) => {
+                    return Ok(row.columns().iter().map(|c| c.name().to_string()).collect());
+                }
+                _ => {}
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// Run a `GRAPH RAG FUSION` statement and return each hit as a JSON
     /// object. A NULL column is `null`. Every column but `node_id` that reads
     /// as a number is a JSON number, and `node_id` stays a string.

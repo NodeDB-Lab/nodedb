@@ -193,6 +193,7 @@ mod tests {
                 })
                 .collect(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         })
     }
 

@@ -399,6 +399,7 @@ impl CoreLoop {
                 pks: pks.clone(),
                 system_from: record.system_from,
                 rls_write_check: replay_check.clone(),
+                provenance: record.provenance.clone(),
             });
             let task = Self::replay_task(
                 tid,
@@ -407,14 +408,25 @@ impl CoreLoop {
                 plan,
                 Some(Lsn::new(record_lsn)),
             );
-            self.execute_columnar_resolved_delete(
-                &task,
-                &record.collection,
-                &pks,
-                record.system_from,
-                &replay_check,
-                None,
-            )
+            // A sync delete replays through the gate, which restores the
+            // stream's mark as the live apply set it.
+            match &record.provenance {
+                Some(prov) => self.execute_columnar_sync_delete(
+                    &task,
+                    &record.collection,
+                    &pks,
+                    record.system_from,
+                    prov,
+                ),
+                None => self.execute_columnar_resolved_delete(
+                    &task,
+                    &record.collection,
+                    &pks,
+                    record.system_from,
+                    &replay_check,
+                    None,
+                ),
+            }
         };
 
         if response.status != Status::Ok {

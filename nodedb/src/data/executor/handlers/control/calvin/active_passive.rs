@@ -12,7 +12,7 @@ use nodedb_types::Value;
 
 use crate::bridge::envelope::{ErrorCode, Response, StageVote, Status};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::commit_pending::PendingCommit;
+use crate::data::executor::core_loop::commit_pending::{PendingCommit, StagedPlans};
 use crate::data::executor::handlers::control::calvin_reply::CalvinStaging;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TenantId;
@@ -156,6 +156,7 @@ impl CoreLoop {
         // Staging reads the epoch's time anchor and the transaction's
         // ordinal, so every replica stages the same images.
         let prev_epoch_ms = self.epoch_system_ms;
+        let prev_tenant = self.active_tenant.replace(*tenant_id);
         self.epoch_system_ms = Some(epoch_system_ms);
         self.apply_scope.calvin_txn_ordinal =
             Some(nodedb_types::calvin_txn_ordinal(epoch_system_ms, position));
@@ -173,6 +174,7 @@ impl CoreLoop {
         }));
         self.apply_scope.calvin_txn_ordinal = None;
         self.epoch_system_ms = prev_epoch_ms;
+        self.active_tenant = prev_tenant;
         let (reply, images) = match staged {
             Ok(Ok(parts)) => parts,
             Ok(Err(e)) => return self.calvin_stage_failure(task, epoch, position, vshard_id, e),
@@ -218,10 +220,11 @@ impl CoreLoop {
         self.calvin.commit_pending.insert(
             (epoch, position, vshard_id),
             PendingCommit {
-                plans: plans.to_vec(),
+                plans: StagedPlans::Inline(plans.to_vec()),
                 tenant_id: *tenant_id,
                 epoch_system_ms,
                 reply,
+                spill_lease: None,
             },
         );
 

@@ -17,7 +17,11 @@
 //! - `0xAD` SpatialDeleteAck (server → client)
 //! - `0xAE` KvPush (client → server)
 //! - `0xAF` KvPushAck (server → client)
+//! - `0xB0` ColumnarDelete (client → server)
+//! - `0xB1` ColumnarDeleteAck (server → client)
 //! - `0x16` RowPushReject (client → server)
+
+use super::frame_error::FrameDecodeError;
 
 /// Sync message type identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +131,9 @@ pub enum SyncMessageType {
     /// Refusal of an `ArrayAck` or `ArrayCatchupRequest` (server → client,
     /// 0x99). Names no local op.
     ArrayAdvisoryRefused = 0x99,
+    /// End marker of an array catch-up, after its last frame (server →
+    /// client, 0x9A).
+    ArrayCatchupComplete = 0x9A,
     /// Columnar batch insert (client → server, 0xA0).
     ColumnarInsert = 0xA0,
     /// Columnar insert acknowledgment (server → client, 0xA1).
@@ -159,6 +166,10 @@ pub enum SyncMessageType {
     KvPush = 0xAE,
     /// KV push acknowledgment (server → client, 0xAF).
     KvPushAck = 0xAF,
+    /// Columnar delete or truncate (client → server, 0xB0).
+    ColumnarDelete = 0xB0,
+    /// Columnar delete acknowledgment (server → client, 0xB1).
+    ColumnarDeleteAck = 0xB1,
     PingPong = 0xFF,
 }
 
@@ -204,6 +215,7 @@ impl SyncMessageType {
             0x97 => Some(Self::ArrayCatchupRequest),
             0x98 => Some(Self::ArrayOpResults),
             0x99 => Some(Self::ArrayAdvisoryRefused),
+            0x9A => Some(Self::ArrayCatchupComplete),
             0xA0 => Some(Self::ColumnarInsert),
             0xA1 => Some(Self::ColumnarInsertAck),
             0xA2 => Some(Self::VectorInsert),
@@ -220,6 +232,8 @@ impl SyncMessageType {
             0xAD => Some(Self::SpatialDeleteAck),
             0xAE => Some(Self::KvPush),
             0xAF => Some(Self::KvPushAck),
+            0xB0 => Some(Self::ColumnarDelete),
+            0xB1 => Some(Self::ColumnarDeleteAck),
             0xFF => Some(Self::PingPong),
             _ => None,
         }
@@ -281,40 +295,69 @@ impl SyncFrame {
         buf
     }
 
-    /// Deserialize a frame from bytes.
+    /// Deserialize a frame from bytes, naming the first check that fails.
     ///
-    /// Returns `None` if:
-    /// - the buffer is shorter than `HEADER_SIZE`,
-    /// - the version byte does not match `FORMAT_VERSION` (unknown future version),
-    /// - the message type discriminant is unrecognised,
-    /// - the buffer is too short to contain the declared body length, or
-    /// - the CRC32C of the body does not match the header checksum (corrupt frame).
-    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+    /// Checks run in this order:
+    /// - the buffer holds at least `HEADER_SIZE` bytes,
+    /// - the version byte equals `FORMAT_VERSION`,
+    /// - the message type byte names a known message,
+    /// - the buffer holds the declared body length,
+    /// - the CRC32C of the body equals the header checksum.
+    ///
+    /// Bytes past the declared body length are ignored.
+    pub fn try_from_bytes(data: &[u8]) -> Result<Self, FrameDecodeError> {
         if data.len() < Self::HEADER_SIZE {
-            return None;
+            return Err(FrameDecodeError::TooShort { len: data.len() });
         }
         let version = data[0];
         if version != Self::FORMAT_VERSION {
-            return None;
+            return Err(FrameDecodeError::UnsupportedVersion { version });
         }
-        let msg_type = SyncMessageType::from_u8(data[1])?;
-        let len = u32::from_le_bytes(data[2..6].try_into().ok()?) as usize;
-        let expected_crc = u32::from_le_bytes(data[6..10].try_into().ok()?);
-        if data.len() < Self::HEADER_SIZE + len {
-            return None;
+        let msg_type = SyncMessageType::from_u8(data[1])
+            .ok_or(FrameDecodeError::UnknownMessageType { byte: data[1] })?;
+        let len = u32::from_le_bytes([data[2], data[3], data[4], data[5]]) as usize;
+        let expected_crc = u32::from_le_bytes([data[6], data[7], data[8], data[9]]);
+        let present = data.len() - Self::HEADER_SIZE;
+        if present < len {
+            return Err(FrameDecodeError::LengthMismatch {
+                declared: len,
+                actual: present,
+            });
         }
         let body = data[Self::HEADER_SIZE..Self::HEADER_SIZE + len].to_vec();
         let actual_crc = crc32c::crc32c(&body);
         if actual_crc != expected_crc {
-            tracing::warn!(
-                msg_type = data[1],
-                expected_crc,
-                actual_crc,
-                "sync frame CRC32C mismatch; dropping corrupt frame"
-            );
-            return None;
+            return Err(FrameDecodeError::ChecksumMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+            });
         }
-        Some(Self { msg_type, body })
+        Ok(Self { msg_type, body })
+    }
+
+    /// Deserialize a frame from bytes, or `None` when a check fails.
+    ///
+    /// For client-side callers and tests. A corrupt body logs a warning. A
+    /// server consumer of inbound bytes uses [`Self::try_from_bytes`].
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        match Self::try_from_bytes(data) {
+            Ok(frame) => Some(frame),
+            Err(FrameDecodeError::ChecksumMismatch { expected, actual }) => {
+                tracing::warn!(
+                    msg_type = data[1],
+                    expected_crc = expected,
+                    actual_crc = actual,
+                    "sync frame CRC32C mismatch; dropping corrupt frame"
+                );
+                None
+            }
+            Err(
+                FrameDecodeError::TooShort { .. }
+                | FrameDecodeError::UnsupportedVersion { .. }
+                | FrameDecodeError::UnknownMessageType { .. }
+                | FrameDecodeError::LengthMismatch { .. },
+            ) => None,
+        }
     }
 
     /// Create a frame with a MessagePack-serialized body.
@@ -348,9 +391,21 @@ impl SyncFrame {
         }
     }
 
-    /// Deserialize the body from MessagePack.
+    /// Deserialize the body from MessagePack, keeping the decode error.
+    ///
+    /// A receiver of untrusted frames uses this, so it can answer or report an
+    /// undecodable body.
+    pub fn try_decode_body<T: zerompk::FromMessagePackOwned>(&self) -> Result<T, zerompk::Error> {
+        zerompk::from_msgpack(&self.body)
+    }
+
+    /// Deserialize the body from MessagePack, discarding the decode error.
+    ///
+    /// For callers that treat an undecodable body as absent: client-side
+    /// helpers and tests. A server consumer of an inbound frame uses
+    /// [`Self::try_decode_body`].
     pub fn decode_body<T: zerompk::FromMessagePackOwned>(&self) -> Option<T> {
-        zerompk::from_msgpack(&self.body).ok()
+        self.try_decode_body().ok()
     }
 }
 
@@ -439,16 +494,106 @@ mod tests {
         assert!(!decoded_ping.is_pong);
     }
 
+    fn ping_wire() -> Vec<u8> {
+        make_frame(SyncMessageType::PingPong, b"body".to_vec()).to_bytes()
+    }
+
+    #[test]
+    fn try_from_bytes_accepts_a_well_formed_frame() {
+        let frame = SyncFrame::try_from_bytes(&ping_wire()).expect("well-formed frame");
+        assert_eq!(frame.msg_type, SyncMessageType::PingPong);
+        assert_eq!(frame.body, b"body");
+    }
+
+    #[test]
+    fn try_from_bytes_names_a_short_buffer() {
+        let wire = ping_wire();
+        assert_eq!(
+            SyncFrame::try_from_bytes(&wire[..SyncFrame::HEADER_SIZE - 1]).err(),
+            Some(FrameDecodeError::TooShort {
+                len: SyncFrame::HEADER_SIZE - 1
+            })
+        );
+    }
+
+    #[test]
+    fn try_from_bytes_names_an_unsupported_version() {
+        let mut wire = ping_wire();
+        wire[0] = 9;
+        assert_eq!(
+            SyncFrame::try_from_bytes(&wire).err(),
+            Some(FrameDecodeError::UnsupportedVersion { version: 9 })
+        );
+    }
+
+    #[test]
+    fn try_from_bytes_names_an_unknown_message_type() {
+        // The first byte no message type claims.
+        let unknown = (0..=u8::MAX)
+            .find(|byte| SyncMessageType::from_u8(*byte).is_none())
+            .expect("an unassigned message type byte");
+        let mut wire = ping_wire();
+        wire[1] = unknown;
+        assert_eq!(
+            SyncFrame::try_from_bytes(&wire).err(),
+            Some(FrameDecodeError::UnknownMessageType { byte: unknown })
+        );
+    }
+
+    #[test]
+    fn try_from_bytes_names_a_truncated_body() {
+        let wire = ping_wire();
+        assert_eq!(
+            SyncFrame::try_from_bytes(&wire[..wire.len() - 1]).err(),
+            Some(FrameDecodeError::LengthMismatch {
+                declared: 4,
+                actual: 3
+            })
+        );
+    }
+
+    #[test]
+    fn try_from_bytes_names_a_checksum_mismatch() {
+        let mut wire = ping_wire();
+        let last = wire.len() - 1;
+        wire[last] ^= 0xFF;
+        let expected = crc32c::crc32c(b"body");
+        let mut corrupt = b"body".to_vec();
+        corrupt[3] ^= 0xFF;
+        assert_eq!(
+            SyncFrame::try_from_bytes(&wire).err(),
+            Some(FrameDecodeError::ChecksumMismatch {
+                expected,
+                actual: crc32c::crc32c(&corrupt)
+            })
+        );
+        assert!(SyncFrame::from_bytes(&wire).is_none());
+    }
+
+    #[test]
+    fn try_decode_body_keeps_the_decode_error() {
+        // 0xc1 is the one MessagePack marker no encoder ever writes.
+        let frame = make_frame(SyncMessageType::PingPong, vec![0xc1]);
+        let decoded = frame.try_decode_body::<crate::sync::wire::PingPongMsg>();
+        assert!(decoded.is_err());
+        assert!(
+            frame
+                .decode_body::<crate::sync::wire::PingPongMsg>()
+                .is_none()
+        );
+    }
+
     #[test]
     fn message_type_roundtrip() {
         for v in [
             0x01, 0x02, 0x10, 0x11, 0x12, 0x14, 0x17, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
             0x30, 0x40, 0x41, 0x50, 0x52, 0x60, 0x61, 0x70, 0x80, 0x81, 0x82, 0x90, 0x91, 0x92,
-            0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0xFF,
+            0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA0, 0xA1, 0xAF, 0xB0, 0xB1, 0xFF,
         ] {
             let mt = SyncMessageType::from_u8(v).unwrap();
             assert_eq!(mt as u8, v);
         }
-        assert!(SyncMessageType::from_u8(0x9A).is_none());
+        assert!(SyncMessageType::from_u8(0x9B).is_none());
+        assert!(SyncMessageType::from_u8(0xB2).is_none());
     }
 }

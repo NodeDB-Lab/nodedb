@@ -34,7 +34,18 @@ pub(crate) struct NativeErrorFields {
 /// the numeric code is the classification itself.
 pub(crate) fn error_to_native(seq: u64, e: &crate::Error) -> NativeResponse {
     let fields = native_error_fields(e);
-    NativeResponse::error_with_code(seq, fields.sqlstate, fields.message, fields.code.0)
+    with_detail_line(
+        NativeResponse::error_with_code(seq, fields.sqlstate, fields.message, fields.code.0),
+        e,
+    )
+}
+
+/// `frame` with the DETAIL line `e` carries, when it carries one.
+fn with_detail_line(frame: NativeResponse, e: &crate::Error) -> NativeResponse {
+    match e.detail_line() {
+        Some(detail) => frame.with_error_detail(detail.to_string()),
+        None => frame,
+    }
 }
 
 /// The fields [`error_to_native`] puts on the frame. The one native mapping:
@@ -101,7 +112,8 @@ pub(crate) fn native_error_fields(e: &crate::Error) -> NativeErrorFields {
     };
     NativeErrorFields {
         sqlstate,
-        message,
+        // A computed entry's internal row key shows as its alias.
+        message: crate::control::planner::computed_row_key::decode_text(&message),
         code: crate::error_classify::classify(e).code(),
     }
 }
@@ -114,34 +126,48 @@ pub(crate) fn error_to_native_in_context(
     e: &crate::Error,
 ) -> NativeResponse {
     let fields = native_error_fields(e);
-    NativeResponse::error_with_code(
-        seq,
-        fields.sqlstate,
-        format!("{context}: {}", fields.message),
-        fields.code.0,
+    with_detail_line(
+        NativeResponse::error_with_code(
+            seq,
+            fields.sqlstate,
+            format!("{context}: {}", fields.message),
+            fields.code.0,
+        ),
+        e,
     )
 }
 
 /// Convert a Control-Plane error into a native error frame under a SQLSTATE
-/// the call site chooses.
+/// the call site chooses, when the error names no class of its own.
 ///
-/// Same classification as [`error_to_native`] — the numeric code comes from
-/// the one `Error` mapping table — but for the guards that render a more
-/// specific SQLSTATE than the error's own variant implies: a plan that cannot
-/// be built is `42601` to a SQL client whatever its internal cause, and an
-/// RLS injection failure is `42501`. Those sites still hold the classified
-/// error, so the code must come from it rather than be inferred back out of
-/// the SQLSTATE they just chose.
+/// Same classification as [`error_to_native`]: the numeric code comes from
+/// the one `Error` mapping table. A guard names the class its refusal means:
+/// `53400` for a spent quota, `42501` for an RLS injection failure. The
+/// error behind it can be a generic one, whose own SQLSTATE is `42601` or
+/// `XX000`. Only then does the site's SQLSTATE apply. An error with a class
+/// of its own keeps it, as pgwire renders it: an `InvalidColumnReference`
+/// stays `42P10` whatever the guard.
 pub(crate) fn error_to_native_with_sqlstate(
     seq: u64,
     sqlstate: impl Into<String>,
     e: &crate::Error,
 ) -> NativeResponse {
-    NativeResponse::error_with_code(
-        seq,
-        sqlstate,
-        e.to_string(),
-        crate::error_classify::classify(e).code().0,
+    let fields = native_error_fields(e);
+    let generic = matches!(
+        fields.sqlstate,
+        nodedb_types::error::sqlstate::SYNTAX_ERROR | nodedb_types::error::sqlstate::INTERNAL_ERROR
+    );
+    if !generic {
+        return error_to_native(seq, e);
+    }
+    with_detail_line(
+        NativeResponse::error_with_code(
+            seq,
+            sqlstate,
+            e.to_string(),
+            crate::error_classify::classify(e).code().0,
+        ),
+        e,
     )
 }
 

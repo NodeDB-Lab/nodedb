@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nodedb_physical::physical_plan::PhysicalPlan;
 
-use super::classify::{classify_document_op, classify_kv_op};
-use super::{array, columnar_image, crdt, graph, timeseries, vector};
+use super::classify::{classify_columnar_op, classify_document_op, classify_kv_op};
+use super::{array, crdt, graph, timeseries, vector};
 
 /// Refuse `plan` when transaction resolve refuses it from the plan alone.
 ///
@@ -31,9 +31,7 @@ pub(in crate::data::executor) fn check_calvin_resolvable(plan: &PhysicalPlan) ->
         PhysicalPlan::Graph(op) => {
             graph::classify_graph_op(op, &mut BTreeSet::new(), &mut BTreeMap::new())
         }
-        PhysicalPlan::Columnar(op) => {
-            columnar_image::classify_columnar_op(op, &mut BTreeMap::new())
-        }
+        PhysicalPlan::Columnar(op) => classify_columnar_op(op, &mut BTreeMap::new()),
         PhysicalPlan::Crdt(op) => crdt::refuse_crdt_op(op),
         PhysicalPlan::Vector(op) => vector::refuse_vector_op(op),
         PhysicalPlan::Array(op) => array::refuse_array_op(op),
@@ -85,6 +83,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: None,
+                valid_time: Default::default(),
             }),
             PhysicalPlan::Timeseries(TimeseriesOp::RefreshAggregate {
                 collection: qualified("metrics"),

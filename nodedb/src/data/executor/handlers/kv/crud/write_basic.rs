@@ -24,48 +24,36 @@ pub(in crate::data::executor) fn kv_duplicate_key(collection: &str, key: &[u8]) 
 }
 
 impl CoreLoop {
-    pub(in crate::data::executor) fn execute_kv_put(
+    /// Apply the pre-note KV PUT mutation (budget check, engine write, metrics,
+    /// and write event) without advancing write bookkeeping.
+    pub(super) fn apply_kv_put_mutation(
         &mut self,
         task: &ExecutionTask,
-        params: KvWriteParams<'_>,
-    ) -> Response {
-        let KvWriteParams {
-            did,
-            tid,
-            collection,
-            key,
-            value,
-            ttl_ms,
-            surrogate,
-            returning,
-            rls_filters,
-        } = params;
-        debug!(core = self.core_id, %collection, "kv put");
-
-        // Memory budget check: reject new PUTs when over budget.
+        params: &KvWriteParams<'_>,
+    ) -> Result<(), Response> {
         if self.kv_engine.is_over_budget() {
-            return self.response_error(
+            return Err(self.response_error(
                 task,
                 ErrorCode::Internal {
                     detail: "KV memory budget exceeded, retry later".into(),
                 },
-            );
+            ));
         }
 
         // See `CoreLoop::kv_ttl_now_ms` for the precedence this resolves.
         let now_ms: u64 = self.kv_ttl_now_ms(task);
         let old = match self.kv_engine.put(crate::engine::kv::KvPutParams {
-            database_id: did,
-            tenant_id: tid,
-            collection,
-            key,
-            value,
-            ttl_ms,
+            database_id: params.did,
+            tenant_id: params.tid,
+            collection: params.collection,
+            key: params.key,
+            value: params.value,
+            ttl_ms: params.ttl_ms,
             now_ms,
-            surrogate,
+            surrogate: params.surrogate,
         }) {
             Ok(old) => old,
-            Err(e) => return self.response_error(task, e),
+            Err(e) => return Err(self.response_error(task, e)),
         };
         if let Some(ref m) = self.metrics {
             m.record_kv_put();
@@ -79,16 +67,50 @@ impl CoreLoop {
             Some(o) => (crate::event::WriteOp::Update, Some(o)),
             None => (crate::event::WriteOp::Insert, None),
         };
-        self.emit_kv_write_event(task, collection, op, key, Some(value), old_slice);
+        self.emit_kv_write_event(
+            task,
+            params.collection,
+            op,
+            params.key,
+            Some(params.value),
+            old_slice,
+        );
+        Ok(())
+    }
 
-        if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
+    pub(in crate::data::executor) fn execute_kv_put(
+        &mut self,
+        task: &ExecutionTask,
+        params: KvWriteParams<'_>,
+    ) -> Response {
+        debug!(
+            core = self.core_id,
+            collection = params.collection,
+            "kv put"
+        );
+
+        if let Err(response) = self.apply_kv_put_mutation(task, &params) {
+            return response;
+        }
+
+        if let Err(e) =
+            self.note_kv_write(task, params.did, params.tid, params.collection, params.key)
+        {
             return self.response_error(task, e);
         }
-        if let Some(spec) = returning {
+        if let Some(spec) = params.returning {
             // `value` IS the stored body on this path: the put writes the
             // caller's bytes verbatim, so projecting them is projecting the
             // stored post-image, not an echo of the request.
-            return self.kv_stored_returning_response(task, spec, rls_filters, &[(key, value)]);
+            return self.kv_stored_returning_response(
+                task,
+                params.did,
+                params.tid,
+                params.collection,
+                spec,
+                params.rls_filters,
+                &[(params.key, params.value)],
+            );
         }
         self.response_affected(task, 1)
     }
@@ -167,7 +189,15 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
         if let Some(spec) = returning {
-            return self.kv_stored_returning_response(task, spec, rls_filters, &[(key, value)]);
+            return self.kv_stored_returning_response(
+                task,
+                did,
+                tid,
+                collection,
+                spec,
+                rls_filters,
+                &[(key, value)],
+            );
         }
         self.response_affected(task, 1)
     }
@@ -217,7 +247,15 @@ impl CoreLoop {
             // post-image to project, and a count payload would be decoded as a
             // row set of the wrong shape by the RETURNING renderer.
             if let Some(spec) = returning {
-                return self.kv_stored_returning_response(task, spec, rls_filters, &[]);
+                return self.kv_stored_returning_response(
+                    task,
+                    did,
+                    tid,
+                    collection,
+                    spec,
+                    rls_filters,
+                    &[],
+                );
             }
             return self.response_affected(task, 0);
         }
@@ -251,7 +289,15 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
         if let Some(spec) = returning {
-            return self.kv_stored_returning_response(task, spec, rls_filters, &[(key, value)]);
+            return self.kv_stored_returning_response(
+                task,
+                did,
+                tid,
+                collection,
+                spec,
+                rls_filters,
+                &[(key, value)],
+            );
         }
         self.response_affected(task, 1)
     }

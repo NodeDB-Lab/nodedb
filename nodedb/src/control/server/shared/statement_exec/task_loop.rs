@@ -91,6 +91,7 @@ pub(crate) async fn run_statement_loop(
     exec: &StatementExec<'_>,
     statement: PlannedStatement,
     txn: Option<&DmlTxnCtx<'_>>,
+    single_statement_implicit: bool,
 ) -> Result<StatementAnswer, StatementError> {
     let PlannedStatement {
         tasks,
@@ -115,6 +116,7 @@ pub(crate) async fn run_statement_loop(
         txn,
         lease_scope: &plan_lease_scope,
         fire_triggers: true,
+        single_statement_implicit,
     });
     let mut statement_events = StatementEvents::default();
 
@@ -290,6 +292,7 @@ pub(crate) async fn run_implicit_statement(
     exec: &StatementExec<'_>,
     statement: PlannedStatement,
 ) -> Result<StatementAnswer, StatementError> {
+    let single_statement_implicit = statement.tasks.len() == 1;
     let cuts_at_commit = reads_nothing_after_truncate(exec.state, &statement.tasks);
     let retry = !statement_fires_joined_body(exec.state, &statement.tasks);
     let mut pacing = ImplicitRetry::new(exec.state, retry);
@@ -309,7 +312,8 @@ pub(crate) async fn run_implicit_statement(
                         plan_lease_scope: Arc::clone(&statement.plan_lease_scope),
                         sum_target_reads: statement.sum_target_reads.clone(),
                     };
-                    run_statement_loop(exec, planned, Some(&txn_ctx)).await
+                    run_statement_loop(exec, planned, Some(&txn_ctx), single_statement_implicit)
+                        .await
                 }
                 Err(error) => Err(StatementError::Error(error)),
             };

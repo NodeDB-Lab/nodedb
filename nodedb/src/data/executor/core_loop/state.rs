@@ -310,6 +310,10 @@ pub struct CoreLoop {
     /// `DocConfigRef` borrows the collection name.
     pub(in crate::data::executor) doc_configs: DocConfigs,
 
+    /// The document index paths this core maintains, per collection. Index
+    /// maintenance and index reads follow it, never `doc_configs`.
+    pub(in crate::data::executor) maintained_indexes: super::maintained_indexes::MaintainedIndexes,
+
     /// Chain heads and in-flight chain links of every HASH_CHAIN collection.
     pub(in crate::data::executor) chain: super::hash_chain_state::HashChainState,
 
@@ -347,6 +351,8 @@ pub struct CoreLoop {
 
     /// This core's copy of the user-defined CRS set, swapped by `MetaOp::SetCustomCrsSet`.
     pub(in crate::data::executor) crs_set: Arc<nodedb_crs::CustomCrsSet>,
+    /// The content digest of `crs_set`, as a CRS pin of it carries.
+    pub(in crate::data::executor) crs_digest: u64,
 
     /// Per-core io_uring reader for batched columnar segment reads.
     /// `None` if io_uring is not available. `RefCell`: `&self` scans borrow it.
@@ -375,6 +381,13 @@ pub struct CoreLoop {
 
     /// Shared system metrics — Arc is safe for `!Send` since all fields are atomic.
     pub(in crate::data::executor) metrics: Option<Arc<crate::control::metrics::SystemMetrics>>,
+
+    /// Per-tenant execution spill quota tracker (`Arc` of lock-free atomics).
+    pub(in crate::data::executor) spill_quota:
+        Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
+
+    /// Active tenant of the task currently executing on this core.
+    pub(in crate::data::executor) active_tenant: Option<TenantId>,
 
     /// The node's WAL directory and key ring. A committed chunked redo's
     /// install reads its stream back through it.
@@ -433,6 +446,16 @@ pub struct CoreLoop {
     /// The open resolve cursor of each committing transaction on this core.
     pub(in crate::data::executor) resolve_cursors:
         crate::data::executor::handlers::transaction::resolve::ResolveCursors,
+    /// Staged source relations buffered/spilled per `(TxnId, stage_id)`.
+    pub(in crate::data::executor) staged_sources: HashMap<
+        (crate::types::TxnId, u64),
+        crate::data::executor::handlers::staged_source::StagedSource,
+    >,
+    /// Open `ClassifyStagedWrite` cursors per `(TxnId, stage_id)`.
+    pub(in crate::data::executor) classify_cursors: HashMap<
+        (crate::types::TxnId, u64),
+        crate::data::executor::handlers::staged_source::ClassifyCursor,
+    >,
     /// Columnar engines THIS txn newly created while staging; `DropTxnOverlay`
     /// drops still-empty entries (rollback) and leaves filled ones (commit).
     pub(in crate::data::executor) txn_created_columnar_engines:
@@ -468,4 +491,9 @@ pub struct CoreLoop {
     pub(in crate::data::executor) fail_stop: super::fail_stop::CoreFailStop,
     /// Record groups of queued journalled writes, and their held events.
     pub(in crate::data::executor) write_set_journal: super::write_set_journal::WriteSetJournalState,
+    /// The keys an install holds and the tasks waiting for them. `None`
+    /// while no install holds any.
+    pub(in crate::data::executor) install_fence: Option<super::install_fence::InstallFence>,
+    /// True while executing `QueryOp::UnbudgetedScan` for coordinator-spilled inputs.
+    pub(in crate::data::executor) unbudgeted_scan: bool,
 }

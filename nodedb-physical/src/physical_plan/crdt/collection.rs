@@ -41,7 +41,9 @@ impl CrdtOp {
             | CrdtOp::ListMove { collection, .. }
             | CrdtOp::DocUpsert { collection, .. }
             | CrdtOp::DocDelete { collection, .. }
-            | CrdtOp::PreviewApply { collection, .. } => collection,
+            | CrdtOp::PreviewApply { collection, .. }
+            | CrdtOp::DocTruncate { collection, .. }
+            | CrdtOp::DocDeleteMany { collection, .. } => collection,
         }
     }
 }
@@ -66,7 +68,7 @@ mod tests {
 
     /// Every variant reports the collection it was built with.
     ///
-    /// The point of this test is that it stops compiling when a 21st
+    /// The point of this test is that it stops compiling when a 22nd
     /// `CrdtOp` variant is added: the author must build it here and thereby
     /// decide what `collection()` returns for it, instead of the op silently
     /// losing RLS, redaction, clone and metering scoping at the Control Plane.
@@ -87,6 +89,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: None,
+                valid_time: Default::default(),
             },
             CrdtOp::ApplyAuthenticated {
                 collection: coll("apply_authenticated"),
@@ -103,6 +106,8 @@ mod tests {
                 auth_seq_no: 1,
                 delta_signature: [0u8; 32],
                 signing_required: false,
+                valid_time: Default::default(),
+                interval_only: false,
             },
             CrdtOp::ImportSnapshot {
                 tenant_id: 1,
@@ -180,6 +185,7 @@ mod tests {
                 surrogate: Surrogate::new(1),
                 partial: false,
                 verb: crate::physical_plan::CrdtWriteVerb::Insert,
+                valid_time: Default::default(),
                 returning: None,
                 rls_filters: Vec::new(),
             },
@@ -194,10 +200,25 @@ mod tests {
                 collection: coll("preview_apply"),
                 document_id: "d".to_string(),
                 delta: Vec::new(),
+                interval_only: false,
+            },
+            CrdtOp::DocTruncate {
+                collection: coll("doc_truncate"),
+                restart_identity: false,
+                declared_primary_key: None,
+            },
+            CrdtOp::DocDeleteMany {
+                collection: coll("doc_delete_many"),
+                targets: vec![crate::physical_plan::CrdtDeleteTarget {
+                    document_id: "d".to_string(),
+                    surrogate: Some(Surrogate::new(1)),
+                }],
+                returning: None,
+                rls_filters: Vec::new(),
             },
         ];
 
-        assert_eq!(ops.len(), 20, "every CrdtOp variant must be covered here");
+        assert_eq!(ops.len(), 22, "every CrdtOp variant must be covered here");
 
         let expected = [
             "read",
@@ -220,6 +241,8 @@ mod tests {
             "doc_upsert",
             "doc_delete",
             "preview_apply",
+            "doc_truncate",
+            "doc_delete_many",
         ];
 
         for (op, name) in ops.iter().zip(expected) {

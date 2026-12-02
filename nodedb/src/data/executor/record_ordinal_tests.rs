@@ -69,6 +69,7 @@ fn records(wal: &WalManager) -> Vec<WalRecord> {
 fn apply(core: &mut CoreLoop, plan: PhysicalPlan, lsn: Lsn, ordinal: i64) {
     let request = Request {
         system_ordinal: Some(ordinal),
+        config_pins: None,
         ..make_request(plan)
     };
     let response = core.execute(&ExecutionTask::with_wal_lsn(request, Some(lsn)));
@@ -104,6 +105,7 @@ fn a_local_kv_put_stamps_its_record_ordinal_live_and_on_replay() {
     let mut live = core();
     let ordinal = carried(&live.core);
     let mut plan = PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cache"),
         key: b"k".to_vec(),
         value: b"v".to_vec(),

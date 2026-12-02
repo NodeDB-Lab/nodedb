@@ -49,7 +49,8 @@ pub struct QueryRedaction {
 }
 
 impl QueryRedaction {
-    /// Resolve the redaction inputs for a statement reading `plan`.
+    /// Resolve the redaction inputs for a statement reading `plan`. Its
+    /// sources are [`mask_source_collections`].
     ///
     /// `database_id` is the statement's database: a provider relation (a
     /// continuous aggregate or catalog table) is named bare on the plan, and
@@ -60,14 +61,15 @@ impl QueryRedaction {
         auth: &AuthContext,
         plan: &PhysicalPlan,
     ) -> Self {
-        Self::for_collections(tenant_id, auth, plan_source_collections(plan, database_id))
+        Self::for_collections(tenant_id, auth, mask_source_collections(plan, database_id))
     }
 
     /// Resolve the redaction inputs for a statement whose rows come from
-    /// several plans (set-op branches, clone/gateway merges, Calvin batches).
+    /// several plans (clone/gateway merges, Calvin batches).
     ///
-    /// The union of every branch's sources is used, so a column is redacted
-    /// whichever branch produced the row it sits in.
+    /// The union of every plan's mask sources is used, so a column is redacted
+    /// whichever plan produced the row it sits in. A set operation inside a
+    /// plan masks its own rows, so it adds no source.
     ///
     /// Each plan comes with the database its task runs in, which qualifies the
     /// provider relations it reads.
@@ -77,7 +79,7 @@ impl QueryRedaction {
     {
         let mut collections: Vec<(String, String)> = Vec::new();
         for (plan, database_id) in plans {
-            for source in plan_source_collections(plan, database_id) {
+            for source in mask_source_collections(plan, database_id) {
                 if !collections.contains(&source) {
                     collections.push(source);
                 }
@@ -175,8 +177,34 @@ pub fn plan_source_collections(
     database_id: DatabaseId,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    collect_sources(plan, database_id, "", &mut out);
+    collect_sources(plan, database_id, "", SetOpSources::Include, &mut out);
     out
+}
+
+/// The source collections whose rules mask the result rows of `plan`, as
+/// `(qualifier, collection)`.
+///
+/// A set operation masks its branch rows itself when it resolves, before
+/// their computed columns evaluate, as a plain SELECT masks before it
+/// stamps. So its subtree adds no source here, and no cell of its rows is
+/// masked twice. Every other node adds the sources
+/// [`plan_source_collections`] reports.
+pub fn mask_source_collections(
+    plan: &PhysicalPlan,
+    database_id: DatabaseId,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    collect_sources(plan, database_id, "", SetOpSources::Skip, &mut out);
+    out
+}
+
+/// Whether a source walk descends into set-operation branches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetOpSources {
+    /// Report every branch's sources: the reads a refusal check judges.
+    Include,
+    /// Report none: the set operation masked its own rows.
+    Skip,
 }
 
 /// Walk `plan`, attributing each source it reads to `qualifier`.
@@ -189,6 +217,7 @@ fn collect_sources(
     plan: &PhysicalPlan,
     db: DatabaseId,
     qualifier: &str,
+    set_ops: SetOpSources,
     out: &mut Vec<(String, String)>,
 ) {
     if let PhysicalPlan::Query(op) = plan {
@@ -239,12 +268,12 @@ fn collect_sources(
                 let left = left_alias.as_deref().unwrap_or(left_collection.as_str());
                 push_source(out, left, left_collection.as_str());
                 if let Some(child) = left_input {
-                    collect_sources(child, db, left, out);
+                    collect_sources(child, db, left, set_ops, out);
                 }
                 let right = right_alias.as_deref().unwrap_or(right_collection.as_str());
                 push_source(out, right, right_collection.as_str());
                 if let Some(child) = right_input {
-                    collect_sources(child, db, right, out);
+                    collect_sources(child, db, right, set_ops, out);
                 }
                 return;
             }
@@ -279,23 +308,30 @@ fn collect_sources(
                 lateral_alias,
                 ..
             } => {
-                collect_sources(outer_plan, db, outer_alias, out);
+                collect_sources(outer_plan, db, outer_alias, set_ops, out);
                 push_source(out, lateral_alias, inner_collection.as_str());
                 return;
             }
             QueryOp::Exchange(exchange) => {
-                collect_sources(&exchange.child, db, qualifier, out);
+                collect_sources(&exchange.child, db, qualifier, set_ops, out);
+                return;
+            }
+            QueryOp::UnbudgetedScan(inner) => {
+                collect_sources(inner, db, qualifier, set_ops, out);
                 return;
             }
             QueryOp::PostProcess { input, .. } => {
-                collect_sources(input, db, qualifier, out);
+                collect_sources(input, db, qualifier, set_ops, out);
                 return;
             }
             // Every set-operation branch contributes rows under the same
-            // derived-table qualifier.
+            // derived-table qualifier. A mask walk skips them: the set
+            // operation masks its own rows when it resolves.
             QueryOp::SetOp { inputs, .. } => {
-                for input in inputs {
-                    collect_sources(input, db, qualifier, out);
+                if set_ops == SetOpSources::Include {
+                    for input in inputs {
+                        collect_sources(input, db, qualifier, set_ops, out);
+                    }
                 }
                 return;
             }
@@ -307,7 +343,7 @@ fn collect_sources(
             } => {
                 push_source(out, qualifier, collection.as_str());
                 if let Some(child) = input {
-                    collect_sources(child, db, qualifier, out);
+                    collect_sources(child, db, qualifier, set_ops, out);
                 }
                 return;
             }
@@ -506,6 +542,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         })
     }
 
@@ -550,6 +587,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         });
         assert_eq!(
             plan_source_collections(&gathered, DatabaseId::DEFAULT),
@@ -614,5 +652,39 @@ mod tests {
         assert!(redaction.has_any_rule(&store));
         assert!(redaction.field_has_rule(&store, "total"));
         assert!(!redaction.field_has_rule(&store, "dept"));
+    }
+
+    /// A set operation masks its own rows: a mask walk takes no source from
+    /// it, at the root or under a tail, while a refusal walk takes them all.
+    #[test]
+    fn a_set_operation_adds_no_mask_source() {
+        let set_op = PhysicalPlan::Query(QueryOp::SetOp {
+            inputs: vec![scan("users"), scan("orders")],
+            op: nodedb_physical::physical_plan::SetOpKind::UnionAll,
+            columns: vec![vec!["id".to_string()], vec!["id".to_string()]],
+            computed: vec![Vec::new(), Vec::new()],
+        });
+        assert_eq!(
+            plan_source_collections(&set_op, DatabaseId::DEFAULT),
+            vec![
+                (String::new(), "users".to_string()),
+                (String::new(), "orders".to_string()),
+            ]
+        );
+        assert!(mask_source_collections(&set_op, DatabaseId::DEFAULT).is_empty());
+
+        let tail = PhysicalPlan::Query(QueryOp::PostProcess {
+            input: Box::new(set_op),
+            filters: Vec::new(),
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+        });
+        assert!(mask_source_collections(&tail, DatabaseId::DEFAULT).is_empty());
+        assert_eq!(plan_source_collections(&tail, DatabaseId::DEFAULT).len(), 2);
     }
 }

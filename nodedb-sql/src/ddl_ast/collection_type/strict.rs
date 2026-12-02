@@ -7,7 +7,6 @@ use std::str::FromStr;
 use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
 
 use crate::error::SqlError;
-use crate::parser::preprocess::lex::find_ascii_case_insensitive;
 
 use super::type_str::parse_column_type_str_full;
 
@@ -47,52 +46,12 @@ pub(crate) fn build_strict_schema(
             col = col.with_default(expr);
         }
 
-        // GENERATED ALWAYS AS: extract and store the expression when present in type_str.
-        let gen_kw = ["GENERATED ALWAYS AS", "GENERATED AS"]
-            .into_iter()
-            .find_map(|keyword| {
-                find_ascii_case_insensitive(type_str, keyword).map(|position| (position, keyword))
-            });
-        if let Some((gen_pos, kw)) = gen_kw {
-            let after_gen = type_str.get(gen_pos + kw.len()..).unwrap_or("").trim();
-            if after_gen.starts_with('(') {
-                let mut depth = 0usize;
-                let mut end = 0usize;
-                for (i, ch) in after_gen.char_indices() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = i;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if end > 1 {
-                    let expr_text = after_gen
-                        .strip_prefix('(')
-                        .and_then(|body| end.checked_sub(1).and_then(|last| body.get(..last)))
-                        .unwrap_or("");
-                    match nodedb_query::expr_parse::parse_generated_expr(expr_text) {
-                        Ok((parsed_expr, deps)) => {
-                            if let Ok(expr_json) = sonic_rs::to_string(&parsed_expr) {
-                                col.generated_expr = Some(expr_json);
-                                col.generated_deps = deps;
-                                // Generated columns are nullable (computed value may be null).
-                                col.nullable = true;
-                            }
-                        }
-                        Err(e) => {
-                            return Err(SqlError::Parse {
-                                detail: format!("invalid GENERATED expression: {e}"),
-                            });
-                        }
-                    }
-                }
-            }
+        // GENERATED ALWAYS AS: store the expression when type_str has one.
+        if let Some(clause) = super::generated::parse_generated_clause(type_str)? {
+            col.generated_expr = Some(clause.expr_json);
+            col.generated_deps = clause.deps;
+            // Generated columns are nullable (computed value may be null).
+            col.nullable = true;
         }
 
         col_defs.push(col);

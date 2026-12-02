@@ -100,7 +100,10 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             // Not on the wire, as for `Update` above.
             system_from: _,
             rls_write_check: _,
-        } => columnar::bulk_resolved_delete(collection.as_str(), pks)?,
+            provenance,
+        } => {
+            columnar::bulk_resolved_delete(collection.as_str(), pks, encode_provenance(provenance))?
+        }
 
         // Refused at injection under a write policy, so no predicate to
         // resolve; replicates as a plain whole-collection clear.
@@ -110,7 +113,13 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             // Not on the wire, as for `Update` above.
             system_from: _,
             erase_history,
-        } => columnar::truncate(collection.as_str(), *restart_identity, *erase_history),
+            provenance,
+        } => columnar::truncate(
+            collection.as_str(),
+            *restart_identity,
+            *erase_history,
+            encode_provenance(provenance),
+        ),
 
         // Not a write — reads/scans. `ResolveDml` only reports the row set a DML touches.
         ColumnarOp::Scan { .. }

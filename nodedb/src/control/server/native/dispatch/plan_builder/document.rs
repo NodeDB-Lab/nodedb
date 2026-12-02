@@ -11,7 +11,11 @@ use crate::bridge::envelope::PhysicalPlan;
 use nodedb_physical::physical_plan::{DocumentOp, KvOp, TimeseriesOp};
 
 use super::super::DispatchCtx;
-use super::document_identity::{identified_body, identity_column, stores_schemaless_bodies};
+use super::document_crdt::{CrdtPut, collection_is_crdt, crdt_delete_plan, crdt_put_plan};
+use super::document_identity::BodyIdentity;
+use super::document_valid_time::{
+    KV_PUT, TIMESERIES_PUT, document_put_valid_time, refuse_put_bounds,
+};
 use super::{collection_type, declared_primary_key, require_doc_id};
 
 pub(crate) async fn build_point_get(
@@ -64,13 +68,17 @@ pub(crate) async fn build_point_put(
     let doc_id = require_doc_id(fields)?;
     let value = fields.data.clone().unwrap_or_default();
     let coll_type = collection_type(ctx, collection)?;
-    let schemaless = stores_schemaless_bodies(coll_type.as_ref());
+    let declared_key = declared_primary_key(ctx, collection)?;
+    let body_identity = BodyIdentity::of(coll_type.as_ref(), declared_key.clone());
     match coll_type {
         Some(CollectionType::KeyValue(_)) => {
+            refuse_put_bounds(collection, KV_PUT, fields)?;
             let key = doc_id.into_bytes();
             let surrogate = super::helpers::assign_surrogate(ctx, collection, &key).await?;
             Ok(PhysicalPlan::Kv(KvOp::Put {
                 collection: QualifiedCollection::new(ctx.database_id(), collection),
+                // Resolved from the catalog before the write is journaled.
+                declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::pending(),
                 key,
                 value,
                 ttl_ms: 0,
@@ -81,6 +89,7 @@ pub(crate) async fn build_point_put(
             }))
         }
         Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => {
+            refuse_put_bounds(collection, TIMESERIES_PUT, fields)?;
             let json_str = String::from_utf8_lossy(&value);
             let ilp_line = format!("{collection} value={json_str}\n");
             // The line's own surrogate keys its staged row, so a read later in
@@ -112,12 +121,26 @@ pub(crate) async fn build_point_put(
         }),
         Some(CollectionType::Document(_)) | None => {
             super::generated_gate::refuse_generated_body(ctx, collection, &value)?;
-            let value = if schemaless {
-                let column = identity_column(declared_primary_key(ctx, collection)?);
-                identified_body(&value, &doc_id, &column)?
-            } else {
-                value
-            };
+            let valid_time = document_put_valid_time(ctx, collection, fields, &value)?;
+            if collection_is_crdt(ctx, collection)? {
+                let pk_bytes = doc_id.as_bytes().to_vec();
+                let surrogate =
+                    super::helpers::assign_surrogate(ctx, collection, &pk_bytes).await?;
+                return crdt_put_plan(
+                    ctx,
+                    CrdtPut {
+                        collection,
+                        document_id: doc_id,
+                        body: &value,
+                        declared_primary_key: declared_key,
+                        surrogate,
+                        valid_time,
+                    },
+                );
+            }
+            // The stored body names the document id under its identity
+            // column, so the row's stored identity is the id this put keys.
+            let value = body_identity.apply(collection, &value, &doc_id)?;
             let pk_bytes = doc_id.as_bytes().to_vec();
             let surrogate = super::helpers::assign_surrogate(ctx, collection, &pk_bytes).await?;
             Ok(PhysicalPlan::Document(DocumentOp::PointPut {
@@ -132,6 +155,7 @@ pub(crate) async fn build_point_put(
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+                valid_time,
             }))
         }
     }
@@ -169,12 +193,19 @@ pub(crate) async fn build_point_delete(
         Some(CollectionType::Document(_)) | None => {
             // A row of an edge-bearing collection is also a graph node. Its
             // delete is a `BulkDelete` on its key, so the edge reconnaissance
-            // gate commits the node's edge tombstones with it.
-            if super::helpers::collection_is_edge_bearing(ctx, collection)? {
+            // gate commits the node's edge tombstones with it. A CRDT row
+            // takes the CRDT delete first, as a SQL DELETE does.
+            let crdt = collection_is_crdt(ctx, collection)?;
+            if !crdt && super::helpers::collection_is_edge_bearing(ctx, collection)? {
                 return edge_bearing_key_delete(ctx, collection, doc_id);
             }
             let pk_bytes = doc_id.as_bytes().to_vec();
             let surrogate = super::helpers::existing_surrogate(ctx, collection, &pk_bytes).await?;
+            // A CRDT row is tombstoned in its Loro document, as a SQL
+            // DELETE does.
+            if crdt {
+                return Ok(crdt_delete_plan(ctx, collection, doc_id, surrogate));
+            }
             Ok(PhysicalPlan::Document(DocumentOp::PointDelete {
                 collection: QualifiedCollection::new(ctx.database_id(), collection),
                 document_id: doc_id,
@@ -248,6 +279,7 @@ pub(crate) async fn build_range_scan(
         upper: fields.upper_bound.clone(),
         limit,
         rls_filters: Vec::new(),
+        with_valid_time: false,
     }))
 }
 
@@ -270,8 +302,10 @@ pub(crate) async fn build_batch_insert(
     // Every row's identity in one batch at the collection's home.
     let pks: Vec<&[u8]> = batch_docs.iter().map(|d| d.id.as_bytes()).collect();
     let surrogates = super::helpers::assign_surrogates(ctx, collection, &pks).await?;
-    let schemaless = stores_schemaless_bodies(collection_type(ctx, collection)?.as_ref());
-    let column = identity_column(declared_primary_key(ctx, collection)?);
+    let body_identity = BodyIdentity::of(
+        collection_type(ctx, collection)?.as_ref(),
+        declared_primary_key(ctx, collection)?,
+    );
     let mut documents: Vec<(String, Vec<u8>)> = Vec::with_capacity(batch_docs.len());
     for d in batch_docs {
         // Each document is a native object, so every field keeps its exact
@@ -290,15 +324,17 @@ pub(crate) async fn build_batch_insert(
             detail: format!("batch document '{}': native body encode failed: {e}", d.id),
         })?;
         super::generated_gate::refuse_generated_body(ctx, collection, &body)?;
-        let value_bytes = if schemaless {
-            identified_body(&body, &d.id, &column)?
-        } else {
-            body
-        };
+        let value_bytes = body_identity.apply(collection, &body, &d.id)?;
         documents.push((d.id.clone(), value_bytes));
     }
     Ok(PhysicalPlan::Document(DocumentOp::BatchInsert {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
+        // The native text protocol carries no valid time: each row is
+        // valid for all time.
+        valid_times: vec![
+            nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME;
+            documents.len()
+        ],
         documents,
         // A batch insert inserts: a key already stored is refused.
         if_absent: false,
@@ -347,6 +383,9 @@ pub(crate) async fn build_update(
         // Read from the catalog so a declared PRIMARY KEY refuses a
         // NULL/omitted value the same way under this protocol as under SQL.
         declared_primary_key: declared_primary_key(ctx, collection)?,
+        // The native text protocol carries no valid time: the row keeps its
+        // interval.
+        valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
     }))
 }
 
@@ -398,12 +437,11 @@ pub(crate) async fn build_upsert(
     let doc_id = require_doc_id(fields)?;
     let value = fields.data.clone().unwrap_or_default();
     super::generated_gate::refuse_generated_body(ctx, collection, &value)?;
-    let value = if stores_schemaless_bodies(collection_type(ctx, collection)?.as_ref()) {
-        let column = identity_column(declared_primary_key(ctx, collection)?);
-        identified_body(&value, &doc_id, &column)?
-    } else {
-        value
-    };
+    let value = BodyIdentity::of(
+        collection_type(ctx, collection)?.as_ref(),
+        declared_primary_key(ctx, collection)?,
+    )
+    .apply(collection, &value, &doc_id)?;
     let surrogate = super::helpers::assign_surrogate(ctx, collection, doc_id.as_bytes()).await?;
     Ok(PhysicalPlan::Document(DocumentOp::Upsert {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
@@ -418,5 +456,9 @@ pub(crate) async fn build_upsert(
         returning: None,
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
+        // No valid time: an absent key stores all time, a stored key keeps
+        // its interval.
+        valid_time: None,
+        on_conflict_valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
     }))
 }

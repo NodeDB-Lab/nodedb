@@ -31,6 +31,7 @@ fn batch_put_entries(ctx: &mut TestCtx, collection: &str, count: usize) {
         &mut ctx.tx,
         &mut ctx.rx,
         PhysicalPlan::Kv(KvOp::BatchPut {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, collection),
             entries,
             ttl_ms: 0,
@@ -55,6 +56,7 @@ fn kv_scan(collection: &str, count: usize) -> PhysicalPlan {
         sort_keys: Vec::new(),
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        sync_envelopes: false,
     })
 }
 

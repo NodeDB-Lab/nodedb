@@ -23,12 +23,10 @@ pub(crate) const ARRAY_COPY_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const PENDING_CHUNKS: usize = 4;
 
 /// One chunk to dispatch: its rows, all bound for one vShard, in input
-/// order, the 1-based number of its first row, and the upper bound of its
-/// cells' encoded bytes.
+/// order, and the 1-based number of its first row.
 pub(super) struct Chunk {
     pub rows: Vec<ArrayInsertRow>,
     pub first_row: usize,
-    pub bytes: usize,
 }
 
 struct Bucket {
@@ -108,7 +106,6 @@ impl ArrayChunker {
             .map(|b| Chunk {
                 rows: b.rows,
                 first_row: b.first_row,
-                bytes: b.bytes,
             })
             .collect();
         chunks.sort_by_key(|c| c.first_row);
@@ -121,7 +118,6 @@ impl ArrayChunker {
         Some(Chunk {
             rows: bucket.rows,
             first_row: bucket.first_row,
-            bytes: bucket.bytes,
         })
     }
 }

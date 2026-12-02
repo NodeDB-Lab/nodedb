@@ -30,6 +30,7 @@ use crate::control::server::shared::ddl::result::DdlError;
 use super::super::super::decode::RowError;
 use super::super::super::dispatch::ArrayLoadCtx;
 use super::super::super::loader::{ArrayLoader, LoadInput};
+use super::super::super::txn::run_array_load_once_in_txn;
 use super::super::adopt::adopt_attr_metadata;
 use super::super::fetch::RangeFetch;
 use super::super::refusal::{drive_refusal, raster_refusal};
@@ -73,7 +74,7 @@ pub(crate) async fn drive_raster<F: RangeFetch + 'static>(
     fetch: Arc<F>,
     options: &CopyRasterOptions,
 ) -> Result<u64, DdlError> {
-    let mut loader = ArrayLoader::open(ctx, array, LoadInput::Raster)?;
+    let loader = ArrayLoader::open(ctx, array, LoadInput::Raster)?;
     let georef = loader.view().georef.clone().ok_or_else(|| {
         loader.refuse(RowError::new(
             0,
@@ -142,35 +143,54 @@ pub(crate) async fn drive_raster<F: RangeFetch + 'static>(
     let indexes = wanted_blocks(&readers, &plan)
         .map_err(|error| refuse(&loader, DriveError::Raster { index: 0, error }))?;
     let readers = Arc::new(readers);
-    let (tx, mut rx) = mpsc::channel(BLOCK_QUEUE);
-    let mut producer = AbortOnDrop(Some(tokio::spawn(produce_blocks(
-        Arc::clone(&readers),
-        Arc::clone(&fetch),
+    let state = (
+        loader,
+        readers,
+        fetch,
         indexes,
-        tx,
-        SetGate::new(memory),
-    ))));
-    while let Some(next) = rx.recv().await {
-        let set = next.map_err(|e| refuse(&loader, e))?;
-        let rows = BlockRows::new(&plan, &set.blocks).map_err(|e| loader.refuse(e.into()))?;
-        loader
-            .feed_rows(
-                ctx,
-                rows.map(|row| {
-                    row.map(|(row_no, row)| (row_no, insert_row(row)))
-                        .map_err(RowError::from)
-                }),
-            )
-            .await?;
-    }
-    // The channel closes once the producer returns. A panic closes it
-    // early, so the join result tells a whole input from a cut-short one.
-    if let Some(handle) = producer.take() {
-        handle
-            .await
-            .map_err(|e| DdlError::internal(format!("COPY: raster block reader failed: {e}")))?;
-    }
-    loader.finish(ctx).await
+        memory,
+        plan,
+        names.to_vec(),
+        cap,
+    );
+    run_array_load_once_in_txn(
+        ctx,
+        state,
+        |(mut loader, readers, fetch, indexes, memory, plan, names, cap), load_ctx| {
+            Box::pin(async move {
+                let (tx, mut rx) = mpsc::channel(BLOCK_QUEUE);
+                let mut producer = AbortOnDrop(Some(tokio::spawn(produce_blocks(
+                    Arc::clone(&readers),
+                    Arc::clone(&fetch),
+                    indexes,
+                    tx,
+                    SetGate::new(memory),
+                ))));
+                while let Some(next) = rx.recv().await {
+                    let set = next.map_err(|e| loader.refuse(drive_refusal(e, &names, cap)))?;
+                    let rows =
+                        BlockRows::new(&plan, &set.blocks).map_err(|e| loader.refuse(e.into()))?;
+                    Box::pin(loader.feed_rows(
+                        load_ctx,
+                        rows.map(|row| {
+                            row.map(|(row_no, row)| (row_no, insert_row(row)))
+                                .map_err(RowError::from)
+                        }),
+                    ))
+                    .await?;
+                }
+                // The channel closes once the producer returns. A panic closes it
+                // early, so the join result tells a whole input from a cut-short one.
+                if let Some(handle) = producer.take() {
+                    handle.await.map_err(|e| {
+                        DdlError::internal(format!("COPY: raster block reader failed: {e}"))
+                    })?;
+                }
+                loader.finish(load_ctx).await
+            })
+        },
+    )
+    .await
 }
 
 /// The block indexes that hold a pixel the plan loads, in order.

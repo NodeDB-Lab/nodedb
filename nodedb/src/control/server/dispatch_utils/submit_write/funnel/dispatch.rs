@@ -7,7 +7,7 @@ use std::time::Instant;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::bridge::dispatch::JournalGroup;
-use crate::bridge::envelope::{Admission, PhysicalPlan, Priority, Request};
+use crate::bridge::envelope::{Admission, PhysicalPlan, Priority, Request, RequestStream};
 use crate::control::server::shared::write_admission::{
     AdmissionTicket, WriteAdmissionGuard, WriteOrder,
 };
@@ -37,6 +37,7 @@ pub(super) struct DispatchTarget {
     pub tenant_id: TenantId,
     pub database_id: DatabaseId,
     pub vshard_id: VShardId,
+    pub stream: RequestStream,
     pub plan: PhysicalPlan,
     pub deadline: Instant,
     pub trace_id: TraceId,
@@ -52,6 +53,9 @@ pub(super) struct DispatchTarget {
     /// The system-time ordinal the write stamps, alike on every replica.
     /// `None` for a write that stamps from the local clock.
     pub system_ordinal: Option<i64>,
+    /// The proposer's config pins of a replicated document write. `None`
+    /// for a write that carries none.
+    pub config_pins: Option<std::sync::Arc<nodedb_physical::physical_plan::RedoPins>>,
     pub admission: Admission,
     /// The record group the write journals its write set into.
     pub journal: Option<JournalGroup>,
@@ -94,6 +98,7 @@ pub(super) async fn dispatch_to_data_plane(
         tenant_id: target.tenant_id,
         database_id: target.database_id,
         vshard_id: target.vshard_id,
+        stream: target.stream,
         plan: target.plan,
         deadline: target.deadline,
         priority: Priority::Normal,
@@ -109,6 +114,7 @@ pub(super) async fn dispatch_to_data_plane(
         resolved_now_ms: target.resolved_now_ms,
         commit_hlc: Some(target.commit_hlc),
         system_ordinal: target.system_ordinal,
+        config_pins: target.config_pins,
         admission: target.admission,
     };
 

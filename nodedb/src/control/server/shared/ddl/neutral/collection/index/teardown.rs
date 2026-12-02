@@ -23,9 +23,8 @@
 //! cannot propagate and files a `Capture` instead.
 
 use crate::control::security::catalog::{IndexKind, StoredIndexRecord};
-use crate::control::server::dispatch_utils::MintedRecords;
 use crate::control::state::SharedState;
-use crate::types::{DatabaseId, TenantId, TraceId};
+use crate::types::{DatabaseId, TenantId};
 
 use super::super::super::super::result::DdlError;
 use crate::control::server::shared::session::ddl_buffer;
@@ -138,10 +137,17 @@ async fn secondary(
         )
         .await;
     }
+    // The entries are keyed by the extraction path, which drops an array
+    // path's `[]` suffix.
+    let field = field.strip_suffix("[]").unwrap_or(&field).to_string();
     let plan = crate::bridge::envelope::PhysicalPlan::Document(
         nodedb_physical::physical_plan::DocumentOp::DropIndex {
             collection: nodedb_types::QualifiedCollection::new(database_id, &record.collection),
             field,
+            owner: nodedb_physical::physical_plan::DocIndexOwner::Named(record.name.clone()),
+            // `dispatch` stamps the fence of the committed descriptor that
+            // dropped the index, at once or at COMMIT.
+            fence: nodedb_physical::physical_plan::DocIndexFence::default(),
         },
     );
     teardown_now_or_at_commit(state, tenant_id, database_id, &record.collection, plan).await
@@ -188,52 +194,47 @@ async fn teardown_now_or_at_commit(
     if deferred {
         return Ok(());
     }
-    dispatch(state, tenant_id, database_id, collection, plan, None).await
+    dispatch(state, tenant_id, database_id, collection, plan).await
 }
 
-/// Dispatch one teardown plan to the Data Plane, surfacing both transport and
-/// handler-side failures. `minted` holds the record appended for the plan;
-/// the funnel closes its outcome-floor window from the plan's outcome.
+/// Propose one teardown plan to every replica of the collection's vShard.
+/// Each replica purges the entries at the plan's log position and appends
+/// its WAL record, so a re-created index on any node starts from none.
+///
+/// A document index retire carries the fence of the committed descriptor
+/// that dropped the index. That descriptor is committed here, so its fence
+/// is above every descriptor that still held the index, and a build derived
+/// from one of those changes nothing after this retire.
 pub(crate) async fn dispatch(
     state: &SharedState,
     tenant_id: TenantId,
     database_id: DatabaseId,
     collection: &str,
-    plan: crate::bridge::envelope::PhysicalPlan,
-    minted: Option<MintedRecords>,
+    mut plan: crate::bridge::envelope::PhysicalPlan,
 ) -> Result<(), DdlError> {
-    let vshard = nodedb_types::CollectionKey::from_bare(database_id, collection).vshard();
-    let response =
-        crate::control::server::dispatch_utils::dispatch_trusted_internal_write_to_data_plane(
-            state,
-            crate::control::server::dispatch_utils::WriteDispatch {
-                tenant_id,
-                database_id,
-                vshard_id: vshard,
-                plan,
-                trace_id: TraceId::ZERO,
-                event_source: crate::event::EventSource::User,
-                txn_id: None,
-                wal_lsn: None,
-                resolved_now_ms: None,
-                minted,
-                system_ordinal: None,
-            },
-        )
-        .await
-        .map_err(|e| DdlError::from_error_in_context("index teardown dispatch failed", &e))?;
-
-    if response.status == crate::bridge::envelope::Status::Error {
-        return Err(match response.error_code.as_deref() {
-            Some(code) => DdlError::from_error_in_context(
-                "index teardown failed",
-                &crate::Error::DataPlane(code.clone()),
-            ),
-            None => DdlError::internal(format!(
-                "index teardown failed: {}",
-                String::from_utf8_lossy(&response.payload)
-            )),
-        });
+    if let crate::bridge::envelope::PhysicalPlan::Document(
+        nodedb_physical::physical_plan::DocumentOp::DropIndex { fence, .. },
+    ) = &mut plan
+    {
+        let committed = state
+            .credentials
+            .catalog()
+            .get_committed_collection(database_id, tenant_id.as_u64(), collection)
+            .map_err(|e| DdlError::from_error(&e))?;
+        let Some(committed) = committed else {
+            // The collection is gone. Its purge clears every core's set.
+            return Ok(());
+        };
+        *fence = crate::control::doc_index_install::doc_index_fence(&committed);
     }
+    super::engine_step::propose_index_step(
+        state,
+        tenant_id,
+        database_id,
+        collection,
+        plan,
+        "index teardown failed",
+    )
+    .await?;
     Ok(())
 }

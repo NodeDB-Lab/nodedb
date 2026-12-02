@@ -40,6 +40,29 @@ pub enum SqlValue {
     Duration(nodedb_types::NdbDuration),
 }
 
+impl SqlValue {
+    /// The PostgreSQL type name a value of this kind carries in an error
+    /// message. An integer is `bigint`. A NULL is `unknown`.
+    pub fn pg_type_name(&self) -> &'static str {
+        match self {
+            Self::Int(_) => "bigint",
+            Self::Float(_) => "double precision",
+            Self::Decimal(_) => "numeric",
+            Self::Bool(_) => "boolean",
+            Self::String(_) => "text",
+            Self::Bytes(_) => "bytea",
+            Self::Uuid(_) => "uuid",
+            Self::Array(_) => "array",
+            Self::Object(_) => "json",
+            Self::Timestamp(_) => "timestamp without time zone",
+            Self::Timestamptz(_) => "timestamp with time zone",
+            Self::Geometry(_) => "geometry",
+            Self::Duration(_) => "interval",
+            Self::Null => "unknown",
+        }
+    }
+}
+
 /// SQL-side payload-bitmap predicate atom. Mirrors `nodedb_types::PayloadAtom`
 /// but holds `SqlValue` (not `nodedb_types::Value`) so the planner can build
 /// it without a sql→types translation step. The convert layer lowers
@@ -138,6 +161,11 @@ pub enum BinaryOp {
     Or,
     // String
     Concat,
+    // Null-safe comparison
+    /// `IS DISTINCT FROM`: `<>` with NULL as a value, so never NULL.
+    IsDistinctFrom,
+    /// `IS NOT DISTINCT FROM`: `=` with NULL as a value, so never NULL.
+    IsNotDistinctFrom,
 }
 
 /// Unary operators.

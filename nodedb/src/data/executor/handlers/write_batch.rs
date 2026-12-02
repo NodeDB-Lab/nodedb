@@ -4,12 +4,13 @@
 
 use tracing::debug;
 
-use crate::bridge::dispatch::JournalGroup;
-use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response, Status};
+use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Priority};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::priority_queues::QueuedTask;
 use crate::data::executor::core_loop::redo_image::{WriteSetRow, versioned_point_images};
-use crate::data::executor::handlers::point::apply_put::PointPutOutcome;
+use crate::data::executor::handlers::transaction::redo_apply::same_pin_set;
 use crate::data::executor::task::ExecutionTask;
+use crate::data::io::io_metrics::{TIER_CRITICAL, TIER_HIGH, TIER_LOW};
 use nodedb_physical::physical_plan::DocumentOp;
 
 /// Whether a task is a `PointPut` this coalescing path may absorb.
@@ -36,23 +37,7 @@ fn is_batchable_put(task: &ExecutionTask) -> bool {
 }
 
 impl CoreLoop {
-    /// Whether a put requires the canonical row-image hooks and statement boundary.
-    /// Shared batches bypass these hooks, so these puts run through `poll_one`.
-    fn requires_point_put_hooks(&self, task: &ExecutionTask) -> bool {
-        let PhysicalPlan::Document(DocumentOp::PointPut { collection, .. }) = task.plan() else {
-            return false;
-        };
-        let key = (
-            task.request.database_id,
-            task.request.tenant_id,
-            collection.as_str().to_string(),
-        );
-        self.doc_configs.get(&key).is_some_and(|config| {
-            config.enforcement.hash_chain || config.enforcement.has_image_enforcement()
-        })
-    }
-
-    /// Batch-coalesce consecutive PointPut tasks from the front of the task queue.
+    /// Batch-coalesce consecutive PointPut tasks from the task queue.
     ///
     /// Opens ONE redb WriteTransaction, executes all PointPuts within it,
     /// commits once, and sends individual responses. This amortizes the
@@ -62,27 +47,49 @@ impl CoreLoop {
     /// is not a batchable PointPut, in which case the caller should fall
     /// back to `poll_one`).
     pub fn poll_write_batch(&mut self) -> usize {
-        // Check if the front of the queue is a non-expired batchable PointPut.
-        let front_is_put = self.task_queue.front().is_some_and(|t| {
-            is_batchable_put(t) && !t.is_expired() && !self.requires_point_put_hooks(t)
-        });
+        // While an install fence is armed, every task passes it in
+        // `poll_one` one at a time.
+        if self.install_fence.is_some() {
+            return 0;
+        }
+        let saved_cycle = self.drain_cycle;
+        // Check if the next scheduled task is a non-expired batchable PointPut.
+        let front_is_put = self
+            .task_queue
+            .peek_next(self.drain_cycle)
+            .is_some_and(|t| {
+                is_batchable_put(t) && !t.is_expired() && !self.requires_point_put_hooks(t)
+            });
         // While a staged Calvin transaction owns rows, every write passes the
         // fence in `poll_one` one at a time.
         if !front_is_put || !self.calvin.commit_pending.is_empty() {
             return 0;
         }
 
-        // Collect consecutive non-expired PointPuts (max 64).
-        let mut batch: Vec<ExecutionTask> = Vec::with_capacity(64);
-        while batch.len() < 64 {
-            let is_put = self.task_queue.front().is_some_and(|t| {
-                is_batchable_put(t) && !t.is_expired() && !self.requires_point_put_hooks(t)
-            });
+        // Collect consecutive non-expired PointPuts (max 64) following the
+        // 8:4:2 priority drain ratio. The batch applies under one judged view,
+        // so a put joins only when its pins are the batch's pin set.
+        let mut queued_batch: Vec<QueuedTask> = Vec::with_capacity(64);
+        while queued_batch.len() < 64 {
+            let is_put = self
+                .task_queue
+                .peek_next(self.drain_cycle)
+                .is_some_and(|t| {
+                    is_batchable_put(t)
+                        && !t.is_expired()
+                        && !self.requires_point_put_hooks(t)
+                        && queued_batch.first().is_none_or(|first| {
+                            same_pin_set(
+                                first.task.request.config_pins.as_deref(),
+                                t.request.config_pins.as_deref(),
+                            )
+                        })
+                });
             if !is_put {
                 break;
             }
-            if let Some(task) = self.task_queue.pop_front() {
-                batch.push(task);
+            if let Some(qt) = self.task_queue.pop_next(&mut self.drain_cycle) {
+                queued_batch.push(qt);
             } else {
                 break;
             }
@@ -90,16 +97,19 @@ impl CoreLoop {
 
         // Single write: no batching benefit, let poll_one handle it
         // (poll_one also handles idempotency cache and other bookkeeping).
-        if batch.len() <= 1 {
-            for t in batch.into_iter().rev() {
-                self.task_queue.push_front(t);
+        if queued_batch.len() <= 1 {
+            for qt in queued_batch.into_iter().rev() {
+                self.task_queue.push_front_queued(qt);
             }
+            self.drain_cycle = saved_cycle;
             return 0;
         }
 
         // A batch with a journalled put runs journalled as a whole: its one
         // commit and the write sets reach stable storage together.
-        let journalled = batch.iter().any(|task| self.journals_write_set(task));
+        let journalled = queued_batch
+            .iter()
+            .any(|qt| self.journals_write_set(&qt.task));
         if journalled {
             self.begin_journalled();
         }
@@ -112,12 +122,25 @@ impl CoreLoop {
                     self.end_empty_journalled();
                 }
                 // Can't open txn — put tasks back, let poll_one handle individually.
-                for t in batch.into_iter().rev() {
-                    self.task_queue.push_front(t);
+                for qt in queued_batch.into_iter().rev() {
+                    self.task_queue.push_front_queued(qt);
                 }
+                self.drain_cycle = saved_cycle;
                 return 0;
             }
         };
+
+        // Record IO wait from enqueue to execution start, matching `poll_one`.
+        for qt in &queued_batch {
+            let wait_ns = qt.enqueued_at.elapsed().as_nanos() as u64;
+            let tier = match qt.task.request.priority {
+                Priority::Background | Priority::Normal => TIER_LOW,
+                Priority::High => TIER_HIGH,
+                Priority::Critical => TIER_CRITICAL,
+            };
+            self.io_metrics.record_wait(tier, wait_ns);
+        }
+        let batch: Vec<ExecutionTask> = queued_batch.into_iter().map(|qt| qt.task).collect();
         let groups: Vec<_> = batch
             .iter()
             .map(|task| self.take_journal_group(task))
@@ -334,82 +357,130 @@ impl CoreLoop {
 
         count
     }
+}
 
-    /// Reverse the in-memory side effects of batched puts whose shared
-    /// transaction drops uncommitted: the cache entry each put wrote and the
-    /// R-tree, vector and sparse entries of each applied put, last put first.
-    ///
-    /// Returns `Some(RollbackFailed)` when an entry did not reverse. The
-    /// core's state is then unknown, so this fail-stops it, and every task
-    /// of the batch reports that code.
-    fn abandon_batched_puts(
-        &mut self,
-        batch: &[ExecutionTask],
-        results: &mut [Result<PointPutOutcome, Response>],
-    ) -> Option<ErrorCode> {
-        let mut undone: crate::Result<()> = Ok(());
-        for (task, result) in batch.iter().zip(results.iter_mut()).rev() {
-            let PhysicalPlan::Document(DocumentOp::PointPut {
-                collection,
-                surrogate,
-                ..
-            }) = task.plan()
-            else {
-                continue;
-            };
-            let database_id = task.request.database_id.as_u64();
-            let tid = task.request.tenant_id.as_u64();
-            let key = crate::engine::document::store::StorageKey::for_surrogate(*surrogate);
-            // A failed put can have cached its row before it failed.
-            self.doc_cache
-                .invalidate(database_id, tid, collection.as_str(), &key);
-            if let Ok(outcome) = result {
-                let memory_undo = std::mem::take(&mut outcome.memory_undo);
-                let row = self.undo_memory_effects(database_id, tid, memory_undo);
-                undone = undone.and(row);
-            }
-        }
-        let fatal = ErrorCode::from(undone.err()?);
-        self.fail_stop_on_rollback_code(&fatal);
-        Some(fatal)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+    use crate::types::RequestId;
+    use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Surrogate};
+
+    fn put_task(id: u64, priority: Priority) -> ExecutionTask {
+        let mut req = make_default_task().request;
+        req.request_id = RequestId::new(id);
+        req.priority = priority;
+        req.plan = PhysicalPlan::Document(DocumentOp::PointPut {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+            document_id: format!("doc-{id}"),
+            value: crate::data::executor::doc_format::encode_to_msgpack(
+                &serde_json::json!({"v": id}),
+            ),
+            surrogate: Surrogate::new(id as u32),
+            pk_bytes: Vec::new(),
+            returning: None,
+            rls_filters: Vec::new(),
+            resolved_sum_targets: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
+        });
+        ExecutionTask::new(req)
     }
 
-    /// Store the write sets of the journalled tasks of `batch`, finish the
-    /// journalled run, then send every response.
-    pub(super) fn finish_journalled_batch(
-        &mut self,
-        batch: &[ExecutionTask],
-        groups: Vec<Option<JournalGroup>>,
-        mut responses: Vec<(Response, crate::diag::LostResponseWrite)>,
-    ) {
-        if groups.iter().any(Option::is_some) {
-            let mut captures = Vec::new();
-            let mut unstored = None;
-            for ((task, group), (response, _)) in batch.iter().zip(groups).zip(&responses) {
-                let Some(group) = group else {
-                    continue;
-                };
-                match self.write_set_capture(task, group, response) {
-                    Ok(capture) => captures.push(capture),
-                    Err(error) => unstored = Some(error),
-                }
-            }
-            let stored = if let Some(error) = unstored {
-                self.abandon_journalled(&error);
-                Err(error)
-            } else {
-                self.finish_journalled(&captures)
-            };
-            if let Err(error) = stored {
-                let code = ErrorCode::from(error);
-                for (response, _) in &mut responses {
-                    response.status = Status::Error;
-                    response.error_code = Some(Box::new(code.clone()));
-                }
-            }
+    fn read_task(id: u64, priority: Priority) -> ExecutionTask {
+        let mut req = make_default_task().request;
+        req.request_id = RequestId::new(id);
+        req.priority = priority;
+        ExecutionTask::new(req)
+    }
+
+    #[test]
+    fn write_batch_respects_8_4_2_ratio_and_does_not_starve_low() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req_tx, mut resp_rx) = make_core_with_dir(dir.path());
+        for id in 1..=10 {
+            core.task_queue.push(put_task(id, Priority::Critical));
         }
-        for (response, write) in responses {
-            self.send_response(response, write);
+        for id in 101..=104 {
+            core.task_queue.push(put_task(id, Priority::High));
         }
+        for id in 201..=202 {
+            core.task_queue.push(read_task(id, Priority::Normal));
+        }
+
+        // First batch drains 8 Critical + 4 High = 12 puts, then stops at the Low boundary.
+        assert_eq!(core.poll_write_batch(), 12);
+        assert_eq!(core.drain_cycle, 12);
+        let first_ids: Vec<u64> = (0..12)
+            .map(|_| resp_rx.try_pop().expect("resp").inner.request_id.as_u64())
+            .collect();
+        assert_eq!(first_ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 101, 102, 103, 104]);
+
+        // Next slots (12, 13) belong to Low non-put reads; batching yields to poll_one.
+        assert_eq!(core.poll_write_batch(), 0);
+        assert!(core.poll_one());
+        assert_eq!(core.poll_write_batch(), 0);
+        assert!(core.poll_one());
+        assert_eq!(core.drain_cycle, 14);
+        let low_ids: Vec<u64> = (0..2)
+            .map(|_| resp_rx.try_pop().expect("resp").inner.request_id.as_u64())
+            .collect();
+        assert_eq!(low_ids, vec![201, 202]);
+
+        // Slot 14 wraps to Critical and batches the remaining 2 Critical puts.
+        assert_eq!(core.poll_write_batch(), 2);
+        let tail_ids: Vec<u64> = (0..2)
+            .map(|_| resp_rx.try_pop().expect("resp").inner.request_id.as_u64())
+            .collect();
+        assert_eq!(tail_ids, vec![9, 10]);
+    }
+
+    #[test]
+    fn write_batch_stops_at_critical_8_slot_boundary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req_tx, mut resp_rx) = make_core_with_dir(dir.path());
+        for id in 1..=10 {
+            core.task_queue.push(put_task(id, Priority::Critical));
+        }
+        for id in 101..=104 {
+            core.task_queue.push(read_task(id, Priority::High));
+        }
+        for id in 201..=202 {
+            core.task_queue.push(read_task(id, Priority::Normal));
+        }
+
+        assert_eq!(core.poll_write_batch(), 8);
+        assert_eq!(core.drain_cycle, 8);
+        let crit_ids: Vec<u64> = (0..8)
+            .map(|_| resp_rx.try_pop().expect("resp").inner.request_id.as_u64())
+            .collect();
+        assert_eq!(crit_ids, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // High (4 slots) then Low (2 slots) run before Critical #9 and #10.
+        for expected in [101, 102, 103, 104, 201, 202] {
+            assert_eq!(core.poll_write_batch(), 0);
+            assert!(core.poll_one());
+            let got = resp_rx.try_pop().expect("resp").inner.request_id.as_u64();
+            assert_eq!(got, expected);
+        }
+        assert_eq!(core.poll_write_batch(), 2);
+    }
+
+    #[test]
+    fn single_put_bailout_restores_drain_cycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req_tx, _resp_rx) = make_core_with_dir(dir.path());
+        core.drain_cycle = 5;
+        core.task_queue.push(put_task(1, Priority::Critical));
+        core.task_queue.push(read_task(2, Priority::Critical));
+
+        assert_eq!(core.poll_write_batch(), 0);
+        assert_eq!(core.drain_cycle, 5);
+        assert_eq!(
+            core.task_queue
+                .peek_next(core.drain_cycle)
+                .map(|t| t.request_id().as_u64()),
+            Some(1)
+        );
     }
 }

@@ -21,21 +21,6 @@ use crate::harness::TestServer;
 
 const PASSWORD: &str = "vector-primary-write-rls-secret-42";
 
-/// The least privilege that can run the statements under test, so a denial
-/// is the policy's doing and not the RBAC layer's.
-const ROLE: &str = "readwrite";
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
-}
-
 /// Restrict writes on `collection` to rows the authenticated principal owns.
 async fn write_policy(server: &TestServer, policy: &str, collection: &str) {
     server
@@ -145,7 +130,7 @@ async fn a_predicate_delete_over_owned_rows_applies() {
     insert(&server, "vp_rls_pdel", "r1", "1.0, 0.0, 0.0", user, "eu").await;
     insert(&server, "vp_rls_pdel", "r2", "0.0, 1.0, 0.0", user, "us").await;
     insert(&server, "vp_rls_pdel", "r3", "0.0, 0.0, 1.0", "alice", "eu").await;
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "vp_rls_pdel_owner", "vp_rls_pdel").await;
 
     let deleted = run_as(
@@ -175,7 +160,7 @@ async fn a_predicate_update_over_owned_rows_applies() {
     insert(&server, "vp_rls_pupd", "r1", "1.0, 0.0, 0.0", user, "eu").await;
     insert(&server, "vp_rls_pupd", "r2", "0.0, 1.0, 0.0", user, "us").await;
     insert(&server, "vp_rls_pupd", "r3", "0.0, 0.0, 1.0", "alice", "eu").await;
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "vp_rls_pupd_owner", "vp_rls_pupd").await;
 
     let updated = run_as(
@@ -232,7 +217,7 @@ async fn a_predicate_delete_reaching_an_excluded_row_is_refused() {
         "eu",
     )
     .await;
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "vp_rls_pdel_deny_owner", "vp_rls_pdel_deny").await;
 
     assert_rls_denied(
@@ -276,7 +261,7 @@ async fn an_update_handing_the_row_to_another_owner_is_refused() {
         "eu",
     )
     .await;
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "vp_rls_pupd_deny_owner", "vp_rls_pupd_deny").await;
 
     assert_rls_denied(

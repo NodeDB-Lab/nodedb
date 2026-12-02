@@ -25,6 +25,7 @@ pub(crate) struct SharedStateInputs<'a> {
     pub(crate) governor: Arc<nodedb_mem::governor::MemoryGovernor>,
     pub(crate) system_metrics: Arc<nodedb::control::metrics::SystemMetrics>,
     pub(crate) maintenance_budget: Arc<nodedb::control::maintenance::MaintenanceBudgetTracker>,
+    pub(crate) spill_quota: Arc<nodedb::data::executor::handlers::spill::SpillQuotaTracker>,
     pub(crate) cluster_handle: &'a ClusterHandle,
     pub(crate) startup_gate: &'a Arc<StartupGate>,
     pub(crate) root_span: &'a tracing::Span,
@@ -47,6 +48,7 @@ pub(crate) async fn open_and_wire_state(
         governor,
         system_metrics,
         maintenance_budget,
+        spill_quota,
         cluster_handle,
         startup_gate,
         root_span,
@@ -96,6 +98,7 @@ pub(crate) async fn open_and_wire_state(
             quarantine_registry: Arc::clone(&quarantine_registry),
             array_catalog: Arc::clone(&array_catalog),
             maintenance_budget: Arc::clone(&maintenance_budget),
+            spill_quota: Arc::clone(&spill_quota),
         },
         root_span,
     )

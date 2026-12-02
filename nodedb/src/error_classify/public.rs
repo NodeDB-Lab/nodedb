@@ -168,7 +168,9 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         Error::QuotaOvercommit { field, detail } => {
             NodeDbError::quota_overcommit(field.clone(), detail)
         }
-        Error::PlanError { detail } => NodeDbError::plan_error(detail),
+        Error::PlanError { detail } | Error::PolicyUnenforceable { detail } => {
+            NodeDbError::plan_error(detail)
+        }
         // `0A000` on every surface, the class `Unsupported` has as a
         // Data-Plane code.
         Error::FeatureNotSupported { detail } => {
@@ -193,10 +195,25 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         } => crate::error_from_data_plane::text_column_to_public(collection, column, fault),
         Error::AmbiguousColumn { column } => NodeDbError::ambiguous_column(column.clone()),
         // The public class `code_for_sqlstate` gives `42803`.
-        e @ Error::UngroupedColumn { .. } => {
+        e @ (Error::UngroupedColumn { .. } | Error::AggregateInClause { .. }) => {
             NodeDbError::from_wire(nodedb_types::error::ErrorCode::BAD_REQUEST, e.to_string())
         }
+        // The public class `code_for_sqlstate` gives `42P10`.
+        Error::InvalidColumnReference { detail, .. } => {
+            NodeDbError::from_wire(nodedb_types::error::ErrorCode::BAD_REQUEST, detail.clone())
+        }
+        // `42883`, the class `NodeDbError::undefined_function` carries.
+        Error::UndefinedOperator { detail } => NodeDbError::from_wire(
+            nodedb_types::error::ErrorCode::UNDEFINED_FUNCTION,
+            detail.clone(),
+        ),
+        // The public class `code_for_sqlstate` gives `42P01`.
+        e @ Error::InvalidFromReference { .. } => NodeDbError::from_wire(
+            nodedb_types::error::ErrorCode::COLLECTION_NOT_FOUND,
+            e.to_string(),
+        ),
         Error::UnknownStrictField { column, .. } => NodeDbError::undefined_column(column.clone()),
+        e @ Error::ReservedStrictField { .. } => NodeDbError::data_exception(e.to_string()),
         Error::DivisionByZero => NodeDbError::division_by_zero(),
         Error::DataException { detail } => NodeDbError::data_exception(detail.clone()),
         e @ (Error::MixedSrid { .. } | Error::UnknownSrid { .. }) => {
@@ -221,6 +238,9 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
             NodeDbError::datetime_field_overflow(detail.clone())
         }
         Error::DatatypeMismatch { detail } => NodeDbError::datatype_mismatch(detail.clone()),
+        Error::CardinalityViolation { detail } => {
+            NodeDbError::cardinality_violation(detail.clone())
+        }
         Error::InvalidLimitValue { clause, value } => {
             NodeDbError::invalid_limit_value(*clause, value.clone())
         }
@@ -272,6 +292,10 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         } => NodeDbError::bad_request(format!("{limit_name} = {value} exceeds server cap {max}")),
 
         Error::Wal(wal_err) => NodeDbError::wal(wal_err),
+        Error::WalReadOnly { .. } => NodeDbError::from_wire(
+            nodedb_types::error::ErrorCode::STORAGE_QUOTA_EXCEEDED,
+            e.to_string(),
+        ),
         Error::Dispatch { detail } => NodeDbError::dispatch(detail),
         // A capacity refusal enqueued nothing, so it is the retryable overload class.
         Error::DispatchCapacity { .. } => NodeDbError::server_overload(e),
@@ -303,6 +327,7 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         Error::DescriptorVersionAnomaly { .. } => NodeDbError::internal(e.to_string()),
         Error::CatalogIntegrityViolation { .. } => NodeDbError::internal(e.to_string()),
         Error::CollectionUnstamped { .. } => NodeDbError::internal(e.to_string()),
+        Error::ConstraintScope { .. } => NodeDbError::internal(e.to_string()),
         Error::Promql(promql_err) => NodeDbError::bad_request(promql_err.to_string()),
         Error::DependentObjectsExist {
             tenant_id: _,

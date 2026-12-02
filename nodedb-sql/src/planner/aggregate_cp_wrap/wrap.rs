@@ -19,7 +19,7 @@ use super::projection::{aggregate_cp_projection, items_need_group_row_tail};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::cp_projection::ast_sequence_accessor;
-use crate::resolver::columns::TableScope;
+use crate::resolver::columns::{ColumnNaming, TableScope};
 use crate::types::{SqlExpr, SqlPlan, TimeseriesScanPlan};
 
 /// Wrap `plan` when `items` hold an item the grouped plan cannot carry. A
@@ -38,9 +38,22 @@ pub fn wrap_aggregate_cp_items(
     functions: &FunctionRegistry,
     scope: &TableScope,
 ) -> Result<SqlPlan> {
-    if !grouped || !scope.is_row_scope() {
+    // A FROM-less SELECT has no row scope. Its grouped plan reads one
+    // constant row, so it takes the wrap a relation's grouped plan takes.
+    // Any other plan without a row scope returns as planned.
+    if !grouped || (!scope.is_row_scope() && grouped_keys(&plan).is_none()) {
         return Ok(plan);
     }
+    // ORDER BY over a join aggregate names the group rows' bare fields. The
+    // GROUP BY keys read the join's merged rows, keyed `qualifier.column`,
+    // so the SELECT items compare against the keys in that naming.
+    let input_scope;
+    let scope = if scope.column_naming() == ColumnNaming::OutputRow {
+        input_scope = scope.clone().with_column_naming(ColumnNaming::JoinRow);
+        &input_scope
+    } else {
+        scope
+    };
     let accessor = items.iter().find_map(item_accessor);
     if let Some(name) = &accessor
         && !scope.is_statement_output()
@@ -121,6 +134,34 @@ pub fn wrap_aggregate_cp_items(
             ),
         }),
     }
+}
+
+/// The projection restating the grouped plan `plan`'s output columns in
+/// SELECT-list order, for a tail over its finalized group rows.
+///
+/// A tail that removes duplicate group rows projects this list itself, so
+/// [`wrap_aggregate_cp_items`] does not wrap it a second time. A sequence
+/// accessor in a SELECT that does not produce the statement's output rows is
+/// refused, as that wrap refuses it.
+pub(crate) fn group_row_projection(
+    plan: &SqlPlan,
+    items: &[ast::SelectItem],
+    functions: &FunctionRegistry,
+    scope: &TableScope,
+) -> Result<Vec<crate::types::Projection>> {
+    let input_scope;
+    let scope = if scope.column_naming() == ColumnNaming::OutputRow {
+        input_scope = scope.clone().with_column_naming(ColumnNaming::JoinRow);
+        &input_scope
+    } else {
+        scope
+    };
+    if let Some(name) = items.iter().find_map(item_accessor)
+        && !scope.is_statement_output()
+    {
+        return Err(SqlError::SequencePerRowUnsupported { name });
+    }
+    aggregate_cp_projection(plan, items, functions, scope)
 }
 
 /// The GROUP BY keys of the grouped plan `plan` wraps, when it is one.
@@ -267,7 +308,7 @@ mod tests {
             "SELECT grp, COUNT(*) FROM t GROUP BY grp HAVING COUNT(*) > nextval('s')",
             "SELECT n FROM (SELECT id, nextval('s') AS n FROM t) d",
             "SELECT n FROM (SELECT grp, COUNT(*), nextval('s') AS n FROM t GROUP BY grp) d",
-            "SELECT id FROM t UNION ALL SELECT nextval('s') FROM t",
+            "SELECT n FROM (SELECT id FROM t UNION ALL SELECT nextval('s') AS n FROM t) d",
             "WITH c AS (SELECT nextval('s') AS n FROM t) SELECT n FROM c",
             "INSERT INTO t (id, n) SELECT id, nextval('s') FROM t",
         ] {
@@ -277,6 +318,23 @@ mod tests {
                 "{sql}: expected SequencePerRowUnsupported, got {err:?}"
             );
         }
+    }
+
+    /// A branch of the statement's own set operation produces output rows,
+    /// so its accessor item is Control-Plane computed.
+    #[test]
+    fn a_statement_union_branch_marks_the_accessor_item() {
+        let plan = plan("SELECT id FROM t UNION ALL SELECT nextval('s') FROM t");
+        let SqlPlan::Union { inputs, .. } = &plan else {
+            panic!("expected Union, got {plan:?}");
+        };
+        let SqlPlan::Scan { projection, .. } = &inputs[1] else {
+            panic!("expected a Scan branch, got {:?}", inputs[1]);
+        };
+        assert!(
+            matches!(&projection[0], Projection::CpComputed { expr, .. } if is_nextval(expr)),
+            "{projection:?}"
+        );
     }
 
     #[test]
@@ -405,6 +463,49 @@ mod tests {
                     && !rendered.contains("name: \"count\"")
                     && !rendered.contains("name: \"min\""),
                 "{sql}: an aggregate call is left unbound: {rendered}"
+            );
+        }
+    }
+
+    /// A computed key matches an item with or without the one relation's
+    /// qualifier, at any depth of the item.
+    #[test]
+    fn a_computed_key_binds_with_or_without_its_qualifier() {
+        for sql in [
+            "SELECT upper(lower(t.grp)) AS u, COUNT(*) FROM t GROUP BY lower(grp)",
+            "SELECT upper(lower(grp)) AS u, COUNT(*) FROM t GROUP BY lower(t.grp)",
+            "SELECT upper(LOWER(GRP)) AS u, COUNT(*) FROM t GROUP BY lower(grp)",
+        ] {
+            let plan = plan(sql);
+            let SqlPlan::Subquery { projection, .. } = plan else {
+                panic!("{sql}: expected a group-row tail, got {plan:?}");
+            };
+            let Some(Projection::Computed { expr, .. }) = projection.first() else {
+                panic!("{sql}: expected a computed item, got {projection:?}");
+            };
+            let rendered = format!("{expr:?}");
+            assert!(
+                rendered.contains("name: \"group_0\"") && !rendered.contains("name: \"grp\""),
+                "{sql}: the key is not bound: {rendered}"
+            );
+        }
+    }
+
+    /// An item equal to a computed key reads the key's slot, qualified or not.
+    #[test]
+    fn a_qualified_item_equal_to_a_computed_key_reads_its_slot() {
+        for sql in [
+            "SELECT lower(t.grp), COUNT(*) FROM t GROUP BY lower(grp)",
+            "SELECT lower(grp), COUNT(*) FROM t GROUP BY lower(t.grp)",
+        ] {
+            let plan = plan(sql);
+            let SqlPlan::Aggregate { output_order, .. } = &plan else {
+                panic!("{sql}: expected Aggregate, got {plan:?}");
+            };
+            assert_eq!(
+                output_order.first(),
+                Some(&crate::types::AggOutputSlot::GroupKey(0)),
+                "{sql}"
             );
         }
     }

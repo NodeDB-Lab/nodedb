@@ -325,6 +325,13 @@ pub enum ApiError {
     },
     /// Arbitrary HTTP status from gateway error mapping.
     HttpStatus(u16, String),
+    /// A gateway-mapped status for an error that carries a DETAIL line, as
+    /// pgwire and native send it.
+    Detailed {
+        status: u16,
+        message: String,
+        detail: String,
+    },
     /// An error with its NodeDB numeric code preserved (e.g. a DDL refusal),
     /// so the client's typed reconstruction gets more than a bare message.
     Coded {
@@ -382,6 +389,15 @@ impl IntoResponse for ApiError {
                 StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 msg,
             ),
+            ApiError::Detailed {
+                status,
+                message,
+                detail,
+            } => (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                axum::Json(HttpError::new(message).with_detail(detail)),
+            )
+                .into_response(),
         }
     }
 }
@@ -460,31 +476,6 @@ impl FromRequestParts<AppState> for ResolvedAuth {
         let transport = super::transport::transport_from_parts(parts)?;
         let (identity, auth_ctx) = resolve_auth(&parts.headers, state, &peer, transport).await?;
         Ok(ResolvedAuth(identity, auth_ctx))
-    }
-}
-
-/// The status and message come from the one gateway mapping,
-/// [`GatewayErrorMap::to_http`](crate::control::gateway::GatewayErrorMap::to_http).
-/// A rate refusal and a `57P03` capacity refusal also carry a `Retry-After`
-/// hint.
-impl From<crate::Error> for ApiError {
-    fn from(e: crate::Error) -> Self {
-        let (status, message) = crate::control::gateway::GatewayErrorMap::to_http(&e);
-        if let crate::Error::RateExceeded { retry_after_ms, .. } = &e {
-            return Self::RateLimited {
-                message,
-                retry_after_secs: retry_after_ms.div_ceil(1000).max(1),
-            };
-        }
-        let (_severity, state, _message) =
-            crate::control::server::pgwire::types::error_to_sqlstate(&e);
-        if state == sqlstate::SERVER_OVERLOAD {
-            return Self::Overloaded {
-                message,
-                code: crate::error_classify::classify(&e).code(),
-            };
-        }
-        Self::HttpStatus(status, message)
     }
 }
 

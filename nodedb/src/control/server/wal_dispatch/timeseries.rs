@@ -121,7 +121,8 @@ pub(super) fn wal_append_timeseries_op(
             collection,
             restart_identity: _,
         } => {
-            let wal_payload = encode_columnar_truncate_payload(collection.as_str(), None, false)?;
+            let wal_payload =
+                encode_columnar_truncate_payload(collection.as_str(), None, false, None)?;
             TimeseriesAppendOutcome {
                 lsn: Some(wal.append_timeseries_truncate(
                     tenant_id,
@@ -156,18 +157,20 @@ pub(super) fn wal_append_timeseries_op(
 }
 
 /// Encode the payload of a `ColumnarTruncate` / `TimeseriesTruncate` WAL
-/// record. The record type names the engine. `system_from` and
-/// `erase_history` are those of `ColumnarOp::Truncate`: a timeseries truncate
-/// passes `None` and `false`.
+/// record. The record type names the engine. `system_from`, `erase_history`
+/// and `provenance` are those of `ColumnarOp::Truncate`: a timeseries
+/// truncate passes `None`, `false` and `None`.
 pub(crate) fn encode_columnar_truncate_payload(
     collection: &str,
     system_from: Option<i64>,
     erase_history: bool,
+    provenance: Option<&nodedb_types::sync::wire::SyncProvenance>,
 ) -> crate::Result<Vec<u8>> {
     let record = nodedb_types::columnar::ColumnarTruncateWalRecord {
         collection: collection.to_string(),
         system_from,
         erase_history,
+        provenance: provenance.cloned(),
     };
     zerompk::to_msgpack_vec(&record).map_err(|e| crate::Error::Serialization {
         format: "msgpack".into(),
@@ -295,12 +298,14 @@ pub(crate) fn encode_columnar_dml_payload(
 /// Encode the payload of a `TimeseriesBatch` WAL record for a columnar
 /// resolved-row-set DML. Produces `ColumnarResolvedDmlWalRecord` carrying concrete
 /// row images already resolved — never a predicate. `updates` empty for a delete row.
+/// `provenance` is a sync delete's frame provenance, `None` for any other write.
 pub(crate) fn encode_columnar_resolved_dml_payload(
     collection: &str,
     is_update: bool,
     rows: &[(nodedb_types::Value, Vec<nodedb_types::Value>)],
     pks: &[nodedb_types::Value],
     system_from: Option<i64>,
+    provenance: Option<&nodedb_types::sync::wire::SyncProvenance>,
 ) -> crate::Result<Vec<u8>> {
     let to_msgpack = |v: &nodedb_types::Value| {
         nodedb_types::value_to_msgpack(v).map_err(|e| crate::Error::Serialization {
@@ -333,6 +338,7 @@ pub(crate) fn encode_columnar_resolved_dml_payload(
         is_update,
         rows: wal_rows,
         system_from,
+        provenance: provenance.cloned(),
     };
     zerompk::to_msgpack_vec(&record).map_err(|e| crate::Error::Serialization {
         format: "msgpack".into(),

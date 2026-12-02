@@ -275,7 +275,7 @@ impl RlsCtx<'_> {
         {
             return Ok(());
         }
-        Err(crate::Error::PlanError {
+        Err(crate::Error::PolicyUnenforceable {
             detail: format!(
                 "RLS write policy on '{collection}' cannot be enforced for this operation: {why}"
             ),
@@ -289,7 +289,7 @@ impl RlsCtx<'_> {
         if self.auth.is_superuser() || !self.store.tenant_has_write_policy(self.tenant_id) {
             return Ok(());
         }
-        Err(crate::Error::PlanError {
+        Err(crate::Error::PolicyUnenforceable {
             detail: format!(
                 "an RLS write policy applies to this identity and the plan names no collection, so \
                  it cannot be enforced for this operation: {why}"

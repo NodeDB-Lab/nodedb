@@ -33,11 +33,7 @@ impl SnapshotFailure {
     /// The `ShapeSnapshotReject` frame that tells the subscriber of `shape_id`
     /// its snapshot failed.
     pub(super) fn reject_frame(self, shape_id: &str) -> Option<SyncFrame> {
-        let reject = ShapeSnapshotRejectMsg {
-            shape_id: shape_id.to_string(),
-            refusal: self.refusal,
-            detail: self.detail,
-        };
+        let reject = ShapeSnapshotRejectMsg::new(shape_id, self.refusal, self.detail);
         SyncFrame::try_encode(SyncMessageType::ShapeSnapshotReject, &reject)
     }
 }
@@ -159,9 +155,9 @@ pub(super) struct DocumentSnapshot<'a> {
 /// dataset.
 ///
 /// A KV collection's rows live in the KV engine, so it is read with a KV
-/// scan, and each row becomes a `{id, data}` envelope keyed by its key (see
-/// [`super::kv_rows`]). Every other collection is read with a document
-/// range scan. Either way the snapshot holds every row the collection
+/// scan that answers stamped envelopes. Each envelope's `id` is the entry's
+/// own key, never a body field. Every other collection is read with a
+/// document range scan. Either way the snapshot holds every row the collection
 /// stores, so a client that replaces its rows with it loses none.
 ///
 /// The scan carries row-level security: it is a read on the subscriber's
@@ -215,6 +211,9 @@ pub(super) async fn document_snapshot(
             sort_keys: Vec::new(),
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            // Each envelope's id is the entry's own key, the identity its
+            // row push names.
+            sync_envelopes: true,
         })
     } else {
         PhysicalPlan::Document(DocumentOp::RangeScan {
@@ -224,6 +223,8 @@ pub(super) async fn document_snapshot(
             upper: None,
             limit: usize::MAX,
             rls_filters: Vec::new(),
+            // Each row carries its stored interval: the body holds none.
+            with_valid_time: true,
         })
     };
 
@@ -295,11 +296,7 @@ pub(super) async fn document_snapshot(
     .await
     {
         Ok(payload) => finalize_snapshot(SnapshotPayload {
-            payload: if is_kv {
-                super::kv_rows::kv_rows_as_envelopes(&payload)?
-            } else {
-                payload
-            },
+            payload,
             predicates: req.predicates,
             shape_id: req.shape_id,
             redaction: &redaction,

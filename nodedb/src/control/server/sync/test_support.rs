@@ -5,6 +5,22 @@
 //! The mock dispatchers in `vector_handler`, `spatial_handler`, and
 //! `fts_handler` implement different traits (so the impls cannot be shared),
 //! but they produce their ACK payload identically. That one piece lives here.
+//! So does the answer every mock gives a sync refusal.
+
+/// The answer a core gives the `MetaOp::SyncRefuse` of a fresh in-order
+/// frame: `SyncRejected` at the frame's own sequence.
+pub(super) fn mock_refused(
+    provenance: nodedb_types::sync::wire::SyncProvenance,
+    violation: nodedb_types::sync::violation::ViolationType,
+) -> crate::Result<Vec<u8>> {
+    Err(crate::Error::DataPlane(
+        crate::bridge::envelope::ErrorCode::SyncRejected {
+            violation,
+            applied_seq: provenance.seq,
+            provenance,
+        },
+    ))
+}
 
 /// The msgpack `SyncAckResult` bytes a mock dispatcher returns: an `Applied`
 /// ack at `seq` on success, or a propagated `Internal` error on failure.

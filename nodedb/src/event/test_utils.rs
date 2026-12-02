@@ -88,6 +88,7 @@ pub fn write_event_in(
         old_value: None,
         system_time_ms: None,
         valid_time_ms: None,
+        valid_interval: None,
         user_id: None,
         statement_digest: None,
         commit_hlc: Some(test_commit_hlc()),

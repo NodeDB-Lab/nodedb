@@ -10,7 +10,8 @@
 //! entry installs.
 
 use nodedb_physical::physical_plan::{
-    ArrayOp, ColumnarOp, CrdtOp, DocumentOp, GraphOp, PhysicalPlan, TimeseriesOp, VectorOp,
+    ArrayOp, ColumnarOp, CrdtOp, DocumentOp, GraphOp, PhysicalPlan, TimeseriesOp, UpsertValidTime,
+    VectorOp,
 };
 use nodedb_types::RowIdentity;
 
@@ -72,6 +73,7 @@ impl CoreLoop {
                 if_absent,
                 surrogate,
                 rls_write_check,
+                valid_time,
                 ..
             }) => {
                 let ctx = StageCtx::new(
@@ -82,7 +84,8 @@ impl CoreLoop {
                     RowIdentity::from_user_key(document_id.as_str()),
                     *surrogate,
                 );
-                let resp = self.stage_point_insert(&ctx, value, *if_absent, rls_write_check);
+                let resp =
+                    self.stage_point_insert(&ctx, value, *if_absent, rls_write_check, *valid_time);
                 Self::stage_result(&resp)
             }
             PhysicalPlan::Document(DocumentOp::PointPut {
@@ -91,6 +94,7 @@ impl CoreLoop {
                 value,
                 surrogate,
                 rls_write_check,
+                valid_time,
                 ..
             }) => {
                 let ctx = StageCtx::new(
@@ -101,7 +105,7 @@ impl CoreLoop {
                     RowIdentity::from_user_key(document_id.as_str()),
                     *surrogate,
                 );
-                let resp = self.stage_point_put(&ctx, value, rls_write_check);
+                let resp = self.stage_point_put(&ctx, value, rls_write_check, *valid_time);
                 Self::stage_result(&resp)
             }
             PhysicalPlan::Document(DocumentOp::PointDelete {
@@ -132,6 +136,7 @@ impl CoreLoop {
                 updates,
                 rls_write_check,
                 declared_primary_key,
+                valid_time,
                 ..
             }) => {
                 let Some(surrogate) = surrogate else {
@@ -150,6 +155,7 @@ impl CoreLoop {
                     updates,
                     rls_write_check,
                     declared_primary_key.as_deref(),
+                    *valid_time,
                 );
                 Self::stage_result(&resp)
             }
@@ -160,6 +166,8 @@ impl CoreLoop {
                 on_conflict_updates,
                 surrogate,
                 rls_write_check,
+                valid_time,
+                on_conflict_valid_time,
                 ..
             }) => {
                 let ctx = StageCtx::new(
@@ -170,8 +178,16 @@ impl CoreLoop {
                     RowIdentity::from_user_key(document_id.as_str()),
                     *surrogate,
                 );
-                let resp =
-                    self.stage_document_upsert(&ctx, value, on_conflict_updates, rls_write_check);
+                let resp = self.stage_document_upsert(
+                    &ctx,
+                    value,
+                    on_conflict_updates,
+                    rls_write_check,
+                    UpsertValidTime {
+                        row: *valid_time,
+                        on_conflict: *on_conflict_valid_time,
+                    },
+                );
                 Self::stage_result(&resp)
             }
             // A page stages each row as its `Upsert` stages, in page order:
@@ -182,19 +198,25 @@ impl CoreLoop {
                 surrogates,
                 on_conflict_updates,
                 rls_write_check,
+                valid_times,
+                on_conflict_valid_time,
                 ..
             }) => {
-                if documents.len() != surrogates.len() {
+                if documents.len() != surrogates.len() || documents.len() != valid_times.len() {
                     return Err(ErrorCode::Internal {
                         detail: format!(
-                            "batch upsert into '{}' carries {} documents but {} surrogates",
+                            "batch upsert into '{}' carries {} documents, {} surrogates and \
+                             {} valid intervals",
                             collection.as_str(),
                             documents.len(),
-                            surrogates.len()
+                            surrogates.len(),
+                            valid_times.len()
                         ),
                     });
                 }
-                for ((document_id, value), surrogate) in documents.iter().zip(surrogates) {
+                for (((document_id, value), surrogate), row_valid) in
+                    documents.iter().zip(surrogates).zip(valid_times)
+                {
                     let ctx = StageCtx::new(
                         task,
                         tid,
@@ -208,6 +230,10 @@ impl CoreLoop {
                         value,
                         on_conflict_updates,
                         rls_write_check,
+                        UpsertValidTime {
+                            row: *row_valid,
+                            on_conflict: *on_conflict_valid_time,
+                        },
                     );
                     Self::stage_result(&resp)?;
                 }
@@ -222,6 +248,7 @@ impl CoreLoop {
                 surrogates,
                 if_absent,
                 rls_write_check,
+                valid_times,
                 ..
             }) => {
                 let resp = self.stage_document_batch_insert(StageBatchInsertParams {
@@ -233,6 +260,7 @@ impl CoreLoop {
                     surrogates,
                     if_absent: *if_absent,
                     rls_write_check,
+                    valid_times,
                 });
                 Self::stage_result(&resp)
             }
@@ -358,7 +386,12 @@ impl CoreLoop {
                 }
                 affected_reply(affected).map_err(ErrorCode::from)
             }
-            PhysicalPlan::Crdt(op @ (CrdtOp::DocUpsert { .. } | CrdtOp::DocDelete { .. })) => {
+            PhysicalPlan::Crdt(
+                op @ (CrdtOp::DocUpsert { .. }
+                | CrdtOp::DocDelete { .. }
+                | CrdtOp::DocDeleteMany { .. }
+                | CrdtOp::DocTruncate { .. }),
+            ) => {
                 let resp = self.execute_stage_crdt(task, tid, txn_id, op);
                 Self::stage_result(&resp)
             }

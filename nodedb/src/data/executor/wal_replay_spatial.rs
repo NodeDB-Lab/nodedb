@@ -91,6 +91,8 @@ impl CoreLoop {
                 tenant_id,
                 database_id,
                 vshard_id,
+                // A replay orders against no client connection.
+                stream: crate::bridge::envelope::RequestStream::Internal,
                 plan,
                 deadline: std::time::Instant::now()
                     + crate::data::executor::deadline::REPLAY_DEADLINE,
@@ -107,6 +109,7 @@ impl CoreLoop {
                 resolved_now_ms: None,
                 commit_hlc: None,
                 system_ordinal: None,
+                config_pins: None,
                 admission: crate::bridge::envelope::Admission::Exempt(
                     crate::bridge::envelope::ExemptReason::AlreadyOrdered,
                 ),

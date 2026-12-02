@@ -95,7 +95,15 @@ impl CoreLoop {
                 .iter()
                 .map(|(key, body)| (*key, body.as_slice()))
                 .collect();
-            return self.kv_stored_returning_response(task, spec, rls_filters, &rows);
+            return self.kv_stored_returning_response(
+                task,
+                did,
+                tid,
+                collection,
+                spec,
+                rls_filters,
+                &rows,
+            );
         }
 
         match response_codec::encode_count("deleted", count) {

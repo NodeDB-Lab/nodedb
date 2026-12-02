@@ -54,10 +54,30 @@ impl ColumnarDispatcher for MockDispatcher {
         match &self.result {
             Ok(b) => Ok(b.clone()),
             Err(crate::Error::DataPlane(code)) => Err(crate::Error::DataPlane(code.clone())),
+            Err(crate::Error::RejectedAuthz {
+                tenant_id,
+                resource,
+            }) => Err(crate::Error::RejectedAuthz {
+                tenant_id: *tenant_id,
+                resource: resource.clone(),
+            }),
             Err(e) => Err(crate::Error::Internal {
                 detail: e.to_string(),
             }),
         }
+    }
+}
+
+#[async_trait]
+impl SyncRefusalDispatcher for MockDispatcher {
+    async fn refuse(
+        &self,
+        _tenant_id: TenantId,
+        _collection: &str,
+        provenance: SyncProvenance,
+        violation: ViolationType,
+    ) -> crate::Result<Vec<u8>> {
+        super::super::test_support::mock_refused(provenance, violation)
     }
 }
 
@@ -133,6 +153,26 @@ fn pk_bytes_non_object_is_empty() {
 fn pk_bytes_deterministic() {
     let row = obj(&[("id", Value::Integer(99))]);
     assert_eq!(columnar_row_pk_bytes(&row), columnar_row_pk_bytes(&row));
+}
+
+#[test]
+fn composite_pk_bytes_name_every_key_column() {
+    let columns = vec!["region".to_string(), "id".to_string()];
+    let eu1 = obj(&[
+        ("region", Value::String("eu".to_string())),
+        ("id", Value::Integer(1)),
+    ]);
+    let eu2 = obj(&[
+        ("region", Value::String("eu".to_string())),
+        ("id", Value::Integer(2)),
+    ]);
+    assert_ne!(
+        composite_row_pk_bytes(&eu1, &columns),
+        composite_row_pk_bytes(&eu2, &columns)
+    );
+    assert_eq!(composite_row_pk_bytes(&eu1, &columns), b"2:eu1:1".to_vec());
+    let missing = obj(&[("region", Value::String("eu".to_string()))]);
+    assert!(composite_row_pk_bytes(&missing, &columns).is_empty());
 }
 
 fn make_insert_msg(collection: &str, rows: Vec<Vec<Value>>) -> ColumnarInsertMsg {
@@ -254,4 +294,35 @@ async fn typed_refusal_and_hold_preserve_actual_frontiers() {
         .expect("ack body");
     assert_eq!(ack.status, AckStatus::Gap { expected: 3 });
     assert_eq!(ack.applied_seq, 2);
+}
+
+/// A missing grant consumes the frame's sequence: the ack rejects it at its
+/// own seq and the session stays open.
+#[tokio::test]
+async fn an_authorization_refusal_rejects_at_the_frame_sequence() {
+    let mut session = make_session();
+    session.authenticated = true;
+    let (mut mock, _) = MockDispatcher::ok(1);
+    mock.result = Err(crate::Error::RejectedAuthz {
+        tenant_id: TenantId::new(0),
+        resource: "collection 'metrics'".into(),
+    });
+    let mut msg = make_insert_msg("metrics", vec![vec![Value::Integer(1)]]);
+    msg.seq = 8;
+
+    let ack: ColumnarInsertAckMsg = session
+        .handle_columnar_insert(&msg, &mock)
+        .await
+        .expect("a refusal is a verdict")
+        .decode_body()
+        .expect("ack body");
+
+    assert!(matches!(ack.status, AckStatus::Rejected { .. }));
+    assert_eq!(ack.applied_seq, 8);
+    assert_eq!(ack.accepted, 0);
+    assert_eq!(ack.rejected, 1);
+    assert_eq!(
+        ack.reject_reason.as_deref(),
+        Some(ViolationType::PermissionDenied.to_string().as_str())
+    );
 }

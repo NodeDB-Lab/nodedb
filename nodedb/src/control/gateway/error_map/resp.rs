@@ -21,9 +21,9 @@ impl GatewayErrorMap {
                 format!("NOTFOUND collection \"{collection}\" does not exist")
             }
             Error::RejectedAuthz { .. } => format!("NOPERM {}", err),
-            Error::BadRequest { detail } | Error::PlanError { detail } => {
-                format!("ERR {detail}")
-            }
+            Error::BadRequest { detail }
+            | Error::PlanError { detail }
+            | Error::PolicyUnenforceable { detail } => format!("ERR {detail}"),
             Error::RejectedConstraint { detail, .. } => format!("CONSTRAINT {detail}"),
             Error::TypeMismatch { detail, .. } => format!("WRONGTYPE {detail}"),
             Error::RetryableSchemaChanged { .. } => format!("ERR {err}"),
@@ -93,7 +93,12 @@ impl GatewayErrorMap {
             | Error::TextColumn { .. }
             | Error::AmbiguousColumn { .. }
             | Error::UngroupedColumn { .. }
+            | Error::AggregateInClause { .. }
+            | Error::InvalidColumnReference { .. }
+            | Error::UndefinedOperator { .. }
+            | Error::InvalidFromReference { .. }
             | Error::UnknownStrictField { .. }
+            | Error::ReservedStrictField { .. }
             | Error::DivisionByZero
             | Error::DataException { .. }
             | Error::MixedSrid { .. }
@@ -101,6 +106,7 @@ impl GatewayErrorMap {
             | Error::NumericValueOutOfRange { .. }
             | Error::InvalidTextRepresentation { .. }
             | Error::DatatypeMismatch { .. }
+            | Error::CardinalityViolation { .. }
             | Error::InvalidDatetimeFormat { .. }
             | Error::InvalidArgumentForLogarithm { .. }
             | Error::InvalidArgumentForPowerFunction { .. }
@@ -141,6 +147,7 @@ impl GatewayErrorMap {
             | Error::Ddl(_)
             | Error::DescriptorVersionAnomaly { .. }
             | Error::CollectionUnstamped { .. }
+            | Error::ConstraintScope { .. }
             | Error::CatalogIntegrityViolation { .. }
             | Error::Promql(_)
             | Error::DependentObjectsExist { .. }
@@ -164,7 +171,8 @@ impl GatewayErrorMap {
             | Error::OllpExhausted { .. }
             | Error::MirrorReadOnly { .. }
             | Error::MirrorSyncTimeout { .. }
-            | Error::StaleReadNotLeader { .. } => format!(
+            | Error::StaleReadNotLeader { .. }
+            | Error::WalReadOnly { .. } => format!(
                 "{} {err}",
                 remote_code_to_resp_prefix(crate::error_classify::classify(err).code())
             ),

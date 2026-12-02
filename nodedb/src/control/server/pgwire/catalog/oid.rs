@@ -24,6 +24,7 @@ pub const SYSTEM_REL_OIDS: &[(&str, i64)] = &[
     ("pg_authid", 1260),
     ("pg_database", 1262),
     ("pg_proc", 1255),
+    ("pg_constraint", 2606),
 ];
 
 /// Stable OID for a collection, for use in `pg_class` and `pg_attribute`.
@@ -39,6 +40,22 @@ pub fn stable_collection_oid(tenant_id: u64, collection_name: &str) -> i64 {
 /// Key: `"idx:{tenant_id}:{collection_name}:{index_name}"`
 pub fn stable_index_oid(tenant_id: u64, collection_name: &str, index_name: &str) -> i64 {
     let key = format!("idx:{tenant_id}:{collection_name}:{index_name}");
+    16384 + (fnv1a_hash(key.as_bytes()) & 0x7FFF_FFFF) as i64
+}
+
+/// Stable OID for a constraint, for use in `pg_constraint`.
+///
+/// Key: `"con:{tenant_id}:{collection_name}:{constraint_name}"`
+pub fn stable_constraint_oid(tenant_id: u64, collection_name: &str, constraint_name: &str) -> i64 {
+    let key = format!("con:{tenant_id}:{collection_name}:{constraint_name}");
+    16384 + (fnv1a_hash(key.as_bytes()) & 0x7FFF_FFFF) as i64
+}
+
+/// Stable OID for a user-defined function or procedure, for use in `pg_proc`.
+///
+/// Key: `"proc:{tenant_id}:{database_id}:{proc_name}"`
+pub fn stable_proc_oid(tenant_id: u64, database_id: u64, proc_name: &str) -> i64 {
+    let key = format!("proc:{tenant_id}:{database_id}:{proc_name}");
     16384 + (fnv1a_hash(key.as_bytes()) & 0x7FFF_FFFF) as i64
 }
 
@@ -98,5 +115,16 @@ mod tests {
         let a = stable_index_oid(1, "users", "idx_email");
         let b = stable_index_oid(1, "users", "idx_name");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn constraint_oid_is_deterministic_and_above_reserved() {
+        let a = stable_constraint_oid(1, "users", "users_pkey");
+        let b = stable_constraint_oid(1, "users", "users_pkey");
+        assert_eq!(a, b);
+        assert!(a >= 16384);
+        assert_ne!(a, stable_collection_oid(1, "users"));
+        assert_ne!(a, stable_index_oid(1, "users", "users_pkey"));
+        assert_ne!(a, stable_constraint_oid(1, "users", "chk_age"));
     }
 }

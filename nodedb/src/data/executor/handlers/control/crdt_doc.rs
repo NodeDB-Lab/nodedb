@@ -18,8 +18,6 @@ use nodedb_types::Surrogate;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::enforcement::chain_guard::{AbandonedWrite, abandon_write};
-use crate::data::executor::handlers::point::apply_delete::PointDeleteParams;
 use crate::data::executor::handlers::returning_doc;
 use crate::data::executor::handlers::returning_rows;
 use crate::data::executor::handlers::transaction::undo::document_outcome::{
@@ -28,7 +26,7 @@ use crate::data::executor::handlers::transaction::undo::document_outcome::{
 use crate::data::executor::handlers::transaction::undo::memory::abort_error;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::document::store::{RowIdentity, StorageKey};
-use nodedb_physical::physical_plan::ReturningSpec;
+use nodedb_physical::physical_plan::{ReturningSpec, ValidTimeChange};
 
 /// Borrowed arguments for [`CoreLoop::execute_crdt_doc_upsert`], grouped so the
 /// handler stays within the argument-count limit.
@@ -40,6 +38,9 @@ pub(in crate::data::executor) struct CrdtDocUpsert<'a> {
     pub fields: &'a [u8],
     pub surrogate: Surrogate,
     pub partial: bool,
+    /// The valid-time change the stored version takes. The row body never
+    /// carries valid time.
+    pub valid_time: ValidTimeChange,
     pub returning: Option<&'a ReturningSpec>,
     /// Compiled RLS read policy gating the `RETURNING` rows. Empty = no policy.
     pub rls_filters: &'a [u8],
@@ -75,6 +76,7 @@ impl CoreLoop {
             fields,
             surrogate,
             partial,
+            valid_time,
             returning,
             rls_filters,
             judge_guards,
@@ -134,6 +136,7 @@ impl CoreLoop {
             document_id,
             surrogate,
             index_text: true,
+            valid_time,
         };
         let (predicted, bytes) = match self.predict_row_body(task, &row, &write) {
             Ok(predicted) => predicted,
@@ -323,52 +326,11 @@ impl CoreLoop {
 
         let tid = tenant_id.as_u64();
         let storage_key = StorageKey::for_surrogate(surrogate);
-        // The sparse-store removal and its index cascades run in one write txn
-        // this handler owns: on any failure it is dropped un-committed and none
-        // of them land.
-        let txn = match self.sparse.begin_write() {
-            Ok(txn) => txn,
-            Err(e) => {
-                return self.response_error(task, ErrorCode::from(e));
-            }
-        };
-        let outcome = match self.apply_point_delete(
-            &txn,
-            PointDeleteParams {
-                database_id: task.request.database_id.as_u64(),
-                tid,
-                collection,
-                document_id,
-                surrogate,
-                user_roles: &task.request.user_roles,
-                enforce: false,
-                resolved_targets: &[],
-            },
-        ) {
+        let outcome = match self.delete_projected_row(task, tid, collection, document_id, surrogate)
+        {
             Ok(outcome) => outcome,
-            Err(e) => {
-                return self.response_error(task, ErrorCode::from(e));
-            }
+            Err(e) => return self.response_error(task, ErrorCode::from(e)),
         };
-        if let Err(e) = txn.commit() {
-            // The dropped txn reverses the durable writes only. The
-            // in-memory cascades are reversed here.
-            let e = abandon_write(
-                self,
-                AbandonedWrite::row(
-                    task.request.database_id.as_u64(),
-                    tid,
-                    collection,
-                    &storage_key,
-                )
-                .undo(outcome.memory_undo),
-                crate::Error::DataPlane(ErrorCode::Internal {
-                    detail: format!("commit: {e}"),
-                }),
-            );
-            return self.response_error(task, e);
-        }
-        self.checkpoint_coordinator.mark_dirty("sparse", 1);
         let row = DocumentRow {
             collection,
             storage_key,
@@ -492,6 +454,7 @@ mod tests {
                 fields: &fields,
                 surrogate: SURROGATE,
                 partial: false,
+                valid_time: ValidTimeChange::default(),
                 returning: None,
                 rls_filters: &[],
                 judge_guards: true,
@@ -545,6 +508,7 @@ mod tests {
             (DatabaseId::DEFAULT, TenantId::new(TID), COLL.to_string()),
             config,
         );
+        core.maintain_registered_paths_for_test();
         let key = StorageKey::for_surrogate(SURROGATE);
         core.sparse
             .put(DB, TID, COLL, &key, &[0xc1], core.bitemporal_ordinal())
@@ -665,6 +629,7 @@ mod tests {
                 fields: &body,
                 surrogate: SURROGATE,
                 partial: false,
+                valid_time: ValidTimeChange::default(),
                 returning: None,
                 rls_filters: &[],
                 judge_guards: true,
@@ -719,6 +684,7 @@ mod tests {
                 fields: &fields,
                 surrogate: SURROGATE,
                 partial: true,
+                valid_time: ValidTimeChange::default(),
                 returning: None,
                 rls_filters: &[],
                 judge_guards: true,

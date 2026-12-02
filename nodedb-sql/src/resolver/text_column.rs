@@ -10,10 +10,13 @@ use crate::types::SqlDataType;
 
 impl ResolvedTable {
     /// Accept `column` as the field of `function(column, q)`: a declared
-    /// string column, or any name on an open-schema collection.
+    /// string column, a known column with no declared type, or any name on
+    /// an open-schema collection.
     pub fn check_text_column(&self, function: &str, column: &str) -> Result<()> {
         let fault = match self.info.columns.iter().find(|c| c.name == column) {
-            Some(c) if c.data_type == SqlDataType::String => return Ok(()),
+            Some(c) if matches!(c.data_type, SqlDataType::String | SqlDataType::Unknown) => {
+                return Ok(());
+            }
             Some(c) => TextColumnFault::NotText {
                 data_type: c
                     .raw_type
@@ -114,6 +117,16 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn an_untyped_column_is_text_compatible() {
+        let mut table = strict();
+        table
+            .info
+            .columns
+            .push(column("body", SqlDataType::Unknown, "any"));
+        assert_eq!(table.check_text_column("text_match", "body"), Ok(()));
     }
 
     #[test]

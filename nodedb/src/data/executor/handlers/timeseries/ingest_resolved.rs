@@ -136,6 +136,10 @@ impl CoreLoop {
             let config = ColumnarMemtableConfig::from_tuning(&self.ts_tuning);
             self.columnar_memtables
                 .insert(key.clone(), ColumnarMemtable::new(schema, config));
+        } else if let Err(e) = self.adopt_ts_added_columns_for_ingest(&key) {
+            // A column `ALTER ... ADD COLUMN` declared joins with its declared
+            // type before the batch's own column type could add it.
+            return self.response_error(task, ErrorCode::from(e));
         }
         let Some(mt) = self.columnar_memtables.get_mut(&key) else {
             return self.response_error(

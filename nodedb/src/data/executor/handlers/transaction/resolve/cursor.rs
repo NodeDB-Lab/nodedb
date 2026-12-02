@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::data::executor::handlers::join::FrameStreamReader;
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::executor::handlers::spill::cleanup::{SpillKind, remove_spill_file};
 use crate::types::TxnId;
 
@@ -60,6 +61,7 @@ struct ResolveCursor {
     next: u32,
     /// The core clock ordinal at the last read.
     touched: i64,
+    _lease: Option<SpillLease>,
 }
 
 /// The open resolve cursors of one core, keyed by transaction.
@@ -77,6 +79,7 @@ impl ResolveCursors {
         source: PartSource,
         parts: u64,
         now: i64,
+        lease: Option<SpillLease>,
     ) -> crate::Result<()> {
         let source = match source {
             PartSource::Memory(part) => CursorSource::Memory(part),
@@ -92,6 +95,7 @@ impl ResolveCursors {
                 remaining: parts,
                 next: 0,
                 touched: now,
+                _lease: lease,
             },
         );
         Ok(())
@@ -186,10 +190,13 @@ impl ResolveCursors {
 
 /// Remove the file, if any, of a cursor that read its last part.
 fn remove_resolve_file(cursor: ResolveCursor) -> crate::Result<()> {
-    match cursor.source.into_path() {
+    let ResolveCursor { source, _lease, .. } = cursor;
+    let res = match source.into_path() {
         Some(path) => remove_resolve_path(&path),
         None => Ok(()),
-    }
+    };
+    drop(_lease);
+    res
 }
 
 /// Remove a resolve spill file. A file that cannot be removed files a
@@ -221,7 +228,7 @@ mod tests {
         let mut cursors = ResolveCursors::default();
         let txn = TxnId::new(9);
         cursors
-            .open(txn, PartSource::File(path.clone()), 3, 0)
+            .open(txn, PartSource::File(path.clone()), 3, 0, None)
             .expect("open");
         assert_eq!(
             cursors.read(txn, 0, 1).expect("part 0"),
@@ -246,7 +253,7 @@ mod tests {
         let mut cursors = ResolveCursors::default();
         let txn = TxnId::new(3);
         cursors
-            .open(txn, PartSource::Memory(None), 0, 0)
+            .open(txn, PartSource::Memory(None), 0, 0, None)
             .expect("open");
         assert_eq!(cursors.read(txn, 0, 0).expect("part 0"), (Vec::new(), true));
         assert!(!cursors.is_open(txn));
@@ -258,7 +265,7 @@ mod tests {
         let mut cursors = ResolveCursors::default();
         let txn = TxnId::new(4);
         cursors
-            .open(txn, PartSource::Memory(Some(vec![7; 4])), 1, 0)
+            .open(txn, PartSource::Memory(Some(vec![7; 4])), 1, 0, None)
             .expect("open");
         assert_eq!(cursors.read(txn, 0, 0).expect("part 0"), (vec![7; 4], true));
         assert!(!cursors.is_open(txn));
@@ -274,7 +281,7 @@ mod tests {
             let sub = dir.path().join(txn.as_u64().to_string());
             std::fs::create_dir_all(&sub).expect("dir");
             cursors
-                .open(txn, PartSource::File(file(&sub, 2)), 2, touched)
+                .open(txn, PartSource::File(file(&sub, 2)), 2, touched, None)
                 .expect("open");
         }
         assert_eq!(cursors.expired(10, 8, |txn| *txn == live), vec![stale]);

@@ -10,7 +10,7 @@ use super::super::decode_sync_engines;
 use super::super::types::ConstraintChangeOp;
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::DatabaseId;
-use nodedb_physical::physical_plan::{CrdtOp, ReturningSpec};
+use nodedb_physical::physical_plan::{CrdtDeleteTarget, CrdtOp, ReturningSpec};
 use nodedb_types::QualifiedCollection;
 
 pub(super) struct ApplyArgs<'a> {
@@ -29,6 +29,11 @@ pub(super) struct ApplyArgs<'a> {
     pub(super) authenticated: bool,
     /// Leader-assigned surrogate carried on the wire.
     pub(super) carried_surrogate: u32,
+    /// The valid-time change the leader admitted, carried on the wire.
+    pub(super) valid_time: nodedb_physical::physical_plan::ValidTimeChange,
+    /// See `CrdtOp::ApplyAuthenticated::interval_only`. Only an
+    /// authenticated apply carries it.
+    pub(super) interval_only: bool,
 }
 
 pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Result<PhysicalPlan> {
@@ -47,6 +52,8 @@ pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Resu
         signing_required,
         authenticated,
         carried_surrogate,
+        valid_time,
+        interval_only,
     } = args;
     let surrogate = nodedb_types::Surrogate::new(carried_surrogate);
     let provenance = decode_sync_engines::decode_provenance(provenance_bytes)?;
@@ -70,6 +77,8 @@ pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Resu
             auth_seq_no,
             delta_signature,
             signing_required,
+            valid_time,
+            interval_only,
         }))
     } else {
         Ok(PhysicalPlan::Crdt(CrdtOp::Apply {
@@ -82,6 +91,7 @@ pub(super) fn apply(database_id: DatabaseId, args: ApplyArgs<'_>) -> crate::Resu
             provenance,
             constraint_version_required,
             expected_frontier_digest,
+            valid_time,
         }))
     }
 }
@@ -202,6 +212,29 @@ pub(super) fn doc_delete(
     }))
 }
 
+/// Reconstruct `CrdtOp::DocDeleteMany` from its wire intent. Each target
+/// carries its key and optional `u32` surrogate (`None` for an unbound key).
+pub(super) fn doc_delete_many(
+    database_id: DatabaseId,
+    collection: &str,
+    targets: &[(String, Option<u32>)],
+    returning: Option<ReturningSpec>,
+    rls_filters: &[u8],
+) -> crate::Result<PhysicalPlan> {
+    Ok(PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+        collection: QualifiedCollection::from_stored(database_id, collection.to_owned())?,
+        targets: targets
+            .iter()
+            .map(|(document_id, surrogate)| CrdtDeleteTarget {
+                document_id: document_id.clone(),
+                surrogate: surrogate.map(nodedb_types::Surrogate::new),
+            })
+            .collect(),
+        returning,
+        rls_filters: rls_filters.to_vec(),
+    }))
+}
+
 pub(super) fn constraint_change(
     database_id: DatabaseId,
     collection: &str,
@@ -271,6 +304,10 @@ mod tests {
             provenance: Some(prov.clone()),
             constraint_version_required: 42,
             expected_frontier_digest: Some([42; 32]),
+            valid_time: nodedb_physical::physical_plan::ValidTimeChange {
+                from_ms: Some(100),
+                until_ms: Some(200),
+            },
         });
         let entry = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
             .expect("encode must not error")
@@ -288,12 +325,18 @@ mod tests {
                 provenance,
                 constraint_version_required,
                 expected_frontier_digest,
+                valid_time,
                 ..
             }) => {
                 assert_eq!(
                     provenance,
                     Some(prov.clone()),
                     "CrdtApply provenance should round-trip"
+                );
+                assert_eq!(
+                    (valid_time.from_ms, valid_time.until_ms),
+                    (Some(100), Some(200)),
+                    "CrdtApply valid time should round-trip"
                 );
                 assert_eq!(
                     constraint_version_required, 42,
@@ -322,6 +365,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 surrogate: 12,
+                valid_time: Default::default(),
             },
         );
         let unfenced_bytes = unfenced.to_bytes();
@@ -600,10 +644,15 @@ mod tests {
         }
     }
 
-    /// `entry_crdt::encode` must not drop `CrdtOp::DocUpsert::returning` /
-    /// `rls_filters` — a dropped field silently yields no rows on replication.
+    /// `entry_crdt::encode` must not drop `CrdtOp::DocUpsert::returning`,
+    /// `rls_filters` or `valid_time`. A dropped field silently yields no rows
+    /// on replication, or a replica that stores another interval.
     #[test]
-    fn crdt_doc_upsert_returning_and_rls_filters_roundtrip() {
+    fn crdt_doc_upsert_returning_rls_filters_and_valid_time_roundtrip() {
+        let valid_time = nodedb_physical::physical_plan::ValidTimeChange {
+            from_ms: None,
+            until_ms: Some(300),
+        };
         let tenant = TenantId::new(1);
         let vshard = VShardId::new(0);
         let spec = ReturningSpec {
@@ -618,6 +667,7 @@ mod tests {
             surrogate: Surrogate::new(4),
             partial: false,
             verb: CrdtWriteVerb::Insert,
+            valid_time,
             returning: Some(spec.clone()),
             rls_filters: b"rls-predicate".to_vec(),
         });
@@ -632,8 +682,13 @@ mod tests {
             PhysicalPlan::Crdt(CrdtOp::DocUpsert {
                 returning,
                 rls_filters,
+                valid_time: decoded_valid_time,
                 ..
             }) => {
+                assert_eq!(
+                    decoded_valid_time, valid_time,
+                    "every replica must store the interval the write named"
+                );
                 assert_eq!(
                     returning,
                     Some(spec),
@@ -705,6 +760,7 @@ mod tests {
             provenance: None,
             constraint_version_required: 0,
             expected_frontier_digest: None,
+            valid_time: Default::default(),
         });
         let entry = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
             .expect("encode must not error")
@@ -773,6 +829,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 surrogate: 0,
+                valid_time: Default::default(),
             },
         );
         let result = decode::from_replicated_entry(&unbound.to_bytes(), &assigner);
@@ -873,6 +930,53 @@ mod tests {
                 );
             }
             other => panic!("expected Crdt(ListMove), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn crdt_doc_delete_many_roundtrip() {
+        let tenant = TenantId::new(1);
+        let vshard = VShardId::new(0);
+        let spec = ReturningSpec {
+            columns: nodedb_physical::physical_plan::ReturningColumns::Star,
+            precommit: None,
+        };
+        let targets = vec![
+            CrdtDeleteTarget {
+                document_id: "d1".into(),
+                surrogate: Some(Surrogate::new(4)),
+            },
+            CrdtDeleteTarget {
+                document_id: "ghost".into(),
+                surrogate: None,
+            },
+        ];
+        let plan = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+            targets: targets.clone(),
+            returning: Some(spec.clone()),
+            rls_filters: b"rls-predicate".to_vec(),
+        });
+        let entry = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
+            .expect("encode must not error")
+            .expect("CrdtOp::DocDeleteMany should produce a ReplicatedEntry");
+        let bytes = entry.to_bytes();
+        let (_, _, decoded_plan, _) = decode::decode_replicated_entry(&bytes)
+            .expect("decode_replicated_entry error")
+            .expect("decode_replicated_entry returned None");
+        match decoded_plan {
+            PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                collection,
+                targets: decoded_targets,
+                returning,
+                rls_filters,
+            }) => {
+                assert_eq!(collection.as_str(), "docs");
+                assert_eq!(decoded_targets, targets);
+                assert_eq!(returning, Some(spec));
+                assert_eq!(rls_filters, b"rls-predicate".to_vec());
+            }
+            other => panic!("expected Crdt(DocDeleteMany), got {other:?}"),
         }
     }
 }

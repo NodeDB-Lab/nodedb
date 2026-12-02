@@ -207,64 +207,6 @@ pub struct ArrayShardMaintResp {
     pub affected: u64,
 }
 
-/// Scatter request: coordinator forwards a cell write to the owning shard.
-///
-/// `cells_msgpack` is a zerompk encoding of
-/// `Vec<nodedb::engine::array::wal::ArrayPutCell>`.
-/// All cells in this batch route to the same bucket (`prefix_bucket` of the tile key).
-#[derive(Debug, Clone, zerompk::ToMessagePack, zerompk::FromMessagePack)]
-pub struct ArrayShardPutReq {
-    pub array_id_msgpack: Vec<u8>,
-    pub cells_msgpack: Vec<u8>,
-    pub wal_lsn: u64,
-    /// Tile key of any cell in this batch. The shard handler routes it to
-    /// check that it owns the batch.
-    pub representative_tile_key: u64,
-    /// Prefix bits used for routing (1–16). 0 means no validation.
-    pub prefix_bits: u8,
-}
-
-/// Acknowledgement: shard confirms the put was applied.
-#[derive(Debug, Clone, zerompk::ToMessagePack, zerompk::FromMessagePack)]
-pub struct ArrayShardPutResp {
-    pub shard_id: u32,
-    pub applied_lsn: u64,
-    /// Cells this shard actually wrote, read from the Data Plane handler's
-    /// `{"inserted": n}` count. The coordinator sums this across shards for
-    /// the client-facing `INSERT n` count — never `cells.len()`, which counts
-    /// coordinates named, not cells written.
-    pub affected: u64,
-}
-
-/// Scatter request: coordinator asks a shard to delete cells by exact coords.
-///
-/// `coords_msgpack` is a zerompk encoding of
-/// `Vec<nodedb::engine::array::wal::ArrayDeleteCell>`.
-#[derive(Debug, Clone, zerompk::ToMessagePack, zerompk::FromMessagePack)]
-pub struct ArrayShardDeleteReq {
-    pub array_id_msgpack: Vec<u8>,
-    pub coords_msgpack: Vec<u8>,
-    pub wal_lsn: u64,
-    /// Tile key of any coord in this batch. The shard handler routes it to
-    /// check that it still owns the batch's bucket.
-    pub representative_tile_key: u64,
-    /// Prefix bits used for routing (1–16). 0 means no validation.
-    pub prefix_bits: u8,
-}
-
-/// Acknowledgement: shard confirms the delete was applied.
-#[derive(Debug, Clone, zerompk::ToMessagePack, zerompk::FromMessagePack)]
-pub struct ArrayShardDeleteResp {
-    pub shard_id: u32,
-    pub applied_lsn: u64,
-    /// Cells this shard actually removed, read from the Data Plane handler's
-    /// `{"deleted": n}` count (the number of coords that existed, not the
-    /// number named). A delete of an absent coordinate contributes 0. The
-    /// coordinator sums this across shards for the client-facing `DELETE n`
-    /// count — never `coords.len()`.
-    pub affected: u64,
-}
-
 /// Scatter request: coordinator asks a shard to run a surrogate bitmap scan.
 ///
 /// Used by the cross-engine fusion path to collect surrogates for cells

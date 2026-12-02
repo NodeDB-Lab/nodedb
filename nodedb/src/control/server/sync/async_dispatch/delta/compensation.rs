@@ -24,7 +24,9 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
             constraint: constraint.clone(),
             detail: reason.clone(),
         },
-        crate::Error::RejectedAuthz { .. } => CompensationHint::PermissionDenied,
+        crate::Error::RejectedAuthz { .. } | crate::Error::PolicyUnenforceable { .. } => {
+            CompensationHint::PermissionDenied
+        }
         crate::Error::RateExceeded { retry_after_ms, .. } => CompensationHint::RateLimited {
             retry_after_ms: *retry_after_ms,
         },
@@ -62,7 +64,8 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::MemoryExhausted { .. }
         | crate::Error::Backpressure { .. }
         | crate::Error::SequencerUnavailable
-        | crate::Error::StaleReadNotLeader { .. } => CompensationHint::Retry { retry_after_ms: 0 },
+        | crate::Error::StaleReadNotLeader { .. }
+        | crate::Error::WalReadOnly { .. } => CompensationHint::Retry { retry_after_ms: 0 },
         // The write committed but its verdict is gone. Never re-pushed: the
         // same bytes will apply twice. The detail names the committed index.
         other @ crate::Error::CommittedResultUnavailable { .. } => CompensationHint::Custom {
@@ -115,7 +118,12 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::TextColumn { .. }
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
+        | crate::Error::AggregateInClause { .. }
+        | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::UndefinedOperator { .. }
+        | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
+        | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero
         | crate::Error::DataException { .. }
         | crate::Error::MixedSrid { .. }
@@ -123,6 +131,7 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::NumericValueOutOfRange { .. }
         | crate::Error::InvalidTextRepresentation { .. }
         | crate::Error::DatatypeMismatch { .. }
+        | crate::Error::CardinalityViolation { .. }
         | crate::Error::InvalidDatetimeFormat { .. }
         | crate::Error::InvalidArgumentForLogarithm { .. }
         | crate::Error::InvalidArgumentForPowerFunction { .. }
@@ -151,6 +160,7 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::Ddl(_)
         | crate::Error::DescriptorVersionAnomaly { .. }
         | crate::Error::CollectionUnstamped { .. }
+        | crate::Error::ConstraintScope { .. }
         | crate::Error::CatalogIntegrityViolation { .. }
         | crate::Error::Promql(_)
         | crate::Error::DependentObjectsExist { .. }
@@ -200,6 +210,8 @@ fn compensation_hint_for_code(code: &ErrorCode) -> CompensationHint {
         | ErrorCode::DispatchCapacity { .. }
         | ErrorCode::ConflictRetry
         | ErrorCode::SerializationConflict { .. }
+        // Refused before any write, against a catalog that catches up.
+        | ErrorCode::StalePinnedSchema { .. }
         | ErrorCode::OllpRetryRequired
         | ErrorCode::CrdtFrontierMismatch { .. }
         | ErrorCode::CollectionDraining { .. }
@@ -235,6 +247,7 @@ fn compensation_hint_for_code(code: &ErrorCode) -> CompensationHint {
         | ErrorCode::NumericValueOutOfRange { .. }
         | ErrorCode::InvalidTextRepresentation { .. }
         | ErrorCode::DatatypeMismatch { .. }
+        | ErrorCode::CardinalityViolation { .. }
         | ErrorCode::InvalidDatetimeFormat { .. }
         | ErrorCode::InvalidArgumentForLogarithm { .. }
         | ErrorCode::InvalidArgumentForPowerFunction { .. }

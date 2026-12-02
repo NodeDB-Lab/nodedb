@@ -67,7 +67,7 @@ impl CoreLoop {
     /// Returns the same `Response` shape every grace-join path returns:
     /// - the encoded join rows on success;
     /// - a deterministic `ResourcesExhausted` for an over-budget skew error or a
-    ///   no-LIMIT output that fills the budget ceiling;
+    ///   no-LIMIT output past the byte budget.
     /// - `Internal` for any other driver/encode error.
     ///
     /// Cross / keyless joins are NOT handled here (the same declared deferral the
@@ -91,10 +91,10 @@ impl CoreLoop {
         // the local path). The caller routes only equi-joins through this entry;
         // a keyless `on` is a routing bug, so surface it loudly rather than
         // hash-partitioning a cartesian product (which would be wrong).
-        // `NOT IN` needs whole-build-side facts no partition holds, so the
-        // planner never shuffles it: reaching here is a routing bug too.
-        if join.join_type == "cross"
-            || join.join_type == super::hash::NULL_AWARE_ANTI
+        // `NOT IN`, a correlated `NOT IN` and a scalar left join need
+        // whole-build-side facts no partition holds, so the planner never
+        // shuffles them: reaching here is a routing bug too.
+        if super::hash::reads_whole_build_side(join.join_type)
             || build_keys.is_empty()
             || probe_keys.is_empty()
         {
@@ -108,29 +108,13 @@ impl CoreLoop {
             );
         }
 
-        // Identical output-bound derivation to the local path: an explicit user
-        // LIMIT is honored exactly (no budget check); a no-LIMIT join is bounded
-        // by the per-query byte budget (or truly unbounded when 0).
-        let (probe_limit, enforce_output_budget) = if join.limit != usize::MAX {
-            (join.limit, false)
-        } else if budget == 0 {
-            (usize::MAX, false)
-        } else {
-            (
-                crate::data::executor::handlers::scan_budget::fetch_limit_for(
-                    usize::MAX,
-                    0,
-                    budget,
-                ),
-                true,
-            )
-        };
-
+        // The same row limit the local path probes with. A probe with no row
+        // limit charges each emitted row to the byte budget instead.
         let spec = GraceSpec {
             build_keys: &build_keys,
             probe_keys: &probe_keys,
             join_type: join.join_type,
-            limit: probe_limit,
+            limit: join.probe_limit(),
             probe_collection: &inputs.probe_qualifier,
             index_collection: &inputs.index_qualifier,
             // Matches the local path: emit unmatched build-side rows for
@@ -148,14 +132,7 @@ impl CoreLoop {
         };
 
         let unique_join_id = join.task.request_id().as_u64();
-        self.finish_grace_join(
-            join,
-            sources,
-            &spec,
-            budget,
-            unique_join_id,
-            enforce_output_budget,
-        )
+        self.finish_grace_join(join, sources, &spec, budget, unique_join_id)
     }
 }
 
@@ -202,6 +179,7 @@ mod tests {
             tenant_id: TenantId::new(0),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Document(DocumentOp::PointGet {
                 collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "t"),
                 document_id: "d".into(),
@@ -225,6 +203,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: crate::bridge::envelope::Admission::Exempt(
                 crate::bridge::envelope::ExemptReason::Read,
             ),
@@ -369,8 +348,17 @@ mod tests {
                         path: probe_path.clone(),
                     },
                 };
+                let no_deadline = crate::data::executor::deadline::DeadlineCheck::none();
                 let got = core
-                    .drive_grace_build(sources, &s, budget, 100 + budget as u64)
+                    .drive_grace_build(
+                        sources,
+                        &s,
+                        budget,
+                        100 + budget as u64,
+                        TenantId::new(1),
+                        None,
+                        &no_deadline,
+                    )
                     .expect("shuffle grace join completes");
                 assert_eq!(
                     want,
@@ -405,7 +393,8 @@ mod tests {
             probe: RowSource::ShuffleStream { path: probe_path },
         };
         // 4 bytes is below one msgpack row → cannot be satisfied.
-        let got = core.drive_grace_build(sources, &s, 4, 999);
+        let no_deadline = crate::data::executor::deadline::DeadlineCheck::none();
+        let got = core.drive_grace_build(sources, &s, 4, 999, TenantId::new(1), None, &no_deadline);
         assert!(
             matches!(got, Err(crate::Error::MemoryExhausted { .. })),
             "an infeasible (sub-row) budget must surface a deterministic \

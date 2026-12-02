@@ -95,13 +95,6 @@ fn compare_key_values(a: &Value, b: &Value, decimal: bool, computed: bool) -> st
         .then_with(|| nodedb_query::value_ops::compare_sort_values(a, b))
 }
 
-/// Order two stored column values: by type rank, then numbers by their exact
-/// reading across integer, float and decimal. Join keys order by this, as
-/// `ORDER BY` over a stored column does.
-pub(in crate::data::executor) fn compare_column_values(a: &Value, b: &Value) -> std::cmp::Ordering {
-    compare_key_values(a, b, false, false)
-}
-
 /// Compare provider expressions with the existing expression sort order.
 pub(in crate::data::executor) fn compare_expression_values(
     a: &Value,

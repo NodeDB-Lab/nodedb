@@ -18,8 +18,20 @@ pub struct SystemTxnScope {
 }
 
 impl SystemTxnScope {
-    /// Open a transaction block on a fresh private session.
+    /// Open a transaction block on a fresh private session, activating the
+    /// current connection scope's DDL buffer.
     pub fn begin() -> Result<Self, crate::Error> {
+        Self::open(true)
+    }
+
+    /// Open a transaction block on a fresh private session without activating
+    /// any connection-scoped DDL buffer, for owned transactions held across
+    /// wire frames.
+    pub(crate) fn begin_without_ddl() -> Result<Self, crate::Error> {
+        Self::open(false)
+    }
+
+    fn open(activate_ddl: bool) -> Result<Self, crate::Error> {
         let sessions = SessionStore::new();
         let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
         // `begin` reports success without entering the block when the session
@@ -27,14 +39,12 @@ impl SystemTxnScope {
         sessions.ensure_session(addr);
         let session_id = SessionId::from(addr);
 
-        // DDL buffers into the slots `conn_scope::scoped_system_txn` installs
-        // around the transaction, and COMMIT applies it with the writes.
-        crate::control::server::shared::session::ddl_buffer::activate();
-        sessions
-            .begin(session_id)
-            .map_err(|detail| crate::Error::BadRequest {
-                detail: detail.to_owned(),
-            })?;
+        if activate_ddl {
+            // DDL buffers into the slots `conn_scope::scoped_system_txn` installs
+            // around the transaction, and COMMIT applies it with the writes.
+            crate::control::server::shared::session::ddl_buffer::activate();
+        }
+        sessions.begin(session_id)?;
 
         Ok(Self {
             sessions,

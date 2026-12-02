@@ -55,6 +55,11 @@ impl<O: PartOut> RedoPartWriter<O> {
         }
     }
 
+    /// Maximum byte length of a single packed part.
+    pub fn max_part_bytes(&self) -> usize {
+        self.max_part_bytes
+    }
+
     /// Append the record of `item` under `tag`.
     pub fn push<T: zerompk::ToMessagePack>(
         &mut self,
@@ -129,6 +134,7 @@ pub fn lists_record(bytes: &[u8]) -> crate::Result<crate::wal::RedoRecord> {
         row_changes: Vec::new(),
         user_roles: Vec::new(),
         sum_targets: Vec::new(),
+        pins: Default::default(),
     };
     for frame in RedoFrames::new(bytes) {
         let (tag, body) = frame?;

@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
-use super::helpers::null_order;
-use super::spec::WindowFuncSpec;
+use super::helpers::null_placement;
+use super::spec::{WindowFuncSpec, WindowOrderKey};
 use super::value_eval::{WindowError, cmp_values, eval_arg_for_row};
 use crate::expr::types::SqlExpr;
 
@@ -48,7 +48,7 @@ pub(super) fn build_value_partitions(
             keys.push(
                 spec.order_by
                     .iter()
-                    .map(|(expr, _)| eval_arg_for_row(expr, row, column_index, crs))
+                    .map(|key| eval_arg_for_row(&key.expr, row, column_index, crs))
                     .collect::<Result<Vec<_>, _>>()?,
             );
         }
@@ -78,24 +78,20 @@ fn partition_key(
 }
 
 /// Compare two rows' pre-evaluated ORDER BY keys.
-fn compare_order_keys(
-    a: &[Value],
-    b: &[Value],
-    order_by: &[(SqlExpr, bool)],
-) -> std::cmp::Ordering {
+fn compare_order_keys(a: &[Value], b: &[Value], order_by: &[WindowOrderKey]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    for (idx, (_, ascending)) in order_by.iter().enumerate() {
+    for (idx, key) in order_by.iter().enumerate() {
         let (Some(va), Some(vb)) = (a.get(idx), b.get(idx)) else {
             continue;
         };
-        let ord = null_order(
+        let ord = null_placement(
             matches!(va, Value::Null),
             matches!(vb, Value::Null),
-            *ascending,
+            key.nulls_first,
         )
         .unwrap_or_else(|| {
             let c = cmp_values(va, vb);
-            if *ascending { c } else { c.reverse() }
+            if key.ascending { c } else { c.reverse() }
         });
         if ord != Ordering::Equal {
             return ord;

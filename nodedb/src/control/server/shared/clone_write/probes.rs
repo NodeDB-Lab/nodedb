@@ -305,6 +305,7 @@ pub(super) async fn dispatch_data_plane_raw(
         tenant_id,
         vshard_id,
         database_id,
+        stream: crate::control::server::shared::session::connection_stream::current(),
         plan,
         deadline: deadline.instant(),
         priority: Priority::Normal,
@@ -320,6 +321,7 @@ pub(super) async fn dispatch_data_plane_raw(
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: crate::bridge::envelope::Admission::Exempt(
             crate::bridge::envelope::ExemptReason::Read,
         ),

@@ -2,13 +2,13 @@
 
 //! Binary-operator evaluation on `Value` operands.
 
+use std::cmp::Ordering;
+
 use rust_decimal::Decimal;
 
 use nodedb_types::Value;
 
-use crate::value_ops::{
-    coerced_eq, is_truthy, partial_compare_values, value_to_display_string, value_to_f64,
-};
+use crate::value_ops::{is_truthy, value_to_display_string, value_to_f64};
 
 use super::eval::EvalError;
 use super::out_of_range::OutOfRange;
@@ -101,11 +101,80 @@ fn float_arith(a: f64, op: BinaryOp, b: f64) -> Result<Value, EvalError> {
     Ok(Value::Float(result))
 }
 
-pub(crate) fn eval_binary_op(
-    left: &Value,
-    op: BinaryOp,
-    right: &Value,
-) -> Result<Value, EvalError> {
+/// `left op right` for a comparison operator, in SQL three-valued logic.
+///
+/// Every operator derives from [`Value::sql_order`]. A NULL operand or an
+/// incomparable pair has no order, and the comparison is NULL.
+fn sql_compare(left: &Value, op: BinaryOp, right: &Value) -> Value {
+    let Some(order) = left.sql_order(right) else {
+        return Value::Null;
+    };
+    Value::Bool(match op {
+        BinaryOp::Eq => order == Ordering::Equal,
+        BinaryOp::NotEq => order != Ordering::Equal,
+        BinaryOp::Gt => order == Ordering::Greater,
+        BinaryOp::GtEq => order != Ordering::Less,
+        BinaryOp::Lt => order == Ordering::Less,
+        BinaryOp::LtEq => order != Ordering::Greater,
+        BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Mul
+        | BinaryOp::Div
+        | BinaryOp::Mod
+        | BinaryOp::And
+        | BinaryOp::Or
+        | BinaryOp::Concat
+        | BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom => return Value::Null,
+    })
+}
+
+/// `left IS DISTINCT FROM right`. It is never NULL.
+///
+/// Two NULLs are not distinct. A NULL and a value are distinct. Two values
+/// are not distinct only when [`Value::sql_order`] orders them `Equal`, so
+/// an incomparable pair is distinct.
+fn sql_is_distinct(left: &Value, right: &Value) -> bool {
+    match (left.is_null(), right.is_null()) {
+        (true, true) => false,
+        (true, false) | (false, true) => true,
+        (false, false) => left.sql_order(right) != Some(Ordering::Equal),
+    }
+}
+
+/// The truth value of a logical operand: `None` for NULL, else its
+/// truthiness.
+fn truth(v: &Value) -> Option<bool> {
+    if v.is_null() {
+        None
+    } else {
+        Some(is_truthy(v))
+    }
+}
+
+/// SQL `AND`: `false` when either side is false, else NULL when either side
+/// is NULL, else `true`.
+fn sql_and(left: &Value, right: &Value) -> Value {
+    match (truth(left), truth(right)) {
+        (Some(false), _) | (_, Some(false)) => Value::Bool(false),
+        (Some(true), Some(true)) => Value::Bool(true),
+        (None, _) | (_, None) => Value::Null,
+    }
+}
+
+/// SQL `OR`: `true` when either side is true, else NULL when either side is
+/// NULL, else `false`.
+fn sql_or(left: &Value, right: &Value) -> Value {
+    match (truth(left), truth(right)) {
+        (Some(true), _) | (_, Some(true)) => Value::Bool(true),
+        (Some(false), Some(false)) => Value::Bool(false),
+        (None, _) | (_, None) => Value::Null,
+    }
+}
+
+/// `left op right` as the row-scope evaluator computes it. The plan-time
+/// constant folder calls it too, so both give one answer.
+pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value, EvalError> {
     match op {
         // Arithmetic: a Decimal operand keeps exact numeric arithmetic, and a
         // Float operand makes it float8, as PostgreSQL casts numeric to
@@ -130,31 +199,25 @@ pub(crate) fn eval_binary_op(
                 _ => Ok(Value::Null),
             }
         }
+        // `||` on a NULL operand is NULL, as PostgreSQL's text concat.
         BinaryOp::Concat => {
+            if left.is_null() || right.is_null() {
+                return Ok(Value::Null);
+            }
             let ls = value_to_display_string(left);
             let rs = value_to_display_string(right);
             Ok(Value::String(format!("{ls}{rs}")))
         }
-        BinaryOp::Eq => Ok(Value::Bool(coerced_eq(left, right))),
-        BinaryOp::NotEq => Ok(Value::Bool(!coerced_eq(left, right))),
-        BinaryOp::Gt => Ok(Value::Bool(matches!(
-            partial_compare_values(left, right),
-            Some(std::cmp::Ordering::Greater)
-        ))),
-        BinaryOp::GtEq => Ok(Value::Bool(matches!(
-            partial_compare_values(left, right),
-            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-        ))),
-        BinaryOp::Lt => Ok(Value::Bool(matches!(
-            partial_compare_values(left, right),
-            Some(std::cmp::Ordering::Less)
-        ))),
-        BinaryOp::LtEq => Ok(Value::Bool(matches!(
-            partial_compare_values(left, right),
-            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-        ))),
-        BinaryOp::And => Ok(Value::Bool(is_truthy(left) && is_truthy(right))),
-        BinaryOp::Or => Ok(Value::Bool(is_truthy(left) || is_truthy(right))),
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq => Ok(sql_compare(left, op, right)),
+        BinaryOp::And => Ok(sql_and(left, right)),
+        BinaryOp::Or => Ok(sql_or(left, right)),
+        BinaryOp::IsDistinctFrom => Ok(Value::Bool(sql_is_distinct(left, right))),
+        BinaryOp::IsNotDistinctFrom => Ok(Value::Bool(!sql_is_distinct(left, right))),
     }
 }
 
@@ -344,5 +407,238 @@ mod tests {
             ),
             Ok(Value::Float(f)) if f.is_nan()
         ));
+    }
+
+    const COMPARISONS: [BinaryOp; 6] = [
+        BinaryOp::Eq,
+        BinaryOp::NotEq,
+        BinaryOp::Gt,
+        BinaryOp::GtEq,
+        BinaryOp::Lt,
+        BinaryOp::LtEq,
+    ];
+
+    fn binop(left: Value, op: BinaryOp, right: Value) -> Value {
+        eval_binary_op(&left, op, &right).unwrap()
+    }
+
+    /// Every comparison with a NULL operand is NULL, on either side.
+    #[test]
+    fn comparison_with_null_is_null() {
+        for op in COMPARISONS {
+            assert_eq!(
+                binop(Value::Integer(10), op, Value::Null),
+                Value::Null,
+                "{op:?}"
+            );
+            assert_eq!(
+                binop(Value::Null, op, Value::Integer(10)),
+                Value::Null,
+                "{op:?}"
+            );
+            assert_eq!(binop(Value::Null, op, Value::Null), Value::Null, "{op:?}");
+            assert_eq!(
+                binop(Value::String(String::new()), op, Value::Null),
+                Value::Null,
+                "{op:?}"
+            );
+        }
+    }
+
+    /// Comparisons of two non-NULL values stay two-valued.
+    #[test]
+    fn comparison_without_null_is_boolean() {
+        assert_eq!(
+            binop(Value::Integer(10), BinaryOp::Gt, Value::Integer(6)),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            binop(Value::Integer(5), BinaryOp::Gt, Value::Integer(6)),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            binop(Value::Integer(5), BinaryOp::NotEq, Value::Float(5.0)),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            binop(
+                Value::String("b".into()),
+                BinaryOp::Lt,
+                Value::String("c".into())
+            ),
+            Value::Bool(true)
+        );
+    }
+
+    /// SQL `AND`: false dominates, then NULL, then true.
+    #[test]
+    fn and_truth_table() {
+        let (t, f, n) = (Value::Bool(true), Value::Bool(false), Value::Null);
+        let cases = [
+            (&t, &t, &t),
+            (&t, &f, &f),
+            (&t, &n, &n),
+            (&f, &t, &f),
+            (&f, &f, &f),
+            (&f, &n, &f),
+            (&n, &t, &n),
+            (&n, &f, &f),
+            (&n, &n, &n),
+        ];
+        for (l, r, want) in cases {
+            assert_eq!(
+                &binop(l.clone(), BinaryOp::And, r.clone()),
+                want,
+                "{l:?} AND {r:?}"
+            );
+        }
+    }
+
+    /// SQL `OR`: true dominates, then NULL, then false.
+    #[test]
+    fn or_truth_table() {
+        let (t, f, n) = (Value::Bool(true), Value::Bool(false), Value::Null);
+        let cases = [
+            (&t, &t, &t),
+            (&t, &f, &t),
+            (&t, &n, &t),
+            (&f, &t, &t),
+            (&f, &f, &f),
+            (&f, &n, &n),
+            (&n, &t, &t),
+            (&n, &f, &n),
+            (&n, &n, &n),
+        ];
+        for (l, r, want) in cases {
+            assert_eq!(
+                &binop(l.clone(), BinaryOp::Or, r.clone()),
+                want,
+                "{l:?} OR {r:?}"
+            );
+        }
+    }
+
+    /// Arithmetic and `||` with a NULL operand are NULL.
+    #[test]
+    fn arithmetic_and_concat_with_null_are_null() {
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Mod,
+            BinaryOp::Concat,
+        ] {
+            assert_eq!(
+                binop(Value::Integer(10), op, Value::Null),
+                Value::Null,
+                "{op:?}"
+            );
+            assert_eq!(binop(Value::Null, op, dec("1.5")), Value::Null, "{op:?}");
+        }
+        assert_eq!(
+            binop(Value::String("a".into()), BinaryOp::Concat, Value::Null),
+            Value::Null
+        );
+    }
+
+    /// `IS DISTINCT FROM` treats NULL as a value and is never NULL.
+    #[test]
+    fn is_distinct_from_truth_table() {
+        let (one, two, n) = (Value::Integer(1), Value::Integer(2), Value::Null);
+        let cases = [
+            (&one, &one, false),
+            (&one, &two, true),
+            (&one, &n, true),
+            (&n, &one, true),
+            (&n, &n, false),
+        ];
+        for (l, r, distinct) in cases {
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsDistinctFrom, r.clone()),
+                Value::Bool(distinct),
+                "{l:?} IS DISTINCT FROM {r:?}"
+            );
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()),
+                Value::Bool(!distinct),
+                "{l:?} IS NOT DISTINCT FROM {r:?}"
+            );
+        }
+    }
+
+    /// Two non-NULL operands compare as `=` and `<>` do, coercion included.
+    #[test]
+    fn is_distinct_from_follows_eq_on_values() {
+        let pairs = [
+            (Value::Integer(1), Value::Float(1.0)),
+            (Value::Integer(1), dec("1.0")),
+            (Value::String("a".into()), Value::String("a".into())),
+            (Value::String("a".into()), Value::String("b".into())),
+            (Value::Bool(true), Value::Bool(false)),
+            (Value::Integer(1), Value::String("1".into())),
+        ];
+        for (l, r) in pairs {
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()),
+                binop(l.clone(), BinaryOp::Eq, r.clone()),
+                "{l:?} vs {r:?}"
+            );
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsDistinctFrom, r.clone()),
+                binop(l.clone(), BinaryOp::NotEq, r.clone()),
+                "{l:?} vs {r:?}"
+            );
+        }
+    }
+
+    /// An incomparable pair is NULL under every comparison operator and
+    /// distinct under `IS DISTINCT FROM`.
+    #[test]
+    fn an_incomparable_pair_is_null_and_distinct() {
+        let pairs = [
+            (Value::String("abc".into()), Value::Integer(5)),
+            (Value::Bool(true), Value::Integer(1)),
+            (Value::Bool(true), Value::String("true".into())),
+        ];
+        for (l, r) in pairs {
+            for op in COMPARISONS {
+                assert_eq!(
+                    binop(l.clone(), op, r.clone()),
+                    Value::Null,
+                    "{l:?} {op:?} {r:?}"
+                );
+                assert_eq!(
+                    binop(r.clone(), op, l.clone()),
+                    Value::Null,
+                    "{r:?} {op:?} {l:?}"
+                );
+            }
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsDistinctFrom, r.clone()),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                binop(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()),
+                Value::Bool(false)
+            );
+        }
+    }
+
+    /// Two strings compare as text, and a numeric string against a number
+    /// reads as the number.
+    #[test]
+    fn strings_compare_as_text_and_read_as_numbers_against_numbers() {
+        let s = |t: &str| Value::String(t.into());
+        assert_eq!(binop(s("10"), BinaryOp::Gt, s("9")), Value::Bool(false));
+        assert_eq!(
+            binop(s("10"), BinaryOp::Gt, Value::Integer(9)),
+            Value::Bool(true)
+        );
+        assert_eq!(binop(s("1.0"), BinaryOp::Eq, s("1")), Value::Bool(false));
+        assert_eq!(
+            binop(s("1.0"), BinaryOp::Eq, Value::Integer(1)),
+            Value::Bool(true)
+        );
     }
 }

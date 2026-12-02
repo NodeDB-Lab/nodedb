@@ -9,9 +9,11 @@
 //! is about to store, so a literal and a computed value meet the same rule.
 //! Fitting is idempotent: a value the planner already fitted fits to itself.
 //!
-//! A decimal is stored as its text. That is the form the planner writes for
-//! a decimal literal, and the read path renders it at the declared scale.
-//! `NULL` passes through: nullability is checked elsewhere.
+//! A decimal is stored typed, as the decimal ext of plain msgpack, at the
+//! scale its column fits it to. A JSON document holds it as its text, and
+//! [`coerce_declared_body`] reads that text back as the decimal once the
+//! document is encoded. `NULL` passes through: nullability is checked
+//! elsewhere.
 
 use std::collections::HashMap;
 
@@ -28,17 +30,23 @@ pub(crate) fn coerce_declared(value: &Value, column: &DeclaredColumn) -> crate::
     if matches!(value, Value::Null) {
         return Ok(Value::Null);
     }
-    let typed = coerce_declared_value(
+    coerce_declared_value(
         value,
         &column.column_type,
         column.int_width,
         column.float_width,
         &column.name,
-    )?;
-    Ok(match typed {
-        Value::Decimal(d) => Value::String(d.to_string()),
-        other => other,
-    })
+    )
+}
+
+/// Whether `stored` already holds `fitted` as the column stores it. Two
+/// decimals of one value at different scales, such as `1.5` and `1.50`,
+/// are stored differently: `Value` equality ignores the scale.
+pub(crate) fn stores_as(stored: &Value, fitted: &Value) -> bool {
+    match (stored, fitted) {
+        (Value::Decimal(a), Value::Decimal(b)) => a.serialize() == b.serialize(),
+        _ => stored == fitted,
+    }
 }
 
 /// Re-type every declared field of a MessagePack map body.
@@ -51,6 +59,17 @@ pub(crate) fn coerce_declared_body(
     declared: &[DeclaredColumn],
 ) -> crate::Result<Vec<u8>> {
     if declared.is_empty() {
+        return Ok(body);
+    }
+    if crate::data::executor::response_codec::is_native_row(&body) {
+        let mut doc = crate::data::executor::doc_format::decode_document_value(&body)?;
+        if let Value::Object(fields) = &mut doc {
+            coerce_declared_row(fields, declared)?;
+            return zerompk::to_msgpack_vec(&doc).map_err(|e| crate::Error::Serialization {
+                format: "msgpack".into(),
+                detail: format!("coerced native body: {e}"),
+            });
+        }
         return Ok(body);
     }
     let mut replaced: Vec<(&str, Vec<u8>)> = Vec::new();
@@ -68,7 +87,7 @@ pub(crate) fn coerce_declared_body(
                 detail: format!("column '{}': {e}", column.name),
             })?;
         let coerced = coerce_declared(&value, column)?;
-        if coerced == value {
+        if stores_as(&value, &coerced) {
             continue;
         }
         let encoded =
@@ -144,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn decimal_rounds_to_scale_and_is_stored_as_text() {
+    fn decimal_rounds_to_scale_and_is_stored_typed() {
         let col = column("DECIMAL(5,2)");
         for (input, expected) in [
             (Value::String("1.005".into()), "1.01"),
@@ -153,7 +172,7 @@ mod tests {
         ] {
             assert_eq!(
                 coerce_declared(&input, &col).expect("fits"),
-                Value::String(expected.into()),
+                Value::Decimal(expected.parse().expect("decimal")),
                 "{input:?}"
             );
         }
@@ -215,9 +234,22 @@ mod tests {
         let declared = [column("DECIMAL(5,2)")];
         let rewritten =
             coerce_declared_body(body(&Value::String("1.005".into())), &declared).expect("fits");
-        assert_eq!(field_v(&rewritten), Value::String("1.01".into()));
+        assert_eq!(
+            field_v(&rewritten),
+            Value::Decimal("1.01".parse().expect("decimal"))
+        );
 
-        let unchanged = body(&Value::String("1.50".into()));
+        let rescaled = coerce_declared_body(
+            body(&Value::Decimal("1.5".parse().expect("decimal"))),
+            &declared,
+        )
+        .expect("fits");
+        assert!(
+            matches!(field_v(&rescaled), Value::Decimal(d) if d.to_string() == "1.50"),
+            "{rescaled:?}"
+        );
+
+        let unchanged = body(&Value::Decimal("1.50".parse().expect("decimal")));
         assert_eq!(
             coerce_declared_body(unchanged.clone(), &declared).expect("fits"),
             unchanged

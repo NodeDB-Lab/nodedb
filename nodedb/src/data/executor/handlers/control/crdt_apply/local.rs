@@ -12,6 +12,7 @@ use tracing::warn;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::crdt_rejection;
+use crate::data::executor::handlers::control::crdt_materialize::MergedProjection;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::crdt::tenant_state::ValidatedApplyOutcome;
 use nodedb_types::sync::violation::ViolationType;
@@ -55,6 +56,7 @@ impl CoreLoop {
             surrogate,
             peer_id,
             expected_frontier_digest,
+            valid_time,
             ..
         } = params;
         let tenant_id = task.request.tenant_id;
@@ -131,7 +133,8 @@ impl CoreLoop {
                 } => Ok(None),
                 ValidatedApplyOutcome::Clean { .. } => {
                     imported_authoritative = true;
-                    Self::encode_crdt_row(engine, collection, document_id)
+                    Self::encode_merged_row(engine, collection, document_id)
+                        .map(Some)
                         .map_err(|error| LocalRefusal::Unprojected { error })
                 }
                 ValidatedApplyOutcome::UndecodableValue { error } => {
@@ -173,20 +176,24 @@ impl CoreLoop {
             };
             (materialized, staged)
         };
-        // Engine borrow dropped here. Project the merged row. A row that does
+        // Engine borrow dropped here. Project the merged row: a present row
+        // as a put, a row the import deleted as a delete. A row that does
         // not encode or a projection that does not land undoes the staged
         // install, so nothing was applied.
         let materialized = match materialized {
-            Ok(Some(bytes)) => self
-                .materialize_synced_document(
+            Ok(Some(merged)) => self
+                .project_merged_row(
                     task,
-                    tenant_id.as_u64(),
-                    collection,
-                    document_id,
-                    surrogate,
-                    &bytes,
+                    &MergedProjection {
+                        tid: tenant_id.as_u64(),
+                        collection,
+                        document_id,
+                        surrogate,
+                        valid_time,
+                    },
+                    &merged,
                 )
-                .map(|()| Some(bytes))
+                .map(|()| Some(merged))
                 .map_err(|error| LocalRefusal::Unprojected { error }),
             other => other,
         };
@@ -214,13 +221,7 @@ impl CoreLoop {
                     return self.response_error(task, e);
                 }
             }
-            Ok(None) if imported_authoritative => {
-                // A headless import has no sparse projection, but still
-                // changed authoritative Loro state.
-                if let Err(e) = self.note_collection_write(task, collection) {
-                    return self.response_error(task, e);
-                }
-            }
+            // A re-delivered delta imported nothing and projected nothing.
             Ok(None) => {}
             Err(refusal) => {
                 let code = match refusal {
@@ -348,6 +349,8 @@ pub(in crate::data::executor::handlers::control::crdt_apply) mod tests {
             auth_seq_no: 0,
             delta_signature: [0; 32],
             signing_required: false,
+            valid_time: Default::default(),
+            interval_only: false,
         }
     }
 
@@ -410,6 +413,75 @@ pub(in crate::data::executor::handlers::control::crdt_apply) mod tests {
         );
     }
 
+    /// A delta that deletes its row closes the projected row. The row gains
+    /// a tombstone version and reads as absent.
+    #[test]
+    fn a_delta_that_deletes_its_row_writes_a_tombstone_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _request_tx, _response_rx) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let source = nodedb_crdt::CrdtState::new(42).expect("source state");
+        source
+            .upsert("docs", "one", &[("value", LoroValue::String("one".into()))])
+            .expect("source write");
+        let upsert = source.export_snapshot().expect("source snapshot");
+        let applied = core.apply_crdt_local(&task, params("one", &upsert));
+        assert_eq!(applied.status, Status::Ok, "got {:?}", applied.error_code);
+        assert_eq!(row_versions(&core, &task, "one"), 1);
+
+        let before_delete = source.oplog_version_vector();
+        source.delete("docs", "one").expect("source delete");
+        let delete = source
+            .export_updates_since(&before_delete)
+            .expect("delete delta");
+        let deleted = core.apply_crdt_local(&task, params("one", &delete));
+        assert_eq!(deleted.status, Status::Ok, "got {:?}", deleted.error_code);
+
+        assert_eq!(
+            row_versions(&core, &task, "one"),
+            2,
+            "the delete appends a tombstone version"
+        );
+        let key =
+            crate::engine::document::store::StorageKey::for_surrogate(document_surrogate("one"));
+        assert!(
+            core.sparse
+                .get(
+                    task.request.database_id.as_u64(),
+                    task.request.tenant_id.as_u64(),
+                    "docs",
+                    &key,
+                )
+                .expect("sparse read")
+                .is_none(),
+            "the deleted row reads as absent"
+        );
+    }
+
+    /// A delta that deletes a row the projection never held projects
+    /// nothing and is no error.
+    #[test]
+    fn a_delta_deleting_an_unprojected_row_projects_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _request_tx, _response_rx) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let source = nodedb_crdt::CrdtState::new(42).expect("source state");
+        source
+            .upsert("docs", "one", &[("value", LoroValue::String("one".into()))])
+            .expect("source write");
+        source.delete("docs", "one").expect("source delete");
+        let delta = source.export_snapshot().expect("source snapshot");
+
+        let response = core.apply_crdt_local(&task, params("one", &delta));
+
+        assert_eq!(response.status, Status::Ok, "got {:?}", response.error_code);
+        assert_eq!(
+            row_versions(&core, &task, "one"),
+            0,
+            "a row the projection never held gains no version"
+        );
+    }
+
     /// A delta whose row does not project into the sparse store is refused,
     /// and the CRDT document goes back to exactly what it was: the CRDT
     /// state never runs ahead of its projection.
@@ -442,6 +514,7 @@ pub(in crate::data::executor::handlers::control::crdt_apply) mod tests {
             (DatabaseId::DEFAULT, TenantId::new(1), "docs".to_string()),
             config,
         );
+        core.maintain_registered_paths_for_test();
         let key = StorageKey::for_surrogate(document_surrogate("one"));
         let db = task.request.database_id.as_u64();
         let tid = task.request.tenant_id.as_u64();
@@ -620,16 +693,20 @@ pub(in crate::data::executor::handlers::control::crdt_apply) mod tests {
         let engine = core
             .get_crdt_engine(task.request.database_id, task.request.tenant_id)
             .expect("engine");
-        assert!(engine.set_collection_constraints(
-            "users",
-            1,
-            vec![nodedb_crdt::Constraint {
-                name: "users_email_unique".into(),
-                collection: "users".into(),
-                field: "email".into(),
-                kind: nodedb_crdt::ConstraintKind::Unique,
-            }],
-        ));
+        assert!(
+            engine
+                .set_collection_constraints(
+                    "users",
+                    1,
+                    vec![nodedb_crdt::Constraint {
+                        name: "users_email_unique".into(),
+                        collection: "users".into(),
+                        field: "email".into(),
+                        kind: nodedb_crdt::ConstraintKind::Unique,
+                    }],
+                )
+                .expect("constraint install")
+        );
         engine
             .set_collection_policy_typed("users", nodedb_crdt::policy::CollectionPolicy::strict());
     }

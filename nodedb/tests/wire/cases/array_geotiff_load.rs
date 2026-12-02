@@ -7,10 +7,17 @@
 //! cell. `NODATA` replaces the file value, `BANDS` picks the bands, and
 //! `TIME` fills a TIMESTAMP dim.
 
+use std::io::Cursor;
+
+use tiff::encoder::TiffEncoder;
+use tiff::encoder::compression::{CompressionAlgorithm, Deflate};
+use tiff::tags::Tag;
+
 use crate::harness::TestServer;
 
 use super::array_geotiff::fixture::{
     HEIGHT, KEPT_PIXELS, NODATA_COLS, NODATA_ROWS, WIDTH, in_nodata_block, sample, scene_file,
+    write_tiff,
 };
 use super::array_geotiff::support::{
     PIXEL_GEOREF, SCENE_ATTRS, aggregate, copy_geotiff, create, pixel_array, pixel_cells,
@@ -193,5 +200,100 @@ async fn a_loaded_scene_survives_restart() {
     assert_eq!(
         aggregate(&server, "geo_restart", "b2", "sum", "").await,
         want
+    );
+}
+
+/// A 256 x 256 3-band tiled GeoTIFF where every pixel holds `(1, 2, 3)`
+/// except `(255, 255)`, whose `b1` is `99`. With `TILE_EXTENTS (256, 256)`
+/// all 65,536 cells (`11 MiB` wire_bound) route to one bucket, so chunk 1
+/// and chunk 2 dispatch before pixel `(255, 255)` hits NOT NULL under
+/// `NODATA 99` in chunk 3.
+fn late_nodata_tiff_file() -> (tempfile::NamedTempFile, String) {
+    const S: u32 = 256;
+    const T: u32 = 64;
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut encoder = TiffEncoder::new(&mut cursor).expect("encoder");
+        let mut dir = encoder.image_directory().expect("directory");
+        let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+        for ty in 0..S / T {
+            for tx in 0..S / T {
+                let mut raw = Vec::with_capacity((T * T * 3 * 2) as usize);
+                for r in 0..T {
+                    let row = ty * T + r;
+                    for c in 0..T {
+                        let col = tx * T + c;
+                        let b1: u16 = if row == S - 1 && col == S - 1 { 99 } else { 1 };
+                        for v in [b1, 2u16, 3u16] {
+                            raw.extend_from_slice(&v.to_ne_bytes());
+                        }
+                    }
+                }
+                let mut tile = Vec::new();
+                Deflate::default()
+                    .write_to(&mut tile, &raw)
+                    .expect("deflate tile");
+                let offset = dir.write_data(&tile[..]).expect("tile writes");
+                offsets.push(u32::try_from(offset).expect("small offset"));
+                counts.push(u32::try_from(tile.len()).expect("small count"));
+            }
+        }
+        dir.write_tag(Tag::ImageWidth, S).expect("tag");
+        dir.write_tag(Tag::ImageLength, S).expect("tag");
+        dir.write_tag(Tag::BitsPerSample, &[16u16; 3][..])
+            .expect("tag");
+        dir.write_tag(Tag::SampleFormat, &[1u16; 3][..])
+            .expect("tag");
+        dir.write_tag(Tag::SamplesPerPixel, 3u16).expect("tag");
+        dir.write_tag(Tag::PhotometricInterpretation, 1u16)
+            .expect("tag");
+        dir.write_tag(Tag::PlanarConfiguration, 1u16).expect("tag");
+        dir.write_tag(Tag::Compression, 8u16).expect("tag");
+        dir.write_tag(Tag::TileWidth, T).expect("tag");
+        dir.write_tag(Tag::TileLength, T).expect("tag");
+        dir.write_tag(Tag::TileOffsets, &offsets[..]).expect("tag");
+        dir.write_tag(Tag::TileByteCounts, &counts[..])
+            .expect("tag");
+        dir.write_tag(Tag::ModelPixelScaleTag, &[30.0, 30.0, 0.0][..])
+            .expect("tag");
+        dir.write_tag(
+            Tag::ModelTiepointTag,
+            &[0.0, 0.0, 0.0, 600_000.0, 700_000.0, 0.0][..],
+        )
+        .expect("tag");
+        let geokeys: [u16; 16] = [1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 32647];
+        dir.write_tag(Tag::GeoKeyDirectoryTag, &geokeys[..])
+            .expect("tag");
+        dir.finish().expect("directory finishes");
+    }
+    let file = write_tiff(&cursor.into_inner());
+    let path = file.path().to_string_lossy().into_owned();
+    (file, path)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_chunk_nodata_in_not_null_rolls_back_all_rows() {
+    let server = TestServer::start().await;
+    let (_file, path) = late_nodata_tiff_file();
+    create(
+        &server,
+        &format!(
+            "CREATE ARRAY geo_late DIMS (row INT64 [0..255], col INT64 [0..255]) \
+             ATTRS (b1 UINT16 NOT NULL, b2 UINT16, b3 UINT16) \
+             TILE_EXTENTS (256, 256) {PIXEL_GEOREF}"
+        ),
+    )
+    .await;
+
+    let err = copy_geotiff(&server, "geo_late", &path, ", NODATA 99")
+        .await
+        .expect_err("pixel (255, 255) violates b1 NOT NULL in chunk 3");
+    assert_eq!(err.code, "23502", "{err:?}");
+    assert!(err.message.contains("(pixel row 255, col 255)"), "{err:?}");
+    assert!(err.message.ends_with("(0 rows committed)"), "{err:?}");
+    assert_eq!(
+        aggregate(&server, "geo_late", "b2", "count", "").await,
+        0.0,
+        "earlier chunks must roll back atomically"
     );
 }

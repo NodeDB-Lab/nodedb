@@ -7,11 +7,10 @@
 //! write, against the versions this replica stored at the record's log
 //! position. Every replica stored the same versions there, so every one
 //! reaches one verdict, and nothing commits between the check and the
-//! install. Restart replay reinstalls the record through the replay arms
-//! straight from the WAL and never reaches the check: a refused record left
-//! no WAL record behind, since the funnel cancels the record of an apply
-//! that answers with an error, and the durable Raft applied floor names
-//! only records whose WAL record is synced.
+//! install. A refused record leaves no WAL record behind: the funnel
+//! cancels the record of an apply that answers with a refusal. Restart
+//! replay runs the check on a record whose install has no outcome, at the
+//! record's place in the stream, against the commit boundary its WAL holds.
 
 use nodedb_types::calvin::VersionedReadEntry;
 
@@ -139,6 +138,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         }
         .to_bytes()
         .expect("encode redo")
@@ -179,6 +179,7 @@ mod tests {
             redo: &redo,
             collections: &["orders".to_string()],
             sum_targets: &[],
+            pins: &Default::default(),
         };
         match snapshot {
             Some(snapshot) => core.install_snapshot_redo(
@@ -304,6 +305,7 @@ mod tests {
                 redo: &redo,
                 collections: &["orders".to_string()],
                 sum_targets: &[],
+                pins: &Default::default(),
             },
             RedoOrigin::Commit,
             RedoSnapshot {
@@ -402,6 +404,7 @@ mod tests {
                     redo: &redo,
                     collections: &["orders".to_string()],
                     sum_targets: &[],
+                    pins: &Default::default(),
                 },
                 RedoOrigin::Commit,
             );

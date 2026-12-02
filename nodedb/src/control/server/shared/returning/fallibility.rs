@@ -161,6 +161,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 
@@ -175,6 +176,7 @@ mod tests {
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
+            valid_times: vec![Default::default(); 2],
         })
     }
 
@@ -197,6 +199,7 @@ mod tests {
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         })
     }
 
@@ -213,6 +216,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: Default::default(),
+            valid_time: Default::default(),
         })
     }
 

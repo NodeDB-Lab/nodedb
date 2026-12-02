@@ -87,6 +87,9 @@ impl EngineRules for ArrayRules {
             InsertArrayPlan {
                 name: p.collection,
                 rows: p.cells,
+                // A loaded cell is valid for all time, as an insert with no
+                // `VALID_TIME` tail is.
+                valid_time: None,
             },
         )]))
     }
@@ -109,6 +112,16 @@ impl EngineRules for ArrayRules {
     fn accepts_undeclared_columns(&self) -> bool {
         false
     }
+
+    /// An array keeps its versions per tile, outside the cell row.
+    fn stores_bitemporal_columns(&self) -> bool {
+        false
+    }
+
+    /// A cell row carries its dims under their own names.
+    fn row_key_field(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 fn unsupported(op: &str, hint: &str) -> SqlError {
@@ -126,6 +139,7 @@ mod tests {
             collection: "g".into(),
             columns: vec![],
             rows: vec![],
+            valid_time: vec![],
             volatile_defaults: false,
             if_absent: false,
             column_schema: vec![],
@@ -158,7 +172,8 @@ mod tests {
                 assert_eq!(plans.len(), 1);
                 assert!(matches!(
                     &plans[0],
-                    SqlPlan::InsertArray(InsertArrayPlan { name, rows }) if name == "g" && rows.len() == 2
+                    SqlPlan::InsertArray(InsertArrayPlan { name, rows, valid_time: None })
+                        if name == "g" && rows.len() == 2
                 ));
             }
             BulkLoadPlan::RowInserts => panic!("an array loads in cell chunks"),
@@ -177,8 +192,10 @@ mod tests {
                 collection: "g".into(),
                 columns: vec![],
                 rows: vec![],
+                valid_time: vec![],
                 volatile_defaults: false,
                 on_conflict_updates: vec![],
+                on_conflict_valid_time: ValidIntervalAssign::default(),
                 column_schema: vec![],
                 primary_key: None,
             })

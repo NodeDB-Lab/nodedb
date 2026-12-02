@@ -88,6 +88,12 @@ ALLOWED_REFERENCES = {
         "control/server/sync/kv_handler.rs",
         "dispatch_trusted_internal_sync_response",
     ),
+    # A refused sync frame still consumes its sequence via MetaOp::SyncRefuse
+    # without writing user data; the session already rejected the frame.
+    (
+        "control/server/sync/raft_dispatch/refuse.rs",
+        "dispatch_trusted_internal_sync_response",
+    ),
     (
         "control/server/native/dispatch/transaction.rs",
         "dispatch_trusted_internal_write_to_data_plane",

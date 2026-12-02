@@ -56,6 +56,7 @@ pub(super) fn inject_meta(ctx: &RlsCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         // pass having seen every node of it.
         MetaOp::TransactionBatch { plans, .. }
         | MetaOp::CalvinExecuteStatic { plans, .. }
+        | MetaOp::CalvinStagePart { plans, .. }
         | MetaOp::CalvinExecuteActive { plans, .. }
         | MetaOp::ResolveTxnPart { plans, .. } => {
             for plan in plans.iter_mut() {
@@ -65,6 +66,8 @@ pub(super) fn inject_meta(ctx: &RlsCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         }
 
         MetaOp::StageWrite { plan } => walk(ctx, plan),
+        MetaOp::ClassifyStagedWrite { op, .. } => super::document::inject_document(ctx, op),
+        MetaOp::StageSourcePage { .. } => Ok(()),
 
         // No-op: the Calvin passive participant reads keys chosen by the
         // deterministic scheduler for a transaction whose submitting statement
@@ -117,10 +120,15 @@ pub(super) fn inject_meta(ctx: &RlsCtx<'_>, op: &mut MetaOp) -> crate::Result<()
         | MetaOp::MarkSavepoint { .. }
         | MetaOp::RollbackToSavepoint { .. }
         | MetaOp::CalvinDrop { .. }
+        | MetaOp::CalvinStageFinish { .. }
         | MetaOp::CalvinResolve { .. }
         | MetaOp::ReadRedoStreamPage { .. }
         | MetaOp::ApplyTransactionRedo { .. }
         | MetaOp::RestoreRedo(_) => Ok(()),
+
+        // A sync refusal carries no row. It consumes the sequence of a frame
+        // the Control Plane already refused.
+        MetaOp::SyncRefuse { .. } => Ok(()),
     }
 }
 

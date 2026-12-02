@@ -78,6 +78,7 @@ pub(in crate::data::executor) struct TimeseriesTruncateUndo {
 
 /// The ended partition `install_ts_ended_partition` filed, so a rollback
 /// removes it from the registry and from disk.
+#[derive(zerompk::ToMessagePack, zerompk::FromMessagePack)]
 pub(in crate::data::executor) struct TimeseriesEndedInstallUndo {
     pub collection_key: (nodedb_types::DatabaseId, TenantId, String),
     pub partition_key: crate::engine::timeseries::partition_registry::PartitionKey,
@@ -317,12 +318,15 @@ pub(in crate::data::executor) enum UndoEntry {
     /// Undo a sync-ingested full-text write by putting the document's index
     /// footprint back.
     FtsDocument(Box<super::fts_doc::FtsDocUndo>),
-    /// Undo the sync high-water-mark advance of a sync-ingested write. `prior
-    /// == None` means the stream had no mark before.
+    /// Undo the sync high-water-mark advance of a sync-ingested write.
+    /// `prior == None` means the stream had no mark before. `written` is the
+    /// mark the write leaves: the undo lowers the mark only while it still
+    /// holds that value.
     SyncHwm {
         producer_id: u64,
         stream_id: u64,
         prior: Option<u64>,
+        written: u64,
     },
     /// Undo a node-label set or removal: each label the op touched goes back
     /// to whether the node carried it before (`true` = it did). The label
@@ -406,6 +410,21 @@ pub(in crate::data::executor) enum UndoEntry {
     TimeseriesTruncate(Box<TimeseriesTruncateUndo>),
     /// Undo the install of an ended timeseries partition by removing it.
     TimeseriesEndedInstall(TimeseriesEndedInstallUndo),
+    /// Undo the flush a timeseries `TRUNCATE` runs: remove the partitions it
+    /// filed and put the memtable, its reservation, the registry, the stamp
+    /// and the schema and catalog files back. Recorded before the
+    /// truncate's own entry, so it applies after it.
+    TimeseriesTruncateFlush(Box<super::timeseries_flush::TimeseriesFlushUndo>),
+    /// Undo a batched install's timeseries flush between two batches:
+    /// take its partitions back through a revert manifest, and put back
+    /// the registry entries, the stamp, the reservation and, for the
+    /// install's first flush of the collection, the schema and catalog
+    /// files.
+    TimeseriesInstallFlush(Box<super::ts_install_flush::TsInstallFlushUndo>),
+    /// Undo a batched install's array flush between two batches: publish
+    /// the manifest without its segment and with the stamps before it, then
+    /// remove the segment file.
+    ArrayInstallFlush(Box<super::array_install_flush::ArrayInstallFlushUndo>),
     /// Undo a column-stats observe by restoring the pre-image captured before
     /// the read-modify-write.
     ///

@@ -24,6 +24,7 @@ use nodedb_types::object_msgpack::{ObjectFormat, ObjectView};
 /// Parameters for [`CoreLoop::execute_provider_scan`].
 pub(in crate::data::executor) struct ProviderScanParams<'a> {
     pub rows_bytes: &'a [u8],
+    pub spill_path: Option<&'a str>,
     pub filters_bytes: &'a [u8],
     pub projection: &'a [String],
     pub computed_columns_bytes: &'a [u8],
@@ -47,6 +48,7 @@ impl CoreLoop {
         let crs = self.crs_context();
         let ProviderScanParams {
             rows_bytes,
+            spill_path,
             filters_bytes,
             projection,
             computed_columns_bytes,
@@ -56,14 +58,23 @@ impl CoreLoop {
             offset,
             distinct,
         } = params;
-        // ── 1. Decode the flat msgpack row array. ────────────────────────────
+        // ── 1. Decode the flat msgpack row array (or spilled frame file). ────
         // ProviderScan rows are flat column maps *by contract*: catalog and
         // constant results are produced flat, and a gathered storage side is
         // flattened at the Exchange-resolution boundary (`exchange::resolve`)
         // before it is embedded here. The relational-operator layer therefore
         // sees exactly one row shape — this handler never sniffs or unwraps a
         // `{id, data}` storage wrapper.
-        let mut rows = match decode_flat_row_array(rows_bytes) {
+        let mut rows = match if let Some(path) = spill_path {
+            let p = std::path::Path::new(path);
+            let res = read_spilled_flat_rows(p, self.effective_scan_budget_bytes());
+            let cleanup =
+                crate::data::executor::handlers::spill::cleanup::remove_join_spill_file(p);
+            self.spill_quota.release_file_lease(p);
+            res.and_then(|rows| cleanup.map(|()| rows).map_err(crate::Error::from))
+        } else {
+            decode_flat_row_array(rows_bytes)
+        } {
             Ok(rows) => rows,
             Err(error) => return self.response_error(task, error),
         };
@@ -195,6 +206,15 @@ fn distinct_row_key(row: &[u8], projection: &[String]) -> crate::Result<Vec<Stri
     crate::util::value_identity::named_row_identity(row)
 }
 
+/// Whether the projection name `name`, a qualified star `q.*`, keeps the row
+/// key `key`: a key under the qualifier `q`.
+fn qualified_star_keeps(name: &str, key: &str) -> bool {
+    name.strip_suffix(".*").is_some_and(|qualifier| {
+        key.strip_prefix(qualifier)
+            .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
 fn provider_decode_error(error: impl std::fmt::Display) -> crate::Error {
     crate::Error::Codec {
         detail: format!("ProviderScan object row: {error}"),
@@ -229,6 +249,26 @@ fn decode_flat_row_array(bytes: &[u8]) -> crate::Result<Vec<Vec<u8>>> {
     Ok(rows)
 }
 
+/// Read framed `[u32 LE len][row-bytes]` rows from a coordinator spill file,
+/// bounding cumulative resident bytes to `budget_bytes` (`0` = unlimited).
+fn read_spilled_flat_rows(
+    path: &std::path::Path,
+    budget_bytes: usize,
+) -> crate::Result<Vec<Vec<u8>>> {
+    let mut reader = crate::data::executor::handlers::join::FrameStreamReader::open(path)?;
+    let mut rows = Vec::new();
+    let mut budget = crate::data::executor::handlers::scan_budget::RowBudget::new(budget_bytes);
+    while let Some(row) = reader.next_row()? {
+        budget.charge(row.len()).map_err(crate::Error::DataPlane)?;
+        ObjectView::new(&row)
+            .map_err(provider_decode_error)?
+            .decode()
+            .map_err(provider_decode_error)?;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 /// Project a single msgpack map row, keeping only the named columns.
 ///
 /// Returns a new msgpack map containing only the fields whose name appears in
@@ -248,7 +288,10 @@ fn project_row_by_names(row: &[u8], projection: &[String]) -> crate::Result<Vec<
     for field in view.fields() {
         let (key, value) = field.map_err(provider_decode_error)?;
         view.decode_value(value).map_err(provider_decode_error)?;
-        if projection.iter().any(|p| p == key || p == bare_column(key)) {
+        if projection
+            .iter()
+            .any(|p| p == key || p == bare_column(key) || qualified_star_keeps(p, key))
+        {
             entries.push((key, value));
         }
     }

@@ -282,9 +282,6 @@ impl CoreLoop {
                         collection,
                         &self.crs_context(),
                     )?;
-                    if self.vector_direct_node(&index_key, *surrogate).is_some() {
-                        self.remove_vector_direct_row(&index_key, tid, collection, *surrogate)?;
-                    }
                     self.write_vector_direct_row(VectorDirectRowWrite {
                         index_key: &index_key,
                         tid,
@@ -389,6 +386,7 @@ mod tests {
             tenant_id: TenantId::new(TID),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Vector(VectorOp::Search {
                 collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION),
                 query_vector: Vec::new(),
@@ -418,6 +416,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         })
     }

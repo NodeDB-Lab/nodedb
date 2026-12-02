@@ -11,14 +11,15 @@ use super::args::{
     HybridSearchVisitArgs, InsertVisitArgs, JoinVisitArgs, LateralLoopVisitArgs,
     LateralTopKVisitArgs, MergeVisitArgs, RecursiveScanVisitArgs, RecursiveValueVisitArgs,
     ScanVisitArgs, SpatialScanVisitArgs, SubqueryVisitArgs, TextSearchVisitArgs,
-    TimeseriesScanVisitArgs, UpdateFromVisitArgs, UpsertVisitArgs, VectorPrimaryDeleteVisitArgs,
-    VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs, VectorSearchVisitArgs,
+    TimeseriesScanVisitArgs, UpdateFromVisitArgs, UpdateVisitArgs, UpsertVisitArgs,
+    VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs,
+    VectorSearchVisitArgs,
 };
 use crate::temporal::TemporalScope;
-use crate::types::SqlPlan;
 use crate::types::filter::Filter;
 use crate::types::plan::KvInsertIntent;
 use crate::types::query::EngineType;
+use crate::types::{SqlPlan, ValidInterval};
 use crate::types_array::{ArrayBinaryOpAst, ArrayCoordLiteral, ArrayInsertRow};
 use crate::types_expr::{SqlExpr, SqlValue};
 
@@ -94,15 +95,7 @@ pub trait PlanVisitor {
     ) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::Update`].
-    fn update(
-        &mut self,
-        collection: &str,
-        engine: EngineType,
-        assignments: &[(String, SqlExpr)],
-        filters: &[Filter],
-        target_keys: &[SqlValue],
-        returning: Option<&crate::types::ResolvedReturning>,
-    ) -> Result<Self::Output, Self::Error>;
+    fn update(&mut self, args: UpdateVisitArgs<'_>) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::UpdateFrom`].
     fn update_from(&mut self, args: UpdateFromVisitArgs<'_>) -> Result<Self::Output, Self::Error>;
@@ -142,10 +135,13 @@ pub trait PlanVisitor {
     ) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::TimeseriesIngest`].
+    ///
+    /// `valid_time` holds one entry per row of `rows`, in row order.
     fn timeseries_ingest(
         &mut self,
         collection: &str,
         rows: &[Vec<(String, SqlValue)>],
+        valid_time: &[Option<crate::types::ValidInterval>],
         returning: Option<&crate::types::ResolvedReturning>,
     ) -> Result<Self::Output, Self::Error>;
 
@@ -247,11 +243,13 @@ pub trait PlanVisitor {
     /// Handle [`SqlPlan::AlterArray`].
     fn alter_array(&mut self, args: AlterArrayVisitArgs<'_>) -> Result<Self::Output, Self::Error>;
 
-    /// Handle [`SqlPlan::InsertArray`].
+    /// Handle [`SqlPlan::InsertArray`]. `valid_time` is the interval every
+    /// cell takes. `None` gives each cell all valid time.
     fn insert_array(
         &mut self,
         name: &str,
         rows: &[ArrayInsertRow],
+        valid_time: Option<ValidInterval>,
     ) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::DeleteArray`].

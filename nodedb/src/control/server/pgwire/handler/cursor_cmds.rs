@@ -2,15 +2,14 @@
 
 //! FETCH and MOVE command handlers for server-side cursors.
 
-use std::sync::Arc;
-
-use pgwire::api::results::{DataRowEncoder, QueryResponse, Response, Tag};
+use pgwire::api::portal::Format;
+use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
-use super::super::types::text_field;
 use crate::control::server::shared::session::SessionId;
 
 use super::core::NodeDbPgHandler;
+use super::shape_encode;
 
 impl NodeDbPgHandler {
     /// Handle FETCH [ALL | FORWARD n | BACKWARD n | n] FROM cursor_name.
@@ -43,18 +42,16 @@ impl NodeDbPgHandler {
                 .map_err(|e| cursor_error(&e.to_string()))?,
         };
 
-        let schema = Arc::new(vec![text_field("result")]);
-        let mut encoded_rows = Vec::with_capacity(rows.len());
-        for row_json in &rows {
-            let mut encoder = DataRowEncoder::new(schema.clone());
-            let _ = encoder.encode_field(row_json);
-            encoded_rows.push(Ok(encoder.take_row()));
-        }
-        let mut response = QueryResponse::new(schema, futures::stream::iter(encoded_rows));
+        // The rows carry the declaring SELECT's columns, so FETCH encodes them
+        // through the encoder a plain SELECT's rows take.
+        let (mut response, _notice) =
+            shape_encode::shaped_query_response(rows, &Format::UnifiedText);
         // `QueryResponse::new` defaults to the `SELECT` command tag; a cursor
         // FETCH gets the Postgres `FETCH <rows>` tag instead.
-        response.set_command_tag("FETCH");
-        Ok(vec![Response::Query(response)])
+        if let Response::Query(query) = &mut response {
+            query.set_command_tag("FETCH");
+        }
+        Ok(vec![response])
     }
 
     /// Handle MOVE [FORWARD | BACKWARD] n IN cursor_name.

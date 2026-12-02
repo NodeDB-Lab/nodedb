@@ -68,6 +68,7 @@ impl CoreLoop {
             wal_lsn,
             resolved_targets,
             guards,
+            valid_time,
         } = params;
         let config_key = (
             crate::types::DatabaseId::new(database_id),
@@ -97,10 +98,11 @@ impl CoreLoop {
         // redo install) fixes the version at the EXACT stamp the live write
         // used, independent of `doc_configs` (empty during replay). Absent a
         // stamp the write takes its system-time ordinal, raised above the
-        // row's newest version. A `bitemporal=true` collection carries the
-        // stamp into its strict tuple's temporal columns. Any other
+        // row's newest version, and the valid interval `valid_time` makes
+        // of the current version's. A `bitemporal=true` collection carries
+        // the stamp into its strict tuple's temporal columns. Any other
         // collection's body carries no temporal column.
-        let bitemporal = self.is_bitemporal(database_id, tid, collection);
+        let bitemporal = self.install_is_bitemporal(database_id, tid, collection)?;
         let carried = if fresh {
             None
         } else {
@@ -116,12 +118,31 @@ impl CoreLoop {
                 stamp.valid_from_ms,
                 stamp.valid_until_ms,
             ),
-            None => (
-                bitemporal,
-                self.row_version_ordinal_in_txn(txn, database_id, tid, collection, &storage_key)?,
-                i64::MIN,
-                i64::MAX,
-            ),
+            None => {
+                let valid = self.resolve_valid_time_in_txn(
+                    txn,
+                    crate::data::executor::core_loop::valid_time::ValidTimeRow {
+                        database_id,
+                        tid,
+                        collection,
+                        key: &storage_key,
+                    },
+                    bitemporal,
+                    valid_time,
+                )?;
+                (
+                    bitemporal,
+                    self.row_version_ordinal_in_txn(
+                        txn,
+                        database_id,
+                        tid,
+                        collection,
+                        &storage_key,
+                    )?,
+                    valid.from_ms,
+                    valid.until_ms,
+                )
+            }
         };
 
         // Shared with the governed-write RESOLVE pass.

@@ -40,7 +40,97 @@ pub(super) fn plan_derived_side(
     else {
         return Ok(None);
     };
-    let alias = alias.as_ref().ok_or_else(|| SqlError::Unsupported {
+    derived_body_side(alias.as_ref(), scope, catalog, || {
+        crate::planner::select::plan_query(subquery, catalog, functions, temporal)
+    })
+    .map(Some)
+}
+
+/// The join side a `RIGHT` or `FULL JOIN LATERAL` plans to. `None` when
+/// `factor` is not a LATERAL derived table.
+///
+/// PostgreSQL takes such a subquery as a plain derived table when it reads
+/// no relation before it. `left_names` are the names those relations go by.
+/// A subquery that reads one is SQLSTATE `42P10`, as in PostgreSQL: the
+/// combined join type must be INNER or LEFT for a LATERAL reference.
+pub(super) fn plan_right_lateral_side(
+    factor: &ast::TableFactor,
+    scope: &TableScope,
+    left_names: &[String],
+    catalog: &dyn SqlCatalog,
+    functions: &FunctionRegistry,
+    temporal: crate::TemporalScope,
+) -> Result<Option<SqlPlan>> {
+    let ast::TableFactor::Derived {
+        lateral: true,
+        subquery,
+        alias,
+        ..
+    } = factor
+    else {
+        return Ok(None);
+    };
+    // The body plans on its own, so a reference to a relation before it
+    // fails to resolve there.
+    derived_body_side(alias.as_ref(), scope, catalog, || {
+        crate::planner::select::plan_query(subquery, catalog, functions, temporal)
+            .map_err(|error| refuse_lateral_reference(error, left_names, scope))
+    })
+    .map(Some)
+}
+
+/// The refusal for a reference to a relation before a RIGHT or FULL LATERAL
+/// subquery, when `error` is the failure to resolve one. Any other error
+/// passes through unchanged.
+///
+/// A qualified reference fails as an unknown relation. A bare one fails as
+/// an unknown column of the subquery's own relation. It names the earlier
+/// relation that declares the column, else the one that accepts any name.
+fn refuse_lateral_reference(
+    error: SqlError,
+    left_names: &[String],
+    scope: &TableScope,
+) -> SqlError {
+    if let SqlError::UnknownTable { name } = &error
+        && left_names.contains(name)
+    {
+        return lateral_reference(name);
+    }
+    if let SqlError::UnknownColumn { column, .. } = &error
+        && let Some(name) = left_names
+            .iter()
+            .find(|name| scope.declared_column(Some(name.as_str()), column).is_some())
+            .or_else(|| {
+                left_names
+                    .iter()
+                    .find(|name| scope.relation_resolves(name, column))
+            })
+    {
+        return lateral_reference(name);
+    }
+    error
+}
+
+/// PostgreSQL's refusal of a LATERAL reference to `table` under a RIGHT or
+/// FULL join.
+fn lateral_reference(table: &str) -> SqlError {
+    SqlError::InvalidColumnReference {
+        detail: format!("invalid reference to FROM-clause entry for table \"{table}\""),
+        secondary: Some(
+            "The combined JOIN type must be INNER or LEFT for a LATERAL reference.".into(),
+        ),
+    }
+}
+
+/// The join side the derived table named `alias` plans to. `body` plans the
+/// table's subquery.
+fn derived_body_side(
+    alias: Option<&ast::TableAlias>,
+    scope: &TableScope,
+    catalog: &dyn SqlCatalog,
+    body: impl FnOnce() -> Result<SqlPlan>,
+) -> Result<SqlPlan> {
+    let alias = alias.ok_or_else(|| SqlError::Unsupported {
         detail: "a subquery in a JOIN must have an alias: write JOIN (SELECT ...) AS name ON ..."
             .into(),
     })?;
@@ -53,8 +143,8 @@ pub(super) fn plan_derived_side(
     let relation = scope
         .table_by_ref(&name)
         .ok_or_else(|| SqlError::UnknownTable { name: name.clone() })?;
-    let body = crate::planner::select::plan_query(subquery, catalog, functions, temporal)?;
-    Ok(Some(SqlPlan::Cte(CtePlan {
+    let body = body()?;
+    Ok(SqlPlan::Cte(CtePlan {
         definitions: vec![(name.clone(), rekey_join_output(body))],
         outer: Box::new(SqlPlan::Scan {
             collection: name.clone(),
@@ -71,5 +161,5 @@ pub(super) fn plan_derived_side(
             // only names the body.
             temporal: crate::TemporalScope::default(),
         }),
-    })))
+    }))
 }

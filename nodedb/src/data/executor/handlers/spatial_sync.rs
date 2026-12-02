@@ -54,44 +54,6 @@ pub(in crate::data::executor) struct SpatialInsertExec<'a> {
 }
 
 impl CoreLoop {
-    /// Only explicit checks before spatial writes use this consuming refusal path.
-    fn spatial_prevalidation_refusal(
-        &mut self,
-        task: &ExecutionTask,
-        field: &str,
-        error: crate::bridge::envelope::ErrorCode,
-        provenance: Option<&SyncProvenance>,
-    ) -> Response {
-        if let Some(prov) = provenance.filter(|prov| prov.producer_id != 0) {
-            return self.sync_reject_response(
-                task,
-                nodedb_types::sync::violation::ViolationType::SchemaViolation {
-                    field: field.to_owned(),
-                    reason: crate::error_from_data_plane::data_plane_code_to_public(error)
-                        .to_string(),
-                },
-                prov,
-            );
-        }
-        self.response_error(task, error)
-    }
-
-    /// CRS resolution exposes only deterministic `UnknownSrid` variants.
-    fn spatial_crs_refusal(
-        &mut self,
-        task: &ExecutionTask,
-        field: &str,
-        error: nodedb_crs::UnknownSrid,
-        provenance: Option<&SyncProvenance>,
-    ) -> Response {
-        self.spatial_prevalidation_refusal(
-            task,
-            field,
-            crate::Error::from(error).into(),
-            provenance,
-        )
-    }
-
     /// Insert a geometry into the per-field R-tree and the sparse document store
     /// on behalf of a Lite client.
     ///
@@ -148,7 +110,7 @@ impl CoreLoop {
         if let Some(refusal) =
             super::unbound_surrogate::refuse_unbound("spatial", collection, surrogate)
         {
-            return self.spatial_prevalidation_refusal(task, "doc_id", refusal, provenance);
+            return self.sync_or_error_response(task, refusal, "doc_id", provenance);
         }
 
         // ── SRID check, before any write ────────────────────────────────────
@@ -162,10 +124,10 @@ impl CoreLoop {
                 index: rtree.srid(),
                 entry: geometry.srid,
             };
-            return self.spatial_prevalidation_refusal(
+            return self.sync_or_error_response(
                 task,
-                field,
                 super::spatial_refine::mixed_srid_error(collection, field, mismatch).into(),
+                field,
                 provenance,
             );
         }
@@ -177,7 +139,15 @@ impl CoreLoop {
             .and_then(|tree_srid| geometry.bbox(&crs).map(|bbox| (tree_srid, bbox)));
         let (tree_srid, bbox) = match resolved {
             Ok(resolved) => resolved,
-            Err(error) => return self.spatial_crs_refusal(task, field, error, provenance),
+            // CRS resolution exposes only deterministic `UnknownSrid` variants.
+            Err(error) => {
+                return self.sync_or_error_response(
+                    task,
+                    crate::Error::from(error).into(),
+                    field,
+                    provenance,
+                );
+            }
         };
 
         // ── 1. Serialise + write minimal geometry document to sparse store ──

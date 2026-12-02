@@ -12,7 +12,6 @@
 //! - a frame the row-level-security write policy refuses advances the mark
 //!   and answers `SyncRejected`, so the producer's next frame is not a gap.
 
-use nodedb_types::sync::violation::ViolationType;
 use nodedb_types::sync::wire::{AckStatus, SyncProvenance};
 
 use super::types::{KvDeleteParams, KvWriteParams};
@@ -32,8 +31,17 @@ impl CoreLoop {
         if let Some(held) = self.kv_sync_hold(task, prov) {
             return held;
         }
-        let response = self.execute_kv_put(task, params);
-        self.kv_sync_outcome(task, response, prov)
+        if let Err(response) = self.apply_kv_put_mutation(task, &params) {
+            return self.kv_sync_outcome_for(task, response, params.collection, prov);
+        }
+        // Post-mutation write tracking errors are non-terminal and leave `prov.seq` unconsumed.
+        if let Err(e) =
+            self.note_kv_write(task, params.did, params.tid, params.collection, params.key)
+        {
+            return self.response_error(task, e);
+        }
+        self.sync_commit(prov);
+        self.sync_ack_response(task, AckStatus::Applied, prov.seq)
     }
 
     /// Run a pushed KV delete behind the sync gate.
@@ -46,13 +54,18 @@ impl CoreLoop {
         if let Some(held) = self.kv_sync_hold(task, prov) {
             return held;
         }
+        let collection = params.collection;
         let response = self.execute_kv_delete(task, params);
-        self.kv_sync_outcome(task, response, prov)
+        self.kv_sync_outcome_for(task, response, collection, prov)
     }
 
     /// The `SyncNotApplied` response for a frame the gate holds back, or
     /// `None` when the frame is admitted.
-    fn kv_sync_hold(&mut self, task: &ExecutionTask, prov: &SyncProvenance) -> Option<Response> {
+    pub(in crate::data::executor) fn kv_sync_hold(
+        &mut self,
+        task: &ExecutionTask,
+        prov: &SyncProvenance,
+    ) -> Option<Response> {
         let hold = match self.sync_admit(prov) {
             SyncAdmit::Apply => return None,
             SyncAdmit::Duplicate => SyncHold::Duplicate,
@@ -63,11 +76,12 @@ impl CoreLoop {
         Some(self.response_error(task, ErrorCode::SyncNotApplied { hold, applied_seq }))
     }
 
-    /// Turn the handler's response into the sync outcome.
-    fn kv_sync_outcome(
+    /// Turn a pre-mutation KV handler error or OK response into the sync outcome.
+    pub(in crate::data::executor) fn kv_sync_outcome_for(
         &mut self,
         task: &ExecutionTask,
         response: Response,
+        collection: &str,
         prov: &SyncProvenance,
     ) -> Response {
         match response.status {
@@ -75,26 +89,14 @@ impl CoreLoop {
                 self.sync_commit(prov);
                 self.sync_ack_response(task, AckStatus::Applied, prov.seq)
             }
-            Status::Error => {
-                let refusing_policy = match response.error_code.as_deref() {
-                    Some(ErrorCode::RejectedAuthz { resource }) => Some(resource.clone()),
-                    Some(_) | None => None,
-                };
-                match refusing_policy {
-                    Some(policy_name) => self.sync_reject_response(
-                        task,
-                        ViolationType::RlsPolicyViolation { policy_name },
-                        prov,
-                    ),
-                    None => response,
-                }
-            }
+            Status::Error => self.sync_refuse_or_response(task, response, collection, Some(prov)),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use nodedb_types::sync::violation::ViolationType;
     use nodedb_types::sync::wire::{SyncAckResult, SyncOutcome};
     use nodedb_types::{DatabaseId, RlsWriteCheck, Surrogate};
 
@@ -214,7 +216,7 @@ mod tests {
                 resource: "private row".into(),
             },
         );
-        let refused = core.kv_sync_outcome(&task, refused, &prov(1));
+        let refused = core.kv_sync_outcome_for(&task, refused, "cfg", &prov(1));
         assert!(
             matches!(refused.error_code.as_deref(), Some(ErrorCode::SyncRejected {
             applied_seq: 1, provenance, ..
@@ -224,5 +226,50 @@ mod tests {
         let next = core.execute_kv_sync_put(&task, put(b"allowed"), &prov(2));
         assert_eq!(applied_seq(&next), 2);
         assert_eq!(stored(&core).as_deref(), Some(b"allowed".as_slice()));
+    }
+
+    #[test]
+    fn oversized_row_rejects_terminally_and_transient_errors_do_not_consume_seq() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+
+        let oversized = vec![b'x'; nodedb_types::MAX_ROW_IMAGE_BYTES + 1];
+        let refused = core.execute_kv_sync_put(&task, put(&oversized), &prov(1));
+        assert!(
+            matches!(
+                refused.error_code.as_deref(),
+                Some(ErrorCode::SyncRejected {
+                    violation: ViolationType::ConstraintViolation { .. },
+                    applied_seq: 1,
+                    ..
+                })
+            ),
+            "{:?}",
+            refused.error_code
+        );
+        assert_eq!(core.sync_hwm_value(7, 42), 1);
+
+        for code in [
+            ErrorCode::ResourcesExhausted,
+            ErrorCode::Internal {
+                detail: "KV memory budget exceeded, retry later".into(),
+            },
+        ] {
+            let err = core.response_error(&task, code);
+            let out = core.kv_sync_outcome_for(&task, err, "cfg", &prov(2));
+            assert!(!matches!(
+                out.error_code.as_deref(),
+                Some(ErrorCode::SyncRejected { .. })
+            ));
+            assert_eq!(core.sync_hwm_value(7, 42), 1);
+        }
+
+        let zero_prov = SyncProvenance::default();
+        let zero_refused = core.execute_kv_sync_put(&task, put(&oversized), &zero_prov);
+        assert!(matches!(
+            zero_refused.error_code.as_deref(),
+            Some(ErrorCode::ProgramLimitExceeded { .. })
+        ));
     }
 }

@@ -82,6 +82,14 @@ impl CoreLoop {
                 },
             ),
 
+            QueryOp::UnbudgetedScan(inner) => {
+                let prev = self.unbudgeted_scan;
+                self.unbudgeted_scan = true;
+                let resp = self.execute_plan(task, inner);
+                self.unbudgeted_scan = prev;
+                resp
+            }
+
             QueryOp::PostProcess { .. } => self.response_error(
                 task,
                 crate::bridge::envelope::ErrorCode::Internal {
@@ -110,11 +118,13 @@ impl CoreLoop {
                 limit,
                 offset,
                 distinct,
+                spill_path,
                 ..
             } => self.execute_provider_scan(
                 task,
                 crate::data::executor::handlers::provider_scan::ProviderScanParams {
                     rows_bytes: rows,
+                    spill_path: spill_path.as_deref(),
                     filters_bytes: filters,
                     projection,
                     computed_columns_bytes: computed_columns,
@@ -415,9 +425,12 @@ impl CoreLoop {
                 inner_filters,
                 inner_order_by,
                 inner_limit,
+                inner_computed,
                 correlation_keys,
                 lateral_alias,
                 projection,
+                join_filters,
+                on_subqueries,
                 left_join,
                 inner_system_time,
             } => self.execute_lateral_top_k(LateralTopKParams {
@@ -429,9 +442,12 @@ impl CoreLoop {
                 inner_filters,
                 inner_order_by,
                 inner_limit: *inner_limit,
+                inner_computed,
                 correlation_keys,
                 lateral_alias,
                 projection,
+                join_filters,
+                on_subqueries,
                 left_join: *left_join,
                 inner_system_time: *inner_system_time,
             }),
@@ -441,9 +457,14 @@ impl CoreLoop {
                 outer_alias,
                 inner_collection,
                 inner_filters,
+                inner_order_by,
+                inner_limit,
+                inner_computed,
                 correlation_predicates,
                 lateral_alias,
                 projection,
+                join_filters,
+                on_subqueries,
                 left_join,
                 outer_row_cap,
                 inner_system_time,
@@ -454,9 +475,14 @@ impl CoreLoop {
                 outer_alias,
                 inner_collection: inner_collection.as_str(),
                 inner_filters,
+                inner_order_by,
+                inner_limit: *inner_limit,
+                inner_computed,
                 correlation_predicates,
                 lateral_alias,
                 projection,
+                join_filters,
+                on_subqueries,
                 left_join: *left_join,
                 outer_row_cap: *outer_row_cap,
                 inner_system_time: *inner_system_time,

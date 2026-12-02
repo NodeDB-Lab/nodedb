@@ -97,8 +97,7 @@ impl ShardRpcDispatch for NexarArrayDispatch {
 
 /// Whether a second run of the request leaves the same state and answer. A
 /// slice, an aggregate, an elementwise op and a surrogate bitmap only read
-/// the shard. A second flush or compaction finds nothing left to do. A put
-/// or a delete can have applied when its answer was lost.
+/// the shard. A second flush or compaction finds nothing left to do.
 fn is_resend_safe(msg_type: VShardMessageType) -> bool {
     matches!(
         msg_type,
@@ -184,7 +183,7 @@ impl NexarArrayDispatch {
         })??;
 
         // The shard answered, so an answer this node cannot read is a codec
-        // error: a resend can run a put or a delete twice.
+        // error.
         match resp_rpc {
             RaftRpc::VShardEnvelope(bytes) => VShardEnvelope::from_bytes(&bytes).ok_or_else(|| {
                 nodedb_cluster::error::ClusterError::Codec {
@@ -229,8 +228,6 @@ mod tests {
         assert!(is_resend_safe(
             VShardMessageType::ArrayShardSurrogateBitmapReq
         ));
-        assert!(!is_resend_safe(VShardMessageType::ArrayShardPutReq));
-        assert!(!is_resend_safe(VShardMessageType::ArrayShardDeleteReq));
     }
 
     /// A read whose answer was lost goes again.

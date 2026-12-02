@@ -227,3 +227,203 @@ fn input_only_refusals_replay_without_abort_markers_across_two_reopens() {
         }
     }
 }
+
+fn insert_columnar_with(
+    core: &mut CoreLoop,
+    collection: &str,
+    payload: &[u8],
+    schema_bytes: &[u8],
+    intent: ColumnarInsertIntent,
+    prov: Option<&SyncProvenance>,
+) -> Response {
+    let task = make_default_task();
+    core.execute_columnar_insert(
+        &task,
+        ColumnarInsertParams {
+            collection,
+            payload,
+            format: "msgpack",
+            intent,
+            on_conflict_updates: &[],
+            surrogates: &[],
+            schema_bytes,
+            provenance: prov,
+            system_from: None,
+            restored_versions: &[],
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: &[],
+            spatial_undo: None,
+        },
+    )
+}
+
+fn smallint_schema_bytes() -> Vec<u8> {
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema, IntWidth};
+    let mut v = ColumnDef::required("v", ColumnType::Int64);
+    v.int_width = Some(IntWidth::I16);
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        v,
+    ])
+    .expect("valid schema");
+    zerompk::to_msgpack_vec(&schema).expect("encode schema")
+}
+
+#[test]
+fn columnar_sync_refuses_corrupt_or_empty_payload_and_corrupt_schema() {
+    use nodedb_types::sync::violation::ViolationType;
+
+    let empty_arr = nodedb_types::value_to_msgpack(&Value::Array(Vec::new())).expect("encode");
+    let non_obj = nodedb_types::value_to_msgpack(&Value::Integer(5)).expect("encode");
+    for bad in [&[0xff, 0x00][..], &empty_arr[..], &non_obj[..]] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let refused = insert_columnar_with(
+            &mut core,
+            "rows",
+            bad,
+            &[],
+            ColumnarInsertIntent::Insert,
+            Some(&provenance(1)),
+        );
+        assert!(
+            matches!(
+                refused.error_code.as_deref(),
+                Some(ErrorCode::SyncRejected {
+                    violation: ViolationType::MalformedDelta { .. },
+                    applied_seq: 1,
+                    ..
+                })
+            ),
+            "{:?}",
+            refused.error_code
+        );
+        assert_next(&apply(
+            &mut core,
+            Source::Columnar,
+            &accepted(Source::Columnar),
+            2,
+        ));
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+    let valid_payload = accepted(Source::Columnar);
+    let bad_schema = insert_columnar_with(
+        &mut core,
+        "rows",
+        &valid_payload,
+        b"corrupt-schema-bytes",
+        ColumnarInsertIntent::Insert,
+        Some(&provenance(1)),
+    );
+    assert!(
+        matches!(
+            bad_schema.error_code.as_deref(),
+            Some(ErrorCode::SyncRejected {
+                violation: ViolationType::SchemaViolation { .. },
+                applied_seq: 1,
+                ..
+            })
+        ),
+        "{:?}",
+        bad_schema.error_code
+    );
+    assert!(core.columnar_engines.is_empty());
+    assert_next(&apply(&mut core, Source::Columnar, &valid_payload, 2));
+    assert_eq!(count(&core, Source::Columnar), 1);
+}
+
+#[test]
+fn columnar_sync_refuses_overflow_and_unique_and_skips_producer_zero() {
+    use nodedb_types::sync::violation::ViolationType;
+
+    let schema = smallint_schema_bytes();
+    let row = |id: &str, v: i64| {
+        nodedb_types::value_to_msgpack(&Value::Array(vec![Value::Object(
+            std::collections::HashMap::from([
+                ("id".into(), Value::String(id.into())),
+                ("v".into(), Value::Integer(v)),
+            ]),
+        )]))
+        .expect("encode")
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+    let overflow = insert_columnar_with(
+        &mut core,
+        "rows",
+        &row("k1", 40_000),
+        &schema,
+        ColumnarInsertIntent::Insert,
+        Some(&provenance(1)),
+    );
+    assert!(
+        matches!(
+            overflow.error_code.as_deref(),
+            Some(ErrorCode::SyncRejected {
+                violation: ViolationType::SchemaViolation { .. },
+                applied_seq: 1,
+                ..
+            })
+        ),
+        "{:?}",
+        overflow.error_code
+    );
+    assert_eq!(count(&core, Source::Columnar), 0);
+
+    let ok = insert_columnar_with(
+        &mut core,
+        "rows",
+        &row("k2", 7),
+        &schema,
+        ColumnarInsertIntent::InsertUnique,
+        Some(&provenance(2)),
+    );
+    assert_next(&ok);
+
+    let dup = insert_columnar_with(
+        &mut core,
+        "rows",
+        &row("k2", 8),
+        &schema,
+        ColumnarInsertIntent::InsertUnique,
+        Some(&provenance(3)),
+    );
+    assert!(matches!(
+        dup.error_code.as_deref(),
+        Some(ErrorCode::SyncRejected {
+            violation: ViolationType::UniqueViolation { .. },
+            applied_seq: 3,
+            ..
+        })
+    ));
+
+    let zero_prov = SyncProvenance::default();
+    let raw_malformed = insert_columnar_with(
+        &mut core,
+        "rows",
+        &[0xff],
+        &schema,
+        ColumnarInsertIntent::Insert,
+        Some(&zero_prov),
+    );
+    assert!(matches!(
+        raw_malformed.error_code.as_deref(),
+        Some(ErrorCode::Internal { .. })
+    ));
+    let raw_overflow = insert_columnar_with(
+        &mut core,
+        "rows",
+        &row("k3", 40_000),
+        &schema,
+        ColumnarInsertIntent::Insert,
+        Some(&zero_prov),
+    );
+    assert!(matches!(
+        raw_overflow.error_code.as_deref(),
+        Some(ErrorCode::NumericValueOutOfRange { .. })
+    ));
+}

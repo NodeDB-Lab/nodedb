@@ -28,3 +28,5 @@ pub(in crate::data::executor) mod state_emit;
 mod streaming;
 
 pub(in crate::data::executor) use cache_entry::AggregateCacheEntry;
+#[cfg(test)]
+pub(in crate::data::executor) use streaming::over_docs::AggregateOverDocsParams;

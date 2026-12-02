@@ -478,6 +478,22 @@ mod tests {
     }
 
     #[test]
+    fn null_safe_comparison_resolves() {
+        for op in ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"] {
+            assert_eq!(
+                infer(&format!("SELECT id FROM t WHERE n {op} $1")),
+                vec![from_col(SqlDataType::Int64, Some(IntWidth::I32))],
+                "`n {op} $1` must resolve to the column's type"
+            );
+            assert_eq!(
+                infer(&format!("SELECT id FROM t WHERE $1 {op} n")),
+                vec![from_col(SqlDataType::Int64, Some(IntWidth::I32))],
+                "`$1 {op} n` must resolve to the column's type"
+            );
+        }
+    }
+
+    #[test]
     fn conjunction_resolves_each_side_independently() {
         assert_eq!(
             infer("SELECT id FROM t WHERE n = $1 AND label = $2"),

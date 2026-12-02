@@ -19,6 +19,9 @@
 //! a separate `FtsIndexDoc` frame, so `index_text` is `false` here to avoid
 //! double-indexing the same surrogate.
 //!
+//! A delta that deletes its target row projects as a delete: see
+//! `crdt_materialize_delete`.
+//!
 //! Write-path enforcement is deliberately NOT run here either. Materialization
 //! calls `apply_point_put` directly, one level BELOW the enforcement funnel, so
 //! no materialized-sum delta is folded for a synced row. A delta is a RELATIVE
@@ -45,6 +48,27 @@ use crate::engine::document::store::StorageKey;
 use crate::types::TenantId;
 use loro::LoroValue;
 use nodedb_crdt::state::RowWrite;
+use nodedb_physical::physical_plan::ValidTimeChange;
+
+/// The target row as a clean CRDT import leaves it.
+pub(crate) enum MergedRow {
+    /// The row exists. The bytes are its encoded native body.
+    Present(Vec<u8>),
+    /// The merged document holds no such row: the import deleted it.
+    Absent,
+}
+
+/// The row a clean CRDT import projects into the sparse store.
+pub(crate) struct MergedProjection<'a> {
+    pub tid: u64,
+    pub collection: &'a str,
+    /// The Loro row id the client addresses the row by.
+    pub document_id: &'a str,
+    pub surrogate: Surrogate,
+    /// The valid-time change the projected version takes. The delta that
+    /// carried it names it apart from the row body.
+    pub valid_time: ValidTimeChange,
+}
 
 /// The row a one-row CRDT write projects into the sparse store.
 pub(super) struct ProjectedRow<'a> {
@@ -54,6 +78,9 @@ pub(super) struct ProjectedRow<'a> {
     pub surrogate: Surrogate,
     /// See [`CrdtMaterializeWrite::index_text`].
     pub index_text: bool,
+    /// The valid-time change the projected version takes. The write names
+    /// it apart from the row body.
+    pub valid_time: ValidTimeChange,
 }
 
 /// One CRDT row write to materialize into the sparse store.
@@ -68,6 +95,8 @@ pub(super) struct CrdtMaterializeWrite<'a> {
     /// separate `FtsIndex` frame delivers text), `true` for user SQL DML on a
     /// `crdt='true'` collection.
     pub index_text: bool,
+    /// The valid-time change the stored version takes.
+    pub valid_time: ValidTimeChange,
 }
 
 impl CoreLoop {
@@ -96,6 +125,45 @@ impl CoreLoop {
             .transpose()
     }
 
+    /// [`Self::encode_crdt_row`] for the row a clean import left. An absent
+    /// row is [`MergedRow::Absent`], which projects as a delete.
+    pub(crate) fn encode_merged_row(
+        engine: &TenantCrdtEngine,
+        collection: &str,
+        document_id: &str,
+    ) -> crate::Result<MergedRow> {
+        Ok(
+            match Self::encode_crdt_row(engine, collection, document_id)? {
+                Some(body) => MergedRow::Present(body),
+                None => MergedRow::Absent,
+            },
+        )
+    }
+
+    /// Project the row a clean sync or native import left into the sparse
+    /// store. A present row lands as a put. An absent row lands as a delete.
+    ///
+    /// The live apply paths and WAL replay all project through here. A
+    /// restart re-derives the version each live import wrote, its valid
+    /// time included.
+    pub(crate) fn project_merged_row(
+        &mut self,
+        task: &ExecutionTask,
+        row: &MergedProjection<'_>,
+        merged: &MergedRow,
+    ) -> crate::Result<()> {
+        match merged {
+            MergedRow::Present(body) => self.materialize_synced_document(task, row, body),
+            MergedRow::Absent => self.materialize_synced_delete(
+                task,
+                row.tid,
+                row.collection,
+                row.document_id,
+                row.surrogate,
+            ),
+        }
+    }
+
     /// Write the merged CRDT document into the sparse document store — with the
     /// same side effects a native schemaless put produces — so the synced write
     /// is fully visible to scans, statistics, secondary/spatial/vector indexes,
@@ -119,21 +187,19 @@ impl CoreLoop {
     pub(crate) fn materialize_synced_document(
         &mut self,
         task: &ExecutionTask,
-        tid: u64,
-        collection: &str,
-        document_id: &str,
-        surrogate: Surrogate,
+        row: &MergedProjection<'_>,
         value: &[u8],
     ) -> crate::Result<()> {
         self.materialize_document_write(
             task,
             CrdtMaterializeWrite {
-                tid,
-                collection,
-                document_id,
-                surrogate,
+                tid: row.tid,
+                collection: row.collection,
+                document_id: row.document_id,
+                surrogate: row.surrogate,
                 value,
                 index_text: false,
+                valid_time: row.valid_time,
             },
         )
     }
@@ -179,6 +245,7 @@ impl CoreLoop {
                 surrogate: row.surrogate,
                 value: body,
                 index_text: row.index_text,
+                valid_time: row.valid_time,
             },
         )?;
         let landed = self
@@ -224,6 +291,7 @@ impl CoreLoop {
             surrogate,
             value,
             index_text,
+            valid_time,
         } = write;
         let database_id = task.request.database_id.as_u64();
         let storage_key = StorageKey::for_surrogate(surrogate);
@@ -234,7 +302,33 @@ impl CoreLoop {
         // writes. `abandon_write` reverses the cache and in-memory index
         // entries.
         let txn = self.sparse.begin_write()?;
-        let outcome = match self.apply_point_put(
+        // The version takes the exact key its WAL record names, so a replay
+        // of an applied record overwrites that key. A stamp an enclosing
+        // apply set for the row stands.
+        let stamp = if self
+            .apply_scope
+            .bitemporal_stamps
+            .contains_key(&surrogate.as_u32())
+        {
+            None
+        } else {
+            self.crdt_record_stamp(
+                &txn,
+                crate::data::executor::core_loop::valid_time::ValidTimeRow {
+                    database_id,
+                    tid,
+                    collection,
+                    key: &storage_key,
+                },
+                valid_time,
+            )?
+        };
+        if let Some(stamp) = stamp {
+            self.apply_scope
+                .bitemporal_stamps
+                .insert(surrogate.as_u32(), stamp);
+        }
+        let applied = self.apply_point_put(
             &txn,
             PointPutParams {
                 database_id,
@@ -252,8 +346,17 @@ impl CoreLoop {
                 // A merged CRDT row is never rewritten. Its guards were judged
                 // before the merge or on the merged row.
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::InjectOnly,
+                // The CRDT row body carries no valid time. The write that
+                // produced it names the change apart from the row.
+                valid_time,
             },
-        ) {
+        );
+        if stamp.is_some() {
+            self.apply_scope
+                .bitemporal_stamps
+                .remove(&surrogate.as_u32());
+        }
+        let outcome = match applied {
             Ok(outcome) => outcome,
             Err(e) => {
                 return Err(abandon_write(
@@ -294,11 +397,17 @@ impl CoreLoop {
         // (non-User events do not cascade).
         self.emit_put_event(
             task,
-            tid,
-            collection,
-            RowIdentity::from_user_key(document_id),
-            value,
-            outcome.prior_value.as_deref(),
+            crate::data::executor::core_loop::event_emit::PutEvent {
+                tid,
+                collection,
+                identity: RowIdentity::from_user_key(document_id),
+                new_stored: value,
+                prior_stored: outcome.prior_value.as_deref(),
+                valid_interval: (
+                    outcome.installed.version.valid_from_ms,
+                    outcome.installed.version.valid_until_ms,
+                ),
+            },
         );
         if self.recording_redo_undo() {
             let mut undo = Vec::new();

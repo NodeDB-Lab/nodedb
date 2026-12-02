@@ -46,6 +46,8 @@ mod test_graph_txn_overlay_no_partition;
 mod test_graph_txn_overlay_reads;
 #[path = "executor_tests/test_group_by_alias.rs"]
 mod test_group_by_alias;
+#[path = "executor_tests/test_join_recursive_budget.rs"]
+mod test_join_recursive_budget;
 #[path = "executor_tests/test_kv.rs"]
 mod test_kv;
 #[path = "executor_tests/test_kv_advanced.rs"]
@@ -54,12 +56,16 @@ mod test_kv_advanced;
 mod test_kv_batch_intent;
 #[path = "executor_tests/test_kv_scan_budget.rs"]
 mod test_kv_scan_budget;
+#[path = "executor_tests/test_kv_sync_envelopes.rs"]
+mod test_kv_sync_envelopes;
 #[path = "executor_tests/test_kv_ttl_overlay.rs"]
 mod test_kv_ttl_overlay;
 #[path = "executor_tests/test_ollp_verification.rs"]
 mod test_ollp_verification;
 #[path = "executor_tests/test_range_scan_bitemporal.rs"]
 mod test_range_scan_bitemporal;
+#[path = "executor_tests/test_range_scan_overlay_budget.rs"]
+mod test_range_scan_overlay_budget;
 #[path = "executor_tests/test_replay_and_engine_isolation.rs"]
 mod test_replay_and_engine_isolation;
 #[path = "executor_tests/test_rrf_fusion.rs"]

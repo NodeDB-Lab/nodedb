@@ -207,8 +207,8 @@ fn move_decimal(
             "field '{field}': {dest_balance} + {amount} is out of the DECIMAL range"
         ))
     })?;
-    source.insert(field.to_string(), Value::String(source_after.to_string()));
-    dest.insert(field.to_string(), Value::String(dest_after.to_string()));
+    source.insert(field.to_string(), Value::Decimal(source_after));
+    dest.insert(field.to_string(), Value::Decimal(dest_after));
     Ok(Moved {
         dest,
         amount: TransferNumber::Decimal(amount),
@@ -467,7 +467,7 @@ mod tests {
     }
 
     /// A `DECIMAL(10,2)` balance moves by the exact amount and is stored as
-    /// decimal text.
+    /// a typed decimal.
     #[test]
     fn decimal_transfer_is_exact() {
         let source = text_doc("balance", "100.00");
@@ -482,11 +482,11 @@ mod tests {
         .expect("decimal transfer");
         assert_eq!(
             stored(&result.new_source, "balance"),
-            Value::String("69.90".into())
+            Value::Decimal(dec("69.90"))
         );
         assert_eq!(
             stored(&result.new_dest, "balance"),
-            Value::String("35.35".into())
+            Value::Decimal(dec("35.35"))
         );
         assert_eq!(result.amount, TransferNumber::Decimal(dec("30.10")));
         assert_eq!(
@@ -514,11 +514,11 @@ mod tests {
         .expect("decimal transfer");
         assert_eq!(
             stored(&result.new_source, "balance"),
-            Value::String("100.00".into())
+            Value::Decimal(dec("100.00"))
         );
         assert_eq!(
             stored(&result.new_dest, "balance"),
-            Value::String("5.26".into())
+            Value::Decimal(dec("5.26"))
         );
         assert_eq!(
             result.dest_balance_after,
@@ -562,11 +562,11 @@ mod tests {
             .expect("0.10 covers 0.10");
         assert_eq!(
             stored(&all.new_source, "balance"),
-            Value::String("0.00".into())
+            Value::Decimal(dec("0.00"))
         );
         assert_eq!(
             stored(&all.new_dest, "balance"),
-            Value::String("0.10".into())
+            Value::Decimal(dec("0.10"))
         );
     }
 
@@ -579,13 +579,13 @@ mod tests {
             .expect("integer amount");
         assert_eq!(
             stored(&int.new_source, "balance"),
-            Value::String("7.50".into())
+            Value::Decimal(dec("7.50"))
         );
         let tenth = compute_transfer(&source, None, "balance", float(0.1), &decimal_10_2())
             .expect("float amount");
         assert_eq!(
             stored(&tenth.new_source, "balance"),
-            Value::String("10.40".into())
+            Value::Decimal(dec("10.40"))
         );
     }
 
@@ -598,11 +598,11 @@ mod tests {
             compute_transfer(&source, None, "balance", exact("0.25"), &[]).expect("plain decimal");
         assert_eq!(
             stored(&result.new_source, "balance"),
-            Value::String("1.25".into())
+            Value::Decimal(dec("1.25"))
         );
         assert_eq!(
             stored(&result.new_dest, "balance"),
-            Value::String("0.25".into())
+            Value::Decimal(dec("0.25"))
         );
     }
 

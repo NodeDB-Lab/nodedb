@@ -325,7 +325,6 @@ impl CoreLoop {
     ) -> Result<(), ErrorCode> {
         let database_id = index_key.0.as_u64();
         if let Some(vector) = new_vector {
-            self.remove_vector_direct_row(index_key, tid, collection, row.surrogate)?;
             return self.write_vector_direct_row(VectorDirectRowWrite {
                 index_key,
                 tid,

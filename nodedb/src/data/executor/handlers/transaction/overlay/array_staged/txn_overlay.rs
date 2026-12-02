@@ -192,7 +192,7 @@ impl ArrayTxnOverlay {
             overlay.rollback(bound, &mut self.space)?;
         }
         let arrays = &mut self.arrays;
-        self.journal.rollback(bound, &self.space, |undo| {
+        self.journal.rollback(bound, &mut self.space, |undo| {
             if let Some(overlay) = arrays.get_mut(&undo.array_id) {
                 overlay.cells.restore(undo.coord, undo.prev);
             }

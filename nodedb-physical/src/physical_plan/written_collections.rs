@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use nodedb_array::types::ArrayId;
 use nodedb_types::QualifiedCollection;
 
-use super::{GraphOp, MetaOp, PhysicalPlan, SpatialOp, VectorOp};
+use super::{GraphOp, MetaOp, PhysicalPlan, PinnedWrite, SpatialOp, VectorOp, document_pin_needs};
 
 /// The written collections of `plans`, sorted and deduplicated.
 pub fn written_collections(plans: &[PhysicalPlan]) -> Vec<String> {
@@ -55,6 +55,55 @@ fn collect_plan(plan: &PhysicalPlan, out: &mut BTreeSet<String>) {
     } else if let Some(collection) = plan.collection() {
         out.insert(collection.to_string());
     }
+}
+
+/// The written collections of `plans` whose writes require a config pin,
+/// sorted and deduplicated.
+///
+/// A document write requires what [`document_pin_needs`] names, the rule a
+/// core's install check reads. A balance delta names its target there. A
+/// RESTORE batch requires its collections. Its arrays have no config. A KV
+/// write requires its collection.
+pub fn pin_required_collections(plans: &[PhysicalPlan]) -> Vec<String> {
+    let mut collections: BTreeSet<String> = BTreeSet::new();
+    for plan in plans {
+        if let PhysicalPlan::Document(op) = plan {
+            collections.extend(
+                document_pin_needs(op)
+                    .writes
+                    .into_iter()
+                    .filter(|(write, _)| write.requires_pin())
+                    .map(|(_, name)| name.to_owned()),
+            );
+        } else if let PhysicalPlan::Meta(MetaOp::RestoreRedo(batch)) = plan {
+            collections.extend(batch.collections.iter().cloned());
+        } else if let PhysicalPlan::Kv(op) = plan
+            && PinnedWrite::KvRows.requires_pin()
+            && let Some(collection) = op.collection()
+        {
+            collections.insert(collection.to_string());
+        }
+    }
+    collections.into_iter().collect()
+}
+
+/// The collections the RESTORE batches of `plans` re-issue, sorted and
+/// deduplicated.
+///
+/// A RESTORE re-issues the rows of a soft-dropped collection too, so its pin
+/// derives from the committed row, active or not. A name another plan of
+/// `plans` writes stays out. That write keeps the active-row rule.
+pub fn restored_collections(plans: &[PhysicalPlan]) -> Vec<String> {
+    let mut restored: BTreeSet<String> = BTreeSet::new();
+    let mut written_elsewhere: BTreeSet<String> = BTreeSet::new();
+    for plan in plans {
+        if let PhysicalPlan::Meta(MetaOp::RestoreRedo(batch)) = plan {
+            restored.extend(batch.collections.iter().cloned());
+        } else {
+            collect_plan(plan, &mut written_elsewhere);
+        }
+    }
+    restored.difference(&written_elsewhere).cloned().collect()
 }
 
 /// The name an array's writes go by here. An `ArrayId` holds the bare name and
@@ -121,6 +170,80 @@ mod tests {
         assert_eq!(
             written_collections(&[delete.clone(), delete]),
             vec!["places".to_string()]
+        );
+    }
+
+    /// A balance delta folds into its target row, so its target requires a
+    /// pin, as a core's install check reads it. A graph edge requires none.
+    #[test]
+    fn a_balance_delta_requires_its_target_pin() {
+        let delta = PhysicalPlan::Document(crate::physical_plan::DocumentOp::ApplyBalanceDelta {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "accounts"),
+            document_id: "01".into(),
+            surrogate: nodedb_types::Surrogate::new(1),
+            column: "balance".into(),
+            delta: "5".into(),
+            join_column: "id".into(),
+            join_value: "a1".into(),
+            declared_primary_key: None,
+        });
+        let edge = PhysicalPlan::Graph(GraphOp::EdgePut {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "social"),
+            src_id: "alice".into(),
+            label: "follows".into(),
+            dst_id: "bob".into(),
+            properties: Vec::new(),
+            src_surrogate: nodedb_types::Surrogate::new(1),
+            dst_surrogate: nodedb_types::Surrogate::new(2),
+            valid_from_ms: None,
+            valid_until_ms: None,
+        });
+        assert_eq!(
+            pin_required_collections(&[delta, edge]),
+            vec!["accounts".to_string()]
+        );
+    }
+
+    /// A RESTORE batch names its collections as restored. A name another
+    /// plan also writes stays out.
+    #[test]
+    fn a_restore_batch_names_its_restored_collections() {
+        let restore = PhysicalPlan::Meta(MetaOp::RestoreRedo(Box::new(
+            crate::physical_plan::RestoredRedo {
+                vshard: 0,
+                rows_redo: Vec::new(),
+                rows: Vec::new(),
+                kv_keys: Vec::new(),
+                edges: Vec::new(),
+                node_labels: Vec::new(),
+                arrays: Vec::new(),
+                columnar_keys: Vec::new(),
+                vector_rows: Vec::new(),
+                synced_text: Vec::new(),
+                timeseries: Vec::new(),
+                collections: vec!["stale".into(), "shared".into()],
+                identities: Vec::new(),
+                restore_cut: i64::MAX,
+            },
+        )));
+        let edge = PhysicalPlan::Graph(GraphOp::EdgePut {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "shared"),
+            src_id: "alice".into(),
+            label: "follows".into(),
+            dst_id: "bob".into(),
+            properties: Vec::new(),
+            src_surrogate: nodedb_types::Surrogate::new(1),
+            dst_surrogate: nodedb_types::Surrogate::new(2),
+            valid_from_ms: None,
+            valid_until_ms: None,
+        });
+        assert_eq!(
+            restored_collections(std::slice::from_ref(&restore)),
+            vec!["shared".to_string(), "stale".to_string()]
+        );
+        assert_eq!(
+            restored_collections(&[restore, edge]),
+            vec!["stale".to_string()]
         );
     }
 }

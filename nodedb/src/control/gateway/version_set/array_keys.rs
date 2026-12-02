@@ -120,6 +120,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         });
         assert!(array_names(&plan).is_empty());
     }

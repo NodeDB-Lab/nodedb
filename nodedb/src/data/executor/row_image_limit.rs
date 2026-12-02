@@ -15,6 +15,35 @@ use crate::types::document_event::DocumentPutEvent;
 /// How many characters of a row id a refusal names.
 const ROW_ID_SHOWN: usize = 64;
 
+/// The refusal of an installed document row's image. Each is a pure
+/// function of the row, so every replica refuses the same row alike.
+#[derive(Debug, Clone)]
+pub(crate) enum RowImageRefusal {
+    /// An accepted or stored body over [`MAX_ROW_IMAGE_BYTES`].
+    TooLarge(ErrorCode),
+    /// A stored body with a map key that is not a string.
+    NonStringKey(ErrorCode),
+}
+
+impl RowImageRefusal {
+    /// The code the refusal answers with.
+    pub(crate) fn code(&self) -> &ErrorCode {
+        match self {
+            Self::TooLarge(code) | Self::NonStringKey(code) => code,
+        }
+    }
+}
+
+impl From<RowImageRefusal> for crate::Error {
+    fn from(refusal: RowImageRefusal) -> Self {
+        match refusal {
+            RowImageRefusal::TooLarge(code) | RowImageRefusal::NonStringKey(code) => {
+                Self::DataPlane(code)
+            }
+        }
+    }
+}
+
 /// The refusal of a row image of `bytes` bytes, over the limit.
 pub(crate) fn row_image_too_large(collection: &str, row_id: &str, bytes: usize) -> ErrorCode {
     ErrorCode::ProgramLimitExceeded {
@@ -188,6 +217,7 @@ mod tests {
         let event = DocumentPutEvent {
             new_value: vec![1],
             old_value: Some(vec![0u8; MAX_OLD_EVENT_IMAGE_BYTES + 1]),
+            valid_interval: (i64::MIN, i64::MAX),
         };
         check_installed_row("orders", "o1", &[1], &[1], &event).expect_err("refused");
     }
@@ -199,6 +229,7 @@ mod tests {
         let event = DocumentPutEvent {
             new_value: vec![1],
             old_value: Some(vec![0u8; MAX_ROW_IMAGE_BYTES + 1]),
+            valid_interval: (i64::MIN, i64::MAX),
         };
         check_installed_row("orders", "o1", &[1], &[1], &event).expect("within the prior limit");
     }

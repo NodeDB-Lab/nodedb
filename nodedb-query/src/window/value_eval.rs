@@ -6,6 +6,7 @@
 //! serde_json dependency. Each spec appends one `Value` per row; the caller
 //! appends the returned column names to its `columns` vec.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
@@ -14,6 +15,7 @@ use nodedb_types::Value;
 use super::spec::WindowFuncSpec;
 use super::value_agg::apply_v_aggregate;
 use super::value_partition::build_value_partitions;
+use crate::expr::RowLookup;
 use crate::expr::types::SqlExpr;
 use crate::value_ops::compare_values;
 
@@ -122,13 +124,13 @@ pub(super) fn order_keys_equal_v(
     b: usize,
     column_index: &HashMap<String, usize>,
     crs: &CrsContext<'_>,
-    order_by: &[(SqlExpr, bool)],
+    order_by: &[super::spec::WindowOrderKey],
 ) -> Result<bool, WindowError> {
-    for (expr, _) in order_by {
+    for key in order_by {
         let row_a = rows.get(a).map(|r| r.as_slice()).unwrap_or(&[]);
         let row_b = rows.get(b).map(|r| r.as_slice()).unwrap_or(&[]);
-        let va = eval_arg_for_row(expr, row_a, column_index, crs)?;
-        let vb = eval_arg_for_row(expr, row_b, column_index, crs)?;
+        let va = eval_arg_for_row(&key.expr, row_a, column_index, crs)?;
+        let vb = eval_arg_for_row(&key.expr, row_b, column_index, crs)?;
         if !matches!(cmp_values(&va, &vb), std::cmp::Ordering::Equal) {
             return Ok(false);
         }
@@ -155,10 +157,22 @@ pub(super) fn eval_arg_for_row(
             .cloned()
             .unwrap_or(Value::Null)),
         SqlExpr::Literal(v) => Ok(v.clone()),
-        other => {
-            let doc = row_to_obj(row, column_index);
-            Ok(other.eval(&doc, crs)?)
-        }
+        other => other.eval_borrowed(&IndexedRow(row, column_index), crs),
+    }
+}
+
+struct IndexedRow<'a>(&'a [Value], &'a HashMap<String, usize>);
+
+impl RowLookup for IndexedRow<'_> {
+    fn get(&self, field: &str) -> Option<Cow<'_, Value>> {
+        self.1
+            .get(field)
+            .and_then(|&i| self.0.get(i))
+            .map(Cow::Borrowed)
+    }
+
+    fn whole_row(&self) -> Value {
+        row_to_obj(self.0, self.1)
     }
 }
 
@@ -477,7 +491,10 @@ mod tests {
             func_name: func.to_string(),
             args,
             partition_by,
-            order_by,
+            order_by: order_by
+                .into_iter()
+                .map(|(expr, ascending)| crate::window::WindowOrderKey::new(expr, ascending))
+                .collect(),
             frame: WindowFrame::default(),
         }
     }

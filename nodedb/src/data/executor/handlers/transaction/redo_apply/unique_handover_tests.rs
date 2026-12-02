@@ -38,6 +38,7 @@ pub(super) fn unique_core(
         (DatabaseId::DEFAULT, TenantId::new(TID), COLL.to_string()),
         config,
     );
+    core.maintain_registered_paths_for_test();
     (core, Box::new(req), Box::new(resp))
 }
 
@@ -54,7 +55,7 @@ pub(super) fn put(surrogate: u32, code: &str) -> RedoSubRecord {
     doc_put_sub_record(COLL, &format!("r{surrogate}"), &body(code), surrogate)
 }
 
-fn install(core: &mut CoreLoop, lsn: u64, ops: Vec<RedoSubRecord>) -> Response {
+pub(super) fn install(core: &mut CoreLoop, lsn: u64, ops: Vec<RedoSubRecord>) -> Response {
     let redo = RedoRecord {
         version: 1,
         ops,
@@ -65,6 +66,7 @@ fn install(core: &mut CoreLoop, lsn: u64, ops: Vec<RedoSubRecord>) -> Response {
         row_changes: Vec::new(),
         user_roles: Vec::new(),
         sum_targets: Vec::new(),
+        pins: Default::default(),
     }
     .to_bytes()
     .expect("encode redo");
@@ -77,6 +79,7 @@ fn install(core: &mut CoreLoop, lsn: u64, ops: Vec<RedoSubRecord>) -> Response {
             redo: &redo,
             collections: &[COLL.to_string()],
             sum_targets: &[],
+            pins: &Default::default(),
         },
     )
 }
@@ -192,6 +195,7 @@ fn a_staged_insert_claims_a_value_the_transaction_released() {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         }),
     ];
     let task = make_default_task();

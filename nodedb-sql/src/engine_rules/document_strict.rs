@@ -8,6 +8,8 @@ use crate::types::*;
 
 pub struct StrictRules;
 
+/// See `SchemalessRules`: a strict document write plan carries valid time
+/// the same way.
 impl EngineRules for StrictRules {
     fn plan_insert(&self, p: InsertParams) -> Result<Vec<SqlPlan>> {
         Ok(vec![SqlPlan::Insert(InsertPlan {
@@ -16,6 +18,7 @@ impl EngineRules for StrictRules {
             engine: EngineType::DocumentStrict,
             route: WriteRoute::Document,
             rows: p.rows,
+            valid_time: p.valid_time,
             volatile_defaults: p.volatile_defaults,
             if_absent: p.if_absent,
             column_schema: vec![],
@@ -40,15 +43,23 @@ impl EngineRules for StrictRules {
             engine: EngineType::DocumentStrict,
             route: WriteRoute::Document,
             rows: p.rows,
+            valid_time: p.valid_time,
             volatile_defaults: p.volatile_defaults,
             on_conflict_updates: p.on_conflict_updates,
+            on_conflict_valid_time: p.on_conflict_valid_time,
             column_schema: vec![],
             primary_key: p.primary_key,
         })])
     }
 
-    fn plan_scan(&self, p: ScanParams) -> Result<SqlPlan> {
+    fn plan_scan(&self, mut p: ScanParams) -> Result<SqlPlan> {
         p.temporal.require_bitemporal(&p.collection, p.bitemporal)?;
+        // A document scan that evaluates an entry emits only the evaluated
+        // columns, so a star beside one moves it to the Control Plane.
+        p.projection = crate::planner::cp_projection::star_beside_computed(
+            std::mem::take(&mut p.projection),
+            &p.window_functions,
+        );
         if let Some(plan) =
             crate::engine_rules::try_document_index_lookup(&p, EngineType::DocumentStrict)
         {
@@ -85,6 +96,7 @@ impl EngineRules for StrictRules {
             collection: p.collection,
             engine: EngineType::DocumentStrict,
             assignments: p.assignments,
+            valid_time: p.valid_time,
             filters: p.filters,
             target_keys: p.target_keys,
             returning: p.returning,
@@ -172,5 +184,15 @@ impl EngineRules for StrictRules {
     /// undeclared field cannot exist.
     fn accepts_undeclared_columns(&self) -> bool {
         false
+    }
+
+    /// A strict tuple keeps hidden `__*_ms` slots, never the `_ts_*` triple.
+    fn stores_bitemporal_columns(&self) -> bool {
+        false
+    }
+
+    /// A strict row carries its key column under its own name.
+    fn row_key_field(&self) -> Option<&'static str> {
+        None
     }
 }

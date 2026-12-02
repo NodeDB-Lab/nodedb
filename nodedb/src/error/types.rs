@@ -305,6 +305,13 @@ pub enum Error {
     #[error("query plan error: {detail}")]
     PlanError { detail: String },
 
+    /// An RLS write policy or a permission tree governs the target, and
+    /// this operation cannot be judged against it. The same plan is refused
+    /// the same way every time, so the refusal is final. Clients see it as a
+    /// plan error.
+    #[error("query plan error: {detail}")]
+    PolicyUnenforceable { detail: String },
+
     /// A statement asked for a SQL feature this server does not implement.
     /// Propagated from a planner refusal such as
     /// `SqlError::SequencePerRowUnsupported`; the pgwire layer renders this
@@ -370,12 +377,52 @@ pub enum Error {
     )]
     UngroupedColumn { column: String },
 
+    /// An aggregate call sat in a clause that runs before the rows group,
+    /// such as WHERE or GROUP BY. Propagated from
+    /// `SqlError::AggregateInClause`. The pgwire layer renders it as
+    /// SQLSTATE `42803` (grouping_error).
+    #[error("aggregate functions are not allowed in {clause}")]
+    AggregateInClause { clause: &'static str },
+
+    /// A clause named a column or expression it cannot take, such as
+    /// `DISTINCT ON` keys that do not match the leftmost ORDER BY keys.
+    /// Propagated from `SqlError::InvalidColumnReference`. The pgwire layer
+    /// renders it as SQLSTATE `42P10` (invalid_column_reference), with
+    /// `secondary` as its DETAIL line when present.
+    #[error("{detail}")]
+    InvalidColumnReference {
+        detail: String,
+        secondary: Option<String>,
+    },
+
+    /// A comparison of two typed operands whose types have no operator
+    /// between them, such as `integer = boolean`. Propagated from
+    /// `SqlError::UndefinedOperator`. The pgwire layer renders it as
+    /// SQLSTATE `42883` (undefined_function).
+    #[error("{detail}")]
+    UndefinedOperator { detail: String },
+
+    /// A clause named a FROM-clause entry outside its scope. Propagated from
+    /// `SqlError::InvalidFromReference`. The pgwire layer renders it as
+    /// SQLSTATE `42P01` (undefined_table).
+    #[error("invalid reference to FROM-clause entry for table \"{table}\"")]
+    InvalidFromReference { table: String },
+
     /// A write body carried a field the collection's strict schema does not
     /// declare. The same condition the planner reports as an unknown column,
     /// detected at encode time for the transports that bypass the planner:
     /// the native client, `COPY FROM`, and CRDT delta merge.
     #[error("column \"{column}\" of collection \"{collection}\" does not exist")]
     UnknownStrictField { collection: String, column: String },
+
+    /// A write body named a strict tuple's reserved valid-time slot. The
+    /// interval comes from `_ts_valid_from` and `_ts_valid_until`, never
+    /// from a body field.
+    #[error(
+        "column \"{column}\" of collection \"{collection}\" is reserved: set the valid \
+         interval through _ts_valid_from and _ts_valid_until"
+    )]
+    ReservedStrictField { collection: String, column: String },
 
     /// Expression evaluation divided or took a modulus by zero. Rendered as
     /// SQLSTATE `22012` (division_by_zero) at the pgwire layer.
@@ -453,6 +500,12 @@ pub enum Error {
     /// SQLSTATE `22008` (datetime_field_overflow) at the pgwire layer.
     #[error("{detail}")]
     DatetimeFieldOverflow { detail: String },
+
+    /// A scalar subquery used as an expression returned more than one row.
+    /// Rendered as SQLSTATE `21000` (cardinality_violation) at the pgwire
+    /// layer.
+    #[error("{detail}")]
+    CardinalityViolation { detail: String },
 
     /// A LIMIT/OFFSET/FETCH bound did not resolve to `[0, usize::MAX]`.
     /// The pgwire layer renders it as SQLSTATE `2201W`.
@@ -575,6 +628,11 @@ pub enum Error {
     #[error("WAL error: {0}")]
     Wal(#[from] nodedb_wal::WalError),
 
+    /// WAL hit an unrecoverable fault (such as `OutOfSpace`, `DurabilityLost`,
+    /// or `Sealed`) and latched read-only until restart.
+    #[error("WAL is read-only until restart: {detail}")]
+    WalReadOnly { detail: String },
+
     #[error("dispatch error: {detail}")]
     Dispatch { detail: String },
 
@@ -684,6 +742,18 @@ pub enum Error {
         database_id: u64,
         tenant_id: u64,
         name: String,
+    },
+
+    /// A CRDT constraint install met a constraint that does not name the
+    /// stored form of its own database. The validator keeps its prior set.
+    /// The catalog derives every set, so this is a broken invariant.
+    #[error(
+        "constraint install under '{install_key}' refused: {refusal}. Every name must be \
+         the stored name of the install key's database"
+    )]
+    ConstraintScope {
+        install_key: String,
+        refusal: super::constraint_scope::ConstraintScopeRefusal,
     },
 
     /// A `catalog_entry::apply_to` call left redb with a `Put*` primary row

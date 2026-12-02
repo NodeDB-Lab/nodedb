@@ -22,7 +22,7 @@ use super::super::core::NodeDbPgHandler;
 use super::super::routing::result_shaping::ResultShaping;
 use super::param_bind::convert_portal_params;
 use super::statement::ParsedStatement;
-use crate::control::server::shared::txn_control::classify as classify_txn_control;
+use nodedb_sql::txn_control::classify as classify_txn_control;
 
 impl NodeDbPgHandler {
     /// Execute a prepared statement from a portal.
@@ -56,12 +56,9 @@ impl NodeDbPgHandler {
         if self.sessions.transaction_state(session_id) == TransactionState::Failed
             && classify_txn_control(&stmt.sql).is_none()
         {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "25P02".to_owned(),
-                "current transaction is aborted, commands ignored until end of transaction block"
-                    .to_owned(),
-            ))));
+            return Err(crate::control::server::pgwire::types::error_to_pg(
+                &nodedb_types::NodeDbError::transaction_aborted().into(),
+            ));
         }
 
         self.authorize_session_database(&identity, session_id)?;
@@ -166,6 +163,7 @@ impl NodeDbPgHandler {
                     })
                     .collect(),
                 is_star: false,
+                star: Default::default(),
                 // The Describe-phase fields carry no expressions; the
                 // execute path merges the statement's own computed list in.
                 cp_computed: Vec::new(),

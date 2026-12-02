@@ -120,6 +120,28 @@ pub(super) fn validate_carried_default(
         .map_err(|error| clause_error(clause, column.name, &error))
 }
 
+/// Evaluate the `DEFAULT` of a column `ALTER ... ADD COLUMN` adds, once,
+/// to the value every row stored before the column reads for it.
+///
+/// The value is coerced and range-checked for the declared type as an INSERT
+/// coerces a materialized DEFAULT. `catalog` resolves what the evaluation
+/// reads. A DEFAULT that mints a value per row, such as `UUID_V7` or
+/// `nextval`, cannot give every old row its own value and is refused with
+/// SQLSTATE `0A000`. Every other refusal keeps the SQLSTATE the `CREATE`
+/// gate gives it.
+pub(super) fn evaluate_added_column_backfill(
+    column: &DeclaredColumn<'_>,
+    expr: &str,
+    catalog: &dyn nodedb_sql::SqlCatalog,
+) -> Result<nodedb_types::Value, DdlError> {
+    let compiled = validate_clause_expr("DEFAULT", column.name, expr)?;
+    let mut info = declared_column_info(column.name, column.declared_type);
+    info.is_primary_key = column.primary_key;
+    compiled
+        .evaluate_backfill(&info, catalog)
+        .map_err(|error| clause_error("DEFAULT", column.name, &error))
+}
+
 /// Refuse one declared value-producing clause the server cannot evaluate.
 ///
 /// `clause` names the keyword the author wrote and `owner` the column or field
@@ -142,10 +164,12 @@ pub(super) fn validate_clause_expr(
 /// Map a clause validation error onto its SQLSTATE.
 fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
     let sqlstate = match error {
-        SqlError::UndefinedFunction { .. } => sqlstate::UNDEFINED_FUNCTION,
-        SqlError::TypeMismatch { .. } | SqlError::VectorElementNotNumeric { .. } => {
-            sqlstate::DATATYPE_MISMATCH
+        SqlError::UndefinedFunction { .. } | SqlError::UndefinedOperator { .. } => {
+            sqlstate::UNDEFINED_FUNCTION
         }
+        SqlError::TypeMismatch { .. }
+        | SqlError::VectorElementNotNumeric { .. }
+        | SqlError::DatatypeMismatch { .. } => sqlstate::DATATYPE_MISMATCH,
         SqlError::IntegerOutOfRange { .. }
         | SqlError::FloatOutOfRange { .. }
         | SqlError::DecimalOutOfRange { .. }
@@ -162,7 +186,11 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         }
         SqlError::UnknownColumn { .. } => sqlstate::UNDEFINED_COLUMN,
         SqlError::AmbiguousColumn { .. } => sqlstate::AMBIGUOUS_COLUMN,
-        SqlError::UngroupedColumn { .. } => sqlstate::GROUPING_ERROR,
+        SqlError::UngroupedColumn { .. } | SqlError::AggregateInClause { .. } => {
+            sqlstate::GROUPING_ERROR
+        }
+        SqlError::InvalidColumnReference { .. } => sqlstate::INVALID_COLUMN_REFERENCE,
+        SqlError::InvalidFromReference { .. } => sqlstate::UNDEFINED_TABLE,
         SqlError::TextColumn { fault, .. } => fault.sqlstate(),
         SqlError::UndefinedObject { .. } => sqlstate::UNDEFINED_OBJECT,
         SqlError::ObjectNotInPrerequisiteState { .. } => sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -173,6 +201,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         | SqlError::ConflictingEngineClause { .. }
         | SqlError::FeatureNotSupported { .. } => sqlstate::FEATURE_NOT_SUPPORTED,
         SqlError::RetryableSchemaChanged { .. } => sqlstate::SERIALIZATION_FAILURE,
+        SqlError::ValidTimeWrite(fault) => valid_time_write_sqlstate(fault),
         SqlError::RecursionDepthExceeded { .. } => sqlstate::PROGRAM_LIMIT_EXCEEDED,
         SqlError::Parse { .. }
         | SqlError::Arity { .. }
@@ -184,6 +213,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         | SqlError::MissingField { .. }
         | SqlError::InsertColumnArityMismatch { .. }
         | SqlError::PositionalKvInsertUnsupported { .. }
+        | SqlError::KvImplicitKeyColumn { .. }
         | SqlError::InvalidIdentifier { .. }
         | SqlError::ReservedIdentifier { .. }
         | SqlError::InvalidRecursiveSetOp { .. }
@@ -195,6 +225,27 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         sqlstate,
         format!("{clause} for '{owner}' is invalid: {error}"),
     )
+}
+
+/// The SQLSTATE of a refused valid-time write, the class the planner path
+/// gives the same refusal.
+fn valid_time_write_sqlstate(fault: &nodedb_sql::valid_time::ValidTimeWriteError) -> &'static str {
+    use nodedb_sql::valid_time::ValidTimeWriteError as Fault;
+    match fault {
+        Fault::NotATime { .. } | Fault::ClauseNotATime { .. } => sqlstate::DATATYPE_MISMATCH,
+        Fault::BadTimeString { .. } | Fault::ClauseBadTimeString { .. } => {
+            sqlstate::INVALID_DATETIME_FORMAT
+        }
+        Fault::EmptyInterval { .. } | Fault::ClauseEmptyInterval { .. } => sqlstate::DATA_EXCEPTION,
+        Fault::UnsupportedTarget { .. } | Fault::TemporalClause { .. } => {
+            sqlstate::FEATURE_NOT_SUPPORTED
+        }
+        Fault::SystemColumn { .. }
+        | Fault::NotBitemporal { .. }
+        | Fault::UntilWithoutFrom { .. }
+        | Fault::ClauseUntilWithoutFrom { .. }
+        | Fault::IntervalCountMismatch { .. } => sqlstate::SYNTAX_ERROR,
+    }
 }
 
 #[cfg(test)]

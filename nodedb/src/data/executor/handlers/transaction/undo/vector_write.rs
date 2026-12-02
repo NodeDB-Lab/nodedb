@@ -25,6 +25,7 @@ use super::row_version::{RowVersionFloor, WrittenRows};
 use super::{UndoEntry, UndoError};
 
 /// The pre-image of one vector write.
+#[derive(zerompk::ToMessagePack, zerompk::FromMessagePack)]
 pub(in crate::data::executor) struct VectorWriteUndo {
     pub index_key: VectorIndexKey,
     pub tid: u64,
@@ -131,27 +132,33 @@ impl CoreLoop {
 
         // The bitmap entries of the rows the write left behind go first: their
         // fields sit in the sidecars the write stored.
-        for RowVersionFloor { key, .. } in &sidecars {
-            let Some(coll) = self.vector_collections.get(&index_key) else {
-                break;
-            };
-            let Some(id) = coll.local_for_surrogate(key.surrogate()) else {
-                continue;
-            };
-            let current = self
-                .sparse
-                .get(database_id, tid, &collection, key)
-                .map_err(|e| {
-                    UndoError::failed(entry_index, format!("reading the sidecar of {key}"), e)
-                })?;
-            if let Some(bytes) = current
-                && let Ok(fields) =
-                    crate::data::executor::handlers::vector_upsert::decode_payload_lowercased(
-                        &bytes,
-                    )
-                && let Some(coll) = self.vector_collections.get_mut(&index_key)
-            {
-                coll.payload.delete_row(id, &fields);
+        if self
+            .vector_collections
+            .get(&index_key)
+            .is_some_and(|coll| !coll.payload.is_empty())
+        {
+            for RowVersionFloor { key, .. } in &sidecars {
+                let Some(coll) = self.vector_collections.get(&index_key) else {
+                    break;
+                };
+                let Some(id) = coll.local_for_surrogate(key.surrogate()) else {
+                    continue;
+                };
+                let current = self
+                    .sparse
+                    .get(database_id, tid, &collection, key)
+                    .map_err(|e| {
+                        UndoError::failed(entry_index, format!("reading the sidecar of {key}"), e)
+                    })?;
+                if let Some(bytes) = current
+                    && let Ok(fields) =
+                        crate::data::executor::handlers::vector_upsert::decode_payload_lowercased(
+                            &bytes,
+                        )
+                    && let Some(coll) = self.vector_collections.get_mut(&index_key)
+                {
+                    coll.payload.delete_row(id, &fields);
+                }
             }
         }
 
@@ -361,5 +368,115 @@ mod tests {
             .expect("undo vector write");
 
         assert!(!core.vector_collections.contains_key(&key));
+    }
+
+    /// Replacing an existing vector-primary row appends one sparse version
+    /// and updates the payload bitmap cleanly so an undo restores the prior
+    /// node, sidecar, and bitmap entries.
+    #[test]
+    fn replacing_an_existing_row_undoes_one_sparse_version_and_bitmap() {
+        use nodedb_physical::physical_plan::VectorDirectWriteIntent;
+        use nodedb_types::{
+            PayloadIndexKind, RlsWriteCheck, VectorQuantization, VectorStorageDtype,
+        };
+        use nodedb_vector::collection::FilterPredicate;
+
+        use crate::bridge::envelope::Status;
+        use crate::data::executor::core_loop::tests::make_default_task;
+        use crate::data::executor::handlers::vector_upsert::VectorDirectUpsertParams;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let surrogate = Surrogate::new(11);
+        let indexes = [("tag".to_string(), PayloadIndexKind::Equality)];
+        let encode = |tag: &str| {
+            zerompk::to_msgpack_vec(&HashMap::from([(
+                "tag".to_string(),
+                Value::String(tag.into()),
+            )]))
+            .expect("encode")
+        };
+        let key = CoreLoop::vector_index_key(0, TID, "vp_replace", "emb");
+
+        let resp = core.execute_vector_direct_upsert(VectorDirectUpsertParams {
+            task: &task,
+            tid: TID,
+            collection: "vp_replace",
+            field: "emb",
+            surrogate,
+            vector: &[1.0, 0.0, 0.0, 0.0],
+            payload: &encode("old"),
+            quantization: VectorQuantization::None,
+            storage_dtype: VectorStorageDtype::F32,
+            payload_indexes: &indexes,
+            intent: VectorDirectWriteIntent::Upsert,
+            on_conflict_updates: &[],
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: &[],
+        });
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+
+        let undo = core
+            .capture_vector_write_undo(VectorWriteTarget {
+                index_key: &key,
+                tid: TID,
+                collection: "vp_replace",
+                surrogates: &[surrogate],
+                ids: &[],
+                sidecars: true,
+            })
+            .expect("capture");
+        let UndoEntry::VectorWrite(undo) = undo else {
+            panic!("expected VectorWrite");
+        };
+
+        let resp = core.execute_vector_direct_upsert(VectorDirectUpsertParams {
+            task: &task,
+            tid: TID,
+            collection: "vp_replace",
+            field: "emb",
+            surrogate,
+            vector: &[0.0, 1.0, 0.0, 0.0],
+            payload: &encode("new"),
+            quantization: VectorQuantization::None,
+            storage_dtype: VectorStorageDtype::F32,
+            payload_indexes: &indexes,
+            intent: VectorDirectWriteIntent::Upsert,
+            on_conflict_updates: &[],
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: &[],
+        });
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+
+        core.apply_undo_vector_write(0, *undo).expect("undo");
+
+        let coll = &core.vector_collections[&key];
+        let old_bm = coll
+            .payload
+            .pre_filter(&FilterPredicate::Eq {
+                field: "tag".into(),
+                value: Value::String("old".into()),
+            })
+            .expect("indexed");
+        let new_bm = coll
+            .payload
+            .pre_filter(&FilterPredicate::Eq {
+                field: "tag".into(),
+                value: Value::String("new".into()),
+            })
+            .expect("indexed");
+        assert_eq!(
+            old_bm.iter().collect::<Vec<_>>(),
+            vec![coll.local_for_surrogate(surrogate).expect("restored node")]
+        );
+        assert!(new_bm.is_empty());
+        assert_eq!(
+            core.vector_sidecar_bytes(0, TID, "vp_replace", surrogate)
+                .expect("sidecar"),
+            Some(encode("old"))
+        );
     }
 }

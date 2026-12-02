@@ -33,6 +33,10 @@ pub struct ColumnarTruncateWalRecord {
     /// Erase every row and version even on a bitemporal collection: the
     /// clear a backup restore runs before it reinstalls every version.
     pub erase_history: bool,
+    /// Sync provenance of a Lite truncate frame. Replay passes it through
+    /// the idempotency gate, which restores the stream's high-water mark.
+    /// `None` for every other truncate.
+    pub provenance: Option<crate::sync::wire::SyncProvenance>,
 }
 
 #[cfg(test)]
@@ -45,6 +49,12 @@ mod tests {
             collection: "metrics".to_string(),
             system_from: Some(42),
             erase_history: true,
+            provenance: Some(crate::sync::wire::SyncProvenance {
+                producer_id: 3,
+                epoch: 1,
+                stream_id: 8,
+                seq: 5,
+            }),
         };
         let bytes = zerompk::to_msgpack_vec(&rec).expect("encode");
         let back: ColumnarTruncateWalRecord = zerompk::from_msgpack(&bytes).expect("decode");

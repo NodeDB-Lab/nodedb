@@ -48,11 +48,24 @@ impl CoreLoop {
             infer_schema_from_value(first_row)
         } else {
             zerompk::from_msgpack::<ColumnarSchema>(schema_bytes).map_err(|e| {
-                crate::Error::Serialization {
-                    format: "msgpack".to_string(),
+                crate::Error::BadRequest {
                     detail: format!("columnar schema of '{collection}' does not decode: {e}"),
                 }
             })?
+        };
+        // The registered config carries each column `ALTER ... ADD COLUMN`
+        // added, with the version and backfill a plan's schema lacks. A
+        // column an open transaction added is left out: the engine outlives
+        // the transaction, and a ROLLBACK cannot take the column out of it.
+        let base_schema = match self.doc_configs.get(engine_key) {
+            Some(config) => {
+                let mut committed = base_schema;
+                committed
+                    .columns
+                    .retain(|c| !config.pending.as_ref().is_some_and(|p| p.holds(&c.name)));
+                super::schema_adopt::widened_schema(&committed, &config.added_columns, collection)?
+            }
+            None => base_schema,
         };
         let schema = if bitemporal {
             prepend_bitemporal_columns(base_schema)
@@ -124,12 +137,25 @@ pub(in crate::data::executor) fn render_system_ms(column: &str, cell: &Value) ->
 /// A `SYSTEM_TIMESTAMP` column is the one exception. The columnar write path
 /// assigns no value to it, so it stores the instant the row carries, in the
 /// two forms the planner's type guard admits: `DateTime` and `Integer`.
+///
+/// A row that names no value for `column` was written before the column
+/// existed: a planned write fills every omitted column with its DEFAULT or
+/// NULL first. Such a row takes the column's backfill, the value it reads in
+/// a segment that predates the column. An explicit NULL stays NULL.
 pub(in crate::data::executor) fn ndb_field_to_value(
     val: Option<&Value>,
     column: &ColumnDef,
 ) -> crate::Result<Value> {
     match (&column.column_type, val) {
-        (_, None | Some(Value::Null)) => Ok(Value::Null),
+        (_, None) => match column.backfill_value() {
+            Ok(Value::Null) => Ok(Value::Null),
+            Ok(backfill) => crate::data::executor::strict_format::coerce_value(&backfill, column),
+            Err(e) => Err(crate::Error::Serialization {
+                format: "msgpack".to_string(),
+                detail: format!("backfill of column '{}' does not decode: {e}", column.name),
+            }),
+        },
+        (_, Some(Value::Null)) => Ok(Value::Null),
         (ColumnType::SystemTimestamp, Some(v @ (Value::DateTime(_) | Value::Integer(_)))) => {
             Ok(v.clone())
         }

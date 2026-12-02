@@ -223,6 +223,7 @@ fn rollback_matrix_raw_crdt_apply_is_refused() {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: None,
+                valid_time: Default::default(),
             }),
             doc_put("docs", "modified"),
         ]),
@@ -271,6 +272,7 @@ fn rollback_matrix_doc_doc_second_fails() {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     });
     let resp = commit_plans(
         &mut core,

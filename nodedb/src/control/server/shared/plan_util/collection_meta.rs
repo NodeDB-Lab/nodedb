@@ -43,6 +43,7 @@ pub(super) fn query_collection(op: &QueryOp) -> Option<&str> {
             ..
         } => extract_collection(outer_plan).or(Some(inner_collection.as_str())),
         QueryOp::Exchange(op) => extract_collection(&op.child),
+        QueryOp::UnbudgetedScan(inner) => extract_collection(inner),
         QueryOp::PostProcess { input, .. } => extract_collection(input),
         // The first branch that names a collection, the same way a join
         // reports its left side. Callers that need every branch walk the
@@ -70,8 +71,12 @@ pub(super) fn meta_collection(op: &MetaOp) -> Option<&str> {
         | MetaOp::QueryLastValues { collection, .. }
         | MetaOp::QueryLastValue { collection, .. }
         | MetaOp::RebuildIndex { collection, .. } => Some(collection.as_str()),
+        // A sync refusal moves the stream mark of the named collection.
+        MetaOp::SyncRefuse { collection, .. } => Some(collection.as_str()),
         // The staged plan is the write verbatim.
         MetaOp::StageWrite { plan } => extract_collection(plan),
+        MetaOp::ClassifyStagedWrite { op, .. } => super::collection_rows::document_collection(op),
+        MetaOp::StageSourcePage { .. } => None,
         // Node-wide maintenance names no collection.
         MetaOp::WalAppend { .. }
         | MetaOp::Cancel { .. }
@@ -83,6 +88,8 @@ pub(super) fn meta_collection(op: &MetaOp) -> Option<&str> {
         // its collections through `PhysicalPlan::named_collections`.
         MetaOp::TransactionBatch { .. }
         | MetaOp::CalvinExecuteStatic { .. }
+        | MetaOp::CalvinStagePart { .. }
+        | MetaOp::CalvinStageFinish { .. }
         | MetaOp::CalvinExecutePassive { .. }
         | MetaOp::CalvinExecuteActive { .. }
         | MetaOp::ResolveTxnPart { .. }
@@ -193,6 +200,7 @@ mod tests {
             offset: 0,
             distinct: false,
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         })
     }
 
@@ -204,9 +212,12 @@ mod tests {
             inner_filters: Vec::new(),
             inner_order_by: Vec::new(),
             inner_limit: 1,
+            inner_computed: Vec::new(),
             correlation_keys: Vec::new(),
             lateral_alias: "l".into(),
             projection: Vec::new(),
+            join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join: false,
             inner_system_time: nodedb_types::SystemTimeScope::Current,
         })
@@ -218,9 +229,14 @@ mod tests {
             outer_alias: "o".into(),
             inner_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "inner"),
             inner_filters: Vec::new(),
+            inner_order_by: Vec::new(),
+            inner_limit: usize::MAX,
+            inner_computed: Vec::new(),
             correlation_predicates: Vec::new(),
             lateral_alias: "l".into(),
             projection: Vec::new(),
+            join_filters: Vec::new(),
+            on_subqueries: Vec::new(),
             left_join: false,
             outer_row_cap: 0,
             inner_system_time: nodedb_types::SystemTimeScope::Current,

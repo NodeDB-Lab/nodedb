@@ -31,6 +31,7 @@ use crate::engine::timeseries::merge::{
     MergeOutcome, MergeSource, merge_sources, schema_incompatibility,
 };
 use crate::engine::timeseries::partition_registry::PartitionEntry;
+use crate::engine::timeseries::schema_evolution::{self, AddedTsColumn};
 
 use super::merge_commit::{
     MergeManifest, commit_merge, finish_merge, install_merged, merged_partition_name,
@@ -176,11 +177,13 @@ impl CoreLoop {
         {
             return Ok(false);
         }
+        let added = self.ts_added_columns(key)?;
         let Some((manifest, meta)) = stage_merge(
             ts_dir,
             group,
             sources,
             self.segment_keks.ts_segment_kek.as_ref(),
+            &added,
         )?
         else {
             return Ok(false);
@@ -300,11 +303,16 @@ impl CoreLoop {
 /// Read `group`, combine its rows and stage the merged partition under
 /// `ts_dir`. Returns the manifest that commits it and its meta, or `None`
 /// when the sources do not combine.
+///
+/// A source that predates a column of `added` is read with the column, each
+/// of its rows holding the column's backfill. The merged partition stores
+/// that value, so it reads as its sources read.
 fn stage_merge(
     ts_dir: &Path,
     group: &[PartitionEntry],
     sources: Vec<String>,
     kek: Option<&WalEncryptionKey>,
+    added: &[AddedTsColumn],
 ) -> crate::Result<Option<(MergeManifest, PartitionMeta)>> {
     // The schemas decide whether the group combines. Reading them first
     // keeps a group that never combines from being read whole every tick.
@@ -312,8 +320,13 @@ fn stage_merge(
         .iter()
         .map(|entry| {
             let dir = ts_dir.join(&entry.dir_name);
-            ColumnarSegmentReader::read_schema(&dir, kek)
-                .map_err(|e| partition_corrupt(&dir, "schema", SITE, e))
+            let mut schema = ColumnarSegmentReader::read_schema(&dir, kek)
+                .map_err(|e| partition_corrupt(&dir, "schema", SITE, e))?;
+            for column in schema_evolution::added_lacking(&schema, added) {
+                schema.columns.push((column.name.clone(), column.col_type));
+                schema.codecs.push(nodedb_codec::ColumnCodec::Auto);
+            }
+            Ok(schema)
         })
         .collect::<crate::Result<Vec<ColumnarSchema>>>()?;
     let schema_refs: Vec<&ColumnarSchema> = schemas.iter().collect();
@@ -329,7 +342,8 @@ fn stage_merge(
     let mut stamp: Option<TsReplayStamp> = None;
     for entry in group {
         let dir = ts_dir.join(&entry.dir_name);
-        let partition = read_ts_partition(&dir, SITE, kek)?;
+        let mut partition = read_ts_partition(&dir, SITE, kek)?;
+        partition.widen(added)?;
         let columns = partition
             .columns
             .into_iter()
@@ -658,7 +672,7 @@ mod tests {
                 let group = entries(&core);
                 let sources: Vec<String> = group.iter().map(|e| e.dir_name.clone()).collect();
                 let ts = ts_dir(&core);
-                let (manifest, _meta) = stage_merge(&ts, &group, sources, None)
+                let (manifest, _meta) = stage_merge(&ts, &group, sources, None, &[])
                     .expect("stage")
                     .expect("combines");
                 installed = manifest.installed.clone();

@@ -102,6 +102,8 @@ pub(super) fn classify_write(write: &ReplicatedWrite) -> WriteClass<'_> {
         | ReplicatedWrite::KvDropSortedIndex { .. }
         | ReplicatedWrite::KvRegisterIndex { .. }
         | ReplicatedWrite::KvDropIndex { .. }
+        | ReplicatedWrite::DocIndexBuild { .. }
+        | ReplicatedWrite::DocIndexRetire { .. }
         | ReplicatedWrite::KvFieldSet { .. }
         | ReplicatedWrite::KvTransfer { .. }
         | ReplicatedWrite::KvTransferItem { .. }
@@ -115,6 +117,8 @@ pub(super) fn classify_write(write: &ReplicatedWrite) -> WriteClass<'_> {
         | ReplicatedWrite::CrdtListMove { .. }
         | ReplicatedWrite::CrdtDocUpsert { .. }
         | ReplicatedWrite::CrdtDocDelete { .. }
+        | ReplicatedWrite::CrdtDocTruncate { .. }
+        | ReplicatedWrite::CrdtDocDeleteMany { .. }
         | ReplicatedWrite::DocTruncate { .. }
         | ReplicatedWrite::KvTruncate { .. }
         | ReplicatedWrite::ConstraintChange { .. }
@@ -143,7 +147,8 @@ pub(super) fn classify_write(write: &ReplicatedWrite) -> WriteClass<'_> {
         | ReplicatedWrite::RedoAbandon { .. }
         | ReplicatedWrite::TenantPurge { .. }
         | ReplicatedWrite::CollectionConvert { .. }
-        | ReplicatedWrite::RetentionDrop { .. } => WriteClass::Applies,
+        | ReplicatedWrite::RetentionDrop { .. }
+        | ReplicatedWrite::SyncRefuse { .. } => WriteClass::Applies,
     }
 }
 
@@ -479,6 +484,7 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         )
     }
@@ -499,11 +505,22 @@ mod tests {
         entry.write_hlc = 42;
         entry.metadata_floor = 43;
         entry.user_roles = vec!["role".into()];
+        entry.config_pins = nodedb_physical::physical_plan::RedoPins {
+            configs: Vec::new(),
+            crs: Some(std::sync::Arc::new(
+                nodedb_physical::physical_plan::CrsPin {
+                    digest: 5,
+                    bytes: vec![0x90].into(),
+                },
+            )),
+        };
+        let pins = entry.config_pins.clone();
         let key = entry.idempotency_key;
 
         rewrite_entry(&mut entry, stamp(), 8);
 
         assert_eq!(entry.idempotency_key, key);
+        assert_eq!(entry.config_pins, pins, "the source's pins");
         assert_eq!(entry.system_ordinal, 41);
         assert_eq!(entry.write_hlc, 42);
         assert_eq!(entry.user_roles, vec!["role".to_string()]);

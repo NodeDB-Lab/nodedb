@@ -232,7 +232,8 @@ impl RowCopy<'_> {
             Some(storage_key) => {
                 let identity = nodedb_types::RowIdentity::of_stored_row(
                     &value_bytes,
-                    self.coll.declared_primary_key.as_deref(),
+                    // A document collection declares at most one key column.
+                    self.coll.single_declared_key(),
                     storage_key,
                 );
                 crate::control::clone::identity::carry_identity(

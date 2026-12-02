@@ -55,6 +55,9 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         // The committed entry carries the row it writes, so an unstamped row
         // is unstamped on every re-delivery.
         crate::Error::CollectionUnstamped { .. } => ApplyFailureClass::Permanent,
+        // The committed entry carries the constraint set, so a set in the
+        // wrong name form is refused on every re-delivery.
+        crate::Error::ConstraintScope { .. } => ApplyFailureClass::Permanent,
         // The bytes being encoded/decoded are fixed by the committed entry, so
         // a codec rejection is reproducible.
         crate::Error::Serialization { .. } | crate::Error::Codec { .. } => {
@@ -108,6 +111,7 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::BackupKeyMismatch
         | crate::Error::QuotaOvercommit { .. }
         | crate::Error::PlanError { .. }
+        | crate::Error::PolicyUnenforceable { .. }
         | crate::Error::FeatureNotSupported { .. }
         | crate::Error::UndefinedFunction { .. }
         | crate::Error::UndefinedObject { .. }
@@ -117,7 +121,12 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::TextColumn { .. }
         | crate::Error::AmbiguousColumn { .. }
         | crate::Error::UngroupedColumn { .. }
+        | crate::Error::AggregateInClause { .. }
+        | crate::Error::InvalidColumnReference { .. }
+        | crate::Error::UndefinedOperator { .. }
+        | crate::Error::InvalidFromReference { .. }
         | crate::Error::UnknownStrictField { .. }
+        | crate::Error::ReservedStrictField { .. }
         | crate::Error::DivisionByZero
         | crate::Error::DataException { .. }
         | crate::Error::MixedSrid { .. }
@@ -125,6 +134,7 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::NumericValueOutOfRange { .. }
         | crate::Error::InvalidTextRepresentation { .. }
         | crate::Error::DatatypeMismatch { .. }
+        | crate::Error::CardinalityViolation { .. }
         | crate::Error::InvalidDatetimeFormat { .. }
         | crate::Error::InvalidArgumentForLogarithm { .. }
         | crate::Error::InvalidArgumentForPowerFunction { .. }
@@ -187,7 +197,8 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::OllpExhausted { .. }
         | crate::Error::MirrorReadOnly { .. }
         | crate::Error::MirrorSyncTimeout { .. }
-        | crate::Error::StaleReadNotLeader { .. } => ApplyFailureClass::Transient,
+        | crate::Error::StaleReadNotLeader { .. }
+        | crate::Error::WalReadOnly { .. } => ApplyFailureClass::Transient,
     }
 }
 

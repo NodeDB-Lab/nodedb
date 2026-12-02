@@ -133,6 +133,8 @@ pub(super) fn entry_scope(
         | ReplicatedWrite::KvDropSortedIndex { .. }
         | ReplicatedWrite::KvRegisterIndex { .. }
         | ReplicatedWrite::KvDropIndex { .. }
+        | ReplicatedWrite::DocIndexBuild { .. }
+        | ReplicatedWrite::DocIndexRetire { .. }
         | ReplicatedWrite::KvFieldSet { .. }
         | ReplicatedWrite::KvTransfer { .. }
         | ReplicatedWrite::KvTransferItem { .. }
@@ -144,6 +146,8 @@ pub(super) fn entry_scope(
         | ReplicatedWrite::CrdtListMove { .. }
         | ReplicatedWrite::CrdtDocUpsert { .. }
         | ReplicatedWrite::CrdtDocDelete { .. }
+        | ReplicatedWrite::CrdtDocTruncate { .. }
+        | ReplicatedWrite::CrdtDocDeleteMany { .. }
         | ReplicatedWrite::DocTruncate { .. }
         | ReplicatedWrite::KvTruncate { .. }
         | ReplicatedWrite::ConstraintChange { .. }
@@ -164,6 +168,7 @@ pub(super) fn entry_scope(
         | ReplicatedWrite::VectorDirectUpdate { .. }
         | ReplicatedWrite::VectorResolvedDirectWrite { .. }
         | ReplicatedWrite::MergeApply { .. }
-        | ReplicatedWrite::UpdateFromJoinApply { .. } => EntryScope::Plan,
+        | ReplicatedWrite::UpdateFromJoinApply { .. }
+        | ReplicatedWrite::SyncRefuse { .. } => EntryScope::Plan,
     }
 }

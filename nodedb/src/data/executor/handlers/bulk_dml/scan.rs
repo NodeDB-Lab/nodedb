@@ -276,6 +276,7 @@ mod tests {
             ),
             config,
         );
+        core.maintain_registered_paths_for_test();
         for (surrogate, kind) in [(1, "x"), (2, "y"), (3, "x")] {
             let body = doc_format::encode_to_msgpack(&serde_json::json!({ "kind": kind }));
             core.sparse
@@ -477,6 +478,7 @@ mod tests {
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 resolved_sum_targets: &[],
                 declared_primary_key: None,
+                valid_time: Default::default(),
             },
         );
 

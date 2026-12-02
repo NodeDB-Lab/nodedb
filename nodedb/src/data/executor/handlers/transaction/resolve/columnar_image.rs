@@ -6,7 +6,7 @@
 //! INSERT and an `ON CONFLICT DO UPDATE` stage the row as it will exist, an
 //! UPDATE stages its post-image, and a DELETE stages a tombstone. That staged
 //! image is what the transaction's own reads showed. The redo record carries
-//! it verbatim as one `columnar_image` record per collection
+//! it verbatim as one or more `columnar_image` sub-records per collection
 //! (`ColumnarImageWalRecord`). Replay installs the image and never re-runs a
 //! merge, a SET list or a predicate against the replaying node's state.
 //!
@@ -14,7 +14,9 @@
 //!   staged the surrogate matched a base row (an UPDATE), the row also names
 //!   that base row's primary key, and replay removes the base row before it
 //!   installs the image. A key-changing UPDATE therefore leaves no row behind
-//!   under the old key.
+//!   under the old key. When split by a part budget, displaced `prior_pk`
+//!   removals emit in bounded chunks before post-image inserts so key swaps
+//!   across chunks never collide on replay.
 //! * A staged tombstone → a row with the base key and no image. A tombstone
 //!   for a row the transaction itself inserted names no base row and emits
 //!   nothing.
@@ -23,8 +25,8 @@
 //!   The record carries the transaction's ordinal, and the truncate ends
 //!   every current key at it, raised per key.
 //!
-//! Rows are emitted in surrogate order, so two resolves of one transaction
-//! produce byte-identical records.
+//! Rows are emitted in surrogate order within each phase, so two resolves of
+//! one transaction produce byte-identical records.
 //!
 //! Every row carries the stamp its resolve fixed
 //! (`ColumnarImageWalRow::system_from`, see `columnar_ordinal`), and replay
@@ -37,68 +39,17 @@
 
 use std::collections::BTreeMap;
 
-use nodedb_physical::physical_plan::ColumnarOp;
-use nodedb_types::columnar::{
-    COLUMNAR_IMAGE_KIND, ColumnarImageWalRecord, ColumnarImageWalRow, ColumnarSchema,
-};
-use nodedb_types::value::Value;
+use nodedb_types::columnar::ColumnarSchema;
 use nodedb_wal::record::RecordType;
 
+use super::columnar_image_chunk::{
+    emit_bounded_inserts, emit_bounded_removals, emit_whole_collection,
+};
 use super::sink::OpSink;
 use crate::control::server::wal_dispatch::encode_columnar_truncate_payload;
-use crate::data::executor::handlers::columnar_write::row_values_to_object;
-use crate::data::executor::handlers::transaction::overlay::{
-    Staged, TxnOverlay, decode_staged_row,
-};
+use crate::data::executor::handlers::transaction::overlay::TxnOverlay;
 use crate::types::{DatabaseId, TenantId};
 use crate::wal::RedoSubRecord;
-
-/// The columnar collections a transaction wrote, each with the catalog schema
-/// its INSERT plans carried (empty when none carried one).
-pub(super) type ColumnarCollections = BTreeMap<String, Vec<u8>>;
-
-/// Collect the collection of every columnar write in `op`. Reads contribute
-/// nothing. A sync-provenance INSERT is refused: the sync ingest path applies
-/// it outside any transaction, and a transaction's image record carries no
-/// sync high-water mark.
-pub(super) fn classify_columnar_op(
-    op: &ColumnarOp,
-    collections: &mut ColumnarCollections,
-) -> crate::Result<()> {
-    match op {
-        ColumnarOp::Insert {
-            collection,
-            schema_bytes,
-            provenance,
-            ..
-        } => {
-            if provenance.is_some() {
-                return Err(crate::Error::PlanError {
-                    detail: format!(
-                        "columnar insert into '{collection}' carries sync provenance, which \
-                         the sync ingest path applies outside any transaction"
-                    ),
-                });
-            }
-            let entry = collections.entry(collection.to_string()).or_default();
-            if entry.is_empty() {
-                entry.clone_from(schema_bytes);
-            }
-            Ok(())
-        }
-        ColumnarOp::Update { collection, .. }
-        | ColumnarOp::Delete { collection, .. }
-        | ColumnarOp::ResolvedUpdate { collection, .. }
-        | ColumnarOp::ResolvedDelete { collection, .. }
-        | ColumnarOp::Truncate { collection, .. } => {
-            collections.entry(collection.to_string()).or_default();
-            Ok(())
-        }
-        ColumnarOp::Scan { .. }
-        | ColumnarOp::MaterializeScan { .. }
-        | ColumnarOp::ResolveDml { .. } => Ok(()),
-    }
-}
 
 /// What [`serialize_columnar_collection`] reads for one collection.
 pub(super) struct ColumnarCollectionImages<'a> {
@@ -118,119 +69,51 @@ pub(super) struct ColumnarCollectionImages<'a> {
 }
 
 /// Append the truncate record (when the transaction truncated the
-/// collection) and the collection's `columnar_image` record to `ops`.
+/// collection) and the collection's `columnar_image` sub-records to `ops`.
+///
+/// When `budget` is `Some(max_bytes)` and the collection displaces base keys,
+/// displaced `prior_pk` removals emit in bounded chunks before post-image
+/// inserts. Bitemporal same-PK replacements stay paired on one insert row so
+/// replay supersedes without closing the key.
 pub(super) fn serialize_columnar_collection(
     params: ColumnarCollectionImages<'_>,
     ops: &mut dyn OpSink,
+    budget: Option<usize>,
 ) -> crate::Result<()> {
-    let ColumnarCollectionImages {
-        overlay,
-        coll_key,
-        schema,
-        schema_bytes,
-        stamps,
-        txn_ordinal,
-    } = params;
-    let collection = coll_key.2.as_str();
-    let truncated = overlay.is_truncated(coll_key);
+    let collection = params.coll_key.2.as_str();
+    let truncated = params.overlay.is_truncated(params.coll_key);
     if truncated {
         ops.push(RedoSubRecord {
             record_type: RecordType::ColumnarTruncate as u32,
-            payload: encode_columnar_truncate_payload(collection, txn_ordinal, false)?,
+            payload: encode_columnar_truncate_payload(collection, params.txn_ordinal, false, None)?,
         });
     }
-
-    // The scan yields ascending surrogates, the order the record keeps.
-    let mut rows = Vec::new();
-    for item in overlay.iter_for_collection(coll_key) {
-        let (surrogate, staged) = item?;
-        let prior_pk_msgpack = if truncated {
-            Vec::new()
-        } else {
-            overlay.base_pk(coll_key, surrogate)?.unwrap_or_default()
-        };
-        let system_from = stamps.and_then(|stamps| stamps.get(&surrogate).copied());
-        let image_msgpack = match &*staged {
-            Staged::Put(body) => staged_image(collection, schema, surrogate, body, system_from)?,
-            Staged::Tombstone if prior_pk_msgpack.is_empty() => continue,
-            Staged::Tombstone => Vec::new(),
-        };
-        rows.push(ColumnarImageWalRow {
-            surrogate,
-            prior_pk_msgpack,
-            image_msgpack,
-            system_from,
-        });
-    }
-    if rows.is_empty() {
-        return Ok(());
-    }
-
-    let record = ColumnarImageWalRecord {
-        kind: COLUMNAR_IMAGE_KIND.to_string(),
-        collection: collection.to_string(),
-        schema_bytes: schema_bytes.to_vec(),
-        rows,
+    let Some(max_bytes) = budget else {
+        return emit_whole_collection(&params, truncated, ops);
     };
-    let payload = zerompk::to_msgpack_vec(&record).map_err(|e| crate::Error::Serialization {
-        format: "msgpack".into(),
-        detail: format!("columnar image record for '{collection}': {e}"),
-    })?;
-    ops.push(RedoSubRecord {
-        record_type: RecordType::TimeseriesBatch as u32,
-        payload,
-    });
+    let bitemporal = params.schema.is_some_and(ColumnarSchema::is_bitemporal);
+    let has_base = !truncated && params.overlay.has_base_pks(params.coll_key);
+    let has_puts = if has_base {
+        emit_bounded_removals(&params, bitemporal, max_bytes, ops)?
+    } else {
+        true
+    };
+    if !has_base || has_puts {
+        emit_bounded_inserts(&params, has_base && bitemporal, max_bytes, ops)?;
+    }
     Ok(())
-}
-
-/// The staged row body as a column-name object, MessagePack-encoded. A
-/// `system_from` stamp replaces the row's `_ts_system`.
-fn staged_image(
-    collection: &str,
-    schema: Option<&ColumnarSchema>,
-    surrogate: u32,
-    body: &[u8],
-    system_from: Option<i64>,
-) -> crate::Result<Vec<u8>> {
-    let schema = schema.ok_or_else(|| crate::Error::Internal {
-        detail: format!(
-            "columnar resolve: '{collection}' has a staged row (surrogate {surrogate}) but no \
-             engine schema on this core"
-        ),
-    })?;
-    let mut values = decode_staged_row(body).ok_or_else(|| crate::Error::Internal {
-        detail: format!(
-            "columnar resolve: staged row of '{collection}' (surrogate {surrogate}) does not \
-             decode"
-        ),
-    })?;
-    if values.len() != schema.columns.len() {
-        return Err(crate::Error::Internal {
-            detail: format!(
-                "columnar resolve: staged row of '{collection}' (surrogate {surrogate}) has {} \
-                 values for {} columns",
-                values.len(),
-                schema.columns.len()
-            ),
-        });
-    }
-    if let (Some(stamp), Some(ts_idx)) = (system_from, schema.ts_system_idx())
-        && let Some(cell) = values.get_mut(ts_idx)
-    {
-        *cell = Value::Integer(stamp);
-    }
-    let image: Value = row_values_to_object(schema, &values);
-    nodedb_types::value_to_msgpack(&image).map_err(|e| crate::Error::Serialization {
-        format: "msgpack".into(),
-        detail: format!("columnar resolve image of '{collection}': {e}"),
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nodedb_types::RowIdentity;
-    use nodedb_types::columnar::{ColumnDef, ColumnType};
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarImageWalRecord};
+    use nodedb_types::value::Value;
+    use nodedb_types::{RowIdentity, Surrogate};
+
+    use super::super::sink::{RedoSink, drain_spill_ops};
+    use crate::data::executor::core_loop::tests::make_core_with_dir;
+    use crate::data::executor::wal_replay_columnar_truncate::TruncateFloors;
 
     fn coll_key() -> (DatabaseId, TenantId, String) {
         (DatabaseId::DEFAULT, TenantId::new(1), "m".to_string())
@@ -269,9 +152,41 @@ mod tests {
                 txn_ordinal: None,
             },
             &mut ops,
+            None,
         )
         .expect("serialize");
         ops
+    }
+
+    fn spill_serialize(overlay: &TxnOverlay, max_part_bytes: usize) -> Vec<RedoSubRecord> {
+        spill_serialize_with(overlay, &schema(), None, max_part_bytes)
+    }
+
+    fn spill_serialize_with(
+        overlay: &TxnOverlay,
+        schema: &ColumnarSchema,
+        stamps: Option<&BTreeMap<u32, i64>>,
+        max_part_bytes: usize,
+    ) -> Vec<RedoSubRecord> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("resolve");
+        let mut sink = RedoSink::spill(&path, max_part_bytes, None);
+        let budget = sink.sub_record_budget();
+        assert!(budget.is_some());
+        serialize_columnar_collection(
+            ColumnarCollectionImages {
+                overlay,
+                coll_key: &coll_key(),
+                schema: Some(schema),
+                schema_bytes: &[],
+                stamps,
+                txn_ordinal: None,
+            },
+            &mut sink,
+            budget,
+        )
+        .expect("serialize bounded");
+        drain_spill_ops(sink, max_part_bytes)
     }
 
     #[test]
@@ -288,7 +203,7 @@ mod tests {
         let ops = serialize(&overlay);
         assert_eq!(ops.len(), 1);
         let record = decode(&ops[0]);
-        assert_eq!(record.kind, COLUMNAR_IMAGE_KIND);
+        assert_eq!(record.kind, nodedb_types::columnar::COLUMNAR_IMAGE_KIND);
         assert_eq!(record.rows.len(), 1);
         assert!(record.rows[0].prior_pk_msgpack.is_empty());
         let image =
@@ -350,5 +265,205 @@ mod tests {
         let record = decode(&serialize(&overlay)[0]);
         let order: Vec<u32> = record.rows.iter().map(|r| r.surrogate).collect();
         assert_eq!(order, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn a_small_budget_splits_staged_rows_into_bounded_sub_records() {
+        let mut overlay = TxnOverlay::new();
+        for s in 1..=24u32 {
+            let id = format!("row_{s:02}_payload_padding");
+            overlay
+                .insert_put(
+                    coll_key(),
+                    s,
+                    &RowIdentity::from_user_key(&id),
+                    body(&id, s as i64),
+                )
+                .unwrap();
+        }
+        let ops = spill_serialize(&overlay, 256);
+        assert!(ops.len() > 4, "expected split chunks, got {}", ops.len());
+        let mut surrogates = Vec::new();
+        for op in &ops {
+            let rec = decode(op);
+            assert_eq!(rec.collection, "m");
+            surrogates.extend(rec.rows.iter().map(|r| r.surrogate));
+        }
+        assert_eq!(surrogates, (1..=24).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pk_swap_splits_removals_before_inserts_and_replays_without_collision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let mut engine = nodedb_columnar::MutationEngine::new("m".to_string(), schema());
+        for (s, id, v) in [(1, "a", 1), (2, "b", 2), (3, "c", 3), (4, "d", 4)] {
+            engine
+                .insert_with_surrogate(
+                    &[Value::String(id.into()), Value::Integer(v)],
+                    Surrogate::new(s),
+                    1,
+                )
+                .expect("seed row");
+        }
+        core.columnar_engines.insert(coll_key(), engine);
+
+        let pk_val = |k: &str| nodedb_types::value_to_msgpack(&Value::String(k.into())).unwrap();
+        let mut overlay = TxnOverlay::new();
+        // Swap a <-> b, delete c, move d -> e, insert c with new value.
+        for (s, old_k, new_k, v) in [(1, "a", "b", 10), (2, "b", "a", 20), (4, "d", "e", 40)] {
+            overlay.note_base_pk(&coll_key(), s, pk_val(old_k)).unwrap();
+            overlay
+                .insert_put(
+                    coll_key(),
+                    s,
+                    &RowIdentity::from_user_key(new_k),
+                    body(new_k, v),
+                )
+                .unwrap();
+        }
+        overlay.note_base_pk(&coll_key(), 3, pk_val("c")).unwrap();
+        overlay
+            .insert_tombstone(coll_key(), 3, &RowIdentity::from_user_key("c"))
+            .unwrap();
+        overlay
+            .insert_put(
+                coll_key(),
+                5,
+                &RowIdentity::from_user_key("c"),
+                body("c", 50),
+            )
+            .unwrap();
+
+        let ops = spill_serialize(&overlay, 256);
+        assert!(ops.len() >= 4, "both phases split, got {} ops", ops.len());
+
+        let mut saw_insert = false;
+        for op in &ops {
+            let rec = decode(op);
+            for row in &rec.rows {
+                if row.image_msgpack.is_empty() {
+                    assert!(!saw_insert, "all removals precede all inserts");
+                    assert!(!row.prior_pk_msgpack.is_empty());
+                } else {
+                    saw_insert = true;
+                    assert!(row.prior_pk_msgpack.is_empty());
+                }
+            }
+        }
+        assert!(saw_insert);
+
+        replay_chunks(&mut core, &ops);
+
+        let engine = core.columnar_engines.get(&coll_key()).expect("engine");
+        let mut live: Vec<(u32, String, i64)> = engine
+            .scan_memtable_rows_with_surrogates()
+            .map(|row| row.expect("read"))
+            .filter_map(|(s, vals)| match (s, vals.as_slice()) {
+                (Some(s), [Value::String(id), Value::Integer(v)]) => {
+                    Some((s.as_u32(), id.clone(), *v))
+                }
+                _ => None,
+            })
+            .collect();
+        live.sort_by_key(|row| row.0);
+        assert_eq!(
+            live,
+            vec![
+                (1, "b".to_string(), 10),
+                (2, "a".to_string(), 20),
+                (4, "e".to_string(), 40),
+                (5, "c".to_string(), 50),
+            ]
+        );
+    }
+
+    #[test]
+    fn bitemporal_same_pk_stays_paired_while_displaced_keys_emit_first() {
+        let bt_schema = ColumnarSchema::new(vec![
+            ColumnDef::required("_ts_system", ColumnType::Int64),
+            ColumnDef::required("_ts_valid_from", ColumnType::Int64),
+            ColumnDef::required("_ts_valid_until", ColumnType::Int64),
+            ColumnDef::required("id", ColumnType::String).with_primary_key(),
+            ColumnDef::required("v", ColumnType::Int64),
+        ])
+        .expect("valid bitemporal schema");
+        let version = |ts: i64, id: &str, v: i64| {
+            vec![
+                Value::Integer(ts),
+                Value::Integer(0),
+                Value::Integer(i64::MAX),
+                Value::String(id.into()),
+                Value::Integer(v),
+            ]
+        };
+        let pk_val = |k: &str| nodedb_types::value_to_msgpack(&Value::String(k.into())).unwrap();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let mut engine = nodedb_columnar::MutationEngine::new("m".to_string(), bt_schema.clone());
+        for (s, ts, id, v) in [(1, 100, "a", 10), (2, 200, "b", 20), (3, 300, "c", 30)] {
+            engine
+                .insert_with_surrogate(&version(ts, id, v), Surrogate::new(s), ts)
+                .expect("seed bitemporal row");
+        }
+        core.columnar_engines.insert(coll_key(), engine);
+
+        let mut overlay = TxnOverlay::new();
+        let stage_put = |ov: &mut TxnOverlay, s: u32, old: &str, new: &str, v: i64| {
+            ov.note_base_pk(&coll_key(), s, pk_val(old)).unwrap();
+            let raw = nodedb_types::value_to_msgpack(&Value::Array(version(0, new, v))).unwrap();
+            ov.insert_put(coll_key(), s, &RowIdentity::from_user_key(new), raw)
+                .unwrap();
+        };
+        stage_put(&mut overlay, 1, "a", "a", 11); // same-PK
+        stage_put(&mut overlay, 2, "b", "d", 21); // key-changing
+        overlay.note_base_pk(&coll_key(), 3, pk_val("c")).unwrap();
+        overlay
+            .insert_tombstone(coll_key(), 3, &RowIdentity::from_user_key("c"))
+            .unwrap();
+        let stamps = BTreeMap::from([(1, 1000), (2, 1000), (3, 1000)]);
+
+        let ops = spill_serialize_with(&overlay, &bt_schema, Some(&stamps), 256);
+        let all_rows: Vec<_> = ops.iter().flat_map(|op| decode(op).rows).collect();
+        // Removals for s=2 and s=3 emit first (empty image); s=1 keeps prior_pk paired.
+        assert_eq!(all_rows.len(), 4);
+        assert!(all_rows[0].image_msgpack.is_empty() && all_rows[0].surrogate == 2);
+        assert!(all_rows[1].image_msgpack.is_empty() && all_rows[1].surrogate == 3);
+        assert_eq!(all_rows[2].surrogate, 1);
+        assert_eq!(all_rows[2].prior_pk_msgpack, pk_val("a"));
+        assert!(!all_rows[2].image_msgpack.is_empty());
+        assert_eq!(all_rows[3].surrogate, 2);
+        assert!(all_rows[3].prior_pk_msgpack.is_empty());
+
+        replay_chunks(&mut core, &ops);
+        let engine = core.columnar_engines.get(&coll_key()).expect("engine");
+        let closed = |k: &str| {
+            engine
+                .closed_location(&nodedb_columnar::pk_index::encode_pk(&Value::String(
+                    k.into(),
+                )))
+                .is_some()
+        };
+        assert!(!closed("a"));
+        assert!(closed("b"));
+        assert!(closed("c"));
+    }
+
+    fn replay_chunks(core: &mut crate::data::executor::core_loop::CoreLoop, ops: &[RedoSubRecord]) {
+        let (tombstones, floors) = (nodedb_wal::TombstoneSet::new(), TruncateFloors::default());
+        for op in ops {
+            let applied = core
+                .try_replay_columnar_image(
+                    &op.payload,
+                    1,
+                    DatabaseId::DEFAULT,
+                    10,
+                    &tombstones,
+                    &floors,
+                )
+                .expect("recognized columnar_image");
+            assert!(applied > 0);
+        }
     }
 }

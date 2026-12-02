@@ -108,6 +108,9 @@ impl CoreLoop {
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Assigned(
                         &upd.assigned,
                     ),
+                    // A MERGE update arm names no valid-time column: the row
+                    // keeps its interval.
+                    valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
                 },
             ) {
                 Ok(prepared) => prepared,

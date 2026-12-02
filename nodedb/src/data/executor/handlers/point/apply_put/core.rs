@@ -179,6 +179,7 @@ mod tests {
             tenant_id: TenantId::new(TID),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Document(DocumentOp::PointPut {
                 collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, COLL),
                 document_id: row_key.into(),
@@ -189,6 +190,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             }),
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -204,6 +206,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: crate::bridge::envelope::Admission::Admitted,
         })
     }
@@ -238,6 +241,7 @@ mod tests {
                 rls_filters: &[],
                 resolved_sum_targets: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         );
 
@@ -273,6 +277,7 @@ mod tests {
                 rls_filters: &[],
                 resolved_sum_targets: &[],
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_time: Default::default(),
             },
         );
 
@@ -324,6 +329,7 @@ mod tests {
                 wal_lsn: None,
                 resolved_targets: &[],
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                valid_time: Default::default(),
             },
         );
 
@@ -368,6 +374,7 @@ mod tests {
                 wal_lsn: None,
                 resolved_targets: &[],
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                valid_time: Default::default(),
             },
         );
 
@@ -400,6 +407,7 @@ mod tests {
                     wal_lsn: None,
                     resolved_targets: &[],
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                    valid_time: Default::default(),
                 },
             )
             .unwrap();
@@ -418,6 +426,7 @@ mod tests {
             (DatabaseId::DEFAULT, TenantId::new(TID), COLL.to_string()),
             crate::engine::document::store::CollectionConfig::new(COLL).with_index("city"),
         );
+        core.maintain_registered_paths_for_test();
         let first = put_committed(&mut core, br#"{"city":"oslo"}"#);
         let second = put_committed(&mut core, br#"{"city":"rome"}"#);
         assert!(second > first, "each write stamps a later version");
@@ -471,6 +480,7 @@ mod tests {
                 wal_lsn: None,
                 resolved_targets: &[],
                 guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                valid_time: Default::default(),
             },
         )
         .expect("indexed put");

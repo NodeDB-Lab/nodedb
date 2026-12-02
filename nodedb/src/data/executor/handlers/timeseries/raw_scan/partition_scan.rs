@@ -11,17 +11,21 @@
 //! partition, and one per row stride. An expired scan answers
 //! `DeadlineExceeded` and carries no rows.
 
+use std::cell::Cell;
+
 use nodedb_crs::CrsContext;
 use nodedb_wal::crypto::WalEncryptionKey;
 
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::deadline::DeadlineCheck;
+use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::timeseries::partition_read::{
     PartitionIo, PartitionQuarantine, TsPartitionColumns, account_partition_read,
     partition_corrupt, read_ts_partition_on_core,
 };
 use crate::engine::timeseries::columnar_agg::timestamp_range_filter;
 use crate::engine::timeseries::columnar_memtable::{ColumnData, ColumnType};
+use crate::engine::timeseries::schema_evolution::AddedTsColumn;
 use crate::types::RequestId;
 
 use super::row_form::TsRowForm;
@@ -50,6 +54,27 @@ pub(super) struct PartitionScan<'a> {
     pub io: Option<PartitionIo<'a>>,
     /// The deadline of the request the scan answers. `None` runs to its end.
     pub deadline: Option<ScanDeadline<'a>>,
+    /// The scan byte budget each kept row is charged to, shared with the
+    /// memtable pass. `None` charges nothing.
+    pub budget: Option<&'a Cell<RowBudget>>,
+    /// The columns `ALTER ... ADD COLUMN` added. A partition that predates
+    /// one reads it as the column's backfill in every row.
+    pub added: &'a [AddedTsColumn],
+}
+
+/// Charge kept row `row` to `budget`. Fails with `ResourcesExhausted` once
+/// the kept total passes the limit.
+pub(super) fn charge_ts_row<R: TsRowForm>(
+    budget: Option<&Cell<RowBudget>>,
+    row: &R,
+) -> crate::Result<()> {
+    let Some(cell) = budget else {
+        return Ok(());
+    };
+    let mut kept = cell.get();
+    let charged = kept.charge(row.budget_bytes()?);
+    cell.set(kept);
+    charged.map_err(crate::Error::DataPlane)
 }
 
 /// The deadline a scan checks, and the request its error names.
@@ -131,14 +156,18 @@ fn scan_one_partition<R: TsRowForm>(
         quarantine: _,
         io,
         deadline,
+        budget,
+        added,
     } = *scan;
     // A partition that does not read refuses the scan. Skipping it would
     // answer without the partition's rows.
+    let mut partition = read_ts_partition_on_core(part_dir, SITE, kek, io)?;
+    partition.widen(added)?;
     let TsPartitionColumns {
         schema,
         columns: col_data,
         sym_dicts,
-    } = read_ts_partition_on_core(part_dir, SITE, kek, io)?;
+    } = partition;
     let all_col_names: Vec<String> = schema.columns.iter().map(|(n, _)| n.clone()).collect();
 
     let Some(ColumnData::Timestamp(timestamps)) =
@@ -208,6 +237,7 @@ fn scan_one_partition<R: TsRowForm>(
         if !row.admitted(row_filters, rls_predicates, crs)? {
             continue;
         }
+        charge_ts_row(budget, &row)?;
         rows.push(row);
     }
 
@@ -237,6 +267,8 @@ mod tests {
             quarantine: None,
             io: None,
             deadline: None,
+            budget: None,
+            added: &[],
         }
     }
 

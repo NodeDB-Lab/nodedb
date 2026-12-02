@@ -89,8 +89,11 @@ async fn implicit_attempt(statement: &TaskLoop<'_>) -> ImplicitAttempt<Vec<DdlRe
         Ok(txn) => txn,
         Err(error) => return ImplicitAttempt::Failed(DdlError::from(error)),
     };
+    let single_statement_implicit = statement.tasks.len() == 1;
     let result = match txn.txn_ctx() {
-        Ok(implicit_ctx) => run_task_loop(statement, &implicit_ctx, true).await,
+        Ok(implicit_ctx) => {
+            run_task_loop(statement, &implicit_ctx, true, single_statement_implicit).await
+        }
         Err(error) => Err(DdlError::from(error)),
     };
     finish_implicit(txn, result, DdlError::from).await
@@ -103,6 +106,7 @@ pub(super) async fn run_task_loop(
     statement: &TaskLoop<'_>,
     txn_ctx: &DmlTxnCtx<'_>,
     staged: bool,
+    single_statement_implicit: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     let TaskLoop {
         state,
@@ -146,6 +150,7 @@ pub(super) async fn run_task_loop(
         txn: txn_ctx,
         lease_scope: plan_lease_scope,
         fire_triggers,
+        single_statement_implicit,
     });
     let mut statement_events = StatementEvents::default();
     let mut returned_rows: Option<ShapedRows> = None;

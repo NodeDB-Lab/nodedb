@@ -12,7 +12,9 @@ use crate::planner::select::cte_catalog::CteCatalog;
 use crate::planner::select::rekey_join_output;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
 use crate::reserved::check_ast_identifier;
-use crate::resolver::derived::{infer_subquery_relation, rename_output_columns};
+use crate::resolver::derived::{
+    infer_subquery_relation_and_star, rename_output_columns, rename_star_columns,
+};
 use crate::temporal::TemporalScope;
 use crate::types::{CtePlan, SqlCatalog, SqlPlan};
 
@@ -81,6 +83,7 @@ fn plan_query_at(
         // `WITH c AS (...), d AS (SELECT ... FROM c)`.
         let mut definitions = Vec::new();
         let mut relations = Vec::new();
+        let mut stars = Vec::new();
         for cte in &with.cte_tables {
             let name = check_ast_identifier(&cte.alias.name)?;
             crate::resolver::derived::check_materialized_column_aliases(
@@ -97,9 +100,10 @@ fn plan_query_at(
             let earlier = CteCatalog {
                 inner: catalog,
                 relations: relations.clone(),
+                stars: stars.clone(),
             };
             let cte_plan = plan_query(&cte.query, &earlier, functions, temporal)?;
-            let info = infer_subquery_relation(
+            let (info, star) = infer_subquery_relation_and_star(
                 &earlier,
                 &name,
                 &cte.query,
@@ -109,6 +113,7 @@ fn plan_query_at(
             )?;
             // The outer query reads the body by its output names.
             definitions.push((name.clone(), rekey_join_output(cte_plan)));
+            stars.push((name.clone(), rename_star_columns(star, &declared)));
             relations.push((name, rename_output_columns(info, &declared)));
         }
 
@@ -116,6 +121,7 @@ fn plan_query_at(
         let cte_catalog = CteCatalog {
             inner: catalog,
             relations,
+            stars,
         };
         let outer = plan_query_at(
             &inner_query,
@@ -147,13 +153,16 @@ fn plan_query_at(
             right,
             set_quantifier,
         } => crate::planner::union::plan_set_operation(
-            op,
-            left,
-            right,
-            set_quantifier,
+            crate::planner::union::SetOperation {
+                op,
+                left,
+                right,
+                quantifier: set_quantifier,
+            },
             catalog,
             functions,
             temporal,
+            statement_output,
         ),
         _ => Err(SqlError::Unsupported {
             detail: format!("query body type: {}", query.body),
@@ -239,6 +248,87 @@ mod tests {
             !filters.is_empty(),
             "scalar comparison should stay post-join"
         );
+    }
+
+    /// A WHERE scalar subquery plans a scalar cross join. A FROM `CROSS JOIN`
+    /// keeps the plain cross join. Both lower to the same physical name.
+    #[test]
+    fn scalar_subquery_plans_a_scalar_cross_join() {
+        let plan = plan_select_sql(
+            "SELECT user_id FROM orders WHERE amount > (SELECT AVG(amount) FROM orders)",
+        );
+        let SqlPlan::Join { join_type, on, .. } = plan else {
+            panic!("expected join plan");
+        };
+        assert_eq!(join_type, JoinType::ScalarCross);
+        assert_eq!(join_type.as_str(), "cross");
+        assert!(on.is_empty());
+
+        let plan = plan_select_sql("SELECT o.amount FROM orders o CROSS JOIN users u");
+        let SqlPlan::Join { join_type, .. } = plan else {
+            panic!("expected join plan");
+        };
+        assert_eq!(join_type, JoinType::Cross);
+    }
+
+    /// The comparison reads the scalar's value under the subquery's working
+    /// qualifier, which no strict column declares and no user column can
+    /// name.
+    #[test]
+    fn scalar_value_resolves_over_a_strict_relation() {
+        for sql in [
+            "SELECT * FROM articles WHERE views > (SELECT max(a.views) FROM articles a)",
+            "SELECT * FROM articles a JOIN articles b ON a.id = b.id \
+             WHERE a.views > (SELECT min(c.views) FROM articles c)",
+        ] {
+            let SqlPlan::Join {
+                join_type, filters, ..
+            } = plan_select_sql(sql)
+            else {
+                panic!("expected join plan: {sql}");
+            };
+            assert_eq!(join_type, JoinType::ScalarCross, "{sql}");
+            let rendered = format!("{filters:?}");
+            assert!(
+                rendered.contains("table: Some(\"\\0\\0scalar_0_"),
+                "{sql}: {rendered}"
+            );
+            assert!(
+                rendered.contains("name: \"\\0\\0scalar_value\""),
+                "{sql}: {rendered}"
+            );
+        }
+    }
+
+    /// Under an aggregate the scalar cross join sits below the aggregate and
+    /// holds the comparison, so WHERE drops rows before they are counted.
+    #[test]
+    fn aggregate_scalar_subquery_compares_before_aggregation() {
+        let plan = plan_select_sql(
+            "SELECT count(*) AS n FROM orders WHERE amount > (SELECT AVG(amount) FROM orders)",
+        );
+        let SqlPlan::Aggregate { input, .. } = plan else {
+            panic!("expected aggregate plan");
+        };
+        let SqlPlan::Join {
+            left,
+            join_type,
+            filters,
+            ..
+        } = *input
+        else {
+            panic!("expected scalar cross join below aggregate");
+        };
+        assert_eq!(join_type, JoinType::ScalarCross);
+        assert!(!filters.is_empty(), "comparison must run on joined rows");
+        let SqlPlan::Scan {
+            filters: scan_filters,
+            ..
+        } = *left
+        else {
+            panic!("expected scan on join left");
+        };
+        assert!(scan_filters.is_empty(), "comparison left in the scan");
     }
 
     #[test]

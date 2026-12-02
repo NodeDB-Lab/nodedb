@@ -14,14 +14,15 @@ use std::collections::HashMap;
 use nodedb_sql::SqlError;
 use nodedb_sql::catalog::SqlCatalog;
 use nodedb_sql::types::{
-    CtePlan, DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, RangeScanPlan,
-    RecursiveScanPlan, SqlPlan, TextSearchPlan, TimeseriesScanPlan,
+    CtePlan, DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, JoinType,
+    RangeScanPlan, RecursiveScanPlan, SqlPlan, TextSearchPlan, TimeseriesScanPlan,
 };
 
 use crate::control::server::response_shape::types::DdlColType;
 
-use super::columns::column_types_for;
+use super::columns::{StarSide, column_types_for};
 use super::cte_types::{CatalogRef, CteTypesCatalog};
+use super::star_sides::{collect_star_sides, open_relation_side, outer_star_sides};
 
 /// One join side: the relation it reads, the alias qualifying its columns
 /// in the merged row, and the relation's column types. `None` means the
@@ -84,6 +85,112 @@ pub(super) fn join_column_types<C: SqlCatalog + ?Sized>(
         qualified.entry(column).or_insert(ty);
     }
     Ok(qualified)
+}
+
+/// The relations a `*` over a join expands into, left first, or `None` when a
+/// side is not a stored relation that accepts no undeclared column.
+///
+/// Each side lists its storage columns under the key the merged row carries:
+/// `<alias>.<column>`, else `<collection>.<column>`. Each column displays its
+/// bare name. A qualified star reaches a side by its alias or its collection
+/// name. A catalog lookup error is returned.
+///
+/// A semi or anti join emits only its left side's rows, so its star lists
+/// the left side alone. A scalar cross or scalar left join emits its outer
+/// rows with the scalar's value attached, so its star lists the outer sides
+/// alone.
+pub(super) fn join_star_sides<C: SqlCatalog + ?Sized>(
+    left: &SqlPlan,
+    right: &SqlPlan,
+    join_type: JoinType,
+    catalog: &C,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<Option<Vec<StarSide>>, SqlError> {
+    let stored = CatalogRef(catalog);
+    let mut sides = Vec::new();
+    if matches!(join_type, JoinType::ScalarCross | JoinType::ScalarLeft) {
+        // The outer rows, each with the scalar's value attached. The star
+        // lists the outer sides and never the value.
+        return outer_star_sides(left, &stored, database_id);
+    }
+    if !emits_right_rows(join_type) {
+        // One relation's rows. A relation with no fixed column list still
+        // names the keys its star reaches.
+        if collect_star_sides(left, &stored, database_id, &mut sides)? {
+            return Ok(Some(sides));
+        }
+        return Ok(open_relation_side(left, &stored, database_id)?.map(|side| vec![side]));
+    }
+    for plan in [left, right] {
+        if !collect_star_sides(plan, &stored, database_id, &mut sides)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(sides))
+}
+
+/// The row key that leads a star over a semi or anti join's rows: the left
+/// relation's declared key, under its qualifier. `None` for any other join
+/// or left plan.
+pub(super) fn join_identity<C: SqlCatalog + ?Sized>(
+    left: &SqlPlan,
+    join_type: JoinType,
+    catalog: &C,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<Option<String>, SqlError> {
+    if emits_right_rows(join_type) {
+        return Ok(None);
+    }
+    let Some((collection, alias)) = relation_read(left) else {
+        return Ok(None);
+    };
+    let key = super::columns::declared_key_for(catalog, database_id, collection)?;
+    Ok(key.map(|key| format!("{}.{key}", alias.unwrap_or(collection))))
+}
+
+/// The collection and alias a whole-row read of one relation reads.
+pub(super) fn relation_read(plan: &SqlPlan) -> Option<(&str, Option<&str>)> {
+    if let SqlPlan::Scan {
+        collection,
+        alias,
+        projection,
+        ..
+    }
+    | SqlPlan::PointGet {
+        collection,
+        alias,
+        projection,
+        ..
+    }
+    | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+        collection,
+        alias,
+        projection,
+        ..
+    }) = plan
+        && projection.is_empty()
+    {
+        return Some((collection.as_str(), alias.as_deref()));
+    }
+    None
+}
+
+/// Whether a join of `join_type` emits the fields of its right side. A
+/// semi or anti join keeps or drops each left row and emits only its fields.
+/// A scalar join's right field is the scalar's value, which the star does
+/// not list.
+pub(super) fn emits_right_rows(join_type: JoinType) -> bool {
+    match join_type {
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Cross => {
+            true
+        }
+        JoinType::Semi
+        | JoinType::Anti
+        | JoinType::AntiNullAware
+        | JoinType::AntiNullAwareCorrelated
+        | JoinType::ScalarCross
+        | JoinType::ScalarLeft => false,
+    }
 }
 
 /// Collect the scan-like leaves of one join side, each typed from `catalog`.

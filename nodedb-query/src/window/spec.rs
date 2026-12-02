@@ -45,10 +45,42 @@ pub struct WindowFuncSpec {
     pub args: Vec<SqlExpr>,
     /// PARTITION BY expressions. Empty = single partition (entire result set).
     pub partition_by: Vec<SqlExpr>,
-    /// ORDER BY within each partition: [(expr, ascending)].
-    pub order_by: Vec<(SqlExpr, bool)>,
+    /// ORDER BY within each partition.
+    pub order_by: Vec<WindowOrderKey>,
     /// Window frame specification.
     pub frame: WindowFrame,
+}
+
+/// One ORDER BY key of a window.
+#[derive(
+    Debug,
+    Clone,
+    serde::Serialize,
+    serde::Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub struct WindowOrderKey {
+    /// Expression evaluated against each row to produce its sort value.
+    pub expr: SqlExpr,
+    /// `true` = ascending, `false` = descending.
+    pub ascending: bool,
+    /// Where NULLs go: `true` places them before every non-NULL value.
+    /// The direction never flips it, as SQL's `NULLS FIRST` / `NULLS LAST`
+    /// is absolute.
+    pub nulls_first: bool,
+}
+
+impl WindowOrderKey {
+    /// A key with PostgreSQL's default NULL placement for its direction:
+    /// last ascending, first descending.
+    pub fn new(expr: SqlExpr, ascending: bool) -> Self {
+        Self {
+            expr,
+            ascending,
+            nulls_first: !ascending,
+        }
+    }
 }
 
 /// Window frame: defines which rows within the partition are visible to the function.

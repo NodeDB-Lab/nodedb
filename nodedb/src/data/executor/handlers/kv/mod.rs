@@ -8,8 +8,9 @@ pub(in crate::data::executor) mod batch_plan;
 pub(in crate::data::executor) mod batch_put;
 pub(in crate::data::executor) mod conflict_merge;
 pub(in crate::data::executor) mod crud;
-pub(in crate::data::executor) mod declared_body;
+pub(crate) mod declared_body;
 mod dispatch;
+mod dispatch_atomic;
 mod dispatch_scan;
 mod dispatch_transfer;
 mod due_expiries;
@@ -20,6 +21,7 @@ pub(in crate::data::executor) mod predicate;
 pub(in crate::data::executor) mod resolve;
 pub(in crate::data::executor) mod rls;
 mod scan;
+mod scan_read;
 pub(in crate::data::executor) mod scan_versioned;
 pub(in crate::data::executor) mod sorted;
 mod sorted_at;
@@ -31,3 +33,6 @@ pub(in crate::data::executor) mod unbound;
 
 pub(in crate::data::executor) mod field_compute;
 pub(in crate::data::executor) mod transfer_compute;
+
+#[cfg(test)]
+pub(in crate::data::executor) use scan::KvScanHandlerParams;

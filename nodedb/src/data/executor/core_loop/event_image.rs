@@ -128,6 +128,7 @@ impl CoreLoop {
         let event = crate::types::document_event::DocumentPutEvent {
             new_value,
             old_value,
+            valid_interval: (image.version.valid_from_ms, image.version.valid_until_ms),
         };
         // Every image the row's write-set entry journals is held to the row
         // limit before the caller commits, so a refusal leaves no row, no
@@ -155,7 +156,7 @@ impl CoreLoop {
             crate::types::TenantId::new(tid),
             collection.to_string(),
         );
-        let Some(config) = self.doc_configs.get(&config_key) else {
+        let Some(config) = self.judged_doc_config(&config_key) else {
             return StoredImage::AsStored;
         };
         let nodedb_physical::physical_plan::StorageMode::Strict { ref schema } =
@@ -272,7 +273,7 @@ impl CoreLoop {
             collection.to_string(),
         );
         matches!(
-            self.doc_configs.get(&config_key).map(|c| &c.storage_mode),
+            self.judged_doc_config(&config_key).map(|c| &c.storage_mode),
             Some(nodedb_physical::physical_plan::StorageMode::Schemaless)
         )
     }

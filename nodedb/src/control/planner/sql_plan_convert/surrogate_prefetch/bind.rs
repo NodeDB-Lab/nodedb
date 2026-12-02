@@ -147,6 +147,7 @@ mod tests {
             returning: None,
             collection: "metrics".to_string(),
             rows: vec![vec![("value".to_string(), SqlValue::Int(1))]; rows],
+            valid_time: vec![None; rows],
             volatile_defaults: false,
         })]
     }
@@ -289,6 +290,7 @@ mod tests {
             collection: "cache".to_string(),
             engine: EngineType::KeyValue,
             assignments: vec![("v".to_string(), SqlExpr::Literal(SqlValue::Int(1)))],
+            valid_time: Default::default(),
             filters: Vec::new(),
             target_keys: vec![SqlValue::String("k1".to_string())],
             returning: None,
@@ -325,6 +327,7 @@ mod tests {
             collection: "cache".to_string(),
             engine: EngineType::KeyValue,
             assignments: vec![("v".to_string(), SqlExpr::Literal(SqlValue::Int(1)))],
+            valid_time: Default::default(),
             filters: Vec::new(),
             target_keys: vec![
                 SqlValue::String("k1".to_string()),

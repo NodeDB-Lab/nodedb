@@ -9,6 +9,7 @@
 
 use nodedb_physical::physical_plan::GraphOp;
 use nodedb_sql::ddl_ast::GraphEdgeSpec;
+use nodedb_sql::valid_time::clause_interval;
 use nodedb_types::protocol::EdgeWrite;
 use nodedb_types::{CollectionKey, QualifiedCollection, Surrogate};
 
@@ -97,7 +98,7 @@ pub async fn insert_edges(
             return Err(ddl_err("42601", "GRAPH INSERT EDGE requires FROM and TO"));
         }
         validate_edge_label(&edge.label)?;
-        check_valid_interval(edge)?;
+        check_valid_interval(&collection, edge)?;
     }
     let tenant_id = identity.tenant_id;
 
@@ -148,23 +149,18 @@ pub async fn insert_edges(
     }])
 }
 
-/// `UNTIL` needs `VALID_TIME`, and the interval must not be empty. The SQL
-/// parser refuses both. A native batch reaches here unparsed.
-fn check_valid_interval(edge: &EdgeInsert) -> Result<(), DdlError> {
-    match (edge.valid_from_ms, edge.valid_until_ms) {
-        (None, Some(_)) => Err(ddl_err(
-            "42601",
-            "GRAPH INSERT EDGE: UNTIL needs VALID_TIME <from>",
-        )),
-        (Some(from), Some(until)) if until <= from => Err(ddl_err(
-            "42601",
-            format!(
-                "GRAPH INSERT EDGE: VALID_TIME {from} UNTIL {until} is empty; UNTIL must be \
-                 after VALID_TIME"
-            ),
-        )),
-        _ => Ok(()),
-    }
+/// Apply the shared valid-time clause rule to one edge. A native batch
+/// never reaches the SQL parser, so it gets the same typed error and
+/// SQLSTATE as the parsed statement here.
+fn check_valid_interval(collection: &str, edge: &EdgeInsert) -> Result<(), DdlError> {
+    clause_interval(
+        "GRAPH INSERT EDGE",
+        collection,
+        edge.valid_from_ms,
+        edge.valid_until_ms,
+    )
+    .map(|_| ())
+    .map_err(|fault| DdlError::from_error(&crate::Error::from(fault)))
 }
 
 /// Build one edge's `EdgePut` and run it through the collection's write

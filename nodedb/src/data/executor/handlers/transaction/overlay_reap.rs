@@ -99,8 +99,10 @@ impl CoreLoop {
             + u64::from(self.graph_txn_overlays.remove(&txn_id).is_some())
             + u64::from(self.array_txn_overlays.remove(&txn_id).is_some());
         self.txn_savepoints.remove(&txn_id);
-        // The cursor's file is in the spill directory removed below.
+        // Cursors' and staged sources' spill files live in the txn spill dir removed below.
         self.resolve_cursors.close(txn_id);
+        self.staged_sources.retain(|(t, _), _| *t != txn_id);
+        self.classify_cursors.retain(|(t, _), _| *t != txn_id);
         if removed > 0
             && let Some(m) = &self.metrics
         {
@@ -163,14 +165,14 @@ impl CoreLoop {
                         || array.contains_key(txn_id)
                 });
 
-        // Union of txn ids across every overlay — a txn may hold only one of
-        // them (value-only, graph-only, or array-only), so no map alone is
-        // complete.
+        // Union of txn ids across every overlay and any source-only / cursor-only stages.
         let candidates: HashSet<TxnId> = self
             .txn_overlays
             .keys()
             .chain(self.graph_txn_overlays.keys())
             .chain(self.array_txn_overlays.keys())
+            .chain(self.staged_sources.keys().map(|(txn_id, _)| txn_id))
+            .chain(self.classify_cursors.keys().map(|(txn_id, _)| txn_id))
             .copied()
             .collect();
 
@@ -182,10 +184,24 @@ impl CoreLoop {
             let value_ord = self.txn_overlays.get(&txn_id).map(|o| o.last_touch());
             let graph_ord = self.graph_txn_overlays.get(&txn_id).map(|o| o.last_touch());
             let array_ord = self.array_txn_overlays.get(&txn_id).map(|o| o.last_touch());
+            let staged_ord = self
+                .staged_sources
+                .iter()
+                .filter(|((t, _), _)| *t == txn_id)
+                .map(|(_, s)| s.last_touch())
+                .max();
+            let classify_ord = self
+                .classify_cursors
+                .iter()
+                .filter(|((t, _), _)| *t == txn_id)
+                .map(|(_, c)| c.last_touch())
+                .max();
             let Some(max_ord) = value_ord
                 .into_iter()
                 .chain(graph_ord)
                 .chain(array_ord)
+                .chain(staged_ord)
+                .chain(classify_ord)
                 .max()
             else {
                 continue;

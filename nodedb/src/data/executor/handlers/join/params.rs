@@ -8,6 +8,7 @@ use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::JoinProjection;
 
 /// Common join configuration shared across join variants.
+#[derive(Clone, Copy)]
 pub(crate) struct JoinParams<'a> {
     pub task: &'a ExecutionTask,
     pub on: &'a [(String, String)],
@@ -29,6 +30,7 @@ pub(crate) struct JoinParams<'a> {
 /// `left_bitmap` / `right_bitmap`, when `Some`, are executed first to build a
 /// surrogate prefilter that is injected into the local scan for the corresponding
 /// side, pushing the filter into the document engine before any msgpack decode.
+#[derive(Clone, Copy)]
 pub(crate) struct HashJoinParams<'a> {
     pub join: JoinParams<'a>,
     pub tid: u64,
@@ -84,10 +86,11 @@ pub(crate) struct NestedLoopJoinParams<'a> {
     pub system_time: &'a nodedb_types::SystemTimeScope,
 }
 
-/// Sort-merge join: O((N+M)·log N) equi-join with optional pre-sorted inputs.
+/// Sort-merge join: O((N+M)·log N) equi-join.
 ///
 /// `on` is a slice of `(left_key, right_key)` column pairs. `pre_sorted`
-/// skips the sort phase when the planner guarantees inputs arrive in key order.
+/// reports the planner's input order. The join sorts each side by route key
+/// either way, because stored-column order is not route order.
 pub(crate) struct SortMergeJoinParams<'a> {
     pub task: &'a ExecutionTask,
     pub tid: u64,
@@ -127,6 +130,7 @@ fn make_dummy_task() -> ExecutionTask {
         tenant_id: TenantId::new(0),
         database_id: DatabaseId::DEFAULT,
         vshard_id: VShardId::new(0),
+        stream: crate::bridge::envelope::RequestStream::Internal,
         plan: PhysicalPlan::Document(DocumentOp::PointGet {
             collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "test"),
             document_id: "dummy".into(),
@@ -150,6 +154,7 @@ fn make_dummy_task() -> ExecutionTask {
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: crate::bridge::envelope::Admission::Exempt(
             crate::bridge::envelope::ExemptReason::Read,
         ),
@@ -158,6 +163,27 @@ fn make_dummy_task() -> ExecutionTask {
 }
 
 impl JoinParams<'_> {
+    /// The row limit the probe stops at.
+    ///
+    /// A user `LIMIT` caps the probe only with no post-join WHERE filter.
+    /// `filter_and_project` runs after the probe, so a capped probe followed
+    /// by the filter answers too few rows. With a filter the probe is
+    /// unbounded, and [`Self::apply_deferred_limit`] cuts after filtering.
+    pub(super) fn probe_limit(&self) -> usize {
+        if self.post_filter_bytes.is_empty() {
+            self.limit
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Cut `results` to the user `LIMIT` the probe did not apply.
+    pub(super) fn apply_deferred_limit(&self, results: &mut Vec<Vec<u8>>) {
+        if !self.post_filter_bytes.is_empty() {
+            results.truncate(self.limit);
+        }
+    }
+
     /// Apply post-join WHERE filters and projection to result rows.
     ///
     /// Shared tail logic for hash joins and lateral joins:

@@ -18,6 +18,7 @@ pub mod read_prior;
 pub mod restore_ingest;
 pub mod row_ingest;
 pub mod schema;
+pub mod schema_adopt;
 pub mod system_stamp;
 
 pub(in crate::data::executor) use geometry_index::GeometryIndexDelta;

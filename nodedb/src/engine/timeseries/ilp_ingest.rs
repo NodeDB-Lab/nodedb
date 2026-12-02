@@ -6,15 +6,18 @@
 //! columnar memtable. Schema inference / evolution lives in the sibling
 //! `ilp_schema` module.
 
-use std::borrow::Cow;
-
 use super::columnar_memtable::{ColumnType, ColumnValue, ColumnarMemtable};
 use super::declared_cell::{DeclaredCellError, declared_cell, field_kind};
 use super::ilp::{FieldValue, IlpLine};
+use super::ilp_fields::{
+    find_field_f64, find_field_i64, find_field_ms, find_field_str, find_field_timestamp_ms,
+};
 use nodedb_types::DatabaseId;
 use nodedb_types::columnar::schema::{TS_SYSTEM, TS_VALID_FROM, TS_VALID_UNTIL};
 use nodedb_types::timeseries::{IngestResult, SeriesCatalog};
 
+pub(crate) use super::ilp_fields::find_field_str_ref;
+pub use super::ilp_fields::line_system_ordinal;
 pub use super::ilp_schema::{
     ensure_bitemporal_columns, ensure_system_column, evolve_schema, infer_schema, new_columns,
 };
@@ -22,10 +25,11 @@ pub use super::series_key::{resolve_series, row_series_key};
 
 /// The system-time stamp every row of one ingest batch stores.
 ///
-/// `system_ordinal` fills `_ts_system` and is always engine-assigned: a
-/// client-supplied value is ignored. On a bitemporal collection the
-/// valid-time pair comes from the line's `_ts_valid_from` /
-/// `_ts_valid_until` fields, or defaults to the open interval.
+/// `system_ordinal` fills `_ts_system` and is always engine-assigned. On a
+/// bitemporal collection the valid-time pair comes from the line's
+/// `_ts_valid_from` / `_ts_valid_until` fields, or defaults to the open
+/// interval. The temporal gate refuses a line that names `_ts_system` or
+/// a bound that is not an integer before any line reaches here.
 #[derive(Clone, Copy)]
 pub struct RowStamp {
     /// The system-time ordinal of the batch.
@@ -347,10 +351,10 @@ pub fn line_row(
                     let val = match (stamp, col_name.as_str()) {
                         (Some(s), TS_SYSTEM) => s.system_ordinal,
                         (Some(s), TS_VALID_FROM) if s.bitemporal => {
-                            find_field_i64_opt(&line.fields, col_name).unwrap_or(i64::MIN)
+                            find_field_ms(&line.fields, col_name).unwrap_or(i64::MIN)
                         }
                         (Some(s), TS_VALID_UNTIL) if s.bitemporal => {
-                            find_field_i64_opt(&line.fields, col_name).unwrap_or(i64::MAX)
+                            find_field_ms(&line.fields, col_name).unwrap_or(i64::MAX)
                         }
                         _ => find_field_i64(&line.fields, col_name),
                     };
@@ -374,105 +378,6 @@ pub fn line_row(
         }
     }
     Ok((ts_ms, values))
-}
-
-/// Read a non-designated timestamp column's value from the line's field set.
-///
-/// Numeric fields are epoch milliseconds; string fields are parsed as a
-/// datetime literal. A field that is absent or unparseable yields 0 — the same
-/// "no value supplied" floor the numeric column readers use.
-fn find_field_timestamp_ms<'a>(fields: &[(Cow<'a, str>, FieldValue<'a>)], name: &str) -> i64 {
-    for (key, value) in fields {
-        if key.as_ref() != name {
-            continue;
-        }
-        return match value {
-            FieldValue::Int(i) => *i,
-            FieldValue::UInt(u) => *u as i64,
-            FieldValue::Float(f) => *f as i64,
-            FieldValue::Bool(_) => 0,
-            FieldValue::Str(text) => nodedb_types::datetime::NdbDateTime::parse(text.as_ref())
-                .map(|dt| dt.unix_millis())
-                .unwrap_or(0),
-        };
-    }
-    0
-}
-
-fn find_field_str<'a>(fields: &[(Cow<'a, str>, FieldValue<'a>)], name: &str) -> Option<String> {
-    find_field_str_ref(fields, name).map(str::to_string)
-}
-
-/// Borrow a string field's value instead of copying it.
-///
-/// The ingest path needs an owned `String` because `ColumnValue::Symbol` owns
-/// its value, but the admission gate only needs to PROBE the symbol
-/// dictionaries with it. Both go through this one lookup so the gate can never
-/// answer about a different value than the ingest would insert.
-pub(crate) fn find_field_str_ref<'f, 'a>(
-    fields: &'f [(Cow<'a, str>, FieldValue<'a>)],
-    name: &str,
-) -> Option<&'f str> {
-    for (key, value) in fields {
-        if key.as_ref() == name
-            && let FieldValue::Str(value) = value
-        {
-            return Some(value.as_ref());
-        }
-    }
-    None
-}
-
-fn find_field_f64<'a>(fields: &[(Cow<'a, str>, FieldValue<'a>)], name: &str) -> f64 {
-    for (key, value) in fields {
-        if key.as_ref() == name {
-            return match value {
-                FieldValue::Float(f) => *f,
-                FieldValue::Int(i) => *i as f64,
-                FieldValue::UInt(u) => *u as f64,
-                FieldValue::Bool(b) => {
-                    if *b {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                }
-                FieldValue::Str(_) => f64::NAN,
-            };
-        }
-    }
-    f64::NAN
-}
-
-fn find_field_i64<'a>(fields: &[(Cow<'a, str>, FieldValue<'a>)], name: &str) -> i64 {
-    find_field_i64_opt(fields, name).unwrap_or(0)
-}
-
-/// The `_ts_system` ordinal `line` carries, as a clone copy's line carries
-/// its source version's ordinal. `None` when the line names none.
-pub fn line_system_ordinal(line: &IlpLine<'_>) -> Option<i64> {
-    find_field_i64_opt(&line.fields, TS_SYSTEM)
-}
-
-fn find_field_i64_opt<'a>(fields: &[(Cow<'a, str>, FieldValue<'a>)], name: &str) -> Option<i64> {
-    for (key, value) in fields {
-        if key.as_ref() == name {
-            return Some(match value {
-                FieldValue::Int(i) => *i,
-                FieldValue::UInt(u) => *u as i64,
-                FieldValue::Float(f) => *f as i64,
-                FieldValue::Bool(b) => {
-                    if *b {
-                        1
-                    } else {
-                        0
-                    }
-                }
-                FieldValue::Str(_) => 0,
-            });
-        }
-    }
-    None
 }
 
 #[cfg(test)]

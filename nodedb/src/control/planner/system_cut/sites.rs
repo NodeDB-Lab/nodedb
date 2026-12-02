@@ -272,6 +272,7 @@ macro_rules! cut_site_walk {
                     inner_system_time, ..
                 } => visit(inner_system_time),
                 QueryOp::Exchange(_)
+                | QueryOp::UnbudgetedScan(_)
                 | QueryOp::PostProcess { .. }
                 | QueryOp::SetOp { .. }
                 | QueryOp::HashJoin { .. }

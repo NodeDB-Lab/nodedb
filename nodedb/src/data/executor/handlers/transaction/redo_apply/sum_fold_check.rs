@@ -12,7 +12,9 @@
 //! - the target row is absent, or is no object;
 //! - the target row's new images are over the row image limit, measured on
 //!   the bytes the install builds;
-//! - the target row's new balance gives a UNIQUE value two owners.
+//! - the target row's new balance gives a UNIQUE value two owners;
+//! - the target's pinned config names a `Ready` UNIQUE index this core does
+//!   not maintain as unique (`StalePinnedSchema`).
 //!
 //! A refusal there rolls the record back after part of it ran. So the check
 //! replays the folds over the record's images, in record order, against the
@@ -35,6 +37,7 @@ use crate::data::executor::enforcement::materialized_sum::delta::{
 };
 use crate::data::executor::enforcement::typeguard::GuardScope;
 use crate::data::executor::enforcement::unique::{claimed_values, violation};
+use crate::data::executor::enforcement::unique_paths::{UniqueTarget, judged_unique_paths};
 use crate::data::executor::handlers::document::read::decode::decode_scanned_document;
 use crate::data::executor::handlers::point::apply_put::stored_body::StoredBodyInput;
 use crate::data::executor::sparse_body_format::SparseBodyFormat;
@@ -186,6 +189,11 @@ impl CoreLoop {
                 )
             }
         };
+        // The folded row encodes under the newer of the pin's schema and its
+        // stored layout, as the install's fold encodes it.
+        let config_key = (database_id, tenant, step.target_collection.to_string());
+        let layout =
+            self.fold_target_layout(&config_key, step.surrogate, &prior_stored, &mut target_doc)?;
         let current = target_doc
             .get(step.target_column)
             .and_then(json_to_decimal)
@@ -204,7 +212,10 @@ impl CoreLoop {
             step.target_column.to_string(),
             serde_json::Value::String((current + step.delta).to_string()),
         );
-        let stored = self.check_folded_image_size(scope, &step, &target_doc, &prior_stored)?;
+        let outer_layout = self.set_row_layout(layout);
+        let stored = self.check_folded_image_size(scope, &step, &target_doc, &prior_stored);
+        self.set_row_layout(outer_layout);
+        let stored = stored?;
         drop(prior_stored);
         drop(folded_row);
         self.check_folded_unique(
@@ -278,6 +289,10 @@ impl CoreLoop {
     /// The image the install's `apply_point_put` builds for the folded target
     /// body `submitted`: its frozen body, with the guards it injects and the
     /// version stamp of a write that carries none.
+    ///
+    /// A balance move names no valid time, so the install keeps the target
+    /// row's interval. The image carries the row's committed interval, else
+    /// all time.
     pub(in crate::data::executor) fn folded_target_image(
         &self,
         config_key: &(DatabaseId, TenantId, String),
@@ -289,20 +304,32 @@ impl CoreLoop {
             .calvin_txn_ordinal
             .or(self.apply_scope.replicated_ordinal)
             .unwrap_or(i64::MAX);
+        let bitemporal = self.install_is_bitemporal(
+            config_key.0.as_u64(),
+            config_key.1.as_u64(),
+            &config_key.2,
+        )?;
+        let committed = if bitemporal {
+            self.sparse.versioned_current_validity(
+                config_key.0.as_u64(),
+                config_key.1.as_u64(),
+                &config_key.2,
+                &StorageKey::for_surrogate(surrogate),
+            )?
+        } else {
+            None
+        };
+        let (valid_from_ms, valid_until_ms) = committed.unwrap_or((i64::MIN, i64::MAX));
         let version = RowVersion {
             sys_from,
-            valid_from_ms: i64::MIN,
-            valid_until_ms: i64::MAX,
+            valid_from_ms,
+            valid_until_ms,
         };
         let body = self.build_stored_body(StoredBodyInput {
             config_key,
             surrogate,
             value: submitted,
-            bitemporal: self.is_bitemporal(
-                config_key.0.as_u64(),
-                config_key.1.as_u64(),
-                &config_key.2,
-            ),
+            bitemporal,
             sys_from: version.sys_from,
             valid_from_ms: version.valid_from_ms,
             valid_until_ms: version.valid_until_ms,
@@ -338,7 +365,7 @@ impl CoreLoop {
             TenantId::new(scope.tid),
             collection.to_string(),
         );
-        let Some(config) = self.doc_configs.get(&config_key) else {
+        let Some(config) = self.judged_doc_config(&config_key) else {
             return Ok(());
         };
         if !config.index_paths.iter().any(|path| path.unique) {
@@ -346,9 +373,18 @@ impl CoreLoop {
         }
         // The install indexes the encoded body, with its generated columns.
         let image = self.unique_image(config, &doc_format::encode_to_msgpack(target_doc))?;
+        let paths = judged_unique_paths(
+            &self.maintained_indexes,
+            UniqueTarget {
+                database_id: scope.database_id,
+                tid: scope.tid,
+                collection,
+            },
+            &config.index_paths,
+        )?;
         let crs = self.crs_context();
         let doc_engine = DocumentEngine::new(&self.sparse, scope.database_id, scope.tid);
-        for path in config.index_paths.iter().filter(|path| path.unique) {
+        for path in paths {
             let needles = claimed_values(&image, path, &crs);
             if let Some(needle) =
                 folded.first_claimed_by_other(collection, surrogate, path, &needles, &crs)?

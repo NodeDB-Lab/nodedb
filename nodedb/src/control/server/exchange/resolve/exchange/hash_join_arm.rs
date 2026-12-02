@@ -3,17 +3,53 @@
 //! `HashJoin` exchange resolution: resolve `Broadcast` children embedded in
 //! `left_input` / `right_input`, and cross-node build-side gather.
 
-use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
+use std::sync::Arc;
+
+use nodedb_physical::physical_plan::{
+    ANTI_NULL_AWARE_CORRELATED_JOIN, PhysicalPlan, QueryOp, SCALAR_LEFT_JOIN,
+};
+use nodedb_types::{CollectionKey, QualifiedCollection};
 
 use crate::control::server::exchange::full_scan::ScanSide;
+use crate::control::server::exchange::gather_spill::PlanSpillGuard;
 use crate::control::server::exchange::resolve::capture::DistributedReadCapture;
 use crate::control::server::exchange::resolve::join_input::{
-    gather_join_build_side, resolve_join_input,
+    JoinInputSpill, gather_join_build_side, resolve_join_input,
 };
 use crate::control::state::SharedState;
 
 use super::entry::Resolved;
 use crate::control::server::exchange::read_scope::ReadScope;
+
+fn hash_join_executes_locally(
+    state: &SharedState,
+    ctx: ReadScope<'_>,
+    left_collection: &str,
+) -> crate::Result<bool> {
+    if !ctx.allow_local_spill {
+        return Ok(false);
+    }
+    if state.cluster_routing.is_none() {
+        return Ok(true);
+    }
+    let vshard = if left_collection.is_empty() {
+        CollectionKey::from_bare(ctx.database_id, "").vshard()
+    } else {
+        let qc = QualifiedCollection::from_stored(ctx.database_id, left_collection.to_string())?;
+        CollectionKey::from_qualified(ctx.database_id, &qc)?.vshard()
+    };
+    Ok(matches!(
+        crate::control::gateway::live_leaders::resolve_live_decision(state, vshard.as_u32()),
+        crate::control::gateway::RouteDecision::Local
+    ))
+}
+
+fn join_type_is_grace_eligible(join_type: &str) -> bool {
+    let lower = join_type.to_ascii_lowercase();
+    !matches!(lower.as_str(), "cross" | "scalar_cross" | "keyless")
+        && join_type != SCALAR_LEFT_JOIN
+        && join_type != ANTI_NULL_AWARE_CORRELATED_JOIN
+}
 
 /// Fields of a `QueryOp::HashJoin` plan node, carried through resolution as
 /// one value instead of as individually threaded arguments.
@@ -43,7 +79,7 @@ pub(super) struct HashJoinFields {
 /// in `left_input` / `right_input`, then cross-node gather the build side.
 pub(super) async fn resolve_hash_join(
     state: &SharedState,
-    ctx: ReadScope,
+    ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,
     fields: HashJoinFields,
 ) -> crate::Result<Resolved> {
@@ -69,70 +105,68 @@ pub(super) async fn resolve_hash_join(
         right_scan_filters,
     } = fields;
 
-    let mut left_input = resolve_join_input(state, ctx, left_input, captures).await?;
-    right_input = resolve_join_input(state, ctx, right_input, captures).await?;
+    let grace_eligible = left_bitmap.is_none()
+        && right_bitmap.is_none()
+        && join_filters.is_empty()
+        && join_type_is_grace_eligible(&join_type)
+        && !on.is_empty();
+    let allow_spill = grace_eligible && hash_join_executes_locally(state, ctx, &left_collection)?;
+    let spill = JoinInputSpill {
+        grace_eligible,
+        allow_spill,
+    };
 
-    // Inside a transaction the by-name probe side reads its own staged
-    // writes through the collection's engine scan. The scan applies the
-    // side's policy and predicates, so the embedded side carries neither.
+    let mut spill_guard = PlanSpillGuard::new(Arc::clone(&state.spill_quota));
+
+    let mut left_input = resolve_join_input(state, ctx, left_input, captures, spill).await?;
+    if let Some(plan) = left_input.as_deref() {
+        spill_guard.collect_from_plan(plan);
+    }
+
+    right_input = resolve_join_input(state, ctx, right_input, captures, spill).await?;
+    if let Some(plan) = right_input.as_deref() {
+        spill_guard.collect_from_plan(plan);
+    }
+
     if left_input.is_none() {
         left_input = super::txn_source_arm::txn_join_side(
             state,
             ctx,
             captures,
             ScanSide::join_side(&left_collection, &left_rls_filters, &left_scan_filters),
+            spill,
         )
         .await?;
+        if let Some(plan) = left_input.as_deref() {
+            spill_guard.collect_from_plan(plan);
+        }
         if left_input.is_some() {
             left_rls_filters.clear();
             left_scan_filters.clear();
         }
     }
 
-    // Cross-node build-side gather.
-    //
-    // The HashJoin task routes to the LEFT (probe) collection's owning
-    // vShard, where the LEFT side is scanned locally. The RIGHT (build)
-    // collection is otherwise scanned BY NAME from that same node — but
-    // a single-vShard-homed build collection can live on a DIFFERENT
-    // node, so the by-name scan returns nothing and the join drops rows.
-    //
-    // When the build side has not already been materialized by
-    // `resolve_join_input` (`right_input` still `None`), and
-    // `right_collection` names a real user collection (catalog sides
-    // carry an empty name and are already embedded as a
-    // ProviderScan), gather the build collection
-    // across all vShards on the coordinator and inline it as a
-    // `ProviderScan`. The HashJoin shipped to the probe node is then
-    // self-contained. Only the RIGHT/build side is gathered; the
-    // LEFT/probe side stays local to the routed vShard. A build collection
-    // the catalog does not hold fails the statement (`CollectionNotFound`):
-    // every core would otherwise scan only its own part of it.
     if right_input.is_none() && !right_collection.is_empty() {
-        right_input = Some(
-            gather_join_build_side(
-                state,
-                ctx,
-                // The side's own collection and its own injected policy,
-                // taken as one value: a planner that swaps build and probe
-                // swaps both together, never one without the other.
-                ScanSide::join_side(&right_collection, &right_rls_filters, &right_scan_filters),
-                captures,
-            )
-            .await?,
-        );
+        let right = gather_join_build_side(
+            state,
+            ctx,
+            ScanSide::join_side(&right_collection, &right_rls_filters, &right_scan_filters),
+            captures,
+            spill,
+        )
+        .await?;
+        spill_guard.collect_from_plan(&right);
+        right_input = Some(right);
     }
+
+    let left_coll = QualifiedCollection::from_stored(ctx.database_id, left_collection)?;
+    let right_coll = QualifiedCollection::from_stored(ctx.database_id, right_collection)?;
+    spill_guard.disarm();
 
     Ok(Resolved::Plan(Box::new(PhysicalPlan::Query(
         QueryOp::HashJoin {
-            left_collection: nodedb_types::QualifiedCollection::from_stored(
-                ctx.database_id,
-                left_collection,
-            )?,
-            right_collection: nodedb_types::QualifiedCollection::from_stored(
-                ctx.database_id,
-                right_collection,
-            )?,
+            left_collection: left_coll,
+            right_collection: right_coll,
             left_alias,
             right_alias,
             on,

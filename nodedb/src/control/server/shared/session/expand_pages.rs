@@ -53,8 +53,9 @@ pub fn expand_vector_page(task: &PhysicalTask) -> Option<(Vec<PhysicalTask>, Sta
 }
 
 /// One `Upsert` per row of a `BatchUpsert` page, in page order. A non-page
-/// plan comes back empty. A page whose rows and surrogates differ in count
-/// is refused: every row carries its own bound surrogate.
+/// plan comes back empty. A page whose rows, surrogates and valid intervals
+/// differ in count is refused: every row carries its own bound surrogate and
+/// its own interval.
 pub fn expand_batch_upsert(task: &PhysicalTask) -> crate::Result<Vec<PhysicalTask>> {
     let PhysicalPlan::Document(DocumentOp::BatchUpsert {
         collection,
@@ -65,44 +66,52 @@ pub fn expand_batch_upsert(task: &PhysicalTask) -> crate::Result<Vec<PhysicalTas
         returning,
         rls_filters,
         resolved_sum_targets,
+        valid_times,
+        on_conflict_valid_time,
     }) = &task.plan
     else {
         return Ok(Vec::new());
     };
-    if documents.len() != surrogates.len() {
+    if documents.len() != surrogates.len() || documents.len() != valid_times.len() {
         return Err(crate::Error::PlanError {
             detail: format!(
-                "batch upsert into '{}' carries {} documents but {} surrogates; every row \
-                 must carry its own surrogate",
+                "batch upsert into '{}' carries {} documents, {} surrogates and {} valid \
+                 times; every row must carry its own",
                 collection.as_str(),
                 documents.len(),
                 surrogates.len(),
+                valid_times.len(),
             ),
         });
     }
     Ok(documents
         .iter()
         .zip(surrogates.iter().copied())
-        .map(|((document_id, value), surrogate)| PhysicalTask {
-            tenant_id: task.tenant_id,
-            // Rows home to the same vShard the page was routed to.
-            vshard_id: task.vshard_id,
-            database_id: task.database_id,
-            plan: PhysicalPlan::Document(DocumentOp::Upsert {
-                collection: collection.clone(),
-                document_id: document_id.clone(),
-                value: value.clone(),
-                on_conflict_updates: on_conflict_updates.clone(),
-                surrogate,
-                // A key the page names twice is present in the overlay when
-                // its later row stages, so that row merges as the page does.
-                rls_write_check: rls_write_check.clone(),
-                returning: returning.clone(),
-                rls_filters: rls_filters.clone(),
-                resolved_sum_targets: resolved_sum_targets.clone(),
-            }),
-            post_set_op: PostSetOp::None,
-            txn_id: task.txn_id,
-        })
+        .zip(valid_times.iter().copied())
+        .map(
+            |(((document_id, value), surrogate), valid_time)| PhysicalTask {
+                tenant_id: task.tenant_id,
+                // Rows home to the same vShard the page was routed to.
+                vshard_id: task.vshard_id,
+                database_id: task.database_id,
+                plan: PhysicalPlan::Document(DocumentOp::Upsert {
+                    collection: collection.clone(),
+                    document_id: document_id.clone(),
+                    value: value.clone(),
+                    on_conflict_updates: on_conflict_updates.clone(),
+                    surrogate,
+                    // A key the page names twice is present in the overlay when
+                    // its later row stages, so that row merges as the page does.
+                    rls_write_check: rls_write_check.clone(),
+                    returning: returning.clone(),
+                    rls_filters: rls_filters.clone(),
+                    resolved_sum_targets: resolved_sum_targets.clone(),
+                    valid_time,
+                    on_conflict_valid_time: *on_conflict_valid_time,
+                }),
+                post_set_op: PostSetOp::None,
+                txn_id: task.txn_id,
+            },
+        )
         .collect())
 }

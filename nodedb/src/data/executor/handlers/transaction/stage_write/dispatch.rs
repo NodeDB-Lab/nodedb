@@ -8,6 +8,7 @@ use nodedb_types::RowIdentity;
 
 use super::constraint::OverlayPk;
 use super::context::StageCtx;
+use super::stage_batch_document::StageBatchDocumentParams;
 use super::stage_returning::{StageReturning, StagedImage};
 use super::{StageBalanceDeltaParams, StageSpatialInsertParams};
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response};
@@ -144,6 +145,7 @@ impl CoreLoop {
                 returning,
                 rls_filters,
                 rls_write_check,
+                valid_time,
                 ..
             } => {
                 let ctx = StageCtx::new(
@@ -158,7 +160,15 @@ impl CoreLoop {
                     &ctx,
                     StageReturning::of(returning, rls_filters),
                     StagedImage::After,
-                    |core, ctx| core.stage_point_insert(ctx, value, *if_absent, rls_write_check),
+                    |core, ctx| {
+                        core.stage_point_insert(
+                            ctx,
+                            value,
+                            *if_absent,
+                            rls_write_check,
+                            *valid_time,
+                        )
+                    },
                 )
             }
             DocumentOp::PointPut {
@@ -169,6 +179,7 @@ impl CoreLoop {
                 returning,
                 rls_filters,
                 rls_write_check,
+                valid_time,
                 ..
             } => {
                 let ctx = StageCtx::new(
@@ -183,7 +194,7 @@ impl CoreLoop {
                     &ctx,
                     StageReturning::of(returning, rls_filters),
                     StagedImage::After,
-                    |core, ctx| core.stage_point_put(ctx, value, rls_write_check),
+                    |core, ctx| core.stage_point_put(ctx, value, rls_write_check, *valid_time),
                 )
             }
             DocumentOp::PointDelete {
@@ -227,6 +238,7 @@ impl CoreLoop {
                 declared_primary_key,
                 returning,
                 rls_filters,
+                valid_time,
                 ..
             } => {
                 let Some(surrogate) = surrogate else {
@@ -255,6 +267,7 @@ impl CoreLoop {
                             updates,
                             rls_write_check,
                             declared_primary_key.as_deref(),
+                            *valid_time,
                         )
                     },
                 )
@@ -277,6 +290,8 @@ impl CoreLoop {
                 rls_write_check,
                 returning,
                 rls_filters,
+                valid_time,
+                on_conflict_valid_time,
                 ..
             } => {
                 let ctx = StageCtx::new(
@@ -287,12 +302,22 @@ impl CoreLoop {
                     RowIdentity::from_user_key(document_id.as_str()),
                     *surrogate,
                 );
+                let upsert_valid = nodedb_physical::physical_plan::UpsertValidTime {
+                    row: *valid_time,
+                    on_conflict: *on_conflict_valid_time,
+                };
                 self.stage_point_returning(
                     &ctx,
                     StageReturning::of(returning, rls_filters),
                     StagedImage::After,
                     |core, ctx| {
-                        core.stage_document_upsert(ctx, value, on_conflict_updates, rls_write_check)
+                        core.stage_document_upsert(
+                            ctx,
+                            value,
+                            on_conflict_updates,
+                            rls_write_check,
+                            upsert_valid,
+                        )
                     },
                 )
             }
@@ -326,13 +351,34 @@ impl CoreLoop {
                 declared_primary_key: declared_primary_key.as_deref(),
             }),
 
-            // `INSERT ... SELECT` is resolved into concrete `PointInsert` ops
-            // at statement time; a raw `InsertSelect` never reaches here.
+            DocumentOp::BatchInsert {
+                collection,
+                documents,
+                if_absent,
+                surrogates,
+                returning,
+                rls_filters,
+                rls_write_check,
+                valid_times,
+                ..
+            } => self.stage_batch_insert(StageBatchDocumentParams {
+                task,
+                tid,
+                txn_id,
+                collection: collection.as_str(),
+                documents,
+                surrogates,
+                if_absent: *if_absent,
+                returning: returning.as_ref(),
+                rls_filters,
+                rls_write_check,
+                valid_times,
+            }),
+
             DocumentOp::InsertSelect { .. }
             | DocumentOp::ResolveWrite(_)
             | DocumentOp::PointGet { .. }
             | DocumentOp::Scan { .. }
-            | DocumentOp::BatchInsert { .. }
             | DocumentOp::BatchUpsert { .. }
             | DocumentOp::RangeScan { .. }
             | DocumentOp::Register { .. }

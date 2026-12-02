@@ -6,8 +6,8 @@
 //! inside the transaction reads the index with the documents the transaction
 //! replaced or removed hidden, and scores the transaction's own documents
 //! from their analyzed tokens with the same query semantics and formula as
-//! indexed documents. Staged documents score against the index's corpus
-//! statistics.
+//! indexed documents. Indexed and staged documents score against snapshot
+//! corpus statistics adjusted for hidden and staged writes.
 
 use std::collections::HashMap;
 
@@ -99,6 +99,50 @@ impl StagedView {
         terms.dedup();
         terms
     }
+
+    /// Added document count and token sum from non-empty staged documents.
+    pub(crate) fn corpus_delta(&self) -> (u32, u64) {
+        let mut docs = 0u32;
+        let mut total_len = 0u64;
+        for doc in &self.docs {
+            if !doc.tokens.is_empty() {
+                docs = docs.saturating_add(1);
+                total_len = total_len.saturating_add(doc.tokens.len() as u64);
+            }
+        }
+        (docs, total_len)
+    }
+
+    /// Staged document frequency of each term in `terms`, parallel to `terms`.
+    pub(crate) fn term_dfs(&self, terms: &[String]) -> Vec<u32> {
+        let mut dfs = vec![0u32; terms.len()];
+        if terms.is_empty() || self.docs.is_empty() {
+            return dfs;
+        }
+        let mut slots: HashMap<&str, usize> = HashMap::with_capacity(terms.len());
+        for (idx, term) in terms.iter().enumerate() {
+            slots.entry(term.as_str()).or_insert(idx);
+        }
+        let mut seen = vec![false; terms.len()];
+        for doc in &self.docs {
+            seen.fill(false);
+            for token in &doc.tokens {
+                let Some(&slot) = slots.get(token.as_str()) else {
+                    continue;
+                };
+                if !seen[slot] {
+                    seen[slot] = true;
+                    dfs[slot] = dfs[slot].saturating_add(1);
+                }
+            }
+        }
+        for (idx, term) in terms.iter().enumerate() {
+            if let Some(&slot) = slots.get(term.as_str()) {
+                dfs[idx] = dfs[slot];
+            }
+        }
+        dfs
+    }
 }
 
 /// Per-term contributions of a staged document to `query`, parallel to the
@@ -125,11 +169,11 @@ pub(crate) fn staged_contributions(
         query
             .texts
             .iter()
-            .zip(&query.blocks)
-            .map(|(text, blocks)| {
+            .zip(&query.dfs)
+            .map(|(text, &df)| {
                 tf.get(text.as_str()).map(|freq| {
                     term_score(
-                        crate::bm25::idf(blocks.df, query.total_docs),
+                        crate::bm25::idf(df, query.total_docs),
                         *freq,
                         fieldnorm,
                         query.avg_doc_len,
@@ -167,5 +211,58 @@ mod tests {
         let view = StagedView::new(SurrogateBitmap::new(), true, Vec::new());
         assert!(view.hides(Surrogate(1)));
         assert!(view.hides_all());
+    }
+
+    #[test]
+    fn corpus_delta_counts_only_non_empty_docs() {
+        let view = StagedView::new(
+            SurrogateBitmap::new(),
+            false,
+            vec![
+                StagedDoc {
+                    doc_id: Surrogate(1),
+                    tokens: vec!["rust".into(), "async".into()],
+                },
+                StagedDoc {
+                    doc_id: Surrogate(2),
+                    tokens: Vec::new(),
+                },
+                StagedDoc {
+                    doc_id: Surrogate(3),
+                    tokens: vec!["tokio".into()],
+                },
+            ],
+        );
+        assert_eq!(view.corpus_delta(), (2, 3));
+    }
+
+    #[test]
+    fn term_dfs_deduplicates_per_doc_and_supports_duplicate_query_terms() {
+        let view = StagedView::new(
+            SurrogateBitmap::new(),
+            false,
+            vec![
+                StagedDoc {
+                    doc_id: Surrogate(1),
+                    tokens: vec!["rust".into(), "rust".into(), "tokio".into()],
+                },
+                StagedDoc {
+                    doc_id: Surrogate(2),
+                    tokens: vec!["rust".into()],
+                },
+                StagedDoc {
+                    doc_id: Surrogate(3),
+                    tokens: Vec::new(),
+                },
+            ],
+        );
+        let terms = vec![
+            "rust".to_string(),
+            "tokio".to_string(),
+            "rust".to_string(),
+            "missing".to_string(),
+        ];
+        assert_eq!(view.term_dfs(&terms), vec![2, 1, 2, 0]);
+        assert!(view.term_dfs(&[]).is_empty());
     }
 }

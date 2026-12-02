@@ -9,7 +9,7 @@
 //! the data-plane evaluator pure (no catalog/session context) while still
 //! supporting the `'name'::regclass` / `'name'::regtype` PostgreSQL idiom.
 
-use crate::types::{CtePlan, LateralLoopPlan, LateralTopKPlan, MergePlan};
+use crate::types::{CtePlan, LateralLoopPlan, LateralOnSubquery, LateralTopKPlan, MergePlan};
 use nodedb_types::DatabaseId;
 
 use super::filter::fold_filter;
@@ -250,30 +250,37 @@ fn walk_plan(
             outer,
             outer_alias,
             inner_collection,
+            mut inner_projection,
             mut inner_filters,
             mut inner_order_by,
             inner_limit,
             correlation_keys,
             lateral_alias,
             mut projection,
+            mut join_filters,
+            on_subqueries,
             left_join,
             temporal,
         }) => {
-            for filter in &mut inner_filters {
+            for filter in inner_filters.iter_mut().chain(join_filters.iter_mut()) {
                 fold_filter(filter, catalog, database_id, tenant_id);
             }
             fold_sort_keys(&mut inner_order_by, catalog, database_id, tenant_id);
+            fold_projection(&mut inner_projection, catalog, database_id, tenant_id);
             fold_projection(&mut projection, catalog, database_id, tenant_id);
             SqlPlan::LateralTopK(LateralTopKPlan {
                 outer: Box::new(walk_plan(*outer, catalog, database_id, tenant_id)),
                 outer_alias,
                 inner_collection,
+                inner_projection,
                 inner_filters,
                 inner_order_by,
                 inner_limit,
                 correlation_keys,
                 lateral_alias,
                 projection,
+                join_filters,
+                on_subqueries: walk_on_subqueries(on_subqueries, catalog, database_id, tenant_id),
                 left_join,
                 temporal,
             })
@@ -287,9 +294,14 @@ fn walk_plan(
             lateral_alias,
             mut projection,
             outer_row_cap,
+            mut join_filters,
+            on_subqueries,
             left_join,
         }) => {
             fold_projection(&mut projection, catalog, database_id, tenant_id);
+            for filter in &mut join_filters {
+                fold_filter(filter, catalog, database_id, tenant_id);
+            }
             SqlPlan::LateralLoop(LateralLoopPlan {
                 outer: Box::new(walk_plan(*outer, catalog, database_id, tenant_id)),
                 outer_alias,
@@ -298,6 +310,8 @@ fn walk_plan(
                 lateral_alias,
                 projection,
                 outer_row_cap,
+                join_filters,
+                on_subqueries: walk_on_subqueries(on_subqueries, catalog, database_id, tenant_id),
                 left_join,
             })
         }
@@ -350,4 +364,26 @@ fn walk_plan(
             other
         }
     }
+}
+
+/// Each ON subquery of a LEFT LATERAL with its plan walked and its
+/// comparison folded.
+fn walk_on_subqueries(
+    on_subqueries: Vec<LateralOnSubquery>,
+    catalog: &dyn SqlCatalog,
+    database_id: DatabaseId,
+    tenant_id: u64,
+) -> Vec<LateralOnSubquery> {
+    on_subqueries
+        .into_iter()
+        .map(|mut on| {
+            for filter in &mut on.filters {
+                fold_filter(filter, catalog, database_id, tenant_id);
+            }
+            LateralOnSubquery {
+                plan: walk_plan(on.plan, catalog, database_id, tenant_id),
+                ..on
+            }
+        })
+        .collect()
 }

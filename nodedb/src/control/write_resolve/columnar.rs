@@ -145,6 +145,7 @@ impl EngineWriteResolver for ColumnarWriteResolver {
                 pks,
                 system_from: None,
                 rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
+                provenance: None,
             },
             ResolvedRows::Kv { .. }
             | ResolvedRows::Document { .. }

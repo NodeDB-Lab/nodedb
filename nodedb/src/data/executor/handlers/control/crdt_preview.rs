@@ -11,13 +11,20 @@ use crate::data::executor::task::ExecutionTask;
 impl CoreLoop {
     /// Preview a delta without creating tenant or collection state and without
     /// touching HWM, DLQ, checkpoints, sparse storage, or WAL state.
+    ///
+    /// An `interval_only` write imports nothing. Its images are the row as it
+    /// is, and a missing row refuses it before anything is proposed.
     pub(in crate::data::executor) fn execute_crdt_preview_apply(
         &mut self,
         task: &ExecutionTask,
         collection: &str,
         document_id: &str,
         delta: &[u8],
+        interval_only: bool,
     ) -> Response {
+        if interval_only {
+            return self.execute_crdt_preview_interval_only(task, collection, document_id);
+        }
         let key = (task.request.database_id, task.request.tenant_id);
         let preview = if let Some(engine) = self.crdt_engines.get(&key) {
             engine
@@ -144,7 +151,7 @@ mod tests {
         row: &str,
         delta: &[u8],
     ) -> Response {
-        core.execute_crdt_preview_apply(task, collection, row, delta)
+        core.execute_crdt_preview_apply(task, collection, row, delta, false)
     }
 
     #[test]
@@ -390,6 +397,8 @@ mod tests {
                 auth_seq_no: 0,
                 delta_signature: [0; 32],
                 signing_required: false,
+                valid_time: Default::default(),
+                interval_only: false,
             },
         );
 
@@ -438,6 +447,7 @@ mod tests {
                 provenance: None,
                 constraint_version_required: 0,
                 expected_frontier_digest: Some(preview.frontier_digest),
+                valid_time: Default::default(),
             },
         );
 
@@ -457,6 +467,8 @@ mod tests {
                 auth_seq_no: 0,
                 delta_signature: [0; 32],
                 signing_required: false,
+                valid_time: Default::default(),
+                interval_only: false,
             },
         );
         assert_eq!(applied.status, Status::Ok);
@@ -498,6 +510,8 @@ mod tests {
                 auth_seq_no: 0,
                 delta_signature: [0; 32],
                 signing_required: false,
+                valid_time: Default::default(),
+                interval_only: false,
             },
         );
         assert_eq!(stale.status, Status::Error);
@@ -533,6 +547,8 @@ mod tests {
                 auth_seq_no: 0,
                 delta_signature: [0; 32],
                 signing_required: false,
+                valid_time: Default::default(),
+                interval_only: false,
             },
         );
         assert_eq!(

@@ -20,7 +20,6 @@ use crate::data::executor::handlers::kv::crud::{KvDeleteParams, KvInsertOnConfli
 use crate::data::executor::handlers::kv::field::KvFieldSetArgs;
 use crate::data::executor::handlers::kv::rls::admit_kv_row;
 use crate::data::executor::handlers::kv::ttl::KvTtlTarget;
-use crate::data::executor::handlers::returning_rows::kv_stored_rows_payload;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::kv::current_ms;
@@ -46,6 +45,7 @@ impl CoreLoop {
             rls_write_check,
             returning,
             rls_filters,
+            declared,
         } = params;
 
         if self.kv_engine.is_over_budget() {
@@ -61,7 +61,7 @@ impl CoreLoop {
             existing_bytes.as_deref(),
             value,
             updates,
-            self.declared_columns_of(did, tid, collection),
+            declared,
             &self.crs_context(),
         )?;
 
@@ -75,11 +75,13 @@ impl CoreLoop {
         )?;
 
         let response_payload = match returning {
-            Some(spec) => kv_stored_rows_payload(
+            Some(spec) => self.kv_stored_rows_payload(
+                did,
+                tid,
+                collection,
                 spec,
                 rls_filters,
                 &[(key, &stored_bytes)],
-                &self.crs_context(),
             )?,
             // Same `{affected, op}` shape `execute_kv_insert_on_conflict_update`
             // reports, so the tag renders identically on both paths.
@@ -146,7 +148,7 @@ impl CoreLoop {
                     .iter()
                     .map(|(key, body)| (*key, body.as_slice()))
                     .collect();
-                kv_stored_rows_payload(spec, rls_filters, &rows, &self.crs_context())?
+                self.kv_stored_rows_payload(did, tid, collection, spec, rls_filters, &rows)?
             }
             None => response_codec::encode_count("deleted", pre_images.len())?,
         };
@@ -240,6 +242,7 @@ impl CoreLoop {
             key,
             surrogate,
             rls_write_check,
+            declared,
             ..
         } = ctx;
         let KvFieldSetArgs {
@@ -255,7 +258,9 @@ impl CoreLoop {
         // mirrors `execute_kv_field_set`'s decision.
         if if_present && current.is_none() {
             let response_payload = match returning {
-                Some(spec) => kv_stored_rows_payload(spec, rls_filters, &[], &self.crs_context())?,
+                Some(spec) => {
+                    self.kv_stored_rows_payload(did, tid, collection, spec, rls_filters, &[])?
+                }
                 None => response_codec::encode_json_as_msgpack(
                     &serde_json::json!({ "affected": 0, "fields_added": 0 }),
                 )?,
@@ -270,7 +275,7 @@ impl CoreLoop {
             collection,
             current.as_deref(),
             updates,
-            self.declared_columns_of(did, tid, collection),
+            declared,
         )?;
         admit_kv_row(
             rls_write_check,
@@ -282,11 +287,13 @@ impl CoreLoop {
         )?;
 
         let response_payload = match returning {
-            Some(spec) => kv_stored_rows_payload(
+            Some(spec) => self.kv_stored_rows_payload(
+                did,
+                tid,
+                collection,
                 spec,
                 rls_filters,
                 &[(key, &computed.new_value)],
-                &self.crs_context(),
             )?,
             // Same shape `execute_kv_field_set` reports.
             None => response_codec::encode_json_as_msgpack(

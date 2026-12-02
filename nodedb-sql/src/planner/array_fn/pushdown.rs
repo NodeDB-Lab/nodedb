@@ -60,7 +60,12 @@ fn relation_scan_filters<'a>(plan: &'a SqlPlan, relation: &str) -> Option<&'a [F
     } = plan
         && matches!(
             join_type,
-            JoinType::Semi | JoinType::Anti | JoinType::AntiNullAware | JoinType::Cross
+            JoinType::Semi
+                | JoinType::Anti
+                | JoinType::AntiNullAware
+                | JoinType::AntiNullAwareCorrelated
+                | JoinType::ScalarCross
+                | JoinType::ScalarLeft
         )
     {
         return relation_scan_filters(left, relation);
@@ -284,7 +289,9 @@ fn predicate_bounds(
         | BinaryOp::Ne
         | BinaryOp::And
         | BinaryOp::Or
-        | BinaryOp::Concat => None,
+        | BinaryOp::Concat
+        | BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom => None,
     }
 }
 

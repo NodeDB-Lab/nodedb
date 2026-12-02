@@ -8,18 +8,35 @@ use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::types::*;
 
+/// One `UNION`, `INTERSECT` or `EXCEPT` of two set expressions.
+pub struct SetOperation<'a> {
+    pub op: &'a SetOperator,
+    pub left: &'a SetExpr,
+    pub right: &'a SetExpr,
+    pub quantifier: &'a SetQuantifier,
+}
+
 /// Plan a UNION / UNION ALL / INTERSECT / EXCEPT operation.
+///
+/// `statement_output` says whether the set operation's rows are the
+/// statement's result. Each branch then produces result rows too, so its
+/// SELECT list may call a sequence accessor. The set-operation resolver
+/// evaluates each branch's Control-Plane entries over that branch's rows.
 pub fn plan_set_operation(
-    op: &SetOperator,
-    left: &SetExpr,
-    right: &SetExpr,
-    quantifier: &SetQuantifier,
+    set: SetOperation<'_>,
     catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
     temporal: crate::TemporalScope,
+    statement_output: bool,
 ) -> Result<SqlPlan> {
-    let left_plan = plan_set_expr(left, catalog, functions, temporal)?;
-    let right_plan = plan_set_expr(right, catalog, functions, temporal)?;
+    let SetOperation {
+        op,
+        left,
+        right,
+        quantifier,
+    } = set;
+    let left_plan = plan_set_expr(left, catalog, functions, temporal, statement_output)?;
+    let right_plan = plan_set_expr(right, catalog, functions, temporal, statement_output)?;
 
     match op {
         SetOperator::Union => {
@@ -56,6 +73,7 @@ fn plan_set_expr(
     catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
     temporal: crate::TemporalScope,
+    statement_output: bool,
 ) -> Result<SqlPlan> {
     match expr {
         SetExpr::Select(select) => {
@@ -72,7 +90,11 @@ fn plan_set_expr(
                 format_clause: None,
                 pipe_operators: Vec::new(),
             };
-            super::select::plan_query(&query, catalog, functions, temporal)
+            if statement_output {
+                super::select::plan_statement_query(&query, catalog, functions, temporal)
+            } else {
+                super::select::plan_query(&query, catalog, functions, temporal)
+            }
         }
         SetExpr::SetOperation {
             op,
@@ -80,13 +102,16 @@ fn plan_set_expr(
             right,
             set_quantifier,
         } => plan_set_operation(
-            op,
-            left,
-            right,
-            set_quantifier,
+            SetOperation {
+                op,
+                left,
+                right,
+                quantifier: set_quantifier,
+            },
             catalog,
             functions,
             temporal,
+            statement_output,
         ),
         _ => Err(SqlError::Unsupported {
             detail: format!("set expression: {expr}"),

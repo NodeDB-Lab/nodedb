@@ -48,6 +48,7 @@ pub fn spawn_core(
         array_catalog,
         quarantine_registry,
         maintenance_budget,
+        spill_quota,
         doc_config_seed,
         vector_index_param_seed,
         columnar_schema_seed,
@@ -92,6 +93,7 @@ pub fn spawn_core(
                 &mut core,
                 WiredDependencies {
                     maintenance_budget,
+                    spill_quota,
                     system_metrics,
                     event_producer,
                     event_interest,
@@ -133,9 +135,14 @@ pub fn spawn_core(
             // refuses a commit whose snapshot trails its ordinal past it.
             core.set_commit_snapshot_window(compaction_config.commit_snapshot_window);
 
+            // The batch a chunked redo's install validates and applies at a
+            // time, before any apply.
+            core.set_redo_stream_batch_bytes(compaction_config.redo_stream_batch_bytes);
+
             // 2h. The committed records whose install never became durable,
-            // before replay: replay folds each one this core owns.
-            core.set_never_durable_redos(&never_durable);
+            // before replay: replay folds each one this core owns. A fold
+            // ledger that cannot be read fails the replay below.
+            let fold_gate = core.set_never_durable_redos(&never_durable);
 
             // 3 → 3b → 4. Boot recovery runs in exactly this order and no other:
             // restore the checkpoints, THEN seed the catalog state, THEN replay
@@ -147,20 +154,24 @@ pub fn spawn_core(
             // doc comment states the constraint it rests on.
             load_boot_checkpoints(&mut core)
                 .expect("boot checkpoint load failed: corrupt or unreadable checkpoint");
-            seed_catalog_state(
+            let seeded = seed_catalog_state(
                 &mut core,
                 &doc_config_seed,
                 &vector_index_param_seed,
                 &columnar_schema_seed,
                 &crs_set_seed,
             );
-            let replayed = replay_wal_and_rebuild_indexes(
-                &mut core,
-                &wal_records,
-                num_cores,
-                &tombstones,
-                &vector_index_param_seed,
-            );
+            // A seed that does not install fails the boot as a failed replay
+            // does: the core answers every request with a refusal.
+            let replayed = seeded.and(fold_gate).and_then(|()| {
+                replay_wal_and_rebuild_indexes(
+                    &mut core,
+                    &wal_records,
+                    num_cores,
+                    &tombstones,
+                    &vector_index_param_seed,
+                )
+            });
 
             // Replay is complete: every in-memory index (HNSW, etc.) has been
             // rebuilt from the WAL. Signal boot so the client gateway is not
@@ -184,6 +195,7 @@ pub fn spawn_core(
 /// The shared handles a spawned core is wired with before it recovers.
 struct WiredDependencies {
     maintenance_budget: Arc<crate::control::maintenance::MaintenanceBudgetTracker>,
+    spill_quota: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
     system_metrics: Option<Arc<crate::control::metrics::SystemMetrics>>,
     event_producer: Option<crate::event::bus::EventProducer>,
     event_interest: Arc<crate::event::interest::EventInterest>,
@@ -197,6 +209,7 @@ struct WiredDependencies {
 fn wire_core_dependencies(core: &mut CoreLoop, deps: WiredDependencies) {
     let WiredDependencies {
         maintenance_budget,
+        spill_quota,
         system_metrics,
         event_producer,
         event_interest,
@@ -205,6 +218,7 @@ fn wire_core_dependencies(core: &mut CoreLoop, deps: WiredDependencies) {
     } = deps;
 
     core.set_maintenance_budget(maintenance_budget);
+    core.set_spill_quota(spill_quota);
 
     // 2b. Apply metrics reference.
     if let Some(m) = system_metrics {
@@ -274,6 +288,9 @@ mod tests {
             quarantine_registry: Arc::new(crate::storage::quarantine::QuarantineRegistry::new()),
             maintenance_budget: Arc::new(
                 crate::control::maintenance::MaintenanceBudgetTracker::new(),
+            ),
+            spill_quota: Arc::new(
+                crate::data::executor::handlers::spill::SpillQuotaTracker::new(0, None),
             ),
             doc_config_seed: Arc::new(Vec::new()),
             vector_index_param_seed: Arc::new(Vec::new()),

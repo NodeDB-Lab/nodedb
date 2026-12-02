@@ -74,8 +74,27 @@ impl CoreLoop {
 
         let is_temporal_read = system_as_of.is_some() || valid_at_ms.is_some();
         // A current read and a transaction snapshot read see the
-        // transaction's own staged write of the row first.
-        let staged = if merge_overlay {
+        // transaction's own staged write of the row first. A staged put whose
+        // interval excludes the valid-time instant is walked past to the
+        // committed version, as the read does after COMMIT.
+        let walks_past_staged = match (merge_overlay, valid_at_ms, task.request.txn_id) {
+            (true, Some(at_ms), Some(txn_id)) => match self.txn_overlays.get(&txn_id) {
+                Some(overlay) => {
+                    let coll_key = (
+                        task.request.database_id,
+                        crate::types::TenantId::new(tid),
+                        collection.to_string(),
+                    );
+                    match overlay.staged_put_excludes(&coll_key, surrogate.as_u32(), at_ms) {
+                        Ok(excludes) => excludes,
+                        Err(e) => return self.response_error(task, ErrorCode::from(e)),
+                    }
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        let staged = if merge_overlay && !walks_past_staged {
             self.overlay_point_lookup(
                 task,
                 tid,

@@ -208,10 +208,22 @@ impl CoreLoop {
                     .clone()
                     .unwrap_or_else(|| canonical_agg_key("count", "*"));
                 msgpack_scan::write_array_header(&mut payload_buf, row_count);
-                for (value, count) in groups.into_iter().take(limit) {
+                for group in groups.into_iter().take(limit) {
+                    // A group renders as its first row's stored value, so a
+                    // decimal keeps the scale the index key normalizes away.
+                    let value = match self.index_group_text(
+                        task.request.database_id.as_u64(),
+                        tid,
+                        collection,
+                        field,
+                        &group,
+                    ) {
+                        Ok(text) => text.unwrap_or(group.value),
+                        Err(e) => return self.response_error(task, e),
+                    };
                     msgpack_scan::write_map_header(&mut payload_buf, 2);
                     msgpack_scan::write_kv_str(&mut payload_buf, out_name, &value);
-                    msgpack_scan::write_kv_i64(&mut payload_buf, &count_key, count as i64);
+                    msgpack_scan::write_kv_i64(&mut payload_buf, &count_key, group.count as i64);
                 }
                 return self.response_with_payload(task, payload_buf);
             }
@@ -283,6 +295,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Vector(VectorOp::Search {
                 collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "kvcoll"),
                 query_vector: Vec::new(),
@@ -312,6 +325,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         })
     }

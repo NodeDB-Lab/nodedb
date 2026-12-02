@@ -13,7 +13,6 @@ use nodedb_types::id::{DatabaseId, VShardId};
 use crate::harness::TestServer;
 
 const PASSWORD: &str = "graph-ts-rls-probe-secret-9";
-const ROLE: &str = "readwrite";
 
 /// Edge endpoints chosen so `VShardId::from_key` maps both to the same
 /// vShard — a cross-shard edge would be refused before the RLS gate.
@@ -41,17 +40,6 @@ fn the_timeseries_collection_homes_on_one_vshard() {
             .as_u32()
             < VShardId::COUNT
     );
-}
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
 }
 
 async fn write_policy(server: &TestServer, policy: &str, collection: &str) {
@@ -111,7 +99,7 @@ async fn conforming_graph_edge_delete_succeeds_under_a_write_policy() {
         ))
         .await
         .expect("seed the edge owned by the probing user");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "g_ts_probe_edge_owner", collection).await;
 
     assert_eq!(
@@ -154,7 +142,7 @@ async fn violating_graph_edge_delete_is_refused_and_leaves_the_edge() {
         ))
         .await
         .expect("seed an edge owned by another principal");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "g_ts_probe_edge_owner_v", collection).await;
 
     let error = run_as(
@@ -193,7 +181,7 @@ async fn conforming_timeseries_insert_succeeds_under_a_write_policy() {
         )
         .await
         .expect("create timeseries collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "g_ts_probe_ts_owner", "g_ts_probe_metrics").await;
 
     run_as(
@@ -235,7 +223,7 @@ async fn violating_timeseries_insert_is_refused_and_stores_nothing() {
         )
         .await
         .expect("create timeseries collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "g_ts_probe_ts_owner_v", "g_ts_probe_metrics_v").await;
 
     let error = run_as(
@@ -275,7 +263,7 @@ async fn a_mixed_timeseries_batch_stores_nothing() {
         )
         .await
         .expect("create timeseries collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "g_ts_probe_ts_owner_m", "g_ts_probe_metrics_m").await;
 
     run_as(

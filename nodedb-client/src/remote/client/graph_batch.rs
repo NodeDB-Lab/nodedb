@@ -3,7 +3,7 @@
 //! Edge batches for `NodeDbRemote`: one `GRAPH INSERT EDGE` or
 //! `GRAPH DELETE EDGE` statement per call, carrying every edge.
 
-use nodedb_types::error::NodeDbResult;
+use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::id::EdgeId;
 use nodedb_types::protocol::EdgeWrite;
 
@@ -41,7 +41,7 @@ impl NodeDbRemote {
         if edges.is_empty() {
             return Ok(0);
         }
-        let sql = build_delete_edges_sql(collection, edges);
+        let sql = build_delete_edges_sql(collection, edges)?;
         self.simple_command_count(&sql).await
     }
 }
@@ -77,13 +77,19 @@ pub(super) fn build_insert_edges_sql(
 }
 
 /// `GRAPH DELETE EDGE IN '<collection>'` followed by one
-/// `FROM .. TO .. TYPE ..` run per edge.
-pub(crate) fn build_delete_edges_sql(collection: &str, edges: &[EdgeId]) -> String {
+/// `FROM .. TO .. TYPE ..` run per edge. Rejects any `EdgeId` with `seq != 0`.
+pub(crate) fn build_delete_edges_sql(collection: &str, edges: &[EdgeId]) -> NodeDbResult<String> {
     let mut sql = format!("GRAPH DELETE EDGE IN {}", quote_string_literal(collection));
     for edge in edges {
+        if edge.seq != 0 {
+            return Err(NodeDbError::bad_request(format!(
+                "graph_delete_edges: EdgeId seq must be 0, got {}",
+                edge.seq
+            )));
+        }
         push_endpoints(&mut sql, edge.src.as_str(), edge.dst.as_str(), &edge.label);
     }
-    sql
+    Ok(sql)
 }
 
 fn push_endpoints(sql: &mut String, src: &str, dst: &str, label: &str) {
@@ -128,8 +134,17 @@ mod tests {
             EdgeId::try_first(node("c"), node("d"), "M").expect("edge id"),
         ];
         assert_eq!(
-            build_delete_edges_sql("g", &edges),
+            build_delete_edges_sql("g", &edges).expect("seq 0 accepted"),
             "GRAPH DELETE EDGE IN 'g' FROM 'a' TO 'b' TYPE 'L' FROM 'c' TO 'd' TYPE 'M'"
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn delete_sql_rejects_nonzero_seq() {
+        let edges = [EdgeId::try_with_seq(node("a"), node("b"), "L", 3).expect("edge id")];
+        let err = build_delete_edges_sql("g", &edges).expect_err("non-zero seq must be rejected");
+        assert_eq!(err.code(), nodedb_types::error::ErrorCode::BAD_REQUEST);
+        assert!(err.message().contains("seq must be 0"));
     }
 }

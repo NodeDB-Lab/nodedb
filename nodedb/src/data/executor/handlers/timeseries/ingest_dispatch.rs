@@ -28,7 +28,8 @@ pub(in crate::data::executor) enum TimeseriesApplyMode {
     /// before the record's first sub-record, as in `Replay`; the ingest
     /// records the pre-image its undo restores. No flush, budget recharge or
     /// timer update runs after the rows land: the apply settles those once
-    /// the whole record installed (`settle_redo_timeseries`).
+    /// the whole record installed (`settle_redo_timeseries`). A batched
+    /// install's driver flushes between batches (`install_flush`).
     RedoInstall,
 }
 
@@ -321,25 +322,22 @@ impl CoreLoop {
             }
         };
 
-        if let Some(prov) = provenance {
-            if ingest_response.status == Status::Ok {
-                self.sync_commit(prov);
-                let applied_seq = self.sync_hwm_value(prov.producer_id, prov.stream_id);
-                return self.sync_ack_response(task, AckStatus::Applied, applied_seq);
-            }
-            // Every ingest format checks the complete batch policy before source mutation.
-            if let Some(ErrorCode::RejectedAuthz { resource }) =
-                ingest_response.error_code.as_deref()
-            {
-                return self.sync_reject_response(
-                    task,
-                    nodedb_types::sync::violation::ViolationType::RlsPolicyViolation {
-                        policy_name: resource.clone(),
-                    },
-                    prov,
-                );
-            }
+        if let Some(prov) = provenance
+            && ingest_response.status == Status::Ok
+        {
+            self.sync_commit(prov);
+            let applied_seq = self.sync_hwm_value(prov.producer_id, prov.stream_id);
+            return self.sync_ack_response(task, AckStatus::Applied, applied_seq);
         }
+        let ingest_response = if ingest_response
+            .error_code
+            .as_deref()
+            .is_some_and(is_ts_tag_cardinality_refusal)
+        {
+            ingest_response
+        } else {
+            self.sync_refuse_or_response(task, ingest_response, collection, provenance)
+        };
         if ingest_response.status == Status::Ok
             && let Err(e) = self.note_collection_write(task, collection)
         {
@@ -348,6 +346,19 @@ impl CoreLoop {
         ingest_response
     }
 }
+
+fn is_ts_tag_cardinality_refusal(code: &ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::RejectedPrevalidation { reason }
+            if reason.contains("tag cardinality limit")
+                || reason.contains("tag dictionary headroom")
+    )
+}
+
+#[cfg(test)]
+#[path = "ingest_dispatch_tests.rs"]
+mod sync_refusal_tests;
 
 #[cfg(test)]
 mod tests {

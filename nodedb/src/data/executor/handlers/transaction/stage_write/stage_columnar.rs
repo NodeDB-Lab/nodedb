@@ -36,24 +36,24 @@
 //! this gate bites for the ON CONFLICT shape. It decides the same merged image
 //! that is staged, so the gate and the overlay can never disagree.
 //!
-//! Field coercion mirrors `execute_columnar_insert` exactly (same
-//! `ndb_field_to_value` / bitemporal column population) via the shared
-//! `columnar_write::schema` helpers, so a staged row holds the values an
-//! autocommit insert of the same row stores.
+//! Field coercion is `execute_columnar_insert`'s own (`schema_row_values`),
+//! temporal checks included, so a staged row holds the values an autocommit
+//! insert of the same row stores.
 
 use std::collections::HashSet;
 
 use nodedb_physical::physical_plan::{ColumnarInsertIntent, UpdateValue};
 use nodedb_types::Surrogate;
-use nodedb_types::columnar::schema::{TS_SYSTEM, TS_VALID_FROM, TS_VALID_UNTIL};
+use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
 
 use super::context::StageCtx;
 use super::stage_columnar_dml::columnar_row_identity;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::columnar_write::ndb_field_to_value;
+use crate::data::executor::handlers::columnar_write::restore_ingest::schema_row_values;
 use crate::data::executor::handlers::transaction::overlay::Staged;
+use crate::data::executor::ingest_valid_time::{IngestTemporal, RowOrigin};
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 
@@ -147,14 +147,27 @@ impl CoreLoop {
         // hitting the scan's "missing engine -> empty result" branch. See
         // `ensure_columnar_engine_schema` doc comment.
         let engine_preexisted = self.columnar_engines.contains_key(&engine_key);
-        let schema = match self.ensure_columnar_engine_schema(
+        if let Err(e) = self.ensure_columnar_engine_schema(
             &engine_key,
             collection,
             bitemporal,
             &ndb_rows[0],
             schema_bytes,
         ) {
-            Ok(schema) => schema,
+            return self.response_error(task, ErrorCode::from(e));
+        }
+        // The engine holds only committed columns. A staged row also carries
+        // each column this transaction added, laid out after them.
+        let schema = match self.columnar_txn_schema(&engine_key, Some(txn_id)) {
+            Ok(Some(schema)) => schema,
+            Ok(None) => {
+                return self.response_error(
+                    task,
+                    ErrorCode::Internal {
+                        detail: format!("columnar engine of '{collection}' vanished while staging"),
+                    },
+                );
+            }
             Err(e) => return self.response_error(task, ErrorCode::from(e)),
         };
         // Track engines THIS transaction newly auto-created (never engines
@@ -186,6 +199,11 @@ impl CoreLoop {
         // Rows earlier in this statement, by surrogate. A primary key maps to
         // one surrogate, so a repeated key within the statement is caught here.
         let mut written: HashSet<Surrogate> = HashSet::with_capacity(ndb_rows.len());
+        let temporal = IngestTemporal {
+            collection,
+            bitemporal,
+            origin: RowOrigin::Write,
+        };
 
         for (row_idx, row) in ndb_rows.iter().enumerate() {
             let obj = match row {
@@ -198,26 +216,15 @@ impl CoreLoop {
                 0
             };
 
-            let values: Vec<Value> = match schema
-                .columns
-                .iter()
-                .map(|col| match col.name.as_str() {
-                    TS_SYSTEM if bitemporal => Ok(Value::Integer(sys_now)),
-                    TS_VALID_FROM if bitemporal => Ok(match obj.get(TS_VALID_FROM) {
-                        Some(Value::Integer(i)) => Value::Integer(*i),
-                        _ => Value::Integer(i64::MIN),
-                    }),
-                    TS_VALID_UNTIL if bitemporal => Ok(match obj.get(TS_VALID_UNTIL) {
-                        Some(Value::Integer(i)) => Value::Integer(*i),
-                        _ => Value::Integer(i64::MAX),
-                    }),
-                    _ => ndb_field_to_value(obj.get(&col.name), col),
-                })
-                .collect::<Result<Vec<Value>, crate::Error>>()
-            {
+            let mut values: Vec<Value> = match schema_row_values(&schema, &temporal, obj) {
                 Ok(v) => v,
                 Err(e) => return self.response_error(task, ErrorCode::from(e)),
             };
+            if bitemporal
+                && let Some(slot) = schema.ts_system_idx().and_then(|idx| values.get_mut(idx))
+            {
+                *slot = Value::Integer(sys_now);
+            }
 
             let surrogate = match surrogates.get(row_idx).copied() {
                 Some(s) => s,
@@ -242,6 +249,7 @@ impl CoreLoop {
                     || match self.staged_columnar_row_exists(
                         txn_id,
                         &engine_key,
+                        &schema,
                         surrogate,
                         &values,
                     ) {
@@ -338,6 +346,7 @@ impl CoreLoop {
         &self,
         txn_id: TxnId,
         engine_key: &(nodedb_types::DatabaseId, TenantId, String),
+        schema: &ColumnarSchema,
         surrogate: Surrogate,
         values: &[Value],
     ) -> Result<bool, ErrorCode> {
@@ -356,11 +365,7 @@ impl CoreLoop {
         let Some(engine) = self.columnar_engines.get(engine_key) else {
             return Ok(false);
         };
-        let pk_bytes = engine
-            .encode_pk_from_row(values)
-            .map_err(|e| ErrorCode::Internal {
-                detail: format!("columnar insert: pk encode failed: {e}"),
-            })?;
+        let pk_bytes = super::stage_columnar_schema::staged_row_pk(engine, schema, values)?;
         Ok(engine.pk_index().contains(&pk_bytes))
     }
 }

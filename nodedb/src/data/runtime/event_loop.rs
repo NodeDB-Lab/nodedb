@@ -15,6 +15,7 @@ use crate::bridge::envelope::{ErrorCode, Payload, Response, Status};
 use crate::data::core_health::{CoreHealthWatchdog, MAX_CONSECUTIVE_PANICS, PANIC_WINDOW_SECS};
 use crate::data::eventfd::EventFd;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::task::ExecutionTask;
 
 /// Maximum idle poll timeout in milliseconds.
 ///
@@ -61,8 +62,15 @@ pub(super) fn run_event_loop(
             beat.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
-        // Block until signaled or timeout.
-        efd.poll_wait(IDLE_POLL_TIMEOUT_MS);
+        // Block until signaled or timeout. A parked install runs its next
+        // slice without waiting. A degraded core leaves it parked until the
+        // cooldown ends, and waits.
+        let timeout = if core.has_parked_install() && !watchdog.is_degraded() {
+            0
+        } else {
+            IDLE_POLL_TIMEOUT_MS
+        };
+        efd.poll_wait(timeout);
 
         // Drain all accumulated signals.
         while efd.drain() > 0 {}
@@ -152,8 +160,11 @@ pub(super) fn run_event_loop(
         // A fail-stopped core publishes nothing: restart rebuilds its state
         // from the WAL, and a checkpoint of the unknown state would stand in
         // for that rebuild.
+        // An armed install fence skips the checkpoint and leaves it due: an
+        // install in flight owns the state a checkpoint would publish.
         let stopped = core.is_fail_stopped();
-        if !stopped && last_checkpoint.elapsed() >= checkpoint_interval {
+        if !stopped && !core.has_install_fence() && last_checkpoint.elapsed() >= checkpoint_interval
+        {
             if let Err(e) = core.checkpoint_vector_indexes() {
                 warn!(
                     core = core_id,
@@ -164,6 +175,11 @@ pub(super) fn run_event_loop(
             }
             last_checkpoint = Instant::now();
         }
+
+        // Failpoint hook outside `catch_unwind` so process tests can trigger
+        // an unexpected core-thread panic deterministically.
+        #[cfg(feature = "failpoints")]
+        check_fatal_panic_failpoint(core);
 
         // Periodic compaction + maintenance (tombstone cleanup, CSR compact, edge sweep).
         if !stopped {
@@ -187,30 +203,42 @@ pub(super) fn run_event_loop(
 
 /// Drain all pending requests from a core's SPSC queue and send back
 /// `CoreDegraded` error responses. Used when the watchdog has flagged
-/// the core as unhealthy.
+/// the core as unhealthy. Waiters left the queue before every task still
+/// queued, so they are refused first. A parked install stays parked, and
+/// its next slice runs once the cooldown ends.
 fn drain_and_reject(core: &mut CoreLoop, core_id: usize) {
     core.drain_requests();
+    for task in core.take_fence_waiters() {
+        reject_degraded(core, core_id, &task);
+    }
     while let Some(task) = core.task_queue.pop_front() {
-        let response = Response {
-            request_id: task.request_id(),
-            status: Status::Error,
-            attempt: 1,
-            partial: false,
-            payload: Payload::empty(),
-            watermark_lsn: core.watermark,
-            error_code: Some(Box::new(ErrorCode::Internal {
-                detail: format!("core-{core_id} is degraded after repeated panics"),
-            })),
-            stage_vote: None,
-            read_vshards: crate::types::ReadShards::new(),
-            write_set: Vec::new(),
-        };
-        if let Err(e) = core
-            .response_tx
-            .try_push(BridgeResponse { inner: response })
-        {
-            warn!(core_id, error = %e, "failed to send degraded-rejection response");
-        }
+        reject_degraded(core, core_id, &task);
+    }
+}
+
+/// Answer `task`, which the degraded core never runs.
+fn reject_degraded(core: &mut CoreLoop, core_id: usize, task: &ExecutionTask) {
+    // The task never runs, so its group gets no write set.
+    core.drop_journal_group(task.request_id().as_u64());
+    let response = Response {
+        request_id: task.request_id(),
+        status: Status::Error,
+        attempt: 1,
+        partial: false,
+        payload: Payload::empty(),
+        watermark_lsn: core.watermark,
+        error_code: Some(Box::new(ErrorCode::Internal {
+            detail: format!("core-{core_id} is degraded after repeated panics"),
+        })),
+        stage_vote: None,
+        read_vshards: crate::types::ReadShards::new(),
+        write_set: Vec::new(),
+    };
+    if let Err(e) = core
+        .response_tx
+        .try_push(BridgeResponse { inner: response })
+    {
+        warn!(core_id, error = %e, "failed to send degraded-rejection response");
     }
 }
 
@@ -236,4 +264,32 @@ fn heartbeat_interval_with_jitter() -> std::time::Duration {
     // Map to [0, 200] → offset by -100 → [-100, +100] ms.
     let jitter_ms = (x % 201) as i64 - 100;
     std::time::Duration::from_millis((1000 + jitter_ms) as u64)
+}
+
+#[cfg(feature = "failpoints")]
+fn check_fatal_panic_failpoint(core: &CoreLoop) {
+    use crate::fail_point::{FailAction, lookup};
+
+    let Some(action) = lookup(core.fail_scope(), "data_core::fatal_panic") else {
+        return;
+    };
+    let core_id = core.core_id();
+    let should_panic = match action {
+        FailAction::Panic => core_id == 0,
+        FailAction::Fail(target) => {
+            let target = target.trim();
+            if target.is_empty() {
+                core_id == 0
+            } else {
+                target.parse::<usize>().ok() == Some(core_id)
+                    || target == format!("core{core_id}")
+                    || target == format!("core-{core_id}")
+            }
+        }
+        FailAction::WaitForFile(path) => core_id == 0 && path.exists(),
+        FailAction::Abort | FailAction::Sleep(_) => false,
+    };
+    if should_panic {
+        panic!("failpoint: data_core::fatal_panic");
+    }
 }

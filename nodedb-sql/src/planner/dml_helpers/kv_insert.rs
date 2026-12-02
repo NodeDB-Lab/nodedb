@@ -47,7 +47,12 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
             collection: table_name,
         });
     }
-    let key_col_name = pk_col.unwrap_or("key");
+    refuse_implicit_key_column(
+        &table_name,
+        pk_col,
+        on_conflict_updates.iter().map(|(name, _)| name.as_str()),
+    )?;
+    let key_col_name = pk_col.unwrap_or(IMPLICIT_KEY_COLUMN);
     // When using a named primary-key column (e.g. `k STRING PRIMARY KEY`), we
     // store the key bytes in the KV key slot AND also keep the column in the
     // value map.  This allows scan filters on the primary-key column (e.g.
@@ -85,6 +90,12 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
             row.push((col.clone(), expr_to_sql_value(expr, &crs)?));
         }
         volatile_defaults |= compiled_defaults.materialize_row(&mut row, catalog)?;
+        // Checked after DEFAULTs land, so a defaulted `key` column is refused too.
+        refuse_implicit_key_column(
+            &table_name,
+            pk_col,
+            row.iter().map(|(name, _)| name.as_str()),
+        )?;
         // The key column is exempt — see `coerce_rows_to_declared_types`.
         coerce_row_to_declared_types(declared_columns, &mut row, Some(key_col_name))?;
         coerced_rows.push(row);
@@ -96,13 +107,14 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
     // still range-checked against its declared width.
     check_declared_int_ranges(declared_columns, &coerced_rows)?;
     check_declared_float_ranges(declared_columns, &coerced_rows)?;
-    // `ON CONFLICT DO UPDATE SET col = <literal>` writes through the same
-    // untyped KV path as the inserted row, so its literals need the same
+    // `ON CONFLICT DO UPDATE SET col = <constant>` writes through the same
+    // untyped KV path as the inserted row, so its constants need the same
     // declared-type coercion.
     coerce_assignments_to_declared_types(
         declared_columns,
         &mut on_conflict_updates,
         Some(key_col_name),
+        &crs,
     )?;
     check_declared_int_ranges_in_assignments(declared_columns, &on_conflict_updates)?;
     check_declared_float_ranges_in_assignments(declared_columns, &on_conflict_updates)?;
@@ -140,6 +152,35 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
         on_conflict_updates,
         volatile_defaults,
     })])
+}
+
+/// The column name a KV collection with no named primary key keys its rows
+/// by.
+const IMPLICIT_KEY_COLUMN: &str = "key";
+
+/// Refuse a write that names the implicit `key` column on a KV collection
+/// whose primary key is another column.
+///
+/// Such a collection stores every named cell in the row body. A `key` cell
+/// there differs from the row's real key, and a reader that names the row by
+/// it names the wrong row. A collection whose primary key is `key`, or one
+/// with no named primary key, is unaffected.
+pub(crate) fn refuse_implicit_key_column<'a>(
+    collection: &str,
+    pk_col: Option<&str>,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let Some(primary_key) = pk_col.filter(|pk| *pk != IMPLICIT_KEY_COLUMN) else {
+        return Ok(());
+    };
+    if columns.into_iter().any(|name| name == IMPLICIT_KEY_COLUMN) {
+        return Err(SqlError::KvImplicitKeyColumn {
+            collection: collection.to_string(),
+            column: IMPLICIT_KEY_COLUMN.to_string(),
+            primary_key: primary_key.to_string(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -254,6 +295,62 @@ mod kv_on_conflict_range_tests {
         let updates = vec![("r".to_string(), SqlExpr::Literal(SqlValue::Float(1e300)))];
         let err = plan_with_on_conflict(updates).expect_err("real column must reject f32 overflow");
         assert!(matches!(err, SqlError::FloatOutOfRange { .. }));
+    }
+
+    /// Plan `INSERT INTO t (columns) VALUES ('a', ...)` against a KV
+    /// collection keyed by `pk`, with `updates` as its ON CONFLICT SET.
+    fn plan_keyed_by(
+        pk: &str,
+        columns: &[&str],
+        updates: Vec<(String, SqlExpr)>,
+    ) -> Result<Vec<SqlPlan>> {
+        let declared = [string_column(pk), string_column("v")];
+        let columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+        let row: Vec<Expr> = columns.iter().map(|_| key_value_expr("a")).collect();
+        build_kv_insert_plan(KvInsertParams {
+            collection: "t".to_string(),
+            columns: &columns,
+            rows_ast: &[ast::Parens::with_empty_span(row)],
+            intent: KvInsertIntent::Put,
+            on_conflict_updates: updates,
+            pk_col: Some(pk),
+            declared_columns: &declared,
+            catalog: &NoCatalog,
+        })
+    }
+
+    fn is_implicit_key_refusal(err: &SqlError) -> bool {
+        matches!(
+            err,
+            SqlError::KvImplicitKeyColumn { collection, column, primary_key }
+                if collection == "t" && column == "key" && primary_key == "k"
+        )
+    }
+
+    #[test]
+    fn a_key_cell_on_a_collection_keyed_by_another_column_is_refused() {
+        let err = plan_keyed_by("k", &["k", "key", "v"], Vec::new()).expect_err("ambiguous key");
+        assert!(is_implicit_key_refusal(&err), "got {err:?}");
+    }
+
+    #[test]
+    fn an_on_conflict_key_assignment_is_refused() {
+        let updates = vec![(
+            "key".to_string(),
+            SqlExpr::Literal(SqlValue::String("decoy".into())),
+        )];
+        let err = plan_keyed_by("k", &["k", "v"], updates).expect_err("ambiguous key");
+        assert!(is_implicit_key_refusal(&err), "got {err:?}");
+    }
+
+    #[test]
+    fn a_collection_keyed_by_key_writes_key() {
+        plan_keyed_by("key", &["key", "v"], Vec::new()).expect("key is the primary key");
+    }
+
+    #[test]
+    fn a_write_through_the_primary_key_is_accepted() {
+        plan_keyed_by("k", &["k", "v"], Vec::new()).expect("no implicit key cell");
     }
 
     #[test]

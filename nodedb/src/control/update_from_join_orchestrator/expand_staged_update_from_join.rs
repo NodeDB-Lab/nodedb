@@ -3,14 +3,18 @@
 //! Resolve + emit the concrete point ops for one in-transaction `UPDATE ... FROM <source>`.
 //!
 //! Must not replay the raw plan through the legacy Data-Plane passthrough, which
-//! writes outside the COMMIT undo log. Resolves at statement time instead.
+//! writes outside the COMMIT undo log. Resolves at statement time instead via
+//! `MetaOp::StageSourcePage` and paged `MetaOp::ClassifyStagedWrite`.
 
 use nodedb_types::TenantId;
 
 use crate::bridge::envelope::PhysicalPlan;
-use crate::control::maintenance::clone_materializer::dispatch_local;
+use crate::control::maintenance::clone_materializer::dispatch_on_this_node;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::source_read::{SourceReadContext, read_source_rows};
+use crate::control::source_read::{
+    ClassifyPageInput, StageSourceInput, dispatch_classify_page, next_stage_id, stage_source_pages,
+    staging_gate_to_error,
+};
 use crate::control::state::SharedState;
 use crate::control::target_identity::{derive_document_id, resolve_target_pk};
 use crate::query::ResolvedUpdateRowWire;
@@ -36,7 +40,6 @@ pub(crate) async fn resolve_and_emit_update_from_join_ops(
         ..
     }) = &task.plan
     else {
-        // Callers only pass an `UpdateFromJoin` task; a mismatch is a bug.
         return Err(crate::Error::PlanError {
             detail: "resolve_and_emit_update_from_join_ops: non-UPDATE-FROM task".into(),
         });
@@ -48,8 +51,6 @@ pub(crate) async fn resolve_and_emit_update_from_join_ops(
 
     let resolved = resolve_update_rows(state, identity, tenant_id, task).await?;
 
-    // Gate every matched row on the target's write policy — without this, expanding
-    // a governed update would launder it into ungoverned point writes.
     if let nodedb_types::WriteGateDecision::Evaluate(predicate) = rls_write_check.decision() {
         for (_, _, body, _) in &resolved {
             crate::control::security::rls::admit_compiled_write_image(
@@ -73,8 +74,6 @@ pub(crate) async fn resolve_and_emit_update_from_join_ops(
         })?;
     let target_pk = resolve_target_pk(&target, "UPDATE ... FROM")?;
 
-    // Recomputed rather than reusing the staged task's vShard, keeping dispatch
-    // classification honest, like the MERGE / INSERT SELECT expanders.
     let vshard_id = nodedb_types::CollectionKey::from_qualified_str(
         task.database_id,
         target_collection.as_str(),
@@ -83,8 +82,6 @@ pub(crate) async fn resolve_and_emit_update_from_join_ops(
 
     let mut out: Vec<PhysicalTask> = Vec::with_capacity(resolved.len());
     for (_doc_id, surrogate_u32, body, _old_body) in resolved {
-        // The wire surrogate is never absent: every matched `UPDATE ... FROM`
-        // row is a storage-keyed row.
         let surrogate = nodedb_types::Surrogate::new(surrogate_u32);
         let document_id = derive_document_id(&target_pk, &body, surrogate);
         let pk_bytes = document_id.clone().into_bytes();
@@ -98,15 +95,11 @@ pub(crate) async fn resolve_and_emit_update_from_join_ops(
                 value: body,
                 surrogate,
                 pk_bytes,
-                // Each updated row answers the statement's `RETURNING` from
-                // the row it stages, under the target's read policy.
                 returning: returning.clone(),
                 rls_filters: rls_filters.clone(),
                 rls_write_check: rls_write_check.clone(),
-                // Filled by the caller's sum and period-lock pass. It reads
-                // the stored row, so a join-column rewrite debits the target
-                // the row leaves as well as crediting the one it joins.
                 resolved_sum_targets: Vec::new(),
+                valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
             }),
             post_set_op: PostSetOp::None,
             txn_id: task.txn_id,
@@ -115,99 +108,100 @@ pub(crate) async fn resolve_and_emit_update_from_join_ops(
     Ok(out)
 }
 
-/// Ship source rows and dispatch the shared RESOLVE pass, decoding matched
-/// target rows. Never re-derives the join locally — `collect_update_from_join_rows`
-/// is the single shared classifier.
+/// Stream source batches and run paged `MetaOp::ClassifyStagedWrite`
+/// (`stage_direct: false`) on the target's core.
 async fn resolve_update_rows(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     tenant_id: TenantId,
     task: &PhysicalTask,
 ) -> crate::Result<Vec<ResolvedUpdateRowWire>> {
-    let PhysicalPlan::Document(DocumentOp::UpdateFromJoin {
-        target_collection,
-        source,
-        source_alias,
-        target_join_col,
-        source_join_col,
-        updates,
-        target_filters,
-        rls_write_check,
-        declared_primary_key,
-        target_system_time,
-        ..
-    }) = &task.plan
+    let PhysicalPlan::Document(
+        ref op @ DocumentOp::UpdateFromJoin {
+            ref target_collection,
+            ref source,
+            ref source_join_col,
+            ..
+        },
+    ) = task.plan
     else {
-        // Callers only pass an `UpdateFromJoin` task; a mismatch is a bug.
         return Err(crate::Error::PlanError {
             detail: "resolve_update_rows: resolve on non-UPDATE-FROM task".into(),
         });
     };
+    let txn_id = task.txn_id.ok_or_else(|| crate::Error::Internal {
+        detail: "resolve_update_rows requires active txn_id".into(),
+    })?;
+    let target_vshard = nodedb_types::CollectionKey::from_qualified_str(
+        task.database_id,
+        target_collection.as_str(),
+    )?
+    .vshard();
+    let stage_id = next_stage_id();
+    let dispatch = |t: PhysicalTask| async move {
+        dispatch_on_this_node(
+            state,
+            t.tenant_id,
+            t.database_id,
+            t.vshard_id,
+            t.plan,
+            t.txn_id,
+        )
+        .await
+    };
 
-    // Read the source relation like a SELECT and ship its rows into the plan.
-    // Threading `txn_id` folds the source's own staging overlay.
-    let source_rows = read_source_rows(
-        &SourceReadContext {
+    stage_source_pages(
+        StageSourceInput {
             state,
             identity,
             tenant_id,
             database_id: task.database_id,
-            txn_id: task.txn_id,
+            target_vshard,
+            txn_id,
+            stage_id,
+            source,
+            source_label: source.label(),
+            source_join_col,
+            source_read_txn_id: Some(txn_id),
+            local_only: false,
         },
-        source,
+        &dispatch,
     )
-    .await?;
+    .await
+    .map_err(staging_gate_to_error)?;
 
-    // Phase 1: dispatch the read-only RESOLVE pass against the target's core.
-    let resolve_plan = PhysicalPlan::Document(DocumentOp::ResolveWrite(Box::new(
-        DocumentOp::UpdateFromJoin {
-            target_collection: target_collection.clone(),
-            source: source.clone(),
-            source_alias: source_alias.clone(),
-            target_join_col: target_join_col.clone(),
-            source_join_col: source_join_col.clone(),
-            updates: updates.clone(),
-            target_filters: target_filters.clone(),
-            returning: None,
-            source_rows: Some(source_rows),
-            // Read-only: emits no rows, writes nothing, so neither policy gates here.
-            rls_filters: Vec::new(),
-            // Statement's injected write predicate, carried unchanged.
-            rls_write_check: rls_write_check.clone(),
-            // Writes nothing, so folds no materialized-sum delta.
-            resolved_sum_targets: Vec::new(),
-            declared_primary_key: declared_primary_key.clone(),
-            // The block's snapshot: the target rows match at it with the
-            // transaction's staged writes merged on top.
-            target_system_time: *target_system_time,
-        },
-    )));
-    // Passing `txn_id` lets the target scan fold rows this transaction staged earlier.
-    let resolve_resp = dispatch_local(
-        state,
-        tenant_id,
-        task.database_id,
-        target_collection.as_str(),
-        resolve_plan,
-        task.txn_id,
-    )
-    .await?;
-    // A refused resolve keeps its Data-Plane code.
-    let payload =
-        crate::control::server::shared::response_payload::payload_or_typed_error(resolve_resp)?;
-    decode_resolved_update_rows(&payload)
-}
+    let max_part_bytes = state.redo_chunks.limits().max_entry_bytes as u64;
+    let mut rows = Vec::new();
+    let mut part: u32 = 0;
+    loop {
+        let page = dispatch_classify_page(
+            ClassifyPageInput {
+                state,
+                tenant_id,
+                database_id: task.database_id,
+                target_vshard,
+                txn_id,
+                stage_id,
+                op,
+                part,
+                max_part_bytes,
+                stage_direct: false,
+                local_only: false,
+            },
+            &dispatch,
+        )
+        .await
+        .map_err(staging_gate_to_error)?;
 
-/// Decode the RESOLVE pass payload (a msgpack `Vec<ResolvedUpdateRowWire>`;
-/// see `encode_resolved_update_rows`).
-pub(crate) fn decode_resolved_update_rows(
-    payload: &[u8],
-) -> crate::Result<Vec<ResolvedUpdateRowWire>> {
-    if payload.is_empty() {
-        return Ok(Vec::new());
+        for (doc_id, surrogate, body, old_body, _ordinal) in page.updates {
+            rows.push((doc_id, surrogate, body, old_body));
+        }
+        if page.eof {
+            break;
+        }
+        part = part.checked_add(1).ok_or_else(|| crate::Error::Internal {
+            detail: "ClassifyStagedWrite part overflow".into(),
+        })?;
     }
-    zerompk::from_msgpack(payload).map_err(|e| crate::Error::Serialization {
-        format: "msgpack".into(),
-        detail: format!("update-from-join resolve rows: {e}"),
-    })
+    Ok(rows)
 }

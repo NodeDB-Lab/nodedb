@@ -11,16 +11,6 @@ use crate::harness::TestServer;
 const USER: &str = "startup_db_user";
 const PASSWORD: &str = "startup-db-pw";
 
-async fn create_user(server: &TestServer) {
-    server
-        .client
-        .simple_query(&format!(
-            "CREATE USER {USER} WITH PASSWORD '{PASSWORD}' ROLE readonly"
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("CREATE USER {USER}: {e}"));
-}
-
 async fn connect(
     server: &TestServer,
     database: &str,
@@ -51,7 +41,7 @@ fn assert_fatal_3d000(error: &tokio_postgres::Error, context: &str) {
 #[tokio::test]
 async fn an_unknown_startup_database_refuses_the_connection() {
     let server = TestServer::start().await;
-    create_user(&server).await;
+    server.create_user(USER, PASSWORD, "readonly").await;
 
     let (client, handle) = match connect(&server, "no_such_database").await {
         Err(error) => {
@@ -76,7 +66,7 @@ async fn an_unknown_startup_database_refuses_the_connection() {
 #[tokio::test]
 async fn a_known_startup_database_answers_each_statement_with_its_own_reply() {
     let server = TestServer::start().await;
-    create_user(&server).await;
+    server.create_user(USER, PASSWORD, "readonly").await;
 
     let (client, handle) = connect(&server, "default")
         .await

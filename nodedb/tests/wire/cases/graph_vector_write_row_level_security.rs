@@ -36,21 +36,6 @@ use nodedb_types::id::{DatabaseId, VShardId};
 
 const PASSWORD: &str = "graph-vector-write-rls-secret-42";
 
-/// The least privilege that can run the statements under test, so a denial is
-/// the policy's doing and not the RBAC layer's.
-const ROLE: &str = "readwrite";
-
-async fn create_user(server: &TestServer, user: &str) {
-    server
-        .exec(&format!("CREATE USER {user} PASSWORD '{PASSWORD}'"))
-        .await
-        .unwrap_or_else(|e| panic!("create user {user}: {e}"));
-    server
-        .exec(&format!("GRANT ROLE {ROLE} TO {user}"))
-        .await
-        .unwrap_or_else(|e| panic!("grant {ROLE} to {user}: {e}"));
-}
-
 /// Restrict writes on `collection` to rows the authenticated principal owns.
 async fn write_policy(server: &TestServer, policy: &str, collection: &str) {
     server
@@ -150,7 +135,7 @@ async fn a_violating_edge_insert_is_rejected_and_a_conforming_one_succeeds() {
         .exec("CREATE COLLECTION g_rls_ins")
         .await
         .expect("create edge collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "g_rls_ins_owner", "g_rls_ins").await;
 
     assert_rls_denied(
@@ -182,7 +167,7 @@ async fn an_edge_without_properties_is_rejected_under_a_write_policy() {
         .exec("CREATE COLLECTION g_rls_bare")
         .await
         .expect("create edge collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "g_rls_bare_owner", "g_rls_bare").await;
 
     assert_rls_denied(
@@ -219,7 +204,7 @@ async fn deleting_an_edge_the_policy_excludes_is_rejected() {
         .exec(&insert_edge("g_rls_del", "c", "d", user))
         .await
         .expect("seed the edge owned by the caller");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "g_rls_del_owner", "g_rls_del").await;
 
     assert_rls_denied(
@@ -255,7 +240,7 @@ async fn a_violating_vector_primary_insert_is_rejected_and_a_conforming_one_succ
         )
         .await
         .expect("create vector-primary collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "v_rls_ins_owner", "v_rls_ins").await;
 
     assert_rls_denied(
@@ -299,7 +284,7 @@ async fn a_vector_write_omitting_the_governed_column_is_denied() {
         )
         .await
         .expect("create vector-primary collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "v_rls_omit_owner", "v_rls_omit").await;
 
     assert_rls_denied(
@@ -344,7 +329,7 @@ async fn a_document_insert_carrying_from_and_to_is_gated_once() {
         .exec("CREATE COLLECTION d_rls_edge")
         .await
         .expect("create document collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     write_policy(&server, "d_rls_edge_owner", "d_rls_edge").await;
 
     let ok_src = node_in_collection_shard("d_rls_edge", "ok_src_");
@@ -403,7 +388,7 @@ async fn collections_without_a_write_policy_are_unaffected() {
         )
         .await
         .expect("create vector-primary collection");
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
 
     run_as(
         &server,

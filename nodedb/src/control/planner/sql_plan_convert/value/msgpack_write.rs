@@ -113,11 +113,14 @@ pub(crate) fn write_msgpack_value_with(
                 buf.push(0xCF);
                 buf.extend_from_slice(&u.to_be_bytes());
             }
-            // Any other decimal is the msgpack string of its canonical text.
-            // The Data Plane strict encoder accepts Value::String for Decimal
-            // columns and coerces via rust_decimal::Decimal::from_str, and
-            // json_from_msgpack / value_from_msgpack decode it without loss.
-            None => write_msgpack_str(buf, &d.to_string()),
+            // Any other decimal is the decimal ext: `fixext16`, type 5, the
+            // 16 bytes of `Decimal::serialize`. Every reader decodes it to
+            // `Value::Decimal` with its scale, so a stored decimal stays a
+            // decimal.
+            None => {
+                buf.extend_from_slice(&[0xD8, nodedb_types::json_msgpack::EXT_DECIMAL as u8]);
+                buf.extend_from_slice(&d.serialize());
+            }
         },
         // A plain map has no UUID kind: the canonical text. A row that must
         // keep the UUID typed is written as a native object instead, see
@@ -225,7 +228,8 @@ mod tests {
     }
 
     /// A literal past `i64::MAX` that fits `u64` is a msgpack `uint64` and
-    /// reads back as the same exact value. Any other decimal stays text.
+    /// reads back as the same exact value. Any other decimal is the decimal
+    /// ext and reads back as the same decimal, scale included.
     #[test]
     fn wide_integer_decimal_is_uint64() {
         let wide = rust_decimal::Decimal::from(u64::MAX);
@@ -238,11 +242,13 @@ mod tests {
         );
 
         let mut buf = Vec::new();
-        let fractional = rust_decimal::Decimal::from_str_exact("1.5").unwrap();
+        let fractional = rust_decimal::Decimal::from_str_exact("1.50").unwrap();
         write_msgpack_value(&mut buf, &SqlValue::Decimal(fractional)).unwrap();
-        let mut expected = Vec::new();
-        write_msgpack_str(&mut expected, "1.5");
-        assert_eq!(buf, expected);
+        assert_eq!(buf.first(), Some(&0xD8));
+        assert_eq!(
+            nodedb_types::value_from_msgpack(&buf).unwrap(),
+            nodedb_types::Value::Decimal(fractional)
+        );
     }
 
     #[test]

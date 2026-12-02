@@ -11,6 +11,7 @@ use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
 use crate::planner::group_by::{convert_group_by_with_projection, group_by_output_aliases};
 use crate::planner::grouping_sets::expand_group_by;
 use crate::resolver::columns::TableScope;
+use crate::temporal::TemporalScope;
 use crate::types::{AggOutputSlot, AggregateExpr, ColumnInfo, Filter, SqlExpr};
 
 /// The planned aggregate clauses of a SELECT.
@@ -38,15 +39,17 @@ pub struct AggregateClauses {
 /// `table_columns` holds the declared columns of a single-collection
 /// source, so a GROUP BY name that is an input column wins over a SELECT
 /// alias. A join passes an empty slice. `order_by` is the enclosing query's
-/// ORDER BY, read only to learn whether it names an aggregate of its own.
+/// ORDER BY, read to detect ORDER BY aggregates and collect functionally
+/// dependent columns of primary-key-grouped relations.
 pub fn plan_aggregate_clauses(
     select: &ast::Select,
     order_by: Option<&ast::OrderBy>,
     table_columns: &[ColumnInfo],
     scope: &TableScope,
+    temporal: &TemporalScope,
     functions: &FunctionRegistry,
 ) -> Result<AggregateClauses> {
-    let (group_by, grouping_sets) = match expand_group_by(&select.group_by, scope)? {
+    let (mut group_by, mut grouping_sets) = match expand_group_by(&select.group_by, scope)? {
         Some(expansion) => (expansion.canonical_keys, Some(expansion.grouping_sets)),
         None => (
             convert_group_by_with_projection(
@@ -58,6 +61,15 @@ pub fn plan_aggregate_clauses(
             None,
         ),
     };
+    super::group_pk_dep::expand_group_by_pk_deps(
+        select,
+        order_by,
+        &mut group_by,
+        &mut grouping_sets,
+        scope,
+        functions,
+        temporal,
+    );
 
     let mut aggregates =
         super::aggregate::extract_aggregates_from_projection(&select.projection, functions, scope)?;
@@ -65,9 +77,14 @@ pub fn plan_aggregate_clauses(
     // HAVING binds to the aggregates' computed output keys. An aggregate it
     // alone introduces is appended so it is computed.
     let having = match &select.having {
-        Some(expr) => {
-            super::having::plan_having(expr, &select.projection, &mut aggregates, functions, scope)?
-        }
+        Some(expr) => super::having::plan_having(
+            expr,
+            &select.projection,
+            &group_by,
+            &mut aggregates,
+            functions,
+            scope,
+        )?,
         None => Vec::new(),
     };
     let hidden_aggregates = aggregates.len() > projected

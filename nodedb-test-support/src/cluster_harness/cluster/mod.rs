@@ -13,6 +13,7 @@
 
 mod bringup;
 mod convergence;
+mod faults;
 mod leadership;
 mod lease;
 mod membership;

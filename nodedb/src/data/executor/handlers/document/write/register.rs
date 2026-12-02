@@ -47,6 +47,15 @@ pub(in crate::data::executor) struct RegisterDocumentCollectionParams<'a> {
     /// The collection's catalog incarnation, which its CRDT document's Loro
     /// peer id derives from.
     pub incarnation: nodedb_types::Hlc,
+    /// Content digest of the config, computed on the Control Plane.
+    pub digest: u64,
+    /// Every column `ALTER ... ADD COLUMN` added to a columnar, timeseries
+    /// or spatial collection. Empty for every other collection.
+    pub added_columns: &'a [nodedb_types::columnar::ColumnDef],
+    /// Columns an open transaction added and has not committed. Stored on
+    /// the config for that transaction's staged writes and reads, never
+    /// adopted.
+    pub pending: Option<&'a nodedb_physical::physical_plan::PendingColumns>,
 }
 
 impl CoreLoop {
@@ -76,6 +85,9 @@ impl CoreLoop {
             declared_key,
             text_fields,
             incarnation,
+            digest,
+            added_columns,
+            pending,
         } = params;
         let mode_label = match storage_mode {
             nodedb_physical::physical_plan::StorageMode::Schemaless => "document_schemaless",
@@ -103,33 +115,57 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, crate::Error::from(e)),
         };
 
+        // The fields the wire form fixes map in the one place a config pin
+        // decode maps them too.
+        let wire = nodedb_physical::physical_plan::DocConfigWire {
+            bitemporal,
+            crdt_enabled,
+            enforcement: enforcement.clone(),
+            storage_mode: storage_mode.clone(),
+            index_paths: indexes.to_vec(),
+            declared_key: declared_key.map(str::to_string),
+            vector_primary: vector_primary.cloned(),
+            declared_columns: declared_columns.to_vec(),
+            vector_fields: vector_fields.to_vec(),
+        };
+        let crate::data::executor::handlers::document::write::WireConfigFields {
+            index_paths,
+            crdt_enabled,
+            storage_mode: registered_mode,
+            enforcement: registered_enforcement,
+            bitemporal,
+            vector_primary,
+            vector_fields,
+            declared_columns,
+            declared_key,
+            type_guards,
+        } = crate::data::executor::handlers::document::write::WireConfigFields::from_wire(
+            wire,
+            user_collection,
+        );
         // Struct literal with every field named — never `..Default::default()`.
         // A `CollectionConfig` field left unassigned here would make the
         // attribute silently absent on every registered collection instead of
         // failing to compile.
         let config = crate::engine::document::store::CollectionConfig {
             name: collection.to_string(),
-            index_paths: indexes
-                .iter()
-                .map(crate::engine::document::store::IndexPath::from_registered)
-                .collect(),
+            index_paths,
             crdt_enabled,
-            storage_mode: storage_mode.clone(),
-            enforcement: enforcement.clone(),
+            storage_mode: registered_mode,
+            enforcement: registered_enforcement,
             bitemporal,
             conflict_policy: conflict_policy.map(str::to_string),
             timeseries: timeseries.map(|ts| Box::new(ts.clone())),
-            vector_primary: vector_primary.map(|vp| Box::new(vp.clone())),
-            vector_fields: vector_fields.to_vec(),
-            declared_columns: declared_columns.to_vec(),
-            declared_key: declared_key.map(str::to_string),
+            vector_primary,
+            vector_fields,
+            declared_columns,
+            declared_key,
             text_fields: text_fields.clone(),
-            type_guards:
-                crate::data::executor::enforcement::typeguard::CompiledTypeGuard::compile_all(
-                    user_collection,
-                    &enforcement.type_guards,
-                ),
+            type_guards,
             incarnation,
+            digest,
+            added_columns: added_columns.to_vec(),
+            pending: pending.cloned(),
         };
 
         // The analyzer and fuzzy default the collection's full-text records
@@ -202,9 +238,26 @@ impl CoreLoop {
             return self.response_error(task, ErrorCode::from(e));
         }
 
+        // A column `ALTER ... ADD COLUMN` added joins the live engine of a
+        // columnar, spatial or timeseries collection, so a read or write
+        // after the ALTER sees it. Each adopt checks before it changes
+        // anything, so a refused one leaves the engines as they were.
+        if !added_columns.is_empty()
+            && let Err(e) = self.adopt_added_columns(&config_key, timeseries, added_columns)
+        {
+            warn!(
+                core = self.core_id,
+                %collection,
+                error = %e,
+                "added columns did not join the live engine on register"
+            );
+            self.undo_register(config_key, previous_config, replaced_policy);
+            return self.response_error(task, ErrorCode::from(e));
+        }
+
         // The tenant's CRDT engine derives the collection's Loro peer id from
-        // its incarnation. An engine created later binds it from
-        // `doc_configs` (`get_crdt_engine`).
+        // its incarnation. An engine created later reads it from `doc_configs`
+        // (`get_crdt_engine`).
         if self
             .crdt_engines
             .contains_key(&(task.request.database_id, crate::types::TenantId::new(tid)))
@@ -223,7 +276,7 @@ impl CoreLoop {
 
     /// Put back what a refused register replaced. A `None` config removes the
     /// config the register installed. `replaced_policy` is `Some` when the
-    /// register set a policy, and holds the policy it replaced, if any.
+    /// register set a policy, and holds the policy it replaced.
     fn undo_register(
         &mut self,
         key: (crate::types::DatabaseId, crate::types::TenantId, String),
@@ -303,6 +356,9 @@ mod tests {
                 declared_key: None,
                 text_fields: &nodedb_physical::physical_plan::TextFieldSet::default(),
                 incarnation: nodedb_types::Hlc::new(hlc, 0),
+                digest: 0,
+                added_columns: &[],
+                pending: None,
             },
         )
         .status
@@ -409,6 +465,64 @@ mod tests {
         );
 
         assert_eq!(registered_policy(&core), None);
+    }
+
+    /// Register a CRDT document collection named `COLLECTION` with the given
+    /// bitemporal flag.
+    fn register_crdt(core: &mut CoreLoop, bitemporal: bool) -> Status {
+        let task = make_default_task();
+        core.execute_register_document_collection(
+            &task,
+            RegisterDocumentCollectionParams {
+                tid: TID,
+                collection: COLLECTION,
+                indexes: &[],
+                crdt_enabled: true,
+                storage_mode: &StorageMode::Schemaless,
+                enforcement: &EnforcementOptions::default(),
+                bitemporal,
+                conflict_policy: None,
+                timeseries: None,
+                vector_primary: None,
+                vector_fields: &[],
+                declared_columns: &[],
+                declared_key: None,
+                text_fields: &nodedb_physical::physical_plan::TextFieldSet::default(),
+                incarnation: nodedb_types::Hlc::new(1, 0),
+                digest: 0,
+                added_columns: &[],
+                pending: None,
+            },
+        )
+        .status
+    }
+
+    fn config_marks_bitemporal(core: &CoreLoop) -> bool {
+        core.doc_configs
+            .get(&key())
+            .expect("registered config")
+            .bitemporal
+    }
+
+    /// The bitemporal flag lives on the collection config only. A register on
+    /// a present engine records it, and a re-register with `false` clears it.
+    /// The undo puts the replaced config back.
+    #[test]
+    fn register_records_the_bitemporal_flag_on_the_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req_tx, _resp_rx) = make_core_with_dir(dir.path());
+        core.get_crdt_engine(DatabaseId::DEFAULT, TenantId::new(TID))
+            .expect("crdt engine");
+
+        assert_eq!(register_crdt(&mut core, true), Status::Ok);
+        assert!(config_marks_bitemporal(&core));
+        let bitemporal_config = core.doc_configs.get(&key()).cloned();
+
+        assert_eq!(register_crdt(&mut core, false), Status::Ok);
+        assert!(!config_marks_bitemporal(&core));
+
+        core.undo_register(key(), bitemporal_config, None);
+        assert!(config_marks_bitemporal(&core));
     }
 
     /// A first register refused by its cache build installs no config.

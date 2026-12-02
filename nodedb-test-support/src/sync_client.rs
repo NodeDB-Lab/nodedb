@@ -47,18 +47,43 @@ pub enum SchemaOutcome {
 /// A connected, handshake-completed sync WebSocket test client.
 pub struct SyncTestClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
-    producer_id: u64,
-    epoch: u64,
-    next_seq: u64,
+    pub(crate) producer_id: u64,
+    pub(crate) epoch: u64,
+    pub(crate) next_seq: u64,
+    /// The per-user delta signing key the handshake issued. All zeros when
+    /// the server issued none.
+    pub(crate) delta_signing_key: [u8; 32],
     /// The `creation_hlc` of every collection the server announced.
     incarnations: HashMap<String, Hlc>,
 }
+
+pub use crate::sync_client_signed::SignedValidTime;
+
+/// The signature fields of one pushed delta.
+pub(crate) struct DeltaSignature {
+    pub(crate) device_id: u64,
+    pub(crate) signature: [u8; 32],
+}
+
+pub(crate) use crate::sync_client_envelope::DeltaEnvelope;
 
 impl SyncTestClient {
     /// Connect to `addr` and perform the Trust-mode handshake as a non-Lite
     /// client: no `lite_id`, so the server assigns no durable producer id.
     pub async fn connect(addr: SocketAddr) -> Result<Self, String> {
-        Self::connect_with_lite_id(addr, String::new(), 0).await
+        Self::connect_with_lite_id(addr, String::new(), String::new(), 0).await
+    }
+
+    /// Connect as a Lite client that authenticates with the bearer token
+    /// `jwt`. Only a token-authenticated session on a node with an encrypted
+    /// WAL receives a delta signing key. A Trust-mode session never does.
+    pub async fn connect_as_lite_with_token(
+        addr: SocketAddr,
+        jwt: &str,
+        lite_id: &str,
+        epoch: u64,
+    ) -> Result<Self, String> {
+        Self::connect_with_lite_id(addr, jwt.to_string(), lite_id.to_string(), epoch).await
     }
 
     /// Connect as a Lite client with a durable identity.
@@ -72,7 +97,7 @@ impl SyncTestClient {
         lite_id: &str,
         epoch: u64,
     ) -> Result<Self, String> {
-        Self::connect_with_lite_id(addr, lite_id.to_string(), epoch).await
+        Self::connect_with_lite_id(addr, String::new(), lite_id.to_string(), epoch).await
     }
 
     /// The durable producer id the server assigned to this connection, or `0`
@@ -83,6 +108,7 @@ impl SyncTestClient {
 
     async fn connect_with_lite_id(
         addr: SocketAddr,
+        jwt_token: String,
         lite_id: String,
         epoch: u64,
     ) -> Result<Self, String> {
@@ -92,7 +118,7 @@ impl SyncTestClient {
             .map_err(|e| format!("connect_async({url}) failed: {e}"))?;
 
         let handshake = HandshakeMsg {
-            jwt_token: String::new(),
+            jwt_token,
             vector_clock: HashMap::new(),
             subscribed_shapes: Vec::new(),
             client_version: "test".to_string(),
@@ -123,8 +149,44 @@ impl SyncTestClient {
             producer_id: ack.producer_id,
             epoch: ack.accepted_epoch,
             next_seq: 1,
+            delta_signing_key: ack.delta_signing_key,
             incarnations: HashMap::new(),
         })
+    }
+
+    /// The per-user delta signing key the handshake issued. All zeros when
+    /// the server issued none.
+    pub fn delta_signing_key(&self) -> [u8; 32] {
+        self.delta_signing_key
+    }
+
+    /// Push one unsigned delta whose envelope names the valid interval
+    /// `(valid_from_ms, valid_until_ms)`, on the next stream sequence
+    /// number, and wait for its ack or reject.
+    pub async fn push_delta_with_valid_time(
+        &mut self,
+        collection: &str,
+        document_id: &str,
+        ids: (u64, u64),
+        delta: Vec<u8>,
+        valid_time: (Option<i64>, Option<i64>),
+    ) -> Result<DeltaOutcome, String> {
+        let (peer_id, mutation_id) = ids;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let unsigned = DeltaSignature {
+            device_id: 0,
+            signature: [0; 32],
+        };
+        self.send_delta(
+            collection,
+            document_id,
+            (peer_id, mutation_id, seq),
+            delta,
+            unsigned,
+            DeltaEnvelope::interval(valid_time),
+        )
+        .await
     }
 
     /// Push one delta for `(collection, document_id)` on the next stream
@@ -161,7 +223,44 @@ impl SyncTestClient {
         seq: u64,
         delta: Vec<u8>,
     ) -> Result<DeltaOutcome, String> {
+        let unsigned = DeltaSignature {
+            device_id: 0,
+            signature: [0; 32],
+        };
+        self.send_delta(
+            collection,
+            document_id,
+            (peer_id, mutation_id, seq),
+            delta,
+            unsigned,
+            DeltaEnvelope::default(),
+        )
+        .await
+    }
+
+    /// Send one delta with `signature` and wait for its ack or reject.
+    /// `ids` is `(peer_id, mutation_id, seq)`. `envelope` holds the interval
+    /// and the interval-only flag the push sends.
+    pub(crate) async fn send_delta(
+        &mut self,
+        collection: &str,
+        document_id: &str,
+        ids: (u64, u64, u64),
+        delta: Vec<u8>,
+        signature: DeltaSignature,
+        envelope: DeltaEnvelope,
+    ) -> Result<DeltaOutcome, String> {
+        let (peer_id, mutation_id, seq) = ids;
+        let DeltaEnvelope {
+            valid_from_ms,
+            valid_until_ms,
+            interval_only,
+        } = envelope;
         let collection_incarnation = self.incarnation(collection).await?;
+        let device_sent_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
         let push = DeltaPushMsg {
             collection: collection.to_string(),
             document_id: document_id.to_string(),
@@ -169,12 +268,15 @@ impl SyncTestClient {
             delta,
             peer_id,
             mutation_id,
-            device_valid_time_ms: None,
+            valid_from_ms,
+            valid_until_ms,
+            interval_only,
+            device_sent_ms,
             producer_id: self.producer_id,
             epoch: self.epoch,
             seq,
-            device_id: 0,
-            delta_signature: [0; 32],
+            device_id: signature.device_id,
+            delta_signature: signature.signature,
             collection_incarnation,
         };
         let frame = SyncFrame::try_encode(SyncMessageType::DeltaPush, &push)

@@ -44,6 +44,7 @@
 //! - `0x97` ArrayCatchupRequest (client → server)
 //! - `0x98` ArrayOpResults (server → client)
 //! - `0x99` ArrayAdvisoryRefused (server → client)
+//! - `0x9A` ArrayCatchupComplete (server → client)
 //! - `0xA0` ColumnarInsert (client → server)
 //! - `0xA1` ColumnarInsertAck (server → client)
 //! - `0xA2` VectorInsert (client → server)
@@ -60,6 +61,8 @@
 //! - `0xAD` SpatialDeleteAck (server → client)
 //! - `0xAE` KvPush (client → server)
 //! - `0xAF` KvPushAck (server → client)
+//! - `0xB0` ColumnarDelete (client → server)
+//! - `0xB1` ColumnarDeleteAck (server → client)
 //! - `0xFF` Ping/Pong (bidirectional)
 
 pub mod ack_result;
@@ -71,6 +74,7 @@ pub mod columnar;
 pub mod database_resync;
 pub mod delta;
 pub mod frame;
+pub mod frame_error;
 pub mod fts;
 pub mod kv;
 pub mod presence;
@@ -87,19 +91,23 @@ pub mod vector;
 pub use ack_result::{SyncAckResult, SyncOutcome};
 pub use ack_status::AckStatus;
 pub use array::{
-    ArrayAckMsg, ArrayAdvisoryKind, ArrayAdvisoryRefusedMsg, ArrayCatchupRequestMsg,
-    ArrayDeltaBatchMsg, ArrayDeltaMsg, ArrayOpOutcome, ArrayOpResult, ArrayOpResultsMsg,
-    ArrayRejectClass, ArrayRejectMsg, ArrayRejectReason, ArraySchemaSyncMsg, ArraySnapshotChunkMsg,
-    ArraySnapshotMsg,
+    ArrayAckMsg, ArrayAdvisoryKind, ArrayAdvisoryRefusedMsg, ArrayCatchupCompleteMsg,
+    ArrayCatchupRequestMsg, ArrayDeltaBatchMsg, ArrayDeltaMsg, ArrayOpOutcome, ArrayOpResult,
+    ArrayOpResultsMsg, ArrayRejectClass, ArrayRejectMsg, ArrayRejectReason, ArraySchemaSyncMsg,
+    ArraySnapshotChunkMsg, ArraySnapshotMsg,
 };
 pub use collection_schema::{CollectionDescriptor, CollectionSchemaSyncMsg};
 pub use collection_schema_reject::{CollectionSchemaRefusal, CollectionSchemaRejectMsg};
-pub use columnar::{ColumnarInsertAckMsg, ColumnarInsertMsg};
+pub use columnar::{
+    ColumnarDeleteAckMsg, ColumnarDeleteMsg, ColumnarDeleteOp, ColumnarInsertAckMsg,
+    ColumnarInsertMsg,
+};
 pub use database_resync::{DatabaseResyncMsg, DatabaseResyncReason};
 pub use delta::{
     CollectionPurgedMsg, DeltaAckMsg, DeltaPushMsg, DeltaRejectMsg, RowOp, RowPushMsg,
 };
 pub use frame::{SyncFrame, SyncMessageType};
+pub use frame_error::FrameDecodeError;
 pub use fts::{FtsDeleteAckMsg, FtsDeleteMsg, FtsIndexAckMsg, FtsIndexMsg};
 pub use kv::{KvPushAckMsg, KvPushMsg, KvPushOp, RowPushRefusal, RowPushRejectMsg};
 pub use presence::{PeerPresence, PresenceBroadcastMsg, PresenceLeaveMsg, PresenceUpdateMsg};
@@ -110,10 +118,10 @@ pub use session::{
     TokenRefreshAckMsg, TokenRefreshMsg, TokenRefreshRequiredMsg,
 };
 pub use shape::{
-    CollectionResyncMsg, ShapeDeltaMsg, ShapeSnapshotMsg, ShapeSubscribeMsg, ShapeUnsubscribeMsg,
-    VectorClockSyncMsg,
+    CollectionResyncMsg, DEFINITION_FAMILIES, RowValidInterval, ShapeDeltaMsg, ShapeSnapshotMsg,
+    ShapeSubscribeMsg, ShapeUnsubscribeMsg, VectorClockSyncMsg,
 };
-pub use shape_snapshot_reject::{ShapeSnapshotRefusal, ShapeSnapshotRejectMsg};
+pub use shape_snapshot_reject::{ShapeRefusalClass, ShapeSnapshotRefusal, ShapeSnapshotRejectMsg};
 pub use spatial::{SpatialDeleteAckMsg, SpatialDeleteMsg, SpatialInsertAckMsg, SpatialInsertMsg};
 pub use stream_id::{EngineKind, stream_id_for};
 pub use timeseries::{DefinitionSyncMsg, TimeseriesAckMsg, TimeseriesPushMsg};

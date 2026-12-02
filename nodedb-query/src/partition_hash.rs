@@ -10,13 +10,13 @@
 //! shared, pure function — rather than duplicating it per plane — makes that
 //! invariant impossible to drift.
 //!
-//! Hashing rule (must match the join's hash-index key identity exactly):
-//! hash the canonical identity [`join_key_identity`] gives the row's key
-//! values. Numbers equal by exact value (`5`, `5.0`, `5.00`, `-0.0` and
-//! `0.0`) share it, and so do a plain and a native row with equivalent key
-//! values, so they route to the same partition. A missing field reads as
-//! NULL, so a NULL-key row routes deterministically; the join then matches
-//! it with no row.
+//! Hashing rule: hash the route key [`crate::join_match::join_route_key`] gives the row's key
+//! values. Two values `Value::sql_order` reports equal share it: numbers
+//! equal by exact value (`5`, `5.0`, `5.00`, `-0.0` and `0.0`), text and the
+//! number it reads as (`'5'` and `5`), and a plain and a native row with
+//! equivalent key values. So every pair of rows that can match routes to
+//! the same partition. A NULL, or a value that equals nothing, routes to
+//! one fixed key; the join then matches it with no row.
 //!
 //! Only the key VALUES are hashed (never the field names), in `keys` order.
 //! Uses [`std::hash::DefaultHasher`] (deterministic, fixed keys) rather than
@@ -26,7 +26,7 @@
 use std::hash::Hasher;
 
 use crate::expr::EvalError;
-use crate::msgpack_scan::join_key_identity;
+use crate::msgpack_scan::hash_join_route;
 
 /// Fixed-seed partition hash over `doc`'s `keys` values (seed `0`).
 ///
@@ -39,7 +39,7 @@ pub fn partition_hash<S: AsRef<str>>(doc: &[u8], keys: &[S]) -> Result<u64, Eval
 }
 
 /// Seeded variant of [`partition_hash`] for RECURSIVE re-partitioning of a
-/// skewed partition. The seed is mixed in BEFORE the key identity so the same
+/// skewed partition. The seed is mixed in BEFORE the route key so the same
 /// `(seed, keys)` pair on build and probe sides produces matching routing while
 /// a fresh seed redistributes distinct keys across sub-buckets.
 pub fn partition_hash_seeded<S: AsRef<str>>(
@@ -47,10 +47,9 @@ pub fn partition_hash_seeded<S: AsRef<str>>(
     keys: &[S],
     seed: u64,
 ) -> Result<u64, EvalError> {
-    let identity = join_key_identity(doc, keys)?;
     let mut hasher = std::hash::DefaultHasher::new();
     hasher.write_u64(seed);
-    hasher.write(identity.as_bytes());
+    hash_join_route(&mut hasher, doc, keys)?;
     Ok(hasher.finish())
 }
 
@@ -153,6 +152,8 @@ mod tests {
         assert_eq!(route(Value::Decimal("5.00".parse().unwrap())), five);
         assert_eq!(route(Value::Float(-0.0)), route(Value::Integer(0)));
         assert_eq!(route(Value::Null), route(Value::Null));
+        assert_eq!(route(Value::String("5".into())), five);
+        assert_eq!(route(Value::String("5.0".into())), five);
     }
 
     #[test]

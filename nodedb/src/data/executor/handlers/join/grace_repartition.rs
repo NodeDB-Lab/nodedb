@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 
 use super::grace_partitioner::partition_hash_seeded;
 use super::spill::SpillPartitionWriter;
+use crate::data::executor::handlers::spill::SpillLease;
 use crate::data::io::uring_seq_reader::UringSeqReader;
 
 /// Read backend for a spilled partition: io_uring streaming on Linux, blocking
@@ -206,6 +207,7 @@ pub(super) fn repartition_side<S: AsRef<str>>(
     sub_p: usize,
     sub_dir: &Path,
     side_tag: &str,
+    lease: &mut SpillLease,
 ) -> crate::Result<Vec<PartitionSource>> {
     std::fs::create_dir_all(sub_dir).map_err(|e| crate::Error::Storage {
         engine: "grace-repartition".into(),
@@ -224,7 +226,7 @@ pub(super) fn repartition_side<S: AsRef<str>>(
         writers
             .get_mut(sp)
             .ok_or_else(|| sub_index_error(sp, sub_p))?
-            .append_row(value)
+            .append_row_charged(value, Some(lease))
     })?;
     let mut out = Vec::with_capacity(sub_p);
     for w in writers {

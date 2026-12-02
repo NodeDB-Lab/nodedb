@@ -64,10 +64,22 @@ pub(super) fn inject_crdt(ctx: &RlsCtx<'_>, op: &mut CrdtOp) -> crate::Result<()
             collection,
             rls_filters,
             ..
+        }
+        | CrdtOp::DocDeleteMany {
+            collection,
+            rls_filters,
+            ..
         } => {
             ctx.set_post_filters(collection, rls_filters)?;
             ctx.refuse_if_write_policy(collection, MERGED_IMAGE_REASON)
         }
+
+        // Refuse: removes every row without reading one, so no image the
+        // policy can be evaluated against exists.
+        CrdtOp::DocTruncate { collection, .. } => ctx.refuse_if_write_policy(
+            collection,
+            "a truncate removes every row without reading one, so no row image is available",
+        ),
 
         // Refuse: every one of these persists a state produced by merging a
         // delta, a list edit, a snapshot, or a historical version into the
@@ -157,6 +169,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn doc_delete_many_receives_the_policy_filter() {
+        let store = store_with_read_policy("notes");
+        let mut plan = PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "notes",
+            ),
+            targets: vec![nodedb_physical::physical_plan::CrdtDeleteTarget {
+                document_id: "d1".into(),
+                surrogate: Some(nodedb_types::Surrogate::new(1)),
+            }],
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(inject(&mut plan, &store).is_ok());
+        match &plan {
+            PhysicalPlan::Crdt(CrdtOp::DocDeleteMany { rls_filters, .. }) => {
+                assert!(!rls_filters.is_empty(), "policy filter must be injected")
+            }
+            other => panic!("plan shape changed: {other:?}"),
+        }
+    }
+
     /// What a CRDT write persists is the merge of the submitted change with
     /// the document's existing state, so a write policy refuses the statement
     /// rather than admitting an image the planner never saw.
@@ -175,6 +211,7 @@ mod tests {
             surrogate: nodedb_types::Surrogate::new(1),
             partial: false,
             verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         });

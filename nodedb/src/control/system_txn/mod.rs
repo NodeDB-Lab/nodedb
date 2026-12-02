@@ -13,12 +13,14 @@
 mod data_plane;
 mod joined;
 mod live;
+mod owned;
 mod run;
 mod scope;
 #[cfg(test)]
 mod tests;
 
 pub use self::live::OpenSystemTxn;
+pub use self::owned::OwnedSystemTxn;
 pub use self::run::{
     SystemTxnError, SystemTxnStatement, run_statements_atomically, run_tasks_atomically,
 };

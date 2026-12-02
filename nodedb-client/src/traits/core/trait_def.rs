@@ -172,11 +172,22 @@ pub trait NodeDb: NodeDbGraph {
         default_impls::document_get_as_of_default(collection, id, as_of_ms, valid_time_ms)
     }
 
-    /// Put a document with explicit valid-time bounds.
+    /// Put a document valid over the closed-open interval
+    /// `[valid_from_ms, valid_until_ms)`, in milliseconds since the epoch.
     ///
-    /// Only valid on collections created `WITH (bitemporal=true)`.
-    /// `valid_from_ms` defaults to the system time, `valid_until_ms` to
-    /// open-ended. Implementations without bitemporal writes return `Err`.
+    /// The bounds follow the rule of an INSERT that names `_ts_valid_from`
+    /// and `_ts_valid_until`:
+    /// - Neither bound makes this `document_put`. The put replaces the whole
+    ///   document, so the row is valid for all time, `[i64::MIN, i64::MAX)`.
+    /// - `valid_from_ms` alone is open-ended.
+    /// - `valid_until_ms` alone is refused.
+    /// - `valid_from_ms >= valid_until_ms` is refused as an empty interval.
+    /// - A bound on a collection without `bitemporal=true` is refused.
+    /// - A CRDT collection carries the interval beside the row, never in its
+    ///   body.
+    ///
+    /// A refused put writes nothing. Implementations without bitemporal
+    /// writes return `Err`.
     async fn document_put_with_valid_time(
         &self,
         collection: &str,

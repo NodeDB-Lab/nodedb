@@ -274,9 +274,10 @@ impl CoreLoop {
         if let Some(key) = self.check_vector_direct_index(scope.database_id, scope.tid, spec)? {
             return Ok(key);
         }
+        // The declared width is a verdict, so it reads the judged config. A
+        // pinned stage judges by its proposer's width.
         let declared_dim = self
-            .doc_configs
-            .get(&scope.coll_key)
+            .judged_doc_config(&scope.coll_key)
             .and_then(|config| config.vector_primary.as_ref())
             .map(|primary| primary.dim as usize);
         if let Some(dim) = declared_dim
@@ -518,6 +519,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan,
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -533,6 +535,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         })
     }

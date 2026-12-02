@@ -35,6 +35,11 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::UndefinedFunction { name } => {
             crate::Error::UndefinedFunction { name }
         }
+        // Two typed operands with no comparison operator between them:
+        // `42883`, as PostgreSQL gives it.
+        nodedb_sql::SqlError::UndefinedOperator { .. } => crate::Error::UndefinedOperator {
+            detail: error.to_string(),
+        },
         // A per-row sequence accessor and a search function outside its
         // search plan are refusals, not syntax errors, so they keep SQLSTATE
         // `0A000` rather than the syntax class `42601`.
@@ -78,6 +83,10 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::VectorElementNotNumeric { .. } => crate::Error::DatatypeMismatch {
             detail: error.to_string(),
         },
+        // A WHERE whose value is no boolean: `42804`, as PostgreSQL gives it.
+        nodedb_sql::SqlError::DatatypeMismatch { detail } => {
+            crate::Error::DatatypeMismatch { detail }
+        }
         nodedb_sql::SqlError::InvalidLimitValue { clause, value } => {
             crate::Error::InvalidLimitValue { clause, value }
         }
@@ -89,6 +98,15 @@ pub(crate) fn map_plan_error(
         }
         nodedb_sql::SqlError::UngroupedColumn { column } => {
             crate::Error::UngroupedColumn { column }
+        }
+        nodedb_sql::SqlError::AggregateInClause { clause } => {
+            crate::Error::AggregateInClause { clause }
+        }
+        nodedb_sql::SqlError::InvalidColumnReference { detail, secondary } => {
+            crate::Error::InvalidColumnReference { detail, secondary }
+        }
+        nodedb_sql::SqlError::InvalidFromReference { table } => {
+            crate::Error::InvalidFromReference { table }
         }
         nodedb_sql::SqlError::TextColumn {
             collection,
@@ -129,6 +147,7 @@ pub(crate) fn map_plan_error(
             cte_name,
             max_depth,
         }),
+        nodedb_sql::SqlError::ValidTimeWrite(fault) => crate::Error::from(fault),
         // Statement errors the client must fix: the syntax class `42601`.
         other @ (nodedb_sql::SqlError::Parse { .. }
         | nodedb_sql::SqlError::TypeMismatch { .. }
@@ -140,6 +159,7 @@ pub(crate) fn map_plan_error(
         | nodedb_sql::SqlError::MissingField { .. }
         | nodedb_sql::SqlError::InsertColumnArityMismatch { .. }
         | nodedb_sql::SqlError::PositionalKvInsertUnsupported { .. }
+        | nodedb_sql::SqlError::KvImplicitKeyColumn { .. }
         | nodedb_sql::SqlError::InvalidIdentifier { .. }
         | nodedb_sql::SqlError::ReservedIdentifier { .. }
         | nodedb_sql::SqlError::InvalidRecursiveSetOp { .. }

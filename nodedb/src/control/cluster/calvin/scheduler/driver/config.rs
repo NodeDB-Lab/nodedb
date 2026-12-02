@@ -69,6 +69,11 @@ pub struct SchedulerConfig {
     ///
     /// Default: 100 milliseconds, five default epochs.
     pub restage_backoff_ms: u64,
+    /// Per-transaction received part byte limit above which a multi-part
+    /// Calvin transaction spills its received parts to disk.
+    ///
+    /// Default: 256 KiB. Set to `0` in tests to force spill.
+    pub parts_spill_threshold_bytes: usize,
 }
 
 impl Default for SchedulerConfig {
@@ -92,6 +97,7 @@ impl SchedulerConfig {
             catch_up_window: tuning.catch_up_window,
             restage_attempts: tuning.restage_attempts,
             restage_backoff_ms: tuning.restage_backoff_ms,
+            parts_spill_threshold_bytes: tuning.parts_spill_threshold_bytes,
         }
     }
 
@@ -131,6 +137,7 @@ mod tests {
         assert_eq!(config.catch_up_window, 512);
         assert_eq!(config.restage_attempts, 5);
         assert_eq!(config.restage_backoff_ms, 100);
+        assert_eq!(config.parts_spill_threshold_bytes, 256 * 1024);
     }
 
     /// Each restage waits twice as long as the one before, up to the cap.
@@ -166,6 +173,7 @@ mod tests {
             verdict_stall_warn_ms: 9_000,
             restage_attempts: 2,
             restage_backoff_ms: 7,
+            parts_spill_threshold_bytes: 1024,
             ..CalvinTuning::default()
         };
         let sequencer = SequencerConfig {
@@ -178,5 +186,6 @@ mod tests {
         assert_eq!(config.epoch_duration_ms, 50);
         assert_eq!(config.restage_attempts, 2);
         assert_eq!(config.restage_backoff(0), Duration::from_millis(7));
+        assert_eq!(config.parts_spill_threshold_bytes, 1024);
     }
 }

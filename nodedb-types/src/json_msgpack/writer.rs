@@ -3,10 +3,11 @@
 //! Msgpack serialization for `serde_json::Value` and `nodedb_types::Value`.
 //!
 //! `Value::DateTime` and `Value::NaiveDateTime` are written as the instant
-//! ext (`fixext8`, see `instant_ext`). `Duration`, `Decimal`, and `Geometry`
-//! are written as strings, except a `Decimal` that holds a `u64` above
-//! `i64::MAX`, which is a `uint64`. `Vector` is a float64 array, `ArrayCell`
-//! a map, and `Range` / `Record` are `nil`.
+//! ext (`fixext8`, see `instant_ext`). `Decimal` is the decimal ext
+//! (`fixext16`, type 5, see `scalar_ext`), except a `Decimal` that holds a
+//! `u64` above `i64::MAX`, which is a `uint64`. `Duration` is a string, and
+//! `Geometry` the geometry ext. `Vector` is a float64 array, `ArrayCell` a
+//! map, and `Range` / `Record` are `nil`.
 
 use zerompk::Write;
 
@@ -41,30 +42,28 @@ pub fn value_to_msgpack(value: &crate::Value) -> zerompk::Result<Vec<u8>> {
 /// Serialize `fields` as one standard msgpack map whose keys keep the given
 /// order.
 ///
-/// A `Value::Object` writes its keys in hash order, which differs between
-/// two maps of the same keys. A row whose bytes must be reproducible, or
-/// whose columns must read in a fixed order, is written through this.
+/// A `Value::Object` writes its keys in byte order. A row whose columns
+/// must read in another fixed order is written through this.
 pub fn ordered_map_to_msgpack(fields: &[(&str, &crate::Value)]) -> zerompk::Result<Vec<u8>> {
     zerompk::to_msgpack_vec(&OrderedMapRef(fields))
 }
 
 /// Serialize a `nodedb_types::Value` to plain msgpack that keeps every typed
-/// scalar typed: [`value_to_msgpack`], except a UUID is the UUID ext and a
-/// decimal the decimal ext (see `scalar_ext`), at any depth.
+/// scalar typed: [`value_to_msgpack`], except a UUID is the UUID ext (see
+/// `scalar_ext`), at any depth.
 ///
 /// For a single value a write applies as is, such as an `UPDATE` literal,
-/// where a UUID or decimal written as text would be stored as text.
+/// where a UUID written as text would be stored as text.
 pub fn value_to_typed_msgpack(value: &crate::Value) -> zerompk::Result<Vec<u8>> {
     zerompk::to_msgpack_vec(&TypedRef(value))
 }
 
 /// Whether the plain msgpack of [`value_to_msgpack`] keeps `value`'s type
-/// at every depth. A UUID and a decimal that is not a `uint64` are written
-/// as text there, so a value holding either is `false`.
+/// at every depth. A UUID is written as text there, so a value holding one
+/// is `false`.
 pub fn plain_msgpack_keeps_type(value: &crate::Value) -> bool {
     match value {
         crate::Value::Uuid(_) => false,
-        crate::Value::Decimal(d) => crate::Value::decimal_as_wide_u64(d).is_some(),
         crate::Value::Array(items) | crate::Value::Set(items) => {
             items.iter().all(plain_msgpack_keeps_type)
         }
@@ -75,8 +74,8 @@ pub fn plain_msgpack_keeps_type(value: &crate::Value) -> bool {
 
 /// The stored-body encoding of a document object: the plain msgpack map
 /// when it keeps every field's type ([`plain_msgpack_keeps_type`]), else the
-/// native object, which keeps a UUID and a decimal typed. Every document
-/// reader decodes both.
+/// native object, which keeps a UUID typed. Every document reader decodes
+/// both.
 pub fn value_to_document_body(value: &crate::Value) -> zerompk::Result<Vec<u8>> {
     if plain_msgpack_keeps_type(value) {
         value_to_msgpack(value)
@@ -105,15 +104,10 @@ impl zerompk::ToMessagePack for TypedRef<'_> {
 
 fn write_typed_value<W: Write>(writer: &mut W, value: &crate::Value) -> zerompk::Result<()> {
     match value {
-        crate::Value::Decimal(d) if crate::Value::decimal_as_wide_u64(d).is_some() => {
-            write_native_value(writer, value)
-        }
-        crate::Value::Uuid(_) | crate::Value::Decimal(_) => {
-            match super::scalar_ext::scalar_ext(value) {
-                Some((ext_type, payload)) => writer.write_ext(ext_type, &payload),
-                None => write_native_value(writer, value),
-            }
-        }
+        crate::Value::Uuid(_) => match super::scalar_ext::scalar_ext(value) {
+            Some((ext_type, payload)) => writer.write_ext(ext_type, &payload),
+            None => write_native_value(writer, value),
+        },
         crate::Value::Array(items) => {
             writer.write_array_len(items.len())?;
             items
@@ -122,7 +116,7 @@ fn write_typed_value<W: Write>(writer: &mut W, value: &crate::Value) -> zerompk:
         }
         crate::Value::Object(map) => {
             writer.write_map_len(map.len())?;
-            for (key, item) in map {
+            for (key, item) in sorted_fields(map) {
                 writer.write_string(key)?;
                 write_typed_value(writer, item)?;
             }
@@ -130,6 +124,16 @@ fn write_typed_value<W: Write>(writer: &mut W, value: &crate::Value) -> zerompk:
         }
         other => write_native_value(writer, other),
     }
+}
+
+/// The fields of `map` in key byte order, so two equal objects encode to
+/// the same bytes at any depth.
+fn sorted_fields(
+    map: &std::collections::HashMap<String, crate::Value>,
+) -> Vec<(&String, &crate::Value)> {
+    let mut fields: Vec<_> = map.iter().collect();
+    fields.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    fields
 }
 
 /// Borrowed key/value pairs written as one plain msgpack map, in order.
@@ -148,10 +152,13 @@ impl zerompk::ToMessagePack for OrderedMapRef<'_> {
 
 /// Write a `nodedb_types::Value` as standard msgpack.
 ///
-/// `Duration` and `Decimal` are strings, except a `Decimal` that holds a
-/// `u64` above `i64::MAX` (see [`crate::Value::decimal_as_wide_u64`]),
-/// which is a `uint64`. `Geometry` is the geometry ext (type 3). `Vector` is a float64 array, `ArrayCell` a map, and
-/// `Range` / `Record` are `nil`.
+/// `Decimal` is the decimal ext, except a `Decimal` that holds a `u64` above
+/// `i64::MAX` (see [`crate::Value::decimal_as_wide_u64`]), which is a
+/// `uint64`. Such a decimal is an integer literal past `i64`: as a `uint64`
+/// it reads back through `Value::from_u64` to the same decimal and renders
+/// as a JSON number. `Duration` is a string. `Geometry` is the geometry ext
+/// (type 3). `Vector` is a float64 array, `ArrayCell` a map, and `Range` /
+/// `Record` are `nil`.
 pub(crate) fn write_native_value<W: Write>(
     writer: &mut W,
     value: &crate::Value,
@@ -175,7 +182,7 @@ pub(crate) fn write_native_value<W: Write>(
         }
         crate::Value::Object(map) => {
             writer.write_map_len(map.len())?;
-            for (k, v) in map {
+            for (k, v) in sorted_fields(map) {
                 writer.write_string(k)?;
                 write_native_value(writer, v)?;
             }
@@ -186,7 +193,7 @@ pub(crate) fn write_native_value<W: Write>(
         crate::Value::Duration(d) => writer.write_string(&d.to_string()),
         crate::Value::Decimal(d) => match crate::Value::decimal_as_wide_u64(d) {
             Some(u) => writer.write_u64(u),
-            None => writer.write_string(&d.to_string()),
+            None => writer.write_ext(super::scalar_ext::EXT_DECIMAL, &d.serialize()),
         },
         crate::Value::Geometry(g) => super::geometry_ext::write_geometry_ext(writer, g),
         crate::Value::Range { .. } | crate::Value::Record { .. } => writer.write_nil(),
@@ -267,6 +274,26 @@ mod tests {
         );
     }
 
+    /// Plain msgpack keeps a decimal typed, with its scale, and renders it
+    /// as its exact text. An integer past `i64` stays a `uint64`.
+    #[test]
+    fn plain_msgpack_keeps_a_decimal_typed() {
+        let decimal = crate::Value::Decimal("1.50".parse().expect("decimal"));
+        let bytes = value_to_msgpack(&decimal).expect("encode");
+        assert_eq!(
+            crate::json_msgpack::value_from_msgpack(&bytes).expect("decode"),
+            decimal
+        );
+        assert_eq!(
+            crate::json_msgpack::json_from_msgpack(&bytes).expect("json"),
+            serde_json::json!("1.50")
+        );
+        assert!(plain_msgpack_keeps_type(&decimal));
+        let wide = crate::Value::from_u64(u64::MAX);
+        let bytes = value_to_msgpack(&wide).expect("encode");
+        assert_eq!(bytes.first(), Some(&0xCF));
+    }
+
     #[test]
     fn typed_msgpack_reads_back_typed_and_renders_json_text() {
         let value = crate::Value::Array(vec![
@@ -287,6 +314,34 @@ mod tests {
             crate::json_msgpack::msgpack_to_json_string(&bytes).expect("json text"),
             r#"["550e8400-e29b-41d4-a716-446655440000","12.50",1]"#
         );
+    }
+
+    #[test]
+    fn nested_object_keys_encode_in_byte_order() {
+        let keys = ["d", "b", "e", "a", "c", "f", "h", "g"];
+        let inner = |order: &[&str]| {
+            crate::Value::Object(
+                order
+                    .iter()
+                    .map(|k| (k.to_string(), crate::Value::Integer(1)))
+                    .collect(),
+            )
+        };
+        let mut reversed = keys;
+        reversed.reverse();
+        let one = crate::Value::Object([("m".to_string(), inner(&keys))].into());
+        let two = crate::Value::Object([("m".to_string(), inner(&reversed))].into());
+        assert_eq!(
+            value_to_msgpack(&one).expect("encode"),
+            value_to_msgpack(&two).expect("encode")
+        );
+        assert_eq!(
+            value_to_typed_msgpack(&one).expect("encode"),
+            value_to_typed_msgpack(&two).expect("encode")
+        );
+        let bytes = value_to_msgpack(&inner(&keys)).expect("encode");
+        // fixmap of 8, then fixstr "a" first.
+        assert_eq!(&bytes[..3], &[0x88, 0xa1, b'a']);
     }
 
     #[test]

@@ -89,9 +89,10 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
             | QueryOp::ProviderScan { .. },
         ) => Permission::Read,
 
-        // An Exchange node's required permission is its child's permission;
-        // it only redistributes rows produced by the wrapped plan.
+        // An Exchange / UnbudgetedScan node's required permission is its child's permission;
+        // it only redistributes or unbounds rows produced by the wrapped plan.
         PhysicalPlan::Query(QueryOp::Exchange(op)) => required_permission(&op.child),
+        PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => required_permission(inner),
 
         // PostProcess only reshapes child rows; permission is the child's — recurse, don't assume Read.
         PhysicalPlan::Query(QueryOp::PostProcess { input, .. }) => required_permission(input),
@@ -162,7 +163,9 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
             | CrdtOp::ListDelete { .. }
             | CrdtOp::ListMove { .. }
             | CrdtOp::DocUpsert { .. }
-            | CrdtOp::DocDelete { .. },
+            | CrdtOp::DocDelete { .. }
+            | CrdtOp::DocDeleteMany { .. }
+            | CrdtOp::DocTruncate { .. },
         ) => Permission::Write,
 
         PhysicalPlan::Vector(
@@ -231,8 +234,18 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
             // Requires the same Write the predicate it resolves requires, though it isn't
             // itself write-class for admission/replication (see `write_class::columnar_is_write`).
             | ColumnarOp::ResolveDml { .. }
-            | ColumnarOp::Truncate { .. },
+            | ColumnarOp::Truncate {
+                erase_history: false,
+                ..
+            },
         ) => Permission::Write,
+
+        // A truncate that erases history removes the audit record of every
+        // version, which only an administrator can do.
+        PhysicalPlan::Columnar(ColumnarOp::Truncate {
+            erase_history: true,
+            ..
+        }) => Permission::Admin,
 
         PhysicalPlan::Timeseries(TimeseriesOp::Ingest { .. } | TimeseriesOp::Truncate { .. }) => {
             Permission::Write
@@ -302,7 +315,9 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
             MetaOp::StageWrite { .. }
             | MetaOp::MarkSavepoint { .. }
             | MetaOp::RollbackToSavepoint { .. }
-            | MetaOp::ResolveTxnPart { .. },
+            | MetaOp::ResolveTxnPart { .. }
+            | MetaOp::StageSourcePage { .. }
+            | MetaOp::ClassifyStagedWrite { .. },
         ) => Permission::Write,
 
         // Mirrors `ResolveTxnPart`: Calvin scheduler's commit path, treated as Write though it doesn't mutate base state.
@@ -317,6 +332,11 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
 
         // Installs a RESTORE's rows and edge versions into base state.
         PhysicalPlan::Meta(MetaOp::RestoreRedo(_)) => Permission::Write,
+
+        // Never client-issued: a sync session builds it once it refused a
+        // frame, and dispatches it trusted, with no grant check. It writes
+        // the frame's stream mark, so it is write-class for admission.
+        PhysicalPlan::Meta(MetaOp::SyncRefuse { .. }) => Permission::Write,
 
         // KV engine: read operations.
         PhysicalPlan::Kv(
@@ -424,6 +444,8 @@ pub fn required_permission(plan: &crate::bridge::envelope::PhysicalPlan) -> Perm
         // Calvin cross-shard execution batches: dispatched internally, treated as Write.
         PhysicalPlan::Meta(
             MetaOp::CalvinExecuteStatic { .. }
+            | MetaOp::CalvinStagePart { .. }
+            | MetaOp::CalvinStageFinish { .. }
             | MetaOp::CalvinExecutePassive { .. }
             | MetaOp::CalvinExecuteActive { .. }
             | MetaOp::CalvinDrop { .. },

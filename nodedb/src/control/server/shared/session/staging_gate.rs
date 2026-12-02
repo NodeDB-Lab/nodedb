@@ -25,6 +25,7 @@ use std::future::Future;
 
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response, Status};
 use crate::control::gateway::RouteDecision;
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::server::shared::metering::{PlanMeteringInfo, meter_staged_write};
 use crate::control::server::shared::quota_admission::admit_quota_for_dispatch;
@@ -35,7 +36,7 @@ use crate::control::server::shared::sql::staging_predicates::{
 use crate::control::server::shared::write_admission::{plan_is_write, plan_requires_txn_buffering};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, TxnId, VShardId};
-use nodedb_physical::physical_plan::{ClusterArrayOp, CrdtOp, MetaOp};
+use nodedb_physical::physical_plan::{ClusterArrayOp, CrdtOp, DocumentOp, MetaOp};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 use super::array_fanout_stage::stage_cluster_array_write;
@@ -43,6 +44,7 @@ use super::connection::SessionId;
 use super::leader_forward::{forward_to_leader, resolve_leader};
 use super::state::TransactionState;
 use super::store::SessionStore;
+pub use super::txn_ctx::{DetachedTxnScope, DmlTxnCtx};
 pub use crate::control::server::shared::sql::staging_predicates::StagedTagKind;
 
 /// Outcome of routing a single task through the in-transaction staging gate.
@@ -87,85 +89,12 @@ pub struct StagedWriteOutcome {
     pub returning_rows: Vec<Vec<u8>>,
 }
 
-/// Session store + collision-free session identity, bundled so the
-/// protocol-neutral DDL dispatch path (`dispatch` -> `try_dispatch` ->
-/// `upsert_document` / `insert_document` -> `plan_and_dispatch`, plus the
-/// `COPY FROM` bulk-import chain) can thread one state identity down to
-/// [`route_in_tx_write`] without coupling storage to network provenance.
-pub struct DmlTxnCtx<'a> {
-    pub sessions: &'a SessionStore,
-    pub session_id: SessionId,
-}
-
-impl DmlTxnCtx<'_> {
-    /// Whether this session's reads must be linearizable.
-    ///
-    /// The session's `default_read_consistency` decides. A transport with no
-    /// such setting (native, HTTP, RESP, ws, promql) never sets it, so its
-    /// session reads the `ReadConsistency` default, `Strong`
-    /// (`types/consistency.rs`, via `SessionStore::read_consistency`).
-    pub fn linearizable_reads(&self) -> bool {
-        self.sessions
-            .read_consistency(self.session_id)
-            .requires_leader()
-    }
-
-    /// The snapshot this context's next statement reads at: the block's
-    /// snapshot inside an open block, taken at its first statement. A system
-    /// transaction (a trigger or event action on its own private session)
-    /// takes one as a client block does: its commit validates its reads at
-    /// it. `None` outside a block.
-    pub async fn txn_snapshot(
-        &self,
-        state: &SharedState,
-    ) -> crate::Result<Option<super::TxnSnapshotCut>> {
-        super::ensure_txn_snapshot(self.sessions, self.session_id, state).await
-    }
-}
-
 /// The statement a write no transaction can buffer names in its refusal:
 /// run it outside the transaction block.
 pub(crate) fn non_transactional_write(plan: &PhysicalPlan) -> String {
     match plan.collection() {
         Some(collection) => format!("a non-transactional write to '{collection}'"),
         None => "a non-transactional write".to_owned(),
-    }
-}
-
-/// An owned, session-less scope for callers with no BEGIN/COMMIT transaction
-/// concept over their transport (stateless HTTP, autocommit test helpers).
-///
-/// It owns a fresh [`SessionStore`] and a private legacy session identity.
-/// A fresh store reports [`TransactionState::Idle`] for that identity, so
-/// [`route_in_tx_write`] answers `Read` for a read and `Autocommit` for a
-/// write through a [`DmlTxnCtx`] borrowed from here. Keep the scope alive for
-/// the duration of the dispatch call that borrows its [`ctx`](Self::ctx).
-pub struct DetachedTxnScope {
-    sessions: SessionStore,
-    session_id: SessionId,
-}
-
-impl Default for DetachedTxnScope {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DetachedTxnScope {
-    /// Create an owned session-less scope.
-    pub fn new() -> Self {
-        Self {
-            sessions: SessionStore::new(),
-            session_id: SessionId::from(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
-        }
-    }
-
-    /// Borrow a [`DmlTxnCtx`] pointing at this scope's owned store + session identity.
-    pub fn ctx(&self) -> DmlTxnCtx<'_> {
-        DmlTxnCtx {
-            sessions: &self.sessions,
-            session_id: self.session_id,
-        }
     }
 }
 
@@ -179,6 +108,7 @@ impl DetachedTxnScope {
 /// dispatch `Err` maps through that protocol's generic error mapper, while a
 /// staged-write rejection maps through the precise
 /// `ErrorCode` -> wire-format mapping an inline status check applies.
+#[derive(Debug)]
 pub enum StagingGateError {
     /// The dispatch closure itself returned an error.
     Dispatch(crate::Error),
@@ -306,6 +236,150 @@ pub(super) fn wrap_stage_write(
     }
 }
 
+fn auth_scope<'a>(
+    state: &'a SharedState,
+    identity: Option<&'a AuthenticatedIdentity>,
+    database_id: DatabaseId,
+) -> Result<Option<RequestAuthScope<'a>>, StagingGateError> {
+    identity
+        .map(|id| RequestAuthScope::for_database(id, state.auth_stores(), database_id))
+        .transpose()
+        .map_err(StagingGateError::Dispatch)
+}
+
+fn admit_staging_quota(
+    state: &SharedState,
+    scope: Option<&RequestAuthScope<'_>>,
+    plan: &PhysicalPlan,
+) -> Result<(), StagingGateError> {
+    if state.metering_config.enabled
+        && let Some(scope) = scope
+    {
+        let info = PlanMeteringInfo::extract(plan);
+        admit_quota_for_dispatch(state, scope, &info).map_err(StagingGateError::Dispatch)?;
+    }
+    Ok(())
+}
+
+fn check_and_meter_staged(
+    state: &SharedState,
+    scope: Option<&RequestAuthScope<'_>>,
+    plan: &PhysicalPlan,
+    resp: &Response,
+) -> Result<(), StagingGateError> {
+    if resp.status == Status::Error {
+        return Err(StagingGateError::Rejected {
+            code: resp.error_code.as_deref().cloned(),
+        });
+    }
+    if let Some(scope) = scope {
+        meter_staged_write(state, scope, plan, resp);
+    }
+    Ok(())
+}
+
+fn decode_staged_returning(
+    kind: StagedTagKind,
+    payload: &[u8],
+) -> Result<StagedWriteOutcome, StagingGateError> {
+    let reply: crate::data::executor::response_codec::StagedReturningReply =
+        zerompk::from_msgpack(payload).map_err(|error| {
+            StagingGateError::Dispatch(crate::Error::Internal {
+                detail: format!("staged RETURNING reply does not decode: {error}"),
+            })
+        })?;
+    Ok(StagedWriteOutcome {
+        kind,
+        affected: reply.affected as usize,
+        payload: Vec::new(),
+        returning_rows: vec![reply.rows],
+    })
+}
+
+pub(crate) fn not_leader_for_decision(
+    vshard_id: VShardId,
+    decision: RouteDecision,
+) -> crate::Error {
+    let leader_node = match decision {
+        RouteDecision::Remote { node_id, .. } => node_id,
+        RouteDecision::LeaderUnknown { .. }
+        | RouteDecision::Broadcast { .. }
+        | RouteDecision::Local => 0,
+    };
+    crate::Error::NotLeader {
+        vshard_id,
+        leader_node,
+        leader_addr: String::new(),
+        leader_term: 0,
+    }
+}
+
+/// Stage a `DocumentOp::BatchInsert` page into `txn_overlays` on the local
+/// vShard leader without buffering it in `SessionStore::tx_buffer`.
+///
+/// The caller owns the transaction-level `DpStagedMarker` recorded once before
+/// the first page is dispatched. If leadership moves away from this node, this
+/// fails with a retryable `NotLeader` rather than forwarding to a remote node
+/// that cannot commit the local single-shard DP marker.
+pub(crate) async fn stage_dp_batch_insert<F, Fut>(
+    state: &SharedState,
+    sessions: &SessionStore,
+    session_id: SessionId,
+    task: PhysicalTask,
+    dispatch: F,
+) -> Result<StagedWriteOutcome, StagingGateError>
+where
+    F: FnOnce(PhysicalTask) -> Fut,
+    Fut: Future<Output = crate::Result<Response>>,
+{
+    let PhysicalPlan::Document(DocumentOp::BatchInsert { returning, .. }) = &task.plan else {
+        return Err(StagingGateError::Dispatch(crate::Error::Internal {
+            detail: format!(
+                "stage_dp_batch_insert requires DocumentOp::BatchInsert; got {:?}",
+                task.plan
+            ),
+        }));
+    };
+    let has_returning = returning.is_some();
+
+    let stage_task = wrap_stage_write(
+        task.tenant_id,
+        task.vshard_id,
+        task.database_id,
+        sessions.tx_id(session_id),
+        task.plan.clone(),
+    );
+    let identity = sessions.identity(session_id);
+    let scope = auth_scope(state, identity.as_ref(), task.database_id)?;
+    admit_staging_quota(state, scope.as_ref(), &task.plan)?;
+
+    let resp = match resolve_leader(&stage_task, state) {
+        RouteDecision::Local => dispatch(stage_task)
+            .await
+            .map_err(StagingGateError::Dispatch)?,
+        decision => {
+            return Err(StagingGateError::Dispatch(not_leader_for_decision(
+                task.vshard_id,
+                decision,
+            )));
+        }
+    };
+
+    check_and_meter_staged(state, scope.as_ref(), &task.plan, &resp)?;
+
+    if has_returning {
+        return decode_staged_returning(StagedTagKind::Insert, resp.payload.as_ref());
+    }
+    let affected =
+        require_affected_count(resp.payload.as_ref()).map_err(StagingGateError::Dispatch)? as usize;
+    Ok(StagedWriteOutcome {
+        kind: StagedTagKind::Insert,
+        affected,
+        payload: resp.payload.as_ref().to_vec(),
+        returning_rows: Vec::new(),
+    })
+}
+
 /// Stage a stageable write into the per-transaction overlay and classify its
 /// outcome. [`route_in_tx_write`] calls it.
 ///
@@ -339,39 +413,10 @@ where
         task.plan.clone(),
     );
 
-    // Resolved once and reused for both the admission check below and the
-    // metering charge after dispatch, instead of looking up the identity and
-    // rebuilding the scope twice for the same statement.
     let identity = sessions.identity(session_id);
-    let scope = identity
-        .as_ref()
-        .map(|identity| {
-            RequestAuthScope::for_database(identity, state.auth_stores(), task.database_id)
-        })
-        .transpose()
-        .map_err(StagingGateError::Dispatch)?;
+    let scope = auth_scope(state, identity.as_ref(), task.database_id)?;
+    admit_staging_quota(state, scope.as_ref(), &task.plan)?;
 
-    // A spent hard quota refuses the staged write before it touches the
-    // overlay. This mirrors the charge at the bottom of this function, which
-    // is on the success path and so can never refuse anything itself — and
-    // like that charge, gating here covers every `Staged` route at once
-    // rather than being duplicated in each caller's dispatch closure.
-    if state.metering_config.enabled
-        && let Some(scope) = &scope
-    {
-        let info = PlanMeteringInfo::extract(&task.plan);
-        admit_quota_for_dispatch(state, scope, &info).map_err(StagingGateError::Dispatch)?;
-    }
-
-    // Stage on the vShard's CURRENT leader. When this node leads the vShard (or
-    // single-node), the existing local dispatch runs byte-identically; otherwise
-    // the wrapped `StageWrite` is forwarded to the remote leader keyed by
-    // `txn_id`, so the overlay is populated on the same node a later
-    // read-your-own-writes read resolves to. `LeaderUnknown` fails closed inside
-    // `forward_to_leader` (→ `Error::NotLeader`), never a local fallback.
-    // The descriptor version set is computed from the INNER write (`task.plan`),
-    // not the `Meta(StageWrite)` wrapper, so the leader's OCC check sees the
-    // touched collection's version.
     let resp = match resolve_leader(&stage_task, state) {
         RouteDecision::Local => dispatch(stage_task)
             .await
@@ -387,65 +432,16 @@ where
         .map_err(StagingGateError::Dispatch)?,
     };
 
-    if resp.status == Status::Error {
-        return Err(StagingGateError::Rejected {
-            code: resp.error_code.as_deref().cloned(),
-        });
-    }
-
-    // Metered here, once the staging dispatch above has already succeeded.
-    // The per-transaction overlay write it performed IS the real engine
-    // work a `Staged` in-transaction write does — COMMIT only decides
-    // whether that already-billed work becomes durable or is discarded by a
-    // ROLLBACK, not whether it happened. Every `Staged` route funnels
-    // through this one function — this file's own `route_in_tx_write` for a
-    // plain in-transaction point write, and `expander_stage::
-    // stage_and_aggregate`'s per-op staging for an in-transaction `MERGE` /
-    // `UPDATE ... FROM` / `INSERT ... SELECT` — so metering here covers all
-    // of them without duplicating the call in every caller's dispatch
-    // closure. Compare the sibling non-stageable `Buffered` route in
-    // `route_in_tx_write` above: that one performs no dispatch at all until
-    // COMMIT, so it is metered there instead
-    // (`session::commit::metering::meter_committed_buffered_writes`).
-    //
-    // `identity` is `None` only for a session that reached this point (inside
-    // a transaction block, mid-write) with no identity ever recorded — not
-    // reachable in practice, since every path that can enter `InBlock` state
-    // authenticates first. Metering must never fail a request, so a missing
-    // identity skips the (impossible) charge rather than panicking.
-    if let Some(scope) = &scope {
-        meter_staged_write(state, scope, &task.plan, &resp);
-    }
+    check_and_meter_staged(state, scope.as_ref(), &task.plan, &resp)?;
 
     let kind = shape.tag_kind(resp.payload.as_ref());
 
-    // A write that answers `RETURNING` replies with its count and the rows it
-    // staged, projected per the plan's spec.
     if stages_returning(&task.plan) {
-        let reply: crate::data::executor::response_codec::StagedReturningReply =
-            zerompk::from_msgpack(resp.payload.as_ref()).map_err(|error| {
-                StagingGateError::Dispatch(crate::Error::Internal {
-                    detail: format!("staged RETURNING reply does not decode: {error}"),
-                })
-            })?;
+        let outcome = decode_staged_returning(kind, resp.payload.as_ref())?;
         sessions.buffer_write(session_id, task);
-        return Ok(StagedWriteOutcome {
-            kind,
-            affected: reply.affected as usize,
-            payload: Vec::new(),
-            returning_rows: vec![reply.rows],
-        });
+        return Ok(outcome);
     }
 
-    // Every count-bearing stage handler answers with a real count
-    // (`stage_count_response`), so a missing one means a staging handler stopped
-    // reporting — surface it instead of assuming the statement touched a row.
-    //
-    // Two outcomes carry no count: `RawPayload` (the atomic KV ops `Incr` /
-    // `IncrFloat` / `Cas` / `GetSet` / `Transfer` answer with a computed VALUE,
-    // which the caller reads from `payload`) and `Truncate` (the tag is bare,
-    // matching autocommit). `affected` is never rendered for either, so there
-    // is nothing to require and nothing to assume.
     let affected = if matches!(kind, StagedTagKind::RawPayload | StagedTagKind::Truncate) {
         0
     } else {
@@ -454,10 +450,7 @@ where
     let payload = resp.payload.as_ref().to_vec();
     let ts_rejected = staged_ts_rejections(&task.plan, &payload);
 
-    // Durable path unchanged: still buffered, replayed at COMMIT.
     sessions.buffer_write(session_id, task);
-    // A staged timeseries ingest reports the lines its stage-time preview
-    // rejected. COMMIT compares the count with its authoritative resolve.
     if let Some((collection, rejected)) = ts_rejected {
         sessions.note_ts_preview_rejected(session_id, rejected);
         super::statement_notice::raise(
@@ -477,114 +470,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nodedb_physical::physical_plan::KvOp;
-
-    fn shared_state(dir: &tempfile::TempDir) -> std::sync::Arc<SharedState> {
-        let wal = std::sync::Arc::new(
-            crate::wal::WalManager::open_for_testing(&dir.path().join("test.wal")).expect("wal"),
-        );
-        let (dispatcher, _data_sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
-        SharedState::new(dispatcher, wal).expect("state")
-    }
-
-    /// A write no transaction can buffer: it applies through Calvin's
-    /// resolved form, which a redo record never carries.
-    fn unbufferable_write() -> PhysicalTask {
-        PhysicalTask {
-            tenant_id: TenantId::new(1),
-            vshard_id: VShardId::new(0),
-            database_id: DatabaseId::DEFAULT,
-            plan: PhysicalPlan::Kv(KvOp::ResolvedWrite {
-                mutations: Vec::new(),
-                response_payload: Vec::new(),
-                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
-            }),
-            post_set_op: PostSetOp::None,
-            txn_id: None,
-        }
-    }
-
-    async fn refuse_dispatch(_task: PhysicalTask) -> crate::Result<Response> {
-        Err(crate::Error::Internal {
-            detail: "the gate dispatches nothing for this write".into(),
-        })
-    }
-
-    #[tokio::test]
-    async fn an_unbufferable_write_is_refused_inside_a_block() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state = shared_state(&dir);
-        let sessions = SessionStore::new();
-        let addr: std::net::SocketAddr = "127.0.0.1:5310".parse().expect("addr");
-        sessions.ensure_session(addr);
-        sessions.begin(addr).expect("begin");
-        let task = unbufferable_write();
-        assert!(plan_is_write(&task.plan));
-        assert!(!plan_requires_txn_buffering(&task.plan));
-
-        let routed = route_in_tx_write(
-            &state,
-            &sessions,
-            SessionId::from(&addr),
-            task,
-            refuse_dispatch,
-        )
-        .await;
-        match routed {
-            Err(StagingGateError::Dispatch(crate::Error::NotInTransactionBlock { statement })) => {
-                assert!(statement.contains("non-transactional write"), "{statement}");
-            }
-            Err(StagingGateError::Dispatch(other)) => panic!("unexpected error: {other}"),
-            Err(StagingGateError::Rejected { code }) => panic!("unexpected rejection: {code:?}"),
-            Ok(_) => panic!("a block must refuse a write it cannot buffer"),
-        }
-        assert_eq!(
-            sessions.buffered_tasks(addr).len(),
-            0,
-            "nothing is buffered"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_unbufferable_write_applies_outside_a_block() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state = shared_state(&dir);
-        let sessions = SessionStore::new();
-        let addr: std::net::SocketAddr = "127.0.0.1:5311".parse().expect("addr");
-        sessions.ensure_session(addr);
-
-        let routed = route_in_tx_write(
-            &state,
-            &sessions,
-            SessionId::from(&addr),
-            unbufferable_write(),
-            refuse_dispatch,
-        )
-        .await;
-        assert!(matches!(routed, Ok(InTxnRoute::Autocommit(_))));
-    }
-
-    /// A block reads its snapshot. A statement outside a block reads the
-    /// current state.
-    #[tokio::test]
-    async fn a_block_reads_a_snapshot() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state = shared_state(&dir);
-        let addr: std::net::SocketAddr = "127.0.0.1:5310".parse().expect("addr");
-
-        let client = SessionStore::new();
-        client.ensure_session(addr);
-        let ctx = DmlTxnCtx {
-            sessions: &client,
-            session_id: SessionId::from(addr),
-        };
-        assert_eq!(ctx.txn_snapshot(&state).await.expect("idle"), None);
-        client.begin(addr).expect("begin");
-        assert!(
-            ctx.txn_snapshot(&state).await.expect("block").is_some(),
-            "a block reads its snapshot"
-        );
-    }
-}
+#[path = "staging_gate_tests.rs"]
+mod tests;

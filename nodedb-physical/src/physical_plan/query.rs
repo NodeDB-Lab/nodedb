@@ -117,6 +117,12 @@ pub enum QueryOp {
         /// and filled rows ignore it.
         #[serde(default)]
         system_time: nodedb_types::SystemTimeScope,
+        /// Node-local path to a `[u32 LE len][row-bytes]` framed spill file on
+        /// disk. Set only when the coordinator spills a large local-execution
+        /// `HashJoin` input so the Data Plane can stream it instead of holding
+        /// all rows in `rows`. Never sent over the wire.
+        #[serde(default)]
+        spill_path: Option<String>,
     },
 
     /// Relational post-processing over a materialized child plan.
@@ -186,6 +192,11 @@ pub enum QueryOp {
         /// by these positions. An empty list marks a `SELECT *` input, whose
         /// columns have no declared order.
         columns: Vec<Vec<String>>,
+        /// Per input, in input order: the Control-Plane computed columns of
+        /// its SELECT list, as msgpack `Vec<ComputedColumn>`. Empty when the
+        /// input has none. The resolver evaluates them over that input's rows
+        /// before the merge compares any row.
+        computed: Vec<Vec<u8>>,
     },
 
     /// Aggregate: GROUP BY + aggregate functions.
@@ -561,12 +572,24 @@ pub enum QueryOp {
         inner_order_by: Vec<crate::physical_plan::SortKeySpec>,
         /// Maximum inner rows per outer row.
         inner_limit: usize,
+        /// The evaluated entries of the inner SELECT list, as msgpack
+        /// `Vec<ComputedColumn>`. Each evaluates per inner row, over the inner
+        /// fields and the outer fields under `outer_alias`, and joins the
+        /// inner row under its alias. Empty when the list has none.
+        inner_computed: Vec<u8>,
         /// Equi-join pairs `(outer_col, inner_col)`.
         correlation_keys: Vec<(String, String)>,
         /// Alias qualifying inner columns in output rows.
         lateral_alias: String,
         /// Output projection (empty = all columns).
         projection: Vec<JoinProjection>,
+        /// The ON predicate over each merged row, as msgpack `ScanFilter`s
+        /// keyed by qualified field. A merged row that fails it is dropped. A
+        /// LEFT join keeps an outer row none passes. Empty keeps every row.
+        join_filters: Vec<u8>,
+        /// The ON subqueries of a LEFT join. Each merged row passes every one
+        /// of them and `join_filters`. Empty for any other join.
+        on_subqueries: Vec<crate::physical_plan::LateralOnSubquery>,
         /// LEFT join semantics: preserve outer rows when inner is empty.
         left_join: bool,
         /// The system-time scope every inner scan reads `inner_collection`
@@ -592,12 +615,22 @@ pub enum QueryOp {
         inner_collection: QualifiedCollection,
         /// Base inner filters (non-correlated, msgpack bytes).
         inner_filters: Vec<u8>,
+        /// ORDER BY terms for each outer row's inner rows.
+        inner_order_by: Vec<crate::physical_plan::SortKeySpec>,
+        /// Maximum inner rows per outer row. `usize::MAX` reads every match.
+        inner_limit: usize,
+        /// See `QueryOp::LateralTopK::inner_computed`.
+        inner_computed: Vec<u8>,
         /// Correlated predicates: `(inner_field, outer_field)`.
         correlation_predicates: Vec<(String, String)>,
         /// Alias qualifying inner columns in output rows.
         lateral_alias: String,
         /// Output projection (empty = all columns).
         projection: Vec<JoinProjection>,
+        /// See `QueryOp::LateralTopK::join_filters`.
+        join_filters: Vec<u8>,
+        /// See `QueryOp::LateralTopK::on_subqueries`.
+        on_subqueries: Vec<crate::physical_plan::LateralOnSubquery>,
         /// LEFT join semantics.
         left_join: bool,
         /// Hard cap on outer rows. Queries that exceed this cap return a
@@ -607,4 +640,9 @@ pub enum QueryOp {
         #[serde(default)]
         inner_system_time: nodedb_types::SystemTimeScope,
     },
+
+    /// Wrapper disabling Data-Plane `max_scan_result_bytes` row budgeting for
+    /// scans whose streamed output is spilled on the coordinator (spill-capable
+    /// `HashJoin` inputs). Coordinator-internal; never emitted by the SQL planner.
+    UnbudgetedScan(Box<crate::physical_plan::PhysicalPlan>),
 }

@@ -112,16 +112,26 @@ impl CoreLoop {
             .get_in_txn(txn, database_id, tid, collection, &storage_key)?;
         // Pre-write document for the secondary-index SET diff, routed
         // through the storage-mode-aware helper so a strict row's Binary
-        // Tuple decodes too. `None` means "no prior row" or "no index
-        // paths". A prior row that exists but fails to decode fails the
-        // write instead, or its old index entries stay live forever.
-        let old_doc_for_index: Option<serde_json::Value> =
-            match (old_value.as_ref(), self.doc_configs.get(&config_key)) {
-                (Some(b), Some(config)) if !config.index_paths.is_empty() => {
-                    Some(self.decode_stored_document(config, b)?)
-                }
-                _ => None,
-            };
+        // Tuple decodes too. `None` means "no prior row" or "no maintained
+        // index path". The stored bytes decode by the current config. A
+        // prior row that exists but fails to decode fails the write
+        // instead, or its old index entries stay live forever.
+        let maintains_index = self
+            .maintained_indexes
+            .maintains_any(database_id, tid, collection);
+        let old_doc_for_index: Option<serde_json::Value> = match old_value.as_ref() {
+            Some(b) if maintains_index => Some(match self.doc_configs.get(&config_key) {
+                Some(config) => self.decode_stored_document(config, b)?,
+                // A collection this core holds no config for stores
+                // schemaless bodies.
+                None => crate::data::executor::doc_format::decode_document_or_binary_tuple(
+                    b,
+                    None,
+                    "stored row body",
+                )?,
+            }),
+            _ => None,
+        };
 
         // Runs before any store or index is touched, so a refusal leaves
         // nothing behind.
@@ -207,35 +217,35 @@ impl CoreLoop {
             crate::types::TenantId::new(tid),
             collection.to_string(),
         );
-        // A collection with index paths indexes the body, and judges its
-        // UNIQUE claims. A body that does not decode fails the write: skipping
-        // it stores a row its indexes do not describe and whose claims
-        // no one judged.
-        let indexed = match self.doc_configs.get(&config_key) {
-            Some(config) if !config.index_paths.is_empty() => {
-                Some((config.index_paths.clone(), doc.clone()))
-            }
-            _ => None,
-        };
-        if let Some((paths, doc)) = indexed {
-            if unique == UniqueJudge::Row {
-                check_unique_post_state(
-                    &UniqueScope {
-                        sparse: &self.sparse,
-                        database_id,
-                        tid,
-                        collection,
-                        paths: &paths,
-                        base_visible: true,
-                        crs: &self.crs_context(),
-                    },
-                    &[PostImage {
-                        surrogate: storage_key.surrogate().as_u32(),
-                        doc: Some(&doc),
-                        judged: true,
-                    }],
-                )?;
-            }
+        // A `Row` UNIQUE claim is a verdict, so it reads the judged config's
+        // index paths: a pinned write judges by its proposer's UNIQUE
+        // indexes, as a committed redo's validate does.
+        if unique == UniqueJudge::Row
+            && let Some(config) = self.judged_doc_config(&config_key)
+            && !config.index_paths.is_empty()
+        {
+            check_unique_post_state(
+                &UniqueScope {
+                    sparse: &self.sparse,
+                    maintained: &self.maintained_indexes,
+                    database_id,
+                    tid,
+                    collection,
+                    paths: &config.index_paths,
+                    base_visible: true,
+                    crs: &self.crs_context(),
+                },
+                &[PostImage {
+                    surrogate: storage_key.surrogate().as_u32(),
+                    doc: Some(&doc),
+                    judged: true,
+                }],
+            )?;
+        }
+        // A collection with maintained index paths indexes the body. Index
+        // maintenance follows the maintained set, which changes only at an
+        // index build or purge in data-log order.
+        if maintains_index {
             // Keyed at the same `sys_from` as the row version, so one
             // `version_sys_from` in the undo entry reverses both. Values the
             // write drops are tombstoned, values it gains are added.
@@ -248,7 +258,6 @@ impl CoreLoop {
                     old_doc: old_doc_for_index.as_ref(),
                     new_doc: &doc,
                     doc_id: &storage_key,
-                    index_paths: &paths,
                     sys_from,
                 },
             )?;
@@ -295,7 +304,8 @@ impl CoreLoop {
         collection: &str,
         storage_key: nodedb_types::StorageKey,
         installed: &SharedInstalledDocument,
-    ) -> crate::Result<()> {
+    ) -> Result<(), crate::data::executor::row_image_limit::RowImageRefusal> {
+        use crate::data::executor::row_image_limit::RowImageRefusal;
         let largest = installed.canonical.len().max(installed.stored.len());
         let key = nodedb_types::find_body_non_string_key(&installed.stored);
         if largest <= nodedb_types::MAX_ROW_IMAGE_BYTES && key.is_none() {
@@ -307,20 +317,23 @@ impl CoreLoop {
             Some(column.as_str()),
             storage_key,
         );
-        let refusal = match key {
+        Err(match key {
             Some(key) if largest <= nodedb_types::MAX_ROW_IMAGE_BYTES => {
-                crate::data::executor::row_field_names::non_string_key_refusal(
-                    collection,
-                    identity.as_str(),
-                    &key,
+                RowImageRefusal::NonStringKey(
+                    crate::data::executor::row_field_names::non_string_key_refusal(
+                        collection,
+                        identity.as_str(),
+                        &key,
+                    ),
                 )
             }
-            Some(_) | None => crate::data::executor::row_image_limit::row_image_too_large(
-                collection,
-                identity.as_str(),
-                largest,
+            Some(_) | None => RowImageRefusal::TooLarge(
+                crate::data::executor::row_image_limit::row_image_too_large(
+                    collection,
+                    identity.as_str(),
+                    largest,
+                ),
             ),
-        };
-        Err(crate::Error::DataPlane(refusal))
+        })
     }
 }

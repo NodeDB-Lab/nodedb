@@ -24,8 +24,9 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::decode_scan_filters;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_resolve::{
-    ResolveDeleteRowsParams, ResolveUpdateRowsParams, require_pk_column_index,
+    ResolveDeleteRowsParams, ResolveUpdateRowsParams,
 };
+use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 
@@ -63,8 +64,8 @@ impl CoreLoop {
 
         let schema = engine.schema().clone();
         let op_name = if is_update { "UPDATE" } else { "DELETE" };
-        let pk_col_idx = match require_pk_column_index(&schema, op_name) {
-            Ok(idx) => idx,
+        let key_columns = match ColumnarKeyColumns::require(&schema, op_name) {
+            Ok(cols) => cols,
             Err(e) => return self.response_error(task, e),
         };
 
@@ -80,7 +81,7 @@ impl CoreLoop {
             let rows = match self.resolve_columnar_update_rows(ResolveUpdateRowsParams {
                 key: &key,
                 schema: &schema,
-                pk_col_idx,
+                key_columns: &key_columns,
                 filter_predicates: &filter_predicates,
                 updates,
                 rls_write_check,
@@ -95,7 +96,7 @@ impl CoreLoop {
             let pks = match self.resolve_columnar_delete_rows(ResolveDeleteRowsParams {
                 key: &key,
                 schema: &schema,
-                pk_col_idx,
+                key_columns: &key_columns,
                 filter_predicates: &filter_predicates,
                 rls_write_check,
                 tid,

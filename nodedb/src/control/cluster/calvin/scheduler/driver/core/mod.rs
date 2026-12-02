@@ -37,7 +37,15 @@ pub mod owed;
 pub mod parts;
 mod parts_assemble;
 mod parts_error;
+#[cfg(test)]
+mod parts_handover_tests;
 pub mod parts_lane;
+mod parts_reader;
+mod parts_spill;
+#[cfg(test)]
+mod parts_spill_tests;
+#[cfg(test)]
+mod parts_tests;
 mod passive_read;
 pub mod process;
 pub mod propose;

@@ -8,9 +8,7 @@
 //! JSON rows.
 
 use crate::bridge::envelope::PhysicalPlan;
-use crate::control::server::response_shape::compose::{ShapeOutcome, shape_response_materialized};
-use crate::control::server::response_shape::redaction::QueryRedaction;
-use crate::control::server::response_shape::request::MaterializedShapeRequest;
+use crate::control::server::response_shape::compose::{ShapeOutcome, StatementShaper};
 use crate::control::server::response_shape::types::{
     DmlOutcome, FoldedTag, PlanKind, ShapedRows, StatementTag, TaskTagRole, describe_plan,
     payload_to_dml_outcome, staged_dml_outcome,
@@ -90,20 +88,16 @@ impl StatementFold {
         plan_kind: PlanKind,
         payload: &[u8],
     ) -> Result<Option<u64>, StatementError> {
-        let redaction =
-            QueryRedaction::for_plan(exec.tenant_id(), exec.database_id, exec.scope.auth(), plan);
-        match shape_response_materialized(MaterializedShapeRequest {
-            payload,
-            plan,
-            plan_kind,
-            projection: exec.output_schema,
+        let shaper = StatementShaper {
             state: exec.state,
-            database_id: exec.database_id,
+            auth: exec.scope.auth(),
             tenant_id: exec.tenant_id(),
-            redaction: Some(redaction.ctx(&exec.state.redaction)),
-            sequences: Some(exec.sequences),
-        })
-        .await
+            projection: exec.output_schema,
+            sequences: exec.sequences,
+        };
+        match shaper
+            .shape(plan, plan_kind, exec.database_id, payload)
+            .await
         {
             Ok(ShapeOutcome::Rows(shaped)) => Ok(Some(self.fold_shaped(shaped))),
             Ok(ShapeOutcome::Passthrough) => Ok(None),
@@ -129,9 +123,34 @@ impl StatementFold {
             for rows in &outcome.returning_rows {
                 budget.admit(rows).map_err(StatementError::Error)?;
             }
+            let shaper = StatementShaper {
+                state: exec.state,
+                auth: exec.scope.auth(),
+                tenant_id: exec.tenant_id(),
+                projection: exec.output_schema,
+                sequences: exec.sequences,
+            };
+            let mut combined: Option<ShapedRows> = None;
             for rows in &outcome.returning_rows {
-                self.fold_rows(exec, plan, PlanKind::ReturningRows, rows)
-                    .await?;
+                match shaper
+                    .shape(plan, PlanKind::ReturningRows, exec.database_id, rows)
+                    .await
+                {
+                    Ok(ShapeOutcome::Rows(mut shaped)) => {
+                        if let Some(notice) = shaped.notice.take() {
+                            self.warnings.push(notice);
+                        }
+                        match &mut combined {
+                            Some(accumulated) => accumulated.append(shaped),
+                            None => combined = Some(shaped),
+                        }
+                    }
+                    Ok(ShapeOutcome::Passthrough) => {}
+                    Err(error) => return Err(StatementError::Shape(error)),
+                }
+            }
+            if let Some(shaped) = combined {
+                self.fold_shaped(shaped);
             }
             return Ok(());
         }

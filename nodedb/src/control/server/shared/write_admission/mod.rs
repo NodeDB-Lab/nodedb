@@ -19,6 +19,7 @@ pub mod route;
 pub mod storage_quota;
 pub mod tickets;
 pub mod wait;
+pub mod wal_gate;
 pub mod write_order_fence;
 pub mod write_order_lock;
 
@@ -35,6 +36,7 @@ pub use route::{bare_ok_response, calvin_route_keeps, route_write_to_calvin};
 pub(crate) use storage_quota::check_storage_quota;
 pub use tickets::{AdmissionTicket, AdmissionTickets, FenceState, StartFence};
 pub use wait::AdmissionWait;
+pub(crate) use wal_gate::check_wal_writable;
 pub(crate) use write_order_fence::order_row_write;
 pub use write_order_fence::{WriteOrder, WriteOrderFence};
 pub use write_order_lock::KeyedWriteOrderLock;

@@ -16,6 +16,7 @@ pub mod request;
 pub mod returning;
 pub mod schema;
 pub mod stamp;
+pub mod star_layout;
 pub mod types;
 pub mod walk;
 

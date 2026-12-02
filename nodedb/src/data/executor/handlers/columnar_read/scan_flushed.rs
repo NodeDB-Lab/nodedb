@@ -2,9 +2,12 @@
 
 //! The flushed-segment pass of the columnar base scan.
 
+use std::cell::Cell;
+
 use crate::bridge::expr_eval::ComputedColumn;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::transaction::overlay::ColumnarMatchedRow;
 
 use super::bitemporal::bitemporal_row_visible;
@@ -36,6 +39,27 @@ pub(in crate::data::executor) struct FlushedScanCtx<'a> {
     pub ts_valid_until_idx: Option<usize>,
     /// The row versions the read sees.
     pub cut: nodedb_columnar::VersionCut,
+    /// The scan byte budget each matched row's encoded projection is
+    /// charged to, shared with the memtable pass. `None` charges nothing.
+    pub budget: Option<&'a Cell<RowBudget>>,
+}
+
+/// Charge matched row `obj` to `budget` at its encoded size. Fails with
+/// `ResourcesExhausted` once the matched total passes the limit.
+pub(in crate::data::executor) fn charge_columnar_row(
+    budget: Option<&Cell<RowBudget>>,
+    obj: &nodedb_types::Value,
+) -> crate::Result<()> {
+    let Some(cell) = budget else {
+        return Ok(());
+    };
+    let encoded = zerompk::to_msgpack_vec(obj).map_err(|e| crate::Error::Codec {
+        detail: format!("columnar row size: {e}"),
+    })?;
+    let mut kept = cell.get();
+    let charged = kept.charge(encoded.len());
+    cell.set(kept);
+    charged.map_err(crate::Error::DataPlane)
 }
 
 impl CoreLoop {
@@ -79,6 +103,7 @@ impl CoreLoop {
             ts_valid_from_idx,
             ts_valid_until_idx,
             cut,
+            budget,
         } = ctx;
 
         let Some(engine) = self.columnar_engines.get(engine_key) else {
@@ -106,7 +131,7 @@ impl CoreLoop {
                     engine_key,
                     seg_id,
                     seg_bytes,
-                    schema.columns.len(),
+                    schema,
                     SegmentBlocks::Visible {
                         engine,
                         cut,
@@ -201,6 +226,7 @@ impl CoreLoop {
                         all_versions,
                         &crs,
                     )?;
+                    charge_columnar_row(budget, &obj)?;
                     matched.push((row_surrogate, row, obj));
                     if sort_keys.is_empty() && matched.len() >= limit {
                         break;

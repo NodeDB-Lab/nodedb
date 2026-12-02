@@ -10,15 +10,18 @@
 //!
 //! ## Why partitioning is correct
 //!
-//! The join matches rows by equality of their canonical key identity (see
-//! `hash.rs::HashIndex`). The partitioner hashes that SAME identity with a
-//! FIXED-SEED hasher, so two rows whose keys match always produce the same
-//! `partition_hash` and therefore land in the same partition. Any pair that
+//! The join matches rows when every key pair orders `Equal` under
+//! `Value::sql_order` (see `hash_index.rs::HashIndex`). The partitioner hashes
+//! each row's route key with a FIXED-SEED hasher. Two values that order
+//! `Equal` share a route key, so two rows whose keys match always produce the
+//! same `partition_hash` and land in the same partition. Any pair that
 //! *could* match is never separated across partitions. Hash collisions between
 //! non-matching rows are harmless: the per-partition `probe_hash_index` still
-//! compares identities exactly as the un-partitioned path does.
+//! confirms each pair exactly as the un-partitioned path does.
 
 use super::hash::{HashIndex, ProbeParams, probe_hash_index};
+use super::scalar_left::JoinProbeFault;
+use crate::data::executor::deadline::DeadlineCheck;
 
 /// Immutable configuration for a grace-hash join — the join-key fields on each
 /// side, the join type, the output limit, the collection/alias prefixes used to
@@ -38,7 +41,7 @@ pub(super) struct GraceSpec<'a> {
 
 /// Stable, fixed-seed partition hash over a document's join-key values.
 ///
-/// Hashes the same canonical key identity [`HashIndex`] matches on, read
+/// Hashes the route key of the values [`HashIndex`] matches on, read
 /// through the row's object format. A missing field reads as NULL. A plain
 /// and a native row with equivalent key values co-locate. A row that is not
 /// a decodable object is an error.
@@ -72,9 +75,9 @@ pub(super) fn partition_hash<S: AsRef<str>>(
 /// Re-partitioning a partition that overflowed its memory budget with the SAME
 /// hash would deterministically reproduce the same split (every row lands in the
 /// same sub-bucket), making no progress. Mixing a fresh `seed` into the hasher
-/// BEFORE the key identity redistributes DISTINCT keys across the sub-buckets
+/// BEFORE the route key redistributes DISTINCT keys across the sub-buckets
 /// while preserving the co-location invariant WITHIN that seed: two rows with
-/// equal keys still hash identically (same seed, same identity), so any pair that
+/// equal keys still hash identically (same seed, same route key), so any pair that
 /// could match still co-locates in the same sub-partition. (Identical-key skew
 /// is therefore unsplittable at any seed — the depth cap in `grace_spill`
 /// handles that case with a clean `MemoryExhausted`.)
@@ -132,7 +135,7 @@ pub(super) fn grace_join_in_memory(
     probe_docs: Vec<(String, Vec<u8>)>,
     partitions: usize,
     spec: &GraceSpec,
-) -> Result<Vec<Vec<u8>>, nodedb_query::EvalError> {
+) -> Result<Vec<Vec<u8>>, JoinProbeFault> {
     let build_keys = spec.build_keys;
     let probe_keys = spec.probe_keys;
     let join_type = spec.join_type;
@@ -140,12 +143,13 @@ pub(super) fn grace_join_in_memory(
     let probe_collection = spec.probe_collection;
     let index_collection = spec.index_collection;
     let emit_unmatched_right = spec.emit_unmatched_right;
+    let no_deadline = DeadlineCheck::none();
 
     // Degenerate / cross → single partition. Partitioning a cross/keyless join
     // by hash would break the cartesian product (every left row must see every
     // right row), so run the whole thing through one `HashIndex` / probe.
     // `NOT IN` needs whole-build-side facts, so it runs as one partition.
-    if join_type == "cross"
+    if super::hash::is_cross_product(join_type)
         || join_type == super::hash::NULL_AWARE_ANTI
         || build_keys.is_empty()
         || probe_keys.is_empty()
@@ -163,6 +167,8 @@ pub(super) fn grace_join_in_memory(
             index_collection,
             join_filters: None,
             emit_unmatched_right,
+            output_budget: None,
+            deadline: &no_deadline,
         });
     }
 
@@ -196,6 +202,8 @@ pub(super) fn grace_join_in_memory(
             index_collection,
             join_filters: None,
             emit_unmatched_right,
+            output_budget: None,
+            deadline: &no_deadline,
         })?;
         results.append(&mut part_results);
     }
@@ -237,6 +245,7 @@ mod tests {
         spec: &GraceSpec,
     ) -> Vec<Vec<u8>> {
         let index = HashIndex::build(build_docs, spec.build_keys).unwrap();
+        let no_deadline = DeadlineCheck::none();
         probe_hash_index(&ProbeParams {
             probe_docs,
             index: &index,
@@ -248,6 +257,8 @@ mod tests {
             index_collection: spec.index_collection,
             join_filters: None,
             emit_unmatched_right: spec.emit_unmatched_right,
+            output_budget: None,
+            deadline: &no_deadline,
         })
         .unwrap()
     }

@@ -37,6 +37,7 @@ pub(super) fn constant_schema(
             })
             .collect(),
         is_star: false,
+        star: Default::default(),
         cp_computed: Vec::new(),
         declared_key: None,
     }

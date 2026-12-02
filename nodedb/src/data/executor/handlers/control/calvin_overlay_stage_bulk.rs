@@ -56,7 +56,7 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::enforcement::materialized_sum::divergence::SumTargetCheck;
 use crate::data::executor::handlers::bulk_dml::{TxnPrediction, decode_bulk_filters};
 use crate::data::executor::handlers::transaction::stage_write::{
-    StagedStatement, stored_row_identity,
+    StageCtx, StagedStatement, StagedUpdateInput, stored_row_identity,
 };
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{DatabaseId, TenantId, TxnId};
@@ -119,6 +119,8 @@ pub(in crate::data::executor) struct CalvinBulkUpdateStage<'a> {
     /// The collection's DDL-declared primary key, when it has one. A staged
     /// post-image that nulls it is refused.
     pub declared_primary_key: Option<&'a str>,
+    /// The valid-time change each staged row resolves over its interval.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
 }
 
 impl CoreLoop {
@@ -222,6 +224,7 @@ impl CoreLoop {
             check,
             rls_write_check,
             declared_primary_key,
+            valid_time,
         } = params;
         let Some(prediction) = check.prediction else {
             return Err(missing_prediction_error(collection));
@@ -240,15 +243,26 @@ impl CoreLoop {
             let Some(current_bytes) = body else {
                 continue;
             };
+            // The change resolves over the interval this transaction sees.
+            let row_ctx = StageCtx::new(
+                task,
+                tid,
+                txn_id,
+                collection,
+                storage_key.to_identity(),
+                storage_key.surrogate(),
+            );
+            let valid = self.stage_resolve_valid(&row_ctx, valid_time)?;
 
-            let new_body = self.stage_apply_update(
-                database_id.as_u64(),
+            let new_body = self.stage_apply_update(StagedUpdateInput {
+                database_id: database_id.as_u64(),
                 tid,
                 collection,
-                &current_bytes,
+                current_bytes: &current_bytes,
                 updates,
                 declared_primary_key,
-            )?;
+                valid,
+            })?;
             // The collection's state and transition rules judge the pair this
             // row stages: the matched body and its post-image.
             self.check_stored_update_transitions(
@@ -282,14 +296,14 @@ impl CoreLoop {
                 tid,
                 collection,
             )?;
-            post_images.push((surrogate, identity, new_body));
+            post_images.push((surrogate, identity, new_body, valid));
         }
 
         // UNIQUE holds at the end of the statement: the rows are judged
         // together, so a value one of them releases is free for another.
         let judged: Vec<(u32, &[u8])> = post_images
             .iter()
-            .map(|(surrogate, _, body)| (*surrogate, body.as_slice()))
+            .map(|(surrogate, _, body, _)| (*surrogate, body.as_slice()))
             .collect();
         self.stage_stored_unique_check(
             &StagedStatement {
@@ -302,8 +316,14 @@ impl CoreLoop {
         )?;
 
         let updated = post_images.len();
-        for (surrogate, identity, new_body) in post_images {
-            self.stage_bulk_put(txn_id, &coll_key, surrogate, &identity, new_body)?;
+        for (surrogate, identity, new_body, valid) in post_images {
+            self.txn_overlay_mut(txn_id).insert_put_valid(
+                coll_key.clone(),
+                surrogate,
+                &identity,
+                new_body,
+                valid,
+            )?;
         }
         Ok(updated)
     }

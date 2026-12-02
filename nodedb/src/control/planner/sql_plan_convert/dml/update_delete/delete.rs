@@ -140,11 +140,10 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
     // gate sends it through the Calvin/OLLP coordinator.
     //
     // A DELETE naming several keys is one unit that removes all its rows or
-    // none, so it lowers to one `BulkDelete` over the key set: one task in
-    // one vShard, which takes the direct path. A clone that reads through to
-    // its source copies rows up one point write at a time, so its DELETE
-    // keeps one `PointDelete` per key. A CRDT collection has no batch delete
-    // op and keeps one `DocDelete` per key.
+    // none, so it lowers to one batch op over the key set: `DocDeleteMany` for
+    // CRDT collections, or `BulkDelete` in one vShard for plain collections.
+    // A clone that reads through to its source copies rows up one point write
+    // at a time, so its non-CRDT DELETE keeps one `PointDelete` per key.
     let edge_bearing = !is_crdt
         && !target_keys.is_empty()
         && document_collection_is_edge_bearing(ctx, collection)?;
@@ -177,6 +176,31 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
     }
 
     if !target_keys.is_empty() {
+        if is_crdt && target_keys.len() > 1 {
+            let mut targets = Vec::with_capacity(target_keys.len());
+            for key in target_keys {
+                let pk_string = sql_value_to_string(key);
+                let pk_bytes = pk_string.clone().into_bytes();
+                let surrogate = ctx.surrogate_for_existing_pk(collection_key, &pk_bytes)?;
+                targets.push(CrdtDeleteTarget {
+                    document_id: pk_string,
+                    surrogate,
+                });
+            }
+            return Ok(vec![PhysicalTask {
+                tenant_id,
+                vshard_id: vshard,
+                database_id: ctx.database_id,
+                plan: PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                    collection: qualified_collection,
+                    targets,
+                    returning: None,
+                    rls_filters: Vec::new(),
+                }),
+                post_set_op: PostSetOp::None,
+                txn_id: None,
+            }]);
+        }
         let mut tasks = Vec::new();
         for key in target_keys {
             let pk_string = sql_value_to_string(key);
@@ -374,9 +398,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn several_key_delete_on_crdt_keeps_one_doc_delete_per_key() {
+    #[tokio::test]
+    async fn several_key_delete_on_crdt_routes_one_doc_delete_many() {
         let (ctx, _dir) = ctx_with_catalog();
+        let bound_a = ctx
+            .surrogate_assigner
+            .assign(ctx.collection_key("crdt_coll"), ctx.tenant_id, b"a")
+            .await
+            .expect("bind a");
         let keys = vec![
             SqlValue::String("a".to_string()),
             SqlValue::String("b".to_string()),
@@ -390,12 +419,33 @@ mod tests {
             &ctx,
         )
         .expect("convert_delete");
-        assert_eq!(tasks.len(), 2);
-        assert!(
-            tasks
-                .iter()
-                .all(|t| matches!(&t.plan, PhysicalPlan::Crdt(CrdtOp::DocDelete { .. })))
-        );
+        assert_eq!(tasks.len(), 1, "multi-key CRDT delete emits one batch task");
+        match &tasks[0].plan {
+            PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                collection,
+                targets,
+                returning,
+                rls_filters,
+            }) => {
+                assert_eq!(collection.as_str(), "crdt_coll");
+                assert_eq!(
+                    targets,
+                    &vec![
+                        CrdtDeleteTarget {
+                            document_id: "a".to_string(),
+                            surrogate: Some(bound_a),
+                        },
+                        CrdtDeleteTarget {
+                            document_id: "b".to_string(),
+                            surrogate: None,
+                        },
+                    ]
+                );
+                assert_eq!(*returning, None);
+                assert!(rls_filters.is_empty());
+            }
+            other => panic!("expected CrdtOp::DocDeleteMany, got {other:?}"),
+        }
     }
 
     #[tokio::test]

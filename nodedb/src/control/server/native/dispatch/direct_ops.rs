@@ -184,10 +184,23 @@ pub(crate) async fn handle_direct_op(
     // Wrapped in an async block so `return` inside each branch exits only this
     // block, letting the metering call below run exactly once regardless of branch.
     let response: NativeResponse = async {
-        // Plans that orchestrate on the Control Plane never reach the Data
-        // Plane as a single op. Their orchestrators apply at once, so inside a
-        // block they expand and stage through the statement loop below.
+        // Autocommit `INSERT ... SELECT` and unresolved `MERGE` / `UPDATE ... FROM`
+        // run via the implicit-transaction path below (`statement_needs_implicit_txn`).
         if !in_txn_block
+            && !matches!(
+                &plan,
+                PhysicalPlan::Document(
+                    nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
+                        | nodedb_physical::physical_plan::DocumentOp::Merge {
+                            resolved_inserts: None,
+                            ..
+                        }
+                        | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
+                            source_rows: None,
+                            ..
+                        }
+                )
+            )
             && let Some(response) =
                 super::direct_orchestrated::dispatch_orchestrated(ctx, seq, &plan, vshard_id).await
         {

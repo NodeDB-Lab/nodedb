@@ -50,6 +50,7 @@ pub fn handle_show_tenant_quota_in_database(
     let ceilings: &[(&str, u64)] = &[
         ("max_memory_bytes", record.max_memory_bytes),
         ("max_storage_bytes", record.max_storage_bytes),
+        ("max_spill_bytes", record.max_spill_bytes),
         ("max_qps", record.max_qps as u64),
         ("max_connections", record.max_connections as u64),
         (
@@ -151,6 +152,11 @@ pub fn handle_show_tenant_usage_in_database(
     let dims: &[(&str, u64, Option<u64>)] = &[
         ("max_memory_bytes", record.max_memory_bytes, Some(0)),
         ("max_storage_bytes", record.max_storage_bytes, Some(0)),
+        (
+            "max_spill_bytes",
+            record.max_spill_bytes,
+            Some(state.spill_quota.active_bytes(tenant_id)),
+        ),
         ("max_qps", record.max_qps as u64, Some(0)),
         (
             "max_connections",

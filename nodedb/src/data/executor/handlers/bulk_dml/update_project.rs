@@ -8,12 +8,17 @@
 //! after earlier rows were already durable. Projecting a row is pure: it
 //! reads the stored body and computes the new one, writing nothing.
 
-use nodedb_physical::physical_plan::UpdateValue;
+use nodedb_physical::physical_plan::{UpdateValue, ValidTimeBounds, ValidTimeChange};
 use nodedb_types::columnar::StrictSchema;
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use crate::data::executor::doc_format;
 use crate::data::executor::handlers::identity_guard::IdentitySnapshot;
+use crate::data::executor::handlers::transaction::redo_apply::{assigns, rewrite_keeps_field};
+use crate::data::executor::handlers::typed_post_image::{
+    assign_typed, finish_post_image, retain_fields,
+};
 use crate::engine::document::store::StorageKey;
 use crate::types::{DatabaseId, TenantId};
 
@@ -30,6 +35,9 @@ pub(in crate::data::executor) struct ProjectedUpdateRow {
     pub(in crate::data::executor) doc: serde_json::Value,
     /// The post-update image encoded in the collection's storage mode.
     pub(in crate::data::executor) updated_bytes: Vec<u8>,
+    /// The valid interval the new version takes: the row's current one,
+    /// changed by the bounds the SET clause names.
+    pub(in crate::data::executor) valid: ValidTimeBounds,
 }
 
 /// Inputs to [`CoreLoop::project_bulk_update_rows`].
@@ -49,6 +57,9 @@ pub(in crate::data::executor) struct ProjectUpdateRows<'a> {
     /// tuple carries it in its reserved slot. Any other body ignores it.
     /// `None` when the caller projects images it does not write.
     pub(in crate::data::executor) bitemporal_sys_from: Option<i64>,
+    /// The valid-time change of the SET clause, applied to each row's
+    /// current interval.
+    pub(in crate::data::executor) valid_time: ValidTimeChange,
 }
 
 /// What every row of one update projects under.
@@ -61,6 +72,7 @@ struct RowShape<'a> {
     strict_schema: Option<&'a StrictSchema>,
     declared_primary_key: Option<&'a str>,
     bitemporal_sys_from: Option<i64>,
+    valid_time: ValidTimeChange,
     /// Resolves the SRIDs assignment expressions meet.
     crs: &'a nodedb_crs::CrsContext<'a>,
 }
@@ -93,8 +105,11 @@ impl CoreLoop {
             strict_schema,
             declared_primary_key,
             bitemporal_sys_from,
+            valid_time,
         } = p;
-        let crs = self.crs_context();
+        // Each post-image is a row body: it derives under the install
+        // config's CRS set. A pinned write's is its proposer's.
+        let crs = self.install_crs_context();
         let shape = RowShape {
             database_id,
             tid,
@@ -103,6 +118,7 @@ impl CoreLoop {
             strict_schema,
             declared_primary_key,
             bitemporal_sys_from,
+            valid_time,
             crs: &crs,
         };
         let rows = match rows {
@@ -142,6 +158,7 @@ impl CoreLoop {
             strict_schema,
             declared_primary_key,
             bitemporal_sys_from,
+            valid_time,
             crs,
         } = shape;
         let config_key = (
@@ -158,29 +175,41 @@ impl CoreLoop {
         // DELETE's write-gate judges. A row the statement matched but cannot
         // decode fails the statement rather than under-reporting the
         // affected count.
-        let mut doc = match strict_schema {
-            Some(schema) => {
+        //
+        // The typed row is the post-image's base, so a field the statement
+        // does not touch keeps its stored type. Its JSON copy drives
+        // typeguards, generated columns and the index diff.
+        let undecodable = || {
+            crate::diag::strict_row_undecodable(collection, doc_id, "bulk_update_project");
+            let identity = key.to_identity();
+            crate::data::executor::strict_format::undecodable_strict_row(
+                collection,
+                identity.as_str(),
+            )
+        };
+        let (mut post, mut doc) = match strict_schema {
+            Some(schema) => (
+                crate::data::executor::strict_format::binary_tuple_to_row_value(
+                    &current_bytes,
+                    schema,
+                )
+                .ok_or_else(undecodable)?,
                 crate::data::executor::strict_format::binary_tuple_to_json(&current_bytes, schema)
-                    .ok_or_else(|| {
-                    crate::diag::strict_row_undecodable(collection, doc_id, "bulk_update_project");
-                    let identity = key.to_identity();
-                    crate::data::executor::strict_format::undecodable_strict_row(
-                        collection,
-                        identity.as_str(),
-                    )
-                })?
-            }
+                    .ok_or_else(undecodable)?,
+            ),
             None => {
                 // `key` is the storage key from the apply set. The
                 // decoded document's identity column holds the row's
                 // client-visible identity, not the storage key.
                 let identity = key.to_identity();
-                crate::data::executor::handlers::returning_doc::from_stored_json(
+                let typed = crate::data::executor::handlers::returning_doc::from_stored(
                     &current_bytes,
                     &identity,
                     None,
                     &self.identity_column(database_id, tid, collection),
-                )?
+                )?;
+                let json = serde_json::Value::from(typed.clone());
+                (typed, json)
             }
         };
 
@@ -188,29 +217,29 @@ impl CoreLoop {
             IdentitySnapshot::capture(strict_schema, declared_primary_key, updates, &doc);
         // Feeds the secondary-index SET diff for values the UPDATE drops.
         let old_doc = doc.clone();
-        // All assignments see this pre-update snapshot — they don't
+        // All assignments see this typed pre-update snapshot — they don't
         // observe each other, matching PostgreSQL semantics.
-        let eval_doc: nodedb_types::Value = doc.clone().into();
-        if let Some(obj) = doc.as_object_mut() {
-            for (field, update_val) in updates {
-                let val: serde_json::Value =
-                    match update_val {
-                        UpdateValue::Literal(bytes) => nodedb_types::json_from_msgpack(bytes)
-                            .map_err(|e| crate::Error::Serialization {
-                                format: "msgpack".into(),
-                                detail: format!(
-                                    "literal assigned to \"{field}\" for document \"{doc_id}\" \
+        let eval_doc = post.clone();
+        // The JSON each field holds before the JSON-only passes below, so the
+        // reconcile step can tell which fields those passes changed.
+        let mut baseline = doc.clone();
+        for (field, update_val) in updates {
+            // A literal decodes to its typed value, which keeps a UUID, an
+            // instant, a decimal and bytes typed.
+            let val: nodedb_types::Value =
+                match update_val {
+                    UpdateValue::Literal(bytes) => nodedb_types::value_from_msgpack(bytes)
+                        .map_err(|e| crate::Error::Serialization {
+                            format: "msgpack".into(),
+                            detail: format!(
+                                "literal assigned to \"{field}\" for document \"{doc_id}\" \
                                  of collection \"{collection}\" does not decode: {e}"
-                                ),
-                            })?,
-                        // Division or modulo by zero fails the statement.
-                        UpdateValue::Expr(expr) => {
-                            let result: nodedb_types::Value = expr.eval(&eval_doc, crs)?;
-                            result.into()
-                        }
-                    };
-                obj.insert(field.clone(), val);
-            }
+                            ),
+                        })?,
+                    // Division or modulo by zero fails the statement.
+                    UpdateValue::Expr(expr) => expr.eval(&eval_doc, crs)?,
+                };
+            assign_typed(&mut post, &mut doc, &mut baseline, field, val);
         }
 
         // Only schemaless needs this check, and only here does a computed
@@ -225,13 +254,25 @@ impl CoreLoop {
         }
         identity.check_unchanged(collection, &doc)?;
 
+        // The post-image derives under the install config: its typeguards,
+        // generated columns, declared columns and tuple schema. A pinned
+        // write's are its proposer's. `strict_schema` decodes the stored row
+        // in the current storage mode.
+        let install = self.install_doc_config(&config_key)?;
+
         // Apply typeguards to the post-image, judging the assigned and
         // injected fields. Then recompute generated columns if any
         // dependency changed. A column the engine cannot recompute fails the
         // statement.
-        if let Some(config) = self.doc_configs.get(&config_key) {
+        if let Some(config) = install {
+            let assigned = super::super::write_body::assigned_names(updates);
+            crate::data::executor::strict_format::refuse_reserved_strict_field(
+                &config.storage_mode,
+                &config.name,
+                crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
+                std::iter::empty(),
+            )?;
             if !config.crdt_enabled && !config.type_guards.is_empty() {
-                let assigned = super::super::write_body::assigned_names(updates);
                 crate::data::executor::enforcement::typeguard::enforce_type_guards(
                     &config.type_guards,
                     &mut doc,
@@ -257,35 +298,59 @@ impl CoreLoop {
 
         // A declared numeric column holds the value its type stores, whether
         // the assignment was a literal or computed.
-        crate::data::executor::strict_format::coerce_declared_doc(
-            &mut doc,
-            self.declared_columns(&config_key),
+        let declared = install.map_or(&[][..], |config| config.declared_columns.as_slice());
+        crate::data::executor::strict_format::coerce_declared_doc(&mut doc, declared)?;
+        // Every field the JSON passes changed takes its new value. Every
+        // other field keeps its typed value.
+        finish_post_image(&mut post, &baseline, &doc, declared)?;
+        // A strict row encodes under the install config's schema. A pin
+        // older than the stored row's layout refuses the statement. The row
+        // decoded under the current schema, so a column it added after the
+        // install schema reads as null and is dropped.
+        let rewrite = match strict_schema {
+            Some(_) => self.write_rewrite_schema(&config_key, &current_bytes)?,
+            None => None,
+        };
+        if let Some(schema) = rewrite {
+            retain_fields(&mut post, &mut doc, |field| {
+                rewrite_keeps_field(schema, field, assigns(updates, field))
+            });
+        }
+        let encode_schema = rewrite.or(strict_schema);
+
+        // The new version keeps the row's current interval except for the
+        // bounds the SET clause names.
+        let valid = self.resolve_valid_time(
+            ValidTimeRow {
+                database_id,
+                tid,
+                collection,
+                key: &key,
+            },
+            self.install_is_bitemporal(database_id, tid, collection)?,
+            valid_time,
         )?;
 
         // Re-encode — format depends on storage mode. An encode error
         // carries its own typed cause, such as a field the strict schema
         // does not declare.
-        // A bitemporal strict tuple stamps the version's system time, valid
-        // for all time, as the point update encodes it.
-        let updated_bytes = match (strict_schema, bitemporal_sys_from) {
+        // A bitemporal strict tuple stamps the version's system time and
+        // valid interval, as the point update encodes it.
+        let updated_bytes = match (encode_schema, bitemporal_sys_from) {
             (Some(schema), Some(sys_from)) if schema.bitemporal => {
-                let ndb_val: nodedb_types::Value = doc.clone().into();
                 crate::data::executor::strict_format::value_to_binary_tuple_bitemporal(
-                    &ndb_val,
+                    &post,
                     schema,
                     sys_from,
-                    i64::MIN,
-                    i64::MAX,
+                    valid.from_ms,
+                    valid.until_ms,
                     collection,
                 )?
             }
-            (Some(schema), _) => {
-                let ndb_val: nodedb_types::Value = doc.clone().into();
-                crate::data::executor::strict_format::value_to_binary_tuple(
-                    &ndb_val, schema, collection,
-                )?
-            }
-            (None, _) => doc_format::encode_to_msgpack(&doc),
+            (Some(schema), _) => crate::data::executor::strict_format::value_to_binary_tuple(
+                &post, schema, collection,
+            )?,
+            (None, _) => doc_format::encode_typed_resolved_body(&post)?,
         };
 
         Ok(ProjectedUpdateRow {
@@ -294,6 +359,7 @@ impl CoreLoop {
             old_doc,
             doc,
             updated_bytes,
+            valid,
         })
     }
 }
@@ -319,9 +385,9 @@ impl CoreLoop {
             TenantId::new(tid),
             collection.to_string(),
         );
+        // The judged config: a pinned write judges by its proposer's rules.
         let enforcement = self
-            .doc_configs
-            .get(&config_key)
+            .judged_doc_config(&config_key)
             .map(|config| &config.enforcement);
         let period_lock = enforcement.and_then(|enforcement| enforcement.period_lock.as_ref());
         for row in rows {

@@ -229,6 +229,7 @@ mod tests {
                 old_value: Some(
                     nodedb_types::json_to_msgpack(&serde_json::json!({"n": 3})).expect("prior"),
                 ),
+                valid_interval: (3, 8),
             },
             image: InstalledDocument {
                 canonical: canonical.clone(),
@@ -272,6 +273,7 @@ mod tests {
         assert_eq!(events[0].record, Some(RecordPosition::first(Lsn::new(40))));
         assert_eq!(events[0].system_time_ms, Some(12));
         assert_eq!(events[0].valid_time_ms, Some(3));
+        assert_eq!(events[0].valid_interval, Some((3, 8)));
         record.schemas.clear();
         record.ops.insert(0, doc_put("before"));
         let prior_sequence = sequence;

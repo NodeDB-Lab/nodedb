@@ -108,6 +108,9 @@ impl CoreLoop {
                 pks,
                 system_from: _,
                 rls_write_check: _,
+                // Sync frames dispatch outside any transaction, so a staged
+                // delete carries no frame provenance.
+                provenance: _,
             } => self.stage_columnar_resolved_delete(StageColumnarResolvedDeleteParams {
                 task,
                 tid,
@@ -124,6 +127,8 @@ impl CoreLoop {
                 restart_identity: _,
                 system_from: _,
                 erase_history: _,
+                // As for a staged delete above.
+                provenance: _,
             } => self.stage_collection_truncate(task, tid, txn_id, collection.as_str()),
             ColumnarOp::Scan { .. }
             | ColumnarOp::MaterializeScan { .. }

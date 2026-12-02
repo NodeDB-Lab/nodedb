@@ -1,24 +1,32 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Sort-merge join pairing over canonical match keys.
+//! Sort-merge join pairing under the join match rule.
 //!
-//! Rows pair exactly when their canonical key identities are equal: the
-//! same relation the hash join matches on. A row with a NULL or missing key
-//! component pairs with no row. An outer join null-extends it.
+//! Rows pair when every key column pair orders `Equal` under
+//! `Value::sql_order`: the relation the hash join matches on. Each side
+//! sorts by route key (see [`nodedb_query::join_match::join_route_key`]),
+//! so every pair that can match falls in one run of equal route keys. Each
+//! pair in a run is confirmed with `sql_order`. A row with a NULL, missing
+//! or equal-nothing key component pairs with no row. An outer join
+//! null-extends it.
+//!
+//! The stored-column order of a pre-sorted input is not route order across
+//! kinds (`'10'` sorts before `'9'` as text, after it as a number), so each
+//! side is always sorted by route key.
 
 use std::cmp::Ordering;
 
 use nodedb_query::EvalError;
-use nodedb_query::msgpack_scan::join_match_key;
+use nodedb_query::join_match::{JoinKey, join_key_order, join_route_key, join_values_match};
+use nodedb_query::msgpack_scan::join_key_values;
 use nodedb_types::Value;
 
-use super::compare_join_keys;
 pub(super) use super::merge_left_only::{CompositeTuples, LeftOnlyMode};
 use super::merge_left_only::{LeftOnlyInput, left_only_rows};
 
-/// One row's canonical key values and identity. `None` for a key with a
-/// NULL or missing component.
-pub(super) type MatchKey = Option<(Vec<Value>, String)>;
+/// One row's route key and key values. `None` for a key with a NULL,
+/// missing or equal-nothing component.
+pub(super) type MatchKey = Option<(JoinKey, Vec<Value>)>;
 
 /// Each row's match key, read through its object format. A row that is not
 /// a decodable object is an error.
@@ -27,14 +35,25 @@ pub(super) fn rows_match_keys(
     keys: &[&str],
 ) -> Result<Vec<MatchKey>, EvalError> {
     docs.iter()
-        .map(|(_, bytes)| join_match_key(bytes, keys))
+        .map(|(_, bytes)| {
+            let values = join_key_values(bytes, keys)?;
+            if values.iter().any(|value| matches!(value, Value::Null)) {
+                return Ok(None);
+            }
+            Ok(join_route_key(&values).map(|route| (route, values)))
+        })
         .collect()
 }
 
-/// Order two present keys: by canonical values in the stored-column sort
-/// order, then by identity. `Equal` exactly when the identities are equal.
-pub(super) fn compare_present(a: &(Vec<Value>, String), b: &(Vec<Value>, String)) -> Ordering {
-    compare_join_keys(&a.0, &b.0).then_with(|| a.1.cmp(&b.1))
+/// Order two present keys by route key. `Equal` for every pair that can
+/// match, and for some that do not: [`keys_match`] decides.
+pub(super) fn compare_present(a: &(JoinKey, Vec<Value>), b: &(JoinKey, Vec<Value>)) -> Ordering {
+    join_key_order(&a.0, &b.0)
+}
+
+/// Whether two present keys match under `sql_order`.
+pub(super) fn keys_match(a: &(JoinKey, Vec<Value>), b: &(JoinKey, Vec<Value>)) -> bool {
+    join_values_match(&a.1, &b.1)
 }
 
 /// One output row of a sort-merge join, by input row index.
@@ -53,25 +72,22 @@ pub(super) struct MergeSpec {
     pub(super) is_left: bool,
     /// RIGHT or FULL: emit unmatched right rows.
     pub(super) is_right: bool,
-    /// The inputs already arrive in key order.
-    pub(super) pre_sorted: bool,
     /// The most pairs to emit.
     pub(super) limit: usize,
     /// Each side's key tuples for a composite `NOT IN`; `None` otherwise.
     pub(super) composite: Option<CompositeTuples>,
 }
 
-/// Indices of the rows with a present key, sorted by key unless the input
-/// is pre-sorted, and the indices of the rows with a NULL key.
-fn split_and_sort(keys: &[MatchKey], pre_sorted: bool) -> (Vec<usize>, Vec<usize>) {
+/// Indices of the rows with a present key, sorted by route key, and the
+/// indices of the rows with a NULL key. The sort is stable, so rows of one
+/// route key keep their input order.
+fn split_and_sort(keys: &[MatchKey]) -> (Vec<usize>, Vec<usize>) {
     let (mut present, null): (Vec<usize>, Vec<usize>) =
         (0..keys.len()).partition(|&index| keys[index].is_some());
-    if !pre_sorted {
-        present.sort_by(|&a, &b| match (&keys[a], &keys[b]) {
-            (Some(a), Some(b)) => compare_present(a, b),
-            _ => Ordering::Equal,
-        });
-    }
+    present.sort_by(|&a, &b| match (&keys[a], &keys[b]) {
+        (Some(a), Some(b)) => compare_present(a, b),
+        _ => Ordering::Equal,
+    });
     (present, null)
 }
 
@@ -93,9 +109,13 @@ fn key_group_end(indices: &[usize], keys: &[MatchKey], start: usize) -> usize {
 
 /// Pair the rows of both sides by match key, in merge order, then the
 /// NULL-key rows an outer join null-extends.
-pub(super) fn merge_pairs(left: &[MatchKey], right: &[MatchKey], spec: &MergeSpec) -> Vec<Pair> {
-    let (left_indices, left_null) = split_and_sort(left, spec.pre_sorted);
-    let (right_indices, right_null) = split_and_sort(right, spec.pre_sorted);
+pub(super) fn merge_pairs(
+    left: &[MatchKey],
+    right: &[MatchKey],
+    spec: MergeSpec,
+) -> Result<Vec<Pair>, EvalError> {
+    let (left_indices, left_null) = split_and_sort(left);
+    let (right_indices, right_null) = split_and_sort(right);
     if let Some(mode) = spec.left_only {
         return left_only_rows(LeftOnlyInput {
             left,
@@ -103,10 +123,9 @@ pub(super) fn merge_pairs(left: &[MatchKey], right: &[MatchKey], spec: &MergeSpe
             left_indices: &left_indices,
             left_null: &left_null,
             right_indices: &right_indices,
-            right_has_null: !right_null.is_empty(),
             mode,
             limit: spec.limit,
-            composite: spec.composite.as_ref(),
+            composite: spec.composite,
         });
     }
     let mut pairs = Vec::new();
@@ -135,13 +154,34 @@ pub(super) fn merge_pairs(left: &[MatchKey], right: &[MatchKey], spec: &MergeSpe
             Ordering::Equal => {
                 let left_end = key_group_end(&left_indices, left, li);
                 let right_end = key_group_end(&right_indices, right, ri);
+                // One route key holds every pair that can match, and some
+                // that do not: each pair is confirmed.
                 'outer: for &lj in &left_indices[li..left_end] {
+                    let mut left_matched = false;
                     for &rj in &right_indices[ri..right_end] {
+                        let (Some(a), Some(b)) = (&left[lj], &right[rj]) else {
+                            continue;
+                        };
+                        if !keys_match(a, b) {
+                            continue;
+                        }
                         if pairs.len() >= spec.limit {
                             break 'outer;
                         }
+                        left_matched = true;
                         right_matched[rj] = true;
                         pairs.push(Pair::Matched(lj, rj));
+                    }
+                    if !left_matched && spec.is_left && pairs.len() < spec.limit {
+                        pairs.push(Pair::LeftOnly(lj));
+                    }
+                }
+                if spec.is_right {
+                    for &rj in &right_indices[ri..right_end] {
+                        if !right_matched[rj] && pairs.len() < spec.limit {
+                            right_matched[rj] = true;
+                            pairs.push(Pair::RightOnly(rj));
+                        }
                     }
                 }
                 li = left_end;
@@ -167,7 +207,7 @@ pub(super) fn merge_pairs(left: &[MatchKey], right: &[MatchKey], spec: &MergeSpe
             }
         }
     }
-    pairs
+    Ok(pairs)
 }
 
 #[cfg(test)]
@@ -199,10 +239,13 @@ mod tests {
             left_only: None,
             is_left,
             is_right,
-            pre_sorted: false,
             limit: usize::MAX,
             composite: None,
         }
+    }
+
+    fn pairs(left: &[MatchKey], right: &[MatchKey], spec: MergeSpec) -> Vec<Pair> {
+        merge_pairs(left, right, spec).expect("pairs")
     }
 
     fn sorted(mut pairs: Vec<Pair>) -> Vec<Pair> {
@@ -220,17 +263,19 @@ mod tests {
             let left = keys(vec![native(value.clone())]);
             let right = keys(vec![plain(value.clone())]);
             assert_eq!(
-                merge_pairs(&left, &right, &spec(false, false)),
+                pairs(&left, &right, spec(false, false)),
                 vec![Pair::Matched(0, 0)],
                 "{value:?}"
             );
         }
     }
 
-    /// Numbers equal by exact value pair whatever their type, `-0.0` pairs
-    /// with `0.0`, and `Float(0.1)` stays apart from `Decimal(0.1)`.
+    /// Numbers pair as a WHERE `=` compares them: across types by value,
+    /// `-0.0` with `0.0`, and a float with the decimal that rounds to it.
+    /// PostgreSQL casts `numeric` to `float8` for `float8 = numeric`, so
+    /// `Float(0.1)` pairs with `Decimal(0.1)`.
     #[test]
-    fn cross_type_numbers_pair_by_exact_value() {
+    fn cross_type_numbers_pair_as_where_compares_them() {
         let left = keys(vec![
             native(Value::Integer(5)),
             native(Value::Float(-0.0)),
@@ -245,11 +290,12 @@ mod tests {
             native(Value::Decimal("1.50".parse().expect("decimal"))),
         ]);
         assert_eq!(
-            sorted(merge_pairs(&left, &right, &spec(false, false))),
+            sorted(pairs(&left, &right, spec(false, false))),
             sorted(vec![
                 Pair::Matched(0, 0),
                 Pair::Matched(0, 1),
                 Pair::Matched(1, 2),
+                Pair::Matched(2, 3),
                 Pair::Matched(3, 4),
             ])
         );
@@ -267,11 +313,11 @@ mod tests {
         ]);
         let right = keys(vec![plain(Value::Null), empty, plain(Value::Integer(1))]);
         assert_eq!(
-            merge_pairs(&left, &right, &spec(false, false)),
+            pairs(&left, &right, spec(false, false)),
             vec![Pair::Matched(2, 2)]
         );
         assert_eq!(
-            sorted(merge_pairs(&left, &right, &spec(true, false))),
+            sorted(pairs(&left, &right, spec(true, false))),
             sorted(vec![
                 Pair::Matched(2, 2),
                 Pair::LeftOnly(0),
@@ -279,7 +325,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            sorted(merge_pairs(&left, &right, &spec(false, true))),
+            sorted(pairs(&left, &right, spec(false, true))),
             sorted(vec![
                 Pair::Matched(2, 2),
                 Pair::RightOnly(0),
@@ -287,7 +333,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            sorted(merge_pairs(&left, &right, &spec(true, true))),
+            sorted(pairs(&left, &right, spec(true, true))),
             sorted(vec![
                 Pair::Matched(2, 2),
                 Pair::LeftOnly(0),
@@ -311,7 +357,7 @@ mod tests {
         let docs = vec![(String::new(), row(Value::Integer(1), Value::Null))];
         let left = rows_match_keys(&docs, &["a", "b"]).expect("keys");
         assert_eq!(left, vec![None]);
-        assert!(merge_pairs(&left, &left, &spec(false, false)).is_empty());
+        assert!(pairs(&left, &left, spec(false, false)).is_empty());
     }
 
     #[test]
@@ -327,11 +373,16 @@ mod tests {
         ]);
         let right = keys(vec![native(Value::Integer(9_007_199_254_740_993))]);
         assert_eq!(
-            merge_pairs(&left, &right, &spec(false, false)),
+            pairs(&left, &right, spec(false, false)),
             vec![Pair::Matched(1, 0), Pair::Matched(3, 0)]
         );
-        let (order, _) = split_and_sort(&left, false);
-        assert_eq!(order, vec![2, 1, 3, 0]);
+        // Rows sort by the `f64` each value rounds to. The integer rounds to
+        // 9007199254740992, as the float is, so rows 1, 2 and 3 share one
+        // route key and keep their input order. The decimal rounds to
+        // 9007199254740994 and sorts last. `sql_order` tells the tied rows
+        // apart.
+        let (order, _) = split_and_sort(&left);
+        assert_eq!(order, vec![1, 2, 3, 0]);
     }
 
     fn left_only(mode: LeftOnlyMode) -> MergeSpec {
@@ -352,22 +403,47 @@ mod tests {
         ]);
         let sub = keys(vec![plain(Value::Integer(1))]);
         let null_sub = keys(vec![plain(Value::Integer(1)), plain(Value::Null)]);
-        let run = |right: &[MatchKey], mode| merge_pairs(&outer, right, &left_only(mode));
+        let outer_rows = vec![
+            native(Value::Integer(1)),
+            native(Value::Integer(2)),
+            native(Value::Null),
+        ];
+        let tuples = |rows: &[Vec<u8>]| {
+            rows.iter()
+                .map(|row| super::super::null_aware_tuple::KeyTuple::of_row(row, &["k"]))
+                .collect::<Result<Vec<_>, _>>()
+                .expect("tuples")
+        };
+        let sub_rows = vec![plain(Value::Integer(1))];
+        let null_rows = vec![plain(Value::Integer(1)), plain(Value::Null)];
+        let not_in = |right: &[Vec<u8>]| {
+            let spec = MergeSpec {
+                composite: Some(CompositeTuples {
+                    left: tuples(&outer_rows),
+                    right: tuples(right),
+                }),
+                ..left_only(LeftOnlyMode::AntiNullAware)
+            };
+            pairs(&outer, &[], spec)
+        };
+        let run = |right: &[MatchKey], mode| pairs(&outer, right, left_only(mode));
         assert_eq!(run(&sub, LeftOnlyMode::Semi), vec![Pair::LeftOnly(0)]);
         assert_eq!(
             run(&sub, LeftOnlyMode::Anti),
             vec![Pair::LeftOnly(1), Pair::LeftOnly(2)]
         );
-        assert_eq!(
-            run(&sub, LeftOnlyMode::AntiNullAware),
-            vec![Pair::LeftOnly(1)]
-        );
-        assert!(run(&null_sub, LeftOnlyMode::AntiNullAware).is_empty());
+        assert_eq!(not_in(&sub_rows), vec![Pair::LeftOnly(1)]);
+        assert!(not_in(&null_rows).is_empty());
         assert_eq!(
             run(&null_sub, LeftOnlyMode::Anti),
             vec![Pair::LeftOnly(1), Pair::LeftOnly(2)]
         );
-        assert_eq!(run(&[], LeftOnlyMode::AntiNullAware).len(), 3);
+        assert_eq!(not_in(&[]).len(), 3);
+        let bool_rows = vec![plain(Value::Bool(true))];
+        assert!(
+            not_in(&bool_rows).is_empty(),
+            "a number NOT IN a set holding a bool is unknown"
+        );
         assert!(run(&[], LeftOnlyMode::Semi).is_empty());
     }
 
@@ -395,7 +471,7 @@ mod tests {
                 ..left_only(LeftOnlyMode::AntiNullAware)
             };
             // The match keys play no part in a composite `NOT IN`.
-            !merge_pairs(&[None], &[], &spec).is_empty()
+            !pairs(&[None], &[], spec).is_empty()
         };
         assert!(
             kept(tuple(I(1), I(1)), vec![tuple(I(2), Null)]),
@@ -439,10 +515,7 @@ mod tests {
         let right = keys(vec![native(Value::Integer(1))]);
         let mut bounded = spec(false, false);
         bounded.limit = 1;
-        assert_eq!(
-            merge_pairs(&left, &right, &bounded),
-            vec![Pair::Matched(0, 0)]
-        );
+        assert_eq!(pairs(&left, &right, bounded), vec![Pair::Matched(0, 0)]);
     }
 
     /// The hash join and the sort-merge join pair exactly the same rows over
@@ -484,17 +557,21 @@ mod tests {
         }
         let left = rows_match_keys(&left_rows, &["k"]).expect("left");
         let right = rows_match_keys(&right_rows, &["k"]).expect("right");
-        let by_merge = merge_pairs(&left, &right, &spec(false, false));
+        let by_merge = pairs(&left, &right, spec(false, false));
         assert_eq!(sorted(by_hash.clone()), sorted(by_merge));
         // Right rows `11..` are the native twins of `values`. A plain row
-        // holds a decimal as text, so only the native twins carry decimals.
+        // holds a decimal as the decimal ext, so it matches like its twin.
         let native_right = |position: usize| values.len() + position;
+        assert!(by_hash.contains(&Pair::Matched(0, 2)));
+        assert!(by_hash.contains(&Pair::Matched(7, 8)));
         assert!(by_hash.contains(&Pair::Matched(0, native_right(2))));
         assert!(by_hash.contains(&Pair::Matched(1, native_right(0))));
         assert!(by_hash.contains(&Pair::Matched(3, native_right(4))));
         assert!(by_hash.contains(&Pair::Matched(7, native_right(8))));
         assert!(by_hash.contains(&Pair::Matched(5, 5)));
-        assert!(!by_hash.contains(&Pair::Matched(5, native_right(6))));
+        // `Float(0.1) = Decimal(0.1)` holds in a WHERE: the decimal casts to
+        // the float it rounds to.
+        assert!(by_hash.contains(&Pair::Matched(5, native_right(6))));
         assert!(
             !by_hash
                 .iter()

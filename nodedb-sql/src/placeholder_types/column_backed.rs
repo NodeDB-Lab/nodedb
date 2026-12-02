@@ -103,6 +103,13 @@ fn infer_predicate(
             infer_predicate(ctx, catalog, scope, left);
             infer_predicate(ctx, catalog, scope, right);
         }
+        // A null-safe comparison types its operands as `=` does.
+        Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+            record_comparison(ctx, scope, left, right);
+            record_comparison(ctx, scope, right, left);
+            infer_predicate(ctx, catalog, scope, left);
+            infer_predicate(ctx, catalog, scope, right);
+        }
         Expr::InList {
             expr: target, list, ..
         } => {

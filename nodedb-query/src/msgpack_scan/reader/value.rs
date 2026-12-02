@@ -9,10 +9,11 @@ use super::tags::*;
 
 /// Read a scalar msgpack value at `offset` into `nodedb_types::Value`.
 ///
-/// Handles null, bool, integers, floats, strings, and instant ext
-/// (`fixext8` type 1 / 2 → `Value::DateTime` / `Value::NaiveDateTime`).
-/// For complex types (array, map, bin, other ext), returns `None` — caller
-/// should use `json_from_msgpack` for those.
+/// Handles null, bool, integers, floats, strings, the instant ext
+/// (`fixext8` type 1 / 2 → `Value::DateTime` / `Value::NaiveDateTime`), and
+/// the UUID and decimal exts (`fixext16` type 4 / 5 → `Value::Uuid` /
+/// `Value::Decimal`). For complex types (array, map, bin, other ext),
+/// returns `None`. Use `json_from_msgpack` for those.
 pub fn read_value(buf: &[u8], offset: usize) -> Option<nodedb_types::Value> {
     let tag = get(buf, offset)?;
     match tag {
@@ -58,6 +59,12 @@ pub fn read_value(buf: &[u8], offset: usize) -> Option<nodedb_types::Value> {
         }
         // Instants
         FIXEXT8 => read_instant(buf, offset).map(|(kind, micros)| kind.from_micros(micros)),
+        // UUID and decimal: one type byte, then 16 payload bytes.
+        FIXEXT16 => {
+            let ext_type = get(buf, offset + 1)? as i8;
+            let payload = buf.get(offset + 2..offset + 18)?;
+            nodedb_types::json_msgpack::scalar_from_ext(ext_type, payload)
+        }
         _ => None,
     }
 }
@@ -113,6 +120,18 @@ mod tests {
                 9_223_372_036_854_775_808_u64
             )))
         );
+    }
+
+    #[test]
+    fn read_value_decimal_and_uuid_exts() {
+        let decimal = Value::Decimal("1.50".parse().expect("decimal"));
+        let bytes = nodedb_types::value_to_msgpack(&decimal).expect("encode");
+        assert_eq!(read_value(&bytes, 0), Some(decimal));
+        let uuid = Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into());
+        let bytes = nodedb_types::json_msgpack::value_to_typed_msgpack(&uuid).expect("encode");
+        assert_eq!(read_value(&bytes, 0), Some(uuid));
+        let truncated = &bytes[..10];
+        assert_eq!(read_value(truncated, 0), None);
     }
 
     #[test]

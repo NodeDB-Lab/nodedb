@@ -69,7 +69,7 @@ fn per_row_aggregate(
     }
 
     // Extract order-by values for RANGE numeric offsets.
-    let order_expr = spec.order_by.first().map(|(expr, _)| expr);
+    let order_expr = spec.order_by.first().map(|key| &key.expr);
     let order_values: Vec<Value> = indices
         .iter()
         .map(|&i| match order_expr {
@@ -204,7 +204,10 @@ mod tests {
                 vec![SqlExpr::Column(field.into())]
             },
             partition_by: vec![],
-            order_by: vec![(SqlExpr::Column("n".into()), true)],
+            order_by: vec![crate::window::WindowOrderKey::new(
+                SqlExpr::Column("n".into()),
+                true,
+            )],
             frame,
         }
     }

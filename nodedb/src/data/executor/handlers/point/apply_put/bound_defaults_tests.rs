@@ -72,6 +72,7 @@ fn params(value: &[u8]) -> PointPutParams<'_> {
         wal_lsn: None,
         resolved_targets: &[],
         guards: GuardScope::Document,
+        valid_time: Default::default(),
     }
 }
 

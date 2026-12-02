@@ -68,6 +68,7 @@ impl CoreLoop {
                 upper,
                 limit,
                 rls_filters,
+                with_valid_time,
             } => self.execute_range_scan(
                 task,
                 RangeScanArgs {
@@ -78,6 +79,7 @@ impl CoreLoop {
                     upper: upper.as_deref(),
                     limit: *limit,
                     rls_filters,
+                    with_valid_time: *with_valid_time,
                 },
             ),
 

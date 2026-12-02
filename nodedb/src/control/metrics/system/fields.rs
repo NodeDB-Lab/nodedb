@@ -23,6 +23,17 @@ pub struct SystemMetrics {
     pub wal_segment_count: AtomicU64,
     pub wal_segment_bytes: AtomicU64,
 
+    // ── Execution spill quota ──
+    pub txn_spill_bytes_total: AtomicU64,
+    pub txn_spill_active_bytes: AtomicU64,
+    pub txn_spill_quota_rejections_total: AtomicU64,
+
+    // ── WAL floor lag ──
+    pub wal_floor_hold_count: AtomicU64,
+    pub wal_floor_lag_lsns: AtomicU64,
+    pub wal_floor_retained_bytes: AtomicU64,
+    pub wal_floor_backpressure_total: AtomicU64,
+
     // ── WAL archive ──
     pub wal_archive_segments_total: AtomicU64,
     pub wal_archive_bytes_total: AtomicU64,

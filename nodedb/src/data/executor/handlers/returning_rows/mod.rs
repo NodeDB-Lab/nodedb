@@ -15,7 +15,7 @@ mod vector;
 
 pub(in crate::data::executor) use document::StoredRow;
 pub(in crate::data::executor) use document::build_stored_rows_payload;
-pub(in crate::data::executor) use kv::{KvStoredRow, kv_stored_rows_payload};
+pub(in crate::data::executor) use kv::KvStoredRow;
 pub(in crate::data::executor) use project::encode_stored_rows_payload;
 pub(in crate::data::executor::handlers) use project::{
     build_rejecting_rows_payload, build_rows_payload,

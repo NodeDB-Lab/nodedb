@@ -42,12 +42,18 @@ macro_rules! impl_aggregate_lateral_arms_for_convert_visitor {
                 outer,
                 outer_alias,
                 inner_collection,
+                // The join reads every stored inner field and evaluates the
+                // list's evaluated entries. The statement walk points each
+                // outer reference at the key its inner entry writes.
+                inner_projection,
                 inner_filters,
                 inner_order_by,
                 inner_limit,
                 correlation_keys,
                 lateral_alias,
                 projection,
+                join_filters,
+                on_subqueries,
                 left_join,
                 temporal,
             } = args;
@@ -56,12 +62,15 @@ macro_rules! impl_aggregate_lateral_arms_for_convert_visitor {
                     outer,
                     outer_alias,
                     inner_collection,
+                    inner_projection,
                     inner_filters,
                     inner_order_by,
                     inner_limit,
                     correlation_keys,
                     lateral_alias,
                     projection,
+                    join_filters,
+                    on_subqueries,
                     left_join,
                     temporal,
                     tenant_id: self.tenant_id,
@@ -82,6 +91,8 @@ macro_rules! impl_aggregate_lateral_arms_for_convert_visitor {
                 lateral_alias,
                 projection,
                 outer_row_cap,
+                join_filters,
+                on_subqueries,
                 left_join,
             } = args;
             super::super::lateral::convert_lateral_loop(
@@ -93,6 +104,8 @@ macro_rules! impl_aggregate_lateral_arms_for_convert_visitor {
                     lateral_alias,
                     projection,
                     outer_row_cap,
+                    join_filters,
+                    on_subqueries,
                     left_join,
                     tenant_id: self.tenant_id,
                     ctx: self.ctx,

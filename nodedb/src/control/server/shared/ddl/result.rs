@@ -262,6 +262,9 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         // A column read outside GROUP BY and outside every aggregate: a
         // non-retriable client error.
         sqlstate::GROUPING_ERROR => ErrorCode::BAD_REQUEST,
+        // DISTINCT ON keys that do not match the leftmost ORDER BY keys: a
+        // non-retriable client error.
+        sqlstate::INVALID_COLUMN_REFERENCE => ErrorCode::BAD_REQUEST,
         sqlstate::DATA_EXCEPTION => ErrorCode::DATA_EXCEPTION,
         sqlstate::INVALID_ARGUMENT_FOR_LOGARITHM => ErrorCode::INVALID_ARGUMENT_FOR_LOGARITHM,
         sqlstate::INVALID_ARGUMENT_FOR_POWER_FUNCTION => {
@@ -270,6 +273,7 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         sqlstate::INVALID_TEXT_REPRESENTATION => ErrorCode::INVALID_TEXT_REPRESENTATION,
         sqlstate::INVALID_DATETIME_FORMAT => ErrorCode::INVALID_DATETIME_FORMAT,
         sqlstate::DATETIME_FIELD_OVERFLOW => ErrorCode::DATETIME_FIELD_OVERFLOW,
+        sqlstate::CARDINALITY_VIOLATION => ErrorCode::CARDINALITY_VIOLATION,
         // A bad parameter value or COPY file format is a data exception:
         // class `22`, the class the code renders back.
         "22023" | sqlstate::BAD_COPY_FILE_FORMAT => ErrorCode::DATA_EXCEPTION,
@@ -302,6 +306,10 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         sqlstate::SERIALIZATION_FAILURE => ErrorCode::WRITE_CONFLICT,
         sqlstate::TRANSACTION_ROLLBACK => ErrorCode::TRANSACTION_ROLLBACK,
         sqlstate::ACTIVE_SQL_TRANSACTION => ErrorCode::ACTIVE_SQL_TRANSACTION,
+        sqlstate::INVALID_TRANSACTION_STATE => ErrorCode::INVALID_TRANSACTION_STATE,
+        sqlstate::NO_ACTIVE_SQL_TRANSACTION => ErrorCode::NO_ACTIVE_SQL_TRANSACTION,
+        sqlstate::IN_FAILED_SQL_TRANSACTION => ErrorCode::IN_FAILED_SQL_TRANSACTION,
+        sqlstate::INVALID_SAVEPOINT_SPECIFICATION => ErrorCode::INVALID_SAVEPOINT_SPECIFICATION,
         sqlstate::READ_ONLY_SQL_TRANSACTION => ErrorCode::MIRROR_READ_ONLY,
         sqlstate::DEPENDENT_OBJECTS_STILL_EXIST => ErrorCode::DEPENDENT_OBJECTS_EXIST,
         sqlstate::TOO_MANY_CONNECTIONS => ErrorCode::RATE_EXCEEDED,
@@ -394,6 +402,22 @@ mod tests {
         assert_eq!(
             code_for_sqlstate(sqlstate::ACTIVE_SQL_TRANSACTION),
             ErrorCode::ACTIVE_SQL_TRANSACTION
+        );
+        assert_eq!(
+            code_for_sqlstate(sqlstate::INVALID_TRANSACTION_STATE),
+            ErrorCode::INVALID_TRANSACTION_STATE
+        );
+        assert_eq!(
+            code_for_sqlstate(sqlstate::NO_ACTIVE_SQL_TRANSACTION),
+            ErrorCode::NO_ACTIVE_SQL_TRANSACTION
+        );
+        assert_eq!(
+            code_for_sqlstate(sqlstate::IN_FAILED_SQL_TRANSACTION),
+            ErrorCode::IN_FAILED_SQL_TRANSACTION
+        );
+        assert_eq!(
+            code_for_sqlstate(sqlstate::INVALID_SAVEPOINT_SPECIFICATION),
+            ErrorCode::INVALID_SAVEPOINT_SPECIFICATION
         );
         assert_eq!(
             code_for_sqlstate(sqlstate::DEPENDENT_OBJECTS_STILL_EXIST),

@@ -71,7 +71,9 @@ impl CoreLoop {
             crate::types::TenantId::new(tid),
             target_collection.to_string(),
         );
-        if let Some(config) = self.doc_configs.get(&config_key)
+        // Each rule reads the judged config: a pinned write judges by its
+        // proposer's rules.
+        if let Some(config) = self.judged_doc_config(&config_key)
             && let Err(error) = crate::data::executor::enforcement::append_only::check_point_update(
                 target_collection,
                 &config.enforcement,
@@ -81,8 +83,7 @@ impl CoreLoop {
         }
         // Judge both period images before the source transaction begins.
         if let Some(lock) = self
-            .doc_configs
-            .get(&config_key)
+            .judged_doc_config(&config_key)
             .and_then(|config| config.enforcement.period_lock.as_ref())
         {
             for row in &rows {
@@ -343,6 +344,7 @@ mod tests {
             ),
             config.clone(),
         );
+        core.maintain_registered_paths_for_test();
         let old = serde_json::json!({"note": "old"});
         {
             let mut engine = DocumentEngine::new(&core.sparse, database_id, TID);
@@ -414,6 +416,7 @@ mod tests {
                 .with_index("note")
                 .with_bitemporal(true),
         );
+        core.maintain_registered_paths_for_test();
         let row = StorageKey::for_surrogate(Surrogate(1));
         let old = serde_json::json!({"k": "a", "note": "old"});
         core.sparse
@@ -673,6 +676,7 @@ mod tests {
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         });
         assert_eq!(
             inserted.status,

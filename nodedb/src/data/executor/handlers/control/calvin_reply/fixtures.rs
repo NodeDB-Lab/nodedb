@@ -62,6 +62,7 @@ pub(super) fn doc_insert(
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -85,6 +86,7 @@ pub(super) fn kv_put(value: &str) -> PhysicalPlan {
 /// A KV put of `value` under `key`, with `RETURNING v`.
 pub(super) fn kv_put_at(key: &[u8], surrogate: u32, value: &str) -> PhysicalPlan {
     PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
         collection: coll("cache"),
         key: key.to_vec(),
         value: object(&[("v", text(value))]),
@@ -191,6 +193,7 @@ pub(super) fn doc_put(id: &str, surrogate: u32, a: &str) -> PhysicalPlan {
         rls_filters: Vec::new(),
         resolved_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 
@@ -209,6 +212,7 @@ pub(super) fn doc_update(id: &str, surrogate: u32, a: &str) -> PhysicalPlan {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
+        valid_time: Default::default(),
     })
 }
 

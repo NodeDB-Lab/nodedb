@@ -57,13 +57,25 @@ pub(super) async fn register_channels(
     // such a session registers their queue. A principal promoted later
     // registers at its next wake. One demoted later keeps the queue, and the
     // push-time check drops what arrives on it.
+    //
+    // A new admin registration holds no notice sent before it: a notice
+    // queued for an earlier connection, or produced while none was open, is
+    // gone. So every family is requested, and the session sends each
+    // family's full current set from the catalog. The request set holds one
+    // entry per family, so it is bounded. A request is not a queue drop, so
+    // it does not count as a slow-consumer resync.
     if channels.crdt_registered
         && !channels.admin_notices_registered
-        && is_tenant_admin(session)
+        && session.is_tenant_admin()
         && let Some(rx) = shared.crdt_sync_delivery.register_admin_notices(session_id)
     {
         channels.admin_notices.attach(rx);
         channels.admin_notices_registered = true;
+        for family in crate::event::crdt_sync::types::DefinitionFamily::ALL {
+            shared
+                .crdt_sync_delivery
+                .request_admin_resync(session_id, family);
+        }
     }
 
     if !channels.array_delivery_registered {
@@ -93,15 +105,6 @@ pub(super) async fn register_channels(
         channels.presence.attach(rx);
         channels.presence_registered = true;
     }
-}
-
-/// Whether the session's principal is a superuser or tenant admin, as of its
-/// last refresh.
-pub(super) fn is_tenant_admin(session: &SyncSession) -> bool {
-    session.identity.as_ref().is_some_and(|identity| {
-        identity.is_superuser
-            || identity.has_role(&crate::control::security::identity::Role::TenantAdmin)
-    })
 }
 
 /// Whether the session's principal holds a read grant on `collection` in

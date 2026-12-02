@@ -12,7 +12,7 @@
 //!   1. Resolve the index (dimension and dtype checked).
 //!   2. Decode `payload` and probe the surrogate.
 //!   3. Apply the intent: refuse, skip, replace, or patch.
-//!   4. Remove the old row, then write the new one.
+//!   4. Write the row (replacing any existing node and sidecar).
 //!
 //! A failed sidecar write rolls the new node back, so no partial row lands.
 
@@ -308,11 +308,6 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
-        if existing
-            && let Err(e) = self.remove_vector_direct_row(&index_key, tid, collection, surrogate)
-        {
-            return self.response_error(task, e);
-        }
         if let Err(e) = self.write_vector_direct_row(VectorDirectRowWrite {
             index_key: &index_key,
             tid,
@@ -408,6 +403,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Vector(VectorOp::Search {
                 collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
                 query_vector: Vec::new(),
@@ -437,6 +433,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         })
     }

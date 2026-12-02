@@ -205,6 +205,7 @@ mod tests {
                 restart_identity: false,
                 system_from: None,
                 erase_history: false,
+                provenance: None,
             }),
             None,
         )
@@ -227,8 +228,18 @@ mod tests {
         system_from: Option<i64>,
         rows: Vec<Value>,
     ) {
+        let response = insert_response(core, intent, system_from, rows);
+        assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
+    }
+
+    fn insert_response(
+        core: &mut CoreLoop,
+        intent: ColumnarInsertIntent,
+        system_from: Option<i64>,
+        rows: Vec<Value>,
+    ) -> crate::bridge::envelope::Response {
         let payload = nodedb_types::value_to_msgpack(&Value::Array(rows)).expect("encode rows");
-        let response = core.execute_columnar_insert(
+        core.execute_columnar_insert(
             &task(),
             ColumnarInsertParams {
                 collection: COLLECTION,
@@ -246,8 +257,7 @@ mod tests {
                 rls_filters: &[],
                 spatial_undo: None,
             },
-        );
-        assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
+        )
     }
 
     /// Re-issue `rows` as a RESTORE carrying `versions`.
@@ -413,9 +423,38 @@ mod tests {
         assert!(all[3].1 > first + 51, "{all:?}");
     }
 
+    /// A row that sends its own `_ts_system` refuses the whole batch, and no
+    /// row of it is stored. Only a RESTORE carries stamps.
+    #[test]
+    fn a_client_system_stamp_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = bitemporal_core(dir.path());
+        let response = insert_response(
+            &mut core,
+            ColumnarInsertIntent::Insert,
+            None,
+            vec![row(2, 30, None), row(1, 20, Some(1))],
+        );
+        assert_eq!(response.status, Status::Error);
+        assert!(
+            matches!(
+                response.error_code.as_deref(),
+                Some(crate::bridge::envelope::ErrorCode::BadRequest { detail })
+                    if detail.contains("_ts_system") && detail.contains(COLLECTION)
+            ),
+            "{:?}",
+            response.error_code
+        );
+        assert!(
+            core.columnar_engines
+                .get(&key())
+                .is_none_or(|engine| engine.live_row_count() == 0),
+            "the refused batch stores no row"
+        );
+    }
+
     /// A carried stamp at or below its key's newest stored version rises one
-    /// above it. A key with no newer version keeps its run's stamp, and a
-    /// client-sent `_ts_system` never decides the stamp.
+    /// above it. A key with no newer version keeps its run's stamp.
     #[test]
     fn a_carried_stamp_rises_above_its_keys_newest_version() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -432,7 +471,7 @@ mod tests {
             &mut core,
             ColumnarInsertIntent::Insert,
             Some(behind),
-            vec![row(1, 20, Some(1)), row(2, 30, None), row(1, 40, None)],
+            vec![row(1, 20, None), row(2, 30, None), row(1, 40, None)],
         );
         assert_eq!(
             stamps(&core),

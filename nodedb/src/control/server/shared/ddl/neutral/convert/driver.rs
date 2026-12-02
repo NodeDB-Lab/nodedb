@@ -21,7 +21,7 @@ use sonic_rs;
 use crate::control::catalog_entry::persist_collection_replicated;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::pgwire::types::error_to_sqlstate;
-use crate::control::server::shared::write_admission::check_mirror_writable;
+use crate::control::server::shared::write_admission::{check_mirror_writable, check_wal_writable};
 use crate::control::state::SharedState;
 use crate::control::wal_replication::propose::propose_replicated_entry;
 use crate::control::wal_replication::{ReplicatedEntry, ReplicatedWrite};
@@ -68,6 +68,7 @@ pub async fn convert_collection(
         Ok(true)
     })
     .map_err(|e| DdlError::from_error(&e))?;
+    check_wal_writable(state).map_err(|e| DdlError::from_error(&e))?;
 
     // Validate collection exists.
     let catalog = state.credentials.catalog();
@@ -87,7 +88,19 @@ pub async fn convert_collection(
     // Build columns before dispatch — needed for both Data Plane and catalog.
     // The converted schema keeps the source's key column, and each guard's
     // DEFAULT / VALUE is carried onto the column it names.
-    let key = source_key(&coll.collection_type, coll.declared_primary_key.as_deref());
+    // Every CONVERT target keys a row by one column, which a composite key
+    // has no form for.
+    if !coll.composite_declared_key().is_empty() {
+        return Err(err(
+            "0A000",
+            format!(
+                "cannot CONVERT '{collection}': its composite PRIMARY KEY ({}) has no \
+                 one-column key on the target engine",
+                coll.composite_declared_key().join(", ")
+            ),
+        ));
+    }
+    let key = source_key(&coll.collection_type, coll.single_declared_key());
     let (columns, generated_sources): (Option<Vec<nodedb_types::columnar::ColumnDef>>, _) =
         match target_type.as_str() {
             "document_strict" | "kv" => {
@@ -240,7 +253,11 @@ pub async fn convert_collection(
     };
     // The key column the converted rows are keyed by. A system row id is no
     // declared key.
-    coll.declared_primary_key = (key != nodedb_types::ROWID_COLUMN).then(|| key.clone());
+    coll.declared_primary_key = if key != nodedb_types::ROWID_COLUMN {
+        vec![key.clone()]
+    } else {
+        Vec::new()
+    };
 
     // A strict or KV schema subsumes type checking: carry each guard's CHECK
     // onto a CHECK constraint, then drop the guards. Their DEFAULT / VALUE

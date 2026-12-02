@@ -3,18 +3,11 @@
 //! Dispatch `DocumentOp::Register` to this node's Data Plane
 //! after a collection has been committed.
 //!
-//! Two entry points:
-//! - [`dispatch_register_if_needed`] — leader-side, called from
-//!   the handler path. Parses the FIELDS clause from
-//!   `parts` to derive index paths.
-//! - [`dispatch_register_from_stored`] — applier-side, called
-//!   from the metadata applier's post-apply hook after a
-//!   `CatalogEntry::PutCollection` commits. Derives index paths
-//!   from `coll.fields`.
-//!
-//! Both funnel into [`dispatch_register_from_stored_inner`]
-//! which builds the storage-mode + enforcement-options
-//! `EnforcementOptions` value and dispatches to the Data Plane.
+//! [`dispatch_register_from_stored`] runs from the metadata applier's
+//! post-apply hook after a `CatalogEntry::PutCollection` commits. It
+//! derives index paths from `coll.fields`, then
+//! [`dispatch_register_from_stored_inner`] builds the config and
+//! dispatches it to the Data Plane.
 //!
 //! The neutral `continuous_agg` / `materialized_view` families, the
 //! `catalog_entry::post_apply` hook, and the pgwire `alter` handlers all
@@ -22,53 +15,8 @@
 
 use crate::bootstrap::constraint_reconcile::CollectionSource;
 use crate::control::security::catalog::StoredCollection;
-use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 use crate::types::TraceId;
-use nodedb_types::DatabaseId;
-
-use super::enforcement::{build_generated_column_specs, find_materialized_sum_bindings};
-
-/// Dispatch a `DocumentOp::Register` to the Data Plane after
-/// collection creation (leader-side handler path). Looks up the
-/// created collection from catalog and parses the FIELDS
-/// clause from `parts` for index paths.
-///
-/// Returns an error if any Data Plane core fails to acknowledge the
-/// registration — the caller must not return DDL success to the client
-/// until every core has applied the new schema.
-pub async fn dispatch_register_if_needed(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    parts: &[&str],
-    sql: &str,
-    database_id: DatabaseId,
-) -> crate::Result<()> {
-    let name = parts
-        .get(2)
-        .map(|token| nodedb_sql::reserved::check_identifier(token))
-        .transpose()
-        .map_err(|error| crate::Error::BadRequest {
-            detail: error.to_string(),
-        })?
-        .unwrap_or_default();
-    let tenant_id = identity.tenant_id;
-
-    let catalog = state.credentials.catalog();
-    let Ok(Some(coll)) = catalog.get_collection(database_id, tenant_id.as_u64(), &name) else {
-        return Ok(());
-    };
-    let (fields, _serial_fields) =
-        crate::control::server::shared::ddl::schema_validation::parse_fields_clause(&name, parts);
-    let mut indexes = derive_auto_indexes(fields.iter().map(|(n, _)| n.as_str()));
-    extend_with_catalog_indexes(&mut indexes, &coll);
-    // `sql` is unused on this leader-side path: index derivation reads
-    // `parts`/the catalog row directly, and the `crdt` flag already
-    // travels on `StoredCollection` (set at CREATE time from `WITH
-    // (crdt=...)`), so no SQL re-parsing is needed here.
-    let _ = sql;
-    dispatch_register_from_stored_inner(state, tenant_id, &coll, indexes).await
-}
 
 /// Applier-side entry point: dispatch `DocumentOp::Register` using
 /// a fully-populated [`StoredCollection`]. Called from the
@@ -85,10 +33,21 @@ pub async fn dispatch_register_from_stored(
     state: &SharedState,
     coll: &StoredCollection,
 ) -> crate::Result<()> {
+    dispatch_register_with_pending(state, coll, None).await
+}
+
+/// [`dispatch_register_from_stored`] for a shape an open transaction holds:
+/// `pending` names the transaction and the columns it added and has not
+/// committed.
+async fn dispatch_register_with_pending(
+    state: &SharedState,
+    coll: &StoredCollection,
+    pending: Option<nodedb_physical::physical_plan::PendingColumns>,
+) -> crate::Result<()> {
     let tenant_id = crate::types::TenantId::new(coll.tenant_id);
     let mut indexes = derive_auto_indexes(coll.fields.iter().map(|(n, _)| n.as_str()));
     extend_with_catalog_indexes(&mut indexes, coll);
-    dispatch_register_from_stored_inner(state, tenant_id, coll, indexes).await
+    dispatch_register_from_stored_inner(state, tenant_id, coll, indexes, pending).await
 }
 
 /// Register `coll` on this node's Data Plane after a handler proposed its
@@ -101,6 +60,16 @@ pub async fn dispatch_register_from_stored(
 /// - A buffered outcome ran no post-apply. The open transaction's later
 ///   statements read the new shape, so this call registers it. ROLLBACK
 ///   registers the stored shape again.
+///
+/// A buffered register carries the committed `added_columns`, and the
+/// columns the transaction added in `pending`, named by the transaction.
+/// Only that transaction reads and writes them. A core widens a live
+/// columnar engine or timeseries memtable with each added column, and no
+/// ROLLBACK can narrow one again. So it never widens one with a pending
+/// column, and never builds an engine that holds one: the transaction's
+/// staged writes store a pending column in its overlay. The column joins
+/// the live engines through the post-apply of the COMMIT, and a ROLLBACK
+/// leaves no trace of it on any core.
 pub async fn register_proposed_collection(
     state: &SharedState,
     outcome: crate::control::propose_outcome::ProposeOutcome,
@@ -109,7 +78,35 @@ pub async fn register_proposed_collection(
     if outcome.is_durable() {
         return Ok(());
     }
-    dispatch_register_from_stored(state, coll).await
+    let committed_added = state
+        .credentials
+        .catalog()
+        .get_committed_collection(coll.database_id, coll.tenant_id, &coll.name)?
+        .map(|committed| committed.added_columns)
+        .unwrap_or_default();
+    let columns: Vec<_> = coll
+        .added_columns
+        .iter()
+        .filter(|def| !committed_added.iter().any(|c| c.name == def.name))
+        .cloned()
+        .collect();
+    let pending = if columns.is_empty() {
+        None
+    } else {
+        // A buffered outcome comes from a statement inside a transaction
+        // block, so the session holds the transaction that owns the columns.
+        let txn = crate::control::server::shared::session::read_scope::current_txn_id()
+            .ok_or_else(|| crate::Error::Internal {
+                detail: format!(
+                    "collection '{}': a buffered ADD COLUMN ran outside a transaction block",
+                    coll.name
+                ),
+            })?;
+        Some(nodedb_physical::physical_plan::PendingColumns { txn, columns })
+    };
+    let mut staged = coll.clone();
+    staged.added_columns = committed_added;
+    dispatch_register_with_pending(state, &staged, pending).await
 }
 
 /// Re-register every collection that DRIVES a materialized-sum binding `coll`
@@ -117,7 +114,7 @@ pub async fn register_proposed_collection(
 ///
 /// A binding is stored on the TARGET collection, but the Data-Plane config that
 /// decides whether a write folds it is derived for the SOURCE:
-/// [`find_materialized_sum_bindings`] scans every collection for bindings that
+/// [`super::enforcement::find_materialized_sum_bindings`] scans every collection for bindings that
 /// name the collection BEING REGISTERED as their source. Registering the target
 /// alone therefore propagates nothing — a target carries no binding it is the
 /// target OF — and a source registered before the binding existed keeps a config
@@ -158,8 +155,11 @@ pub async fn dispatch_register_for_sum_sources(
 }
 
 /// Per-field auto-derived indexes (schemaless default: each declared field
-/// becomes a non-unique `$.field` index). Always `Ready` — these exist
-/// from the moment the collection is created.
+/// becomes a non-unique `$.field` index). Always `Ready` in the config. A
+/// core maintains a strict collection's path only from the `DocIndexBuild`
+/// its declared field proposes on the collection's data log. A schemaless
+/// collection maintains every top-level key from one top-level build. See
+/// [`crate::control::doc_index_install`].
 ///
 /// `pub(crate)` so the boot-time `doc_configs` seed loader
 /// ([`crate::bootstrap::data_plane::load_doc_config_registry`]) can derive
@@ -239,66 +239,6 @@ fn build_timeseries_schema(
     }))
 }
 
-/// The declared `VECTOR(n)` columns of a schemaless collection, as
-/// `(column, n)`.
-///
-/// Empty for every other collection. A strict schema carries its vector
-/// columns in its storage mode. A vector-primary collection keeps its vector
-/// in the index and never in the stored row.
-fn declared_vector_fields(coll: &StoredCollection) -> Vec<(String, usize)> {
-    if !coll.collection_type.is_schemaless() || coll.vector_primary.is_some() {
-        return Vec::new();
-    }
-    crate::control::server::shared::ddl::schema_validation::extract_vector_fields(&coll.fields)
-        .into_iter()
-        .map(|(name, dim, _metric)| (name, dim))
-        .collect()
-}
-
-/// The declared numeric columns of a schemaless or KV collection, which the
-/// Data Plane re-types on every write.
-///
-/// A schemaless collection reads them from its declared text. A KV
-/// collection reads them from its typed schema, the source its wire types
-/// come from. Empty for every other collection. Strict and columnar re-type
-/// through their typed schema. A vector-primary collection stores tagged
-/// metadata sidecars, not field maps. A CRDT collection stores the state its
-/// replicas converged on, and a refusal there would split them.
-///
-/// The primary key is left out. The engines key a row on the literal as
-/// written, and a lookup renders its own literal the same way, so a re-typed
-/// key would no longer match its row.
-fn declared_columns(
-    coll: &StoredCollection,
-) -> Vec<nodedb_physical::physical_plan::DeclaredColumn> {
-    use nodedb_physical::physical_plan::DeclaredColumn;
-    match &coll.collection_type {
-        nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless) => {
-            if coll.vector_primary.is_some() || coll.crdt {
-                return Vec::new();
-            }
-            let primary_key = coll
-                .declared_primary_key
-                .as_deref()
-                .unwrap_or(nodedb_types::DEFAULT_IDENTITY_COLUMN);
-            coll.fields
-                .iter()
-                .filter(|(name, _)| !primary_key.eq_ignore_ascii_case(name))
-                .filter_map(|(name, declared)| DeclaredColumn::from_declared(name, declared))
-                .collect()
-        }
-        nodedb_types::CollectionType::KeyValue(config) => config
-            .schema
-            .columns
-            .iter()
-            .filter(|column| !column.primary_key)
-            .filter_map(DeclaredColumn::from_column_def)
-            .collect(),
-        nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Strict(_))
-        | nodedb_types::CollectionType::Columnar(_) => Vec::new(),
-    }
-}
-
 /// Build the `CollectionConfig` a `DocumentOp::Register` will install in
 /// `doc_configs`, straight from the durable catalog — storage mode,
 /// enforcement options, generated columns, and secondary indexes.
@@ -326,69 +266,11 @@ pub(crate) fn build_doc_config_from_stored<S: CollectionSource + ?Sized>(
         &coll.name,
     );
 
-    // Determine storage mode from collection type — exhaustive
-    // match ensures new CollectionType variants get a compile
-    // error here.
-    let storage_mode = match &coll.collection_type {
-        nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Strict(schema)) => {
-            nodedb_physical::physical_plan::StorageMode::Strict {
-                schema: schema.clone(),
-            }
-        }
-        nodedb_types::CollectionType::KeyValue(config) => {
-            nodedb_physical::physical_plan::StorageMode::Strict {
-                schema: config.schema.clone(),
-            }
-        }
-        nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
-        | nodedb_types::CollectionType::Columnar(_) => {
-            nodedb_physical::physical_plan::StorageMode::Schemaless
-        }
-    };
-
-    let enforcement = nodedb_physical::physical_plan::EnforcementOptions {
-        append_only: coll.append_only,
-        hash_chain: coll.hash_chain,
-        balanced: coll
-            .balanced
-            .as_ref()
-            .map(|b| nodedb_physical::physical_plan::BalancedDef {
-                group_key_column: b.group_key_column.clone(),
-                entry_type_column: b.entry_type_column.clone(),
-                debit_value: b.debit_value.clone(),
-                credit_value: b.credit_value.clone(),
-                amount_column: b.amount_column.clone(),
-            }),
-        period_lock: coll.period_lock.as_ref().map(|pl| {
-            nodedb_physical::physical_plan::PeriodLockConfig {
-                period_column: pl.period_column.clone(),
-                ref_table: pl.ref_table.clone(),
-                ref_pk: pl.ref_pk.clone(),
-                status_column: pl.status_column.clone(),
-                allowed_statuses: pl.allowed_statuses.clone(),
-            }
-        }),
-        retention: coll.retention_period.as_ref().and_then(|s| {
-            crate::data::executor::enforcement::retention::parse_retention_period(s).ok()
-        }),
-        has_legal_hold: !coll.legal_holds.is_empty(),
-        state_constraints: coll.state_constraints.clone(),
-        transition_checks: coll.transition_checks.clone(),
-        materialized_sum_sources: find_materialized_sum_bindings(
-            catalog,
-            tenant_id.as_u64(),
-            &name,
-            coll.database_id,
-        ),
-        generated_columns: build_generated_column_specs(coll),
-        // Typeguards exist on schemaless collections only.
-        type_guards: if coll.collection_type.is_schemaless() {
-            coll.type_guards.clone()
-        } else {
-            Vec::new()
-        },
-        storage_conversion: coll.storage_conversion.clone(),
-    };
+    // The wire form holds the storage mode, the enforcement options, the
+    // indexes, the declared key, the vector-primary config, the declared
+    // columns and the vector fields. Its digest is the one a config pin of
+    // this collection carries.
+    let wire = super::doc_config_wire_from_stored(catalog, tenant_id, coll, indexes);
 
     // Written as a struct literal with every field named — and deliberately
     // NOT `..Default::default()`. A field added to `CollectionConfig` that is
@@ -399,8 +281,19 @@ pub(crate) fn build_doc_config_from_stored<S: CollectionSource + ?Sized>(
     // A violation names the collection the user wrote, never the qualified key.
     let type_guards = crate::data::executor::enforcement::typeguard::CompiledTypeGuard::compile_all(
         &coll.name,
-        &enforcement.type_guards,
+        &wire.enforcement.type_guards,
     );
+    let digest = wire.digest()?;
+    let nodedb_physical::physical_plan::DocConfigWire {
+        crdt_enabled,
+        enforcement,
+        storage_mode,
+        declared_key,
+        vector_primary,
+        declared_columns,
+        vector_fields,
+        ..
+    } = wire;
     Ok(crate::engine::document::store::CollectionConfig {
         name,
         type_guards,
@@ -408,18 +301,21 @@ pub(crate) fn build_doc_config_from_stored<S: CollectionSource + ?Sized>(
             .iter()
             .map(crate::engine::document::store::IndexPath::from_registered)
             .collect(),
-        crdt_enabled: coll.crdt,
+        crdt_enabled,
         storage_mode,
         enforcement,
         bitemporal: coll.bitemporal,
         conflict_policy: coll.conflict_policy.clone(),
         timeseries: build_timeseries_schema(coll),
-        vector_primary: coll.vector_primary.clone().map(Box::new),
-        vector_fields: declared_vector_fields(coll),
-        declared_columns: declared_columns(coll),
-        declared_key: crate::control::planner::catalog_adapter::document_declared_key(coll),
+        vector_primary: vector_primary.map(Box::new),
+        vector_fields,
+        declared_columns,
+        declared_key,
         text_fields,
         incarnation: coll.incarnation,
+        digest,
+        added_columns: coll.added_columns.clone(),
+        pending: None,
     })
 }
 
@@ -428,6 +324,7 @@ async fn dispatch_register_from_stored_inner(
     tenant_id: crate::types::TenantId,
     coll: &StoredCollection,
     indexes: Vec<nodedb_physical::physical_plan::RegisteredIndex>,
+    pending: Option<nodedb_physical::physical_plan::PendingColumns>,
 ) -> crate::Result<()> {
     let catalog = state.credentials.catalog();
     let text_fields = super::text_fields::text_field_set(catalog, coll)?;
@@ -452,6 +349,9 @@ async fn dispatch_register_from_stored_inner(
             declared_key: config.declared_key.clone(),
             text_fields: config.text_fields.clone(),
             incarnation: config.incarnation,
+            digest: config.digest,
+            added_columns: config.added_columns.clone(),
+            pending,
         },
     );
 
@@ -469,6 +369,7 @@ async fn dispatch_register_from_stored_inner(
 mod tests {
     use super::*;
     use nodedb_physical::physical_plan::TextFieldSet;
+    use nodedb_types::DatabaseId;
     use nodedb_types::{PrimaryEngine, VectorPrimaryConfig};
 
     /// A catalog with no other collections — enough for the builder, which
@@ -564,7 +465,7 @@ mod tests {
     #[test]
     fn a_declared_key_reaches_the_doc_config() {
         let mut coll = StoredCollection::new(1, "items", "owner");
-        coll.declared_primary_key = Some("sku".to_string());
+        coll.declared_primary_key = vec!["sku".to_string()];
         let config = build_doc_config_from_stored(
             &EmptyCatalog,
             crate::types::TenantId::new(coll.tenant_id),
@@ -585,5 +486,104 @@ mod tests {
         )
         .expect("build doc config");
         assert_eq!(config.declared_key, None);
+    }
+
+    /// A catalog that holds a fixed set of collections for one tenant.
+    struct FixedCatalog(Vec<StoredCollection>);
+
+    impl CollectionSource for FixedCatalog {
+        fn list_database_ids(&self) -> crate::Result<Vec<DatabaseId>> {
+            Ok(Vec::new())
+        }
+        fn collections_in(&self, _database_id: DatabaseId) -> crate::Result<Vec<StoredCollection>> {
+            Ok(self.0.clone())
+        }
+        fn collections_for_tenant(
+            &self,
+            _database_id: DatabaseId,
+            _tenant_id: u64,
+        ) -> crate::Result<Vec<StoredCollection>> {
+            Ok(self.0.clone())
+        }
+        fn index_records_for_tenant(
+            &self,
+            _database_id: DatabaseId,
+            _tenant_id: u64,
+        ) -> crate::Result<Vec<crate::control::security::catalog::StoredIndexRecord>> {
+            Ok(Vec::new())
+        }
+        fn index_records_for_collection(
+            &self,
+            _database_id: DatabaseId,
+            _tenant_id: u64,
+            _collection: &str,
+        ) -> crate::Result<Vec<crate::control::security::catalog::StoredIndexRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn built_config<S: CollectionSource + ?Sized>(
+        catalog: &S,
+        coll: &StoredCollection,
+    ) -> crate::engine::document::store::CollectionConfig {
+        let mut indexes = derive_auto_indexes(coll.fields.iter().map(|(n, _)| n.as_str()));
+        extend_with_catalog_indexes(&mut indexes, coll);
+        build_doc_config_from_stored(
+            catalog,
+            crate::types::TenantId::new(coll.tenant_id),
+            coll,
+            &indexes,
+            TextFieldSet::default(),
+        )
+        .expect("build doc config")
+    }
+
+    /// The live Register and the boot seed both call the one builder, so
+    /// one collection gives one digest, and it is the wire form's digest.
+    #[test]
+    fn the_builder_gives_one_digest_for_one_collection() {
+        let coll = vector_primary_collection();
+        let first = built_config(&EmptyCatalog, &coll);
+        let second = built_config(&EmptyCatalog, &coll);
+        assert_eq!(first.digest, second.digest);
+        let wire = nodedb_physical::physical_plan::DocConfigWire {
+            bitemporal: first.bitemporal,
+            crdt_enabled: first.crdt_enabled,
+            enforcement: first.enforcement.clone(),
+            storage_mode: first.storage_mode.clone(),
+            index_paths: Vec::new(),
+            declared_key: first.declared_key.clone(),
+            vector_primary: first.vector_primary.as_deref().cloned(),
+            declared_columns: first.declared_columns.clone(),
+            vector_fields: first.vector_fields.clone(),
+        };
+        assert_eq!(first.digest, wire.digest().expect("digest"));
+    }
+
+    /// A sum binding lives on the target. It changes the source's
+    /// `materialized_sum_sources`, so the source's digest changes.
+    #[test]
+    fn a_sum_binding_on_another_collection_changes_the_source_digest() {
+        let source = StoredCollection::new(1, "entries", "owner");
+        let mut target = StoredCollection::new(1, "accounts", "owner");
+        let before = built_config(&FixedCatalog(vec![source.clone(), target.clone()]), &source);
+
+        target
+            .materialized_sums
+            .push(crate::control::security::catalog::MaterializedSumDef {
+                target_collection: target.name.clone(),
+                target_column: "balance".into(),
+                source_collection: crate::control::planner::sql_plan_convert::convert::db_qualified(
+                    source.database_id,
+                    &source.name,
+                ),
+                join_column: "account_id".into(),
+                value_expr: nodedb_query::expr::SqlExpr::Column("amount".into()),
+            });
+        let after = built_config(&FixedCatalog(vec![source.clone(), target]), &source);
+
+        assert!(before.enforcement.materialized_sum_sources.is_empty());
+        assert_eq!(after.enforcement.materialized_sum_sources.len(), 1);
+        assert_ne!(before.digest, after.digest);
     }
 }

@@ -22,6 +22,7 @@ use nodedb_physical::physical_plan::{CalvinReplySpec, CalvinResolvedPart};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::commit_pending::StagedPlans;
 use crate::data::executor::handlers::transaction::resolve::PartRequest;
 use crate::data::executor::task::ExecutionTask;
 
@@ -130,16 +131,28 @@ impl CoreLoop {
         let prev_epoch_ms = self.epoch_system_ms;
         self.epoch_system_ms = Some(epoch_system_ms);
         self.apply_scope.calvin_txn_ordinal = Some(txn_ordinal);
-        let resolved = self.resolve_into_cursor(
-            task,
-            tid,
-            PartRequest {
-                txn_id: synthetic_txn_id,
-                part: 0,
-                max_part_bytes,
-            },
-            &plans,
-        );
+        let resolved = match &plans {
+            StagedPlans::Inline(plans) => self.resolve_into_cursor(
+                task,
+                tid,
+                PartRequest {
+                    txn_id: synthetic_txn_id,
+                    part: 0,
+                    max_part_bytes,
+                },
+                plans,
+            ),
+            StagedPlans::Spilled { path } => self.resolve_spilled_into_cursor(
+                task,
+                tid,
+                PartRequest {
+                    txn_id: synthetic_txn_id,
+                    part: 0,
+                    max_part_bytes,
+                },
+                path,
+            ),
+        };
         self.apply_scope.calvin_txn_ordinal = None;
         self.epoch_system_ms = prev_epoch_ms;
         Ok(CalvinResolvedPart {
@@ -225,6 +238,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan,
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -240,6 +254,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: Admission::Exempt(ExemptReason::Read),
         };
         ExecutionTask::new(request)
@@ -263,6 +278,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 
@@ -301,6 +317,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         })
     }
 
@@ -683,18 +700,23 @@ mod tests {
         let resp = resolve(&mut core, &task, 6, 0);
         assert_eq!(resp.status, Status::Ok, "resolve must succeed: {resp:?}");
         let record = resolved_record(&resp);
-        let image = record
+        let rows: Vec<_> = record
             .ops
             .iter()
-            .find_map(|op| {
+            .filter_map(|op| {
                 zerompk::from_msgpack::<ColumnarImageWalRecord>(&op.payload)
                     .ok()
                     .filter(|image| image.kind == COLUMNAR_IMAGE_KIND)
             })
-            .expect("the upsert resolves to a columnar image record");
-        assert_eq!(image.rows.len(), 1);
+            .flat_map(|image| image.rows)
+            .collect();
+        let inserted: Vec<_> = rows
+            .iter()
+            .filter(|row| !row.image_msgpack.is_empty())
+            .collect();
+        assert_eq!(inserted.len(), 1);
         let row =
-            nodedb_types::value_from_msgpack(&image.rows[0].image_msgpack).expect("decode image");
+            nodedb_types::value_from_msgpack(&inserted[0].image_msgpack).expect("decode image");
         let Value::Object(row) = row else {
             panic!("image is a column-name object: {row:?}");
         };

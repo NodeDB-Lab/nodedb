@@ -12,14 +12,25 @@
 //! and that the result lands in the per-transaction overlay instead of
 //! durable storage.
 
-use nodedb_physical::physical_plan::{StorageMode, UpdateValue};
+use nodedb_physical::physical_plan::{StorageMode, UpdateValue, UpsertValidTime, ValidTimeBounds};
 use nodedb_types::columnar::StrictSchema;
+
+/// The conflict branch of one staged upsert.
+struct StagedConflict<'a> {
+    on_conflict_updates: &'a [(String, UpdateValue)],
+    /// True when the conflict runs `DO UPDATE SET`, field or valid time.
+    assigns: bool,
+    /// The merged row's valid interval, encoded into a strict tuple.
+    valid: ValidTimeBounds,
+}
 
 use super::context::StageCtx;
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::doc_format;
 use crate::data::executor::enforcement::typeguard::GuardScope;
+use crate::data::executor::handlers::transaction::redo_apply::fit_stored_rewrite;
+use crate::data::executor::handlers::typed_post_image::finish_post_image;
 use crate::data::executor::handlers::upsert::{apply_on_conflict_updates, merge_values};
 use crate::data::executor::handlers::write_body;
 use crate::data::executor::strict_format;
@@ -33,6 +44,7 @@ impl CoreLoop {
         value: &[u8],
         on_conflict_updates: &[(String, UpdateValue)],
         rls_write_check: &nodedb_types::RlsWriteCheck,
+        valid_time: UpsertValidTime,
     ) -> Response {
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document",
@@ -45,6 +57,16 @@ impl CoreLoop {
             Ok(b) => b,
             Err(e) => return self.response_error(ctx.task, e),
         };
+        // A conflict that sets only valid time is an update of the row.
+        let assigns = valid_time.conflict_assigns(!on_conflict_updates.is_empty());
+        let change = match existing_bytes {
+            None => valid_time.on_insert(),
+            Some(_) => valid_time.on_conflict(assigns),
+        };
+        let valid = match self.stage_resolve_valid(ctx, change) {
+            Ok(valid) => valid,
+            Err(e) => return self.response_error(ctx.task, e),
+        };
 
         let (stored_bytes, op) = match existing_bytes {
             None => {
@@ -54,6 +76,7 @@ impl CoreLoop {
                     ctx.collection,
                     ctx.surrogate,
                     value,
+                    valid,
                 ) {
                     Ok(b) => b,
                     Err(e) => return self.response_error(ctx.task, e),
@@ -61,7 +84,16 @@ impl CoreLoop {
                 (body, "insert")
             }
             Some(current_bytes) => {
-                match self.stage_merge_upsert(ctx, &current_bytes, value, on_conflict_updates) {
+                match self.stage_merge_upsert(
+                    ctx,
+                    &current_bytes,
+                    value,
+                    StagedConflict {
+                        on_conflict_updates,
+                        assigns,
+                        valid,
+                    },
+                ) {
                     Ok(b) => (b, "update"),
                     Err(e) => return self.response_error(ctx.task, e),
                 }
@@ -85,7 +117,7 @@ impl CoreLoop {
             return self.response_error(ctx.task, e);
         }
 
-        if let Err(e) = self.stage_put(ctx, stored_bytes) {
+        if let Err(e) = self.stage_put_valid(ctx, stored_bytes, valid) {
             return self.response_error(ctx.task, e);
         }
 
@@ -100,13 +132,20 @@ impl CoreLoop {
         ctx: &StageCtx<'_>,
         current_bytes: &[u8],
         value: &[u8],
-        on_conflict_updates: &[(String, UpdateValue)],
+        conflict: StagedConflict<'_>,
     ) -> crate::Result<Vec<u8>> {
+        let StagedConflict {
+            on_conflict_updates,
+            assigns,
+            valid,
+        } = conflict;
         let config_key = (
             crate::types::DatabaseId::new(ctx.database_id),
             TenantId::new(ctx.tid),
             ctx.collection.to_string(),
         );
+        // The stored bytes are in the core's current storage mode, so they
+        // decode under the current config.
         let strict_schema: Option<StrictSchema> =
             self.doc_configs.get(&config_key).and_then(|config| {
                 if let StorageMode::Strict { ref schema } = config.storage_mode {
@@ -122,74 +161,93 @@ impl CoreLoop {
         let new_val = doc_format::decode_document_value(value)?;
 
         // The fields this merge writes: the `ON CONFLICT DO UPDATE SET`
-        // targets, else every field of the incoming body.
-        let assigned: Vec<String> = if on_conflict_updates.is_empty() {
+        // targets, else every field of the incoming body. A conflict that
+        // sets only valid time assigns no field.
+        let assigned: Vec<String> = if assigns {
+            write_body::assigned_names(on_conflict_updates)
+        } else {
             match &new_val {
                 nodedb_types::Value::Object(fields) => fields.keys().cloned().collect(),
                 _ => Vec::new(),
             }
-        } else {
-            write_body::assigned_names(on_conflict_updates)
         };
+        if let Some(config) = self.install_doc_config(&config_key)? {
+            strict_format::refuse_reserved_strict_field(
+                &config.storage_mode,
+                ctx.collection,
+                GuardScope::Assigned(&assigned),
+                std::iter::empty(),
+            )?;
+        }
 
-        let merged = if on_conflict_updates.is_empty() {
-            merge_values(existing_val, new_val)
+        // The merged row is a row body: it derives under the install config
+        // and its CRS set. A pinned stage's are its proposer's.
+        let crs = self.install_crs_context();
+        let merged = if assigns {
+            apply_on_conflict_updates(existing_val, &new_val, on_conflict_updates, &crs)?
         } else {
-            apply_on_conflict_updates(
-                existing_val,
-                &new_val,
-                on_conflict_updates,
-                &self.crs_context(),
-            )?
+            merge_values(existing_val, new_val)
         };
 
         // Apply typeguards and generated columns to the merged row, as the
         // durable merge does, judging the assigned and injected fields.
-        let merged = match self.doc_configs.get(&config_key) {
+        // A field the rewrite leaves alone keeps its typed value.
+        let mut merged = match self.install_doc_config(&config_key)? {
             Some(config) if write_body::rewrites_body(config) => {
-                let mut doc = serde_json::Value::from(merged);
+                let baseline = serde_json::Value::from(merged.clone());
+                let mut doc = baseline.clone();
                 write_body::materialize_write_body(
                     config,
                     &mut doc,
                     GuardScope::Assigned(&assigned),
-                    &self.crs_context(),
+                    &crs,
                 )
                 .map_err(crate::Error::DataPlane)?;
-                nodedb_types::Value::from(doc)
+                let mut typed = merged;
+                finish_post_image(&mut typed, &baseline, &doc, &[])?;
+                typed
             }
             _ => merged,
         };
 
-        let bitemporal = self.is_bitemporal(ctx.database_id, ctx.tid, ctx.collection);
+        let bitemporal = self.install_is_bitemporal(ctx.database_id, ctx.tid, ctx.collection)?;
         let sys_from = if bitemporal {
             self.bitemporal_ordinal()
         } else {
             0
         };
 
-        if let Some(ref schema) = strict_schema {
+        if strict_schema.is_some() {
+            // The tuple encodes under the install config's schema, as an
+            // update's rewrite does. A pin older than the stored row's layout
+            // refuses the upsert.
+            let Some(schema) = self.write_rewrite_schema(&config_key, current_bytes)? else {
+                return Err(crate::Error::Internal {
+                    detail: "strict config missing during staged upsert re-encode".into(),
+                });
+            };
+            if let nodedb_types::Value::Object(fields) = &mut merged {
+                fit_stored_rewrite(schema, fields, &assigned);
+            }
             if bitemporal && schema.bitemporal {
                 strict_format::value_to_binary_tuple_bitemporal(
                     &merged,
                     schema,
                     sys_from,
-                    i64::MIN,
-                    i64::MAX,
+                    valid.from_ms,
+                    valid.until_ms,
                     ctx.collection,
                 )
             } else {
                 strict_format::value_to_binary_tuple(&merged, schema, ctx.collection)
             }
         } else {
-            let body = nodedb_types::value_to_msgpack(&merged).map_err(|e| {
-                crate::Error::Serialization {
-                    format: "msgpack".into(),
-                    detail: format!("staged upsert merge: {e}"),
-                }
-            })?;
+            // The plain map when it keeps every field's type, else the native
+            // object.
+            let body = doc_format::encode_typed_resolved_body(&merged)?;
             // A declared numeric column holds the value its type stores, as
             // on the durable path.
-            strict_format::coerce_declared_body(body, self.declared_columns(&config_key))
+            strict_format::coerce_declared_body(body, self.declared_columns(&config_key)?)
         }
     }
 

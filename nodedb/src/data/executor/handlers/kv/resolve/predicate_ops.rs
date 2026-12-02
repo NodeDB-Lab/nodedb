@@ -11,10 +11,9 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::field_compute::merge_field_updates;
 use crate::data::executor::handlers::kv::predicate::KvPredicateCtx;
 use crate::data::executor::handlers::kv::rls::admit_kv_row;
-use crate::data::executor::handlers::returning_rows::kv_stored_rows_payload;
 use crate::data::executor::response_codec;
 use crate::engine::kv::current_ms;
-use nodedb_physical::physical_plan::KvResolveOutcome;
+use nodedb_physical::physical_plan::{DeclaredColumn, KvResolveOutcome};
 use nodedb_types::DatabaseId;
 
 impl CoreLoop {
@@ -25,6 +24,7 @@ impl CoreLoop {
         &self,
         ctx: KvPredicateCtx<'_>,
         updates: &[(String, Vec<u8>)],
+        declared: &[DeclaredColumn],
     ) -> ResolveResult {
         let KvPredicateCtx {
             did,
@@ -38,7 +38,6 @@ impl CoreLoop {
         let now_ms = current_ms();
         let matched = self.kv_predicate_matches(did, tid, collection, filters, now_ms)?;
 
-        let declared = self.declared_columns_of(did, tid, collection);
         let mut writes: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::with_capacity(matched.len());
         for (key, body) in matched {
             let computed =
@@ -60,7 +59,7 @@ impl CoreLoop {
                     .iter()
                     .map(|(key, _old_body, new_value)| (key.as_slice(), new_value.as_slice()))
                     .collect();
-                kv_stored_rows_payload(spec, rls_filters, &rows, &self.crs_context())?
+                self.kv_stored_rows_payload(did, tid, collection, spec, rls_filters, &rows)?
             }
             None => response_codec::encode_count("affected", writes.len())?,
         };
@@ -121,7 +120,7 @@ impl CoreLoop {
                     .iter()
                     .map(|(key, body)| (key.as_slice(), body.as_slice()))
                     .collect();
-                kv_stored_rows_payload(spec, rls_filters, &rows, &self.crs_context())?
+                self.kv_stored_rows_payload(did, tid, collection, spec, rls_filters, &rows)?
             }
             None => response_codec::encode_count("deleted", matched.len())?,
         };

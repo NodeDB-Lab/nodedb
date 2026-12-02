@@ -29,6 +29,15 @@ impl SystemMetrics {
         self.wal_segment_bytes.store(bytes, Ordering::Relaxed);
     }
 
+    pub fn update_wal_floor(&self, stats: crate::wal::manager::WalFloorStats) {
+        self.wal_floor_hold_count
+            .store(stats.hold_count as u64, Ordering::Relaxed);
+        self.wal_floor_lag_lsns
+            .store(stats.lag_lsns, Ordering::Relaxed);
+        self.wal_floor_retained_bytes
+            .store(stats.retained_bytes, Ordering::Relaxed);
+    }
+
     // ── Replication ──
 
     pub fn record_raft_lag(&self, lag: u64) {

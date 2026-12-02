@@ -136,6 +136,10 @@ pub struct HttpError {
     /// when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<Box<HttpError>>,
+    /// The line PostgreSQL sends as DETAIL beside the message. Absent when
+    /// the error has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl HttpError {
@@ -144,6 +148,7 @@ impl HttpError {
             error: error.into(),
             code: None,
             cause: None,
+            detail: None,
         }
     }
 
@@ -152,7 +157,14 @@ impl HttpError {
             error: error.into(),
             code: Some(code.into()),
             cause: None,
+            detail: None,
         }
+    }
+
+    /// Carry `detail` as this error's DETAIL line.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 
     /// Carry `cause` as this error's cause, with its own message and code.

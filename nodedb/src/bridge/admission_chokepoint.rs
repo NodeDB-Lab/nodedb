@@ -101,6 +101,7 @@ mod tests {
     /// A write-class plan: `plan_is_write` returns true for `KvOp::Put`.
     fn write_plan() -> PhysicalPlan {
         PhysicalPlan::Kv(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             key: b"k".to_vec(),
             value: b"v".to_vec(),
@@ -131,6 +132,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan,
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -146,6 +148,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission,
         }
     }
@@ -230,6 +233,7 @@ mod tests {
         dest: nodedb_types::RlsWriteCheck,
     ) -> PhysicalPlan {
         PhysicalPlan::Kv(KvOp::TransferItem {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             source_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "src"),
             dest_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "dst"),
             item_key: b"item".to_vec(),

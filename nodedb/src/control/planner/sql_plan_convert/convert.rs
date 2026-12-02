@@ -314,6 +314,7 @@ pub(super) fn convert_plan(
                 offset: 0,
                 distinct: false,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                spill_path: None,
             });
             let inner = std::mem::replace(&mut task.plan, sentinel);
             task.plan = PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp {

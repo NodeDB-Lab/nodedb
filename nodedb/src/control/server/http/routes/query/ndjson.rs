@@ -323,59 +323,21 @@ async fn ndjson_at_consistency(
                     &task.plan,
                     crate::bridge::envelope::PhysicalPlan::Document(
                         nodedb_physical::physical_plan::DocumentOp::InsertSelect { .. }
+                            | nodedb_physical::physical_plan::DocumentOp::Merge {
+                                resolved_inserts: None,
+                                ..
+                            }
+                            | nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
+                                source_rows: None,
+                                ..
+                            }
                     )
                 ) {
-                    match authorize_one_task(&state.shared, &identity, &task) {
-                        Ok(authorized_task) => {
-                            crate::control::insert_select::run_authorized_insert_select(
-                                &state.shared,
-                                authorized_task,
-                            )
-                            .await
-                            .map(|response| vec![response.payload.to_vec()])
-                        }
-                        Err(e) => Err(e),
-                    }
-                } else if matches!(
-                    &task.plan,
-                    crate::bridge::envelope::PhysicalPlan::Document(
-                        nodedb_physical::physical_plan::DocumentOp::Merge {
-                            resolved_inserts: None,
-                            ..
-                        }
-                    )
-                ) {
-                    match authorize_one_task(&state.shared, &identity, &task) {
-                        Ok(authorized_task) => {
-                            crate::control::merge_orchestrator::run_authorized_merge(
-                                &state.shared,
-                                authorized_task,
-                            )
-                            .await
-                            .map(|response| vec![response.payload.to_vec()])
-                        }
-                        Err(e) => Err(e),
-                    }
-                } else if matches!(
-                    &task.plan,
-                    crate::bridge::envelope::PhysicalPlan::Document(
-                        nodedb_physical::physical_plan::DocumentOp::UpdateFromJoin {
-                            source_rows: None,
-                            ..
-                        }
-                    )
-                ) {
-                    match authorize_one_task(&state.shared, &identity, &task) {
-                    Ok(authorized_task) => {
-                        crate::control::update_from_join_orchestrator::run_authorized_update_from_join(
-                            &state.shared,
-                            authorized_task,
-                        )
-                        .await
-                        .map(|response| vec![response.payload.to_vec()])
-                    }
-                    Err(e) => Err(e),
-                }
+                    Err(crate::Error::Internal {
+                        detail: "autocommit INSERT ... SELECT / MERGE / UPDATE ... FROM must \
+                                 execute inside an implicit transaction"
+                            .into(),
+                    })
                 } else if let Some(resolver) =
                     crate::control::write_resolve::resolver_for_plan(&task.plan)
                 {

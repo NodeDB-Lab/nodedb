@@ -159,7 +159,7 @@ impl NodeReads {
         }
         let specs: Vec<WindowFuncSpec> = decode(bytes, "window functions")?;
         for spec in &specs {
-            let order = spec.order_by.iter().map(|(expr, _)| expr);
+            let order = spec.order_by.iter().map(|key| &key.expr);
             for expr in spec.args.iter().chain(&spec.partition_by).chain(order) {
                 self.expr(expr, Clause::Window);
             }

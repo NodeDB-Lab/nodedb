@@ -11,6 +11,7 @@ mod egress;
 mod env;
 mod env_expand;
 mod log_format;
+mod memory_detect;
 mod mirror;
 mod observability;
 mod paths;

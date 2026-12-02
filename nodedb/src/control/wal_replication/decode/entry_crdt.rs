@@ -25,6 +25,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             provenance,
             constraint_version_required,
             surrogate,
+            valid_time,
         } => crdt::apply(
             database_id,
             crdt::ApplyArgs {
@@ -42,6 +43,8 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                 signing_required: false,
                 authenticated: false,
                 carried_surrogate: *surrogate,
+                valid_time: *valid_time,
+                interval_only: false,
             },
         ),
         ReplicatedWrite::CrdtApplyFenced {
@@ -53,6 +56,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             constraint_version_required,
             expected_frontier_digest,
             surrogate,
+            valid_time,
         } => crdt::apply(
             database_id,
             crdt::ApplyArgs {
@@ -70,6 +74,8 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                 signing_required: false,
                 authenticated: false,
                 carried_surrogate: *surrogate,
+                valid_time: *valid_time,
+                interval_only: false,
             },
         ),
         ReplicatedWrite::CrdtApplyAuthenticated {
@@ -86,6 +92,8 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             delta_signature,
             signing_required,
             surrogate,
+            valid_time,
+            interval_only,
         } => crdt::apply(
             database_id,
             crdt::ApplyArgs {
@@ -103,6 +111,8 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                 signing_required: *signing_required,
                 authenticated: true,
                 carried_surrogate: *surrogate,
+                valid_time: *valid_time,
+                interval_only: *interval_only,
             },
         ),
         ReplicatedWrite::CrdtImportCollection {
@@ -163,6 +173,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             fields,
             partial,
             verb,
+            valid_time,
             returning,
             rls_filters,
             // The row's own top-level `surrogate` is carried across the wire and
@@ -180,6 +191,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             surrogate: nodedb_types::Surrogate::new(*surrogate),
             partial: *partial,
             verb: *verb,
+            valid_time: *valid_time,
             returning: decode_returning(returning)?,
             rls_filters: rls_filters.clone(),
         })),
@@ -194,6 +206,30 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             collection,
             document_id,
             *surrogate,
+            decode_returning(returning)?,
+            rls_filters,
+        ),
+        ReplicatedWrite::CrdtDocTruncate {
+            collection,
+            restart_identity,
+            declared_primary_key,
+        } => Ok(PhysicalPlan::Crdt(CrdtOp::DocTruncate {
+            collection: nodedb_types::QualifiedCollection::from_stored(
+                database_id,
+                collection.clone(),
+            )?,
+            restart_identity: *restart_identity,
+            declared_primary_key: declared_primary_key.clone(),
+        })),
+        ReplicatedWrite::CrdtDocDeleteMany {
+            collection,
+            targets,
+            returning,
+            rls_filters,
+        } => crdt::doc_delete_many(
+            database_id,
+            collection,
+            targets,
             decode_returning(returning)?,
             rls_filters,
         ),

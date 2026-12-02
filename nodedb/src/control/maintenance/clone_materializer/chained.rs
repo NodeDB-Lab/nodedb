@@ -134,7 +134,8 @@ pub(super) async fn materialize_chained_collection(
                 Some(storage_key) => {
                     let identity = nodedb_types::RowIdentity::of_stored_row(
                         &body,
-                        coll.declared_primary_key.as_deref(),
+                        // A document collection declares at most one key column.
+                        coll.single_declared_key(),
                         storage_key,
                     );
                     crate::control::clone::identity::carry_identity(coll, body, identity.as_str())

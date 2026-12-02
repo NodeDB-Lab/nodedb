@@ -121,7 +121,9 @@ fn to_physical_plan(
         | ReplicatedWrite::ApplyBalanceDelta { .. }
         | ReplicatedWrite::DocumentResolvedWrite { .. }
         | ReplicatedWrite::MergeApply { .. }
-        | ReplicatedWrite::UpdateFromJoinApply { .. } => {
+        | ReplicatedWrite::UpdateFromJoinApply { .. }
+        | ReplicatedWrite::DocIndexBuild { .. }
+        | ReplicatedWrite::DocIndexRetire { .. } => {
             Ok((entry_document::decode_arm(ctx, write)?, None))
         }
         // The full `Vector*` variant family dispatches to one helper — see
@@ -153,6 +155,8 @@ fn to_physical_plan(
         | ReplicatedWrite::CrdtListMove { .. }
         | ReplicatedWrite::CrdtDocUpsert { .. }
         | ReplicatedWrite::CrdtDocDelete { .. }
+        | ReplicatedWrite::CrdtDocTruncate { .. }
+        | ReplicatedWrite::CrdtDocDeleteMany { .. }
         | ReplicatedWrite::ConstraintChange { .. } => {
             Ok((entry_crdt::decode_arm(ctx, write)?, None))
         }
@@ -213,6 +217,22 @@ fn to_physical_plan(
         ReplicatedWrite::ArrayCellPut { .. } | ReplicatedWrite::ArrayCellDelete { .. } => {
             Ok((entry_array::decode_arm(ctx, write)?, None))
         }
+        // A refused sync frame: every replica's core consumes its sequence.
+        ReplicatedWrite::SyncRefuse {
+            collection,
+            provenance,
+            violation,
+        } => Ok((
+            PhysicalPlan::Meta(nodedb_physical::physical_plan::MetaOp::SyncRefuse {
+                collection: nodedb_types::QualifiedCollection::from_stored(
+                    ctx.database_id,
+                    collection.clone(),
+                )?,
+                provenance: provenance.clone(),
+                violation: violation.clone(),
+            }),
+            None,
+        )),
         // Intercepted upstream, never dispatched here; these arms exist only for exhaustiveness.
         ReplicatedWrite::ArrayOp { .. } => Err(crate::Error::Internal {
             detail: "ArrayOp reached to_physical_plan (should have been intercepted)".into(),

@@ -8,6 +8,7 @@
 
 mod array_sync;
 mod audit;
+mod boot_judge;
 mod calvin_frozen;
 mod catalog;
 mod change_feed;
@@ -22,6 +23,7 @@ mod event_image;
 mod held_entry;
 mod index_rebuild;
 mod ingest;
+mod install_fence;
 mod kv_expiry;
 mod lease;
 mod mirror;
@@ -34,6 +36,7 @@ mod redo_stream;
 mod retention;
 mod spill;
 mod storage_bytes;
+mod sync_frame;
 mod vector;
 mod vector_build;
 mod version_cleanup;
@@ -45,6 +48,7 @@ pub(in crate::diag) use audit::{
     AuditFlushNotPersisted, AuditPruneNotApplied, AuditWalAppendFailed, AuditWalNotTruncated,
     SecurityBusLagged, SecurityBusRowsNotRecorded,
 };
+pub(in crate::diag) use boot_judge::{RedoBoundaryMissing, RedoEventSourceUnknown};
 pub(in crate::diag) use calvin_frozen::CalvinFrozenReplyStoreFailed;
 pub(in crate::diag) use catalog::{
     CatalogApplyOrphanRow, ConsumerGroupOffsetsRetained, MetadataApplyWedged,
@@ -66,7 +70,7 @@ pub(in crate::diag) use crdt::{
 pub(in crate::diag) use crdt_dead_letter_store::{
     CrdtDeadLetterNotRestored, CrdtDeadLetterNotStored,
 };
-pub(in crate::diag) use crs::CustomCrsSetNotApplied;
+pub(in crate::diag) use crs::{CustomCrsSetDigestUnencoded, CustomCrsSetNotApplied};
 pub(in crate::diag) use cut_barrier::CutBarrierNotPlaced;
 pub use data_plane::LostResponseWrite;
 pub(in crate::diag) use data_plane::{
@@ -75,9 +79,12 @@ pub(in crate::diag) use data_plane::{
 };
 pub(in crate::diag) use event_image::{StrictRowImageUnrendered, TimeseriesRowImageUndecodable};
 pub(in crate::diag) use held_entry::{ApplyPanicked, HeldEntryDebtNotRecorded, RedoEntryMalformed};
-pub(in crate::diag) use index_rebuild::{IndexRebuildNotInstalled, TextIndexStepOwed};
+pub(in crate::diag) use index_rebuild::{
+    DocIndexStepDeferred, IndexRebuildNotInstalled, TextIndexStepOwed,
+};
 pub use ingest::IlpFlushOutcome;
 pub(in crate::diag) use ingest::{CatchupRecordMisnamed, IlpAcceptedLinesDropped};
+pub(in crate::diag) use install_fence::{StoredCollectionNameMalformed, StreamKeyUndeclared};
 pub(in crate::diag) use kv_expiry::KvReapEntryUnusable;
 pub(in crate::diag) use lease::{
     DdlCleanupNotCompleted, DescriptorDrainNotEnded, DescriptorLeaseNotRenewed,
@@ -94,7 +101,7 @@ pub(in crate::diag) use raft_apply::{
     CalvinBarrierLogStoreFailed, CalvinLeftStateNotForgotten, RaftEntryReapplied,
 };
 pub(in crate::diag) use read_cut::OrdinalReservationLeaked;
-pub(in crate::diag) use recovery::{ReplayRecordUnapplied, WalArchivalFailedTruncationHeld};
+pub(in crate::diag) use recovery::WalArchivalFailedTruncationHeld;
 pub(in crate::diag) use redo_stream::{
     RedoAbandonGivenUp, RedoChangesUnstaged, RedoSnapshotDebtNotRecorded, RedoStreamLostHere,
 };
@@ -103,6 +110,7 @@ pub(in crate::diag) use spill::SpillCleanupFailed;
 pub(in crate::diag) use storage_bytes::{
     StorageBytesResidue, StorageBytesSampleFailed, StorageBytesUnderflow, StorageSharePeerSkipped,
 };
+pub(in crate::diag) use sync_frame::{SyncFrameBodyUndecodable, SyncFrameUndecodable};
 pub(in crate::diag) use vector::VectorIndexNotApplied;
 pub(in crate::diag) use vector_build::{
     VectorBuildNotInstalled, VectorBuilderUnavailable, VectorCodecNotBuilt,

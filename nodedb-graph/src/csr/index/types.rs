@@ -130,9 +130,9 @@ pub struct CsrIndex {
 
     // ── Hot/cold access tracking ──
     /// Per-node access counter: incremented on each neighbor/BFS/path query.
-    /// Uses `Cell<u32>` so access can be tracked through `&self` references
-    /// (traversal methods are `&self` for shared read access).
-    pub(crate) access_counts: Vec<std::cell::Cell<u32>>,
+    /// Uses `AtomicU32` so access can be tracked through shared `&self`
+    /// references across threads without locking.
+    pub(crate) access_counts: Vec<std::sync::atomic::AtomicU32>,
     /// Total queries served since last access counter reset.
     pub(crate) query_epoch: u64,
 

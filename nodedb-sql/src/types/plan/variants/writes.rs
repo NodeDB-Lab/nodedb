@@ -6,6 +6,7 @@ use crate::types::query::EngineType;
 use crate::types_expr::{SqlExpr, SqlValue};
 
 use super::super::row_types::{KvInsertIntent, WriteRoute};
+use super::super::valid_interval::{ValidInterval, ValidIntervalAssign};
 
 /// Payload of [`SqlPlan::Insert`](crate::types::SqlPlan::Insert).
 #[derive(Debug, Clone)]
@@ -17,8 +18,12 @@ pub struct InsertPlan {
     /// The conversion layer reads it instead of re-deciding from `engine`.
     pub route: WriteRoute,
     /// Every declared DEFAULT already materialized and every literal
-    /// coerced to its declared column type by the planner.
+    /// coerced to its declared column type by the planner. No row holds
+    /// `_ts_valid_from` / `_ts_valid_until`.
     pub rows: Vec<Vec<(String, SqlValue)>>,
+    /// The valid-time interval of each row, one entry per row in row
+    /// order. `None` takes the default interval.
+    pub valid_time: Vec<Option<ValidInterval>>,
     /// Whether a DEFAULT materialized into `rows` was volatile. The
     /// planner evaluates declared defaults while building this plan, so a
     /// cached plan would replay one execution's value; a volatile plan is
@@ -77,6 +82,8 @@ pub struct UpsertPlan {
     pub route: WriteRoute,
     /// Defaults materialized and literals coerced, as in `Insert::rows`.
     pub rows: Vec<Vec<(String, SqlValue)>>,
+    /// Mirrors `Insert::valid_time`.
+    pub valid_time: Vec<Option<ValidInterval>>,
     /// Mirrors `Insert::volatile_defaults`.
     pub volatile_defaults: bool,
     /// `ON CONFLICT (...) DO UPDATE SET field = expr` assignments.
@@ -84,6 +91,9 @@ pub struct UpsertPlan {
     /// When non-empty, the engine applies these per-row against the
     /// *existing* document instead of merging the inserted values.
     pub on_conflict_updates: Vec<(String, SqlExpr)>,
+    /// The valid-time change `DO UPDATE SET` makes to the existing row.
+    /// No entry of `on_conflict_updates` names a valid-time column.
+    pub on_conflict_valid_time: ValidIntervalAssign,
     /// Raw column type strings from the catalog: `(column_name, type_str)`.
     /// Mirrors `Insert::column_schema` — see that field for rationale.
     pub column_schema: Vec<(String, String)>,

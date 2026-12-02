@@ -3,9 +3,11 @@
 pub(crate) mod auto_tier;
 pub mod calvin;
 pub mod catalog_adapter;
+pub mod computed_row_key;
 pub mod context;
 pub mod descriptor_set;
 pub mod implicit_edges;
+pub mod kv_declared_columns;
 pub mod materialized_sum;
 pub mod period_lock;
 pub mod plan_children;

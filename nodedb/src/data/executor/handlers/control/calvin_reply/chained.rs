@@ -135,9 +135,11 @@ impl CoreLoop {
         overlay: &TxnOverlay,
         coll_key: &CollKey,
     ) -> Result<BTreeMap<RowIdentity, Vec<u8>>, ErrorCode> {
+        // The linked body and its decode read the install config the body
+        // derives under. A pinned slice's is its proposer's.
         let config = self
-            .doc_configs
-            .get(coll_key)
+            .install_doc_config(coll_key)
+            .map_err(ErrorCode::from)?
             .ok_or_else(|| ErrorCode::Internal {
                 detail: format!(
                     "calvin RETURNING: chained collection '{}' has no config",
@@ -167,7 +169,9 @@ impl CoreLoop {
                 redo_put_value(&body, strict_schema.as_ref(), &doc_id).map_err(ErrorCode::from)?;
             // A committed redo install stamps every document row with the
             // stamp its record carries. A read never shows the stamp, so the
-            // stage's ordinal stands in for it.
+            // stage's ordinal stands in for it. The image is a RETURNING row
+            // only, and its decode drops the reserved tuple slots, so the
+            // valid interval stays all time here.
             let stored = self
                 .build_linked_body(
                     StoredBodyInput {
@@ -243,6 +247,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 

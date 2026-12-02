@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
+pub mod coarsen;
 pub mod cut_barrier;
 pub mod incarnation;
 pub mod lock_wire;
@@ -14,6 +15,7 @@ pub mod sequencer;
 pub mod transaction;
 pub mod tx_class_setters;
 
+pub use coarsen::{CoarsenLimits, coarsen_tx_class};
 pub use cut_barrier::{CutBarrierWire, CutCaptureWire};
 pub use incarnation::{CalvinIncarnation, IncarnationKind};
 pub use lock_wire::{LockKeyWire, ReleaseReason, TxnIdWire};

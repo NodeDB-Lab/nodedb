@@ -296,6 +296,11 @@ pub enum ColumnarOp {
         #[serde(default)]
         system_from: Option<i64>,
         rls_write_check: RlsWriteCheck,
+        /// Sync provenance of a Lite delete frame, for the idempotency gate.
+        /// `None` for every other delete. A sync delete skips a key with
+        /// no current row instead of refusing the statement.
+        #[serde(default)]
+        provenance: Option<nodedb_types::sync::wire::SyncProvenance>,
     },
 
     /// Resolve a predicate UPDATE/DELETE to the concrete rows it would write,
@@ -351,5 +356,9 @@ pub enum ColumnarOp {
         /// version under the system time it carries.
         #[serde(default)]
         erase_history: bool,
+        /// Sync provenance of a Lite truncate frame, for the idempotency
+        /// gate. `None` for every other truncate.
+        #[serde(default)]
+        provenance: Option<nodedb_types::sync::wire::SyncProvenance>,
     },
 }

@@ -94,3 +94,34 @@ fn zero_wal_segment_target_fails_startup() {
         "0",
     );
 }
+
+#[test]
+fn malformed_checkpoint_max_wal_fails_startup() {
+    let _guard = EnvGuard::set("NODEDB_CHECKPOINT_MAX_WAL_MB", "256MiB");
+    let mut cfg = ServerConfig::default();
+    assert_rejected(
+        apply_env_overrides(&mut cfg),
+        "NODEDB_CHECKPOINT_MAX_WAL_MB",
+        "256MiB",
+    );
+}
+
+#[test]
+fn zero_checkpoint_max_wal_fails_startup() {
+    let _guard = EnvGuard::set("NODEDB_CHECKPOINT_MAX_WAL_MB", "0");
+    let mut cfg = ServerConfig::default();
+    assert_rejected(
+        apply_env_overrides(&mut cfg),
+        "NODEDB_CHECKPOINT_MAX_WAL_MB",
+        "0",
+    );
+}
+
+#[test]
+fn checkpoint_max_wal_override_applies() {
+    let _guard = EnvGuard::set("NODEDB_CHECKPOINT_MAX_WAL_MB", "128");
+    let mut cfg = ServerConfig::default();
+    apply_env_overrides(&mut cfg).expect("positive NODEDB_CHECKPOINT_MAX_WAL_MB must apply");
+    assert_eq!(cfg.checkpoint.max_wal_size_mb, 128);
+    assert_eq!(cfg.checkpoint.max_wal_size_bytes(), 128 * 1024 * 1024);
+}

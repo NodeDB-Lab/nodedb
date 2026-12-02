@@ -2,9 +2,10 @@
 
 //! The version keys a record's apply forces on the rows and edges it writes.
 
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 use crate::data::executor::handlers::transaction::overlay::BitemporalStamp;
+use crate::data::executor::handlers::transaction::redo_apply::{JudgedConfigs, RowLayout};
 
 /// Scratch a committed or replayed record sets around its apply, so every
 /// apply of the record writes the same version keys.
@@ -54,6 +55,15 @@ pub(in crate::data::executor) struct ApplyScope {
     /// a volatile DEFAULT: the proposer bound it into the body. A Calvin
     /// stage or resolve is the same, through `calvin_txn_ordinal`.
     pub(in crate::data::executor) journaled: bool,
+    /// The pinned view of the record being applied, open from its first
+    /// slice to the end of its apply. `None` for a record with no pins.
+    pub(in crate::data::executor) judged: Option<JudgedConfigs>,
+    /// The record's validate runs: its rule checks read `judged`. Row bodies
+    /// derive under `judged` whether or not it is set.
+    pub(in crate::data::executor) judging: bool,
+    /// The layout of the folded target row a fold is writing, when its
+    /// stored layout is newer than the install config's schema.
+    pub(in crate::data::executor) row_layout: RefCell<Option<Rc<RowLayout>>>,
 }
 
 impl ApplyScope {
@@ -62,6 +72,19 @@ impl ApplyScope {
     /// a governed write's resolve, is not one.
     pub(in crate::data::executor) fn applies_logged_record(&self) -> bool {
         self.journaled || self.calvin_txn_ordinal.is_some()
+    }
+
+    /// The judged view a validate check reads. `None` outside a pinned
+    /// record's validate.
+    pub(in crate::data::executor) fn judging_view(&self) -> Option<&JudgedConfigs> {
+        self.judged.as_ref().filter(|_| self.judging)
+    }
+
+    /// The RAM the judged view holds. 0 with no view.
+    pub(in crate::data::executor) fn judged_resident_bytes(&self) -> usize {
+        self.judged
+            .as_ref()
+            .map_or(0, JudgedConfigs::resident_bytes)
     }
 }
 

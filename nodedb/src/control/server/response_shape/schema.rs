@@ -3,10 +3,8 @@
 //! Planner-authoritative output schema types, plus the type mapping from the
 //! planner's `SqlDataType` to the response shaper's wire-facing `DdlColType`.
 //!
-//! Nothing in this module is consumed by existing call sites yet; it is a
-//! purely additive foundation for later threading the planner's resolved
-//! output schema into response shaping (replacing the SQL-string re-parse
-//! path).
+//! The planner builds one [`OutputSchema`] per statement. Every protocol
+//! hands it to the response shaper once per result.
 
 /// One output column of a resolved query, as known by the planner.
 ///
@@ -35,16 +33,17 @@ pub struct CpComputedColumn {
 /// The authoritative output schema of a query, resolved by the planner.
 ///
 /// `columns` is the ordered projected column list. `is_star` marks a
-/// `SELECT *` whose concrete columns are only known from the returned rows
-/// (id-first union derivation still applies for that case). `cp_computed`
-/// lists the columns the response shaper evaluates on the Control Plane
-/// before the projection runs; each one also appears in `columns` under its
-/// alias. `declared_key` decides the column a scan row's identity renders
-/// under (see [`OutputSchema::identity_column`]).
+/// projection with a `*`. `star` places each `*` among the columns.
+/// `cp_computed` lists the columns the response shaper evaluates on the
+/// Control Plane before the projection runs. Each one also appears in
+/// `columns` under its alias. `declared_key` decides the column a scan row's
+/// identity renders under (see [`OutputSchema::identity_column`]).
 #[derive(Clone, Debug, Default)]
 pub struct OutputSchema {
     pub columns: Vec<OutputColumn>,
     pub is_star: bool,
+    /// The span of `columns` each `*` announces, and the row keys it reaches.
+    pub star: super::star_layout::StarLayout,
     pub cp_computed: Vec<CpComputedColumn>,
     /// The scanned collection's declared key column. `None` when the plan
     /// reads no collection with a declared key: the identity then renders

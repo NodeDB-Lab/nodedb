@@ -69,6 +69,17 @@ impl DeadlineCheck {
         }
     }
 
+    /// A deadline check that never trips, for internal reference helpers and
+    /// tests that have no request envelope.
+    #[allow(dead_code)]
+    pub(in crate::data::executor) fn none() -> Self {
+        Self {
+            deadline: None,
+            countdown: Cell::new(1),
+            tripped: Cell::new(false),
+        }
+    }
+
     /// Strided check for a row loop. Reads the clock once per [`STRIDE`] calls.
     pub(in crate::data::executor) fn expired(&self) -> bool {
         if self.tripped.get() {
@@ -156,6 +167,7 @@ mod tests {
             tenant_id: TenantId::new(1),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Meta(MetaOp::Cancel {
                 target_request_id: RequestId::new(7),
             }),
@@ -173,6 +185,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission,
         })
     }

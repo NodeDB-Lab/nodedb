@@ -198,6 +198,11 @@ impl CoreLoop {
         } = source;
         // Fast path: index-backed counting with filtered doc set. The index
         // holds each row's current value, so only a current read uses it.
+        let body_format = self.sparse_body_format(
+            crate::types::DatabaseId::new(database_id),
+            crate::types::TenantId::new(tid),
+            collection,
+        );
         if index_reads_state {
             let groups = self.sparse.scan_index_groups_filtered(
                 database_id,
@@ -207,7 +212,27 @@ impl CoreLoop {
                 matching_set,
             )?;
             if !groups.is_empty() {
-                return Ok(groups);
+                // A group renders as its first row's stored value, so a
+                // decimal keeps the scale the index key normalizes away.
+                let bodies: HashMap<&nodedb_types::StorageKey, &[u8]> = matching_rows
+                    .iter()
+                    .map(|(key, body)| (key, body.as_slice()))
+                    .collect();
+                let mut rendered = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let text = match bodies.get(&group.sample) {
+                        Some(body) => {
+                            let mp = crate::data::executor::scan_normalize::sparse_body_to_msgpack(
+                                body,
+                                body_format.as_format_ref(),
+                            )?;
+                            facet_value_text(&mp, field, &group.sample)?
+                        }
+                        None => None,
+                    };
+                    rendered.push((text.unwrap_or(group.value), group.count));
+                }
+                return Ok(rendered);
             }
         }
 
@@ -219,40 +244,88 @@ impl CoreLoop {
         // finds nothing in every row and the facet reports an empty count
         // rather than an error, so the facet silently disagrees with the scan
         // that produced `matching_rows`.
-        let body_format = self.sparse_body_format(
-            crate::types::DatabaseId::new(database_id),
-            crate::types::TenantId::new(tid),
-            collection,
-        );
-        let mut counts: HashMap<String, usize> = HashMap::new();
+        // Rows group by value identity, so `1.5` and `1.50` are one facet.
+        // A group renders as its first row's value.
+        let mut counts: HashMap<String, (String, usize)> = HashMap::new();
         for (key, bytes) in matching_rows {
             let mp = crate::data::executor::scan_normalize::sparse_body_to_msgpack(
                 bytes,
                 body_format.as_format_ref(),
             )?;
-            if let Some(value_str) = facet_value_text(&mp, field, key)? {
-                *counts.entry(value_str).or_default() += 1;
+            if let Some(value) = facet_value(&mp, field, key)? {
+                counts
+                    .entry(value.identity)
+                    .or_insert((value.rendered, 0))
+                    .1 += 1;
             }
         }
 
-        let mut result: Vec<(String, usize)> = counts.into_iter().collect();
+        let mut result: Vec<(String, usize)> = counts.into_values().collect();
         result.sort_by_key(|r| std::cmp::Reverse(r.1)); // Count descending.
         Ok(result)
     }
 }
 
-/// The facet key of `field` in one normalized body, or `None` when the field
-/// is absent or null.
+impl CoreLoop {
+    /// The text an index group renders as: its sample row's stored value of
+    /// `field`. `None` when the row or its field is gone.
+    pub(in crate::data::executor) fn index_group_text(
+        &self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        field: &str,
+        group: &crate::engine::sparse::btree_scan::IndexGroup,
+    ) -> crate::Result<Option<String>> {
+        let Some(body) = self.current_row(database_id, tid, collection, &group.sample)? else {
+            return Ok(None);
+        };
+        let format = self.sparse_body_format(
+            crate::types::DatabaseId::new(database_id),
+            crate::types::TenantId::new(tid),
+            collection,
+        );
+        let mp = crate::data::executor::scan_normalize::sparse_body_to_msgpack(
+            &body,
+            format.as_format_ref(),
+        )?;
+        facet_value_text(&mp, field, &group.sample)
+    }
+}
+
+/// The facet value of one field: the identity rows group by, and the text a
+/// client reads.
+struct FacetValue {
+    /// A decimal's normalized text, so `1.5` and `1.50` are one value. Any
+    /// other value's identity is its rendered text.
+    identity: String,
+    /// The value's text. A decimal keeps its scale.
+    rendered: String,
+}
+
+/// The rendered text of `field` in one normalized body, or `None` when the
+/// field is absent or null. An index group renders through this from its
+/// sample row. See [`facet_value`].
+pub(in crate::data::executor) fn facet_value_text(
+    mp: &[u8],
+    field: &str,
+    key: &nodedb_types::StorageKey,
+) -> crate::Result<Option<String>> {
+    Ok(facet_value(mp, field, key)?.map(|value| value.rendered))
+}
+
+/// The facet value of `field` in one normalized body, or `None` when the
+/// field is absent or null.
 ///
 /// A native body (`[7, {...}]`) is read through [`nodedb_types::ObjectView`],
 /// and its field is re-encoded in the plain form of its typed value, so a
 /// native row counts under the key its plain form counts under. A body that
 /// does not decode fails the facet.
-fn facet_value_text(
+fn facet_value(
     mp: &[u8],
     field: &str,
     key: &nodedb_types::StorageKey,
-) -> crate::Result<Option<String>> {
+) -> crate::Result<Option<FacetValue>> {
     let error = |detail: String| crate::Error::Serialization {
         format: "msgpack".to_string(),
         detail: format!("facet value of '{field}' in {key}: {detail}"),
@@ -274,6 +347,13 @@ fn facet_value_text(
             None => return Ok(None),
         }
     };
+    if let Some(nodedb_types::Value::Decimal(d)) = nodedb_query::msgpack_scan::read_value(value, 0)
+    {
+        return Ok(Some(FacetValue {
+            identity: d.normalize().to_string(),
+            rendered: d.to_string(),
+        }));
+    }
     let text = if let Some(s) = nodedb_query::msgpack_scan::read_str(value, 0) {
         s.to_string()
     } else if let Some(i) = nodedb_query::msgpack_scan::read_integer(value, 0) {
@@ -288,7 +368,10 @@ fn facet_value_text(
         // Complex value — stringify via transcoder.
         nodedb_types::msgpack_to_json_string(value).map_err(|e| error(e.to_string()))?
     };
-    Ok(Some(text))
+    Ok(Some(FacetValue {
+        identity: text.clone(),
+        rendered: text,
+    }))
 }
 
 /// The matched rows one facet field is counted over.

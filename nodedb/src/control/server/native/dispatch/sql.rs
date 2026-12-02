@@ -12,7 +12,7 @@ use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::server::native::sqlstate_code::sqlstate_error;
 use crate::control::server::shared::authorization::authorize_database;
 use crate::control::server::shared::session::TransactionState;
-use crate::control::server::shared::txn_control::{TxnControl, classify as classify_txn_control};
+use nodedb_sql::txn_control::{TxnControl, classify as classify_txn_control};
 
 use super::sql_admin::{handle_explain, handle_set_sql, handle_show_sql, is_session_show};
 use super::sql_planned::execute_planned;
@@ -216,10 +216,9 @@ async fn handle_txn_control(
 /// The SQLSTATE 25P02 frame an aborted transaction block answers to every
 /// statement except transaction control.
 pub(crate) fn aborted_block_error(seq: u64) -> NativeResponse {
-    sqlstate_error(
+    error_to_native(
         seq,
-        "25P02",
-        "current transaction is aborted, commands ignored until end of transaction block",
+        &nodedb_types::NodeDbError::transaction_aborted().into(),
     )
 }
 

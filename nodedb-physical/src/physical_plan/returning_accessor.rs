@@ -69,7 +69,9 @@ macro_rules! match_returning_slot {
                 | VectorOp::DirectUpdate { $c, $r, .. },
             )
             | PhysicalPlan::Crdt(
-                CrdtOp::DocUpsert { $c, $r, .. } | CrdtOp::DocDelete { $c, $r, .. },
+                CrdtOp::DocUpsert { $c, $r, .. }
+                | CrdtOp::DocDelete { $c, $r, .. }
+                | CrdtOp::DocDeleteMany { $c, $r, .. },
             ) => Some($out),
             // Every variant with no `returning` slot, listed so a new variant
             // forces a decision here instead of inheriting silence.
@@ -218,7 +220,8 @@ macro_rules! match_returning_slot {
                 | CrdtOp::ListInsert { .. }
                 | CrdtOp::ListDelete { .. }
                 | CrdtOp::ListMove { .. }
-                | CrdtOp::PreviewApply { .. },
+                | CrdtOp::PreviewApply { .. }
+                | CrdtOp::DocTruncate { .. },
             )
             | PhysicalPlan::Query(
                 QueryOp::ProviderScan { .. }
@@ -237,7 +240,8 @@ macro_rules! match_returning_slot {
                 | QueryOp::RecursiveValue { .. }
                 | QueryOp::LateralTopK { .. }
                 | QueryOp::LateralLoop { .. }
-                | QueryOp::Exchange(_),
+                | QueryOp::Exchange(_)
+                | QueryOp::UnbudgetedScan(_),
             )
             | PhysicalPlan::Meta(
                 MetaOp::WalAppend { .. }
@@ -278,6 +282,8 @@ macro_rules! match_returning_slot {
                 | MetaOp::QueryLastValue { .. }
                 | MetaOp::VerifyHashChain { .. }
                 | MetaOp::CalvinExecuteStatic { .. }
+                | MetaOp::CalvinStagePart { .. }
+                | MetaOp::CalvinStageFinish { .. }
                 | MetaOp::CalvinExecutePassive { .. }
                 | MetaOp::CalvinExecuteActive { .. }
                 | MetaOp::RebuildIndex { .. }
@@ -293,7 +299,10 @@ macro_rules! match_returning_slot {
                 | MetaOp::CalvinResolve { .. }
                 | MetaOp::ReadRedoStreamPage { .. }
                 | MetaOp::ApplyTransactionRedo { .. }
-                | MetaOp::RestoreRedo(_),
+                | MetaOp::RestoreRedo(_)
+                | MetaOp::SyncRefuse { .. }
+                | MetaOp::StageSourcePage { .. }
+                | MetaOp::ClassifyStagedWrite { .. },
             )
             | PhysicalPlan::Array(
                 ArrayOp::OpenArray { .. }
@@ -364,6 +373,7 @@ mod tests {
     fn insert(returning: Option<ReturningSpec>) -> PhysicalPlan {
         PhysicalPlan::Kv(KvOp::Insert {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "accounts"),
+            declared_columns: crate::physical_plan::KvDeclaredColumns::none(),
             key: b"k".to_vec(),
             value: Vec::new(),
             ttl_ms: 0,

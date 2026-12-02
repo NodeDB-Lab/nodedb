@@ -122,13 +122,21 @@ impl SharedState {
         // yields its outcome floor first.
         dispatcher.adopt_capacity_metrics(Arc::clone(&system_metrics.dispatch_capacity));
         let outcome_floor = dispatcher.outcome_floor();
+        crate::data::executor::handlers::spill::cleanup::sweep_coordinator_join_spills(&data_dir)?;
+        let spill_quota = Arc::new(
+            crate::data::executor::handlers::spill::SpillQuotaTracker::new(
+                tuning.query.max_tenant_spill_bytes,
+                Some(Arc::clone(&system_metrics)),
+            ),
+        );
         let redo_chunks = Arc::new(
             crate::control::wal_replication::transaction_redo::RedoChunkStore::new(
                 Arc::clone(&wal),
                 crate::control::wal_replication::transaction_redo::chunks::RedoChunkLimits::from_tuning(
                     &tuning.calvin,
                 ),
-            ),
+            )
+            .with_metrics(Arc::clone(&system_metrics)),
         );
         wal.set_fsync_metrics(Arc::clone(&system_metrics));
         let hlc_clock = wal.hlc_clock();
@@ -304,6 +312,7 @@ impl SharedState {
             connections_accepted: AtomicU64::new(0),
             raft_propose_leader_change_retries: AtomicU64::new(0),
             request_id_counter: AtomicU64::new(1),
+            connection_ids: crate::control::server::shared::session::ConnectionIdAllocator::new(),
             shuffle_id_counter: AtomicU64::new(1),
             system_metrics: Some(system_metrics),
             database_metrics: Arc::new(crate::control::metrics::DatabaseMetricsRegistry::new()),
@@ -322,6 +331,7 @@ impl SharedState {
             maintenance_budget: Arc::new(
                 crate::control::maintenance::MaintenanceBudgetTracker::new(),
             ),
+            spill_quota,
             producer_registry,
             cold_storage: None,
             snapshot_storage: Arc::new(object_store::memory::InMemory::new()),
@@ -380,6 +390,7 @@ impl SharedState {
                 crate::control::server::admission::AdmissionRegistry::new(),
             ),
             audit_dml_cache: Arc::new(super::audit_dml_cache::AuditDmlCache::new()),
+            config_pins: Arc::new(super::config_pin_cache::ConfigPinCache::new()),
             idle_timeout_cache: Arc::new(super::idle_timeout_cache::IdleTimeoutCache::new()),
             collection_to_database: Arc::new(
                 super::collection_to_database::CollectionToDatabase::new(),

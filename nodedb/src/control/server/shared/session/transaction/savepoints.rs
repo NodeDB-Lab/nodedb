@@ -2,6 +2,8 @@
 
 //! SAVEPOINT / RELEASE / ROLLBACK TO on an open transaction.
 
+use nodedb_types::NodeDbError;
+
 use super::super::connection::SessionId;
 use super::super::state::{SavepointEntry, TransactionState};
 use super::super::store::SessionStore;
@@ -33,12 +35,14 @@ impl SessionStore {
     ) {
         self.write_session(addr, |session| {
             let buffer_len = session.tx_buffer.len();
+            let dp_staged_len = session.tx_dp_staged.len();
             let pending_offset_len = session.pending_offset_commits.len();
             let pending_inference_len = session.pending_field_inference.len();
             let pending_publish_len = session.pending_publishes.len();
             session.savepoints.push(SavepointEntry {
                 name,
                 buffer_len,
+                dp_staged_len,
                 pending_offset_len,
                 pending_inference_len,
                 ddl_buffer_len,
@@ -50,30 +54,31 @@ impl SessionStore {
 
     /// Release a savepoint: destroy the named savepoint and every savepoint
     /// established after it, keeping their buffered/staged effects (PostgreSQL
-    /// semantics). Returns `Err` (SQLSTATE 3B001) if the name does not exist.
+    /// semantics). Returns `Err` (SQLSTATE 3B001) if the name does not exist,
+    /// and `Err` (SQLSTATE 25P01) if the session is gone.
     pub fn release_savepoint(&self, addr: impl Into<SessionId>, name: &str) -> crate::Result<()> {
         self.write_session(addr, |session| {
             let pos = session
                 .savepoints
                 .iter()
                 .rposition(|e| e.name == name)
-                .ok_or_else(|| crate::Error::BadRequest {
-                    detail: format!("savepoint \"{name}\" does not exist"),
-                })?;
+                .ok_or_else(|| crate::Error::from(NodeDbError::unknown_savepoint(name)))?;
             session.savepoints.truncate(pos);
             Ok(())
         })
         .unwrap_or_else(|| {
-            Err(crate::Error::BadRequest {
-                detail: "no active session".to_string(),
-            })
+            Err(
+                NodeDbError::no_active_transaction(super::super::savepoint_ops::RELEASE_SAVEPOINT)
+                    .into(),
+            )
         })
     }
 
     /// Rollback to a savepoint: truncate tx_buffer to the saved position and
     /// return what the caller must rewind (see [`SavepointRewind`]).
     ///
-    /// Returns `Err` if the savepoint does not exist (matches PostgreSQL behavior).
+    /// Returns `Err` (SQLSTATE 3B001) if the savepoint does not exist, as
+    /// PostgreSQL does, and `Err` (SQLSTATE 25P01) if the session is gone.
     pub fn rollback_to_savepoint(
         &self,
         addr: impl Into<SessionId>,
@@ -84,10 +89,9 @@ impl SessionStore {
                 .savepoints
                 .iter()
                 .rposition(|e| e.name == name)
-                .ok_or_else(|| crate::Error::BadRequest {
-                    detail: format!("savepoint \"{name}\" does not exist"),
-                })?;
+                .ok_or_else(|| crate::Error::from(NodeDbError::unknown_savepoint(name)))?;
             let buffer_len = session.savepoints[pos].buffer_len;
+            let dp_staged_len = session.savepoints[pos].dp_staged_len;
             let pending_offset_len = session.savepoints[pos].pending_offset_len;
             let pending_inference_len = session.savepoints[pos].pending_inference_len;
             let ddl_buffer_len = session.savepoints[pos].ddl_buffer_len;
@@ -100,6 +104,7 @@ impl SessionStore {
             }
             session.tx_buffer.truncate(buffer_len);
             session.tx_lease_scopes.truncate(buffer_len);
+            session.tx_dp_staged.truncate(dp_staged_len);
             session.tx_body_tasks.retain(|index| *index < buffer_len);
             session
                 .tx_ts_preview_rejected
@@ -123,9 +128,10 @@ impl SessionStore {
             })
         })
         .unwrap_or_else(|| {
-            Err(crate::Error::BadRequest {
-                detail: "no active session".to_string(),
-            })
+            Err(NodeDbError::no_active_transaction(
+                super::super::savepoint_ops::ROLLBACK_TO_SAVEPOINT,
+            )
+            .into())
         })
     }
 }
@@ -230,5 +236,81 @@ mod tests {
             .rollback_to_savepoint(addr, "sp")
             .expect("rollback to savepoint");
         assert_eq!(store.transaction_state(addr), TransactionState::InBlock);
+    }
+
+    /// An unknown name is `3B001`. A missing session is `25P01`.
+    #[test]
+    fn savepoint_stack_refusals_carry_their_transaction_codes() {
+        use nodedb_types::error::ErrorCode;
+
+        let store = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:6015".parse().expect("address");
+        store.ensure_session(addr);
+        store.begin(addr).expect("begin");
+        for error in [
+            store.release_savepoint(addr, "missing").map(|_| ()),
+            store.rollback_to_savepoint(addr, "missing").map(|_| ()),
+        ] {
+            let public = crate::error_classify::classify(&error.expect_err("unknown savepoint"));
+            assert_eq!(public.code(), ErrorCode::INVALID_SAVEPOINT_SPECIFICATION);
+        }
+
+        let gone: std::net::SocketAddr = "127.0.0.1:6016".parse().expect("address");
+        for error in [
+            store.release_savepoint(gone, "sp").map(|_| ()),
+            store.rollback_to_savepoint(gone, "sp").map(|_| ()),
+        ] {
+            let public = crate::error_classify::classify(&error.expect_err("no session"));
+            assert_eq!(public.code(), ErrorCode::NO_ACTIVE_SQL_TRANSACTION);
+        }
+    }
+
+    #[test]
+    fn rollback_to_savepoint_truncates_dp_staged_markers_and_lease_holds() {
+        use super::super::super::state::DpStagedMarker;
+
+        let store = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:6017".parse().expect("address");
+        store.ensure_session(addr);
+        store.begin(addr).expect("begin");
+
+        let scope_before = Arc::new(QueryLeaseScope::empty());
+        let scope_after = Arc::new(QueryLeaseScope::empty());
+        assert!(store.record_dp_staged(
+            addr,
+            DpStagedMarker {
+                vshard_id: VShardId::new(1),
+                database_id: DatabaseId::DEFAULT,
+                collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "before"),
+                incarnation_kind: nodedb_cluster::calvin::types::IncarnationKind::Collection,
+                sum_targets: Vec::new(),
+                adds_storage: true,
+                lease_scope: Some(Arc::clone(&scope_before)),
+            },
+        ));
+        store.create_savepoint(addr, "sp".into(), 1, 0);
+        assert!(store.record_dp_staged(
+            addr,
+            DpStagedMarker {
+                vshard_id: VShardId::new(2),
+                database_id: DatabaseId::DEFAULT,
+                collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "after"),
+                incarnation_kind: nodedb_cluster::calvin::types::IncarnationKind::Collection,
+                sum_targets: Vec::new(),
+                adds_storage: false,
+                lease_scope: Some(Arc::clone(&scope_after)),
+            },
+        ));
+        assert_eq!(Arc::strong_count(&scope_after), 2);
+
+        store
+            .rollback_to_savepoint(addr, "sp")
+            .expect("rollback to savepoint");
+        let markers = store.dp_staged_markers(addr);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].vshard_id, VShardId::new(1));
+        drop(markers);
+        assert_eq!(Arc::strong_count(&scope_before), 2);
+        assert_eq!(Arc::strong_count(&scope_after), 1);
     }
 }

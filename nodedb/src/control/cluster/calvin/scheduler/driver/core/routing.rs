@@ -163,9 +163,10 @@ fn document_routing(op: &DocumentOp, database_id: DatabaseId) -> PlanRouting {
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::EstimateCount { .. }
         | DocumentOp::MaterializeScan { .. }
-        | DocumentOp::Register { .. }
-        | DocumentOp::DropIndex { .. }
-        | DocumentOp::BackfillIndex { .. } => PlanRouting::NotAWrite,
+        | DocumentOp::Register { .. } => PlanRouting::NotAWrite,
+        // Index DDL, as for the KV index ops: autocommit-only, proposed
+        // through the collection's data group, never scheduled.
+        DocumentOp::DropIndex { .. } | DocumentOp::BackfillIndex { .. } => PlanRouting::NotAWrite,
     }
 }
 
@@ -365,6 +366,8 @@ fn crdt_routing(op: &CrdtOp, database_id: DatabaseId) -> PlanRouting {
         | CrdtOp::ListMove { collection, .. }
         | CrdtOp::DocUpsert { collection, .. }
         | CrdtOp::DocDelete { collection, .. }
+        | CrdtOp::DocDeleteMany { collection, .. }
+        | CrdtOp::DocTruncate { collection, .. }
         | CrdtOp::SetConstraints { collection, .. }
         | CrdtOp::DropConstraints { collection, .. }
         | CrdtOp::RestoreToVersion { collection, .. }
@@ -785,6 +788,7 @@ mod tests {
         let plan = PhysicalPlan::Kv(KvOp::TransferItem {
             source_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "inbox"),
             dest_collection: QualifiedCollection::new(DatabaseId::DEFAULT, "archive"),
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             item_key: vec![1, 2, 3],
             dest_key: vec![4, 5, 6],
             surrogate: Surrogate::new(1),

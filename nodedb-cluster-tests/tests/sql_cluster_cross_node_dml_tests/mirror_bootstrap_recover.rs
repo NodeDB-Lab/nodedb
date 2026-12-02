@@ -54,7 +54,8 @@ async fn assert_statement_refused(mirror: &TestCluster, sql: &str, why: &str) {
 }
 
 /// A bootstrap stops after it re-issued rows. The rebuild leaves nothing of the
-/// attempt: a collection the source dropped since then is gone with its rows.
+/// attempt. A collection the source soft-dropped since then is inactive on the
+/// mirror, as on the source, and keeps its rows for UNDROP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_rebuild_leaves_no_state_of_the_failed_bootstrap() {
     const DATABASE: &str = "recover_rebuild";

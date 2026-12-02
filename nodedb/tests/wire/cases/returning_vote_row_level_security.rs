@@ -31,19 +31,6 @@ fn other(first: &str) -> String {
         .expect("a name on another vShard")
 }
 
-/// Create `user` with the `readwrite` role.
-pub(super) async fn create_user(server: &TestServer, user: &str) {
-    for sql in [
-        format!("CREATE USER {user} PASSWORD '{PASSWORD}'"),
-        format!("GRANT ROLE readwrite TO {user}"),
-    ] {
-        server
-            .exec(&sql)
-            .await
-            .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    }
-}
-
 /// A strict collection with rows `r_mine` (owned by `user`) and `r_theirs`
 /// (owned by `alice`), both `n = 0`, under a write policy that admits only
 /// rows `user` owns.
@@ -85,7 +72,7 @@ async fn refused(stream: &mut TcpStream, seq: u64, sql: &str) -> String {
 async fn a_refused_insert_on_one_vshard_stores_nothing() {
     let server = TestServer::start().await;
     let user = "rv_rls_ins_user";
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     policed(&server, "rv_rls_ins", user).await;
     let mut stream = open_trust_session(server.native_port, user).await;
 
@@ -120,7 +107,7 @@ async fn a_refused_insert_on_one_vshard_stores_nothing() {
 async fn a_refused_write_across_vshards_stores_nothing() {
     let server = TestServer::start_multicores(2).await;
     let user = "rv_rls_ms_user";
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     let first = "rv_rls_ms";
     let second = other(first);
     policed(&server, first, user).await;
@@ -154,7 +141,7 @@ async fn a_refused_write_across_vshards_stores_nothing() {
 async fn a_refused_predicate_update_changes_no_row() {
     let server = TestServer::start().await;
     let user = "rv_rls_upd_user";
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     policed(&server, "rv_rls_upd", user).await;
     let mut stream = open_trust_session(server.native_port, user).await;
 
@@ -180,7 +167,7 @@ async fn a_refused_predicate_update_changes_no_row() {
 async fn a_refused_insert_over_http_stores_nothing() {
     let server = TestServer::start().await;
     let user = "rv_rls_http_user";
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     policed(&server, "rv_rls_http", user).await;
     let key_rows = server
         .query_named_rows(&format!("CREATE API KEY FOR {user}"))
@@ -224,7 +211,7 @@ async fn a_refused_insert_over_http_stores_nothing() {
 async fn a_refused_insert_in_a_block_fails_at_the_statement() {
     let server = TestServer::start().await;
     let user = "rv_rls_blk_user";
-    create_user(&server, user).await;
+    server.create_user(user, PASSWORD, "readwrite").await;
     policed(&server, "rv_rls_blk", user).await;
     let (client, handle) = server
         .connect_as(user, PASSWORD)

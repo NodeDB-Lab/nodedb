@@ -14,7 +14,9 @@ pub(super) fn apply_query(ctx: &PermCtx<'_>, op: &mut QueryOp) -> crate::Result<
         // Recurse: the coordinator wraps any sharded real-collection scan in
         // an Exchange before this pass runs, so the inner scan gets its filter
         // through the child.
-        QueryOp::Exchange(ExchangeOp { child, .. }) => walk(ctx, child),
+        QueryOp::Exchange(ExchangeOp { child, .. }) | QueryOp::UnbudgetedScan(child) => {
+            walk(ctx, child)
+        }
 
         // Recurse: the post-processor wraps a subquery body — typically a
         // sharded scan under `Exchange{Gather}` — whose rows are the ones the
@@ -137,20 +139,26 @@ pub(super) fn apply_query(ctx: &PermCtx<'_>, op: &mut QueryOp) -> crate::Result<
 
         // Recurse and filter: `outer_plan` is a fully-formed plan producing
         // the driving rows, while `inner_collection` is scanned per outer row
-        // using `inner_filters` — so both halves need the subtree.
+        // using `inner_filters` — so both halves need the subtree. Each ON
+        // subquery plan reads its own rows, so the subtree reaches it too.
         QueryOp::LateralTopK {
             outer_plan,
             inner_collection,
             inner_filters,
+            on_subqueries,
             ..
         }
         | QueryOp::LateralLoop {
             outer_plan,
             inner_collection,
             inner_filters,
+            on_subqueries,
             ..
         } => {
             walk(ctx, outer_plan)?;
+            for on in on_subqueries.iter_mut() {
+                walk(ctx, &mut on.plan)?;
+            }
             ctx.filter_into(inner_collection, PermTreeLevel::Read, inner_filters)
         }
 

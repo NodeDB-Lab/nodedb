@@ -26,6 +26,7 @@ use super::staged::{CollKey, CollectionOverlay, Staged, TouchedSlot, TxnOverlay}
 use super::staged_sidecar::StagedTtl;
 use crate::data::executor::handlers::spill::tiered::{SpillSpace, SpilledJournal};
 use crate::engine::timeseries::columnar_memtable::ColumnarSchema;
+use nodedb_physical::physical_plan::ValidTimeBounds;
 
 /// One overlay slot's hot state captured immediately before a staged
 /// value/TTL mutation overwrote it, with each hot version's seq.
@@ -38,6 +39,8 @@ pub(super) struct OverlayUndo {
     pub(super) prev_value: Option<(Staged, u64)>,
     /// Prior hot `ttl_by_surrogate` version, or `None` if absent.
     pub(super) prev_ttl: Option<(StagedTtl, u64)>,
+    /// Prior hot `valid_by_surrogate` version, or `None` if absent.
+    pub(super) prev_valid: Option<(ValidTimeBounds, u64)>,
     /// Prior hot `doc_id_to_surrogate` binding, or `None` if unbound.
     pub(super) prev_doc_binding: Option<(u32, u64)>,
     /// Whether the row was tagged body-only before the mutation.
@@ -160,8 +163,11 @@ impl OverlayJournal {
         self.tail_bytes = kept.iter().map(|(_, e)| e.weight()).sum();
         self.tail = kept;
         let path = space.next_path("journal")?;
-        self.spilled
-            .spill(path, moved.iter().map(|(seq, entry)| (*seq, entry)))
+        self.spilled.spill(
+            path,
+            moved.iter().map(|(seq, entry)| (*seq, entry)),
+            space.lease_mut(),
+        )
     }
 }
 
@@ -182,6 +188,9 @@ fn undo_slot(
     overlay
         .ttl_by_surrogate
         .restore(undo.surrogate, undo.prev_ttl);
+    overlay
+        .valid_by_surrogate
+        .restore(undo.surrogate, undo.prev_valid);
     overlay
         .doc_id_to_surrogate
         .restore(undo.doc_id, undo.prev_doc_binding);
@@ -235,7 +244,9 @@ impl TxnOverlay {
                 }
                 Ok(())
             })?;
-        self.journal.spilled.truncate(bound)?;
+        self.journal
+            .spilled
+            .truncate(bound, self.space.lease_mut())?;
         self.journal.next_seq = marker;
         self.collections.retain(|_, overlay| !overlay.is_empty());
         Ok(())

@@ -20,7 +20,8 @@ use super::super::convert::ConvertContext;
 use super::super::value::{sql_value_to_bytes, sql_value_to_string};
 use super::crdt_gate::document_collection_is_crdt;
 use super::insert::{
-    declared_primary_key_name, doc_identity_keys, fresh_identity_count, is_auto_rowid_pk,
+    composite_identity_keys, composite_key_columns, declared_primary_key_name, doc_identity_keys,
+    fresh_identity_count, is_auto_rowid_pk,
 };
 
 /// The keys of one collection that one plan resolves.
@@ -242,7 +243,7 @@ fn plan_key_batch<'p>(
             fresh: rows.len(),
             array_rows: None,
         },
-        SqlPlan::InsertArray(InsertArrayPlan { name, rows }) => {
+        SqlPlan::InsertArray(InsertArrayPlan { name, rows, .. }) => {
             let keys = super::super::array_convert::insert_array_cell_keys(
                 name,
                 rows,
@@ -278,6 +279,22 @@ fn row_identity_batch<'p>(
     } else {
         declared_primary_key_name(ctx, ctx.collection_key(collection))?
     };
+    // A composite columnar key content-addresses each row by every key
+    // column, as `columnar_row_surrogates` mints it.
+    let composite_key = composite_key_columns(ctx, ctx.collection_key(collection))?;
+    if !composite_key.is_empty() {
+        return Ok(KeyBatch {
+            collection,
+            pks: composite_identity_keys(&composite_key, rows)
+                .into_iter()
+                .map(String::into_bytes)
+                .collect(),
+            binds: true,
+            // A row that leaves a key column NULL is refused, never minted.
+            fresh: 0,
+            array_rows: None,
+        });
+    }
     Ok(KeyBatch {
         collection,
         pks: doc_identity_keys(primary_key, declared.as_deref(), rows)
@@ -353,6 +370,7 @@ mod tests {
             collection: collection.to_string(),
             engine: EngineType::DocumentSchemaless,
             route: WriteRoute::Document,
+            valid_time: vec![None; rows.len()],
             rows,
             volatile_defaults: false,
             if_absent: false,
@@ -406,6 +424,7 @@ mod tests {
                 collection: "cache".to_string(),
                 engine: EngineType::KeyValue,
                 assignments: Vec::new(),
+                valid_time: Default::default(),
                 filters: Vec::new(),
                 target_keys: vec![SqlValue::String("k".to_string())],
                 returning: None,
@@ -476,6 +495,7 @@ mod tests {
             returning: None,
             collection: "metrics".to_string(),
             rows: vec![Vec::new(), Vec::new(), Vec::new()],
+            valid_time: vec![None; 3],
             volatile_defaults: false,
         })];
         let batches = plan_key_batches(&plans, &ctx);

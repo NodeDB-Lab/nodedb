@@ -283,6 +283,7 @@ mod tests {
             pks: vec![Value::Integer(1)],
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            provenance: None,
         });
         stamp_system_ordinals(&mut replicated, &clock, Some(leader));
         assert_eq!(stamp(&replicated), Some(leader));

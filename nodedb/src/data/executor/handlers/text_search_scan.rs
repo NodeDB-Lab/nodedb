@@ -12,6 +12,7 @@ use nodedb_types::{StorageKey, Surrogate};
 use crate::bridge::envelope::{ErrorCode, Response};
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::document::read::decode::decode_scanned_row;
 use crate::data::executor::handlers::text_rows::{TextRowGate, combine_eligible, text_row_image};
 use crate::data::executor::handlers::text_score_sink::ScoreScanSink;
@@ -97,6 +98,7 @@ impl CoreLoop {
         task: &ExecutionTask,
         p: &PhraseSearchParams<'_>,
     ) -> crate::Result<Vec<DocumentRow>> {
+        let deadline = DeadlineCheck::for_task(task);
         let tenant_id = TenantId::new(p.tid);
         let database_id = task.request.database_id.as_u64();
         let cut = super::search_cut::SearchCut::of(p.system_time)?;
@@ -106,6 +108,9 @@ impl CoreLoop {
             p.prefilter,
             self.text_eligible_rows(task, p.tid, p.collection, &gate, cut)?,
         );
+        if deadline.expired_now() {
+            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+        }
         let staged = self.text_staged_view(task, p.tid, index, cut)?;
         // The phrase is analyzed once, with the collection's analyzer. Both
         // the indexed and the staged match read this token sequence.
@@ -141,6 +146,9 @@ impl CoreLoop {
             hits.truncate(p.top_k);
         }
 
+        if deadline.expired_now() {
+            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+        }
         let scores =
             self.text_score_columns(task, p.tid, p.collection, p.scores, eligible.as_ref(), cut)?;
         self.hydrate_text_hits(
@@ -152,6 +160,7 @@ impl CoreLoop {
                 txn_id: task.request.txn_id.filter(|_| cut.merge_overlay),
                 scores: &scores,
                 at: cut.at,
+                deadline: &deadline,
             },
         )
     }
@@ -198,6 +207,7 @@ impl CoreLoop {
         task: &ExecutionTask,
         p: &ScoreScanParams<'_>,
     ) -> crate::Result<Vec<DocumentRow>> {
+        let deadline = DeadlineCheck::for_task(task);
         let database_id = task.request.database_id;
         let tenant = TenantId::new(p.tid);
         let cut = super::search_cut::SearchCut::of(p.system_time)?;
@@ -225,6 +235,9 @@ impl CoreLoop {
         };
 
         let mut emit = |key: &StorageKey, bytes: &[u8]| -> crate::Result<ControlFlow<()>> {
+            if deadline.expired() {
+                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            }
             if eligible
                 .as_ref()
                 .is_some_and(|rows| !rows.contains(key.surrogate()))
@@ -258,6 +271,9 @@ impl CoreLoop {
                         p.tid,
                         p.collection,
                         |key, bytes| {
+                            if deadline.expired() {
+                                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                            }
                             if staged_row(key)? {
                                 return Ok(ControlFlow::Continue(()));
                             }
@@ -279,9 +295,15 @@ impl CoreLoop {
                             limit: usize::MAX,
                         },
                         &|_, _| true,
-                        &|| false,
+                        &|| deadline.expired(),
                     )?;
+                    if deadline.tripped() {
+                        return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                    }
                     for (key, bytes) in &rows {
+                        if deadline.expired() {
+                            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                        }
                         if staged_row(key)? {
                             continue;
                         }
@@ -297,6 +319,9 @@ impl CoreLoop {
             && !stopped
         {
             for item in overlay.iter_for_collection(&coll_key) {
+                if deadline.expired() {
+                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                }
                 let (surrogate, staged) = item?;
                 if let Staged::Put(body) = &*staged
                     && emit(&StorageKey::for_surrogate(Surrogate::new(surrogate)), body)?.is_break()

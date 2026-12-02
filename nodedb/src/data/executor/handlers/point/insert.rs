@@ -18,7 +18,9 @@ use crate::data::executor::enforcement::write_hook::{self, HookCtx, ImageBody, W
 use crate::data::executor::handlers::point::apply_put::PointPutParams;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::document::store::{RowIdentity, StorageKey};
-use nodedb_physical::physical_plan::{ResolvedSumTarget, ReturningSpec};
+use nodedb_physical::physical_plan::{
+    ResolvedSumTarget, ReturningSpec, ValidTimeBounds, ValidTimeChange,
+};
 use nodedb_types::Surrogate;
 
 /// Parameters for [`CoreLoop::execute_point_insert`].
@@ -48,6 +50,8 @@ pub(in crate::data::executor) struct PointInsertParams<'a> {
     /// settled at plan time and appended as its own `ApplyBalanceDelta` task,
     /// homed on the target's vShard. This handler must not apply them as well.
     pub deferred_sum_targets: &'a [String],
+    /// The valid interval the inserted version takes.
+    pub valid_time: ValidTimeBounds,
 }
 
 impl CoreLoop {
@@ -68,6 +72,7 @@ impl CoreLoop {
             rls_write_check,
             resolved_sum_targets,
             deferred_sum_targets,
+            valid_time,
         } = p;
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document", collection, surrogate,
@@ -202,6 +207,7 @@ impl CoreLoop {
                     wal_lsn: task.wal_lsn(),
                     resolved_targets: resolved_sum_targets,
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                    valid_time: ValidTimeChange::replace_with(valid_time),
                 },
             )
             .and_then(|prepared| {
@@ -553,6 +559,7 @@ mod tests {
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: &targets,
             deferred_sum_targets: &[],
+            valid_time: Default::default(),
         })
         .status
     }
@@ -600,6 +607,7 @@ mod tests {
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: &[],
             deferred_sum_targets: &[],
+            valid_time: Default::default(),
         })
         .status
     }

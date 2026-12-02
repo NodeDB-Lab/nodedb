@@ -11,6 +11,7 @@ mod request;
 mod restore;
 #[cfg(test)]
 mod test_support;
+mod valid_time;
 mod workflow;
 
 pub use apply::{
@@ -23,3 +24,4 @@ pub use request::{
     CrdtRestoreAdmissionRequest,
 };
 pub(crate) use restore::dispatch_crdt_restore_admitted;
+pub(crate) use valid_time::delta_valid_time;

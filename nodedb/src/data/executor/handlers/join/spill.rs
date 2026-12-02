@@ -151,6 +151,20 @@ impl SpillPartitionWriter {
         Ok(())
     }
 
+    /// Charge `4 + row.len()` frame bytes on `lease` before writing `row`.
+    pub(in crate::data::executor) fn append_row_charged(
+        &mut self,
+        row: &[u8],
+        lease: Option<&mut crate::data::executor::handlers::spill::SpillLease>,
+    ) -> crate::Result<()> {
+        if row.len() <= u32::MAX as usize
+            && let Some(lease) = lease
+        {
+            lease.try_charge((4usize + row.len()) as u64)?;
+        }
+        self.append_row(row)
+    }
+
     /// Flush and close the writer, returning the spill file path.
     pub(in crate::data::executor) fn finish(mut self) -> crate::Result<PathBuf> {
         self.flush_pending()?;

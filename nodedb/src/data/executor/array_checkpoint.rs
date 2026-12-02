@@ -269,6 +269,7 @@ mod tests {
                     tenant_id: TenantId::new(TID),
                     database_id: DatabaseId::DEFAULT,
                     vshard_id: VShardId::new(0),
+                    stream: crate::bridge::envelope::RequestStream::Internal,
                     plan: PhysicalPlan::Array(op),
                     deadline: Instant::now() + Duration::from_secs(5),
                     priority: Priority::Normal,
@@ -284,6 +285,7 @@ mod tests {
                     resolved_now_ms: None,
                     commit_hlc: None,
                     system_ordinal,
+                    config_pins: None,
                     admission: crate::bridge::envelope::Admission::Admitted,
                 }))
                 .expect("push request");
@@ -566,6 +568,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         }
         .to_bytes()
         .expect("encode redo");
@@ -578,6 +581,7 @@ mod tests {
                 redo: &redo,
                 collections: &[],
                 sum_targets: &[],
+                pins: &Default::default(),
             },
         );
         assert_eq!(response.status, Status::Ok, "apply: {response:?}");

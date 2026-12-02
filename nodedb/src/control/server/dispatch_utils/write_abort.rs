@@ -65,6 +65,10 @@ fn is_transient_verdict(code: &ErrorCode) -> bool {
         | ErrorCode::ExecutionLimitExceeded { .. }
         | ErrorCode::RejectedConstraint { .. }
         | ErrorCode::RejectedPrevalidation { .. }
+        // Decided by the entry's pins against the log-ordered stored layout
+        // or maintained index set, so a redelivery refuses it again. The
+        // client retries a new statement.
+        | ErrorCode::StalePinnedSchema { .. }
         | ErrorCode::SyncRejected { .. }
         | ErrorCode::NotFound
         | ErrorCode::RejectedAuthz { .. }
@@ -96,6 +100,7 @@ fn is_transient_verdict(code: &ErrorCode) -> bool {
         | ErrorCode::NumericValueOutOfRange { .. }
         | ErrorCode::InvalidTextRepresentation { .. }
         | ErrorCode::DatatypeMismatch { .. }
+        | ErrorCode::CardinalityViolation { .. }
         | ErrorCode::InvalidDatetimeFormat { .. }
         | ErrorCode::InvalidArgumentForLogarithm { .. }
         | ErrorCode::InvalidArgumentForPowerFunction { .. }
@@ -158,6 +163,8 @@ pub(crate) fn write_definitely_not_applied(code: &ErrorCode) -> bool {
         // Concurrency verdicts that abort the whole attempt before install.
         | ErrorCode::ConflictRetry
         | ErrorCode::SerializationConflict { .. }
+        // A rewrite refused before its first write.
+        | ErrorCode::StalePinnedSchema { .. }
         | ErrorCode::OllpRetryRequired
         // The whole transaction aborted before any read-set was validated.
         | ErrorCode::TransactionRollback { .. }
@@ -180,6 +187,7 @@ pub(crate) fn write_definitely_not_applied(code: &ErrorCode) -> bool {
         // The column type refused the value before the row encoded.
         | ErrorCode::InvalidTextRepresentation { .. }
         | ErrorCode::DatatypeMismatch { .. }
+        | ErrorCode::CardinalityViolation { .. }
         | ErrorCode::InvalidDatetimeFormat { .. }
         | ErrorCode::InvalidArgumentForLogarithm { .. }
         | ErrorCode::InvalidArgumentForPowerFunction { .. }

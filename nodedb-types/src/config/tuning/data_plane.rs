@@ -103,6 +103,11 @@ pub struct QueryTuning {
     /// Default: 256 MiB.
     #[serde(default = "default_max_txn_overlay_bytes")]
     pub max_txn_overlay_bytes: usize,
+    /// Default active execution spill byte limit per tenant across all Data Plane
+    /// cores and CP parts spill stores. `0` = unlimited (when the tenant record
+    /// also leaves `max_spill_bytes = 0`).
+    #[serde(default)]
+    pub max_tenant_spill_bytes: u64,
 }
 
 impl Default for QueryTuning {
@@ -122,6 +127,7 @@ impl Default for QueryTuning {
             aggregate_chunk_size: default_aggregate_chunk_size(),
             max_scan_result_bytes: default_max_scan_result_bytes(),
             max_txn_overlay_bytes: default_max_txn_overlay_bytes(),
+            max_tenant_spill_bytes: 0,
         }
     }
 }
@@ -167,4 +173,19 @@ fn default_max_scan_result_bytes() -> usize {
 }
 fn default_max_txn_overlay_bytes() -> usize {
     256 * 1024 * 1024
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_tuning_max_tenant_spill_bytes_defaults_and_overrides() {
+        let defaults = QueryTuning::default();
+        assert_eq!(defaults.max_tenant_spill_bytes, 0);
+
+        let parsed: QueryTuning =
+            toml::from_str("max_tenant_spill_bytes = 67108864\n").expect("deserialize");
+        assert_eq!(parsed.max_tenant_spill_bytes, 67_108_864);
+    }
 }

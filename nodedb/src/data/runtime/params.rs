@@ -41,6 +41,7 @@ pub struct SpawnCoreParams<'a> {
     pub array_catalog: crate::control::array_catalog::ArrayCatalogHandle,
     pub quarantine_registry: Arc<crate::storage::quarantine::QuarantineRegistry>,
     pub maintenance_budget: Arc<crate::control::maintenance::MaintenanceBudgetTracker>,
+    pub spill_quota: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
     /// Catalog-sourced `doc_configs` seed, applied before `replay_all_wal`
     /// so strict (Binary Tuple) collections redo-replay through their real
     /// schema instead of falling through to the raw-MessagePack fallback.

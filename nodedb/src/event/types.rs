@@ -206,6 +206,17 @@ pub struct WriteEvent {
     /// payload. `None` under the same conditions as `system_time_ms`.
     pub valid_time_ms: Option<i64>,
 
+    /// The stored valid interval `(valid_from_ms, valid_until_ms)` of the
+    /// document version an insert or update wrote. `[i64::MIN, i64::MAX)`
+    /// is all time.
+    ///
+    /// The Data Plane sets it from the version it stored. WAL replay sets
+    /// it from the record's version stamp. CRDT sync to Lite sends it
+    /// beside the post-image, because a document body holds no interval.
+    /// `None` for a delete, a heartbeat, a bulk summary, and a write to an
+    /// engine that keeps no interval apart from the row body.
+    pub valid_interval: Option<(i64, i64)>,
+
     /// The authenticated user ID that originated this write, if available.
     ///
     /// Populated from `Request.user_id` for user-originated DML. `None` for
@@ -670,6 +681,7 @@ mod tests {
             old_value: None,
             system_time_ms: None,
             valid_time_ms: None,
+            valid_interval: None,
             user_id: None,
             statement_digest: None,
             commit_hlc: Some(crate::event::test_utils::test_commit_hlc()),

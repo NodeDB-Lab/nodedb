@@ -18,8 +18,11 @@ use crate::data::executor::handlers::transaction::stage_write::GRAPH_LABEL_COLL_
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 
-use super::classify::{classify_document_op, classify_kv_op};
-use super::columnar_image::{ColumnarCollectionImages, ColumnarCollections};
+use super::classify::{
+    ColumnarCollections, OverlayResolveTargets, classify_columnar_op, classify_document_op,
+    classify_kv_op,
+};
+use super::columnar_image::ColumnarCollectionImages;
 use super::doc_ordinal::DocOrdinals;
 use super::edge_ordinal::{EdgeOrdinals, StoredEdges};
 use super::graph::EdgeIdentityKey;
@@ -62,16 +65,20 @@ impl CoreLoop {
         plans: &[PhysicalPlan],
         sink: &mut RedoSink,
     ) -> crate::Result<()> {
-        self.resolve_txn_ops(task, tid, txn_id, plans, sink)?;
-        // Rows only a trigger body staged commit under `Trigger`, so they fire
-        // no trigger. A transaction no client wrote lists none.
-        // A row is named as its event names it: the overlay keys a KV row by
-        // its key in hex, and its event by the key's text.
-        let kv_collections: BTreeSet<&str> = plans
-            .iter()
-            .filter(|plan| matches!(plan, PhysicalPlan::Kv(_)))
-            .filter_map(PhysicalPlan::collection)
-            .collect();
+        let kv_collections = self.resolve_txn_ops(task, tid, txn_id, plans, sink)?;
+        self.push_trigger_body_sources(task, tid, txn_id, &kv_collections, sink);
+        Ok(())
+    }
+
+    /// Record trigger-body row sources on `sink` from `txn_overlays`.
+    pub(super) fn push_trigger_body_sources(
+        &self,
+        task: &ExecutionTask,
+        tid: u64,
+        txn_id: TxnId,
+        kv_collections: &BTreeSet<String>,
+        sink: &mut RedoSink,
+    ) {
         let body = self
             .txn_overlays
             .get(&txn_id)
@@ -95,7 +102,6 @@ impl CoreLoop {
         for group in group_rows(trigger, body_rows) {
             sink.push_source(group);
         }
-        Ok(())
     }
 
     /// [`Self::resolve_txn_into`] into memory: every list of the redo.
@@ -128,7 +134,8 @@ impl CoreLoop {
         txn_id: TxnId,
         plans: &[PhysicalPlan],
         ops: &mut RedoSink,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<BTreeSet<String>> {
+        let sub_record_budget = ops.sub_record_budget();
         let mut kv_collections: BTreeSet<String> = BTreeSet::new();
         let mut doc_collections: BTreeSet<String> = BTreeSet::new();
         let mut graph_collections: BTreeSet<String> = BTreeSet::new();
@@ -179,9 +186,12 @@ impl CoreLoop {
                 // Plan-driven: each op serializes from the plan node, skips, or
                 // errors. A vector-primary direct write only registers its
                 // collection; its staged row is serialized from the overlay.
-                PhysicalPlan::Vector(op) => {
-                    vector::serialize_vector_op(op, ops, &mut vector_primary_collections)?
-                }
+                PhysicalPlan::Vector(op) => vector::serialize_vector_op(
+                    op,
+                    ops,
+                    &mut vector_primary_collections,
+                    sub_record_budget,
+                )?,
                 PhysicalPlan::Array(op) => array::serialize_array_op(op, ops)?,
                 PhysicalPlan::Timeseries(op) => {
                     self.serialize_timeseries_op(task, tid, txn_id, op, &mut timeseries_state, ops)?
@@ -189,9 +199,7 @@ impl CoreLoop {
 
                 // Columnar: every write is staged per surrogate, so the image
                 // the transaction was shown is serialized from the overlay.
-                PhysicalPlan::Columnar(op) => {
-                    columnar_image::classify_columnar_op(op, &mut columnar_collections)?
-                }
+                PhysicalPlan::Columnar(op) => classify_columnar_op(op, &mut columnar_collections)?,
 
                 // Spatial `Insert`/`Delete` plan nodes carry the complete absolute
                 // post-image, so they serialize from the plan node, not an overlay.
@@ -204,151 +212,41 @@ impl CoreLoop {
             }
         }
 
+        self.classify_overlay_only_collections(
+            task.request.database_id,
+            tid,
+            txn_id,
+            plans,
+            &mut OverlayResolveTargets {
+                kv: &mut kv_collections,
+                doc: &mut doc_collections,
+                columnar: &mut columnar_collections,
+                vector_primary: &mut vector_primary_collections,
+            },
+        );
         let reads_overlay = !kv_collections.is_empty()
             || !doc_collections.is_empty()
             || !graph_collections.is_empty()
             || !columnar_collections.is_empty()
             || !vector_primary_collections.is_empty()
             || plans.iter().any(graph::is_label_write);
-        self.require_staging_overlay(txn_id, reads_overlay)?;
-
-        // A staged transaction holds each timeseries collection it resolved
-        // an ingest into until its overlay drops, so its install finds the
-        // schema its rows were resolved against.
-        if self.txn_overlays.contains_key(&txn_id) {
-            for collection in timeseries_state.resolved_schemas.keys() {
-                self.ts_resolve_holds
-                    .entry((
-                        task.request.database_id,
-                        TenantId::new(tid),
-                        collection.clone(),
-                    ))
-                    .or_default()
-                    .insert(txn_id);
-            }
-        }
-
-        // Every staged document version takes the resolve-time stamp (see
-        // `doc_ordinal`).
-        let txn_ordinal = self.txn_system_ordinal(txn_id);
-        let database_id = task.request.database_id;
-
-        if let Some(overlay) = self.txn_overlays.get(&txn_id) {
-            for collection in &kv_collections {
-                let coll_key = (
-                    task.request.database_id,
-                    TenantId::new(tid),
-                    collection.clone(),
-                );
-                if overlay.is_truncated(&coll_key) {
-                    kv::serialize_kv_truncate(collection, ops)?;
-                }
-                kv::serialize_kv_collection(overlay, &coll_key, collection, ops)?;
-            }
-            for collection in &doc_collections {
-                let coll_key = (
-                    task.request.database_id,
-                    TenantId::new(tid),
-                    collection.clone(),
-                );
-                // Strict collections store Binary Tuples; resolve the schema
-                // once so the serializer can decode them back to MessagePack.
-                let strict_schema =
-                    self.resolve_strict_schema(task.request.database_id.as_u64(), tid, collection);
-                let ordinals = DocOrdinals::new(
-                    &self.sparse,
-                    database_id.as_u64(),
-                    tid,
-                    collection,
-                    txn_ordinal,
-                );
-                if overlay.is_truncated(&coll_key) {
-                    self.serialize_truncated_base_rows(
-                        document_truncate::TruncatedCollection {
-                            overlay,
-                            coll_key: &coll_key,
-                            strict_schema: strict_schema.as_ref(),
-                            declared_primary_key: truncate_primary_keys
-                                .get(collection.as_str())
-                                .and_then(|pk| pk.as_deref()),
-                            ordinals: &ordinals,
-                        },
-                        ops,
-                    )?;
-                }
-                document::serialize_document_collection(
-                    document::StagedDocuments {
-                        overlay,
-                        coll_key: &coll_key,
-                        strict_schema: strict_schema.as_ref(),
-                    },
-                    &mut |surrogate| ordinals.for_staged_row(surrogate),
-                    ops,
-                )?;
-            }
-        }
-        self.serialize_staged_image_collections(
+        self.serialize_overlay_ops(
             task,
             tid,
-            ResolvingTxn {
-                id: txn_id,
-                ordinal: txn_ordinal,
+            txn_id,
+            OverlayOpsParams {
+                kv_collections: &kv_collections,
+                doc_collections: &doc_collections,
+                graph_collections: &graph_collections,
+                edge_surrogates: &edge_surrogates,
+                columnar_collections: &columnar_collections,
+                vector_primary_collections: &vector_primary_collections,
+                truncate_primary_keys: &truncate_primary_keys,
+                ts_resolved_schemas: &timeseries_state.resolved_schemas,
+                reads_overlay,
             },
-            &columnar_collections,
-            &vector_primary_collections,
             ops,
         )?;
-        if let Some(graph_overlay) = self.graph_txn_overlays.get(&txn_id) {
-            // Freeze temporal identity independently from the overlay's lease
-            // refresh stamp. Resolve retries reuse the exact same ordinal. A
-            // Calvin resolve takes the transaction's ordinal, which every
-            // participant shares. Any other resolve takes the local clock.
-            let candidate = self
-                .apply_scope
-                .calvin_txn_ordinal
-                .unwrap_or_else(|| self.hlc.next_ordinal());
-            let txn_ordinal = graph_overlay.freeze_system_from(candidate);
-            let ordinals = EdgeOrdinals::above_stored(
-                txn_ordinal,
-                StoredEdges {
-                    store: &self.edge_store,
-                    database_id: task.request.database_id,
-                    tenant_id: TenantId::new(tid),
-                },
-            );
-            for collection in &graph_collections {
-                let coll_key = (
-                    task.request.database_id,
-                    TenantId::new(tid),
-                    collection.clone(),
-                );
-                graph::serialize_graph_collection(
-                    graph_overlay,
-                    &coll_key,
-                    collection,
-                    &edge_surrogates,
-                    &ordinals,
-                    ops,
-                )?;
-            }
-            // Node-label deltas live under the fixed sentinel key, not
-            // `graph_collections`, so this runs whenever a graph overlay exists.
-            let label_coll_key = (
-                task.request.database_id,
-                TenantId::new(tid),
-                GRAPH_LABEL_COLL_KEY.to_string(),
-            );
-            let label_ordinal = |node: &str| {
-                graph::label_ordinal(
-                    &self.edge_store,
-                    task.request.database_id,
-                    TenantId::new(tid),
-                    node,
-                    txn_ordinal,
-                )
-            };
-            graph::serialize_node_label_deltas(graph_overlay, &label_coll_key, label_ordinal, ops)?;
-        }
         self.serialize_truncated_edges(plans, ops)?;
         self.resolve_row_changes(
             task.request.database_id,
@@ -367,6 +265,149 @@ impl CoreLoop {
         // from the plan, after every staged write of the transaction.
         self.open_restored_arrays(plans)?;
         self.serialize_restored_batches(task.request.database_id, tid, plans, ops)?;
+        Ok(kv_collections)
+    }
+
+    /// Emit all overlay-backed sub-records (KV, Document, Columnar,
+    /// VectorPrimary, Graph edges, Node labels) in deterministic order.
+    pub(super) fn serialize_overlay_ops(
+        &mut self,
+        task: &ExecutionTask,
+        tid: u64,
+        txn_id: TxnId,
+        params: OverlayOpsParams<'_>,
+        ops: &mut RedoSink,
+    ) -> crate::Result<()> {
+        let sub_record_budget = ops.sub_record_budget();
+        self.require_staging_overlay(txn_id, params.reads_overlay)?;
+
+        if self.txn_overlays.contains_key(&txn_id) {
+            for collection in params.ts_resolved_schemas.keys() {
+                self.ts_resolve_holds
+                    .entry((
+                        task.request.database_id,
+                        TenantId::new(tid),
+                        collection.clone(),
+                    ))
+                    .or_default()
+                    .insert(txn_id);
+            }
+        }
+
+        let txn_ordinal = self.txn_system_ordinal(txn_id);
+        let database_id = task.request.database_id;
+
+        if let Some(overlay) = self.txn_overlays.get(&txn_id) {
+            for collection in params.kv_collections {
+                let coll_key = (
+                    task.request.database_id,
+                    TenantId::new(tid),
+                    collection.clone(),
+                );
+                if overlay.is_truncated(&coll_key) {
+                    kv::serialize_kv_truncate(collection, ops)?;
+                }
+                kv::serialize_kv_collection(overlay, &coll_key, collection, ops)?;
+            }
+            for collection in params.doc_collections {
+                let coll_key = (
+                    task.request.database_id,
+                    TenantId::new(tid),
+                    collection.clone(),
+                );
+                let strict_schema =
+                    self.resolve_strict_schema(task.request.database_id.as_u64(), tid, collection);
+                let ordinals = DocOrdinals::new(
+                    &self.sparse,
+                    database_id.as_u64(),
+                    tid,
+                    collection,
+                    txn_ordinal,
+                );
+                if overlay.is_truncated(&coll_key) {
+                    self.serialize_truncated_base_rows(
+                        document_truncate::TruncatedCollection {
+                            overlay,
+                            coll_key: &coll_key,
+                            strict_schema: strict_schema.as_ref(),
+                            declared_primary_key: params
+                                .truncate_primary_keys
+                                .get(collection.as_str())
+                                .and_then(|pk| pk.as_deref()),
+                            ordinals: &ordinals,
+                        },
+                        ops,
+                    )?;
+                }
+                document::serialize_document_collection(
+                    document::StagedDocuments {
+                        overlay,
+                        coll_key: &coll_key,
+                        strict_schema: strict_schema.as_ref(),
+                    },
+                    &mut |surrogate| ordinals.for_staged_row(surrogate),
+                    &mut |surrogate| ordinals.valid_for_staged_row(surrogate),
+                    ops,
+                )?;
+            }
+        }
+        self.serialize_staged_image_collections(
+            task,
+            ResolvingTxn {
+                id: txn_id,
+                tid,
+                ordinal: txn_ordinal,
+                sub_record_budget,
+            },
+            params.columnar_collections,
+            params.vector_primary_collections,
+            ops,
+        )?;
+        if let Some(graph_overlay) = self.graph_txn_overlays.get(&txn_id) {
+            let candidate = self
+                .apply_scope
+                .calvin_txn_ordinal
+                .unwrap_or_else(|| self.hlc.next_ordinal());
+            let txn_ordinal = graph_overlay.freeze_system_from(candidate);
+            let ordinals = EdgeOrdinals::above_stored(
+                txn_ordinal,
+                StoredEdges {
+                    store: &self.edge_store,
+                    database_id: task.request.database_id,
+                    tenant_id: TenantId::new(tid),
+                },
+            );
+            for collection in params.graph_collections {
+                let coll_key = (
+                    task.request.database_id,
+                    TenantId::new(tid),
+                    collection.clone(),
+                );
+                graph::serialize_graph_collection(
+                    graph_overlay,
+                    &coll_key,
+                    collection,
+                    params.edge_surrogates,
+                    &ordinals,
+                    ops,
+                )?;
+            }
+            let label_coll_key = (
+                task.request.database_id,
+                TenantId::new(tid),
+                GRAPH_LABEL_COLL_KEY.to_string(),
+            );
+            let label_ordinal = |node: &str| {
+                graph::label_ordinal(
+                    &self.edge_store,
+                    task.request.database_id,
+                    TenantId::new(tid),
+                    node,
+                    txn_ordinal,
+                )
+            };
+            graph::serialize_node_label_deltas(graph_overlay, &label_coll_key, label_ordinal, ops)?;
+        }
         Ok(())
     }
 
@@ -397,7 +438,6 @@ impl CoreLoop {
     fn serialize_staged_image_collections(
         &self,
         task: &ExecutionTask,
-        tid: u64,
         txn: ResolvingTxn,
         columnar: &ColumnarCollections,
         vector_primary: &VectorPrimaryCollections,
@@ -405,7 +445,9 @@ impl CoreLoop {
     ) -> crate::Result<()> {
         let ResolvingTxn {
             id: txn_id,
+            tid,
             ordinal: txn_ordinal,
+            sub_record_budget: budget,
         } = txn;
         let Some(overlay) = self.txn_overlays.get(&txn_id) else {
             return Ok(());
@@ -420,20 +462,30 @@ impl CoreLoop {
         for (collection, schema_bytes) in columnar {
             let key = coll_key(collection);
             let stamps = self.columnar_txn_stamps(overlay, &key, txn_ordinal)?;
+            // The layout the staged rows were written in: the engine's
+            // columns, then each column the transaction added.
+            let txn_schema = self.columnar_txn_schema(&key, Some(txn_id))?;
             columnar_image::serialize_columnar_collection(
                 ColumnarCollectionImages {
                     overlay,
                     coll_key: &key,
-                    schema: self.columnar_engines.get(&key).map(|e| e.schema()),
+                    schema: txn_schema.as_ref(),
                     schema_bytes,
                     stamps: stamps.as_ref(),
                     txn_ordinal: stamps.as_ref().map(|_| txn_ordinal),
                 },
                 ops,
+                budget,
             )?;
         }
         for (collection, writes) in vector_primary {
-            self.serialize_vector_primary_collection(overlay, &coll_key(collection), writes, ops)?;
+            self.serialize_vector_primary_collection(
+                overlay,
+                &coll_key(collection),
+                writes,
+                ops,
+                budget,
+            )?;
         }
         Ok(())
     }
@@ -448,12 +500,30 @@ pub(super) struct ResolvedLists {
     pub(super) row_sources: Vec<crate::wal::RedoRowSource>,
 }
 
-/// The transaction a resolve serializes, and the system-time ordinal its
-/// bitemporal versions take (`txn_system_ordinal`).
+/// The transaction a resolve serializes, the system-time ordinal its
+/// bitemporal versions take (`txn_system_ordinal`), and the bounded
+/// sub-record payload budget.
+pub(super) struct OverlayOpsParams<'a> {
+    pub kv_collections: &'a BTreeSet<String>,
+    pub doc_collections: &'a BTreeSet<String>,
+    pub graph_collections: &'a BTreeSet<String>,
+    pub edge_surrogates: &'a BTreeMap<EdgeIdentityKey, (u32, u32)>,
+    pub columnar_collections: &'a ColumnarCollections,
+    pub vector_primary_collections: &'a VectorPrimaryCollections,
+    pub truncate_primary_keys: &'a BTreeMap<String, Option<String>>,
+    pub ts_resolved_schemas: &'a std::collections::HashMap<
+        String,
+        crate::engine::timeseries::columnar_memtable::ColumnarSchema,
+    >,
+    pub reads_overlay: bool,
+}
+
 #[derive(Clone, Copy)]
 struct ResolvingTxn {
     id: TxnId,
+    tid: u64,
     ordinal: i64,
+    sub_record_budget: Option<usize>,
 }
 
 #[cfg(test)]
@@ -513,6 +583,7 @@ mod tests {
             tenant_id: TenantId::new(TID),
             database_id: DatabaseId::DEFAULT,
             vshard_id: VShardId::new(0),
+            stream: crate::bridge::envelope::RequestStream::Internal,
             plan: PhysicalPlan::Meta(MetaOp::Compact),
             deadline: Instant::now() + Duration::from_secs(5),
             priority: Priority::Normal,
@@ -528,6 +599,7 @@ mod tests {
             resolved_now_ms: None,
             commit_hlc: None,
             system_ordinal: None,
+            config_pins: None,
             admission: crate::bridge::envelope::Admission::Exempt(
                 crate::bridge::envelope::ExemptReason::Read,
             ),
@@ -552,6 +624,7 @@ mod tests {
     /// picks up that collection's overlay entries.
     fn kv_write_plan(collection: &str) -> PhysicalPlan {
         PhysicalPlan::Kv(KvOp::Put {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, collection),
             key: Vec::new(),
             value: Vec::new(),
@@ -566,12 +639,11 @@ mod tests {
     /// Decode a `kv_put` redo payload in the shape resolve emits.
     #[allow(clippy::type_complexity)]
     fn decode_kv_put(payload: &[u8]) -> (String, Vec<u8>, Vec<u8>, u64, Option<u64>, u32) {
-        let (disc, collection, key, value, ttl_ms, expire_at_ms, surrogate) =
-            zerompk::from_msgpack::<(String, String, Vec<u8>, Vec<u8>, u64, Option<u64>, u32)>(
-                payload,
-            )
-            .expect("decode kv_put");
+        let (disc, collection, key, value, ttl_ms, expire_at_ms, surrogate, declared) =
+            zerompk::from_msgpack::<crate::data::executor::wal_replay::kv_put::KvPutTuple>(payload)
+                .expect("decode kv_put");
         assert_eq!(disc, "kv_put");
+        assert!(declared.is_empty(), "staging fitted the value");
         (collection, key, value, ttl_ms, expire_at_ms, surrogate)
     }
 
@@ -589,6 +661,7 @@ mod tests {
                 TID,
                 txn,
                 &KvOp::Incr {
+                    declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
                     collection: QualifiedCollection::new(DatabaseId::DEFAULT, "counters"),
                     key: b"c".to_vec(),
                     delta,
@@ -897,6 +970,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
+            valid_time: Default::default(),
         });
 
         let resp = core.execute_stage_write(&task, TID, &plan);
@@ -959,6 +1033,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         });
 
         let resp = core.execute_stage_write(&task, TID, &plan);
@@ -1089,6 +1164,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: Default::default(),
         });
 
         let resp = src.execute_resolve_txn(&task, TID, txn, &[plan]);
@@ -1209,11 +1285,13 @@ mod tests {
                 surrogates: &surrogates,
                 if_absent: false,
                 rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                valid_times: &[nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME; 2],
             },
         );
         assert_eq!(staged.status, Status::Ok, "{:?}", staged.error_code);
         let plan = PhysicalPlan::Document(DocumentOp::BatchInsert {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "notes"),
+            valid_times: vec![Default::default(); documents.len()],
             documents,
             if_absent: false,
             surrogates,
@@ -1242,7 +1320,7 @@ mod tests {
     fn extended_vector_writes_now_resolve_ok() {
         let (mut core, _dir) = make_core();
         let task = make_task();
-        let txn = TxnId::new(50);
+        let base_txn = 50u64;
 
         let plans = [
             PhysicalPlan::Vector(VectorOp::DirectUpsert {
@@ -1288,12 +1366,15 @@ mod tests {
         ];
 
         // A vector-primary direct write resolves from the row its statement
-        // staged.
-        let staged = core.execute_stage_write(&make_stage_task(txn), TID, &plans[0]);
+        // staged. Give each independent plan its own transaction id so `vp`'s
+        // staged overlay does not remain active and resolve alongside `mc`/`sc`.
+        let vp_txn = TxnId::new(base_txn);
+        let staged = core.execute_stage_write(&make_stage_task(vp_txn), TID, &plans[0]);
         assert_eq!(staged.status, Status::Ok, "stage: {staged:?}");
 
-        for plan in plans {
-            let resp = core.execute_resolve_txn(&task, TID, txn, std::slice::from_ref(&plan));
+        for (idx, plan) in plans.into_iter().enumerate() {
+            let plan_txn = TxnId::new(base_txn + idx as u64);
+            let resp = core.execute_resolve_txn(&task, TID, plan_txn, std::slice::from_ref(&plan));
             assert_eq!(
                 resp.status,
                 Status::Ok,
@@ -1716,6 +1797,7 @@ mod tests {
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 
@@ -1908,6 +1990,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         });
         dst.replay_transaction_redo_wal(
             std::slice::from_ref(&seed),
@@ -1999,6 +2082,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         });
         core.replay_transaction_redo_wal(
             std::slice::from_ref(&seed),
@@ -3426,6 +3510,7 @@ mod tests {
             restart_identity: true,
             system_from: None,
             erase_history: false,
+            provenance: None,
         });
         // A columnar truncate resolves from the overlay marker its statement
         // staged.
@@ -4326,6 +4411,7 @@ mod tests {
             row_changes: Vec::new(),
             user_roles: Vec::new(),
             sum_targets: Vec::new(),
+            pins: Default::default(),
         });
         core.replay_transaction_redo_wal(
             std::slice::from_ref(&seed),
@@ -4400,6 +4486,7 @@ mod tests {
             surrogate: Surrogate::new(7),
             partial: false,
             verb: CrdtWriteVerb::Insert,
+            valid_time: Default::default(),
             returning: None,
             rls_filters: Vec::new(),
         });

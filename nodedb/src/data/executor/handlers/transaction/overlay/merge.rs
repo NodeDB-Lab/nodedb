@@ -32,12 +32,12 @@
 use std::collections::HashSet;
 
 use nodedb_types::columnar::StrictSchema;
-use nodedb_types::{RowIdentity, StorageKey, Surrogate};
+use nodedb_types::{StorageKey, Surrogate};
 
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::filter_match::matches_with_resolved_schema;
-use crate::data::executor::handlers::transaction::overlay::{Staged, StagedTtl};
+use crate::data::executor::handlers::transaction::overlay::Staged;
 use crate::engine::document::store::extract_index_values;
 use crate::types::{DatabaseId, TenantId, TxnId};
 
@@ -165,91 +165,6 @@ impl CoreLoop {
         merge_staged_rows(overlay, coll_key, rows, matches, &|_, body| {
             Ok(body.to_vec())
         })
-    }
-
-    /// Fold a transaction's staging overlay into a KV scan result's `(key,
-    /// value)` pairs, so an in-transaction KV `SCAN` observes the
-    /// transaction's own uncommitted point writes (read-your-own-writes).
-    ///
-    /// Unlike [`merge_overlay_into_scan`](Self::merge_overlay_into_scan),
-    /// whose row identity is the Document scan's hex-surrogate row key, a
-    /// KV row's scan identity is its raw key bytes -- so this merges by
-    /// [`kv_row_identity`](super::super::stage_write::kv_row_identity)
-    /// instead, via [`TxnOverlay::iter_doc_entries_for_collection`] and
-    /// [`unhex_key`](super::super::stage_write::unhex_key) to recover the
-    /// raw key bytes for a staged addition. `matches` is the SAME predicate
-    /// the base KV scan applied, evaluated on `(raw key, value bytes)`: the
-    /// row shape a predicate sees (`kv_row_to_doc`) folds the key in as its
-    /// `key` field, so a `WHERE key = ...` needs both.
-    pub(in crate::data::executor) fn merge_kv_overlay_into_scan(
-        &self,
-        txn_id: TxnId,
-        coll_key: &(DatabaseId, TenantId, String),
-        rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
-        matches: &dyn Fn(&[u8], &[u8]) -> bool,
-    ) -> crate::Result<()> {
-        // Read-your-own-writes refreshes the lease (see the reaper).
-        self.touch_overlay(txn_id);
-        let Some(overlay) = self.txn_overlays.get(&txn_id) else {
-            return Ok(());
-        };
-
-        let mut seen: HashSet<RowIdentity> = rows
-            .iter()
-            .map(|(key, _)| super::super::stage_write::kv_row_identity(key))
-            .collect();
-
-        let now_ms = self.kv_read_now_ms();
-        let staged_expired = |doc_id: &RowIdentity| -> crate::Result<bool> {
-            Ok(matches!(
-                overlay.get_ttl_by_doc_id(coll_key, doc_id)?,
-                Some(StagedTtl::ExpireAt(t)) if t <= now_ms
-            ))
-        };
-        let base_visible = overlay.base_visible(coll_key);
-
-        let mut kept = Vec::with_capacity(rows.len());
-        for (key, value) in rows.drain(..) {
-            let doc_id = super::super::stage_write::kv_row_identity(&key);
-            // A staged EXPIRE with an already-past instant hides the row from
-            // an in-transaction scan -- independent of whether the row's
-            // VALUE was also staged this transaction (an `Expire` on a
-            // base-only row stages only the TTL delta, never a
-            // `Staged::Put`).
-            if staged_expired(&doc_id)? {
-                continue;
-            }
-            match overlay.get_by_doc_id(coll_key, &doc_id)?.as_deref() {
-                Some(Staged::Tombstone) => {}
-                Some(Staged::Put(staged_value)) => {
-                    if matches(&key, staged_value) {
-                        kept.push((key, staged_value.clone()));
-                    }
-                }
-                None => {
-                    if base_visible {
-                        kept.push((key, value));
-                    }
-                }
-            }
-        }
-        *rows = kept;
-
-        for item in overlay.iter_doc_entries_for_collection(coll_key) {
-            let (doc_id, staged) = item?;
-            if seen.contains(&doc_id) {
-                continue;
-            }
-            if let Staged::Put(value) = &*staged
-                && !staged_expired(&doc_id)?
-                && let Some(key) = super::super::stage_write::unhex_key(doc_id.as_str())
-                && matches(&key, value)
-            {
-                rows.push((key, value.clone()));
-                seen.insert(doc_id);
-            }
-        }
-        Ok(())
     }
 
     /// Fold a transaction's staging overlay into a base secondary-index
@@ -456,21 +371,26 @@ impl CoreLoop {
         base()
     }
 
-    /// Look up the declared `is_array` / `case_insensitive` modifiers for an
-    /// index path, so the overlay merge folds a staged body's field values
+    /// Look up the maintained `is_array` / `case_insensitive` modifiers for
+    /// an index path, so the overlay merge folds a staged body's field values
     /// using the exact same extraction/fold the index write path applied.
-    /// Defaults to `(false, false)` when the collection has no registered
-    /// config or no matching index path — the merge still runs (comparing
-    /// unfolded scalar values), it just cannot special-case an array field
-    /// or a case-insensitive collation it doesn't know about.
+    /// The write path follows the maintained set, so the flags come from it.
+    /// Defaults to `(false, false)` when this core maintains no such path —
+    /// the merge still runs (comparing unfolded scalar values), it just
+    /// cannot special-case an array field or a case-insensitive collation it
+    /// doesn't know about.
     pub(in crate::data::executor) fn index_path_flags(
         &self,
         config_key: &(DatabaseId, TenantId, String),
         path: &str,
     ) -> (bool, bool) {
-        self.doc_configs
-            .get(config_key)
-            .and_then(|config| config.index_paths.iter().find(|ip| ip.path == path))
+        self.maintained_indexes
+            .path(
+                config_key.0.as_u64(),
+                config_key.1.as_u64(),
+                &config_key.2,
+                path,
+            )
             .map_or((false, false), |ip| (ip.is_array, ip.case_insensitive))
     }
 

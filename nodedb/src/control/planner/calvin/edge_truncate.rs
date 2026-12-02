@@ -27,7 +27,7 @@
 //! A lone TRUNCATE of a collection that never held an edge, with no settlement
 //! read, truncates its rows as an autocommit write.
 
-use nodedb_physical::physical_plan::{DocumentOp, GraphOp, PhysicalPlan};
+use nodedb_physical::physical_plan::{CrdtOp, DocumentOp, GraphOp, PhysicalPlan};
 use nodedb_physical::physical_task::PhysicalTask;
 
 use crate::bridge::envelope::Response;
@@ -45,9 +45,20 @@ use super::dependent_recon::SettledReads;
 use super::submit::submit_calvin_routed;
 use super::tx_class::build_single_vshard_tx_class;
 
-/// Whether `plan` is a TRUNCATE.
+/// Whether `plan` is a TRUNCATE of a document collection, CRDT or not.
 pub fn is_truncate(plan: &PhysicalPlan) -> bool {
-    matches!(plan, PhysicalPlan::Document(DocumentOp::Truncate { .. }))
+    truncated_collection(plan).is_some()
+}
+
+/// The collection a document `TRUNCATE` empties. A CRDT collection's
+/// truncate empties its Loro document too, and cuts its edges the same way.
+fn truncated_collection(plan: &PhysicalPlan) -> Option<&nodedb_types::QualifiedCollection> {
+    if let PhysicalPlan::Document(DocumentOp::Truncate { collection, .. })
+    | PhysicalPlan::Crdt(CrdtOp::DocTruncate { collection, .. }) = plan
+    {
+        return Some(collection);
+    }
+    None
 }
 
 /// The answer to a TRUNCATE.
@@ -88,7 +99,7 @@ pub(super) async fn dispatch_truncate(
     let mut leases = Vec::new();
     let mut submission = Vec::with_capacity(tasks.len());
     for task in tasks {
-        let PhysicalPlan::Document(DocumentOp::Truncate { collection, .. }) = &task.plan else {
+        let Some(collection) = truncated_collection(&task.plan) else {
             submission.push(task.clone());
             continue;
         };
@@ -190,7 +201,7 @@ async fn clone_checked(
 /// Whether the collection `task` truncates ever held an edge. `false` for a
 /// task that is no TRUNCATE.
 fn truncate_is_edge_bearing(state: &SharedState, task: &PhysicalTask) -> crate::Result<bool> {
-    let PhysicalPlan::Document(DocumentOp::Truncate { collection, .. }) = &task.plan else {
+    let Some(collection) = truncated_collection(&task.plan) else {
         return Ok(false);
     };
     collection_is_edge_bearing(state, task.tenant_id, task.database_id, collection.as_str())
@@ -244,6 +255,7 @@ async fn dispatch_rows_plan(state: &SharedState, task: &PhysicalTask) -> crate::
             tenant_id: task.tenant_id,
             database_id: task.database_id,
             vshard_id: task.vshard_id,
+            stream: crate::control::server::shared::session::connection_stream::current(),
             plan: task.plan.clone(),
             trace_id: TraceId::ZERO,
             event_source: crate::event::EventSource::User,

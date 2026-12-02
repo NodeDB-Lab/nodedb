@@ -126,6 +126,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
             // A temporal scan lowers through `convert_input_sourced_aggregate`
             // above. A transaction block pins this cut to its snapshot.
             system_time: nodedb_types::SystemTimeScope::Current,
+            spill_path: None,
         });
         return Ok(vec![build_input_sourced_aggregate_task(
             InputSourcedTaskParams {

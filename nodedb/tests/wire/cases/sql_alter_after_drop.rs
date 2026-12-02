@@ -8,8 +8,8 @@
 //! row with a bare `.ok_or_else(...)` on `None` still gets `Some(coll)` back
 //! for a dropped collection and happily mutates and re-persists it. Two
 //! sibling ALTER handlers already guard against this —
-//! `alter/add_column.rs` matches `Ok(Some(coll)) if coll.is_active` and
-//! `alter/strict_schema.rs::load_strict_collection` does
+//! `alter/add_column.rs` and `alter/strict_schema.rs::load_strict_collection`
+//! load through `support::load_active_collection`, which does
 //! `.filter(|c| c.is_active)` — both surfacing SQLSTATE `42P01` /
 //! "does not exist" on a dropped name, the same shape `sql_drop_collection`
 //! pins for `SELECT` against a dropped collection. The six handlers below

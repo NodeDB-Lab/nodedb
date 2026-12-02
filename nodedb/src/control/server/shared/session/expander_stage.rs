@@ -87,21 +87,32 @@ pub(crate) async fn expand_in_tx(
     }
     let (mut ops, kind) = match &task.plan {
         PhysicalPlan::Document(DocumentOp::Merge {
+            target_collection,
             resolved_inserts: None,
             ..
         }) => {
-            // Stamp txn_id so the resolve pass folds this transaction's staging overlay.
+            // Stamp txn_id so the classify pass folds this transaction's staging overlay,
+            // and record target vshard so rollback/abort drops staged source spill dirs.
             task.txn_id = sessions.tx_id(session_id);
-            // A resolve/surrogate-assignment failure maps to the gate's `Dispatch` variant.
+            if let Ok(key) =
+                nodedb_types::CollectionKey::from_qualified(task.database_id, target_collection)
+            {
+                sessions.note_staged_vshard(session_id, key.vshard());
+            }
             let ops = resolve_and_emit_merge_ops(state, identity, task.tenant_id, task)
                 .await
                 .map_err(StagingGateError::Dispatch)?;
             (ops, StagedTagKind::Merge)
         }
-        PhysicalPlan::Document(DocumentOp::UpdateFromJoin { .. }) => {
-            // Stamp txn_id so the resolve pass folds this transaction's staging overlay.
+        PhysicalPlan::Document(DocumentOp::UpdateFromJoin {
+            target_collection, ..
+        }) => {
             task.txn_id = sessions.tx_id(session_id);
-            // A resolve failure maps to the gate's `Dispatch` variant.
+            if let Ok(key) =
+                nodedb_types::CollectionKey::from_qualified(task.database_id, target_collection)
+            {
+                sessions.note_staged_vshard(session_id, key.vshard());
+            }
             let ops = resolve_and_emit_update_from_join_ops(state, identity, task.tenant_id, task)
                 .await
                 .map_err(StagingGateError::Dispatch)?;
@@ -165,8 +176,8 @@ pub(crate) async fn expand_in_tx(
 
 /// Expand a `BatchInsert` page into one `PointInsert` op per row. Nothing is
 /// resolved — pure reshaping. A non-page plan comes back empty. A page whose
-/// rows and surrogates differ in count is refused: every row carries its own
-/// bound surrogate.
+/// rows, surrogates and valid intervals differ in count is refused: every
+/// row carries its own bound surrogate and its own interval.
 fn expand_batch_insert(task: &PhysicalTask) -> crate::Result<Vec<PhysicalTask>> {
     let PhysicalPlan::Document(DocumentOp::BatchInsert {
         collection,
@@ -178,47 +189,53 @@ fn expand_batch_insert(task: &PhysicalTask) -> crate::Result<Vec<PhysicalTask>> 
         rls_write_check,
         resolved_sum_targets,
         deferred_sum_targets,
+        valid_times,
     }) = &task.plan
     else {
         return Ok(Vec::new());
     };
-    if documents.len() != surrogates.len() {
+    if documents.len() != surrogates.len() || documents.len() != valid_times.len() {
         return Err(crate::Error::PlanError {
             detail: format!(
-                "batch insert into '{}' carries {} documents but {} surrogates; every row \
-                 must carry its own surrogate",
+                "batch insert into '{}' carries {} documents, {} surrogates and {} valid \
+                 times; every row must carry its own",
                 collection.as_str(),
                 documents.len(),
                 surrogates.len(),
+                valid_times.len(),
             ),
         });
     }
     Ok(documents
         .iter()
         .zip(surrogates.iter().copied())
-        .map(|((document_id, value), surrogate)| PhysicalTask {
-            tenant_id: task.tenant_id,
-            // Rows home to the same vShard the page was routed to.
-            vshard_id: task.vshard_id,
-            database_id: task.database_id,
-            plan: PhysicalPlan::Document(DocumentOp::PointInsert {
-                collection: collection.clone(),
-                document_id: document_id.clone(),
-                value: value.clone(),
-                // Each row keeps the page's conflict behaviour. A key the page
-                // names twice is present in the overlay when its later row
-                // stages, so that row is refused or skipped as the page is.
-                if_absent: *if_absent,
-                surrogate,
-                returning: returning.clone(),
-                rls_filters: rls_filters.clone(),
-                rls_write_check: rls_write_check.clone(),
-                resolved_sum_targets: resolved_sum_targets.clone(),
-                deferred_sum_targets: deferred_sum_targets.clone(),
-            }),
-            post_set_op: PostSetOp::None,
-            txn_id: task.txn_id,
-        })
+        .zip(valid_times.iter().copied())
+        .map(
+            |(((document_id, value), surrogate), valid_time)| PhysicalTask {
+                tenant_id: task.tenant_id,
+                // Rows home to the same vShard the page was routed to.
+                vshard_id: task.vshard_id,
+                database_id: task.database_id,
+                plan: PhysicalPlan::Document(DocumentOp::PointInsert {
+                    collection: collection.clone(),
+                    document_id: document_id.clone(),
+                    value: value.clone(),
+                    // Each row keeps the page's conflict behaviour. A key the page
+                    // names twice is present in the overlay when its later row
+                    // stages, so that row is refused or skipped as the page is.
+                    if_absent: *if_absent,
+                    surrogate,
+                    returning: returning.clone(),
+                    rls_filters: rls_filters.clone(),
+                    rls_write_check: rls_write_check.clone(),
+                    resolved_sum_targets: resolved_sum_targets.clone(),
+                    deferred_sum_targets: deferred_sum_targets.clone(),
+                    valid_time,
+                }),
+                post_set_op: PostSetOp::None,
+                txn_id: task.txn_id,
+            },
+        )
         .collect())
 }
 

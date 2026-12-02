@@ -355,4 +355,16 @@ pub struct TextFields {
     /// `Value::Object`, each value tagged with its exact type.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list_fields: Option<crate::value::Value>,
+
+    // ── Valid time ───────────────────────────────────────────
+    /// The first instant a `PointPut` version is valid, in milliseconds
+    /// since the Unix epoch. `None` with `valid_until_ms` also `None` keeps
+    /// the stored interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from_ms: Option<i64>,
+    /// The first instant after a `PointPut` version's validity, in
+    /// milliseconds since the Unix epoch. `None` leaves the end open when
+    /// `valid_from_ms` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<i64>,
 }

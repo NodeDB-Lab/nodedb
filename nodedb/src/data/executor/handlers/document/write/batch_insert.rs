@@ -2,9 +2,9 @@
 
 //! Atomic, fully-indexed document batch insert (`DocumentOp::BatchInsert`).
 
-use tracing::{debug, warn};
+use tracing::debug;
 
-use crate::bridge::envelope::{ErrorCode, Response, WriteSetEntry};
+use crate::bridge::envelope::{Response, WriteSetEntry};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::redo_image::WriteSetRow;
 use crate::data::executor::enforcement::chain_guard::{
@@ -15,45 +15,12 @@ use crate::data::executor::enforcement::write_hook::{self, HookCtx, ImageBody, W
 use crate::data::executor::handlers::point::apply_put::PointPutParams;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::task::ExecutionTask;
-use nodedb_physical::physical_plan::{ResolvedSumTarget, ReturningSpec};
 
-/// Parameters for [`CoreLoop::execute_document_batch_insert`].
-pub(in crate::data::executor) struct DocumentBatchInsertParams<'a> {
-    pub tid: u64,
-    pub collection: &'a str,
-    pub documents: &'a [(String, Vec<u8>)],
-    pub surrogates: &'a [nodedb_types::Surrogate],
-    /// `ON CONFLICT DO NOTHING`: a row whose key is already stored, or named
-    /// by an earlier row of the page, is skipped instead of refused.
-    pub if_absent: bool,
-    /// When `Some`, return one row per inserted document — the STORED
-    /// post-image of each, in `documents` order.
-    pub returning: Option<&'a ReturningSpec>,
-    /// Compiled read policy bounding which of those rows may be shown back.
-    pub rls_filters: &'a [u8],
-    /// Compiled write policy judged on each exact prepared row.
-    pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
-    /// Join-key VALUE → target row surrogate for every materialized-sum target
-    /// this page may credit — one entry per DISTINCT join value across the
-    /// batch. Resolved on the Control Plane at plan time.
-    pub resolved_sum_targets: &'a [ResolvedSumTarget],
-    /// Materialized-sum TARGET collections whose delta the Control Plane
-    /// settled at plan time and appended as its own `ApplyBalanceDelta` task,
-    /// homed on the target's vShard. This page must not apply them as well.
-    pub deferred_sum_targets: &'a [String],
-}
+pub(in crate::data::executor) use super::batch_insert_params::DocumentBatchInsertParams;
 
 impl CoreLoop {
-    /// Insert a page of documents.
-    ///
-    /// Every index in the system — FTS, vector, spatial, and the secondary
-    /// btree — is keyed by a row's global surrogate, so a batch is only
-    /// insertable when it carries one surrogate per document. A batch that does
-    /// not is refused here rather than stored: writing those rows would put
-    /// documents in the collection that no index can ever return, while
-    /// reporting the insert as successful. There is no partial answer to give —
-    /// the surrogate list IS the rows' identity, and it is the part that is
-    /// missing.
+    /// Insert a page of documents. A page that is not insertable as carried
+    /// is refused before any row is written.
     pub(in crate::data::executor) fn execute_document_batch_insert(
         &mut self,
         task: &ExecutionTask,
@@ -66,50 +33,11 @@ impl CoreLoop {
             "document batch insert"
         );
 
-        if params.surrogates.len() != params.documents.len() {
-            // Recorded here, at the detection site, and never re-emitted as the
-            // rejection propagates: the malformation is upstream (a plan
-            // builder, or a replicated write record that lost rows), and the
-            // error the caller receives names only the symptom.
-            crate::diag::batch_insert_without_surrogates(
-                params.collection,
-                params.documents.len(),
-                params.surrogates.len(),
-            );
-            warn!(
-                core = self.core_id,
-                collection = %params.collection,
-                doc_count = params.documents.len(),
-                surrogate_count = params.surrogates.len(),
-                "document batch insert without a surrogate per row; rejecting the batch"
-            );
-            return self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: format!(
-                        "document batch insert for '{}' carries {} documents but {} \
-                         surrogates; every cross-engine index is surrogate-keyed, so these \
-                         rows cannot be indexed and are not written",
-                        params.collection,
-                        params.documents.len(),
-                        params.surrogates.len(),
-                    ),
-                },
-            );
+        if let Some(refusal) =
+            super::batch_insert_params::batch_insert_refusal(self.core_id, &params)
+        {
+            return self.response_error(task, refusal);
         }
-        // One unbound row refuses the whole batch before any row is written.
-        for surrogate in params.surrogates {
-            if let Some(refusal) =
-                crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
-                    "document",
-                    params.collection,
-                    *surrogate,
-                )
-            {
-                return self.response_error(task, refusal);
-            }
-        }
-
         self.execute_document_batch_insert_indexed(task, params)
     }
 
@@ -138,6 +66,7 @@ impl CoreLoop {
             rls_write_check,
             resolved_sum_targets,
             deferred_sum_targets,
+            valid_times,
         } = params;
         let database_id = task.request.database_id.as_u64();
         let identity_column = self.identity_column(database_id, tid, collection);
@@ -252,6 +181,9 @@ impl CoreLoop {
                     wal_lsn: task.wal_lsn(),
                     resolved_targets: resolved_sum_targets,
                     guards: crate::data::executor::enforcement::typeguard::GuardScope::Document,
+                    valid_time: nodedb_physical::physical_plan::ValidTimeChange::replace_with(
+                        valid_times[i],
+                    ),
                 },
             ) {
                 Ok(o) => o,

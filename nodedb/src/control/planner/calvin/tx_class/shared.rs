@@ -273,6 +273,7 @@ mod lockstep_tests {
     #[test]
     fn kv_incr_gate_key_matches_scheduler_key() {
         assert_gate_matches_scheduler(PhysicalPlan::Kv(KvOp::Incr {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: nodedb_types::QualifiedCollection::new(
                 nodedb_types::DatabaseId::DEFAULT,
                 "counters",
@@ -289,6 +290,7 @@ mod lockstep_tests {
     #[test]
     fn kv_cas_gate_key_matches_scheduler_key() {
         assert_gate_matches_scheduler(PhysicalPlan::Kv(KvOp::Cas {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: nodedb_types::QualifiedCollection::new(
                 nodedb_types::DatabaseId::DEFAULT,
                 "counters",
@@ -316,6 +318,8 @@ mod lockstep_tests {
             returning: None,
             rls_filters: Vec::new(),
             resolved_sum_targets: Vec::new(),
+            valid_time: None,
+            on_conflict_valid_time: Default::default(),
         }));
     }
 
@@ -455,6 +459,7 @@ mod routing_agreement_tests {
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
         })
     }
 

@@ -48,6 +48,16 @@ fn plan_insert_rows(
     let (table_name, info) = resolve_target(ins, "INSERT", catalog)?;
     let target_scope = target_scope(&table_name, &info)?;
 
+    // A temporal clause on `INSERT ... SELECT` scopes the source read. Any
+    // other INSERT has no read for it to scope.
+    let select_source = ins
+        .source
+        .as_ref()
+        .is_some_and(|source| matches!(&*source.body, ast::SetExpr::Select(_)));
+    if !select_source {
+        crate::valid_time::refuse_temporal_clause("INSERT", &table_name, temporal)?;
+    }
+
     // `INSERT ... ON CONFLICT DO UPDATE SET` reroutes to the upsert path
     // with the assignments carried through. `DO NOTHING` stays on the
     // INSERT path with `if_absent=true`.
@@ -86,6 +96,13 @@ fn plan_insert_rows(
     // matches columns by name against `pk_col`/`"key"`/`"ttl"`, which is
     // orthogonal to declared column order.
     if info.engine == EngineType::KeyValue {
+        for column in &columns {
+            crate::valid_time::refuse_valid_column(
+                &table_name,
+                crate::valid_time::KV_WRITE,
+                column,
+            )?;
+        }
         let intent = if if_absent {
             KvInsertIntent::InsertIfAbsent
         } else {
@@ -117,6 +134,11 @@ fn plan_insert_rows(
     if is_vector_primary(&info)
         && let Some(ref vpc) = info.vector_primary
     {
+        crate::valid_time::refuse_row_intervals(
+            &table_name,
+            crate::valid_time::VECTOR_PRIMARY_WRITE,
+            &typed.valid_time,
+        )?;
         let intent = if if_absent {
             VectorPrimaryInsertIntent::InsertIfAbsent
         } else {
@@ -140,6 +162,7 @@ fn plan_insert_rows(
         collection: table_name,
         columns,
         rows: typed.rows,
+        valid_time: typed.valid_time,
         volatile_defaults: typed.volatile_defaults,
         if_absent,
         column_schema,
@@ -172,6 +195,12 @@ fn plan_insert_select(
 ) -> Result<Vec<SqlPlan>> {
     refuse_vector_primary_shape(target.info, "INSERT ... SELECT")?;
     let names = insert_select_targets(target.columns, select, target.info)?;
+    // Each copied row takes its interval from data read at run time, which
+    // the plan cannot carry as a typed interval.
+    for column in &names {
+        crate::valid_time::check_write_column(&target.table_name, target.info.bitemporal, column)?;
+        crate::valid_time::refuse_valid_column(&target.table_name, "INSERT ... SELECT", column)?;
+    }
     let (named_source, source_columns) = name_insert_select_outputs(source, &names)?;
     let source_plan =
         super::super::select::plan_query(&named_source, catalog, functions, temporal)?;
@@ -510,6 +539,264 @@ mod tests {
         assert!(
             !plan.cache_eligibility().is_cacheable(),
             "a plan carrying a volatile DEFAULT is never cached"
+        );
+    }
+}
+
+#[cfg(test)]
+mod valid_time_tests {
+    use crate::types::*;
+    use crate::valid_time::ValidTimeWriteError as Fault;
+    use crate::valid_time::test_catalog::{Catalog, collection, one, plan, refusal};
+
+    /// `2024-01-15T00:00:00Z` in milliseconds since the Unix epoch.
+    const JAN_15_MS: i64 = 1_705_276_800_000;
+
+    type Rows = Vec<Vec<(String, SqlValue)>>;
+
+    fn insert_parts(plan: SqlPlan) -> (Rows, Vec<Option<ValidInterval>>) {
+        match plan {
+            SqlPlan::Insert(InsertPlan {
+                rows, valid_time, ..
+            }) => (rows, valid_time),
+            other => panic!("expected SqlPlan::Insert, got {other:?}"),
+        }
+    }
+
+    fn holds_valid_column(row: &[(String, SqlValue)]) -> bool {
+        row.iter().any(|(name, _)| name.starts_with("_ts_valid"))
+    }
+
+    #[test]
+    fn a_single_row_insert_moves_the_pair_onto_the_plan() {
+        let catalog = one(EngineType::Columnar, true);
+        let (rows, valid_time) = insert_parts(
+            plan(
+                "INSERT INTO t (id, v, _ts_valid_from, _ts_valid_until) VALUES (1, 2, 10, 20)",
+                &catalog,
+            )
+            .expect("plans"),
+        );
+        assert_eq!(
+            valid_time,
+            [Some(ValidInterval {
+                from_ms: 10,
+                until_ms: Some(20)
+            })]
+        );
+        assert!(!holds_valid_column(&rows[0]), "{rows:?}");
+        assert_eq!(rows[0].len(), 2);
+    }
+
+    /// Each row coerces its own bounds: a BIGINT, a TIMESTAMP literal, an
+    /// ISO-8601 string, or none at all.
+    #[test]
+    fn a_multi_row_insert_carries_one_interval_per_row() {
+        let catalog = one(EngineType::Columnar, true);
+        let (rows, valid_time) = insert_parts(
+            plan(
+                "INSERT INTO t (id, v, _ts_valid_from) VALUES \
+                 (1, 1, 5), \
+                 (2, 2, TIMESTAMP '2024-01-15 00:00:00'), \
+                 (3, 3, '2024-01-15T00:00:00Z')",
+                &catalog,
+            )
+            .expect("plans"),
+        );
+        let open = |from_ms| {
+            Some(ValidInterval {
+                from_ms,
+                until_ms: None,
+            })
+        };
+        assert_eq!(valid_time, [open(5), open(JAN_15_MS), open(JAN_15_MS)]);
+        assert!(rows.iter().all(|row| !holds_valid_column(row)), "{rows:?}");
+
+        let (_, valid_time) = insert_parts(
+            plan("INSERT INTO t (id, v) VALUES (1, 1), (2, 2)", &catalog).expect("plans"),
+        );
+        assert_eq!(valid_time, [None, None], "no interval given is `None`");
+    }
+
+    #[test]
+    fn a_timeseries_insert_carries_the_interval() {
+        let catalog = one(EngineType::Timeseries, true);
+        let plan = plan(
+            "INSERT INTO t (ts, v, _ts_valid_from, _ts_valid_until) \
+             VALUES ('2024-01-15T00:00:00Z', 1, 10, 20)",
+            &catalog,
+        )
+        .expect("plans");
+        let SqlPlan::TimeseriesIngest(TimeseriesIngestPlan {
+            rows, valid_time, ..
+        }) = plan
+        else {
+            panic!("expected SqlPlan::TimeseriesIngest, got {plan:?}");
+        };
+        assert_eq!(
+            valid_time,
+            [Some(ValidInterval {
+                from_ms: 10,
+                until_ms: Some(20)
+            })]
+        );
+        assert!(!holds_valid_column(&rows[0]), "{rows:?}");
+    }
+
+    #[test]
+    fn a_write_naming_the_system_column_is_refused() {
+        for bitemporal in [false, true] {
+            let catalog = one(EngineType::DocumentSchemaless, bitemporal);
+            let fault = refusal("INSERT INTO t (id, _ts_system) VALUES (1, 5)", &catalog);
+            assert!(
+                matches!(fault, Fault::SystemColumn { ref collection } if collection == "t"),
+                "{fault}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_valid_column_on_a_collection_without_valid_time_is_refused() {
+        let catalog = one(EngineType::Columnar, false);
+        let fault = refusal(
+            "INSERT INTO t (id, v, _ts_valid_from) VALUES (1, 1, 5)",
+            &catalog,
+        );
+        assert!(
+            matches!(fault, Fault::NotBitemporal { ref column, .. } if column == "_ts_valid_from"),
+            "{fault}"
+        );
+    }
+
+    #[test]
+    fn until_without_from_on_insert_is_refused() {
+        let catalog = one(EngineType::Columnar, true);
+        let fault = refusal(
+            "INSERT INTO t (id, v, _ts_valid_until) VALUES (1, 1, 5)",
+            &catalog,
+        );
+        assert!(matches!(fault, Fault::UntilWithoutFrom { .. }), "{fault}");
+    }
+
+    #[test]
+    fn an_empty_interval_is_refused() {
+        let catalog = one(EngineType::Columnar, true);
+        for (from, until) in [(5, 5), (6, 5)] {
+            let fault = refusal(
+                &format!(
+                    "INSERT INTO t (id, v, _ts_valid_from, _ts_valid_until) \
+                     VALUES (1, 1, {from}, {until})"
+                ),
+                &catalog,
+            );
+            assert!(matches!(fault, Fault::EmptyInterval { .. }), "{fault}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_time_is_refused() {
+        let catalog = one(EngineType::Columnar, true);
+        for value in ["NULL", "1.5", "true"] {
+            let fault = refusal(
+                &format!("INSERT INTO t (id, v, _ts_valid_from) VALUES (1, 1, {value})"),
+                &catalog,
+            );
+            assert!(
+                matches!(fault, Fault::NotATime { ref column, .. } if column == "_ts_valid_from"),
+                "{value}: {fault}"
+            );
+        }
+        let fault = refusal(
+            "INSERT INTO t (id, v, _ts_valid_from) VALUES (1, 1, 'tomorrow')",
+            &catalog,
+        );
+        assert!(matches!(fault, Fault::BadTimeString { .. }), "{fault}");
+    }
+
+    /// A bitemporal document insert carries each row's interval on its plan,
+    /// and the row body holds no valid-time column.
+    #[test]
+    fn a_bitemporal_document_insert_carries_the_interval() {
+        for engine in [EngineType::DocumentSchemaless, EngineType::DocumentStrict] {
+            let catalog = one(engine, true);
+            let (rows, valid_time) = insert_parts(
+                plan(
+                    "INSERT INTO t (id, v, _ts_valid_from, _ts_valid_until) \
+                     VALUES (1, 1, 5, 9)",
+                    &catalog,
+                )
+                .expect("plans"),
+            );
+            assert_eq!(
+                valid_time,
+                [Some(ValidInterval {
+                    from_ms: 5,
+                    until_ms: Some(9)
+                })],
+                "{engine:?}"
+            );
+            assert!(!holds_valid_column(&rows[0]), "{engine:?}: {rows:?}");
+        }
+    }
+
+    /// A document collection that is not bitemporal refuses the columns.
+    #[test]
+    fn a_document_write_without_valid_time_refuses_the_columns() {
+        for engine in [EngineType::DocumentSchemaless, EngineType::DocumentStrict] {
+            let catalog = one(engine, false);
+            let fault = refusal(
+                "INSERT INTO t (id, v, _ts_valid_from) VALUES (1, 1, 5)",
+                &catalog,
+            );
+            assert!(
+                matches!(fault, Fault::NotBitemporal { ref column, .. } if column == "_ts_valid_from"),
+                "{engine:?}: {fault}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_temporal_clause_on_insert_values_is_refused() {
+        let catalog = one(EngineType::Columnar, true);
+        for clause in ["FOR SYSTEM_TIME AS OF 5", "AS OF VALID TIME 5"] {
+            let fault = refusal(
+                &format!("INSERT INTO t (id, v) VALUES (1, 1) {clause}"),
+                &catalog,
+            );
+            assert!(
+                matches!(
+                    fault,
+                    Fault::TemporalClause {
+                        statement: "INSERT",
+                        ..
+                    }
+                ),
+                "{clause}: {fault}"
+            );
+        }
+    }
+
+    /// The clause on `INSERT ... SELECT` scopes the source read.
+    #[test]
+    fn insert_select_keeps_its_source_scope() {
+        let catalog = Catalog(vec![
+            collection("t", EngineType::DocumentSchemaless, false),
+            collection("s", EngineType::DocumentSchemaless, true),
+        ]);
+        let plan = plan(
+            "INSERT INTO t (id, v) SELECT id, v FROM s FOR SYSTEM_TIME AS OF 1700000000000",
+            &catalog,
+        )
+        .expect("plans");
+        let SqlPlan::InsertSelect { source, .. } = plan else {
+            panic!("expected SqlPlan::InsertSelect, got {plan:?}");
+        };
+        let SqlPlan::Scan { temporal, .. } = *source else {
+            panic!("expected a source scan, got {source:?}");
+        };
+        assert_eq!(
+            temporal.system_time,
+            nodedb_types::SystemTimeScope::AsOf(1_700_000_000_000)
         );
     }
 }

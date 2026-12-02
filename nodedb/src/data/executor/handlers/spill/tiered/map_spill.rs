@@ -41,14 +41,27 @@ impl<K: TieredKey, V: TieredValue> TieredMap<K, V> {
             keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             let mut writer = SortedRunWriter::create(path, 0)?;
             for (key_bytes, hot) in &keyed {
-                let value = encode_value(std::path::Path::new(super::map::HOT_TIER), &hot.value)?;
-                writer.push(RunRecordRef {
-                    key: key_bytes,
-                    seq: hot.seq,
-                    value: &value,
-                })?;
+                let value =
+                    match encode_value(std::path::Path::new(super::map::HOT_TIER), &hot.value) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            writer.abort_charged(space.lease_mut());
+                            return Err(err.into());
+                        }
+                    };
+                if let Err(err) = writer.push_charged(
+                    RunRecordRef {
+                        key: key_bytes,
+                        seq: hot.seq,
+                        value: &value,
+                    },
+                    space.lease_mut(),
+                ) {
+                    writer.abort_charged(space.lease_mut());
+                    return Err(err);
+                }
             }
-            writer.finish()?
+            writer.finish_charged(space.lease_mut())?
         };
         self.hot.clear();
         self.hot_bytes = 0;
@@ -74,17 +87,21 @@ impl<K: TieredKey, V: TieredValue> TieredMap<K, V> {
                 return Ok(());
             }
             let start = self.runs.len() - same;
+            let path = space.next_path(tag)?;
             let merged = merge_runs(
                 self.runs.get(start..).unwrap_or_default(),
-                space.next_path(tag)?,
+                path,
                 level + 1,
+                space,
             )?;
             let replaced: Vec<SortedRun> = self.runs.drain(start..).collect();
             if let Some(run) = merged {
                 self.runs.push(run);
             }
             for run in replaced {
+                let bytes = run.byte_len();
                 run.remove()?;
+                space.release(bytes);
             }
         }
     }
@@ -98,6 +115,9 @@ impl<K: TieredKey, V: TieredValue> TieredMap<K, V> {
         space: &mut SpillSpace,
         tag: &str,
     ) -> crate::Result<()> {
+        if !self.runs.iter().all(|run| run.max_seq() < bound) {
+            self.rollback_runs(bound, space, tag)?;
+        }
         let late: Vec<K> = self
             .hot
             .iter()
@@ -107,29 +127,79 @@ impl<K: TieredKey, V: TieredValue> TieredMap<K, V> {
         for key in &late {
             self.remove_hot(key);
         }
-        if self.runs.iter().all(|run| run.max_seq() < bound) {
-            return Ok(());
+        Ok(())
+    }
+
+    /// Rewrite or drop runs touching `seq >= bound`, preserving oldest-first
+    /// order across untouched and rewritten runs.
+    fn rollback_runs(
+        &mut self,
+        bound: u64,
+        space: &mut SpillSpace,
+        tag: &str,
+    ) -> crate::Result<()> {
+        enum RunAction {
+            Keep,
+            Drop,
+            Replace(SortedRun),
         }
-        let runs = std::mem::take(&mut self.runs);
-        let mut obsolete = Vec::new();
-        for run in runs {
-            if run.max_seq() < bound {
-                self.runs.push(run);
-            } else if run.min_seq() >= bound {
-                obsolete.push(run);
-            } else {
-                let filtered = filter_run(&run, bound, space.next_path(tag)?)?;
-                if let Some(filtered) = filtered {
-                    self.runs.push(filtered);
+
+        let mut actions = Vec::with_capacity(self.runs.len());
+        let cleanup = |actions: Vec<RunAction>, space: &mut SpillSpace| {
+            for action in actions {
+                if let RunAction::Replace(temp) = action {
+                    let bytes = temp.byte_len();
+                    let _ = temp.remove();
+                    space.release(bytes);
                 }
-                obsolete.push(run);
             }
+        };
+
+        for run in &self.runs {
+            let action = if run.max_seq() < bound {
+                RunAction::Keep
+            } else if run.min_seq() >= bound {
+                RunAction::Drop
+            } else {
+                let path = match space.next_path(tag) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        cleanup(actions, space);
+                        return Err(err);
+                    }
+                };
+                match filter_run(run, bound, path, space) {
+                    Ok(Some(filtered)) => RunAction::Replace(filtered),
+                    Ok(None) => RunAction::Drop,
+                    Err(err) => {
+                        cleanup(actions, space);
+                        return Err(err);
+                    }
+                }
+            };
+            actions.push(action);
         }
-        for run in obsolete {
-            run.remove()?;
+
+        let runs = std::mem::take(&mut self.runs);
+        for (run, action) in runs.into_iter().zip(actions) {
+            match action {
+                RunAction::Keep => self.runs.push(run),
+                RunAction::Drop => retire_run(run, space)?,
+                RunAction::Replace(filtered) => {
+                    self.runs.push(filtered);
+                    retire_run(run, space)?;
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn retire_run(run: SortedRun, space: &mut SpillSpace) -> crate::Result<()> {
+    let bytes = run.byte_len();
+    let res = run.remove();
+    space.release(bytes);
+    res
 }
 
 /// Rewrite `run` keeping only the versions written before `bound`.
@@ -137,15 +207,28 @@ fn filter_run(
     run: &SortedRun,
     bound: u64,
     path: std::path::PathBuf,
+    space: &mut SpillSpace,
 ) -> crate::Result<Option<SortedRun>> {
     let mut stream = RunStream::from_start(run)?;
     let mut writer = SortedRunWriter::create(path, run.level())?;
-    while let Some(record) = stream.next_record()? {
-        if record.seq < bound {
-            writer.push(record.as_ref())?;
+    loop {
+        match stream.next_record() {
+            Ok(Some(record)) => {
+                if record.seq < bound
+                    && let Err(err) = writer.push_charged(record.as_ref(), space.lease_mut())
+                {
+                    writer.abort_charged(space.lease_mut());
+                    return Err(err);
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                writer.abort_charged(space.lease_mut());
+                return Err(err);
+            }
         }
     }
-    writer.finish()
+    writer.finish_charged(space.lease_mut())
 }
 
 /// Merge `runs` (oldest first) into one run of `level`, keeping every
@@ -154,12 +237,25 @@ fn merge_runs(
     runs: &[SortedRun],
     path: std::path::PathBuf,
     level: u8,
+    space: &mut SpillSpace,
 ) -> crate::Result<Option<SortedRun>> {
     let mut writer = SortedRunWriter::create(path, level)?;
     let mut cursors: Vec<(RunStream, Option<RunRecord>)> = Vec::with_capacity(runs.len());
     for run in runs {
-        let mut stream = RunStream::from_start(run)?;
-        let head = stream.next_record()?;
+        let mut stream = match RunStream::from_start(run) {
+            Ok(s) => s,
+            Err(err) => {
+                writer.abort_charged(space.lease_mut());
+                return Err(err);
+            }
+        };
+        let head = match stream.next_record() {
+            Ok(h) => h,
+            Err(err) => {
+                writer.abort_charged(space.lease_mut());
+                return Err(err);
+            }
+        };
         cursors.push((stream, head));
     }
     loop {
@@ -188,12 +284,21 @@ fn merge_runs(
         let Some((stream, head)) = cursors.get_mut(index) else {
             break;
         };
-        if let Some(record) = head.take() {
-            writer.push(record.as_ref())?;
+        if let Some(record) = head.take()
+            && let Err(err) = writer.push_charged(record.as_ref(), space.lease_mut())
+        {
+            writer.abort_charged(space.lease_mut());
+            return Err(err);
         }
-        *head = stream.next_record()?;
+        *head = match stream.next_record() {
+            Ok(h) => h,
+            Err(err) => {
+                writer.abort_charged(space.lease_mut());
+                return Err(err);
+            }
+        };
     }
-    writer.finish()
+    writer.finish_charged(space.lease_mut())
 }
 
 #[cfg(test)]

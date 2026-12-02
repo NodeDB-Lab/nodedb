@@ -142,13 +142,15 @@ impl NodeDbPgHandler {
             rows.push(Ok(encoder.take_row()));
         } else {
             for (i, task) in tasks.iter().enumerate() {
-                let plan_desc = format!(
-                    "Task {}: {:?} tenant={} vshard={}",
-                    i + 1,
-                    task.plan,
-                    task.tenant_id.as_u64(),
-                    task.vshard_id.as_u32(),
-                );
+                // A computed entry's internal row key shows as its alias.
+                let plan_desc =
+                    crate::control::planner::computed_row_key::decode_debug_text(&format!(
+                        "Task {}: {:?} tenant={} vshard={}",
+                        i + 1,
+                        task.plan,
+                        task.tenant_id.as_u64(),
+                        task.vshard_id.as_u32(),
+                    ));
                 for line in plan_desc.lines() {
                     encoder.encode_field(&line)?;
                     rows.push(Ok(encoder.take_row()));

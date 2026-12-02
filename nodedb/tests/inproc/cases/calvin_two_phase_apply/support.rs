@@ -63,6 +63,7 @@ pub(super) fn make_request(plan: PhysicalPlan, vshard: u32, wal_lsn: Option<Lsn>
         request_id: RequestId::new(1),
         tenant_id: TenantId::new(1),
         vshard_id: VShardId::new(vshard),
+        stream: nodedb::bridge::envelope::RequestStream::Internal,
         database_id: DatabaseId::DEFAULT,
         plan,
         deadline: Instant::now() + Duration::from_secs(5),
@@ -79,6 +80,7 @@ pub(super) fn make_request(plan: PhysicalPlan, vshard: u32, wal_lsn: Option<Lsn>
         resolved_now_ms: None,
         commit_hlc: None,
         system_ordinal: None,
+        config_pins: None,
         admission: nodedb::bridge::envelope::Admission::Admitted,
     }
 }
@@ -149,6 +151,7 @@ pub(super) fn stamped_install(
         }),
         reads: Vec::new(),
         snapshot_ordinal: None,
+        pins: Default::default(),
     })
 }
 
@@ -210,6 +213,7 @@ pub(super) fn commit_calvin(
 
 pub(super) fn kv_put(coll: &str, key: &[u8], value: &[u8]) -> PhysicalPlan {
     PhysicalPlan::Kv(KvOp::Put {
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, coll),
         key: key.to_vec(),
         value: value.to_vec(),
@@ -252,6 +256,7 @@ pub(super) fn doc_insert(coll: &str, document_id: &str, surrogate: u32) -> Physi
         resolved_sum_targets: Vec::new(),
         deferred_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        valid_time: Default::default(),
     })
 }
 

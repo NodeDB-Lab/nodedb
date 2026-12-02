@@ -40,24 +40,6 @@ pub struct ShapeSnapshotMsg {
     pub doc_count: usize,
 }
 
-/// ShapeDelta message (server → client, 0x22).
-/// Pushed when a mutation matches a subscribed shape.
-#[derive(Debug, Clone, Serialize, Deserialize, ToMessagePack, FromMessagePack)]
-pub struct ShapeDeltaMsg {
-    /// Shape ID this delta applies to.
-    pub shape_id: String,
-    /// Collection affected.
-    pub collection: String,
-    /// Document ID affected.
-    pub document_id: String,
-    /// Operation type: "INSERT", "UPDATE", "DELETE".
-    pub operation: String,
-    /// Delta payload (CRDT delta bytes or document value).
-    pub delta: Vec<u8>,
-    /// WAL LSN of this mutation.
-    pub lsn: u64,
-}
-
 /// ShapeUnsubscribe request (client → server, 0x23).
 #[derive(Debug, Clone, Serialize, Deserialize, ToMessagePack, FromMessagePack)]
 pub struct ShapeUnsubscribeMsg {
@@ -164,6 +146,18 @@ pub(in crate::control::server::sync) fn decode_document_or_empty(
     serde_json::Value::Object(serde_json::Map::new())
 }
 
+/// One committed mutation a shape delta reports.
+pub struct ShapeMutation<'a> {
+    pub collection: &'a str,
+    pub doc_id: &'a str,
+    /// Operation type: "INSERT", "UPDATE", "DELETE".
+    pub operation: &'a str,
+    pub delta: &'a [u8],
+    pub lsn: u64,
+    /// The stored valid interval of each row the mutation writes live.
+    pub row_intervals: &'a [RowValidInterval],
+}
+
 /// Evaluate a mutation against all shapes and generate ShapeDelta frames.
 ///
 /// Called by the WAL tail loop when a committed mutation is observed.
@@ -173,13 +167,17 @@ pub(in crate::control::server::sync) fn decode_document_or_empty(
 /// Undecodable payloads become an empty object and cannot satisfy field filters.
 pub fn evaluate_and_generate_deltas(
     scope: ShapeScope,
-    collection: &str,
-    doc_id: &str,
-    operation: &str,
-    delta: &[u8],
-    lsn: u64,
+    mutation: ShapeMutation<'_>,
     registry: &ShapeRegistry,
 ) -> Vec<(String, SyncFrame)> {
+    let ShapeMutation {
+        collection,
+        doc_id,
+        operation,
+        delta,
+        lsn,
+        row_intervals,
+    } = mutation;
     let doc_json = decode_document_or_empty(delta);
     let matches = registry.evaluate_mutation(scope, collection, doc_id, &doc_json);
 
@@ -192,6 +190,7 @@ pub fn evaluate_and_generate_deltas(
                 document_id: doc_id.to_string(),
                 operation: operation.to_string(),
                 delta: delta.to_vec(),
+                row_intervals: row_intervals.to_vec(),
                 lsn,
             };
             let frame = SyncFrame::new_msgpack(SyncMessageType::ShapeDelta, &msg)?;
@@ -377,21 +376,31 @@ mod tests {
             make_shape("sh1"),
         );
 
+        let interval = RowValidInterval {
+            document_id: "o42".into(),
+            valid_from_ms: 100,
+            valid_until_ms: 200,
+        };
         let deltas = evaluate_and_generate_deltas(
             ShapeScope {
                 tenant_id: 1,
                 database_id: nodedb_types::DatabaseId::DEFAULT,
             },
-            "orders",
-            "o42",
-            "INSERT",
-            b"delta_bytes",
-            200,
+            ShapeMutation {
+                collection: "orders",
+                doc_id: "o42",
+                operation: "INSERT",
+                delta: b"delta_bytes",
+                lsn: 200,
+                row_intervals: std::slice::from_ref(&interval),
+            },
             &registry,
         );
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].0, "s1");
         assert_eq!(deltas[0].1.msg_type, SyncMessageType::ShapeDelta);
+        let msg: ShapeDeltaMsg = deltas[0].1.decode_body().expect("decode");
+        assert_eq!(msg.row_intervals, vec![interval]);
     }
 
     #[test]

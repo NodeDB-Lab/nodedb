@@ -6,7 +6,6 @@
 //! state. Collections within the doc are `LoroMap` instances keyed by row ID,
 //! where each row is itself a `LoroMap` of field→value.
 
-pub mod bitemporal_archive;
 pub mod changed_rows;
 pub mod core;
 pub(crate) mod document_cell;
@@ -15,6 +14,7 @@ pub mod history;
 pub(crate) mod import_admission;
 mod materialize;
 pub mod preview;
+mod preview_current;
 pub mod rekey;
 pub mod remove_fields;
 pub(crate) mod restore_containers;

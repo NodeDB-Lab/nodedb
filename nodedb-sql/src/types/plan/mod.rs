@@ -9,6 +9,7 @@ mod returning;
 mod row_types;
 mod search_cells;
 mod search_temporal;
+mod valid_interval;
 mod variant_name;
 mod variants;
 mod vector_opts;
@@ -22,16 +23,18 @@ pub use expr_scan::{
 pub use merge_types::{MergeClauseKind, MergePlanAction, MergePlanClause};
 pub use returning::ResolvedReturning;
 pub use row_types::{KvInsertIntent, VectorPrimaryInsertIntent, VectorPrimaryRow, WriteRoute};
+pub use valid_interval::{ValidInterval, ValidIntervalAssign};
 /// Per-family payloads of the larger `SqlPlan` variants.
 pub use variants::{
     AlterArrayPlan, ArrayAggPlan, ArrayElementwisePlan, ArraySlicePlan, CreateArrayPlan,
     CreateIndexPlan, CtePlan, DeleteArrayPlan, DocumentIndexLookupPlan, DropIndexPlan,
     HybridSearchPlan, HybridSearchTriplePlan, IndexProbe, InsertArrayPlan, InsertPlan,
-    KvInsertPlan, LateralLoopPlan, LateralTopKPlan, MergePlan, RangeScanPlan, RecursiveScanPlan,
-    RecursiveValuePlan, TextScoreColumn, TextSearchPlan, TextSearchShape, TimeseriesAggOutput,
-    TimeseriesIngestPlan, TimeseriesScanPlan, UpsertPlan, VectorPrimaryDeletePlan,
-    VectorPrimaryInsertPlan, VectorPrimaryTruncatePlan, VectorPrimaryUpdatePlan,
+    KvInsertPlan, LateralLoopPlan, LateralOnKind, LateralOnSubquery, LateralTopKPlan, MergePlan,
+    RangeScanPlan, RecursiveScanPlan, RecursiveValuePlan, TextScoreColumn, TextSearchPlan,
+    TextSearchShape, TimeseriesAggOutput, TimeseriesIngestPlan, TimeseriesScanPlan, UpsertPlan,
+    VectorPrimaryDeletePlan, VectorPrimaryInsertPlan, VectorPrimaryTruncatePlan,
+    VectorPrimaryUpdatePlan,
 };
 pub use variants::{DistanceMetric, SqlPlan, TIMESERIES_BUCKET_KEY};
 pub use vector_opts::{ArrayPrefilter, IndexPrefilter, VectorAnnOptions, VectorQuantization};
-pub use volatility_scan::expr_is_volatile;
+pub use volatility_scan::{expr_calls, expr_is_volatile};

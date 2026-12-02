@@ -1,74 +1,66 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Memory-budget bounding for unbounded (no-LIMIT) scans.
+//! The per-query scan byte budget, `QueryTuning::max_scan_result_bytes`.
 //!
-//! A `SELECT * FROM <coll>` without a LIMIT must NOT be silently truncated.
-//! Instead the Data Plane fetches every row that fits a per-core, per-query
-//! byte budget (`QueryTuning::max_scan_result_bytes`) and surfaces a
-//! deterministic `ResourcesExhausted` error if the result would exceed it —
-//! never returning fewer rows without saying so.
+//! A read with no row bound charges each row it keeps to a [`RowBudget`].
+//! The charge that takes the kept total past the budget is
+//! `ResourcesExhausted`. So a read returns every row it keeps, or it fails.
+//! No row count derived from the budget ever cuts a read short.
 //!
-//! The storage scan itself accepts a row-count `fetch_limit`, so we first
-//! derive a conservative row ceiling from the byte budget (assuming a small
-//! minimum row size) and fetch one extra row past it. After materialization we
-//! sum the actual value+key bytes and abort if they exceed the budget. This
-//! bounds the data-plane `Vec` allocation to roughly the budget rather than
-//! the whole collection.
+//! A real `LIMIT` from the query is a row bound, and it stays one.
 //!
-//! True streaming/incremental bounding (so the storage scan stops the instant
-//! the byte budget is hit, mid-fetch) is tracked as a follow-on unit (U4/U5);
-//! the fetch-limit + post-materialization check here is the correct bound for
-//! a scan that materializes into a `Vec`.
-//!
-//! These helpers are shared across the document, KV, columnar, and timeseries
-//! scan handlers — every engine's no-LIMIT scan path uses the same bound.
+//! A budget of `0` disables the bound.
 
-/// Conservative lower bound on the encoded size of one scanned row
-/// (value bytes + key). Used only to translate a byte budget into a
-/// row-count `fetch_limit` ceiling; the authoritative bound is the
-/// post-materialization byte check in [`budget_exceeded`].
-pub(in crate::data::executor::handlers) const MIN_ROW_BYTES: usize = 16;
+use crate::bridge::envelope::ErrorCode;
 
-/// Translate the byte budget into a storage `fetch_limit` row ceiling for an
-/// otherwise-unbounded scan.
+/// The bytes a kept document row's id adds to the budget. A `StorageKey`
+/// renders to exactly 8 hex characters downstream.
+pub(in crate::data::executor) const KEY_BYTES: usize = 8;
+
+/// The scan byte budget of one read, charged once per kept row.
 ///
-/// * `limit` is the plan's row limit (`usize::MAX` for no-LIMIT scans).
-/// * `offset` is the plan's row offset.
-/// * `budget_bytes` is `QueryTuning::max_scan_result_bytes`.
-///
-/// For an explicit `LIMIT n` (`limit != usize::MAX`) the original heuristic is
-/// preserved: `(limit + offset) * 2`, floored at 1000. For an unbounded scan
-/// the ceiling is `budget_bytes / MIN_ROW_BYTES + 1` — the `+ 1` lets the
-/// handler detect that more rows exist than fit the budget and surface the
-/// error rather than silently dropping them.
-///
-/// A `budget_bytes` of 0 means "unlimited" (matching [`budget_exceeded`]'s
-/// convention): an unbounded scan then has NO row ceiling (`usize::MAX`).
-/// Returning the 1000-row floor here would silently truncate an unbounded scan
-/// at 1000 rows whenever the byte budget is disabled.
-pub(in crate::data::executor::handlers) fn fetch_limit_for(
+/// The charge that takes the kept total past the limit fails with
+/// `ResourcesExhausted`. A limit of `0` disables the bound.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::data::executor) struct RowBudget {
     limit: usize,
-    offset: usize,
-    budget_bytes: usize,
-) -> usize {
-    if limit == usize::MAX {
-        if budget_bytes == 0 {
-            return usize::MAX;
+    used: usize,
+}
+
+impl RowBudget {
+    /// A budget of `limit` bytes with nothing charged.
+    pub(in crate::data::executor) const fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    /// Charge one kept row of `bytes`. Fails once the kept total passes the
+    /// limit.
+    pub(in crate::data::executor) fn charge(&mut self, bytes: usize) -> Result<(), ErrorCode> {
+        self.used = self.used.saturating_add(bytes);
+        if self.exceeded() {
+            return Err(ErrorCode::ResourcesExhausted);
         }
-        (budget_bytes / MIN_ROW_BYTES.max(1))
-            .saturating_add(1)
-            .max(1000)
-    } else {
-        (limit.saturating_add(offset)).saturating_mul(2).max(1000)
+        Ok(())
+    }
+
+    /// Charge one kept `(id, body)` row: its id bytes plus its body bytes.
+    pub(in crate::data::executor) fn charge_row(
+        &mut self,
+        id: &str,
+        body: &[u8],
+    ) -> Result<(), ErrorCode> {
+        self.charge(id.len().saturating_add(body.len()))
+    }
+
+    /// Whether the kept total is past the limit.
+    pub(in crate::data::executor) fn exceeded(&self) -> bool {
+        budget_exceeded(self.used, self.limit)
     }
 }
 
 /// True when `total_bytes` exceeds the per-query scan budget. A `budget_bytes`
 /// of 0 disables the check (treated as unlimited), matching the row-shape helpers.
-pub(in crate::data::executor::handlers) fn budget_exceeded(
-    total_bytes: usize,
-    budget_bytes: usize,
-) -> bool {
+pub(crate) fn budget_exceeded(total_bytes: usize, budget_bytes: usize) -> bool {
     budget_bytes != 0 && total_bytes > budget_bytes
 }
 
@@ -95,35 +87,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_limit_uses_heuristic() {
-        // (10 + 5) * 2 = 30, floored at 1000 → 1000.
-        assert_eq!(fetch_limit_for(10, 5, 1024), 1000);
-        // (2000 + 0) * 2 = 4000.
-        assert_eq!(fetch_limit_for(2000, 0, 1024), 4000);
+    fn row_budget_fails_on_the_charge_past_the_limit() {
+        let mut budget = RowBudget::new(10);
+        assert!(budget.charge(4).is_ok());
+        assert!(budget.charge_row("ab", b"cdef").is_ok());
+        assert!(!budget.exceeded(), "a total equal to the limit fits");
+        assert!(matches!(
+            budget.charge(1),
+            Err(ErrorCode::ResourcesExhausted)
+        ));
+        assert!(budget.exceeded());
     }
 
     #[test]
-    fn unbounded_limit_derives_from_budget() {
-        // 1600 / 16 = 100, + 1 = 101, but floored at 1000.
-        assert_eq!(fetch_limit_for(usize::MAX, 0, 1600), 1000);
-        // 64 KiB / 16 = 4096, + 1 = 4097.
-        assert_eq!(fetch_limit_for(usize::MAX, 0, 64 * 1024), 4097);
-    }
-
-    #[test]
-    fn unbounded_limit_does_not_overflow() {
-        // Must not panic / wrap on a huge budget.
-        let f = fetch_limit_for(usize::MAX, usize::MAX, usize::MAX);
-        assert!(f >= 1000);
-    }
-
-    #[test]
-    fn unbounded_limit_with_zero_budget_is_unlimited() {
-        // budget 0 = unlimited: an unbounded scan must NOT be capped at the
-        // 1000-row floor (which would silently truncate). It has no ceiling.
-        assert_eq!(fetch_limit_for(usize::MAX, 0, 0), usize::MAX);
-        // An explicit limit is unaffected by a zero budget.
-        assert_eq!(fetch_limit_for(50, 0, 0), 1000);
+    fn row_budget_of_zero_is_unlimited() {
+        let mut budget = RowBudget::new(0);
+        for _ in 0..1000 {
+            assert!(budget.charge(usize::MAX / 2).is_ok());
+        }
+        assert!(!budget.exceeded());
     }
 
     #[test]

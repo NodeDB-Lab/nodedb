@@ -51,10 +51,10 @@ impl Default for CursorSpillConfig {
 ///
 /// The error names both counts, so a client learns the query was too large
 /// rather than reading a truncated set as the whole answer.
-pub fn enforce_cursor_limit(
-    rows: Vec<String>,
+pub fn enforce_cursor_limit<Row>(
+    rows: Vec<Row>,
     config: &CursorSpillConfig,
-) -> Result<Vec<String>, CursorLimitExceeded> {
+) -> Result<Vec<Row>, CursorLimitExceeded> {
     if rows.len() > config.max_in_memory_rows {
         return Err(CursorLimitExceeded {
             row_count: rows.len(),

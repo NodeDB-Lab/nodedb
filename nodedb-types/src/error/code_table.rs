@@ -73,6 +73,10 @@ error_code_table! {
     RATE_EXCEEDED => RateExceeded { gate: String::new() },
     TRANSACTION_ROLLBACK => TransactionRollback { detail: message.to_owned() },
     ACTIVE_SQL_TRANSACTION => ActiveSqlTransaction { detail: message.to_owned() },
+    IN_FAILED_SQL_TRANSACTION => InFailedSqlTransaction,
+    NO_ACTIVE_SQL_TRANSACTION => NoActiveSqlTransaction,
+    INVALID_SAVEPOINT_SPECIFICATION => InvalidSavepointSpecification { savepoint: String::new() },
+    INVALID_TRANSACTION_STATE => InvalidTransactionState { detail: message.to_owned() },
 
     // Read path.
     COLLECTION_NOT_FOUND => CollectionNotFound { collection: String::new() },
@@ -105,6 +109,7 @@ error_code_table! {
     INVALID_DATETIME_FORMAT => InvalidDatetimeFormat { detail: message.to_owned() },
     DATETIME_FIELD_OVERFLOW => DatetimeFieldOverflow { detail: message.to_owned() },
     DATATYPE_MISMATCH => DatatypeMismatch { detail: message.to_owned() },
+    CARDINALITY_VIOLATION => CardinalityViolation { detail: message.to_owned() },
     INVALID_LIMIT_VALUE => InvalidLimitValue { clause: "remote".into(), value: message.to_owned() },
 
     // Auth / tenant quota.
@@ -260,8 +265,13 @@ mod tests {
             ErrorCode::INVALID_DATETIME_FORMAT,
             ErrorCode::DATETIME_FIELD_OVERFLOW,
             ErrorCode::DATATYPE_MISMATCH,
+            ErrorCode::CARDINALITY_VIOLATION,
             ErrorCode::TRANSACTION_ROLLBACK,
             ErrorCode::ACTIVE_SQL_TRANSACTION,
+            ErrorCode::IN_FAILED_SQL_TRANSACTION,
+            ErrorCode::NO_ACTIVE_SQL_TRANSACTION,
+            ErrorCode::INVALID_SAVEPOINT_SPECIFICATION,
+            ErrorCode::INVALID_TRANSACTION_STATE,
             ErrorCode::DEPENDENT_OBJECTS_EXIST,
             ErrorCode::AUTHENTICATION_FAILED,
             ErrorCode::QUOTA_OVERCOMMIT,
