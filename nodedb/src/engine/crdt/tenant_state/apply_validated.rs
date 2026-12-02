@@ -915,17 +915,11 @@ mod tests {
     }
 
     /// Two replicas claiming the same Loro peer id write into overlapping
-    /// `(peer, counter)` ranges. The CRDT merge trims the second replica's
-    /// operations as already-known, so its row is discarded while the import
-    /// itself succeeds.
-    ///
-    /// The apply cannot refuse this — the same trim is what makes an honest
-    /// resync idempotent — but it must not report the delta as having applied
-    /// anything. `imported_ops == 0` is the fact that separates "this delta put
-    /// the operations there" from "they were already there", and it is the only
-    /// thing standing between a collision and an `Applied` ack.
+    /// `(peer, counter)` ranges for different rows. Loro 1.19 refuses the
+    /// colliding import with `DeltaApplyFailed`, so validated apply rejects it
+    /// as `Malformed` rather than reporting a clean apply.
     #[test]
-    fn a_delta_trimmed_by_a_colliding_peer_reports_no_imported_operations() {
+    fn a_delta_from_a_colliding_peer_is_refused() {
         let mut engine = unique_engine();
 
         let delta_a = row_delta(1, "a", "a@y.com", "A");
@@ -958,23 +952,13 @@ mod tests {
             1,
             &nodedb_crs::CrsContext::builtin_only(),
         );
-        match second {
-            ValidatedApplyOutcome::Clean {
-                write_set,
-                imported_ops,
-            } => {
-                assert_eq!(
-                    imported_ops, 0,
-                    "a fully-trimmed delta imported nothing; reporting otherwise is \
-                     what turns a peer-id collision into a silent loss"
-                );
-                assert!(write_set.is_empty());
-            }
-            other => panic!("expected a clean, zero-import apply, got {other:?}"),
-        }
+        assert!(
+            matches!(second, ValidatedApplyOutcome::Malformed),
+            "expected colliding peer delta to be refused as Malformed, got {second:?}"
+        );
         assert!(
             !engine.row_exists("users", "b"),
-            "this test only means something while the row is genuinely lost"
+            "refused colliding write must not appear in state"
         );
     }
 
