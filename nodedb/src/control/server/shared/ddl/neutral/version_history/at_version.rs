@@ -2,6 +2,8 @@
 
 //! SELECT * FROM collection AT VERSION 'checkpoint' WHERE id = 'doc-id'
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use serde_json::{Map, Value as JsonValue};
 
@@ -28,6 +30,10 @@ const AT_VERSION_WHAT: &str =
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
 }
+
+/// Columns of `select_at_version`.
+pub(crate) const SELECT_AT_VERSION_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("document", DdlColType::Text)];
 
 /// SELECT * FROM collection AT VERSION 'checkpoint' WHERE id = 'doc-id'
 pub async fn select_at_version(
@@ -70,7 +76,7 @@ pub async fn select_at_version(
 
     let text = String::from_utf8_lossy(&payload).into_owned();
 
-    let columns = vec!["document".to_string()];
+    let columns = ColumnSpec::names(SELECT_AT_VERSION_COLUMNS);
     let mut row = Map::new();
     row.insert("document".to_string(), JsonValue::String(text));
 

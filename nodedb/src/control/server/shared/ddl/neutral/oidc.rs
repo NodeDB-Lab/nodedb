@@ -10,6 +10,8 @@
 //! OIDC providers are system-scoped (superuser-only) and backed by the
 //! `_system.oidc_providers` catalog table.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -343,6 +345,16 @@ pub async fn drop_oidc_provider(
     Ok(status("DROP OIDC PROVIDER"))
 }
 
+/// Columns of `show_oidc_providers`.
+pub(crate) const SHOW_OIDC_PROVIDERS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("issuer", DdlColType::Text),
+    ColumnSpec::new("jwks_uri", DdlColType::Text),
+    ColumnSpec::new("tenant_id", DdlColType::Text),
+    ColumnSpec::new("audience", DdlColType::Text),
+    ColumnSpec::new("claim_mapping_rules", DdlColType::Text),
+];
+
 /// Handle `SHOW OIDC PROVIDERS`.
 pub fn show_oidc_providers(
     state: &SharedState,
@@ -356,14 +368,7 @@ pub fn show_oidc_providers(
         .list_oidc_providers()
         .map_err(|e| DdlError::from_error_in_context("catalog list", &e))?;
 
-    let columns = vec![
-        "name".to_string(),
-        "issuer".to_string(),
-        "jwks_uri".to_string(),
-        "tenant_id".to_string(),
-        "audience".to_string(),
-        "claim_mapping_rules".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_OIDC_PROVIDERS_COLUMNS);
 
     let mut rows = Vec::with_capacity(providers.len());
     for p in &providers {

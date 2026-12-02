@@ -13,6 +13,8 @@
 //! superuser gates run here. The result is the protocol-neutral `DdlResult`
 //! over `ShapedRows`.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -59,6 +61,16 @@ pub fn define_dimension(
     }])
 }
 
+/// Columns of `show_usage`.
+pub(crate) const SHOW_USAGE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("auth_user_id", DdlColType::Text),
+    ColumnSpec::new("org_id", DdlColType::Text),
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("operation", DdlColType::Text),
+    ColumnSpec::new("tokens", DdlColType::Text),
+    ColumnSpec::new("timestamp", DdlColType::Text),
+];
+
 /// SHOW USAGE FOR AUTH USER '<id>' / SHOW USAGE FOR ORG '<id>'
 pub fn show_usage(
     state: &SharedState,
@@ -73,14 +85,7 @@ pub fn show_usage(
         0, // All time.
     );
 
-    let columns = vec![
-        "auth_user_id".to_string(),
-        "org_id".to_string(),
-        "collection".to_string(),
-        "operation".to_string(),
-        "tokens".to_string(),
-        "timestamp".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_USAGE_COLUMNS);
 
     let rows: Vec<Map<String, JsonValue>> = events
         .iter()
@@ -114,6 +119,17 @@ pub fn show_usage(
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
 
+/// Columns of `show_quota`.
+pub(crate) const SHOW_QUOTA_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("scope", DdlColType::Text),
+    ColumnSpec::new("max_tokens", DdlColType::Text),
+    ColumnSpec::new("used_tokens", DdlColType::Text),
+    ColumnSpec::new("remaining", DdlColType::Text),
+    ColumnSpec::new("pct_used", DdlColType::Text),
+    ColumnSpec::new("enforcement", DdlColType::Text),
+    ColumnSpec::new("exceeded", DdlColType::Text),
+];
+
 /// SHOW QUOTA FOR AUTH USER '<id>' / SHOW QUOTA FOR ORG '<id>'
 pub fn show_quota(
     state: &SharedState,
@@ -126,15 +142,7 @@ pub fn show_quota(
     let quotas = state.quota_manager.list_quotas();
     let now_secs = crate::control::security::time::now_secs();
 
-    let columns = vec![
-        "scope".to_string(),
-        "max_tokens".to_string(),
-        "used_tokens".to_string(),
-        "remaining".to_string(),
-        "pct_used".to_string(),
-        "enforcement".to_string(),
-        "exceeded".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_QUOTA_COLUMNS);
 
     let rows: Vec<Map<String, JsonValue>> = quotas
         .iter()
@@ -177,6 +185,12 @@ pub fn show_quota(
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
 
+/// Columns of `show_usage_for_tenant`.
+pub(crate) const SHOW_USAGE_FOR_TENANT_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("metric", DdlColType::Text),
+    ColumnSpec::new("value", DdlColType::Text),
+];
+
 /// SHOW USAGE FOR TENANT <id>
 ///
 /// Returns real-time usage snapshot for a tenant from TenantUsage counters.
@@ -197,7 +211,7 @@ pub fn show_usage_for_tenant(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| ddl_err("42601", "syntax: SHOW USAGE FOR TENANT <id>"))?;
 
-    let columns = vec!["metric".to_string(), "value".to_string()];
+    let columns = ColumnSpec::names(SHOW_USAGE_FOR_TENANT_COLUMNS);
 
     let tenants = match state.tenants.lock() {
         Ok(t) => t,
@@ -225,6 +239,10 @@ pub fn show_usage_for_tenant(
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
+
+/// Columns of `export_usage`.
+pub(crate) const EXPORT_USAGE_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("usage_json", DdlColType::Text)];
 
 /// EXPORT USAGE FOR TENANT <id> [PERIOD '<month>'] FORMAT 'json'
 ///
@@ -275,7 +293,7 @@ pub fn export_usage(
     row.insert("usage_json".to_string(), JsonValue::String(json));
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["usage_json".to_string()],
+        ColumnSpec::names(EXPORT_USAGE_COLUMNS),
         vec![row],
     ))])
 }

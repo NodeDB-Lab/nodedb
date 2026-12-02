@@ -10,6 +10,7 @@ use crate::control::pitr::restore_point::{
 };
 use crate::control::security::catalog::restore_points::StoredRestorePoint;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
@@ -52,13 +53,16 @@ fn point_err(e: RestorePointError) -> DdlError {
     }
 }
 
+/// Columns of `SHOW RESTORE POINTS`.
+pub(crate) const RESTORE_POINTS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("id", DdlColType::Int8),
+    ColumnSpec::new("hlc", DdlColType::Int8),
+    ColumnSpec::new("created_at_ms", DdlColType::Int8),
+];
+
 fn rows(points: &[StoredRestorePoint]) -> DdlResult {
-    let columns = vec![
-        "id".to_string(),
-        "hlc".to_string(),
-        "created_at_ms".to_string(),
-    ];
-    let column_types = vec![DdlColType::Int8, DdlColType::Int8, DdlColType::Int8];
+    let columns = ColumnSpec::names(RESTORE_POINTS_COLUMNS);
+    let column_types = ColumnSpec::types(RESTORE_POINTS_COLUMNS);
     let rows = points
         .iter()
         .map(|point| {

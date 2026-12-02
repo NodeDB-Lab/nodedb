@@ -465,7 +465,18 @@ impl QueryParser for NodeDbQueryParser {
         // known DSL prefix, mark the statement as a DSL passthrough. The
         // Execute handler will route it through the full DSL dispatcher
         // (same as the simple-query path) instead of `execute_planned_sql_with_params`.
-        let is_dsl = result_columns.is_empty() && is_dsl_statement(sql);
+        // A statement the router answers by its text runs as DSL on Execute,
+        // as it does over the simple protocol, even when the SQL planner also
+        // accepts it (`SELECT LAST_VALUE(...)` is a window function too).
+        let is_dsl = super::dsl_columns::router_claims(sql)
+            || (result_columns.is_empty() && is_dsl_statement(sql));
+        // A DSL statement has no plan, so Describe reads the columns its
+        // handler will return from the statement itself.
+        let result_columns = if is_dsl {
+            super::dsl_columns::dsl_result_columns(&substitute_placeholders_with_null(sql))
+        } else {
+            result_columns
+        };
 
         Ok(Some(ParsedStatement {
             sql: sql.to_owned(),

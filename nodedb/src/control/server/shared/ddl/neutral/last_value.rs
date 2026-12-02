@@ -19,6 +19,7 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
 use crate::control::server::shared::session::{DmlTxnCtx, StatementDeadline};
 use crate::control::state::SharedState;
@@ -39,6 +40,19 @@ async fn read_scope(
         .map_err(|e| DdlError::from_error_in_context("transaction snapshot", &e))?;
     Ok(snapshot.map_or(nodedb_types::SystemTimeScope::Current, |cut| cut.scope()))
 }
+
+/// Columns of `SELECT LAST_VALUES(collection)`: one row per series.
+pub(crate) const LAST_VALUES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("series_id", DdlColType::Int8),
+    ColumnSpec::new("timestamp_ms", DdlColType::Int8),
+    ColumnSpec::new("value", DdlColType::Text),
+];
+
+/// Columns of `SELECT LAST_VALUE(collection, series_id)`: the one series.
+pub(crate) const LAST_VALUE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("timestamp_ms", DdlColType::Int8),
+    ColumnSpec::new("value", DdlColType::Text),
+];
 
 /// `SELECT LAST_VALUES('<collection>')` — returns all cached last values.
 pub async fn query_last_values(
@@ -103,12 +117,8 @@ pub async fn query_last_values(
     }
 
     Ok(vec![DdlResult::Rows(ShapedRows::from_json_rows(
-        vec![
-            "series_id".to_string(),
-            "timestamp_ms".to_string(),
-            "value".to_string(),
-        ],
-        vec![DdlColType::Int8, DdlColType::Int8, DdlColType::Text],
+        ColumnSpec::names(LAST_VALUES_COLUMNS),
+        ColumnSpec::types(LAST_VALUES_COLUMNS),
         rows,
     ))])
 }
@@ -171,8 +181,8 @@ pub async fn query_last_value(
     }
 
     Ok(vec![DdlResult::Rows(ShapedRows::from_json_rows(
-        vec!["timestamp_ms".to_string(), "value".to_string()],
-        vec![DdlColType::Int8, DdlColType::Text],
+        ColumnSpec::names(LAST_VALUE_COLUMNS),
+        ColumnSpec::types(LAST_VALUE_COLUMNS),
         rows,
     ))])
 }

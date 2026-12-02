@@ -22,6 +22,7 @@ mod tail;
 mod txn_read;
 
 pub use ddl::{create_sorted_index, drop_sorted_index};
+pub(crate) use dispatch::{RANK_COLUMNS, RANKED_KEYS_COLUMNS, SORTED_COUNT_COLUMNS};
 pub use dispatch::{SortedIndexTarget, drop_in_engine};
 pub(crate) use parse::encode_score_bound;
 pub(crate) use query::run_read;

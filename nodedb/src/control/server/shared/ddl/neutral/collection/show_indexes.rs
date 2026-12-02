@@ -12,6 +12,8 @@
 //! prefix — a name-prefix filter both hides correctly-named indexes and
 //! shows unrelated ones.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::catalog::StoredIndexRecord;
@@ -22,6 +24,15 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `show_indexes`.
+pub(crate) const SHOW_INDEXES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("index_name", DdlColType::Text),
+    ColumnSpec::new("type", DdlColType::Text),
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("fields", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+];
 
 /// SHOW INDEXES [ON <collection>]
 ///
@@ -44,13 +55,7 @@ pub fn show_indexes(
         None
     };
 
-    let columns = vec![
-        "index_name".to_string(),
-        "type".to_string(),
-        "collection".to_string(),
-        "fields".to_string(),
-        "owner".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_INDEXES_COLUMNS);
     let mut records = state
         .credentials
         .catalog()

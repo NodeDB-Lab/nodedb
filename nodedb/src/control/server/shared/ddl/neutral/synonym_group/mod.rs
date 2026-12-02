@@ -18,4 +18,5 @@ pub mod show;
 
 pub use create::create_synonym_group;
 pub use drop::drop_synonym_group;
+pub(crate) use show::SHOW_SYNONYM_GROUPS_COLUMNS;
 pub use show::show_synonym_groups;

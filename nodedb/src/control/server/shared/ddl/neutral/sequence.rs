@@ -6,6 +6,8 @@
 //! proposes, `schema_version.bump()`, and tenant scoping run here. The result
 //! is the protocol-neutral [`DdlResult`] / [`DdlError`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::catalog::sequence_types::StoredSequence;
@@ -291,6 +293,13 @@ pub async fn drop_sequence(
     Ok(status("DROP SEQUENCE"))
 }
 
+/// Columns of `show_sequences`.
+pub(crate) const SHOW_SEQUENCES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("current_value", DdlColType::Text),
+    ColumnSpec::new("called", DdlColType::Text),
+];
+
 /// Handle `SHOW SEQUENCES`.
 ///
 /// Lists only the sequences of the session's current database. A sequence name
@@ -305,11 +314,7 @@ pub fn show_sequences(
         .sequence_registry
         .list(database_id.as_u64(), tenant_id);
 
-    let columns = vec![
-        "name".to_string(),
-        "current_value".to_string(),
-        "called".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_SEQUENCES_COLUMNS);
 
     let mut rows = Vec::with_capacity(sequences.len());
     for (name, current_value, is_called) in &sequences {
@@ -328,6 +333,12 @@ pub fn show_sequences(
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
+
+/// Columns of `describe_sequence`.
+pub(crate) const DESCRIBE_SEQUENCE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("property", DdlColType::Text),
+    ColumnSpec::new("value", DdlColType::Text),
+];
 
 /// Handle `DESCRIBE SEQUENCE <name>`, resolved in the current database.
 pub fn describe_sequence(
@@ -376,7 +387,7 @@ pub fn describe_sequence(
         ("gap_free", def.gap_free.to_string()),
     ];
 
-    let columns = vec!["property".to_string(), "value".to_string()];
+    let columns = ColumnSpec::names(DESCRIBE_SEQUENCE_COLUMNS);
 
     let mut rows = Vec::with_capacity(props.len());
     for (k, v) in &props {

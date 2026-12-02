@@ -5,6 +5,8 @@
 //! Shows the AUTO_TIER routing plan for a collection's retention policy. The
 //! handler builds [`DdlResult`] directly and carries no pgwire types.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -14,6 +16,10 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::result::{DdlError, DdlResult};
+
+/// Columns of `explain_tiers`.
+pub(crate) const EXPLAIN_TIERS_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("plan", DdlColType::Text)];
 
 /// Execute `EXPLAIN TIERS ON <collection> [RANGE <start_ms> <end_ms>]`.
 pub fn explain_tiers(
@@ -65,7 +71,7 @@ pub fn explain_tiers(
         crate::control::planner::auto_tier::explain_tier_selection(&policy, time_range)
             .map_err(|e| err("22023", &format!("AUTO_TIER on '{collection}': {e}")))?;
 
-    let columns = vec!["plan".to_string()];
+    let columns = ColumnSpec::names(EXPLAIN_TIERS_COLUMNS);
     let mut rows = Vec::new();
     for line in explanation.lines() {
         let mut row = Map::new();

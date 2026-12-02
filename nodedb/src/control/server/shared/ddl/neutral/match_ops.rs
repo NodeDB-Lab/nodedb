@@ -37,6 +37,23 @@ const MATCH_WHAT: &str = "a pattern match, which returns bindings over graph top
 pub(crate) const MATCH_INCOMPLETE_MESSAGE: &str = "MATCH result incomplete: the pattern exceeded the expansion budget; \
      narrow the pattern or its variable-length `*min..max` bound";
 
+/// The result column names of a MATCH query: the `RETURN` list under its
+/// aliases, or every bound node variable when the query names none. The
+/// extended-protocol Describe reads the same list, so a prepared MATCH
+/// announces the columns it later returns.
+pub(crate) fn match_column_names(
+    query: &crate::engine::graph::pattern::ast::MatchQuery,
+) -> Vec<String> {
+    if query.return_columns.is_empty() {
+        return query.bound_node_names();
+    }
+    query
+        .return_columns
+        .iter()
+        .map(|c| c.alias.clone().unwrap_or_else(|| c.expr.clone()))
+        .collect()
+}
+
 /// Handle a MATCH query.
 ///
 /// Parses the Cypher-style MATCH syntax, serializes the MatchQuery AST,
@@ -125,17 +142,7 @@ pub async fn match_query(
         }
     }
 
-    // Collect column names for response schema.
-    let column_names: Vec<String> = if query.return_columns.is_empty() {
-        // Return all bound node variables.
-        query.bound_node_names()
-    } else {
-        query
-            .return_columns
-            .iter()
-            .map(|c| c.alias.clone().unwrap_or_else(|| c.expr.clone()))
-            .collect()
-    };
+    let column_names = match_column_names(&query);
 
     // Serialize the MatchQuery for SPSC transport.
     let query_bytes = zerompk::to_msgpack_vec(&query)

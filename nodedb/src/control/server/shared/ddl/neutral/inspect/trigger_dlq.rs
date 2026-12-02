@@ -12,34 +12,23 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::ddl_err;
 
 /// Rows a `SHOW TRIGGER DLQ` returns when nothing is listed.
-const COLUMNS: [&str; 7] = [
-    "entry_id",
-    "tenant_id",
-    "collection",
-    "row_id",
-    "owner",
-    "error",
-    "retry_count",
+/// Columns of `SHOW TRIGGER DLQ`.
+pub(crate) const TRIGGER_DLQ_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("entry_id", DdlColType::Int8),
+    ColumnSpec::new("tenant_id", DdlColType::Int8),
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("row_id", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+    ColumnSpec::new("error", DdlColType::Text),
+    ColumnSpec::new("retry_count", DdlColType::Int8),
 ];
-
-fn column_types() -> Vec<DdlColType> {
-    vec![
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-    ]
-}
 
 /// SHOW TRIGGER DLQ [LIMIT <n>] — list dead-lettered actions.
 ///
@@ -83,8 +72,8 @@ pub fn show_trigger_dlq(
     }
 
     Ok(vec![DdlResult::Rows(ShapedRows::from_json_rows(
-        COLUMNS.iter().map(|c| (*c).to_owned()).collect(),
-        column_types(),
+        ColumnSpec::names(TRIGGER_DLQ_COLUMNS),
+        ColumnSpec::types(TRIGGER_DLQ_COLUMNS),
         rows,
     ))])
 }

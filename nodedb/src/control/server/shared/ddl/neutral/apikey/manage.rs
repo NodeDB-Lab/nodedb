@@ -11,7 +11,7 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -66,6 +66,16 @@ pub async fn revoke_api_key(
     }])
 }
 
+/// Columns of `list_api_keys`.
+pub(crate) const LIST_API_KEYS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("key_id", DdlColType::Text),
+    ColumnSpec::new("username", DdlColType::Text),
+    ColumnSpec::new("expires_at", DdlColType::Int8),
+    ColumnSpec::new("is_revoked", DdlColType::Text),
+    ColumnSpec::new("databases", DdlColType::Text),
+    ColumnSpec::new("created_at", DdlColType::Int8),
+];
+
 /// LIST API KEYS [FOR <user>] / SHOW API KEYS [FOR <user>]
 pub fn list_api_keys(
     state: &SharedState,
@@ -93,22 +103,8 @@ pub fn list_api_keys(
         state.api_keys.list_keys_for_user(&target_username)
     };
 
-    let columns = vec![
-        "key_id".to_string(),
-        "username".to_string(),
-        "expires_at".to_string(),
-        "is_revoked".to_string(),
-        "databases".to_string(),
-        "created_at".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(LIST_API_KEYS_COLUMNS);
+    let column_types = ColumnSpec::types(LIST_API_KEYS_COLUMNS);
 
     let mut rows = Vec::with_capacity(keys.len());
 

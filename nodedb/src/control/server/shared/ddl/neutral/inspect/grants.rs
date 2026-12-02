@@ -6,6 +6,8 @@
 //! The credential / permission-store reads and the target-key rendering run
 //! here. The result is the protocol-neutral `DdlResult` over `ShapedRows`.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -15,6 +17,12 @@ use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::ddl_err;
+
+/// Columns of `show_grants`.
+pub(crate) const SHOW_GRANTS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("username", DdlColType::Text),
+    ColumnSpec::new("role", DdlColType::Text),
+];
 
 /// SHOW GRANTS FOR <user>
 pub fn show_grants(
@@ -43,7 +51,7 @@ pub fn show_grants(
         identity.username.clone()
     };
 
-    let columns = vec!["username".to_string(), "role".to_string()];
+    let columns = ColumnSpec::names(SHOW_GRANTS_COLUMNS);
 
     let user = state.credentials.get_user(&target_user);
     let mut rows = Vec::new();
@@ -62,6 +70,14 @@ pub fn show_grants(
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
+
+/// Columns of `show_permissions`.
+pub(crate) const SHOW_PERMISSIONS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("grantee", DdlColType::Text),
+    ColumnSpec::new("permission", DdlColType::Text),
+    ColumnSpec::new("target", DdlColType::Text),
+    ColumnSpec::new("type", DdlColType::Text),
+];
 
 /// `SHOW PERMISSIONS [ON <collection>] [FOR <user|role>]`
 ///
@@ -91,12 +107,7 @@ pub fn show_permissions(
         ));
     }
 
-    let columns = vec![
-        "grantee".to_string(),
-        "permission".to_string(),
-        "target".to_string(),
-        "type".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_PERMISSIONS_COLUMNS);
     let mut rows = Vec::new();
 
     if let Some(collection) = on_collection {

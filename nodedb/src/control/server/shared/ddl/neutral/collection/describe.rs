@@ -9,7 +9,7 @@ use nodedb_types::DatabaseId;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 
@@ -31,6 +31,14 @@ fn push_describe_row(
     );
     rows.push(row);
 }
+
+/// Columns of `describe_collection`.
+pub(crate) const DESCRIBE_COLLECTION_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("field", DdlColType::Text),
+    ColumnSpec::new("type", DdlColType::Text),
+    ColumnSpec::new("nullable", DdlColType::Text),
+    ColumnSpec::new("primary_key", DdlColType::Bool),
+];
 
 /// DESCRIBE <collection> — show fields, types, and schema info.
 ///
@@ -66,12 +74,7 @@ pub fn describe_collection(
         }
     };
 
-    let columns = vec![
-        "field".to_string(),
-        "type".to_string(),
-        "nullable".to_string(),
-        "primary_key".to_string(),
-    ];
+    let columns = ColumnSpec::names(DESCRIBE_COLLECTION_COLUMNS);
     let mut rows = Vec::new();
 
     // Synthesize the implicit 'id' field only when the collection does not
@@ -151,12 +154,7 @@ pub fn describe_collection(
     mark_primary_key(&mut rows, &coll);
     Ok(vec![DdlResult::Rows(ShapedRows::from_json_rows(
         columns,
-        vec![
-            DdlColType::Text,
-            DdlColType::Text,
-            DdlColType::Text,
-            DdlColType::Bool,
-        ],
+        ColumnSpec::types(DESCRIBE_COLLECTION_COLUMNS),
         rows,
     ))])
 }
@@ -185,6 +183,14 @@ fn mark_primary_key(
 /// SHOW COLLECTIONS
 ///
 /// Lists all active collections for the current tenant.
+/// Columns of `SHOW COLLECTIONS`.
+pub(crate) const COLLECTIONS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+    ColumnSpec::new("created_at", DdlColType::Int8),
+    ColumnSpec::new("partition_strategy", DdlColType::Text),
+];
+
 pub fn show_collections(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -192,18 +198,8 @@ pub fn show_collections(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id;
 
-    let columns = vec![
-        "name".to_string(),
-        "owner".to_string(),
-        "created_at".to_string(),
-        "partition_strategy".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Text,
-    ];
+    let columns = ColumnSpec::names(COLLECTIONS_COLUMNS);
+    let column_types = ColumnSpec::types(COLLECTIONS_COLUMNS);
 
     let collections = {
         let catalog = state.credentials.catalog();

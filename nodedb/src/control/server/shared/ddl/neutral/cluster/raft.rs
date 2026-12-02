@@ -10,11 +10,23 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::{cluster_not_started, ddl_err};
+
+/// Columns of `show_raft_groups`.
+pub(crate) const SHOW_RAFT_GROUPS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("group_id", DdlColType::Int8),
+    ColumnSpec::new("role", DdlColType::Text),
+    ColumnSpec::new("leader_id", DdlColType::Int8),
+    ColumnSpec::new("term", DdlColType::Int8),
+    ColumnSpec::new("commit_index", DdlColType::Int8),
+    ColumnSpec::new("last_applied", DdlColType::Int8),
+    ColumnSpec::new("members", DdlColType::Int8),
+    ColumnSpec::new("vshards", DdlColType::Int8),
+];
 
 /// SHOW RAFT GROUPS — list all Raft groups with leader, term, and status.
 ///
@@ -37,26 +49,8 @@ pub fn show_raft_groups(
 
     let statuses = status_fn();
 
-    let columns = vec![
-        "group_id".to_string(),
-        "role".to_string(),
-        "leader_id".to_string(),
-        "term".to_string(),
-        "commit_index".to_string(),
-        "last_applied".to_string(),
-        "members".to_string(),
-        "vshards".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(SHOW_RAFT_GROUPS_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_RAFT_GROUPS_COLUMNS);
 
     let mut rows = Vec::new();
     for s in &statuses {
@@ -100,6 +94,12 @@ pub fn show_raft_groups(
     ))])
 }
 
+/// Columns of `show_raft_group`.
+pub(crate) const SHOW_RAFT_GROUP_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("property", DdlColType::Text),
+    ColumnSpec::new("value", DdlColType::Text),
+];
+
 /// SHOW RAFT GROUP <id> — detailed info for a specific Raft group.
 ///
 /// Superuser only.
@@ -139,7 +139,7 @@ pub fn show_raft_group(
         }
     };
 
-    let columns = vec!["property".to_string(), "value".to_string()];
+    let columns = ColumnSpec::names(SHOW_RAFT_GROUP_COLUMNS);
 
     let props = [
         ("group_id", group.group_id.to_string()),

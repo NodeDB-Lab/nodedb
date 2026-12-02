@@ -7,6 +7,8 @@
 //! [`DdlResult::Rows`] over [`ShapedRows`]. All columns are `text`, so
 //! `ShapedRows::text_types(5)` gives the column types.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -16,6 +18,15 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `show_materialized_views`.
+pub(crate) const SHOW_MATERIALIZED_VIEWS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("source", DdlColType::Text),
+    ColumnSpec::new("refresh_mode", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+    ColumnSpec::new("query", DdlColType::Text),
+];
 
 pub fn show_materialized_views(
     state: &SharedState,
@@ -31,13 +42,7 @@ pub fn show_materialized_views(
         None
     };
 
-    let columns = vec![
-        "name".to_string(),
-        "source".to_string(),
-        "refresh_mode".to_string(),
-        "owner".to_string(),
-        "query".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_MATERIALIZED_VIEWS_COLUMNS);
 
     let views = state
         .credentials

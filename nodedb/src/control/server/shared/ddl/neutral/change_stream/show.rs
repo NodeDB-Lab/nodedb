@@ -5,6 +5,8 @@
 //! The tenant scoping and the per-stream field extraction run here. The
 //! result is the protocol-neutral [`DdlResult::Rows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -14,6 +16,16 @@ use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
 
+/// Columns of `show_change_streams`.
+pub(crate) const SHOW_CHANGE_STREAMS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("include", DdlColType::Text),
+    ColumnSpec::new("format", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+    ColumnSpec::new("created_at", DdlColType::Text),
+];
+
 /// Handle `SHOW CHANGE STREAMS`
 pub fn show_change_streams(
     state: &SharedState,
@@ -22,14 +34,7 @@ pub fn show_change_streams(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id.as_u64();
 
-    let columns = vec![
-        "name".to_string(),
-        "collection".to_string(),
-        "include".to_string(),
-        "format".to_string(),
-        "owner".to_string(),
-        "created_at".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_CHANGE_STREAMS_COLUMNS);
 
     let streams = state
         .stream_registry

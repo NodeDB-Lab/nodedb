@@ -19,6 +19,7 @@ use serde_json::{Map, Value as JsonValue};
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType};
 use crate::control::server::shared::response_payload::payload_or_typed_error;
 use crate::control::state::SharedState;
 use crate::engine::random::alias::AliasTable;
@@ -369,13 +370,16 @@ fn strip_named_param(upper: &str, original: &str, name: &str) -> Option<String> 
     }
 }
 
+/// Columns of the WEIGHTED_PICK result set.
+pub(crate) const WEIGHTED_PICK_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("pick_index", DdlColType::Text),
+    ColumnSpec::new("key", DdlColType::Text),
+    ColumnSpec::new("weight", DdlColType::Text),
+];
+
 /// Column names for the WEIGHTED_PICK result set.
 fn pick_columns() -> Vec<String> {
-    vec![
-        "pick_index".to_string(),
-        "key".to_string(),
-        "weight".to_string(),
-    ]
+    ColumnSpec::names(WEIGHTED_PICK_COLUMNS)
 }
 
 /// Empty (no-rows) result set with the WEIGHTED_PICK schema.

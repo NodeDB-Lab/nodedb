@@ -7,6 +7,8 @@
 //! counting, and the per-partition buffer-scan statistics run here. The
 //! result is the protocol-neutral [`DdlResult::Rows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -17,6 +19,14 @@ use crate::types::DatabaseId;
 use super::super::super::result::{DdlError, DdlResult};
 use super::identity::canonical_stream_name;
 use crate::control::server::shared::ddl::sql_parse::parse_stream_ident_token;
+
+/// Columns of `show_consumer_groups`.
+pub(crate) const SHOW_CONSUMER_GROUPS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("group_name", DdlColType::Text),
+    ColumnSpec::new("stream", DdlColType::Text),
+    ColumnSpec::new("committed_partitions", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+];
 
 /// Handle `SHOW CONSUMER GROUPS ON <stream>`
 pub fn show_consumer_groups(
@@ -37,12 +47,7 @@ pub fn show_consumer_groups(
     let requested_stream = parse_stream_ident_token(parts[4])?;
     let stream_name = canonical_stream_name(state, database_id, tenant_id, &requested_stream);
 
-    let columns = vec![
-        "group_name".to_string(),
-        "stream".to_string(),
-        "committed_partitions".to_string(),
-        "owner".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_CONSUMER_GROUPS_COLUMNS);
 
     let groups = state
         .group_registry

@@ -366,7 +366,7 @@ fn crdt_transaction_error() -> DdlError {
 
 /// `SELECT * FROM RANGE(<index>, <min>, <max>)`, the sorted-index range read.
 /// A top-level `BETWEEN` marks a standard SQL range instead.
-fn is_sorted_index_range(sql: &str) -> bool {
+pub(super) fn is_sorted_index_range(sql: &str) -> bool {
     if !mentions(sql, "RANGE") {
         return false;
     }

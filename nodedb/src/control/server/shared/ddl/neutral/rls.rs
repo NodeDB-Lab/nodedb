@@ -7,6 +7,8 @@
 //! tenant scoping, and the token-based `parts` parsing for DROP / SHOW run
 //! here. The result is the protocol-neutral [`DdlResult`] / [`DdlError`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -293,6 +295,17 @@ pub async fn drop_rls_policy(
     Ok(status("DROP RLS POLICY"))
 }
 
+/// Columns of `show_rls_policies`.
+pub(crate) const SHOW_RLS_POLICIES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("type", DdlColType::Text),
+    ColumnSpec::new("mode", DdlColType::Text),
+    ColumnSpec::new("has_auth_refs", DdlColType::Text),
+    ColumnSpec::new("enabled", DdlColType::Text),
+    ColumnSpec::new("created_by", DdlColType::Text),
+];
+
 /// `SHOW RLS POLICIES [ON <collection>] [TENANT <id>]`.
 pub fn show_rls_policies(
     state: &SharedState,
@@ -311,15 +324,7 @@ pub fn show_rls_policies(
         state.rls.all_policies_for_tenant(tenant_id)
     };
 
-    let columns = vec![
-        "name".to_string(),
-        "collection".to_string(),
-        "type".to_string(),
-        "mode".to_string(),
-        "has_auth_refs".to_string(),
-        "enabled".to_string(),
-        "created_by".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_RLS_POLICIES_COLUMNS);
 
     let mut rows = Vec::with_capacity(policies.len());
     for p in &policies {

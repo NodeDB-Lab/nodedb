@@ -12,6 +12,8 @@
 //! `audit_record` side effects run here. The result is the protocol-neutral
 //! [`DdlResult`] over [`ShapedRows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -24,6 +26,10 @@ use super::super::result::{DdlError, DdlResult};
 fn err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
 }
+
+/// Columns of `create_auth_key`.
+pub(crate) const CREATE_AUTH_KEY_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("auth_api_key", DdlColType::Text)];
 
 /// CREATE AUTH KEY FOR AUTH USER '<id>' WITH SCOPES '...' [RATE_LIMIT N] [EXPIRES Nd]
 pub fn create_auth_key(
@@ -103,10 +109,14 @@ pub fn create_auth_key(
     let mut row = Map::new();
     row.insert("auth_api_key".to_string(), JsonValue::String(token));
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["auth_api_key".to_string()],
+        ColumnSpec::names(CREATE_AUTH_KEY_COLUMNS),
         vec![row],
     ))])
 }
+
+/// Columns of `rotate_auth_key`.
+pub(crate) const ROTATE_AUTH_KEY_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("new_auth_api_key", DdlColType::Text)];
 
 /// ROTATE AUTH KEY '<key_id>' [OVERLAP 24h]
 pub fn rotate_auth_key(
@@ -152,10 +162,21 @@ pub fn rotate_auth_key(
     let mut row = Map::new();
     row.insert("new_auth_api_key".to_string(), JsonValue::String(new_token));
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["new_auth_api_key".to_string()],
+        ColumnSpec::names(ROTATE_AUTH_KEY_COLUMNS),
         vec![row],
     ))])
 }
+
+/// Columns of `list_auth_keys`.
+pub(crate) const LIST_AUTH_KEYS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("key_id", DdlColType::Text),
+    ColumnSpec::new("auth_user_id", DdlColType::Text),
+    ColumnSpec::new("scopes", DdlColType::Text),
+    ColumnSpec::new("rate_limit", DdlColType::Text),
+    ColumnSpec::new("expires_at", DdlColType::Text),
+    ColumnSpec::new("last_used_at", DdlColType::Text),
+    ColumnSpec::new("last_used_ip", DdlColType::Text),
+];
 
 /// LIST AUTH KEYS [FOR AUTH USER '<id>']
 pub fn list_auth_keys(
@@ -175,15 +196,7 @@ pub fn list_auth_keys(
         state.auth_api_keys.list_all()
     };
 
-    let columns = vec![
-        "key_id".to_string(),
-        "auth_user_id".to_string(),
-        "scopes".to_string(),
-        "rate_limit".to_string(),
-        "expires_at".to_string(),
-        "last_used_at".to_string(),
-        "last_used_ip".to_string(),
-    ];
+    let columns = ColumnSpec::names(LIST_AUTH_KEYS_COLUMNS);
 
     let rows: Vec<_> = keys
         .iter()

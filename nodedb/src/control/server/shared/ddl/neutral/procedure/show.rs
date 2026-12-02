@@ -5,6 +5,8 @@
 //! The catalog read and per-row parameter formatting run here. The result is
 //! a protocol-neutral [`DdlResult::Rows`] with five text columns.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -13,6 +15,15 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `show_procedures`.
+pub(crate) const SHOW_PROCEDURES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("parameters", DdlColType::Text),
+    ColumnSpec::new("max_iterations", DdlColType::Text),
+    ColumnSpec::new("timeout_secs", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+];
 
 /// Handle `SHOW PROCEDURES`
 ///
@@ -25,13 +36,7 @@ pub fn show_procedures(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id.as_u64();
 
-    let columns = vec![
-        "name".to_string(),
-        "parameters".to_string(),
-        "max_iterations".to_string(),
-        "timeout_secs".to_string(),
-        "owner".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_PROCEDURES_COLUMNS);
 
     let mut rows: Vec<Map<String, JsonValue>> = Vec::new();
     let catalog = state.credentials.catalog();

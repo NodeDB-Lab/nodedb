@@ -273,7 +273,7 @@ fn restore_forbidden_in_transaction(txn_ctx: &DmlTxnCtx<'_>) -> bool {
 
 /// `SELECT ... FROM <collection> AT VERSION '<checkpoint>' ...`: the clause
 /// follows the collection name.
-fn is_select_at_version(sql: &str) -> bool {
+pub(super) fn is_select_at_version(sql: &str) -> bool {
     if !mentions(sql, "VERSION") {
         return false;
     }

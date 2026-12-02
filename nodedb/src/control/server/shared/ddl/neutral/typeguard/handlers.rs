@@ -33,6 +33,8 @@
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use nodedb_types::{DatabaseId, TypeGuardFieldDef};
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::persist_collection_replicated;
@@ -294,6 +296,14 @@ pub async fn drop_typeguard(
 
 // ── SHOW TYPEGUARD / SHOW TYPEGUARDS ──────────────────────────────────────────
 
+/// Columns of `show_typeguard`.
+pub(crate) const SHOW_TYPEGUARD_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("field", DdlColType::Text),
+    ColumnSpec::new("type", DdlColType::Text),
+    ColumnSpec::new("required", DdlColType::Text),
+    ColumnSpec::new("check", DdlColType::Text),
+];
+
 /// Handle `SHOW TYPEGUARD ON <collection>`.
 pub fn show_typeguard(
     state: &SharedState,
@@ -305,12 +315,7 @@ pub fn show_typeguard(
 
     let coll = load_collection(state, identity, database_id, &coll_name)?;
 
-    let columns = vec![
-        "field".to_string(),
-        "type".to_string(),
-        "required".to_string(),
-        "check".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_TYPEGUARD_COLUMNS);
 
     let mut rows = Vec::with_capacity(coll.type_guards.len());
     for guard in &coll.type_guards {
@@ -332,6 +337,12 @@ pub fn show_typeguard(
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
 
+/// Columns of `show_typeguards`.
+pub(crate) const SHOW_TYPEGUARDS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("fields", DdlColType::Text),
+];
+
 /// Handle `SHOW TYPEGUARDS` — list all collections with active type guards.
 pub fn show_typeguards(
     state: &SharedState,
@@ -346,7 +357,7 @@ pub fn show_typeguards(
         .load_collections_for_tenant(database_id, tenant_id)
         .map_err(|e| DdlError::from_error(&e))?;
 
-    let columns = vec!["collection".to_string(), "fields".to_string()];
+    let columns = ColumnSpec::names(SHOW_TYPEGUARDS_COLUMNS);
 
     let mut rows = Vec::new();
     for coll in collections {

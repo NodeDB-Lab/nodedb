@@ -2,6 +2,8 @@
 
 //! Protocol-neutral `SHOW SYNONYM GROUPS` handler.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -10,6 +12,12 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `show_synonym_groups`.
+pub(crate) const SHOW_SYNONYM_GROUPS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("terms", DdlColType::Text),
+];
 
 /// Handle `SHOW SYNONYM GROUPS`.
 ///
@@ -25,7 +33,7 @@ pub fn show_synonym_groups(
         .synonym_registry
         .list_for_tenant(database_id.as_u64(), tenant_id_u64);
 
-    let columns = vec!["name".to_string(), "terms".to_string()];
+    let columns = ColumnSpec::names(SHOW_SYNONYM_GROUPS_COLUMNS);
 
     let mut rows = Vec::with_capacity(groups.len());
     for g in &groups {

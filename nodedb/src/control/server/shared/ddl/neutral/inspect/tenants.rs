@@ -10,7 +10,7 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -110,26 +110,23 @@ pub fn show_tenants_filtered_by_name(
 /// emitted; the tenant set is the union of catalog-registered tenants and any
 /// tenant that owns at least one user (usage is tracked on first request, so a
 /// tenant with no traffic still needs to be listed).
+/// Columns of `SHOW TENANTS` and its filtered variants.
+pub(crate) const TENANTS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("tenant_id", DdlColType::Int8),
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("active_requests", DdlColType::Int8),
+    ColumnSpec::new("total_requests", DdlColType::Int8),
+    ColumnSpec::new("rejected_requests", DdlColType::Int8),
+];
+
 type TenantRowSet = (Vec<String>, Vec<DdlColType>, Vec<Map<String, JsonValue>>);
 
 fn tenant_rows<F>(state: &SharedState, pred: F) -> TenantRowSet
 where
     F: Fn(u64, &str) -> bool,
 {
-    let columns = vec![
-        "tenant_id".to_string(),
-        "name".to_string(),
-        "active_requests".to_string(),
-        "total_requests".to_string(),
-        "rejected_requests".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(TENANTS_COLUMNS);
+    let column_types = ColumnSpec::types(TENANTS_COLUMNS);
 
     let tenants = match state.tenants.lock() {
         Ok(t) => t,
