@@ -2,6 +2,9 @@
 
 // Library code propagates errors; tests may unwrap.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+// Deep async layout queries (e.g. raster COPY driver) exceed the default 128
+// limit on the workspace MSRV (Rust 1.94).
+#![recursion_limit = "256"]
 
 //! NodeDB server core: pgwire / HTTP / native transports, the SQL planner
 //! integration, the SPSC bridge to the Data Plane, all storage engines,
