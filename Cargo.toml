@@ -168,7 +168,7 @@ bytes = "1"
 io-uring = "0.7"
 
 # CRDTs
-loro = "=1.16.2"
+loro = "1"
 
 # Kafka bridge
 rdkafka = { version = "0.39", features = ["cmake-build"] }
