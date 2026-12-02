@@ -17,6 +17,9 @@ pub(super) mod row;
 pub(super) mod types;
 pub(super) mod varlen_named;
 
+#[cfg(test)]
+mod unnamed_chain_tests;
+
 pub use self::continuation::{execute_continuation, execute_varlen_resume};
 pub use self::core::{MatchExecCtx, execute, rows_to_msgpack};
 pub use self::edge_props::StagedEdgeProperties;

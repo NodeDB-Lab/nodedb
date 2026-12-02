@@ -174,6 +174,7 @@ mod graph_insert_edges_batch;
 mod graph_match_authorization;
 mod graph_match_property_projection;
 mod graph_match_return_duplicates;
+mod graph_match_unnamed_chain;
 mod graph_rag_fusion;
 mod graph_rag_fusion_isolation;
 mod graph_rag_fusion_naming;
