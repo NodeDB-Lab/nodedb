@@ -405,6 +405,7 @@ mod sql_group_by_pk_dep;
 mod sql_grouping_sets;
 mod sql_having_group_key;
 mod sql_hybrid_search;
+mod sql_hybrid_search_projection;
 mod sql_index_drop_ddl_forms;
 mod sql_index_lifecycle;
 mod sql_index_lifecycle_restart;

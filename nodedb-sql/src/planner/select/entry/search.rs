@@ -874,7 +874,94 @@ mod tests {
         let plan = plan_select_sql(&format!(
             "SELECT id, {RRF} AS s FROM docs ORDER BY s DESC LIMIT 25"
         ));
+        assert!(matches!(plan, SqlPlan::HybridSearch(_)), "{plan:?}");
         assert_eq!(hybrid_plan(&plan).top_k, 25);
+    }
+
+    #[test]
+    fn hybrid_order_by_score_asc_wraps_in_post_process_sort() {
+        let plan = plan_select_sql(&format!(
+            "SELECT id, title, {RRF} AS score FROM docs ORDER BY score ASC LIMIT 5"
+        ));
+        let SqlPlan::Subquery {
+            input,
+            projection,
+            sort_keys,
+            limit,
+            offset,
+            ..
+        } = &plan
+        else {
+            panic!("expected Subquery post-process tail, got {plan:?}");
+        };
+        assert!(matches!(input.as_ref(), SqlPlan::HybridSearch(h) if h.top_k == 5));
+        assert!(projection.is_empty());
+        assert_eq!((*limit, *offset), (Some(5), 0));
+        assert_eq!(sort_keys.len(), 1);
+        assert!(matches!(
+            &sort_keys[0].expr,
+            SqlExpr::Column { table: None, name } if name == "score"
+        ));
+        assert!(sort_keys[0].ascending);
+        assert!(!sort_keys[0].nulls_first);
+    }
+
+    #[test]
+    fn hybrid_order_by_score_with_secondary_key_wraps_in_post_process_sort() {
+        let plan = plan_select_sql(&format!(
+            "SELECT title, {RRF} AS score FROM docs ORDER BY score DESC, id ASC LIMIT 5"
+        ));
+        let SqlPlan::Subquery {
+            input,
+            projection,
+            sort_keys,
+            limit,
+            ..
+        } = &plan
+        else {
+            panic!("expected Subquery post-process tail, got {plan:?}");
+        };
+        assert!(matches!(input.as_ref(), SqlPlan::HybridSearch(h) if h.top_k == 5));
+        assert!(
+            projection.is_empty(),
+            "hybrid tail must inherit body projection rather than re-evaluating rrf_score"
+        );
+        assert_eq!(*limit, Some(5));
+        assert_eq!(sort_keys.len(), 2);
+        assert!(matches!(
+            &sort_keys[0].expr,
+            SqlExpr::Column { table: None, name } if name == "score"
+        ));
+        assert!(!sort_keys[0].ascending);
+        assert!(matches!(
+            &sort_keys[1].expr,
+            SqlExpr::Column { table: None, name } if name == "id"
+        ));
+        assert!(sort_keys[1].ascending);
+    }
+
+    #[test]
+    fn hybrid_triple_order_by_score_asc_wraps_in_post_process_sort() {
+        let triple = "rrf_score(\
+            vector_distance(emb, [1.0, 0.0]), \
+            bm25_score(title, 'rust'), \
+            graph_score(id, 'n1', depth => 1))";
+        let plan = plan_select_sql(&format!(
+            "SELECT id, {triple} AS score FROM docs ORDER BY score ASC LIMIT 5"
+        ));
+        let SqlPlan::Subquery {
+            input,
+            sort_keys,
+            limit,
+            ..
+        } = &plan
+        else {
+            panic!("expected Subquery post-process tail, got {plan:?}");
+        };
+        assert!(matches!(input.as_ref(), SqlPlan::HybridSearchTriple(h) if h.top_k == 5));
+        assert_eq!(*limit, Some(5));
+        assert_eq!(sort_keys.len(), 1);
+        assert!(sort_keys[0].ascending);
     }
 
     #[test]
