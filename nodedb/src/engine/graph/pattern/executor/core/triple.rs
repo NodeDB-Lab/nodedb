@@ -17,7 +17,9 @@ use crate::engine::graph::pattern::executor::types::{
 };
 use crate::engine::graph::pattern::executor::varlen_named::{self, NameOrId};
 
-use super::binding::{bind_node, binding_compatible, resolve_binding};
+use super::binding::{
+    bind_node, bind_unnamed_parts, bind_unnamed_source, binding_compatible, resolve_binding,
+};
 
 /// Execute a single triple `(src)-[edge]->(dst)` against a binding row.
 ///
@@ -102,6 +104,12 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                 // be dropped by a `WHERE`/projection that references it.
                 let mut source_row = input_row.clone();
                 bind_node(&mut source_row, &triple.src, csr, src_id);
+                bind_unnamed_source(
+                    &mut source_row,
+                    triple,
+                    triple_idx,
+                    csr.node_name_raw(src_id),
+                );
                 state.record_truncation(VarLenResume {
                     triple_idx,
                     source_row,
@@ -119,6 +127,12 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
             if !expansion.boundary.is_empty() && state.is_remote_node.is_some() {
                 let mut source_row = input_row.clone();
                 bind_node(&mut source_row, &triple.src, csr, src_id);
+                bind_unnamed_source(
+                    &mut source_row,
+                    triple,
+                    triple_idx,
+                    csr.node_name_raw(src_id),
+                );
                 varlen_named::record_boundary_resumes(
                     state,
                     triple_idx,
@@ -134,6 +148,14 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                 let mut row = input_row.clone();
                 bind_node(&mut row, &triple.src, csr, src_id);
                 bind_node(&mut row, &triple.dst, csr, dst_id);
+                bind_unnamed_parts(
+                    &mut row,
+                    triple,
+                    triple_idx,
+                    csr.node_name_raw(src_id),
+                    csr.node_name_raw(dst_id),
+                    None,
+                );
                 if let Some(ref edge_name) = triple.edge.name {
                     row.insert(edge_name.clone(), Value::String(path));
                 }
@@ -151,6 +173,14 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                         let mut row = input_row.clone();
                         bind_node(&mut row, &triple.src, csr, src_id);
                         bind_node(&mut row, &triple.dst, csr, dst_id);
+                        bind_unnamed_parts(
+                            &mut row,
+                            triple,
+                            triple_idx,
+                            csr.node_name_raw(src_id),
+                            csr.node_name_raw(dst_id),
+                            None,
+                        );
                         if let Some(ref edge_name) = triple.edge.name {
                             row.insert(edge_name.clone(), Value::String(path));
                         }
@@ -163,6 +193,14 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                         let mut row = input_row.clone();
                         bind_node(&mut row, &triple.src, csr, src_id);
                         overlay_expand::bind_name(&mut row, &triple.dst, &dst_name);
+                        bind_unnamed_parts(
+                            &mut row,
+                            triple,
+                            triple_idx,
+                            csr.node_name_raw(src_id),
+                            &dst_name,
+                            None,
+                        );
                         if let Some(ref edge_name) = triple.edge.name {
                             row.insert(edge_name.clone(), Value::String(path));
                         }
@@ -247,6 +285,14 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                 let mut row = input_row.clone();
                 bind_node(&mut row, &triple.src, csr, src_id);
                 bind_node(&mut row, &triple.dst, csr, dst_id);
+                bind_unnamed_parts(
+                    &mut row,
+                    triple,
+                    triple_idx,
+                    csr.node_name_raw(src_id),
+                    csr.node_name_raw(dst_id),
+                    Some(csr.label_name(lid)),
+                );
                 if let Some(ref edge_name) = triple.edge.name {
                     let src_name = csr.node_name_raw(src_id);
                     let dst_name = csr.node_name_raw(dst_id);

@@ -9,14 +9,19 @@
 //! [`execute_continuation`].
 
 use super::super::ast::{MatchQuery, PatternChain};
-use super::core::{MatchExecCtx, bind_node, binding_compatible, execute_triple};
+use super::core::{
+    MatchExecCtx, bind_node, bind_unnamed_destination, binding_compatible, execute_triple,
+};
 use super::edge_props::EdgeCapture;
 use super::expansion::{VarLenCaps, VarLenCursor, VarLenPattern, resume_variable_length};
 use super::order;
 use super::overlay_expand;
 use super::predicates;
 use super::predicates::PropertyLookup;
-use super::row::{Bound, capture_match_keys, lookup, strip_hidden, visible_fingerprint};
+use super::row::{
+    Bound, attach_match_identity, capture_match_keys, lookup, match_bindings, strip_hidden,
+    visible_fingerprint,
+};
 use super::types::{BindingRow, ContinuationSeed, ExecutionState, MatchOutcome, VarLenResume};
 use super::varlen_named::{self, NameOrId};
 use crate::engine::graph::csr::{CsrIndex, GraphOverlayDelta};
@@ -103,6 +108,15 @@ pub(super) fn finalize_rows(
         )?;
     }
 
+    // The projection drops bindings, and two matches that differ only in a
+    // dropped binding must stay two rows through the coordinator's merge. A
+    // DISTINCT query merges them by design.
+    let identities: Vec<BindingRow> = if query.distinct {
+        Vec::new()
+    } else {
+        rows.iter().map(match_bindings).collect()
+    };
+
     // ORDER BY keys read the bindings, so they are evaluated before the
     // projection drops them, and travel as hidden keys to the coordinator.
     let order_keys = if query.order_by.is_empty() {
@@ -135,6 +149,9 @@ pub(super) fn finalize_rows(
         for (row, keys) in rows.iter_mut().zip(order_keys) {
             order::attach_order_keys(row, keys);
         }
+    }
+    for (row, bindings) in rows.iter_mut().zip(identities) {
+        attach_match_identity(row, bindings);
     }
 
     if query.distinct {
@@ -429,6 +446,12 @@ pub fn execute_varlen_resume<'a>(
         let mut row = resume.source_row.clone();
         bind_source(&mut row);
         bind_node(&mut row, dst_binding, csr, dst_id);
+        bind_unnamed_destination(
+            &mut row,
+            triple,
+            resume.triple_idx,
+            csr.node_name_raw(dst_id),
+        );
         if let Some(ref edge_name) = triple.edge.name {
             row.insert(edge_name.clone(), nodedb_types::Value::String(path));
         }
@@ -446,6 +469,12 @@ pub fn execute_varlen_resume<'a>(
                 let mut row = resume.source_row.clone();
                 bind_source(&mut row);
                 bind_node(&mut row, dst_binding, csr, dst_id);
+                bind_unnamed_destination(
+                    &mut row,
+                    triple,
+                    resume.triple_idx,
+                    csr.node_name_raw(dst_id),
+                );
                 if let Some(ref edge_name) = triple.edge.name {
                     row.insert(edge_name.clone(), nodedb_types::Value::String(path));
                 }
@@ -459,6 +488,7 @@ pub fn execute_varlen_resume<'a>(
                 let mut row = resume.source_row.clone();
                 bind_source(&mut row);
                 overlay_expand::bind_name(&mut row, dst_binding, &dst_name);
+                bind_unnamed_destination(&mut row, triple, resume.triple_idx, &dst_name);
                 if let Some(ref edge_name) = triple.edge.name {
                     row.insert(edge_name.clone(), nodedb_types::Value::String(path));
                 }

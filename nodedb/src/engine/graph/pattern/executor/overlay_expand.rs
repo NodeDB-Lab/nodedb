@@ -28,6 +28,7 @@
 //! locally resolvable.
 
 use super::super::ast::{NodeBinding, PatternTriple};
+use super::core::bind_unnamed_parts;
 use super::edge_props::CrossedEdge;
 use super::row::{Bound, bind_text, lookup};
 use super::types::{BindingRow, ExecutionState, UnresolvedExpansion};
@@ -125,6 +126,14 @@ pub(super) fn expand_triple_overlay(
             let mut row = input_row.clone();
             bind_name(&mut row, &triple.src, src_name);
             bind_name(&mut row, &triple.dst, dst_name);
+            bind_unnamed_parts(
+                &mut row,
+                triple,
+                triple_idx,
+                src_name,
+                dst_name,
+                Some(label),
+            );
             if let Some(ref edge_name) = triple.edge.name {
                 row.insert(
                     edge_name.clone(),

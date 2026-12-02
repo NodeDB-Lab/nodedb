@@ -84,6 +84,73 @@ pub(super) fn capture_match_keys(source: &BindingRow) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// The prefix of the hidden key an unnamed part of a pattern leaves.
+const ANONYMOUS_PREFIX: &str = "\u{0}anonymous:";
+
+/// The hidden key carrying a match's identity: every binding the row held
+/// before projection.
+const MATCH_IDENTITY_KEY: &str = "\u{0}match";
+
+/// What an unnamed part of a pattern triple matched.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Unnamed {
+    Source,
+    Destination,
+    Edge,
+}
+
+impl Unnamed {
+    fn tag(self) -> &'static str {
+        match self {
+            Unnamed::Source => "src",
+            Unnamed::Destination => "dst",
+            Unnamed::Edge => "edge",
+        }
+    }
+}
+
+/// Record on `row` what the unnamed `part` of triple `triple_idx` matched.
+///
+/// A named variable is a binding, so it already tells two matches apart. An
+/// unnamed node, or an edge with no variable and no type, leaves no binding.
+/// Two matches that differ only there would then look alike once the RETURN
+/// list drops the rest, and the coordinator would merge them as one shard
+/// answered twice.
+pub(super) fn bind_unnamed(row: &mut BindingRow, triple_idx: usize, part: Unnamed, matched: &str) {
+    row.insert(
+        format!("{ANONYMOUS_PREFIX}{triple_idx}:{}", part.tag()),
+        Value::String(matched.to_string()),
+    );
+}
+
+/// The entries of `row` that identify its match: every binding and unnamed
+/// slot, and none of the property or ORDER BY keys that ride along.
+pub(super) fn match_bindings(row: &BindingRow) -> BindingRow {
+    row.iter()
+        .filter(|(key, _)| {
+            !key.starts_with(EDGE_PROPERTIES_PREFIX)
+                && !key.starts_with(ORDER_KEY_PREFIX)
+                && key.as_str() != MATCH_IDENTITY_KEY
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Carry the identity of a match on its projected `row`, as a hidden key.
+///
+/// The coordinator merges the rows of every core and shard, and drops a row
+/// equal to an earlier one. Without this key, two matches whose projected
+/// rows are equal merge into one. A row that already shows every binding of
+/// its match needs no key.
+pub(super) fn attach_match_identity(row: &mut BindingRow, bindings: BindingRow) {
+    if bindings
+        .iter()
+        .all(|(key, value)| row.get(key) == Some(value))
+    {
+        return;
+    }
+    row.insert(MATCH_IDENTITY_KEY.to_string(), Value::Object(bindings));
+}
 /// Remove every hidden key: a row that reaches a client carries its
 /// bindings or projected columns only.
 pub(super) fn strip_hidden(row: &mut BindingRow) {
@@ -185,5 +252,70 @@ mod tests {
         strip_hidden(&mut projected);
         assert_eq!(projected.len(), 1);
         assert_eq!(projected["a.id"], Value::Null);
+    }
+
+    /// The bindings of one match before projection.
+    fn bindings(entries: &[(&str, &str)]) -> BindingRow {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), Value::String((*v).to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn two_matches_that_project_alike_keep_distinct_fingerprints() {
+        let first = bindings(&[("a", "x"), ("b", "d")]);
+        let second = bindings(&[("a", "y"), ("b", "d")]);
+        let mut row_one = bindings(&[("b", "d")]);
+        let mut row_two = bindings(&[("b", "d")]);
+        attach_match_identity(&mut row_one, match_bindings(&first));
+        attach_match_identity(&mut row_two, match_bindings(&second));
+        assert_ne!(
+            row_fingerprint(&row_one).unwrap(),
+            row_fingerprint(&row_two).unwrap()
+        );
+        assert_eq!(
+            visible_fingerprint(&row_one).unwrap(),
+            visible_fingerprint(&row_two).unwrap(),
+            "DISTINCT still sees one row"
+        );
+        strip_hidden(&mut row_one);
+        assert_eq!(row_one, bindings(&[("b", "d")]));
+    }
+
+    #[test]
+    fn a_row_that_shows_every_binding_carries_no_identity() {
+        let mut row = bindings(&[("a", "x"), ("b", "d")]);
+        let before = row.clone();
+        attach_match_identity(&mut row, match_bindings(&before));
+        assert_eq!(row, before);
+    }
+
+    #[test]
+    fn an_unnamed_part_of_the_pattern_leaves_a_hidden_slot() {
+        let mut row = bindings(&[("b", "d")]);
+        bind_unnamed(&mut row, 0, Unnamed::Source, "c");
+        let mut shown = bindings(&[("b", "d")]);
+        attach_match_identity(&mut shown, match_bindings(&row));
+        assert!(
+            shown.contains_key(MATCH_IDENTITY_KEY),
+            "the unnamed source is not in the visible row"
+        );
+        let mut other = bindings(&[("b", "d")]);
+        bind_unnamed(&mut other, 0, Unnamed::Source, "b");
+        let mut other_shown = bindings(&[("b", "d")]);
+        attach_match_identity(&mut other_shown, match_bindings(&other));
+        assert_ne!(
+            row_fingerprint(&shown).unwrap(),
+            row_fingerprint(&other_shown).unwrap()
+        );
+    }
+
+    #[test]
+    fn property_and_order_keys_are_not_part_of_the_identity() {
+        let mut row = bindings(&[("a", "x")]);
+        row.insert(edge_properties_key("r"), Value::Object(Default::default()));
+        row.insert(order_key(0), Value::Integer(1));
+        assert_eq!(match_bindings(&row), bindings(&[("a", "x")]));
     }
 }
