@@ -140,7 +140,8 @@ impl CoreLoop {
                 rows.push(RagBindingRow::KnowsCollection);
             }
             for &raw in surrogates {
-                if let Some(name) = partition.node_id_for_surrogate(Surrogate::new(raw)) {
+                if let Some(name) = partition.node_id_for_surrogate(collection, Surrogate::new(raw))
+                {
                     rows.push(RagBindingRow::Bound {
                         name: name.to_string(),
                         surrogate: raw,
@@ -150,7 +151,7 @@ impl CoreLoop {
             for name in names {
                 let bound = partition
                     .local_id_for_node(name)
-                    .map(|local| partition.node_surrogate_raw(local))
+                    .map(|local| partition.node_surrogate_raw(collection, local))
                     .filter(|&raw| raw != 0);
                 if let Some(raw) = bound {
                     rows.push(RagBindingRow::Bound {

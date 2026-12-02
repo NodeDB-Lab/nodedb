@@ -67,9 +67,7 @@ impl CsrIndex {
         } = params;
         let labels = self.label_filter(label_filter);
         let in_bitmap = |id: u32| {
-            frontier_bitmap.is_none_or(|bm| {
-                bm.contains(nodedb_types::Surrogate::new(self.node_surrogate_raw(id)))
-            })
+            frontier_bitmap.is_none_or(|bm| self.node_matches_surrogate_bitmap(None, id, bm))
         };
         let mut visited: HashSet<u32> = HashSet::new();
         let mut frontier: Vec<u32> = Vec::new();
@@ -425,9 +423,9 @@ mod tests {
 
         let mut csr = chain_csr();
         // Assign surrogates: b=10, c=20, d=30. "a" and "e" get no surrogate.
-        csr.set_node_surrogate("b", Surrogate::new(10));
-        csr.set_node_surrogate("c", Surrogate::new(20));
-        csr.set_node_surrogate("d", Surrogate::new(30));
+        csr.set_node_surrogate("", "b", Surrogate::new(10));
+        csr.set_node_surrogate("", "c", Surrogate::new(20));
+        csr.set_node_surrogate("", "d", Surrogate::new(30));
 
         // Bitmap contains only "b" (surrogate 10).
         let mut bm = SurrogateBitmap::new();

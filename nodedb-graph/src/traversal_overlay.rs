@@ -86,9 +86,7 @@ pub(crate) fn traverse_bfs_overlay(
                 && let Some(&node_id) = csr.node_to_id.get(node.as_str())
             {
                 let in_bitmap = |id: u32| {
-                    frontier_bitmap.is_none_or(|bm| {
-                        bm.contains(nodedb_types::Surrogate::new(csr.node_surrogate_raw(id)))
-                    })
+                    frontier_bitmap.is_none_or(|bm| csr.node_matches_surrogate_bitmap(None, id, bm))
                 };
                 csr.record_access(node_id);
                 if want_out {

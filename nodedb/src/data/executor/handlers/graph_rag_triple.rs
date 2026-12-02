@@ -149,7 +149,7 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
         let text_list = text_ranked_list(&text_results, |s| {
-            csr.and_then(|c| c.node_id_for_surrogate(s))
+            csr.and_then(|c| c.node_id_for_surrogate(collection, s))
         });
 
         let graph_expanded_count = hop_distances.len();

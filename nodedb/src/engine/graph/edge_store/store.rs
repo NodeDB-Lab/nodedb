@@ -37,15 +37,16 @@ pub(super) const EDGES: TableDefinition<(u64, u64, &str), &[u8]> = TableDefiniti
 pub(super) const REVERSE_EDGES: TableDefinition<(u64, u64, &str), &[u8]> =
     TableDefinition::new("reverse_edges");
 
-/// Node identity table: `(db, tid, node_name)` → global surrogate.
+/// Node identity table: `(db, tid, collection, node_name)` → global surrogate.
 ///
 /// The CSR is rebuilt from `EDGES` on every open, and the edge record names its
 /// endpoints but says nothing about their global identity. Without this table
 /// the rebuilt index has no surrogate bound to any node until live writes
 /// repopulate it, so every cross-engine read — which meets other engines on the
-/// surrogate — silently sees an empty graph side after a restart. One row per
-/// node, not per edge: identity belongs to the node.
-pub(super) const NODE_SURROGATES: TableDefinition<(u64, u64, &str), u32> =
+/// surrogate — silently sees an empty graph side after a restart. Keyed per
+/// collection so identically named nodes in different collections keep distinct
+/// document surrogates.
+pub(super) const NODE_SURROGATES: TableDefinition<(u64, u64, &str, &str), u32> =
     TableDefinition::new("node_surrogates");
 
 pub(super) fn redb_err<E: std::fmt::Display>(ctx: &str, e: E) -> crate::Error {

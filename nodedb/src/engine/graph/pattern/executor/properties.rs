@@ -115,7 +115,7 @@ fn fetch_node_doc(
     collection: &str,
     node_id: &str,
 ) -> crate::Result<Option<Value>> {
-    let Some(surrogate) = props.csr.node_surrogate(node_id) else {
+    let Some(surrogate) = props.csr.node_surrogate(collection, node_id) else {
         return Ok(None);
     };
     let doc_id = crate::engine::document::store::key::StorageKey::for_surrogate(surrogate);

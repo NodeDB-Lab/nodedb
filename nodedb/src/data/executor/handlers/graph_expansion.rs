@@ -112,7 +112,7 @@ impl CoreLoop {
         let local_seeds: Vec<u32> = match seeds {
             GraphSeeds::Surrogates(s) => s
                 .iter()
-                .filter_map(|&s| partition.local_id_for_surrogate(s))
+                .filter_map(|&s| partition.local_id_for_surrogate(collection, s))
                 .collect(),
             GraphSeeds::Names(names) => names
                 .iter()
@@ -152,13 +152,14 @@ impl CoreLoop {
             );
         }
 
-        Ok(self.resolve_reached(partition, &hops))
+        Ok(self.resolve_reached(partition, collection, &hops))
     }
 
     /// The single name resolution: one lookup per reached node, at the end.
     fn resolve_reached(
         &self,
         partition: &crate::engine::graph::csr::CsrIndex,
+        collection: &str,
         hops: &SurrogateHops,
     ) -> GraphExpansion {
         let mut distances = HashMap::with_capacity(hops.distances.len());
@@ -171,7 +172,7 @@ impl CoreLoop {
                 distances.insert(name.to_string(), depth);
             }
             // `node_surrogate_raw` yields the ZERO sentinel for an unbound node.
-            let raw = partition.node_surrogate_raw(local);
+            let raw = partition.node_surrogate_raw(collection, local);
             if raw != 0 {
                 reached.push((Surrogate::new(raw), depth));
             }

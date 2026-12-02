@@ -192,8 +192,8 @@ fn resolve_sources(
             .label
             .as_ref()
             .is_none_or(|l| csr.node_has_label(id, l));
-        let bitmap_ok = frontier_bitmap
-            .is_none_or(|bm| bm.contains(nodedb_types::Surrogate::new(csr.node_surrogate_raw(id))));
+        let bitmap_ok =
+            frontier_bitmap.is_none_or(|bm| csr.node_matches_surrogate_bitmap(None, id, bm));
         if label_ok && bitmap_ok {
             let name = csr.node_name_raw(id).to_string();
             seen.insert(name.clone());

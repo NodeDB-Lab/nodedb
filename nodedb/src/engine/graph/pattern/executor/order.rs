@@ -273,7 +273,7 @@ mod tests {
         for (node, surrogate, rank) in [("bob", 7, decimal("2.5")), ("carol", 8, Value::Integer(1))]
         {
             let surrogate = nodedb_types::Surrogate::new(surrogate);
-            csr.set_node_surrogate(node, surrogate);
+            csr.set_node_surrogate("col", node, surrogate);
             let body = zerompk::to_msgpack_vec(&Value::Object([("rank".to_string(), rank)].into()))
                 .unwrap();
             sparse

@@ -191,7 +191,7 @@ impl EdgeStore {
                 };
                 let raw = surrogate.as_u32();
                 let prior = surrogates
-                    .insert((d, t, node), raw)
+                    .insert((d, t, edge.collection, node), raw)
                     .map_err(|e| redb_err("insert node surrogate", e))?
                     .map(|prior| prior.value());
                 // A self-loop binds one node twice. Its first prior is the

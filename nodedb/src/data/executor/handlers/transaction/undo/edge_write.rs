@@ -98,7 +98,8 @@ impl CoreLoop {
             match partition.filter(|p| p.contains_node(node)) {
                 Some(p) => prior.surrogates.push((
                     node.to_string(),
-                    p.node_surrogate(node).map_or(0, |s| s.as_u32()),
+                    p.node_surrogate(target.collection, node)
+                        .map_or(0, |s| s.as_u32()),
                 )),
                 None => prior.created_nodes.push(node.to_string()),
             }
@@ -152,7 +153,7 @@ impl CoreLoop {
             .restore_edge_in_collection(&src_id, &label, &dst_id, &collection, csr.weight)
             .map_err(|e| fail(format!("restoring the CSR edge {edge_name}"), e.into()))?;
         for (node, prior) in &csr.surrogates {
-            partition.restore_node_surrogate(node, *prior);
+            partition.restore_node_surrogate(&collection, node, *prior);
         }
         for node in csr.created_nodes.iter().rev() {
             partition
@@ -224,8 +225,8 @@ mod tests {
                 extract_weight_from_properties(props),
             )
             .expect("put CSR edge");
-        partition.set_node_surrogate(src, Surrogate::new(10));
-        partition.set_node_surrogate(dst, Surrogate::new(20));
+        partition.set_node_surrogate("c", src, Surrogate::new(10));
+        partition.set_node_surrogate("c", dst, Surrogate::new(20));
         target.undo(version, csr)
     }
 

@@ -37,8 +37,8 @@ pub(super) fn resolve_binding(
             .label
             .as_ref()
             .is_none_or(|l| csr.node_has_label(id, l));
-        let bitmap_ok = frontier_bitmap
-            .is_none_or(|bm| bm.contains(nodedb_types::Surrogate::new(csr.node_surrogate_raw(id))));
+        let bitmap_ok =
+            frontier_bitmap.is_none_or(|bm| csr.node_matches_surrogate_bitmap(None, id, bm));
         label_ok && bitmap_ok
     })
     .collect()

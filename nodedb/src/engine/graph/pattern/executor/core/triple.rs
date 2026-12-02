@@ -618,10 +618,10 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let (mut csr, store, _dir) = make_social_graph();
         let (sparse, _sdir) = make_sparse();
         // Assign surrogates: alice=1, bob=2, carol=3, dave=4.
-        csr.set_node_surrogate("alice", Surrogate::new(1));
-        csr.set_node_surrogate("bob", Surrogate::new(2));
-        csr.set_node_surrogate("carol", Surrogate::new(3));
-        csr.set_node_surrogate("dave", Surrogate::new(4));
+        csr.set_node_surrogate("col", "alice", Surrogate::new(1));
+        csr.set_node_surrogate("col", "bob", Surrogate::new(2));
+        csr.set_node_surrogate("col", "carol", Surrogate::new(3));
+        csr.set_node_surrogate("col", "dave", Surrogate::new(4));
         // Build the lookup AFTER mutating the CSR so the immutable borrow does
         // not overlap the surrogate assignments above.
         let props = props_for(&sparse, &csr);
@@ -930,8 +930,8 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let (sparse, _sdir) = make_sparse();
         // alice/bob share their surrogate with their stored document (the real
         // keying): node → surrogate → StorageKey → sparse.
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
-        csr.set_node_surrogate("bob", nodedb_types::Surrogate::new(2));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "bob", nodedb_types::Surrogate::new(2));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -978,7 +978,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
 
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "carol")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let ms = 1_700_000_000_123_i64;
         let before = ms * nodedb_types::NANOS_PER_MS + 1;
         let cut = before + 1;
@@ -1046,7 +1046,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     fn property_equals_no_match_returns_empty() {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "carol")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -1083,8 +1083,8 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         // Both nodes have a surrogate, but only alice has a document stored at
         // its surrogate key; bob's surrogate resolves to no stored row → fetch
         // returns None → bob is excluded.
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
-        csr.set_node_surrogate("bob", nodedb_types::Surrogate::new(2));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "bob", nodedb_types::Surrogate::new(2));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -1169,7 +1169,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let (sparse, _sdir) = make_sparse();
         // alice has a surrogate + document; "ghost" is unknown to the CSR so its
         // surrogate resolves to None → missing-document branch.
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         put_node_doc(
             &sparse,
             nodedb_types::Surrogate::new(1),
@@ -1208,7 +1208,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     fn property_projection_returns_stored_values() {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "bob")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -1259,7 +1259,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "bob")]);
         let (sparse, _sdir) = make_sparse();
         // alice has a surrogate but NO document stored at its key → fetch None.
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
 
         let query =
@@ -1290,7 +1290,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     fn property_projection_missing_field_is_null() {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "bob")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -1372,7 +1372,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     fn property_projection_alias_and_identity() {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "bob")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,

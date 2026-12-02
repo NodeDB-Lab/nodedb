@@ -437,7 +437,7 @@ pub(super) mod tests {
     fn node_properties_project_exactly_typed() {
         let (mut csr, store, _dir) = graph();
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let body = zerompk::to_msgpack_vec(&Value::Object(typed())).expect("encode body");
         sparse
             .put(

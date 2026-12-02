@@ -18,10 +18,15 @@ use crate::GraphError;
 const RKYV_MAGIC: &[u8; 6] = b"RKCS1\0";
 /// Format version for rkyv-serialized CSR snapshots.
 ///
-/// A snapshot carries per-edge collection tags and per-node surrogates. A
-/// snapshot of any other version is rejected. The CSR then rebuilds from the
-/// collection-scoped durable edge store.
-pub const CSR_FORMAT_VERSION: u8 = 1;
+/// A snapshot carries per-edge collection tags and per-collection node
+/// surrogates. A snapshot of any other version is rejected. The CSR then
+/// rebuilds from the collection-scoped durable edge store.
+pub const CSR_FORMAT_VERSION: u8 = 2;
+
+struct RestoredSurrogates {
+    collection_surrogates: HashMap<(u32, u32), u32>,
+    surrogate_to_local: HashMap<u32, (u32, u32)>,
+}
 
 /// Errors during CSR checkpoint operations.
 #[derive(Debug, thiserror::Error)]
@@ -55,10 +60,9 @@ struct CsrSnapshotRkyv {
     /// part of the key so per-collection copies of a shared triple tombstone
     /// independently.
     deleted: Vec<(u32, u32, u32, u32)>,
-    /// Per-node global surrogate, parallel to `nodes`. `0` means the node has
-    /// no surrogate bound. The reverse map is rebuilt from this on load rather
-    /// than stored twice.
-    node_surrogates: Vec<u32>,
+    /// Per-collection node surrogates `(collection_id, local_id, raw_surrogate)`.
+    /// The reverse map is rebuilt from this on load rather than stored twice.
+    collection_surrogates: Vec<(u32, u32, u32)>,
     has_weights: bool,
     out_weights: Option<Vec<f64>>,
     in_weights: Option<Vec<f64>>,
@@ -93,7 +97,11 @@ impl CsrIndex {
             buffer_out_collections: self.buffer_out_collections.clone(),
             buffer_in_collections: self.buffer_in_collections.clone(),
             deleted: self.deleted_edges.iter().copied().collect(),
-            node_surrogates: self.node_surrogates.clone(),
+            collection_surrogates: self
+                .collection_surrogates
+                .iter()
+                .map(|(&(cid, local), &raw)| (cid, local, raw))
+                .collect(),
             has_weights: self.has_weights,
             out_weights: self.out_weights.as_ref().map(|w| w.to_vec()),
             in_weights: self.in_weights.as_ref().map(|w| w.to_vec()),
@@ -250,8 +258,11 @@ impl CsrIndex {
         } else {
             vec![Vec::new(); node_count]
         };
-        let (node_surrogates, surrogate_to_local) =
-            Self::restore_surrogates(snap.node_surrogates, node_count);
+        let collection_count = snap.collections.len();
+        let RestoredSurrogates {
+            collection_surrogates,
+            surrogate_to_local,
+        } = Self::restore_surrogates(snap.collection_surrogates, collection_count, node_count);
 
         Some(Self {
             node_to_id,
@@ -281,7 +292,7 @@ impl CsrIndex {
             node_label_bits: vec![0; node_count],
             node_label_to_id: HashMap::new(),
             node_label_names: Vec::new(),
-            node_surrogates,
+            collection_surrogates,
             surrogate_to_local,
             access_counts,
             query_epoch: 0,
@@ -291,22 +302,26 @@ impl CsrIndex {
         })
     }
 
-    /// Rebuild the surrogate table and its reverse index from a snapshot.
-    ///
-    /// A length mismatch means the snapshot's node table and surrogate table
-    /// disagree, so no binding can be trusted; the table is zeroed rather than
-    /// half-applied, which would silently attach a surrogate to the wrong node.
-    fn restore_surrogates(persisted: Vec<u32>, node_count: usize) -> (Vec<u32>, HashMap<u32, u32>) {
-        if persisted.len() != node_count {
-            return (vec![0; node_count], HashMap::new());
-        }
-        let mut reverse = HashMap::with_capacity(persisted.len());
-        for (local, &raw) in persisted.iter().enumerate() {
-            if raw != 0 {
-                reverse.insert(raw, local as u32);
+    /// Rebuild the per-collection surrogate map and its reverse index from a
+    /// snapshot, dropping any zero or out-of-range entries.
+    fn restore_surrogates(
+        persisted: Vec<(u32, u32, u32)>,
+        collection_count: usize,
+        node_count: usize,
+    ) -> RestoredSurrogates {
+        let mut collection_surrogates = HashMap::with_capacity(persisted.len());
+        let mut surrogate_to_local = HashMap::with_capacity(persisted.len());
+        for (cid, local, raw) in persisted {
+            if raw == 0 || (cid as usize) >= collection_count || (local as usize) >= node_count {
+                continue;
             }
+            collection_surrogates.insert((cid, local), raw);
+            surrogate_to_local.insert(raw, (cid, local));
         }
-        (persisted, reverse)
+        RestoredSurrogates {
+            collection_surrogates,
+            surrogate_to_local,
+        }
     }
 
     /// Reconstruct CsrIndex from deserialized snapshot fields.
@@ -356,8 +371,11 @@ impl CsrIndex {
         } else {
             vec![Vec::new(); node_count]
         };
-        let (node_surrogates, surrogate_to_local) =
-            Self::restore_surrogates(snap.node_surrogates, node_count);
+        let collection_count = snap.collections.len();
+        let RestoredSurrogates {
+            collection_surrogates,
+            surrogate_to_local,
+        } = Self::restore_surrogates(snap.collection_surrogates, collection_count, node_count);
 
         Self {
             node_to_id,
@@ -387,7 +405,7 @@ impl CsrIndex {
             node_label_bits: vec![0; node_count],
             node_label_to_id: HashMap::new(),
             node_label_names: Vec::new(),
-            node_surrogates,
+            collection_surrogates,
             surrogate_to_local,
             access_counts,
             query_epoch: 0,
@@ -494,5 +512,55 @@ mod tests {
             Err(other) => panic!("unexpected error: {other}"),
             Ok(_) => panic!("expected UnsupportedVersion error, got Ok"),
         }
+    }
+
+    #[test]
+    fn checkpoint_v2_roundtrips_per_collection_surrogates() {
+        use nodedb_types::Surrogate;
+
+        let mut csr = CsrIndex::new(test_memory());
+        csr.add_edge_in_collection("a", "LINK", "c", "x1").unwrap();
+        csr.add_edge_in_collection("a", "LINK", "c", "x2").unwrap();
+        csr.set_node_surrogate("x1", "a", Surrogate::new(10));
+        csr.set_node_surrogate("x1", "c", Surrogate::new(20));
+        csr.set_node_surrogate("x2", "a", Surrogate::new(110));
+        csr.set_node_surrogate("x2", "c", Surrogate::new(120));
+        csr.compact()
+            .expect("test governor ceiling covers this reservation");
+
+        let bytes = csr
+            .checkpoint_to_bytes()
+            .expect("test governor ceiling covers this reservation");
+        assert_eq!(bytes[6], 2);
+
+        let restored = CsrIndex::from_checkpoint(&bytes, test_memory())
+            .expect("roundtrip")
+            .unwrap();
+        assert_eq!(restored.node_surrogate("x1", "a"), Some(Surrogate::new(10)));
+        assert_eq!(restored.node_surrogate("x1", "c"), Some(Surrogate::new(20)));
+        assert_eq!(
+            restored.node_surrogate("x2", "a"),
+            Some(Surrogate::new(110))
+        );
+        assert_eq!(
+            restored.node_surrogate("x2", "c"),
+            Some(Surrogate::new(120))
+        );
+        assert_eq!(
+            restored.node_id_for_surrogate("x1", Surrogate::new(10)),
+            Some("a")
+        );
+        assert_eq!(
+            restored.node_id_for_surrogate("x2", Surrogate::new(10)),
+            None
+        );
+        assert_eq!(
+            restored.node_id_for_surrogate("x2", Surrogate::new(110)),
+            Some("a")
+        );
+        assert_eq!(
+            restored.node_id_for_surrogate("x1", Surrogate::new(110)),
+            None
+        );
     }
 }

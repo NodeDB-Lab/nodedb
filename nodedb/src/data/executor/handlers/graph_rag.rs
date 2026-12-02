@@ -221,7 +221,9 @@ impl CoreLoop {
                 seeds.push(s);
             }
             let key = match surrogate {
-                Some(s) => RagKey::of_hit(csr.and_then(|c| c.node_id_for_surrogate(s)), s),
+                Some(s) => {
+                    RagKey::of_hit(csr.and_then(|c| c.node_id_for_surrogate(collection, s)), s)
+                }
                 // An entry with no surrogate has no cross-engine identity. It
                 // ranks in the vector leg under a key that matches nothing else.
                 None => RagKey::Unbound(result.id),
