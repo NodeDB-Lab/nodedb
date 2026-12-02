@@ -37,6 +37,15 @@ pub(super) enum StagedInsertRow {
     Staged(Option<Vec<u8>>),
 }
 
+/// Options for [`CoreLoop::stage_point_insert_row`].
+pub(super) struct StageInsertRowOptions<'a> {
+    pub if_absent: bool,
+    pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
+    pub valid_time: ValidTimeBounds,
+    pub retain_body: bool,
+    pub check_unique: bool,
+}
+
 impl CoreLoop {
     pub(in crate::data::executor) fn stage_point_insert(
         &mut self,
@@ -46,24 +55,28 @@ impl CoreLoop {
         rls_write_check: &nodedb_types::RlsWriteCheck,
         valid_time: ValidTimeBounds,
     ) -> Response {
-        match self.stage_point_insert_row(ctx, value, if_absent, rls_write_check, valid_time, false)
-        {
+        let opts = StageInsertRowOptions {
+            if_absent,
+            rls_write_check,
+            valid_time,
+            retain_body: false,
+            check_unique: true,
+        };
+        match self.stage_point_insert_row(ctx, value, &opts) {
             Ok(StagedInsertRow::Skipped) => self.stage_count_response(ctx.task, 0),
             Ok(StagedInsertRow::Staged(_)) => self.stage_count_response(ctx.task, 1),
             Err(e) => self.response_error(ctx.task, e),
         }
     }
 
-    /// Stage one insert row into `txn_overlays`, evaluating PK/UNIQUE,
+    /// Stage one insert row into `txn_overlays`, evaluating PK, optional
+    /// per-row UNIQUE (batch callers defer to one page-wide check),
     /// valid-time bounds, row-image limits, and RLS write policy.
     pub(super) fn stage_point_insert_row(
         &mut self,
         ctx: &StageCtx<'_>,
         value: &[u8],
-        if_absent: bool,
-        rls_write_check: &nodedb_types::RlsWriteCheck,
-        valid_time: ValidTimeBounds,
-        retain_body: bool,
+        opts: &StageInsertRowOptions<'_>,
     ) -> Result<StagedInsertRow, ErrorCode> {
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "document",
@@ -78,7 +91,7 @@ impl CoreLoop {
             .stage_overlay_pk(ctx)
             .and_then(|overlay_pk| self.stage_pk_present(ctx, &storage_key, overlay_pk))?;
         if present {
-            if if_absent {
+            if opts.if_absent {
                 return Ok(StagedInsertRow::Skipped);
             }
             return Err(crate::Error::RejectedConstraint {
@@ -92,15 +105,17 @@ impl CoreLoop {
             .into());
         }
 
-        self.stage_check_unique(ctx, value)?;
+        if opts.check_unique {
+            self.stage_check_unique(ctx, value)?;
+        }
         // An inserted row takes its own interval, never one an earlier
         // version of the key held.
         let body = self.stage_encode_and_put(
             ctx,
             value,
-            rls_write_check,
-            ValidTimeChange::replace_with(valid_time),
-            retain_body,
+            opts.rls_write_check,
+            ValidTimeChange::replace_with(opts.valid_time),
+            opts.retain_body,
         )?;
         Ok(StagedInsertRow::Staged(body))
     }
