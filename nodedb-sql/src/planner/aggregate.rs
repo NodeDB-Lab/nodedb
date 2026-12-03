@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::functions::registry::{FunctionRegistry, SearchTrigger};
 use crate::parser::normalize::normalize_ident;
 use crate::planner::aggregate_clauses::plan_aggregate_clauses;
+use crate::planner::select::helpers::unaliased_item_name;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
 use crate::resolver::expr::convert_expr;
@@ -318,7 +319,7 @@ pub fn extract_aggregates_from_projection(
             // column `count(distinct user_id)` would not resolve to
             // the JSON value stored under `COUNT(DISTINCT user_id)`,
             // and the client would see NULL.
-            ast::SelectItem::UnnamedExpr(expr) => (expr, format!("{expr}").to_lowercase()),
+            ast::SelectItem::UnnamedExpr(expr) => (expr, unaliased_item_name(expr)),
             ast::SelectItem::ExprWithAlias { expr, alias } => (expr, normalize_ident(alias)),
             _ => continue,
         };

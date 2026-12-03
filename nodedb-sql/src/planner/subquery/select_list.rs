@@ -15,6 +15,7 @@ use sqlparser::ast::{self, Expr, SetExpr, Visit, VisitMut, Visitor, VisitorMut};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::normalize_ident;
+use crate::planner::select::helpers::unaliased_item_name;
 use crate::resolver::columns::TableScope;
 use crate::types::SqlCatalog;
 
@@ -197,13 +198,13 @@ fn scalar_item_name(expr: &Expr) -> String {
                     return normalize_ident(last);
                 }
             }
-            ast::SelectItem::UnnamedExpr(inner) => return format!("{inner}").to_lowercase(),
+            ast::SelectItem::UnnamedExpr(inner) => return unaliased_item_name(inner),
             ast::SelectItem::ExprWithAliases { .. }
             | ast::SelectItem::Wildcard(_)
             | ast::SelectItem::QualifiedWildcard(..) => {}
         }
     }
-    format!("{expr}").to_lowercase()
+    unaliased_item_name(expr)
 }
 
 /// Finds a scalar subquery outside a nested query.
