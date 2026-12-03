@@ -239,3 +239,157 @@ async fn columnar_declared_non_id_primary_key_upsert_updates_in_place() {
         rows[0]
     );
 }
+
+// ── `ON CONFLICT` target validation, exhaustive per engine ──────────────────
+
+/// Refuse `sql` and return its SQLSTATE.
+async fn refused_sqlstate(server: &TestServer, sql: &str) -> String {
+    match server.client.simple_query(sql).await {
+        Ok(_) => panic!("expected the statement to be refused: {sql}"),
+        Err(e) => e
+            .as_db_error()
+            .unwrap_or_else(|| panic!("expected DbError for: {sql}"))
+            .code()
+            .code()
+            .to_string(),
+    }
+}
+
+/// Execute `ddl` then seed one row via `seed`.
+async fn setup(server: &TestServer, ddl: &str, seed: &str) {
+    server.exec(ddl).await.unwrap();
+    server.exec(seed).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn columnar_no_declared_key_on_conflict_targets() {
+    let server = TestServer::start().await;
+    setup(
+        &server,
+        "CREATE COLLECTION m_nokey (v INT) WITH (engine='columnar')",
+        "INSERT INTO m_nokey (v) VALUES (1)",
+    )
+    .await;
+
+    server
+        .exec("INSERT INTO m_nokey (v) VALUES (2) ON CONFLICT (id) DO NOTHING")
+        .await
+        .unwrap();
+    server
+        .exec("INSERT INTO m_nokey (v) VALUES (3) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v")
+        .await
+        .unwrap();
+    assert_eq!(
+        server
+            .query_text("SELECT v FROM m_nokey")
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    for bad in [
+        "INSERT INTO m_nokey (v) VALUES (4) ON CONFLICT (v) DO NOTHING",
+        "INSERT INTO m_nokey (v) VALUES (4) ON CONFLICT (v) DO UPDATE SET v = EXCLUDED.v",
+    ] {
+        assert_eq!(refused_sqlstate(&server, bad).await, "0A000", "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn columnar_declared_non_id_primary_key_on_conflict_do_nothing_and_refusals() {
+    let server = TestServer::start().await;
+    setup(
+        &server,
+        "CREATE COLLECTION metrics_dn (sku TEXT PRIMARY KEY, value FLOAT) WITH (engine='columnar')",
+        "INSERT INTO metrics_dn (sku, value) VALUES ('a', 1.0)",
+    )
+    .await;
+
+    server
+        .exec(
+            "INSERT INTO metrics_dn (sku, value) VALUES ('a', 999.0) ON CONFLICT (sku) DO NOTHING",
+        )
+        .await
+        .unwrap();
+    let rows = server
+        .query_rows("SELECT value FROM metrics_dn WHERE sku = 'a'")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![vec!["1".to_string()]]);
+
+    for bad in [
+        "INSERT INTO metrics_dn (sku, value) VALUES ('a', 2.0) ON CONFLICT (value) DO NOTHING",
+        "INSERT INTO metrics_dn (sku, value) VALUES ('a', 2.0) ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value",
+        "INSERT INTO metrics_dn (sku, value) VALUES ('a', 2.0) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO metrics_dn (sku, value) VALUES ('a', 2.0) ON CONFLICT ON CONSTRAINT metrics_dn_pk DO UPDATE SET value = EXCLUDED.value",
+    ] {
+        assert_eq!(refused_sqlstate(&server, bad).await, "0A000", "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spatial_declared_non_id_primary_key_on_conflict_targets() {
+    let server = TestServer::start().await;
+    setup(
+        &server,
+        "CREATE COLLECTION places_oc (code TEXT PRIMARY KEY, geom GEOMETRY SPATIAL_INDEX, label TEXT) WITH (engine='spatial')",
+        "INSERT INTO places_oc (code, geom, label) VALUES ('p1', ST_Point(0.0, 0.0), 'origin')",
+    )
+    .await;
+
+    server
+        .exec("INSERT INTO places_oc (code, geom, label) VALUES ('p1', ST_Point(1.0, 1.0), 'moved') ON CONFLICT (code) DO NOTHING")
+        .await
+        .unwrap();
+    let rows = server
+        .query_rows("SELECT label FROM places_oc WHERE code = 'p1'")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![vec!["origin".to_string()]]);
+
+    for bad in [
+        "INSERT INTO places_oc (code, geom, label) VALUES ('p1', ST_Point(1.0, 1.0), 'moved') ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label",
+        "INSERT INTO places_oc (code, geom, label) VALUES ('p1', ST_Point(1.0, 1.0), 'moved') ON CONFLICT (label) DO NOTHING",
+    ] {
+        assert_eq!(refused_sqlstate(&server, bad).await, "0A000", "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn columnar_composite_primary_key_on_conflict_targets() {
+    let server = TestServer::start().await;
+    setup(
+        &server,
+        "CREATE COLLECTION comp_oc (region TEXT PRIMARY KEY, id INT PRIMARY KEY, x INT) WITH (engine='columnar')",
+        "INSERT INTO comp_oc (region, id, x) VALUES ('eu', 1, 10)",
+    )
+    .await;
+
+    server
+        .exec("INSERT INTO comp_oc (region, id, x) VALUES ('eu', 1, 99) ON CONFLICT (region, id) DO NOTHING")
+        .await
+        .unwrap();
+    let rows = server
+        .query_rows("SELECT x FROM comp_oc WHERE region = 'eu' AND id = 1")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![vec!["10".to_string()]]);
+
+    server
+        .exec("INSERT INTO comp_oc (region, id, x) VALUES ('eu', 1, 42) ON CONFLICT (id, region) DO UPDATE SET x = EXCLUDED.x")
+        .await
+        .unwrap();
+    let rows = server
+        .query_rows("SELECT x FROM comp_oc WHERE region = 'eu' AND id = 1")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![vec!["42".to_string()]]);
+
+    for bad in [
+        "INSERT INTO comp_oc (region, id, x) VALUES ('eu', 1, 99) ON CONFLICT (id) DO UPDATE SET x = EXCLUDED.x",
+        "INSERT INTO comp_oc (region, id, x) VALUES ('eu', 1, 99) ON CONFLICT (region) DO NOTHING",
+    ] {
+        assert_eq!(refused_sqlstate(&server, bad).await, "0A000", "{bad}");
+    }
+}

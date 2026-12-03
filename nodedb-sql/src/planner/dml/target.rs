@@ -11,7 +11,9 @@ use super::super::dml_helpers::{
     coerce_and_check_rows, convert_value_rows, materialize_defaults_in_rows,
 };
 use crate::error::{Result, SqlError};
-use crate::parser::normalize::{normalize_insert_column, normalize_object_name_checked};
+use crate::parser::normalize::{
+    normalize_ident, normalize_insert_column, normalize_object_name_checked,
+};
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
 use crate::resolver::expr::convert_expr;
@@ -113,7 +115,18 @@ pub(super) enum OnConflict {
     DoUpdate(Vec<(String, SqlExpr)>),
 }
 
-pub(super) fn classify_on_conflict(ins: &ast::Insert, scope: &TableScope) -> Result<OnConflict> {
+/// `columns` and `primary_key` name the collection's declared columns and its
+/// resolved primary key — the key set an `ON CONFLICT` target must name. The
+/// engine decides every conflict by the primary key and evaluates no
+/// `DO UPDATE ... WHERE`, so a clause that says otherwise is refused instead
+/// of ignored. Checked for `DO NOTHING` as well as `DO UPDATE`: a target
+/// naming the wrong column is refused either way.
+pub(super) fn classify_on_conflict(
+    ins: &ast::Insert,
+    scope: &TableScope,
+    columns: &[ColumnInfo],
+    primary_key: Option<&str>,
+) -> Result<OnConflict> {
     let Some(on) = ins.on.as_ref() else {
         return Ok(OnConflict::None);
     };
@@ -121,8 +134,19 @@ pub(super) fn classify_on_conflict(ins: &ast::Insert, scope: &TableScope) -> Res
         return Ok(OnConflict::None);
     };
     match &oc.action {
-        ast::OnConflictAction::DoNothing => Ok(OnConflict::DoNothing),
+        ast::OnConflictAction::DoNothing => {
+            check_conflict_target(oc.conflict_target.as_ref(), columns, primary_key)?;
+            Ok(OnConflict::DoNothing)
+        }
         ast::OnConflictAction::DoUpdate(do_update) => {
+            if do_update.selection.is_some() {
+                return Err(SqlError::FeatureNotSupported {
+                    detail: "ON CONFLICT DO UPDATE ... WHERE is not supported: the engine \
+                             cannot leave a conflicting row unchanged on a condition"
+                        .into(),
+                });
+            }
+            check_conflict_target(oc.conflict_target.as_ref(), columns, primary_key)?;
             let mut pairs = Vec::with_capacity(do_update.assignments.len());
             for a in &do_update.assignments {
                 let name = match &a.target {
@@ -139,6 +163,57 @@ pub(super) fn classify_on_conflict(ins: &ast::Insert, scope: &TableScope) -> Res
             }
             Ok(OnConflict::DoUpdate(pairs))
         }
+    }
+}
+
+/// Refuse a conflict target that is not the collection's exact primary key.
+///
+/// Reads each column's `is_primary_key` flag first so both a single natural
+/// key and a composite key match their declared columns rather than a synthetic
+/// surrogate `id`. Falls back to `primary_key` when `columns` is empty (open
+/// schemaless fixtures).
+fn check_conflict_target(
+    target: Option<&ast::ConflictTarget>,
+    columns: &[ColumnInfo],
+    primary_key: Option<&str>,
+) -> Result<()> {
+    let Some(target) = target else {
+        return Ok(());
+    };
+    let mut expected: Vec<&str> = columns
+        .iter()
+        .filter(|c| c.is_primary_key)
+        .map(|c| c.name.as_str())
+        .collect();
+    if expected.is_empty()
+        && let Some(pk) = primary_key
+    {
+        expected.push(pk);
+    }
+    let names_primary_key = match target {
+        // No declared primary key at all (e.g. timeseries): `EngineRules::plan_upsert`
+        // refuses every timeseries `UPSERT`/`ON CONFLICT DO UPDATE` with its own error.
+        ast::ConflictTarget::Columns(_) if expected.is_empty() => true,
+        ast::ConflictTarget::Columns(cols) => {
+            let named: Vec<String> = cols.iter().map(normalize_ident).collect();
+            named.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|pk| named.iter().any(|col| col.eq_ignore_ascii_case(pk)))
+                && named
+                    .iter()
+                    .all(|col| expected.iter().any(|pk| pk.eq_ignore_ascii_case(col)))
+        }
+        ast::ConflictTarget::OnConstraint(_) => false,
+    };
+    if names_primary_key {
+        Ok(())
+    } else {
+        Err(SqlError::FeatureNotSupported {
+            detail: "ON CONFLICT target must be the primary key: the engine decides \
+                     every conflict by the primary key"
+                .into(),
+        })
     }
 }
 
@@ -198,4 +273,120 @@ pub(super) fn column_schema(info: &CollectionInfo) -> Vec<(String, String)> {
         .iter()
         .filter_map(|c| c.raw_type.as_ref().map(|t| (c.name.clone(), t.clone())))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    use super::*;
+
+    fn col(name: &str, is_primary_key: bool) -> ColumnInfo {
+        ColumnInfo {
+            name: name.to_string(),
+            data_type: SqlDataType::String,
+            nullable: !is_primary_key,
+            is_primary_key,
+            default: None,
+            raw_type: None,
+            int_width: None,
+            float_width: None,
+        }
+    }
+
+    fn conflict_target(sql: &str) -> Option<ast::ConflictTarget> {
+        let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("sql parses");
+        let ast::Statement::Insert(ins) = stmts.remove(0) else {
+            panic!("expected insert");
+        };
+        let Some(ast::OnInsert::OnConflict(oc)) = ins.on else {
+            panic!("expected on conflict");
+        };
+        oc.conflict_target
+    }
+
+    #[test]
+    fn natural_key_column_is_accepted_while_surrogate_name_is_refused() {
+        let cols = [col("sku", true), col("v", false)];
+        assert!(
+            check_conflict_target(
+                conflict_target("INSERT INTO t (sku) VALUES ('a') ON CONFLICT (sku) DO NOTHING")
+                    .as_ref(),
+                &cols,
+                Some("id"),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check_conflict_target(
+                conflict_target("INSERT INTO t (sku) VALUES ('a') ON CONFLICT (id) DO NOTHING")
+                    .as_ref(),
+                &cols,
+                Some("id"),
+            ),
+            Err(SqlError::FeatureNotSupported { .. })
+        ));
+    }
+
+    #[test]
+    fn composite_primary_key_requires_the_full_key_column_set() {
+        let cols = [col("region", true), col("id", true), col("x", false)];
+        for ok_sql in [
+            "INSERT INTO t (region, id) VALUES ('eu', 1) ON CONFLICT (region, id) DO NOTHING",
+            "INSERT INTO t (region, id) VALUES ('eu', 1) ON CONFLICT (id, region) DO NOTHING",
+        ] {
+            assert!(
+                check_conflict_target(conflict_target(ok_sql).as_ref(), &cols, Some("id"),).is_ok(),
+                "{ok_sql}"
+            );
+        }
+        for bad_sql in [
+            "INSERT INTO t (region, id) VALUES ('eu', 1) ON CONFLICT (region) DO NOTHING",
+            "INSERT INTO t (region, id) VALUES ('eu', 1) ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO t (region, id) VALUES ('eu', 1) ON CONFLICT (region, region) DO NOTHING",
+            "INSERT INTO t (region, id) VALUES ('eu', 1) ON CONFLICT (region, id, x) DO NOTHING",
+            "INSERT INTO t (region, id) VALUES ('eu', 1) ON CONFLICT ON CONSTRAINT c DO NOTHING",
+        ] {
+            assert!(
+                matches!(
+                    check_conflict_target(conflict_target(bad_sql).as_ref(), &cols, Some("id")),
+                    Err(SqlError::FeatureNotSupported { .. })
+                ),
+                "{bad_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_schema_fallback_and_timeseries_empty_key_behave_cleanly() {
+        assert!(
+            check_conflict_target(
+                conflict_target("INSERT INTO t (id) VALUES ('a') ON CONFLICT (id) DO NOTHING")
+                    .as_ref(),
+                &[],
+                Some("id"),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check_conflict_target(
+                conflict_target("INSERT INTO t (id) VALUES ('a') ON CONFLICT (v) DO NOTHING")
+                    .as_ref(),
+                &[],
+                Some("id"),
+            ),
+            Err(SqlError::FeatureNotSupported { .. })
+        ));
+        let ts_cols = [col("ts", false), col("v", false)];
+        assert!(
+            check_conflict_target(
+                conflict_target("INSERT INTO t (ts) VALUES (1) ON CONFLICT (ts) DO NOTHING")
+                    .as_ref(),
+                &ts_cols,
+                None,
+            )
+            .is_ok()
+        );
+    }
 }
