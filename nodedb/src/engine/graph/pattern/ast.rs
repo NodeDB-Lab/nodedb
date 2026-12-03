@@ -274,6 +274,19 @@ impl MatchQuery {
         out
     }
 
+    /// Whether the query reads a property of a node variable: `a.field` in
+    /// RETURN, ORDER BY or WHERE, where `a` is not a relationship.
+    ///
+    /// A node's document lives on one data plane core and a match can be found
+    /// on another, so such a query finishes on the control plane, after the
+    /// documents of its nodes are fetched.
+    pub fn reads_node_properties(&self) -> bool {
+        let edges = self.bound_edge_names();
+        self.property_accesses()
+            .into_iter()
+            .any(|(binding, _)| !edges.iter().any(|e| e == binding))
+    }
+
     /// The edge variables whose properties the query reads. A row carries
     /// each one's property object from the moment the edge is bound.
     pub fn edge_property_vars(&self) -> std::collections::HashSet<String> {

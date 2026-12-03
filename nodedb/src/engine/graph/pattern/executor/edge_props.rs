@@ -185,8 +185,8 @@ pub(super) mod tests {
 
     use nodedb_types::{DatabaseId, NdbDateTime, TenantId, Value};
 
+    use super::super::core::MatchExecCtx;
     use super::super::core::triple::tests::{make_sparse, props_for, s};
-    use super::super::core::{MatchExecCtx, execute};
     use super::super::expansion::VarLenCaps;
     use super::super::predicates::PropertyLookup;
     use super::super::types::BindingRow;
@@ -264,7 +264,7 @@ pub(super) mod tests {
         props: &PropertyLookup<'_>,
     ) -> Vec<BindingRow> {
         let query = parse(text).expect("parse");
-        execute(
+        super::super::late_tail::execute_and_finish(
             &query,
             MatchExecCtx {
                 csr,
@@ -277,7 +277,6 @@ pub(super) mod tests {
             },
         )
         .expect("execute")
-        .rows
     }
 
     fn by_b(mut rows: Vec<BindingRow>) -> Vec<BindingRow> {

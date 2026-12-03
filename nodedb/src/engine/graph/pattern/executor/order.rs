@@ -289,8 +289,7 @@ mod tests {
         }
         let props = props_for(&sparse, &csr);
         let text = "MATCH (a)-[:KNOWS]->(b) IN 'col' RETURN b, b.rank AS rank ORDER BY rank DESC";
-        let rows =
-            finish_match_rows(&parse(text).unwrap(), run(text, &csr, &store, &props)).unwrap();
+        let rows = run(text, &csr, &store, &props);
         assert_eq!(names(&rows), vec!["bob", "carol"]);
         assert_eq!(rows[0]["rank"], decimal("2.5"));
     }

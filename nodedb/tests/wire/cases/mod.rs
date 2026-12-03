@@ -172,6 +172,7 @@ mod graph_edge_predicate;
 mod graph_edge_write_metrics;
 mod graph_insert_edges_batch;
 mod graph_match_authorization;
+mod graph_match_multicore_properties;
 mod graph_match_property_projection;
 mod graph_match_return_duplicates;
 mod graph_match_unnamed_chain;

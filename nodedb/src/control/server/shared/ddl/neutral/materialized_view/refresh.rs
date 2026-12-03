@@ -117,7 +117,7 @@ pub async fn refresh_materialized_view(
 /// row shape its plan produces: wrapped scan rows (`{id, data: {...}}`)
 /// unwrap to the logical row map, and flat aggregate/join rows stay as
 /// they are. Plain and native rows decode alike.
-async fn execute_select(
+pub(crate) async fn execute_select(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,

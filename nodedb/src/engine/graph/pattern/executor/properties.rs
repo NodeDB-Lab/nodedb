@@ -18,13 +18,68 @@ use super::predicates::{DocumentCut, PropertyLookup};
 use super::row::{Bound, edge_properties, lookup};
 use super::types::BindingRow;
 
+/// Where a query's tail finds the stored document of a node.
+pub(super) trait NodeDocs {
+    /// The `IN '<collection>'` collection, `None` when the query names none.
+    fn collection(&self) -> Option<&str>;
+
+    /// The stored document of `node` in `collection`. `Ok(None)` when the node
+    /// has none.
+    fn node_doc(&self, collection: &str, node: &str) -> crate::Result<Option<Value>>;
+}
+
+impl NodeDocs for PropertyLookup<'_> {
+    fn collection(&self) -> Option<&str> {
+        self.collection
+    }
+
+    fn node_doc(&self, collection: &str, node: &str) -> crate::Result<Option<Value>> {
+        fetch_node_doc(self, collection, node)
+    }
+}
+
+/// Node documents fetched before the tail runs, keyed by node name.
+///
+/// The control plane builds one when a query reads node properties: it asks the
+/// core that owns the collection's documents for every node the matches name.
+#[derive(Debug, Default)]
+pub struct PrefetchedDocs {
+    collection: Option<String>,
+    docs: std::collections::HashMap<String, Value>,
+}
+
+impl PrefetchedDocs {
+    /// An empty set for the query's `IN '<collection>'` collection.
+    pub fn new(collection: Option<String>) -> Self {
+        Self {
+            collection,
+            docs: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Record the stored document of `node`.
+    pub fn insert(&mut self, node: String, doc: Value) {
+        self.docs.insert(node, doc);
+    }
+}
+
+impl NodeDocs for PrefetchedDocs {
+    fn collection(&self) -> Option<&str> {
+        self.collection.as_deref()
+    }
+
+    fn node_doc(&self, _collection: &str, node: &str) -> crate::Result<Option<Value>> {
+        Ok(self.docs.get(node).cloned())
+    }
+}
+
 /// What the query tail reads properties with: which variables are edges,
 /// and how a node's document is found.
 pub(super) struct QueryTail<'a> {
     /// The query's edge variables. A dotted access on one of these reads the
     /// relationship's properties.
     pub edge_vars: &'a HashSet<String>,
-    pub props: &'a PropertyLookup<'a>,
+    pub docs: &'a dyn NodeDocs,
 }
 
 impl QueryTail<'_> {
@@ -41,7 +96,7 @@ impl QueryTail<'_> {
             Bound::Text(name) => name,
         };
         if !self.edge_vars.contains(binding) {
-            return node_property(self.props, name, field);
+            return node_property(self.docs, name, field);
         }
         match edge_properties(row, binding) {
             Some(Value::Object(fields)) => Ok(fields.get(field).cloned()),
@@ -66,17 +121,17 @@ impl QueryTail<'_> {
 /// `IN '<collection>'` is a `BadRequest`: a property is unresolvable without
 /// one, so it is never a silent NULL.
 pub(super) fn node_property(
-    props: &PropertyLookup<'_>,
+    docs: &dyn NodeDocs,
     node_id: &str,
     field: &str,
 ) -> crate::Result<Option<Value>> {
-    let collection = props.collection.ok_or_else(|| crate::Error::BadRequest {
+    let collection = docs.collection().ok_or_else(|| crate::Error::BadRequest {
         detail: format!(
             "MATCH property `{node_id}.{field}` requires an `IN '<collection>'` clause to \
              resolve node properties"
         ),
     })?;
-    Ok(match fetch_node_doc(props, collection, node_id)? {
+    Ok(match docs.node_doc(collection, node_id)? {
         Some(Value::Object(mut map)) => map.remove(field),
         Some(_) | None => None,
     })

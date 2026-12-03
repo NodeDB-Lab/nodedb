@@ -94,9 +94,17 @@ pub(super) fn finalize_rows(
         query.bound_edge_names().into_iter().collect();
     let tail = predicates::QueryTail {
         edge_vars: &edge_vars,
-        props,
+        docs: props,
     };
+    // A node's document lives on one core and a match can be found on another.
+    // A query that reads node properties finishes on the control plane, which
+    // fetches the documents. This core applies the predicates that read no node
+    // property and hands back the bindings.
+    let defer = query.reads_node_properties();
     for predicate in &query.where_predicates {
+        if defer && predicates::is_node_property_predicate(predicate, &edge_vars) {
+            continue;
+        }
         rows = predicates::apply_predicate(
             &rows,
             predicate,
@@ -106,6 +114,10 @@ pub(super) fn finalize_rows(
             &tail,
             overlay,
         )?;
+    }
+
+    if defer {
+        return Ok(rows);
     }
 
     // The projection drops bindings, and two matches that differ only in a

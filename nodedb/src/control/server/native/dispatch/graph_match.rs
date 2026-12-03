@@ -159,8 +159,11 @@ pub(crate) async fn handle_graph_match(
     // then apply the query's DISTINCT / ORDER BY / OFFSET / LIMIT to the rows
     // and strip their hidden keys. This single-shard path does not consume
     // frontier or resume metadata.
-    let finished = crate::control::server::graph_dispatch::unwrap_match_envelope(&response.payload)
-        .and_then(|envelope| finish_rows(&plan_for_response, &envelope.rows_payload));
+    let finished =
+        match crate::control::server::graph_dispatch::unwrap_match_envelope(&response.payload) {
+            Ok(envelope) => finish_rows(ctx, &plan_for_response, &envelope.rows_payload).await,
+            Err(error) => Err(error),
+        };
     let unwrapped = match finished {
         Ok(payload) => Response {
             payload,
@@ -240,7 +243,7 @@ async fn match_across_shards(
                     .into(),
             },
         ),
-        Ok(outcome) => match finish_rows(plan, &outcome.rows_payload) {
+        Ok(outcome) => match finish_rows(ctx, plan, &outcome.rows_payload).await {
             Ok(payload) => {
                 data_plane_response_to_native(
                     ctx,
@@ -257,18 +260,28 @@ async fn match_across_shards(
 }
 
 /// The merged rows of `plan`'s MATCH with its window applied: DISTINCT,
-/// ORDER BY, OFFSET, LIMIT, and no hidden key.
-fn finish_rows(
+/// ORDER BY, OFFSET, LIMIT, and no hidden key. A query that reads node
+/// properties has the documents of its nodes fetched first.
+async fn finish_rows(
+    ctx: &DispatchCtx<'_>,
     plan: &crate::bridge::envelope::PhysicalPlan,
     rows: &crate::bridge::envelope::Payload,
 ) -> crate::Result<crate::bridge::envelope::Payload> {
     let crate::bridge::envelope::PhysicalPlan::Graph(
-        nodedb_physical::physical_plan::GraphOp::Match { query, .. },
+        nodedb_physical::physical_plan::GraphOp::Match { query, scope, .. },
     ) = plan
     else {
         return Err(crate::Error::Internal {
             detail: "a native MATCH built a plan that is not a MATCH".into(),
         });
     };
-    crate::control::server::graph_dispatch::finish_match_payload(query, rows)
+    crate::control::server::graph_dispatch::finish_match_payload(
+        ctx.state,
+        ctx.identity,
+        ctx.database_id(),
+        query,
+        rows,
+        crate::control::server::graph_dispatch::DocCut::of_scope(scope),
+    )
+    .await
 }

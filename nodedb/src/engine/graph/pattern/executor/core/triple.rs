@@ -332,6 +332,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     use crate::engine::graph::pattern::compiler::parse;
     use crate::engine::graph::pattern::executor::core::{MatchExecCtx, execute, rows_to_msgpack};
     use crate::engine::graph::pattern::executor::expansion;
+    use crate::engine::graph::pattern::executor::late_tail::execute_and_finish;
     use crate::engine::graph::pattern::executor::predicates::{
         PropertyLookup, check_property_for_test as check,
     };
@@ -994,7 +995,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a.age = '30' RETURN a, b").unwrap();
         assert_eq!(query.collection.as_deref(), Some("col"));
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1006,8 +1007,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1, "only alice(age=30) matches");
         assert_eq!(rows[0]["a"], s("alice"));
@@ -1065,7 +1065,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 },
                 ..props_for(&sparse, &csr)
             };
-            execute(
+            execute_and_finish(
                 &query,
                 MatchExecCtx {
                     csr: &csr,
@@ -1078,7 +1078,6 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 },
             )
             .unwrap()
-            .rows
             .len()
         };
         assert_eq!(admins_at(Some(cut)), 1, "the version before the cut holds");
@@ -1102,7 +1101,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
 
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a.age = '99' RETURN a, b").unwrap();
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1114,8 +1113,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
         assert!(rows.is_empty(), "no node has age=99; got {rows:?}");
     }
 
@@ -1140,7 +1138,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
 
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a.age >= '20' RETURN a, b").unwrap();
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1152,8 +1150,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
         assert_eq!(rows.len(), 1, "bob has no document so is excluded");
         assert_eq!(rows[0]["a"], s("alice"));
     }
@@ -1186,7 +1183,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let query = parse("MATCH (a)-[:KNOWS]->(b) WHERE a.age = '30' RETURN a, b").unwrap();
         assert_eq!(query.collection, None);
 
-        let result = execute(
+        let result = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1269,7 +1266,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a = 'alice' RETURN a.name, a.age, b")
                 .unwrap();
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1281,8 +1278,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["a.name"], s("Alice"), "string property projected");
@@ -1311,7 +1307,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a = 'alice' RETURN a.name").unwrap();
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1323,8 +1319,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["a.name"], Value::Null, "absent document → NULL");
@@ -1347,7 +1342,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a = 'alice' RETURN a.age").unwrap();
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1359,8 +1354,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["a.age"], Value::Null, "missing field → NULL");
@@ -1394,7 +1388,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let query = parse("MATCH (a)-[:KNOWS]->(b) WHERE a = 'alice' RETURN a.name").unwrap();
         assert_eq!(query.collection, None);
 
-        let result = execute(
+        let result = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1430,7 +1424,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a = 'alice' RETURN a.name AS who, a")
                 .unwrap();
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1442,8 +1436,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["who"], s("Alice"), "property keyed by alias");

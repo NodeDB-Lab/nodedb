@@ -200,7 +200,16 @@ pub async fn match_query(
                 if outcome.partial {
                     Err(DdlError::new("54001", MATCH_INCOMPLETE_MESSAGE))
                 } else {
-                    match_payload_to_rows(&query, &outcome.rows_payload, &column_names)
+                    match_payload_to_rows(
+                        state,
+                        identity,
+                        database_id,
+                        &query,
+                        &outcome.rows_payload,
+                        &column_names,
+                        graph_dispatch::DocCut::of_temporal(temporal),
+                    )
+                    .await
                 }
             }
             Err(e) => Err(DdlError::from_error(&e)),
@@ -235,7 +244,16 @@ pub async fn match_query(
             if outcome.partial {
                 Err(DdlError::new("54001", MATCH_INCOMPLETE_MESSAGE))
             } else {
-                match_payload_to_rows(&query, &outcome.rows_payload, &column_names)
+                match_payload_to_rows(
+                    state,
+                    identity,
+                    database_id,
+                    &query,
+                    &outcome.rows_payload,
+                    &column_names,
+                    graph_dispatch::DocCut::of_temporal(temporal),
+                )
+                .await
             }
         }
         Err(e) => Err(DdlError::from_error(&e)),
@@ -246,18 +264,33 @@ pub async fn match_query(
 ///
 /// The payload is the native row transport: the rows every core and shard
 /// returned, each a tagged object. The merged rows take the query's DISTINCT,
-/// ORDER BY, OFFSET and LIMIT here (`finish_match_rows`), once. Each cell
-/// keeps its exact type, so a native client reads a Decimal as a Decimal, and
-/// pgwire and HTTP render it at their own boundary. A column a row lacks, and
-/// a variable bound to nothing, is SQL NULL.
-fn match_payload_to_rows(
+/// ORDER BY, OFFSET and LIMIT here, once. A query that reads node properties
+/// first has the documents of its nodes fetched, and its property predicates,
+/// ORDER BY keys and projection run on them (`finish_match_rows_with_docs`).
+/// Each cell keeps its exact type, so a native client reads a Decimal as a
+/// Decimal, and pgwire and HTTP render it at their own boundary. A column a
+/// row lacks, and a variable bound to nothing, is SQL NULL.
+async fn match_payload_to_rows(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
     query: &crate::engine::graph::pattern::ast::MatchQuery,
     payload: &crate::bridge::envelope::Payload,
     column_names: &[String],
+    cut: graph_dispatch::DocCut,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let rows = graph_dispatch::decode_match_rows(payload.as_ref())
-        .and_then(|rows| crate::engine::graph::pattern::executor::finish_match_rows(query, rows))
+    let merged = graph_dispatch::decode_match_rows(payload.as_ref())
         .map_err(|e| DdlError::internal(format!("invalid match result rows: {e}")))?;
+    let rows = graph_dispatch::finish_match_rows_with_docs(
+        state,
+        identity,
+        database_id,
+        query,
+        merged,
+        cut,
+    )
+    .await
+    .map_err(|e| DdlError::from_error(&e))?;
     let out_rows: Vec<ShapedRow> = rows
         .into_iter()
         .map(|fields| {
