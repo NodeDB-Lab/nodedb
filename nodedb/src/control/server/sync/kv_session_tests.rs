@@ -94,6 +94,9 @@ fn duplicate(_write: &KvPushWrite) -> crate::Result<Vec<u8>> {
 fn authenticated() -> SyncSession {
     let mut session = SyncSession::new("kv-push".to_string());
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     session.producer_id = 11;
     session.accepted_epoch = 1;
     session
@@ -345,4 +348,19 @@ async fn an_authorization_refusal_rejects_and_the_next_push_is_answered() {
     let ack = ack_of(session.handle_kv_push(&next, &mock).await);
     assert_eq!(ack.applied_seq, 6);
     assert_eq!(*mock.refused.lock().expect("refused"), vec![5, 6]);
+}
+
+#[tokio::test]
+async fn authenticated_without_tenant_is_fenced_without_dispatch() {
+    let mut session = SyncSession::new("kv-no-tenant".to_string());
+    session.authenticated = true;
+    session.producer_id = 11;
+    session.accepted_epoch = 1;
+    let mock = MockDispatcher::answering(applied_at);
+    let msg = put_msg("k1", kv_row_msgpack("k1", b"v1").expect("row"), 1);
+
+    let ack = ack_of(session.handle_kv_push(&msg, &mock).await);
+    assert_eq!(ack.status, AckStatus::Fenced);
+    assert!(!ack.accepted);
+    assert!(mock.applied.lock().expect("applied").is_empty());
 }

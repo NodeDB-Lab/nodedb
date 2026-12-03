@@ -152,6 +152,9 @@ async fn unauthenticated_returns_fence() {
 async fn keys_frame_dispatches_and_acks() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mock, calls) = MockDispatcher::ok(4);
     let composite = Value::Array(vec![Value::String("eu".into()), Value::Integer(7)]);
     let mut msg = keys_msg("metrics", &[Value::Integer(1), composite.clone()]);
@@ -183,6 +186,9 @@ async fn keys_frame_dispatches_and_acks() {
 async fn truncate_frame_dispatches_and_acks() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mock, calls) = MockDispatcher::ok(1);
 
     let ack = decode_ack(
@@ -208,6 +214,9 @@ async fn truncate_frame_dispatches_and_acks() {
 async fn an_erasing_truncate_carries_its_flag_to_the_dispatch() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mock, calls) = MockDispatcher::ok(1);
     let mut msg = truncate_msg("metrics");
     msg.op = ColumnarDeleteOp::Truncate {
@@ -229,6 +238,9 @@ async fn an_erasing_truncate_carries_its_flag_to_the_dispatch() {
 async fn empty_keys_frame_still_dispatches_for_its_sequence() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mock, calls) = MockDispatcher::ok(3);
     let mut msg = keys_msg("metrics", &[]);
     msg.seq = 3;
@@ -247,6 +259,9 @@ async fn empty_keys_frame_still_dispatches_for_its_sequence() {
 async fn unknown_dispatch_outcome_closes_without_ack() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let mock = MockDispatcher::err();
     let msg = keys_msg("metrics", &[Value::Integer(1)]);
 
@@ -257,6 +272,9 @@ async fn unknown_dispatch_outcome_closes_without_ack() {
 async fn malformed_keys_and_payloads_close_without_ack() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mut mock, calls) = MockDispatcher::ok(1);
     let mut msg = keys_msg("metrics", &[Value::Integer(1)]);
     if let ColumnarDeleteOp::Keys { pks } = &mut msg.op {
@@ -275,6 +293,9 @@ async fn typed_refusal_and_hold_preserve_actual_frontiers() {
     use crate::bridge::envelope::{ErrorCode, SyncHold};
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mut mock, _) = MockDispatcher::ok(1);
     let mut msg = keys_msg("metrics", &[Value::Integer(1)]);
     msg.seq = 5;
@@ -310,6 +331,9 @@ async fn typed_refusal_and_hold_preserve_actual_frontiers() {
 async fn a_refused_erasing_truncate_rejects_at_the_frame_sequence() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mut mock, _) = MockDispatcher::ok(1);
     mock.result = Err(crate::Error::RejectedAuthz {
         tenant_id: TenantId::new(0),
@@ -335,6 +359,9 @@ async fn a_refused_erasing_truncate_rejects_at_the_frame_sequence() {
 async fn a_truncate_under_a_write_policy_rejects_at_the_frame_sequence() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mut mock, _) = MockDispatcher::ok(1);
     mock.result = Err(crate::Error::PolicyUnenforceable {
         detail: "RLS write policy on 'metrics' cannot be enforced for this operation".into(),
@@ -347,4 +374,19 @@ async fn a_truncate_under_a_write_policy_rejects_at_the_frame_sequence() {
     assert!(matches!(ack.status, AckStatus::Rejected { .. }));
     assert_eq!(ack.applied_seq, 9);
     assert_eq!(ack.reject_reason.as_deref(), Some("permission_denied"));
+}
+
+#[tokio::test]
+async fn authenticated_without_tenant_is_fenced_without_dispatch() {
+    let mut session = make_session();
+    session.authenticated = true;
+    session.tenant_id = None;
+    let (mock, calls) = MockDispatcher::ok(0);
+    let msg = keys_msg("metrics", &[Value::Integer(1)]);
+
+    let ack = decode_ack(session.handle_columnar_delete(&msg, &mock).await);
+    assert_eq!(ack.status, AckStatus::Fenced);
+    assert_eq!(ack.accepted, 0);
+    assert_eq!(ack.rejected, 1);
+    assert!(calls.lock().unwrap().is_empty());
 }
