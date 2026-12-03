@@ -250,9 +250,12 @@ fn is_copy_from(tokens: &RouteTokens) -> bool {
     tokens.leads_with(&["COPY"]) && tokens.phrase_at(tokens.skip_name(1), &["FROM"])
 }
 
-/// `<verb> INTO <collection> { ... }`, the object-literal write form.
+/// `<verb> INTO <collection> { ... }` or `[{ ... }, ...]`, the object-literal
+/// write form.
 fn is_object_literal_write(tokens: &RouteTokens, verb: &str) -> bool {
-    tokens.leads_with(&[verb, "INTO"]) && tokens.phrase_at(tokens.skip_name(2), &["{"])
+    tokens.leads_with(&[verb, "INTO"])
+        && (tokens.phrase_at(tokens.skip_name(2), &["{"])
+            || tokens.phrase_at(tokens.skip_name(2), &["["]))
 }
 
 /// `UPSERT INTO <collection> [(columns)] VALUES (...)`.
@@ -301,6 +304,14 @@ mod tests {
         ));
         assert!(is_object_literal_write(
             &RouteTokens::new("upsert into docs {id: 'a'}"),
+            "UPSERT"
+        ));
+        assert!(is_object_literal_write(
+            &RouteTokens::new("INSERT INTO docs [{ id: 'a' }, { id: 'b' }]"),
+            "INSERT"
+        ));
+        assert!(is_object_literal_write(
+            &RouteTokens::new("UPSERT INTO docs [{ id: 'a' }, { id: 'b' }]"),
             "UPSERT"
         ));
     }
