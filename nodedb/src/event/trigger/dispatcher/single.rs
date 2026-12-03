@@ -33,6 +33,45 @@ use crate::types::TenantId;
 use super::enqueue::{ActionSource, record_row_failures, record_statement_failures};
 use super::identity::trigger_identity;
 
+/// Statement-granularity firing scope extracted from a single [`WriteEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::event::trigger) struct StatementScope<'a> {
+    pub database_id: crate::types::DatabaseId,
+    pub tenant_id: TenantId,
+    pub collection: &'a str,
+    pub event: crate::control::trigger::DmlEvent,
+    pub mode: TriggerExecutionMode,
+}
+
+/// Execution mode and bare catalog collection for a triggerable `WriteEvent`.
+fn trigger_target(event: &WriteEvent) -> Option<(TriggerExecutionMode, &str)> {
+    let mode = match event.source {
+        EventSource::User | EventSource::ImplicitClient => TriggerExecutionMode::Async,
+        EventSource::Deferred => TriggerExecutionMode::Deferred,
+        EventSource::Trigger
+        | EventSource::RaftFollower
+        | EventSource::CrdtSync
+        | EventSource::Restore => return None,
+    };
+    let collection =
+        event.routed_collection(crate::event::unrouted::UnroutedConsumer::TriggerDispatcher)?;
+    Some((mode, collection))
+}
+
+/// Return the statement-trigger scope of `event`, or `None` when the event
+/// does not drive statement triggers.
+pub(in crate::event::trigger) fn statement_scope(event: &WriteEvent) -> Option<StatementScope<'_>> {
+    let (mode, collection) = trigger_target(event)?;
+    let dml_event = dml_event_of(&event.op)?;
+    Some(StatementScope {
+        database_id: event.database_id,
+        tenant_id: event.tenant_id,
+        collection,
+        event: dml_event,
+        mode,
+    })
+}
+
 /// Dispatch a `WriteEvent` to matching AFTER triggers.
 ///
 /// Fires only for `EventSource::User` / `Deferred`. Trigger and replicated
@@ -45,30 +84,31 @@ pub async fn dispatch_triggers(
     state: &Arc<SharedState>,
     queue: &mut ActionRetryQueue,
 ) {
-    let mode_filter = match event.source {
-        EventSource::User | EventSource::ImplicitClient => Some(TriggerExecutionMode::Async),
-        EventSource::Deferred => Some(TriggerExecutionMode::Deferred),
-        EventSource::Trigger
-        | EventSource::RaftFollower
-        | EventSource::CrdtSync
-        | EventSource::Restore => {
+    dispatch_event_triggers(event, state, queue, true).await;
+}
+
+/// Dispatch a `WriteEvent` to matching AFTER ROW triggers, and to AFTER
+/// STATEMENT triggers when `fire_statement` is true.
+pub(in crate::event::trigger) async fn dispatch_event_triggers(
+    event: &WriteEvent,
+    state: &Arc<SharedState>,
+    queue: &mut ActionRetryQueue,
+    fire_statement: bool,
+) {
+    let Some((mode, collection)) = trigger_target(event) else {
+        if !matches!(
+            event.source,
+            EventSource::User | EventSource::ImplicitClient | EventSource::Deferred
+        ) {
             trace!(
                 source = %event.source,
                 collection = %event.collection,
                 "skipping trigger dispatch for non-triggerable event source"
             );
-            return;
         }
-    };
-
-    // Triggers are registered under the bare catalog name. An event whose
-    // name is not qualified for its database names no collection a trigger
-    // is on.
-    let Some(collection) =
-        event.routed_collection(crate::event::unrouted::UnroutedConsumer::TriggerDispatcher)
-    else {
         return;
     };
+    let mode_filter = Some(mode);
 
     let identity = trigger_identity(event.tenant_id);
     let op_str = event.op.to_string();
@@ -143,6 +183,10 @@ pub async fn dispatch_triggers(
             old_fields.as_ref(),
             queue,
         );
+    }
+
+    if !fire_statement {
+        return;
     }
 
     // STATEMENT triggers are a separate action from the ROW triggers of the
@@ -387,3 +431,7 @@ mod tests {
         assert!(super::row_fields(None, "a").expect("no image").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "single_statement_tests.rs"]
+mod statement_tests;

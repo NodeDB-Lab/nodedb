@@ -20,7 +20,10 @@ use super::parse::ParsedInsert;
 use super::parse::{
     authorize_write_target, parse_write_statement, plan_and_dispatch, rows_to_insert_sqls,
 };
-use super::triggers::{fire_before_triggers, fire_instead_triggers, fire_sync_after_triggers};
+use super::triggers::{
+    fire_before_triggers, fire_instead_triggers, fire_sync_after_statement_triggers,
+    fire_sync_after_triggers,
+};
 use crate::control::trigger::statement_txn::{fires_joined_body, in_block, with_statement_txn};
 use crate::control::trigger::{DmlEvent, SyncFire, TriggerScope};
 
@@ -118,6 +121,9 @@ async fn insert_parsed(
         });
     }
     if prepared.is_empty() {
+        if replaced > 0 {
+            fire_sync_after_statement_triggers(fire, coll_name).await?;
+        }
         return Ok(vec![insert_status(replaced)]);
     }
 
@@ -222,6 +228,7 @@ async fn insert_parsed(
         fire_sync_after_triggers(batch_fire, coll_name, &row.fields).await?;
         insert_row_vectors(&vectors, row.doc_id, &row.fields).await?;
     }
+    fire_sync_after_statement_triggers(batch_fire, coll_name).await?;
 
     if !returned_rows.is_empty() {
         return Ok(returned_rows);
