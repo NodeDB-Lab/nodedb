@@ -123,6 +123,16 @@ impl CoreLoop {
                     },
                 );
             }
+            // A put or rewrite must not write into a table key held by
+            // another collection, tenant, or database.
+            if let KvResolvedMutation::Put { collection, .. }
+            | KvResolvedMutation::Rewrite { collection, .. } = mutation
+                && let Err(e) =
+                    self.kv_engine
+                        .check_collection_identity(did, tid, collection.as_str())
+            {
+                return self.response_error(task, e);
+            }
         }
 
         for mutation in mutations {

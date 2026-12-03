@@ -77,6 +77,18 @@ impl CoreLoop {
                 surrogate,
             })
             .collect();
+        if let Err(conflict) =
+            self.kv_engine
+                .check_collection_identity(database_id, tenant_id, &collection)
+        {
+            self.replay_record_unapplied(
+                "kv",
+                "restore_identity",
+                record_lsn,
+                &conflict.to_string(),
+            );
+            return Some(0);
+        }
         // The ended versions merge only where they overlap nothing the key
         // holds. The live row's install truncates no interval a restored
         // version reaches, since every one ends at or below the live row's
@@ -138,11 +150,15 @@ impl CoreLoop {
                 return Some(0);
             }
         }
-        if let Err(overlap) =
+        if let Err(error) =
             self.kv_engine
                 .restore_key_history(database_id, tenant_id, &collection, &key, versions)
         {
-            self.replay_record_unapplied("kv", "restore_overlap", record_lsn, &overlap.to_string());
+            let stage = match error {
+                crate::engine::kv::KvRestoreHistoryError::Overlap(_) => "restore_overlap",
+                crate::engine::kv::KvRestoreHistoryError::IdentityConflict(_) => "restore_identity",
+            };
+            self.replay_record_unapplied("kv", stage, record_lsn, &error.to_string());
             return Some(0);
         }
         // The destination held the key past the backup's newest version: the
@@ -378,6 +394,21 @@ mod tests {
         assert_eq!(
             (fresh.value.as_slice(), fresh.sys_from),
             (&b"source"[..], 100)
+        );
+    }
+
+    #[test]
+    fn kv_restore_identity_conflict_halts_replay_without_swallowing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        core.kv_engine
+            .seed_conflicting_identity_for_test(0, TID, "cache", 0, 99, "held");
+        let record = redo_record(10);
+        core.replay_transaction_redo_wal(std::slice::from_ref(&record), 1, &TombstoneSet::new())
+            .expect("replay result");
+        assert!(
+            core.replay_halted(),
+            "identity conflict during KV restore replay must halt instead of swallowing"
         );
     }
 }

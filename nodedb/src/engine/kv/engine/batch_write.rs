@@ -16,6 +16,7 @@ impl KvEngine {
     /// [`KvWriteRefusal`] before any entry is written.
     pub fn batch_put(&mut self, params: KvBatchPutParams<'_>) -> Result<usize, KvWriteRefusal> {
         check_batch(&params)?;
+        self.check_collection_identity(params.database_id, params.tenant_id, params.collection)?;
         let KvBatchPutParams {
             database_id,
             tenant_id,
@@ -61,6 +62,7 @@ impl KvEngine {
         expire_at_ms: u64,
     ) -> Result<usize, KvWriteRefusal> {
         check_batch(&params)?;
+        self.check_collection_identity(params.database_id, params.tenant_id, params.collection)?;
         let KvBatchPutParams {
             database_id,
             tenant_id,

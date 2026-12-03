@@ -74,11 +74,21 @@ impl From<crate::engine::kv::KvRowTooLarge> for Error {
     }
 }
 
+/// A table-key identity conflict in the KV engine (`table_key` collision).
+impl From<crate::engine::kv::KvIdentityConflict> for Error {
+    fn from(e: crate::engine::kv::KvIdentityConflict) -> Self {
+        Error::Internal {
+            detail: e.to_string(),
+        }
+    }
+}
+
 impl From<crate::engine::kv::KvWriteRefusal> for Error {
     fn from(e: crate::engine::kv::KvWriteRefusal) -> Self {
         match e {
             crate::engine::kv::KvWriteRefusal::Unbound(e) => e.into(),
             crate::engine::kv::KvWriteRefusal::RowTooLarge(e) => e.into(),
+            crate::engine::kv::KvWriteRefusal::IdentityConflict(e) => e.into(),
         }
     }
 }
@@ -90,6 +100,15 @@ impl From<crate::engine::kv::KvHistoryOverlap> for Error {
         Error::RejectedPrevalidation {
             constraint: "kv_history_overlap".into(),
             reason: e.to_string(),
+        }
+    }
+}
+
+impl From<crate::engine::kv::KvRestoreHistoryError> for Error {
+    fn from(e: crate::engine::kv::KvRestoreHistoryError) -> Self {
+        match e {
+            crate::engine::kv::KvRestoreHistoryError::Overlap(e) => e.into(),
+            crate::engine::kv::KvRestoreHistoryError::IdentityConflict(e) => e.into(),
         }
     }
 }

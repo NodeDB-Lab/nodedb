@@ -68,9 +68,13 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
 
-        let backfilled = self
+        let backfilled = match self
             .kv_engine
-            .register_sorted_index(did, tid, collection, def);
+            .register_sorted_index(did, tid, collection, def)
+        {
+            Ok(backfilled) => backfilled,
+            Err(e) => return self.response_error(task, e),
+        };
 
         let result = serde_json::json!({
             "index": index_name,

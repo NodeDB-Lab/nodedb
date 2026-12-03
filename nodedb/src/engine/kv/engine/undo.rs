@@ -10,24 +10,24 @@
 
 use super::KvEngine;
 use super::reads::{KvEntryImage, KvKeyRef};
-use crate::engine::kv::UnboundKvWrite;
 use crate::engine::kv::engine_helpers::{
     decode_document, expiry_key, extract_all_field_values_from_msgpack, table_key,
 };
 use crate::engine::kv::entry::NO_EXPIRY;
 use crate::engine::kv::hash_table::LiveVersion;
+use crate::engine::kv::{KvWriteRefusal, UnboundKvWrite};
 
 impl KvEngine {
     /// Put `target` back to the state it held before one write. `prior` is
     /// the live version the key stored before the write
     /// ([`KvEngine::stored_image`]), `None` when it stored none. Writes of a
-    /// key reverse newest first. A `prior` with no bound surrogate is
-    /// refused and nothing changes.
+    /// key reverse newest first. A `prior` with no bound surrogate, or a
+    /// colliding table identity, is refused and nothing changes.
     pub fn restore_key_version(
         &mut self,
         target: KvKeyRef<'_>,
         prior: Option<&KvEntryImage>,
-    ) -> Result<(), UnboundKvWrite> {
+    ) -> Result<(), KvWriteRefusal> {
         let KvKeyRef {
             database_id,
             tenant_id,
@@ -38,9 +38,11 @@ impl KvEngine {
             UnboundKvWrite::check(collection, prior.surrogate)?;
         }
         let tkey = table_key(database_id, tenant_id, collection);
+        self.check_table_identity(tkey, database_id, tenant_id, collection)?;
         if prior.is_none() && !self.tables.contains_key(&tkey) {
             return Ok(());
         }
+        self.register_table_identity(tkey, database_id, tenant_id, collection)?;
         let composite = expiry_key(database_id, tenant_id, collection, key);
         let current_meta = self.tables.get(&tkey).and_then(|t| t.get_entry_meta(key));
         if let Some(meta) = current_meta
@@ -49,17 +51,16 @@ impl KvEngine {
             self.expiry.cancel(&composite, meta.expire_at_ms);
         }
 
-        let removed = self
-            .table_for_write_or_create(tkey, database_id, tenant_id, collection)
-            .restore_version(
-                key,
-                prior.map(|p| LiveVersion {
-                    value: &p.value,
-                    expire_at_ms: p.expire_at_ms,
-                    surrogate: p.surrogate,
-                    sys_from: p.sys_from,
-                }),
-            );
+        let table = self.table_for_write_or_create(tkey, database_id, tenant_id, collection)?;
+        let removed = table.restore_version(
+            key,
+            prior.map(|p| LiveVersion {
+                value: &p.value,
+                expire_at_ms: p.expire_at_ms,
+                surrogate: p.surrogate,
+                sys_from: p.sys_from,
+            }),
+        );
         self.recharge_table(tkey);
 
         if let Some(prior) = prior

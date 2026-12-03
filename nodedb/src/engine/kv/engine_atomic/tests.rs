@@ -457,3 +457,37 @@ fn getset_existing_key() {
     let val = engine.get(0, 1, "session", b"tok", 1000);
     assert_eq!(val.as_deref(), Some(b"new-token".as_slice()));
 }
+
+#[test]
+fn atomic_ops_propagate_kv_identity_conflict() {
+    let mut engine = make_engine();
+    engine.seed_conflicting_identity_for_test(0, 2, "colliding", 0, 1, "victim");
+    let conflict_ctx = AtomicKeyCtx {
+        database_id: 0,
+        tenant_id: 2,
+        collection: "colliding",
+        key: b"k",
+        now_ms: 1000,
+        surrogate: row_surrogate(b"k"),
+    };
+    assert!(matches!(
+        engine.incr(conflict_ctx, 1, 0, &RAW, &admit_any),
+        Err(AtomicError::Identity(_))
+    ));
+    assert!(matches!(
+        engine.incr_with_absolute_expiry(conflict_ctx, step(1, 5_000), 9_000, &admit_any),
+        Err(AtomicError::Identity(_))
+    ));
+    assert!(matches!(
+        engine.incr_float(conflict_ctx, "1.5", &RAW, &admit_any),
+        Err(AtomicError::Identity(_))
+    ));
+    assert!(matches!(
+        engine.cas(conflict_ctx, b"", b"v", &admit_any),
+        Err(AtomicError::Identity(_))
+    ));
+    assert!(matches!(
+        engine.getset(conflict_ctx, b"v", &admit_any),
+        Err(AtomicError::Identity(_))
+    ));
+}

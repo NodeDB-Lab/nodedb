@@ -16,6 +16,9 @@ impl KvEngine {
         collection: &str,
     ) -> usize {
         let tkey = crate::engine::kv::engine_helpers::table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return 0;
+        }
         let mut removed = 0;
         // Bump before removal so a cached aggregate result computed before the
         // purge is a miss, whether or not the table actually existed.

@@ -27,9 +27,11 @@ impl KvEngine {
         tenant_id: u64,
         collection: &str,
     ) -> Option<i64> {
-        self.tables
-            .get(&table_key(database_id, tenant_id, collection))?
-            .max_ordinal()
+        let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
+        self.tables.get(&tkey)?.max_ordinal()
     }
 
     /// The newest ordinal of every collection that holds a version.

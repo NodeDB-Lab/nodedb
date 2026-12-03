@@ -15,7 +15,9 @@
 //!   rebuild.
 
 use super::index_decode::DecodedKvIndexes;
-use crate::engine::kv::{KvEngine, RestoreCompositeIndexParams, RestoreFieldIndexParams};
+use crate::engine::kv::{
+    KvEngine, KvIdentityConflict, RestoreCompositeIndexParams, RestoreFieldIndexParams,
+};
 
 /// Reinstate every registration on one collection, content included.
 pub(super) fn restore_collection_indexes(
@@ -24,7 +26,7 @@ pub(super) fn restore_collection_indexes(
     tenant_id: u64,
     collection: &str,
     indexes: &DecodedKvIndexes,
-) {
+) -> Result<(), KvIdentityConflict> {
     for field_index in &indexes.fields {
         engine.restore_field_index(RestoreFieldIndexParams {
             database_id,
@@ -34,7 +36,7 @@ pub(super) fn restore_collection_indexes(
             field_position: field_index.field_position,
             coverage: field_index.coverage,
             entries: &field_index.entries,
-        });
+        })?;
     }
 
     for composite in &indexes.composites {
@@ -46,12 +48,13 @@ pub(super) fn restore_collection_indexes(
             field_positions: &composite.field_positions,
             coverage: composite.coverage,
             entries: &composite.entries,
-        });
+        })?;
     }
 
     for sorted in &indexes.sorted {
-        engine.restore_sorted_index(database_id, tenant_id, sorted.def.clone(), &sorted.entries);
+        engine.restore_sorted_index(database_id, tenant_id, sorted.def.clone(), &sorted.entries)?;
     }
+    Ok(())
 }
 
 /// Round-trip tests for the index registrations a KV checkpoint carries.
@@ -166,7 +169,7 @@ mod tests {
                 .expect("a checkpointed row is bound");
         }
         let indexes = decode_kv_indexes(&file.indexes).expect("indexes must decode");
-        restore_collection_indexes(engine, DB, TID, COLL, &indexes);
+        restore_collection_indexes(engine, DB, TID, COLL, &indexes).expect("restore indexes");
     }
 
     /// Export one collection into the on-disk file shape.
@@ -235,16 +238,20 @@ mod tests {
             crate::engine::kv::index::IndexCoverage::SinceRegistration,
         );
 
-        engine.register_index(RegisterIndexParams {
-            database_id: DB,
-            tenant_id: TID,
-            collection: COLL,
-            field: "name",
-            field_position: 0,
-            backfill: true,
-            now_ms: NOW,
-        });
-        engine.register_sorted_index(DB, TID, COLL, leaderboard_def());
+        engine
+            .register_index(RegisterIndexParams {
+                database_id: DB,
+                tenant_id: TID,
+                collection: COLL,
+                field: "name",
+                field_position: 0,
+                backfill: true,
+                now_ms: NOW,
+            })
+            .expect("register index");
+        engine
+            .register_sorted_index(DB, TID, COLL, leaderboard_def())
+            .expect("register sorted index");
 
         put(&mut engine, b"p2", row("bob", 300, "us", "active"), 22);
         put(&mut engine, b"p3", row("carol", 200, "eu", "active"), 33);
@@ -384,15 +391,17 @@ mod tests {
     fn backfill_false_index_stays_partial_across_restore() {
         let mut engine = new_engine();
         put(&mut engine, b"p1", row("alice", 100, "us", "active"), 11);
-        engine.register_index(RegisterIndexParams {
-            database_id: DB,
-            tenant_id: TID,
-            collection: COLL,
-            field: "name",
-            field_position: 0,
-            backfill: false,
-            now_ms: NOW,
-        });
+        engine
+            .register_index(RegisterIndexParams {
+                database_id: DB,
+                tenant_id: TID,
+                collection: COLL,
+                field: "name",
+                field_position: 0,
+                backfill: false,
+                now_ms: NOW,
+            })
+            .expect("register index");
         put(&mut engine, b"p2", row("bob", 300, "us", "active"), 22);
 
         assert!(lookup_name(&engine, "alice").is_empty(), "precondition");
@@ -423,15 +432,17 @@ mod tests {
     #[test]
     fn index_only_collection_survives_with_no_rows() {
         let mut engine = new_engine();
-        engine.register_index(RegisterIndexParams {
-            database_id: DB,
-            tenant_id: TID,
-            collection: COLL,
-            field: "name",
-            field_position: 0,
-            backfill: true,
-            now_ms: NOW,
-        });
+        engine
+            .register_index(RegisterIndexParams {
+                database_id: DB,
+                tenant_id: TID,
+                collection: COLL,
+                field: "name",
+                field_position: 0,
+                backfill: true,
+                now_ms: NOW,
+            })
+            .expect("register index");
 
         let coll = engine
             .live_collections()
@@ -476,7 +487,9 @@ mod tests {
             window_end_ms: 1_700_100_000_000,
         })
         .expect("build windowed def");
-        engine.register_sorted_index(DB, TID, COLL, def);
+        engine
+            .register_sorted_index(DB, TID, COLL, def)
+            .expect("register sorted index");
 
         let file = through_disk(&export_file(&engine, COLL));
         let mut restored = new_engine();

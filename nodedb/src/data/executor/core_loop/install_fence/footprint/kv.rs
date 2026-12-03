@@ -193,12 +193,9 @@ mod tests {
             encoder: crate::engine::kv::sorted_index::key::SortKeyEncoder::new(Vec::new()),
             window: crate::engine::kv::sorted_index::window::WindowConfig::none(),
         };
-        core.kv_engine.register_sorted_index(
-            DatabaseId::DEFAULT.as_u64(),
-            TENANT.as_u64(),
-            "scores",
-            def,
-        );
+        core.kv_engine
+            .register_sorted_index(DatabaseId::DEFAULT.as_u64(), TENANT.as_u64(), "scores", def)
+            .expect("register sorted index");
         let scope = Scope {
             registry: &core,
             ..scope()

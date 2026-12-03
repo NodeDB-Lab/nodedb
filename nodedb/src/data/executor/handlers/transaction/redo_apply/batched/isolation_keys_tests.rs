@@ -116,12 +116,10 @@ fn a_sorted_index_read_waits_on_an_index_of_the_installs_collection() {
                 encoder: SortKeyEncoder::new(Vec::new()),
                 window: WindowConfig::none(),
             };
-            ring.core.kv_engine.register_sorted_index(
-                DatabaseId::DEFAULT.as_u64(),
-                TID,
-                collection,
-                def,
-            );
+            ring.core
+                .kv_engine
+                .register_sorted_index(DatabaseId::DEFAULT.as_u64(), TID, collection, def)
+                .expect("register sorted index");
         }
         ring.push_fill_install();
     };

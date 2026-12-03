@@ -78,7 +78,7 @@ impl CoreLoop {
             return Some(0);
         }
 
-        let backfilled = self.kv_engine.register_index(RegisterIndexParams {
+        let backfilled = match self.kv_engine.register_index(RegisterIndexParams {
             database_id,
             tenant_id,
             collection: &collection,
@@ -86,7 +86,18 @@ impl CoreLoop {
             field_position,
             backfill,
             now_ms,
-        });
+        }) {
+            Ok(count) => count,
+            Err(error) => {
+                self.replay_record_unapplied(
+                    "kv",
+                    "register_index_identity",
+                    record_lsn,
+                    &error.to_string(),
+                );
+                return Some(0);
+            }
+        };
         Some(backfilled)
     }
 
@@ -335,6 +346,134 @@ mod tests {
         assert!(
             lookup_by_name(&h.core, "players", "alice").is_empty(),
             "a dropped index must not return lookups after replay"
+        );
+    }
+
+    #[test]
+    fn identity_conflict_propagates_through_index_and_atomic_handlers_and_replay() {
+        use crate::bridge::envelope::ErrorCode;
+        use crate::data::executor::handlers::kv::atomic::atomic_error_code;
+        use crate::data::executor::handlers::kv::index::KvRegisterIndexParams;
+        use crate::data::executor::handlers::kv::sorted::KvRegisterSortedIndexParams;
+        use crate::engine::kv::{AtomicError, KvIdentityConflict};
+
+        let mut h = make_core();
+        h.core
+            .kv_engine
+            .seed_conflicting_identity_for_test(0, TID, "colliding", 0, 99, "held");
+        let task = CoreLoop::replay_task(
+            TenantId::new(TID),
+            DatabaseId::DEFAULT,
+            VShardId::new(0),
+            PhysicalPlan::Kv(KvOp::Get {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "colliding"),
+                key: b"k".to_vec(),
+                rls_filters: Vec::new(),
+                surrogate_ceiling: None,
+                system_time: nodedb_types::SystemTimeScope::Current,
+            }),
+            None,
+        );
+
+        let idx_resp = h.core.execute_kv_register_index(
+            &task,
+            KvRegisterIndexParams {
+                did: 0,
+                tid: TID,
+                collection: "colliding",
+                field: "name",
+                field_position: 0,
+                backfill: true,
+            },
+        );
+        assert!(matches!(
+            idx_resp.error_code.as_deref(),
+            Some(ErrorCode::Internal { .. })
+        ));
+
+        let sorted_resp = h.core.execute_kv_register_sorted_index(
+            &task,
+            KvRegisterSortedIndexParams {
+                did: 0,
+                tid: TID,
+                collection: "colliding",
+                index_name: "lb",
+                sort_columns: &[("score".into(), "DESC".into())],
+                key_column: "id",
+                window_type: "",
+                window_timestamp_column: "",
+                window_start_ms: 0,
+                window_end_ms: 0,
+            },
+        );
+        assert!(matches!(
+            sorted_resp.error_code.as_deref(),
+            Some(ErrorCode::Internal { .. })
+        ));
+
+        let atomic_code = atomic_error_code(
+            AtomicError::Identity(KvIdentityConflict {
+                database_id: 0,
+                tenant_id: TID,
+                collection: "colliding".into(),
+                held_database_id: 0,
+                held_tenant_id: 99,
+                held_collection: "held".into(),
+            }),
+            "colliding",
+        );
+        assert!(matches!(atomic_code, ErrorCode::Internal { .. }));
+
+        let records = append_via_autocommit(&[PhysicalPlan::Kv(KvOp::RegisterIndex {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "colliding"),
+            field: "name".into(),
+            field_position: 0,
+            backfill: true,
+        })]);
+        h.core.replay_kv_wal(&records, 1, &TombstoneSet::new());
+        assert!(
+            h.core.replay_halted(),
+            "register_index replay must halt on KvIdentityConflict"
+        );
+
+        let mut h2 = make_core();
+        h2.core
+            .kv_engine
+            .seed_conflicting_identity_for_test(0, TID, "colliding", 0, 99, "held");
+        let sorted_recs = append_via_autocommit(&[PhysicalPlan::Kv(KvOp::RegisterSortedIndex {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "colliding"),
+            index_name: "lb".into(),
+            sort_columns: vec![("score".into(), "DESC".into())],
+            key_column: "id".into(),
+            window_type: String::new(),
+            window_timestamp_column: String::new(),
+            window_start_ms: 0,
+            window_end_ms: 0,
+        })]);
+        h2.core.replay_kv_wal(&sorted_recs, 1, &TombstoneSet::new());
+        assert!(
+            h2.core.replay_halted(),
+            "register_sorted_index replay must halt on KvIdentityConflict"
+        );
+
+        let mut h3 = make_core();
+        h3.core
+            .kv_engine
+            .seed_conflicting_identity_for_test(0, TID, "colliding", 0, 99, "held");
+        let incr_recs = append_via_autocommit(&[PhysicalPlan::Kv(KvOp::Incr {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "colliding"),
+            key: b"k".to_vec(),
+            delta: 1,
+            ttl_ms: 0,
+            surrogate: Surrogate::new(5),
+            rls_write_check: nodedb_types::RlsWriteCheck::already_decided_elsewhere(),
+            shape: nodedb_physical::physical_plan::KvCounterShape::Raw,
+        })]);
+        h3.core.replay_kv_wal(&incr_recs, 1, &TombstoneSet::new());
+        assert!(
+            h3.core.replay_halted(),
+            "incr replay must halt on KvIdentityConflict"
         );
     }
 }

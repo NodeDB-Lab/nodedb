@@ -252,6 +252,13 @@ impl CoreLoop {
             self.replay_kv_write_refused("transfer_item", p.record_lsn, e);
             return (0, 0);
         }
+        if let Err(e) =
+            self.kv_engine
+                .check_collection_identity(p.database_id, p.tenant_id, p.dest_collection)
+        {
+            self.replay_kv_write_refused("transfer_item", p.record_lsn, e.into());
+            return (0, 0);
+        }
         self.kv_engine.delete(
             p.database_id,
             p.tenant_id,

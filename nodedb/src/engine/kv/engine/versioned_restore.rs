@@ -2,13 +2,22 @@
 
 //! Reinstating a KV row's versions exactly as a checkpoint recorded them.
 
-use super::KvEngine;
 use super::history_merge::KvHistoryOverlap;
 use super::write_scope::KvWriteScope;
+use super::{KvEngine, KvIdentityConflict};
 use crate::engine::kv::engine_helpers::table_key;
 use crate::engine::kv::hash_table::KvSnapshotTable;
 use crate::engine::kv::history::HistoryVersion;
 use crate::engine::kv::{KvPutParams, KvWriteRefusal};
+
+/// Refusal of [`KvEngine::restore_key_history`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KvRestoreHistoryError {
+    #[error(transparent)]
+    Overlap(#[from] KvHistoryOverlap),
+    #[error(transparent)]
+    IdentityConflict(#[from] KvIdentityConflict),
+}
 
 impl KvEngine {
     /// The tenant-snapshot form of `collection`'s table: every live row at
@@ -19,9 +28,11 @@ impl KvEngine {
         tenant_id: u64,
         collection: &str,
     ) -> Option<KvSnapshotTable> {
-        self.tables
-            .get(&table_key(database_id, tenant_id, collection))
-            .map(|table| table.export_snapshot())
+        let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
+        self.tables.get(&tkey).map(|table| table.export_snapshot())
     }
 
     /// Install a live row whose value was set at ordinal `sys_from`, with
@@ -38,15 +49,22 @@ impl KvEngine {
         expire_at_ms: u64,
         sys_from: i64,
     ) -> Result<(), KvWriteRefusal> {
-        // Both branches install the row, so it is checked before either.
+        // Both branches install the row, so both size and identity are checked
+        // before observing the ordinal or writing.
         KvWriteRefusal::check(
             params.collection,
             params.key,
             params.value,
             params.surrogate,
         )?;
-        self.observe_ordinal(sys_from);
         let tkey = table_key(params.database_id, params.tenant_id, params.collection);
+        self.register_table_identity(
+            tkey,
+            params.database_id,
+            params.tenant_id,
+            params.collection,
+        )?;
+        self.observe_ordinal(sys_from);
         let next = self
             .tables
             .get(&tkey)
@@ -57,7 +75,7 @@ impl KvEngine {
                 params.database_id,
                 params.tenant_id,
                 params.collection,
-            )
+            )?
             .splice_history(
                 params.key,
                 HistoryVersion {
@@ -82,10 +100,10 @@ impl KvEngine {
 
     /// Install the ended versions of `key` a checkpoint or a restore
     /// recorded, by the merge rule of [`KvEngine::merge_key_history`]: a
-    /// version the key already stores installs once, and an overlap refuses
-    /// the whole set with nothing written. The collection's table is created
-    /// when it holds no live row. Every installed ordinal folds into the
-    /// clock.
+    /// version the key already stores installs once, and an overlap or
+    /// table-key conflict refuses the whole set with nothing written. The
+    /// collection's table is created when it holds no live row. Every
+    /// installed ordinal folds into the clock.
     pub fn restore_key_history(
         &mut self,
         database_id: u64,
@@ -93,15 +111,16 @@ impl KvEngine {
         collection: &str,
         key: &[u8],
         versions: Vec<HistoryVersion>,
-    ) -> Result<(), KvHistoryOverlap> {
+    ) -> Result<(), KvRestoreHistoryError> {
+        let tkey = table_key(database_id, tenant_id, collection);
+        self.check_table_identity(tkey, database_id, tenant_id, collection)?;
         let versions = self.merge_key_history(database_id, tenant_id, collection, key, versions)?;
         let Some(newest) = versions.iter().map(|v| v.sys_to).max() else {
             return Ok(());
         };
         self.observe_ordinal(newest);
-        let tkey = table_key(database_id, tenant_id, collection);
-        self.table_for_write_or_create(tkey, database_id, tenant_id, collection)
-            .restore_history(key, versions);
+        let table = self.table_for_write_or_create(tkey, database_id, tenant_id, collection)?;
+        table.restore_history(key, versions);
         self.recharge_table(tkey);
         Ok(())
     }
@@ -115,8 +134,12 @@ impl KvEngine {
         collection: &str,
         key: &[u8],
     ) -> Vec<HistoryVersion> {
+        let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return Vec::new();
+        }
         self.tables
-            .get(&table_key(database_id, tenant_id, collection))
+            .get(&tkey)
             .map(|table| table.history().versions_of(key).to_vec())
             .unwrap_or_default()
     }
@@ -130,9 +153,11 @@ impl KvEngine {
         collection: &str,
         key: &[u8],
     ) -> Option<i64> {
-        self.tables
-            .get(&table_key(database_id, tenant_id, collection))?
-            .newest_ordinal_of(key)
+        let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
+        self.tables.get(&tkey)?.newest_ordinal_of(key)
     }
 
     /// End the live row of `key` at ordinal `sys_to`, as a delete stamped
@@ -146,6 +171,10 @@ impl KvEngine {
         key: &[u8],
         sys_to: i64,
     ) -> bool {
+        let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return false;
+        }
         // The given ordinal stamps the delete whatever scope is open.
         let prior = self.write_scope;
         self.write_scope = KvWriteScope::Fixed(sys_to);
@@ -164,14 +193,16 @@ impl KvEngine {
         collection: &str,
         key: &[u8],
         versions: Vec<HistoryVersion>,
-    ) {
+    ) -> Result<(), KvIdentityConflict> {
         let tkey = table_key(database_id, tenant_id, collection);
+        self.check_table_identity(tkey, database_id, tenant_id, collection)?;
         if versions.is_empty() && !self.tables.contains_key(&tkey) {
-            return;
+            return Ok(());
         }
-        self.table_for_write_or_create(tkey, database_id, tenant_id, collection)
+        self.table_for_write_or_create(tkey, database_id, tenant_id, collection)?
             .replace_history(key, versions);
         self.recharge_table(tkey);
+        Ok(())
     }
 }
 
@@ -292,5 +323,62 @@ mod tests {
             !e.end_live_row_at(0, 1, "c", b"k", 500),
             "no live row is left to end"
         );
+    }
+
+    #[test]
+    fn versioned_restores_propagate_kv_identity_conflict() {
+        let mut e = engine();
+        e.seed_conflicting_identity_for_test(0, 2, "colliding", 0, 1, "victim");
+        let expected = KvIdentityConflict {
+            database_id: 0,
+            tenant_id: 2,
+            collection: "colliding".into(),
+            held_database_id: 0,
+            held_tenant_id: 1,
+            held_collection: "victim".into(),
+        };
+
+        let live_err = e
+            .restore_live_row(
+                KvPutParams {
+                    database_id: 0,
+                    tenant_id: 2,
+                    collection: "colliding",
+                    key: b"k",
+                    value: b"v",
+                    ttl_ms: 0,
+                    now_ms: NOW,
+                    surrogate: Surrogate::new(9),
+                },
+                0,
+                100,
+            )
+            .expect_err("restore_live_row conflict");
+        assert_eq!(live_err, KvWriteRefusal::IdentityConflict(expected.clone()));
+
+        let history_err = e
+            .restore_key_history(
+                0,
+                2,
+                "colliding",
+                b"k",
+                vec![HistoryVersion {
+                    sys_from: 10,
+                    sys_to: 20,
+                    value: b"h".to_vec(),
+                    expire_at_ms: 0,
+                    surrogate: Surrogate::new(9),
+                }],
+            )
+            .expect_err("restore_key_history conflict");
+        assert_eq!(
+            history_err,
+            KvRestoreHistoryError::IdentityConflict(expected.clone())
+        );
+
+        let replace_err = e
+            .replace_key_history(0, 2, "colliding", b"k", Vec::new())
+            .expect_err("replace_key_history conflict");
+        assert_eq!(replace_err, expected);
     }
 }

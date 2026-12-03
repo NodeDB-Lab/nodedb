@@ -83,6 +83,9 @@ impl KvEngine {
             surrogate_ceiling,
         } = params;
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return Ok(Vec::new());
+        }
         let Some(table) = self.tables.get(&tkey) else {
             return Ok(Vec::new());
         };
@@ -265,7 +268,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
         e.put(KvPutParams {
             database_id: 0,
             tenant_id: 1,
@@ -337,7 +341,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
         for i in 0..5u8 {
             let key = [b's', i];
             e.put(KvPutParams {
@@ -477,7 +482,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
         for i in 0..10u8 {
             let key = [b's', i];
             e.put(KvPutParams {

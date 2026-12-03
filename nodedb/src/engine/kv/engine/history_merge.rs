@@ -52,9 +52,12 @@ impl KvEngine {
         key: &[u8],
         versions: Vec<HistoryVersion>,
     ) -> Result<Vec<HistoryVersion>, KvHistoryOverlap> {
-        let table = self
-            .tables
-            .get(&table_key(database_id, tenant_id, collection));
+        let tkey = table_key(database_id, tenant_id, collection);
+        let table = if self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            self.tables.get(&tkey)
+        } else {
+            None
+        };
         let held: &[HistoryVersion] = table.map_or(&[], |t| t.history().versions_of(key));
         let live = table
             .and_then(|t| t.find_entry(key))
@@ -163,6 +166,9 @@ mod tests {
                 vec![version(50, 60, b"x"), version(15, 25, b"y")],
             )
             .expect_err("overlap");
+        let crate::engine::kv::KvRestoreHistoryError::Overlap(refused) = refused else {
+            panic!("expected overlap, got {refused:?}");
+        };
         assert_eq!((refused.held_from, refused.held_to), (10, 20));
         assert_eq!(refused.key, "k");
         assert_eq!(history(&e), vec![(10, 20)], "nothing is written");
@@ -203,6 +209,9 @@ mod tests {
         let live = e
             .restore_key_history(0, 1, "c", b"k", vec![version(90, 110, b"a")])
             .expect_err("overlaps the live row");
+        let crate::engine::kv::KvRestoreHistoryError::Overlap(live) = live else {
+            panic!("expected overlap, got {live:?}");
+        };
         assert_eq!((live.held_from, live.held_to), (100, i64::MAX));
         assert!(
             e.restore_key_history(
