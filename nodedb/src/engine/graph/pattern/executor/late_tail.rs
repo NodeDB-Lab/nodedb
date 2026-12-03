@@ -15,11 +15,17 @@
 use std::collections::{BTreeSet, HashSet};
 
 use super::super::ast::MatchQuery;
+use super::expansion::VarLenCaps;
 use super::order;
-use super::predicates::{self, QueryTail};
+use super::predicates::{self, PropertyLookup, QueryTail};
 use super::properties::PrefetchedDocs;
-use super::row::{Bound, lookup, strip_hidden};
+use super::row::{
+    Bound, attach_match_identity, capture_match_keys, lookup, match_bindings, strip_hidden,
+    visible_fingerprint,
+};
 use super::types::BindingRow;
+use crate::engine::graph::csr::{CsrIndex, GraphOverlayDelta};
+use crate::engine::graph::edge_store::EdgeStore;
 
 /// The names of the nodes whose documents the query tail reads: the value each
 /// row binds to a node variable the query takes a property of.
@@ -40,6 +46,88 @@ pub fn deferred_node_names(query: &MatchQuery, rows: &[BindingRow]) -> BTreeSet<
         }
     }
     names
+}
+
+/// Apply the query tail — WHERE predicates, RETURN projection, DISTINCT,
+/// and this core's share of ORDER BY / OFFSET / LIMIT — to a fully-expanded
+/// set of binding rows.
+pub(super) fn finalize_rows(
+    query: &MatchQuery,
+    mut rows: Vec<BindingRow>,
+    csr: &CsrIndex,
+    edge_store: &EdgeStore,
+    varlen_caps: VarLenCaps,
+    props: &PropertyLookup<'_>,
+    overlay: Option<&GraphOverlayDelta>,
+) -> Result<Vec<BindingRow>, crate::Error> {
+    let edge_vars: std::collections::HashSet<String> =
+        query.bound_edge_names().into_iter().collect();
+    let tail = predicates::QueryTail {
+        edge_vars: &edge_vars,
+        docs: props,
+    };
+    let defer = query.reads_node_properties();
+    for predicate in &query.where_predicates {
+        if defer && predicates::is_node_property_predicate(predicate, &edge_vars) {
+            continue;
+        }
+        rows = predicates::apply_predicate(
+            &rows,
+            predicate,
+            csr,
+            edge_store,
+            varlen_caps,
+            &tail,
+            overlay,
+        )?;
+    }
+    if defer {
+        return Ok(rows);
+    }
+    let identities: Vec<BindingRow> = if query.distinct {
+        Vec::new()
+    } else {
+        rows.iter().map(match_bindings).collect()
+    };
+    let order_keys = if query.order_by.is_empty() {
+        Vec::new()
+    } else {
+        rows.iter()
+            .map(|row| order::order_values(query, &tail, row))
+            .collect::<crate::Result<Vec<_>>>()?
+    };
+    if query.return_columns.is_empty() {
+        rows.iter_mut().for_each(strip_hidden);
+    } else {
+        let match_keys =
+            (!query.distinct).then(|| rows.iter().map(capture_match_keys).collect::<Vec<_>>());
+        rows = predicates::project_columns(&rows, &query.return_columns, &tail)?;
+        if let Some(match_keys) = match_keys {
+            for (row, keys) in rows.iter_mut().zip(match_keys) {
+                row.extend(keys);
+            }
+        }
+    }
+    if !query.order_by.is_empty() {
+        for (row, keys) in rows.iter_mut().zip(order_keys) {
+            order::attach_order_keys(row, keys);
+        }
+    }
+    for (row, bindings) in rows.iter_mut().zip(identities) {
+        attach_match_identity(row, bindings);
+    }
+    if query.distinct {
+        let mut seen = HashSet::new();
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows {
+            if seen.insert(visible_fingerprint(&row)?) {
+                kept.push(row);
+            }
+        }
+        rows = kept;
+    }
+    order::push_down(query, &mut rows);
+    Ok(rows)
 }
 
 /// Finish the bindings of a query that reads node properties, with the

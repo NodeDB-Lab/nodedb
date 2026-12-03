@@ -24,6 +24,23 @@ pub(super) fn router_claims(sql: &str) -> bool {
     crate::control::server::shared::ddl::neutral::router::describe_columns(sql).is_some()
 }
 
+/// Classify a parsed statement as DSL or planned SQL and compute its Describe
+/// result columns.
+pub(super) fn resolve_dsl(
+    sql: &str,
+    result_columns: Vec<ResultColumn>,
+    is_dsl_fallback: bool,
+    substituted_sql: &str,
+) -> (bool, Vec<ResultColumn>) {
+    let is_dsl = router_claims(sql) || (result_columns.is_empty() && is_dsl_fallback);
+    let cols = if is_dsl {
+        dsl_result_columns(substituted_sql)
+    } else {
+        result_columns
+    };
+    (is_dsl, cols)
+}
+
 /// The result columns of the DSL statement `sql`, or an empty list when the
 /// statement returns no rows or no family covers it yet.
 ///

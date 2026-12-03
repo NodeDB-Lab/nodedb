@@ -13,19 +13,12 @@ use super::core::{
     MatchExecCtx, bind_node, bind_unnamed_destination, binding_compatible, execute_triple,
 };
 use super::edge_props::EdgeCapture;
-use super::expansion::{VarLenCaps, VarLenCursor, VarLenPattern, resume_variable_length};
-use super::order;
+use super::expansion::{VarLenCursor, VarLenPattern, resume_variable_length};
 use super::overlay_expand;
-use super::predicates;
-use super::predicates::PropertyLookup;
-use super::row::{
-    Bound, attach_match_identity, capture_match_keys, lookup, match_bindings, strip_hidden,
-    visible_fingerprint,
-};
+use super::row::{Bound, lookup};
 use super::types::{BindingRow, ContinuationSeed, ExecutionState, MatchOutcome, VarLenResume};
 use super::varlen_named::{self, NameOrId};
 use crate::engine::graph::csr::{CsrIndex, GraphOverlayDelta};
-use crate::engine::graph::edge_store::EdgeStore;
 
 /// Chain-execution core: expand a pattern chain's triples starting at
 /// `start_idx`, threading `initial_rows` through each remaining triple.
@@ -73,117 +66,7 @@ pub(super) fn run_chain_from(
     Ok(rows)
 }
 
-/// Apply the query tail — WHERE predicates, RETURN projection, DISTINCT,
-/// and this core's share of ORDER BY / OFFSET / LIMIT — to a fully-expanded
-/// set of binding rows.
-///
-/// This is the shared post-chain finalization step. Both the from-scratch
-/// path (`execute_query`) and the cross-shard resume path
-/// ([`execute_continuation`]) funnel their expanded rows through here so the
-/// tail semantics are identical regardless of where expansion started.
-pub(super) fn finalize_rows(
-    query: &MatchQuery,
-    mut rows: Vec<BindingRow>,
-    csr: &CsrIndex,
-    edge_store: &EdgeStore,
-    varlen_caps: VarLenCaps,
-    props: &PropertyLookup<'_>,
-    overlay: Option<&GraphOverlayDelta>,
-) -> Result<Vec<BindingRow>, crate::Error> {
-    let edge_vars: std::collections::HashSet<String> =
-        query.bound_edge_names().into_iter().collect();
-    let tail = predicates::QueryTail {
-        edge_vars: &edge_vars,
-        docs: props,
-    };
-    // A node's document lives on one core and a match can be found on another.
-    // A query that reads node properties finishes on the control plane, which
-    // fetches the documents. This core applies the predicates that read no node
-    // property and hands back the bindings.
-    let defer = query.reads_node_properties();
-    for predicate in &query.where_predicates {
-        if defer && predicates::is_node_property_predicate(predicate, &edge_vars) {
-            continue;
-        }
-        rows = predicates::apply_predicate(
-            &rows,
-            predicate,
-            csr,
-            edge_store,
-            varlen_caps,
-            &tail,
-            overlay,
-        )?;
-    }
-
-    if defer {
-        return Ok(rows);
-    }
-
-    // The projection drops bindings, and two matches that differ only in a
-    // dropped binding must stay two rows through the coordinator's merge. A
-    // DISTINCT query merges them by design.
-    let identities: Vec<BindingRow> = if query.distinct {
-        Vec::new()
-    } else {
-        rows.iter().map(match_bindings).collect()
-    };
-
-    // ORDER BY keys read the bindings, so they are evaluated before the
-    // projection drops them, and travel as hidden keys to the coordinator.
-    let order_keys = if query.order_by.is_empty() {
-        Vec::new()
-    } else {
-        rows.iter()
-            .map(|row| order::order_values(query, &tail, row))
-            .collect::<crate::Result<Vec<_>>>()?
-    };
-
-    if query.return_columns.is_empty() {
-        // An unprojected row carries its bindings only.
-        rows.iter_mut().for_each(strip_hidden);
-    } else {
-        // A projection can make two different matches look alike, and the
-        // coordinator drops equal rows across shards. Without `DISTINCT`,
-        // each projected row carries its bindings under a hidden prefix so the
-        // coordinator separates a repeated shard answer from a second match.
-        // `DISTINCT` keeps the projected row alone so equal rows merge.
-        let match_keys =
-            (!query.distinct).then(|| rows.iter().map(capture_match_keys).collect::<Vec<_>>());
-        rows = predicates::project_columns(&rows, &query.return_columns, &tail)?;
-        if let Some(match_keys) = match_keys {
-            for (row, keys) in rows.iter_mut().zip(match_keys) {
-                row.extend(keys);
-            }
-        }
-    }
-    if !query.order_by.is_empty() {
-        for (row, keys) in rows.iter_mut().zip(order_keys) {
-            order::attach_order_keys(row, keys);
-        }
-    }
-    for (row, bindings) in rows.iter_mut().zip(identities) {
-        attach_match_identity(row, bindings);
-    }
-
-    if query.distinct {
-        // The canonical encoding sorts every object's keys, so two rows
-        // with equal visible entries in any `HashMap` order are one row.
-        let mut seen = std::collections::HashSet::new();
-        let mut kept = Vec::with_capacity(rows.len());
-        for row in rows {
-            if seen.insert(visible_fingerprint(&row)?) {
-                kept.push(row);
-            }
-        }
-        rows = kept;
-    }
-
-    // This core's share of ORDER BY / OFFSET / LIMIT. The coordinator
-    // applies the window to the merged rows (`order::finish_match_rows`).
-    order::push_down(query, &mut rows);
-    Ok(rows)
-}
+pub(super) use super::late_tail::finalize_rows;
 
 /// Resume a MATCH pattern on THIS shard's CSR starting at `seed.triple_idx`.
 ///

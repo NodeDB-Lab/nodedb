@@ -20,6 +20,7 @@ use nodedb_physical::physical_plan::ColumnarInsertIntent;
 use nodedb_physical::physical_plan::document::UpdateValue;
 
 use super::geometry_prepare::PreparedGeometryRow;
+use super::keep_fresh_system_stamp;
 use super::restore_ingest::schema_row_values;
 use super::schema::{ndb_field_to_value, row_values_to_object};
 use super::search_index::ColumnarSearchRow;
@@ -468,21 +469,6 @@ impl CoreLoop {
             .map(|col| ndb_field_to_value(merged_obj.get(&col.name), col))
             .collect::<Result<Vec<Value>, crate::Error>>()
             .map_err(|e| self.response_error(task, ErrorCode::from(e)))
-    }
-}
-
-/// Copy the incoming row's `_ts_system` stamp onto `merged`, the row an
-/// `ON CONFLICT DO UPDATE` merge built from the prior row. A schema with no
-/// `_ts_system` column is left as it is.
-pub(in crate::data::executor) fn keep_fresh_system_stamp(
-    schema: &ColumnarSchema,
-    incoming: &[Value],
-    merged: &mut [Value],
-) {
-    if let Some(idx) = schema.ts_system_idx()
-        && let (Some(stamp), Some(slot)) = (incoming.get(idx), merged.get_mut(idx))
-    {
-        *slot = stamp.clone();
     }
 }
 
