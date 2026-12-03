@@ -53,7 +53,7 @@ pub(crate) enum AggAccum {
         ss: nodedb_types::approx::SpaceSaving,
         k: usize,
     },
-    /// array_agg: every non-NULL input value. Memory: O(group rows), held
+    /// array_agg: every input value (including NULL). Memory: O(group rows), held
     /// to the group-by memory budget by the spiller, like `count_distinct`.
     ArrayAgg { values: Vec<Value> },
     /// array_agg_distinct: each distinct value once, in first-seen order,
