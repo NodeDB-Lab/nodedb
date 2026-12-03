@@ -16,7 +16,7 @@ use super::order;
 use super::overlay_expand;
 use super::predicates;
 use super::predicates::PropertyLookup;
-use super::row::{Bound, lookup, strip_hidden, visible_fingerprint};
+use super::row::{Bound, capture_match_keys, lookup, strip_hidden, visible_fingerprint};
 use super::types::{BindingRow, ContinuationSeed, ExecutionState, MatchOutcome, VarLenResume};
 use super::varlen_named::{self, NameOrId};
 use crate::engine::graph::csr::{CsrIndex, GraphOverlayDelta};
@@ -117,7 +117,19 @@ pub(super) fn finalize_rows(
         // An unprojected row carries its bindings only.
         rows.iter_mut().for_each(strip_hidden);
     } else {
+        // A projection can make two different matches look alike, and the
+        // coordinator drops equal rows across shards. Without `DISTINCT`,
+        // each projected row carries its bindings under a hidden prefix so the
+        // coordinator separates a repeated shard answer from a second match.
+        // `DISTINCT` keeps the projected row alone so equal rows merge.
+        let match_keys =
+            (!query.distinct).then(|| rows.iter().map(capture_match_keys).collect::<Vec<_>>());
         rows = predicates::project_columns(&rows, &query.return_columns, &tail)?;
+        if let Some(match_keys) = match_keys {
+            for (row, keys) in rows.iter_mut().zip(match_keys) {
+                row.extend(keys);
+            }
+        }
     }
     if !query.order_by.is_empty() {
         for (row, keys) in rows.iter_mut().zip(order_keys) {

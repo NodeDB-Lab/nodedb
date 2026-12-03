@@ -5,6 +5,7 @@
 use nodedb_physical::physical_plan::{GraphReadScope, GraphSystemCut};
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::sparse_body_format::SparseBodyFormat;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::graph::pattern::ast::MatchQuery;
 
@@ -19,6 +20,33 @@ pub(super) struct MatchView<'a> {
     /// The reading transaction's staged edge puts in the collection, for
     /// relationship properties. `None` outside a live transaction read.
     pub(super) staged_edges: Option<crate::engine::graph::pattern::executor::StagedEdgeProperties>,
+    /// The node collection's schema when it stores strict rows (Binary
+    /// Tuples), or `None` for schemaless / unscoped queries.
+    pub(super) strict_schema: Option<nodedb_types::columnar::StrictSchema>,
+}
+
+impl<'a> MatchView<'a> {
+    /// Build the [`PropertyLookup`] for this view's CSR, document cut, strict
+    /// schema, and staged edge overlay.
+    pub(super) fn property_lookup<'p>(
+        &'p self,
+        sparse: &'p crate::engine::sparse::btree::SparseEngine,
+        database_id: u64,
+        tid: u64,
+        edge_cut: GraphReadScope,
+    ) -> crate::engine::graph::pattern::executor::PropertyLookup<'p> {
+        crate::engine::graph::pattern::executor::PropertyLookup {
+            sparse,
+            csr: self.csr,
+            database_id,
+            tenant_id: tid,
+            collection: self.collection.as_deref(),
+            document_cut: self.document_cut,
+            edge_cut,
+            staged_edges: self.staged_edges.as_ref(),
+            strict_schema: self.strict_schema.as_ref(),
+        }
+    }
 }
 
 impl CoreLoop {
@@ -100,12 +128,24 @@ impl CoreLoop {
                 .transpose()?,
             _ => None,
         };
+        let strict_schema = match collection.as_deref() {
+            Some(c) => match self.sparse_body_format(
+                task.request.database_id,
+                crate::types::TenantId::new(tid),
+                c,
+            ) {
+                SparseBodyFormat::Strict(schema) => Some(schema),
+                SparseBodyFormat::Document | SparseBodyFormat::VectorSidecar => None,
+            },
+            None => None,
+        };
         Ok(Some(MatchView {
             csr,
             collection,
             document_cut,
             overlay,
             staged_edges,
+            strict_schema,
         }))
     }
 }

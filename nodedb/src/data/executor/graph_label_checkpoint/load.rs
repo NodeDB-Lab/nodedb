@@ -213,6 +213,7 @@ mod tests {
             document_cut: Default::default(),
             edge_cut: Default::default(),
             staged_edges: None,
+            strict_schema: None,
         };
         let parsed = compiler::parse(query).expect("parse MATCH");
         let mut sources: Vec<String> = execute(

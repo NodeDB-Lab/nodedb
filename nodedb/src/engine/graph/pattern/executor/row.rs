@@ -63,9 +63,25 @@ const HIDDEN_PREFIX: char = '\u{0}';
 /// The prefix of a hidden ORDER BY key.
 const ORDER_KEY_PREFIX: &str = "\u{0}order:";
 
+/// The prefix of a hidden match-identity key.
+///
+/// Non-`DISTINCT` projections attach each visible pre-projection binding under
+/// this prefix so the coordinator's shard-overlap deduplication tells distinct
+/// matches apart even when their projected columns are equal.
+const MATCH_KEY_PREFIX: &str = "\u{0}match:";
+
 /// The hidden key carrying the row's value for ORDER BY column `index`.
 pub(super) fn order_key(index: usize) -> String {
     format!("{ORDER_KEY_PREFIX}{index}")
+}
+
+/// Capture the visible bindings of `source` under [`MATCH_KEY_PREFIX`].
+pub(super) fn capture_match_keys(source: &BindingRow) -> Vec<(String, Value)> {
+    source
+        .iter()
+        .filter(|(name, _)| !name.starts_with(HIDDEN_PREFIX))
+        .map(|(name, value)| (format!("{MATCH_KEY_PREFIX}{name}"), value.clone()))
+        .collect()
 }
 
 /// Remove every hidden key: a row that reaches a client carries its
@@ -134,5 +150,40 @@ mod tests {
         strip_hidden(&mut row);
         assert_eq!(row.len(), 1);
         assert!(edge_properties(&row, "r").is_none());
+    }
+
+    #[test]
+    fn hidden_match_keys_preserve_fingerprint_and_strip() {
+        let mut source = BindingRow::new();
+        bind_text(&mut source, "a", "alice");
+        bind_text(&mut source, "b", "bob");
+        source.insert(edge_properties_key("r"), Value::Object(Default::default()));
+
+        let mut projected = BindingRow::from([("a.id".to_string(), Value::Null)]);
+        projected.extend(capture_match_keys(&source));
+        assert!(projected.contains_key("\u{0}match:a"));
+        assert!(projected.contains_key("\u{0}match:b"));
+        assert!(!projected.contains_key("\u{0}match:\u{0}edge-properties:r"));
+
+        let mut other_source = BindingRow::new();
+        bind_text(&mut other_source, "a", "carol");
+        bind_text(&mut other_source, "b", "dave");
+        let mut other_projected = BindingRow::from([("a.id".to_string(), Value::Null)]);
+        other_projected.extend(capture_match_keys(&other_source));
+
+        assert_ne!(
+            row_fingerprint(&projected).unwrap(),
+            row_fingerprint(&other_projected).unwrap(),
+            "distinct matches must keep distinct fingerprints across projection"
+        );
+        assert_eq!(
+            visible_fingerprint(&projected).unwrap(),
+            visible_fingerprint(&other_projected).unwrap(),
+            "DISTINCT must ignore hidden match keys"
+        );
+
+        strip_hidden(&mut projected);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected["a.id"], Value::Null);
     }
 }

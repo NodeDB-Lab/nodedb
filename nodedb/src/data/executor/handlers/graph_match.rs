@@ -8,7 +8,7 @@ use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::graph::pattern::ast::MatchQuery;
-use crate::engine::graph::pattern::executor::{ContinuationSeed, PropertyLookup, VarLenResume};
+use crate::engine::graph::pattern::executor::{ContinuationSeed, VarLenResume};
 use nodedb_physical::physical_plan::GraphReadScope;
 
 pub(crate) use super::graph_match_envelope::{
@@ -143,17 +143,7 @@ impl CoreLoop {
         // Property predicates (`WHERE a.field = 'v'`) resolve each bound node's
         // document from the sparse engine, keyed by node-id within the query's
         // `IN '<collection>'`.
-        let props = PropertyLookup {
-            sparse: &self.sparse,
-            csr: partition,
-            database_id,
-            tenant_id: tid,
-            collection: view.collection.as_deref(),
-            document_cut: view.document_cut,
-            edge_cut: *scope,
-            staged_edges: view.staged_edges.as_ref(),
-        };
-        let overlay = view.overlay;
+        let props = view.property_lookup(&self.sparse, database_id, tid, *scope);
         match crate::engine::graph::pattern::executor::execute(
             &query,
             crate::engine::graph::pattern::executor::MatchExecCtx {
@@ -163,7 +153,7 @@ impl CoreLoop {
                 is_remote_node,
                 varlen_caps,
                 props: &props,
-                overlay: overlay.as_ref(),
+                overlay: view.overlay.as_ref(),
             },
         ) {
             Ok(outcome) => self.match_outcome_response(task, outcome),
@@ -266,23 +256,13 @@ impl CoreLoop {
         let varlen_caps = crate::engine::graph::pattern::executor::VarLenCaps::from_graph_tuning(
             &self.graph_tuning,
         );
-        let props = PropertyLookup {
-            sparse: &self.sparse,
-            csr: partition,
-            database_id,
-            tenant_id: tid,
-            collection: view.collection.as_deref(),
-            document_cut: view.document_cut,
-            edge_cut: *scope,
-            staged_edges: view.staged_edges.as_ref(),
-        };
+        let props = view.property_lookup(&self.sparse, database_id, tid, *scope);
         // The transaction's staged edge overlay (a live read whose task
         // carries a `txn_id`) lets the resumed pattern observe
         // read-your-own-writes on this core, mirroring the round-0
         // `execute_graph_match` path. With the fixed-hop overlay merge
         // un-gated in cluster mode, a bound zero-degree source still emits
         // its cross-shard frontier for onward continuation.
-        let overlay = view.overlay;
         match crate::engine::graph::pattern::executor::execute_continuation(
             &query,
             crate::engine::graph::pattern::executor::MatchExecCtx {
@@ -292,7 +272,7 @@ impl CoreLoop {
                 is_remote_node,
                 varlen_caps,
                 props: &props,
-                overlay: overlay.as_ref(),
+                overlay: view.overlay.as_ref(),
             },
             ContinuationSeed {
                 triple_idx: resume_triple_idx,
@@ -376,22 +356,12 @@ impl CoreLoop {
         let varlen_caps = crate::engine::graph::pattern::executor::VarLenCaps::from_graph_tuning(
             &self.graph_tuning,
         );
-        let props = PropertyLookup {
-            sparse: &self.sparse,
-            csr: partition,
-            database_id,
-            tenant_id: tid,
-            collection: view.collection.as_deref(),
-            document_cut: view.document_cut,
-            edge_cut: *scope,
-            staged_edges: view.staged_edges.as_ref(),
-        };
+        let props = view.property_lookup(&self.sparse, database_id, tid, *scope);
         // The transaction's staged edge overlay (a live read whose task
         // carries a `txn_id`) lets the resumed variable-length expansion
         // observe read-your-own-writes on this core — the name-keyed BFS
         // walks staged edges and continues onto their owning core via
         // boundary resumes.
-        let overlay = view.overlay;
         match crate::engine::graph::pattern::executor::execute_varlen_resume(
             &query,
             crate::engine::graph::pattern::executor::MatchExecCtx {
@@ -401,7 +371,7 @@ impl CoreLoop {
                 is_remote_node,
                 varlen_caps,
                 props: &props,
-                overlay: overlay.as_ref(),
+                overlay: view.overlay.as_ref(),
             },
             resume,
         ) {

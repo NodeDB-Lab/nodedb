@@ -317,6 +317,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             document_cut: Default::default(),
             edge_cut: Default::default(),
             staged_edges: None,
+            strict_schema: None,
         }
     }
 
@@ -1128,6 +1129,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             document_cut: Default::default(),
             edge_cut: Default::default(),
             staged_edges: None,
+            strict_schema: None,
         };
         put_node_doc(
             &sparse,
@@ -1335,6 +1337,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             document_cut: Default::default(),
             edge_cut: Default::default(),
             staged_edges: None,
+            strict_schema: None,
         };
         put_node_doc(
             &sparse,
@@ -1418,6 +1421,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 document_cut: Default::default(),
                 edge_cut: Default::default(),
                 staged_edges: None,
+                strict_schema: None,
             };
             execute(
                 &bare,
@@ -1438,5 +1442,74 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         assert_eq!(count_with(Some("col")), 1, "the stored name matches");
         assert_eq!(count_with(Some("other")), 0, "another collection is out");
         assert_eq!(count_with(None), 0, "a scoped query never reads unscoped");
+    }
+
+    /// A node document encoded as a `document_strict` Binary Tuple decodes
+    /// against `PropertyLookup::strict_schema` for both `RETURN a.field`
+    /// projections and `WHERE a.field` predicates.
+    #[test]
+    fn strict_schema_node_properties_project_and_filter() {
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("id", ColumnType::String).with_primary_key(),
+            ColumnDef::required("name", ColumnType::String),
+            ColumnDef::nullable("age", ColumnType::Int64),
+        ])
+        .expect("strict schema");
+        let encoder = nodedb_strict::TupleEncoder::new(&schema);
+
+        let (mut csr, store, _dir) =
+            make_csr(&[("alice", "KNOWS", "bob"), ("carol", "KNOWS", "dave")]);
+        let (sparse, _sdir) = make_sparse();
+        for (id, node_name, display_name, age) in
+            [(1u32, "alice", "Alice", 30i64), (2, "carol", "Carol", 19)]
+        {
+            let surrogate = nodedb_types::Surrogate::new(id);
+            csr.set_node_surrogate(node_name, surrogate);
+            let tuple = encoder
+                .encode(&[
+                    Value::String(node_name.into()),
+                    Value::String(display_name.into()),
+                    Value::Integer(age),
+                ])
+                .expect("encode binary tuple");
+            sparse
+                .put(
+                    0,
+                    1,
+                    "col",
+                    &nodedb_types::StorageKey::for_surrogate(surrogate),
+                    &tuple,
+                    1,
+                )
+                .expect("put binary tuple");
+        }
+
+        let props = PropertyLookup {
+            strict_schema: Some(&schema),
+            ..props_for(&sparse, &csr)
+        };
+        let query =
+            parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a.age >= 25 RETURN a.name, a.age")
+                .unwrap();
+        let rows = execute(
+            &query,
+            MatchExecCtx {
+                csr: &csr,
+                edge_store: &store,
+                frontier_bitmap: None,
+                is_remote_node: None,
+                varlen_caps: expansion::VarLenCaps::default(),
+                props: &props,
+                overlay: None,
+            },
+        )
+        .unwrap()
+        .rows;
+
+        assert_eq!(rows.len(), 1, "only alice has age >= 25: {rows:?}");
+        assert_eq!(rows[0]["a.name"], s("Alice"));
+        assert_eq!(rows[0]["a.age"], Value::Integer(30));
     }
 }
