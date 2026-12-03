@@ -39,6 +39,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
             | ErrorCode::StalePinnedSchema { .. }
             | ErrorCode::CrdtFrontierMismatch { .. }
             | ErrorCode::ResourcesExhausted
+            | ErrorCode::Backpressure { .. }
             | ErrorCode::RejectedDanglingEdge { .. }
             | ErrorCode::DuplicateWrite
             | ErrorCode::AppendOnlyViolation { .. }
@@ -392,6 +393,7 @@ fn is_indeterminate_code(code: &ErrorCode) -> bool {
         ErrorCode::DeadlineExceeded
         | ErrorCode::ExpiredBeforeExecution
         | ErrorCode::ResourcesExhausted
+        | ErrorCode::Backpressure { .. }
         | ErrorCode::DispatchCapacity { .. }
         | ErrorCode::ConflictRetry
         | ErrorCode::SerializationConflict { .. }

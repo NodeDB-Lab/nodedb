@@ -82,6 +82,13 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         crate::Error::InvalidArgumentForPowerFunction { detail } => TypedClusterError::DataPlane {
             code: DataPlaneErrorCode::InvalidArgumentForPowerFunction { detail },
         },
+        // Backpressure keeps its Data-Plane verdict across node hops so the
+        // coordinator returns SQLSTATE 53200 with the overloaded engine name.
+        crate::Error::Backpressure { engine } => TypedClusterError::DataPlane {
+            code: DataPlaneErrorCode::Backpressure {
+                engine: engine.to_string(),
+            },
+        },
         // Every other error crosses as its public numeric code and message.
         // The coordinator renders the SQLSTATE that code maps to.
         other @ (crate::Error::RejectedAuthz { .. }
@@ -165,7 +172,6 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::Codec { .. }
         | crate::Error::SegmentCorrupted { .. }
         | crate::Error::MemoryExhausted { .. }
-        | crate::Error::Backpressure { .. }
         | crate::Error::Io(_)
         | crate::Error::Config { .. }
         | crate::Error::Encryption { .. }

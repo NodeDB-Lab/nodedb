@@ -176,6 +176,7 @@ pub(in crate::data::executor) fn map_enforcement_error(e: ErrorCode) -> crate::E
         | ErrorCode::ConflictRetry
         | ErrorCode::CrdtFrontierMismatch { .. }
         | ErrorCode::ResourcesExhausted
+        | ErrorCode::Backpressure { .. }
         | ErrorCode::RejectedDanglingEdge { .. }
         | ErrorCode::DuplicateWrite
         | ErrorCode::BalanceViolation { .. }

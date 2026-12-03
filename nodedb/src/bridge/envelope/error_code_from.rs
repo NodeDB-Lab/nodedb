@@ -104,7 +104,9 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::CalvinSerializationConflict
             | crate::Error::TxnSnapshotTooOld { .. } => Self::ConflictRetry,
             crate::Error::MemoryExhausted { .. } => Self::ResourcesExhausted,
-            crate::Error::Backpressure { .. } => Self::ResourcesExhausted,
+            crate::Error::Backpressure { engine } => Self::Backpressure {
+                engine: engine.to_string(),
+            },
             crate::Error::AppendOnlyViolation { collection, .. } => {
                 Self::AppendOnlyViolation { collection }
             }

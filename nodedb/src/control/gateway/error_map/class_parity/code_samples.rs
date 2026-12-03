@@ -8,7 +8,7 @@ use nodedb_types::sync::wire::SyncProvenance;
 use crate::bridge::envelope::{CounterFault, ErrorCode, SyncHold};
 
 /// The number of `ErrorCode` variants [`variant_index`] numbers.
-pub(super) const VARIANT_COUNT: usize = 59;
+pub(super) const VARIANT_COUNT: usize = 60;
 
 /// A dense index per variant. Exhaustive, so a new variant fails to compile
 /// here until it gets an index, and [`every_variant_has_a_sample`] then fails
@@ -26,6 +26,7 @@ pub(super) fn variant_index(code: &ErrorCode) -> usize {
         ErrorCode::ConflictRetry => 8,
         ErrorCode::CrdtFrontierMismatch { .. } => 9,
         ErrorCode::ResourcesExhausted => 11,
+        ErrorCode::Backpressure { .. } => 59,
         ErrorCode::RejectedDanglingEdge { .. } => 12,
         ErrorCode::DuplicateWrite => 13,
         ErrorCode::AppendOnlyViolation { .. } => 14,
@@ -121,6 +122,9 @@ pub(super) fn samples() -> Vec<ErrorCode> {
             actual: [1; 32],
         },
         ErrorCode::ResourcesExhausted,
+        ErrorCode::Backpressure {
+            engine: "document_strict".into(),
+        },
         ErrorCode::RejectedDanglingEdge {
             missing_node: text(),
         },

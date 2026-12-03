@@ -77,6 +77,7 @@ pub(crate) fn data_plane_code_to_public(code: ErrorCode) -> NodeDbError {
             "CRDT state changed after preview; retry the write",
         ),
         ErrorCode::ResourcesExhausted => NodeDbError::memory_exhausted("query"),
+        ErrorCode::Backpressure { engine } => NodeDbError::memory_exhausted(engine),
         // A dangling edge is a referential-integrity refusal, which the
         // public surface expresses as a constraint violation.
         ErrorCode::RejectedDanglingEdge { missing_node } => NodeDbError::constraint_violation(

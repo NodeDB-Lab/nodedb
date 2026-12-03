@@ -90,6 +90,7 @@ pub(crate) fn classify_sync_refusal(code: &ErrorCode, field: &str) -> Option<Vio
             reason: crate::error_from_data_plane::node_label_limit_message(node, label, *limit),
         }),
         ErrorCode::ResourcesExhausted
+        | ErrorCode::Backpressure { .. }
         | ErrorCode::RateExceeded { .. }
         | ErrorCode::DispatchCapacity { .. }
         | ErrorCode::CollectionDraining { .. }
@@ -345,6 +346,9 @@ mod tests {
     fn transient_storage_budget_and_gate_codes_stay_non_terminal() {
         let non_terminal = [
             ErrorCode::ResourcesExhausted,
+            ErrorCode::Backpressure {
+                engine: "document_strict".into(),
+            },
             ErrorCode::RateExceeded {
                 gate: "sync".into(),
                 retry_after_ms: 100,

@@ -65,6 +65,7 @@ impl From<ErrorCode> for DataPlaneErrorCode {
                 Self::CrdtFrontierMismatch { expected, actual }
             }
             ErrorCode::ResourcesExhausted => Self::ResourcesExhausted,
+            ErrorCode::Backpressure { engine } => Self::Backpressure { engine },
             ErrorCode::RejectedDanglingEdge { missing_node } => {
                 Self::RejectedDanglingEdge { missing_node }
             }
@@ -230,6 +231,7 @@ impl From<DataPlaneErrorCode> for ErrorCode {
                 Self::CrdtFrontierMismatch { expected, actual }
             }
             DataPlaneErrorCode::ResourcesExhausted => Self::ResourcesExhausted,
+            DataPlaneErrorCode::Backpressure { engine } => Self::Backpressure { engine },
             DataPlaneErrorCode::RejectedDanglingEdge { missing_node } => {
                 Self::RejectedDanglingEdge { missing_node }
             }
