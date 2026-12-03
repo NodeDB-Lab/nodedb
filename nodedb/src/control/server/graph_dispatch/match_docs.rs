@@ -153,7 +153,7 @@ async fn fetch_docs(
     )?;
     let key = stored
         .as_ref()
-        .and_then(|c| c.declared_primary_key.clone())
+        .and_then(|c| c.declared_primary_key.first().cloned())
         .unwrap_or_else(|| nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string());
     // A collection that is not bitemporal answers every cut with its current
     // document, as the data plane read does.

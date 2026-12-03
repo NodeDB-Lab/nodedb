@@ -153,7 +153,7 @@ impl CoreLoop {
                         &key,
                         seg_id,
                         seg_bytes,
-                        schema.columns.len(),
+                        schema,
                         SegmentBlocks::Row(row_idx),
                         "engine_row_body",
                     )?;
@@ -196,7 +196,7 @@ impl CoreLoop {
                     &key,
                     seg_id,
                     seg_bytes,
-                    schema.columns.len(),
+                    schema,
                     SegmentBlocks::Visible {
                         engine,
                         cut,
