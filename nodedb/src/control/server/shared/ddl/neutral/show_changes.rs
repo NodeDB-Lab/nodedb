@@ -22,6 +22,38 @@ use crate::types::DatabaseId;
 
 use super::super::result::{DdlError, DdlResult};
 
+/// The value after `SINCE`: a single-quoted literal without its quotes (`''`
+/// stands for one quote), or the next word without a trailing `;`.
+///
+/// An unterminated single-quoted literal is refused with SQLSTATE `42601`.
+fn since_value(rest: &str) -> Result<String, DdlError> {
+    let rest = rest.trim_start();
+    let Some(body) = rest.strip_prefix('\'') else {
+        return Ok(rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("0")
+            .trim_end_matches(';')
+            .to_string());
+    };
+    let mut value = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            value.push(c);
+        } else if chars.peek() == Some(&'\'') {
+            value.push('\'');
+            chars.next();
+        } else {
+            return Ok(value);
+        }
+    }
+    Err(DdlError::new(
+        "42601",
+        "SHOW CHANGES: unterminated quoted string after SINCE",
+    ))
+}
+
 /// Execute `SHOW CHANGES FOR <collection> [SINCE <timestamp>] [LIMIT <n>]`.
 pub fn show_changes(
     state: &SharedState,
@@ -35,11 +67,9 @@ pub fn show_changes(
         let coll_name =
             crate::control::server::shared::ddl::sql_parse::parse_ident_token(coll_token)?;
         let since_ms: u64 = if let Some(since_pos) = find_ascii_case_insensitive(sql, " SINCE ") {
-            let since_str = sql[since_pos + 7..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("0");
-            match crate::control::server::shared::ddl::sql_parse::parse_since_timestamp(since_str) {
+            let since_str = since_value(&sql[since_pos + " SINCE ".len()..])?;
+            match crate::control::server::shared::ddl::sql_parse::parse_since_timestamp(&since_str)
+            {
                 Ok(ms) => ms,
                 Err(msg) => {
                     return Err(DdlError::new("22007", msg.to_string()));
@@ -153,12 +183,56 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
     use crate::bridge::dispatch::Dispatcher;
     use crate::control::change_stream::{ChangeEvent, ChangeOperation};
     use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
     use crate::types::{Lsn, TenantId};
     use crate::wal::WalManager;
     use nodedb_types::RowIdentity;
+
+    #[test]
+    fn since_value_unquotes_a_literal_and_keeps_its_spaces() {
+        assert_eq!(
+            since_value("'2026-01-01T00:00:00Z' LIMIT 5").expect("quoted ISO"),
+            "2026-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            since_value("'2026-01-01 00:00:00' LIMIT 5").expect("quoted space"),
+            "2026-01-01 00:00:00"
+        );
+        assert_eq!(since_value("'it''s'").expect("escaped quote"), "it's");
+    }
+
+    #[test]
+    fn since_value_reads_a_bare_word_without_its_semicolon() {
+        assert_eq!(since_value("0;").expect("bare zero"), "0");
+        assert_eq!(
+            since_value("1700000000000 LIMIT 5").expect("bare epoch"),
+            "1700000000000"
+        );
+        assert_eq!(since_value("").expect("empty"), "0");
+    }
+
+    #[test]
+    fn since_value_rejects_unterminated_quoted_literal() {
+        for input in ["'2026-01-01T00:00:00Z", "'", "'it''s"] {
+            let err = since_value(input).expect_err("unterminated quote must fail");
+            assert_eq!(err.sqlstate, "42601", "input={input}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_iso_since_parses_like_the_bare_one() {
+        let quoted = since_value("'2026-01-01T00:00:00Z'").expect("quoted ISO");
+        assert_eq!(
+            crate::control::server::shared::ddl::sql_parse::parse_since_timestamp(&quoted).unwrap(),
+            crate::control::server::shared::ddl::sql_parse::parse_since_timestamp(
+                "2026-01-01T00:00:00Z"
+            )
+            .unwrap()
+        );
+    }
 
     fn test_state() -> (tempfile::TempDir, Arc<SharedState>) {
         let dir = tempfile::tempdir().expect("create test directory");
@@ -305,5 +379,62 @@ mod tests {
 
         assert!(document_ids.contains(&"tenant-1-order"));
         assert!(!document_ids.contains(&"tenant-2-order"));
+    }
+
+    #[tokio::test]
+    async fn show_changes_accepts_quoted_iso_since_and_limit() {
+        let (_dir, state) = test_state();
+        let cutoff_ms = crate::control::server::shared::ddl::sql_parse::parse_since_timestamp(
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("ISO timestamp");
+        for (lsn, ts, doc) in [
+            (1, cutoff_ms - 1000, "before-cutoff"),
+            (2, cutoff_ms + 1000, "after-cutoff-1"),
+            (3, cutoff_ms + 2000, "after-cutoff-2"),
+        ] {
+            let mut ev = order_event(lsn, 1, doc);
+            ev.timestamp_ms = ts;
+            state
+                .change_stream
+                .settle_entry(1, lsn, DatabaseId::DEFAULT, vec![ev]);
+        }
+        let identity = identity(TenantId::new(1), vec![Role::ReadOnly]);
+
+        let mut results = show_changes(
+            &state,
+            &identity,
+            DatabaseId::DEFAULT,
+            "SHOW CHANGES FOR orders SINCE '2026-01-01T00:00:00Z' LIMIT 1",
+        )
+        .expect("quoted ISO SINCE with LIMIT must succeed");
+        let DdlResult::Rows(rows) = results.pop().expect("one rows result") else {
+            panic!("SHOW CHANGES must return rows");
+        };
+        let document_ids: Vec<_> = rows
+            .rows
+            .iter()
+            .map(|row| {
+                row.get("document_id")
+                    .and_then(nodedb_types::Value::as_str)
+                    .expect("document id column")
+            })
+            .collect();
+        assert_eq!(document_ids, vec!["after-cutoff-1"]);
+    }
+
+    #[tokio::test]
+    async fn show_changes_rejects_unterminated_since_quote() {
+        let (_dir, state) = test_state();
+        let identity = identity(TenantId::new(1), vec![Role::ReadOnly]);
+
+        let error = show_changes(
+            &state,
+            &identity,
+            DatabaseId::DEFAULT,
+            "SHOW CHANGES FOR orders SINCE '2026-01-01T00:00:00Z",
+        )
+        .expect_err("unterminated single-quoted SINCE must fail");
+        assert_eq!(error.sqlstate, "42601");
     }
 }
