@@ -106,6 +106,21 @@ mod tests {
     }
 
     #[test]
+    fn document_strict_writes_not_starved_on_fresh_governor() {
+        let gov = fresh_boot_governor();
+        assert!(
+            gov.budget(EngineId::DocumentStrict).limit() > 0,
+            "document_strict has no memory budget on a fresh server"
+        );
+        assert_ne!(
+            gov.engine_pressure(EngineId::DocumentStrict),
+            nodedb_mem::PressureLevel::Emergency,
+            "document_strict reports Emergency pressure on a fresh, empty governor — \
+             first INSERT will fail with backpressure"
+        );
+    }
+
+    #[test]
     fn kv_writes_not_starved_on_fresh_governor() {
         let gov = fresh_boot_governor();
         assert!(
