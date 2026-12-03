@@ -141,7 +141,9 @@ impl CoreLoop {
                             collection,
                             |key, bytes| {
                                 if deadline.expired() {
-                                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                                    return Err(crate::Error::DataPlane(
+                                        ErrorCode::DeadlineExceeded,
+                                    ));
                                 }
                                 if admits(key, bytes)? {
                                     eligible.insert(key.surrogate());

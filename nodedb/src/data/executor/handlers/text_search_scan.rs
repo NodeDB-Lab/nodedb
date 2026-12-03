@@ -298,7 +298,9 @@ impl CoreLoop {
                             p.collection,
                             |key, bytes| {
                                 if deadline.expired() {
-                                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                                    return Err(crate::Error::DataPlane(
+                                        ErrorCode::DeadlineExceeded,
+                                    ));
                                 }
                                 if staged_row(key)? {
                                     return Ok(ControlFlow::Continue(()));

@@ -150,9 +150,7 @@ impl CoreLoop {
             let surrogate = Surrogate::new(raw);
             let name = overlay
                 .and_then(|ov| ov.node_id_for_surrogate(&coll_key, surrogate))
-                .or_else(|| {
-                    partition.and_then(|p| p.node_id_for_surrogate(collection, surrogate))
-                });
+                .or_else(|| partition.and_then(|p| p.node_id_for_surrogate(collection, surrogate)));
             if let Some(name) = name {
                 rows.push(RagBindingRow::Bound {
                     name: name.to_string(),
