@@ -180,12 +180,10 @@ impl CoreLoop {
         }) {
             return self.response_error(task, e);
         }
-        if let Err(e) = self.sync_kv_key_search(
-            KvSearchTarget::new(params.did, params.tid, params.collection),
-            params.key,
-            None,
-        ) {
-            return Err(self.response_error(task, e));
+        if let Err(e) =
+            self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+        {
+            return self.response_error(task, e);
         }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();
@@ -287,12 +285,10 @@ impl CoreLoop {
         }) {
             return self.response_error(task, e);
         }
-        if let Err(e) = self.sync_kv_key_search(
-            KvSearchTarget::new(params.did, params.tid, params.collection),
-            params.key,
-            None,
-        ) {
-            return Err(self.response_error(task, e));
+        if let Err(e) =
+            self.sync_kv_key_search(KvSearchTarget::new(did, tid, collection), key, None)
+        {
+            return self.response_error(task, e);
         }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();

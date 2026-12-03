@@ -26,7 +26,6 @@ use super::sparse_body_format::SparseBodyFormatRef;
 /// # Errors
 ///
 /// A native body whose row does not encode back.
-#[cfg(test)]
 pub(in crate::data::executor) fn kv_row_to_doc(
     key: &[u8],
     value: &[u8],

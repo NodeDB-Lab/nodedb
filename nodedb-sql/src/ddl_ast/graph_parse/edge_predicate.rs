@@ -239,6 +239,9 @@ fn compares_with_null(expr: &Expr) -> bool {
         Expr::BinaryOp { left, right, .. } => [left, right]
             .into_iter()
             .any(|side| literal(side).is_ok_and(|value| value.is_null())),
+        Expr::InList { list, .. } => list
+            .iter()
+            .any(|side| literal(side).is_ok_and(|value| value.is_null())),
         _ => false,
     }
 }
