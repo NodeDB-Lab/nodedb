@@ -62,34 +62,34 @@ const fn typed(class: CompareClass, name: &'static str, cast: Option<CastType>) 
     OperandType::Typed(PgType { class, name, cast })
 }
 
-const BOOLEAN: OperandType = typed(CompareClass::Bool, "boolean", Some(CastType::Bool));
-const TEXT: OperandType = typed(CompareClass::Text, "text", Some(CastType::String));
-const NUMERIC: OperandType = typed(
+pub(super) const BOOLEAN: OperandType = typed(CompareClass::Bool, "boolean", Some(CastType::Bool));
+pub(super) const TEXT: OperandType = typed(CompareClass::Text, "text", Some(CastType::String));
+pub(super) const NUMERIC: OperandType = typed(
     CompareClass::Numeric,
     "numeric",
     Some(CastType::Decimal(None)),
 );
-const FLOAT8: OperandType = typed(
+pub(super) const FLOAT8: OperandType = typed(
     CompareClass::Numeric,
     "double precision",
     Some(CastType::Float),
 );
-const TIMESTAMP: OperandType = typed(
+pub(super) const TIMESTAMP: OperandType = typed(
     CompareClass::Instant,
     "timestamp without time zone",
     Some(CastType::Timestamp),
 );
-const TIMESTAMPTZ: OperandType = typed(
+pub(super) const TIMESTAMPTZ: OperandType = typed(
     CompareClass::Instant,
     "timestamp with time zone",
     Some(CastType::Timestamptz),
 );
-const UUID: OperandType = typed(CompareClass::Uuid, "uuid", Some(CastType::Uuid));
-const BYTEA: OperandType = typed(CompareClass::Bytes, "bytea", None);
-const INTERVAL: OperandType = typed(CompareClass::Interval, "interval", None);
+pub(super) const UUID: OperandType = typed(CompareClass::Uuid, "uuid", Some(CastType::Uuid));
+pub(super) const BYTEA: OperandType = typed(CompareClass::Bytes, "bytea", None);
+pub(super) const INTERVAL: OperandType = typed(CompareClass::Interval, "interval", None);
 
 /// The integer type of `width`.
-fn integer(width: IntWidth) -> OperandType {
+pub(super) fn integer(width: IntWidth) -> OperandType {
     let cast = match width {
         IntWidth::Int2 => CastType::Int2,
         IntWidth::Int4 => CastType::Int4,
@@ -171,6 +171,9 @@ pub fn literal_type(value: &SqlValue) -> OperandType {
 /// A JSON, vector or geometry column, and a column of no known type, carry
 /// none either: the runtime comparison decides them.
 pub fn column_type(column: &ColumnInfo) -> OperandType {
+    if crate::planner::declared_vector_coerce::declared_vector_dim(column).is_some() {
+        return OperandType::Unknown;
+    }
     match column.data_type {
         SqlDataType::String if column.is_primary_key => OperandType::Unknown,
         SqlDataType::String => TEXT,

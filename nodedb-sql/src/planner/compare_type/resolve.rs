@@ -95,7 +95,10 @@ pub fn type_comparisons(expr: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<(
             type_comparisons(expr, scope)?;
             type_comparisons(pattern, scope)
         }
-        SqlExpr::Function { args, .. } | SqlExpr::ArrayLiteral(args) => {
+        SqlExpr::Function { name, args, .. } => {
+            super::function_call::type_function_call(name, args, scope)
+        }
+        SqlExpr::ArrayLiteral(args) => {
             for arg in args.iter_mut() {
                 type_comparisons(arg, scope)?;
             }
@@ -131,11 +134,29 @@ fn comparison_symbol(op: BinaryOp) -> Option<&'static str> {
 
 /// Decide `left <symbol> right`, coercing an untyped or epoch literal and
 /// casting a `numeric` column in place.
-fn resolve_pair(
+pub(super) fn resolve_pair(
     symbol: &'static str,
     left: &mut SqlExpr,
     right: &mut SqlExpr,
     scope: &ColumnScope<'_>,
+) -> Result<()> {
+    resolve_pair_with_pk(symbol, left, right, scope, true)
+}
+
+pub(super) fn type_nullif_pair(
+    left: &mut SqlExpr,
+    right: &mut SqlExpr,
+    scope: &ColumnScope<'_>,
+) -> Result<()> {
+    resolve_pair_with_pk("=", left, right, scope, false)
+}
+
+fn resolve_pair_with_pk(
+    symbol: &'static str,
+    left: &mut SqlExpr,
+    right: &mut SqlExpr,
+    scope: &ColumnScope<'_>,
+    keep_pk_literal: bool,
 ) -> Result<()> {
     match (operand_type(left, scope), operand_type(right, scope)) {
         (OperandType::Typed(a), OperandType::Typed(b)) => {
@@ -156,11 +177,11 @@ fn resolve_pair(
             }
         }
         (OperandType::Untyped, OperandType::Typed(target)) => {
-            let keep = is_exempt_primary_key(right, scope);
+            let keep = keep_pk_literal && is_exempt_primary_key(right, scope);
             coerce_untyped(left, target, keep)
         }
         (OperandType::Typed(target), OperandType::Untyped) => {
-            let keep = is_exempt_primary_key(left, scope);
+            let keep = keep_pk_literal && is_exempt_primary_key(left, scope);
             coerce_untyped(right, target, keep)
         }
         (

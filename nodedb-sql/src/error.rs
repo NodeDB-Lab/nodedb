@@ -19,6 +19,10 @@ pub enum SqlError {
     #[error("function {name}(...) does not exist")]
     UndefinedFunction { name: String },
 
+    /// Function arguments fail signature or type validation (SQLSTATE `42883`).
+    #[error("{detail}")]
+    UndefinedFunctionSignature { detail: String },
+
     /// A sequence accessor appeared in a row-scope clause the row evaluator
     /// runs: WHERE, ORDER BY, GROUP BY, HAVING, JOIN ON, SET, an aggregate or
     /// window argument, or a subquery.
