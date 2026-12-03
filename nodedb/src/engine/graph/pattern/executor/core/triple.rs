@@ -1532,7 +1532,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a.age >= 25 RETURN a.name, a.age")
                 .unwrap();
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1544,8 +1544,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1, "only alice has age >= 25: {rows:?}");
         assert_eq!(rows[0]["a.name"], s("Alice"));

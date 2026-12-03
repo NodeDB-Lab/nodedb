@@ -301,8 +301,11 @@ mod tests {
     #[test]
     fn projected_non_distinct_rows_with_equal_values_survive_coordinator_dedup() {
         use super::super::core::triple::tests::{make_sparse, props_for};
-        use super::super::edge_props::tests::{graph_with, run};
+        use super::super::edge_props::tests::graph_with;
+        use super::super::late_tail::finish_deferred_rows;
+        use super::super::properties::PrefetchedDocs;
         use super::super::row::row_fingerprint;
+        use super::super::{MatchExecCtx, VarLenCaps};
 
         let core_a = graph_with(vec![("bob", Default::default())]);
         let core_b = graph_with(vec![("carol", Default::default())]);
@@ -313,14 +316,28 @@ mod tests {
             let mut merged = Vec::new();
             for (csr, store, _dir) in [&core_a, &core_b] {
                 let props = props_for(&sparse, csr);
-                merged.extend(run(text, csr, store, &props));
+                let out = super::super::execute(
+                    &query,
+                    MatchExecCtx {
+                        csr,
+                        edge_store: store,
+                        frontier_bitmap: None,
+                        is_remote_node: None,
+                        varlen_caps: VarLenCaps::default(),
+                        props: &props,
+                        overlay: None,
+                    },
+                )
+                .unwrap();
+                merged.extend(out.rows);
             }
             let mut seen = HashSet::new();
             let deduped: Vec<BindingRow> = merged
                 .into_iter()
                 .filter(|r| seen.insert(row_fingerprint(r).unwrap()))
                 .collect();
-            finish_match_rows(&query, deduped).unwrap()
+            let docs = PrefetchedDocs::new(Some("col".into()));
+            finish_deferred_rows(&query, deduped, &docs).unwrap()
         };
 
         let all = coord_finish("MATCH (a)-[:KNOWS]->(b) IN 'col' RETURN b.missing");
