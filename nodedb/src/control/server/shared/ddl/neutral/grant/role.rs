@@ -73,6 +73,9 @@ pub async fn grant_role(
     if roles.is_empty() {
         return Err(DdlError::new("42601", "GRANT: missing role name"));
     }
+    for name in roles {
+        super::super::auth_support::require_superuser_for_role(identity, &parse_role(name))?;
+    }
 
     if super::super::role_checks::visible_user_in(state, identity, grantee).is_some() {
         grant_roles_to_user(state, identity, roles, grantee).await
@@ -170,6 +173,9 @@ pub async fn revoke_role(
             "42501",
             "cannot revoke your own superuser role",
         ));
+    }
+    for name in roles {
+        super::super::auth_support::require_superuser_for_role(identity, &parse_role(name))?;
     }
 
     if super::super::role_checks::visible_user_in(state, identity, grantee).is_some() {
