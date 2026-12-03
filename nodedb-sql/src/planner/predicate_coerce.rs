@@ -17,8 +17,11 @@
 //! - A column the scope does not declare, a schemaless field among them,
 //!   defers to the runtime comparison.
 //!
-//! The primary-key column keeps its literal as written, mirroring the write
-//! side: the engines derive a row's identity from the literal's own text.
+//! An instant-typed primary key is coerced the same as any other instant
+//! column — it is not exempt. Non-instant primary keys keep their literal as
+//! written, mirroring the write side: the engines derive a row's identity from
+//! the literal's own text. Every typed write path re-types instant keys to
+//! their declared instant, so read predicates must match that typed instant.
 //!
 //! [`crate::resolver::expr::convert_expr`] types every comparison it
 //! converts. This pass re-runs the typing over a predicate a caller
@@ -264,7 +267,20 @@ mod tests {
     }
 
     #[test]
-    fn the_primary_key_column_is_exempt() {
+    fn a_non_instant_primary_key_column_is_exempt() {
+        let expr = coerced(cmp(
+            col(None, "id"),
+            BinaryOp::Eq,
+            lit(SqlValue::String("5".into())),
+        ));
+        let SqlExpr::BinaryOp { right, .. } = &expr else {
+            panic!("shape preserved");
+        };
+        assert_eq!(literal_of(right), &SqlValue::String("5".into()));
+    }
+
+    #[test]
+    fn an_instant_typed_primary_key_column_is_coerced_on_equality() {
         let expr = coerced(cmp(
             col(None, "pk_at"),
             BinaryOp::Eq,
@@ -273,7 +289,55 @@ mod tests {
         let SqlExpr::BinaryOp { right, .. } = &expr else {
             panic!("shape preserved");
         };
-        assert_eq!(literal_of(right), &SqlValue::Int(EARLY_MS));
+        assert_eq!(literal_of(right), &SqlValue::Timestamp(early()));
+    }
+
+    #[test]
+    fn an_instant_typed_primary_key_column_is_coerced_on_every_range_operator() {
+        for op in [BinaryOp::Gt, BinaryOp::Ge, BinaryOp::Lt, BinaryOp::Le] {
+            let expr = coerced(cmp(col(None, "pk_at"), op, lit(SqlValue::Int(EARLY_MS))));
+            let SqlExpr::BinaryOp { right, .. } = &expr else {
+                panic!("shape preserved");
+            };
+            assert_eq!(
+                literal_of(right),
+                &SqlValue::Timestamp(early()),
+                "operator {op:?} must coerce the instant-typed pk's literal"
+            );
+        }
+    }
+
+    #[test]
+    fn an_instant_typed_primary_key_column_is_coerced_in_between_and_in_list() {
+        let between = coerced(SqlExpr::Between {
+            expr: Box::new(col(None, "pk_at")),
+            low: Box::new(lit(SqlValue::Int(EARLY_MS))),
+            high: Box::new(lit(SqlValue::String("2020-03-05T11:00:00Z".into()))),
+            negated: false,
+        });
+        let SqlExpr::Between { low, high, .. } = &between else {
+            panic!("shape preserved");
+        };
+        assert_eq!(literal_of(low), &SqlValue::Timestamp(early()));
+        assert_eq!(
+            literal_of(high),
+            &SqlValue::Timestamp(NdbDateTime::from_micros((EARLY_MS + 3_600_000) * 1_000))
+        );
+
+        let in_list = coerced(SqlExpr::InList {
+            expr: Box::new(col(None, "pk_at")),
+            list: vec![
+                lit(SqlValue::Int(EARLY_MS)),
+                lit(SqlValue::String("2020-03-05 10:00:00".into())),
+            ],
+            negated: false,
+        });
+        let SqlExpr::InList { list, .. } = &in_list else {
+            panic!("shape preserved");
+        };
+        for element in list {
+            assert_eq!(literal_of(element), &SqlValue::Timestamp(early()));
+        }
     }
 
     #[test]
