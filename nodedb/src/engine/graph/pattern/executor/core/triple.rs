@@ -1505,7 +1505,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             [(1u32, "alice", "Alice", 30i64), (2, "carol", "Carol", 19)]
         {
             let surrogate = nodedb_types::Surrogate::new(id);
-            csr.set_node_surrogate(node_name, surrogate);
+            csr.set_node_surrogate("col", node_name, surrogate);
             let tuple = encoder
                 .encode(&[
                     Value::String(node_name.into()),

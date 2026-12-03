@@ -449,6 +449,7 @@ mod tests {
             document_cut: DocumentCut::Plain,
             edge_cut: Default::default(),
             staged_edges: None,
+            strict_schema: None,
         };
         let query = parse(sql).expect("parse MATCH");
         let outcome = execute(
@@ -519,6 +520,7 @@ mod tests {
             document_cut: DocumentCut::Plain,
             edge_cut: Default::default(),
             staged_edges: None,
+            strict_schema: None,
         };
         let query = parse("MATCH (a)-[:knows]->(b) RETURN b").expect("parse MATCH");
         let shard_a = execute(
