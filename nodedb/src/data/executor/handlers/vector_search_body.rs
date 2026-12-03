@@ -155,12 +155,16 @@ impl CoreLoop {
             };
             match overlay_hit {
                 Some(bytes) => bytes,
-                None => {
-                    self.row_body_at(database_id.as_u64(), tid, collection, &storage_key, cut.at)?
-                }
+                None => self.engine_row_body_at(
+                    database_id.as_u64(),
+                    tid,
+                    collection,
+                    &storage_key,
+                    cut.at,
+                )?,
             }
         } else {
-            self.row_body_at(database_id.as_u64(), tid, collection, &storage_key, cut.at)?
+            self.engine_row_body_at(database_id.as_u64(), tid, collection, &storage_key, cut.at)?
         };
 
         let Some(bytes) = raw_bytes else {

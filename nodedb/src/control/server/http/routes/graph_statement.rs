@@ -20,7 +20,11 @@ use super::result_shape::ddl_results_to_json;
 /// words the statement parser sends to the graph parser.
 fn is_graph_statement(sql: &str) -> bool {
     match first_sql_word(sql) {
-        Some(word) if word.eq_ignore_ascii_case("GRAPH") || word.eq_ignore_ascii_case("MATCH") => {
+        Some(word)
+            if word.eq_ignore_ascii_case("GRAPH")
+                || word.eq_ignore_ascii_case("MATCH")
+                || word.eq_ignore_ascii_case("SEARCH") =>
+        {
             true
         }
         Some(word) if word.eq_ignore_ascii_case("OPTIONAL") => {
