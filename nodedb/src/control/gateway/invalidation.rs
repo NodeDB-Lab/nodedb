@@ -85,6 +85,8 @@ mod tests {
 
     fn key_for(sql: &str, col: &str, version: u64) -> PlanCacheKey {
         PlanCacheKey {
+            tenant_id: 1,
+            database_id: 0,
             sql_text_hash: hash_sql(sql),
             placeholder_types_hash: 0,
             version_set: GatewayVersionSet::from_pairs(vec![(col.into(), version)]),

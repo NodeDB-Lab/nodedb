@@ -27,9 +27,15 @@ use super::version_set::GatewayVersionSet;
 /// Default maximum number of cached plans.
 pub const DEFAULT_CAPACITY: usize = 1024;
 
-/// Cache key: SQL hash + placeholder-type hash + descriptor version set.
+/// Cache key: tenant + database + SQL hash + placeholder-type hash +
+/// descriptor version set. Two callers share a plan only when tenant and
+/// database match.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlanCacheKey {
+    /// Tenant the plan was built for.
+    pub tenant_id: u64,
+    /// Database the plan was built for.
+    pub database_id: u64,
     /// FNV-1a hash of the SQL text.
     pub sql_text_hash: u64,
     /// Hash of the placeholder type list (0 if no placeholders).
@@ -38,15 +44,18 @@ pub struct PlanCacheKey {
     pub version_set: GatewayVersionSet,
 }
 
-/// Compact key for the version-set side cache: `(sql_text_hash, placeholder_types_hash)`.
+/// Compact key for the version-set side cache:
+/// `(tenant_id, database_id, sql_text_hash, placeholder_types_hash)`.
 ///
 /// Used by `lookup_version_set` / `insert_version_set` to bridge the gap between
 /// "we have SQL text" (at the start of `execute_sql`) and "we have a
-/// `DescriptorVersionSet`" (after planning). Without this side cache the plan
-/// cache hit rate for the SQL path is literally 0% because the speculative empty
-/// version set never matches the actual keyed entry.
+/// `DescriptorVersionSet`" (after planning). Scoping by tenant and database
+/// keeps two tenants or databases running identical SQL from overwriting each
+/// other's side-cache entries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SqlKey {
+    pub tenant_id: u64,
+    pub database_id: u64,
     pub sql_text_hash: u64,
     pub placeholder_types_hash: u64,
 }
@@ -283,6 +292,8 @@ mod tests {
 
     fn key(sql: &str, collection: &str, version: u64) -> PlanCacheKey {
         PlanCacheKey {
+            tenant_id: 1,
+            database_id: 0,
             sql_text_hash: hash_sql(sql),
             placeholder_types_hash: 0,
             version_set: GatewayVersionSet::from_pairs(vec![(collection.into(), version)]),
@@ -362,6 +373,8 @@ mod tests {
             let c = Arc::clone(&cache);
             handles.push(thread::spawn(move || {
                 let k = PlanCacheKey {
+                    tenant_id: 1,
+                    database_id: 0,
                     sql_text_hash: i,
                     placeholder_types_hash: 0,
                     version_set: GatewayVersionSet::from_pairs(vec![(format!("col{i}"), i)]),
@@ -374,5 +387,62 @@ mod tests {
         for h in handles {
             h.join().expect("thread panicked");
         }
+    }
+
+    #[test]
+    fn plan_cache_and_version_set_are_isolated_by_tenant_and_database() {
+        let cache = PlanCache::new(16);
+        let sql_hash = hash_sql("SELECT * FROM items");
+        let vs_t1 = GatewayVersionSet::from_pairs(vec![("items".into(), 1)]);
+
+        let sql_key_t1 = SqlKey {
+            tenant_id: 1,
+            database_id: 0,
+            sql_text_hash: sql_hash,
+            placeholder_types_hash: 0,
+        };
+        let key_t1 = PlanCacheKey {
+            tenant_id: 1,
+            database_id: 0,
+            sql_text_hash: sql_hash,
+            placeholder_types_hash: 0,
+            version_set: vs_t1.clone(),
+        };
+        cache.insert_version_set(sql_key_t1.clone(), vs_t1.clone());
+        cache.insert(key_t1.clone(), kv_plan("items"));
+
+        let sql_key_t2 = SqlKey {
+            tenant_id: 2,
+            database_id: 0,
+            sql_text_hash: sql_hash,
+            placeholder_types_hash: 0,
+        };
+        let key_t2 = PlanCacheKey {
+            tenant_id: 2,
+            database_id: 0,
+            sql_text_hash: sql_hash,
+            placeholder_types_hash: 0,
+            version_set: vs_t1.clone(),
+        };
+        assert!(cache.lookup_version_set(&sql_key_t2).is_none());
+        assert!(cache.get(&key_t2).is_none());
+
+        let sql_key_db2 = SqlKey {
+            tenant_id: 1,
+            database_id: 7,
+            sql_text_hash: sql_hash,
+            placeholder_types_hash: 0,
+        };
+        let key_db2 = PlanCacheKey {
+            tenant_id: 1,
+            database_id: 7,
+            sql_text_hash: sql_hash,
+            placeholder_types_hash: 0,
+            version_set: vs_t1,
+        };
+        assert!(cache.lookup_version_set(&sql_key_db2).is_none());
+        assert!(cache.get(&key_db2).is_none());
+        assert!(cache.lookup_version_set(&sql_key_t1).is_some());
+        assert!(cache.get(&key_t1).is_some());
     }
 }

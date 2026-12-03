@@ -14,7 +14,9 @@ use crate::control::state::SharedState;
 use crate::types::TenantId;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::auth_support::{parse_role, require_tenant_admin, status};
+use super::super::auth_support::{
+    parse_role, require_superuser_for_role, require_tenant_admin, status,
+};
 
 /// Resolve a [`TenantSelector`] to a numeric [`TenantId`]. Numeric ids pass
 /// through; names are resolved against the redb catalog.
@@ -55,6 +57,24 @@ pub async fn create_user(
         ));
     }
 
+    if password.is_empty() {
+        return Err(DdlError::new(
+            "42601",
+            "password must be a single-quoted string",
+        ));
+    }
+
+    let role = role_name.map(parse_role).unwrap_or(Role::ReadWrite);
+    require_superuser_for_role(identity, &role)?;
+    let tenant_id = if let Some(selector) = tenant {
+        if !identity.is_superuser {
+            return Err(DdlError::new("42501", "only superuser can assign tenants"));
+        }
+        resolve_tenant_selector(state, selector)?
+    } else {
+        identity.tenant_id
+    };
+
     // The name is taken when the statement sees the user: created earlier
     // in its transaction counts, dropped earlier in it frees the name.
     // `IF NOT EXISTS`: re-creating an existing user is a no-op success.
@@ -67,23 +87,6 @@ pub async fn create_user(
             format!("user '{username}' already exists"),
         ));
     }
-
-    if password.is_empty() {
-        return Err(DdlError::new(
-            "42601",
-            "password must be a single-quoted string",
-        ));
-    }
-
-    let role = role_name.map(parse_role).unwrap_or(Role::ReadWrite);
-    let tenant_id = if let Some(selector) = tenant {
-        if !identity.is_superuser {
-            return Err(DdlError::new("42501", "only superuser can assign tenants"));
-        }
-        resolve_tenant_selector(state, selector)?
-    } else {
-        identity.tenant_id
-    };
 
     // A role that is neither built in nor defined in the tenant will leave
     // the user with no permissions: refuse it by name.
@@ -131,4 +134,79 @@ pub async fn create_user(
     );
 
     Ok(status("CREATE USER"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet};
+    use crate::wal::WalManager;
+
+    fn test_state() -> (Arc<SharedState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("create test directory");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("test.wal")).expect("open test WAL"),
+        );
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("construct shared state");
+        (state, dir)
+    }
+
+    fn tenant_admin(tenant_id: u64) -> AuthenticatedIdentity {
+        AuthenticatedIdentity::new_regular(
+            100,
+            "admin1",
+            TenantId::new(tenant_id),
+            AuthMethod::Trust,
+            vec![Role::TenantAdmin],
+            None,
+            DatabaseSet::All,
+        )
+    }
+
+    #[tokio::test]
+    async fn create_user_refuses_superuser_role_and_foreign_tenant_even_with_if_not_exists() {
+        let (state, _dir) = test_state();
+        state
+            .credentials
+            .create_user(
+                "foreign_u",
+                "strong-secret-pw-123",
+                TenantId::new(2),
+                vec![Role::ReadWrite],
+            )
+            .expect("seed tenant 2 user");
+
+        let admin1 = tenant_admin(1);
+        for role_name in ["superuser", "SUPERUSER"] {
+            let err = create_user(
+                &state,
+                &admin1,
+                "foreign_u",
+                "strong-secret-pw-123",
+                Some(role_name),
+                None,
+                true,
+            )
+            .await
+            .expect_err("tenant_admin cannot assign superuser role");
+            assert_eq!(err.sqlstate, "42501");
+        }
+
+        let err = create_user(
+            &state,
+            &admin1,
+            "foreign_u",
+            "strong-secret-pw-123",
+            Some("readwrite"),
+            Some(&TenantSelector::Id(2)),
+            false,
+        )
+        .await
+        .expect_err("tenant_admin cannot assign foreign tenant");
+        assert_eq!(err.sqlstate, "42501");
+    }
 }

@@ -488,6 +488,8 @@ mod tests {
     fn plant_sentinel(cache: &PlanCache, col: &str) -> PlanCacheKey {
         use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
         let key = PlanCacheKey {
+            tenant_id: 1,
+            database_id: 0,
             sql_text_hash: hash_sql(&format!("SELECT * FROM {col}")),
             placeholder_types_hash: 0,
             version_set: GatewayVersionSet::from_pairs(vec![(col.into(), 1)]),

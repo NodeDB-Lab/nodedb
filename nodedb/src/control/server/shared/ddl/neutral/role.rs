@@ -48,7 +48,20 @@ pub async fn create_role(
     }
 
     let parent = if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("INHERIT") {
-        Some(parts[4])
+        let p = parts[4];
+        super::auth_support::require_superuser_for_role(
+            identity,
+            &super::auth_support::parse_role(p),
+        )?;
+        if !crate::control::security::role_assignment::is_builtin_role_name(p)
+            && !super::role_checks::role_in_caller_tenant(state, identity, p)
+        {
+            return Err(DdlError::new(
+                "42704",
+                format!("parent role '{p}' does not exist"),
+            ));
+        }
+        Some(p)
     } else {
         None
     };
@@ -102,7 +115,7 @@ pub async fn drop_role(
     }
 
     let name = parts[2];
-    let exists_before = super::role_checks::visible_roles(state).contains_key(name);
+    let exists_before = super::role_checks::role_in_caller_tenant(state, identity, name);
     if !exists_before {
         // `IF EXISTS`: dropping a missing role is a no-op success.
         if if_exists {
@@ -162,7 +175,7 @@ pub async fn alter_role_typed(
 
     // The role must exist before we mutate it: committed, or created earlier
     // in this transaction.
-    if !super::role_checks::visible_roles(state).contains_key(role_name) {
+    if !super::role_checks::role_in_caller_tenant(state, identity, role_name) {
         return Err(DdlError::new(
             "42704",
             format!("role '{role_name}' not found"),
@@ -205,6 +218,10 @@ pub async fn alter_role_typed(
         }
 
         AlterRoleOp::SetInherit { parent } => {
+            super::auth_support::require_superuser_for_role(
+                identity,
+                &super::auth_support::parse_role(parent),
+            )?;
             set_role_parent(state, role_name, Some(parent)).await?;
 
             state.audit_record(
@@ -243,11 +260,19 @@ pub async fn set_role_parent(
     if let Some(parent) = parent {
         let parent_is_builtin =
             crate::control::security::role_assignment::is_builtin_role_name(parent);
-        if !parent_is_builtin && !visible.contains_key(parent) {
-            return Err(DdlError::new(
-                "42704",
-                format!("parent role '{parent}' does not exist"),
-            ));
+        if !parent_is_builtin {
+            let Some(parent_role) = visible.get(parent) else {
+                return Err(DdlError::new(
+                    "42704",
+                    format!("parent role '{parent}' does not exist"),
+                ));
+            };
+            if parent_role.tenant_id != old_role.tenant_id {
+                return Err(DdlError::new(
+                    "42704",
+                    format!("parent role '{parent}' does not exist"),
+                ));
+            }
         }
         // Reject self-inheritance and multi-hop cycles, and enforce the
         // inheritance-depth cap — the same invariant `CREATE ROLE` checks.
