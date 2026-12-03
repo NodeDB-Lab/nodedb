@@ -125,12 +125,17 @@ pub(super) fn node_property(
     node_id: &str,
     field: &str,
 ) -> crate::Result<Option<Value>> {
-    let collection = docs.collection().ok_or_else(|| crate::Error::BadRequest {
-        detail: format!(
-            "MATCH property `{node_id}.{field}` requires an `IN '<collection>'` clause to \
-             resolve node properties"
-        ),
-    })?;
+    let Some(collection) = docs.collection() else {
+        if field == nodedb_types::DEFAULT_IDENTITY_COLUMN {
+            return Ok(Some(Value::String(node_id.to_string())));
+        }
+        return Err(crate::Error::BadRequest {
+            detail: format!(
+                "MATCH property `{node_id}.{field}` requires an `IN '<collection>'` clause to \
+                 resolve node properties"
+            ),
+        });
+    };
     Ok(match docs.node_doc(collection, node_id)? {
         Some(Value::Object(mut map)) => map.remove(field),
         Some(_) | None => None,

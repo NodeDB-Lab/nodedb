@@ -149,11 +149,17 @@ pub(super) fn ddl_results_to_json(
     let mut rows = Vec::new();
     for result in results {
         match result {
-            DdlResult::Status { command, .. } => {
-                rows.push(serde_json::json!({
-                    "type": "execution",
-                    "tag": command,
-                }));
+            DdlResult::Status {
+                command,
+                rows_affected,
+            } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".into(), serde_json::json!("execution"));
+                obj.insert("tag".into(), serde_json::json!(command));
+                if let Some(n) = rows_affected {
+                    obj.insert("rows_affected".into(), serde_json::json!(n));
+                }
+                rows.push(serde_json::Value::Object(obj));
             }
             // Keyed by `ShapedRows::cell_keys`, same JSON contract as
             // `shape_http_payload` above (duplicate names take a `_<n>` key).
