@@ -156,6 +156,7 @@ pub(crate) async fn propose_replicated_entry(
     mut entry: ReplicatedEntry,
     deadline: tokio::time::Instant,
 ) -> crate::Result<super::types::AppliedOutput> {
+    crate::control::server::shared::write_admission::check_entry_memory_pressure(state, &entry)?;
     // An edge or label write runs as a Calvin transaction, never as a
     // data-group entry, so every edge and label version takes a Calvin
     // ordinal.

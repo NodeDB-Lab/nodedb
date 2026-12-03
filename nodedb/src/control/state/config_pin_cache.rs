@@ -25,6 +25,10 @@ use nodedb_types::{CollectionKey, DatabaseId, QualifiedCollection, TenantId};
 
 use crate::bootstrap::constraint_reconcile::CollectionSource;
 use crate::control::security::catalog::{StoredCollection, StoredIndexRecord, SystemCatalog};
+
+#[path = "config_pin_cache_engines.rs"]
+mod engines;
+pub use self::engines::CollectionEngineSet;
 use crate::control::server::shared::ddl::neutral::collection::register::{
     derive_auto_indexes, extend_with_catalog_indexes,
 };
@@ -47,6 +51,8 @@ struct Cached {
     /// The declared columns a KV write re-types under, at `generation`, by
     /// database and tenant, then by qualified collection name.
     kv_declared: HashMap<(DatabaseId, TenantId), HashMap<String, KvDeclaredColumns>>,
+    /// Memory engines attributed to each `(database, tenant, collection)` at `generation`.
+    collection_engines: HashMap<(DatabaseId, TenantId, String), CollectionEngineSet>,
 }
 
 /// Config pins of committed catalog state, shared by every session.
@@ -172,6 +178,35 @@ impl ConfigPinCache {
         cached.crs = Some((set, Arc::clone(&pin)));
         Ok(pin)
     }
+
+    /// Resolve the memory engine set for `collection` under `(database_id, tenant_id)`,
+    /// cached per `relations_generation`.
+    pub fn collection_engines(
+        &self,
+        catalog: &SystemCatalog,
+        database_id: DatabaseId,
+        tenant_id: TenantId,
+        collection: &str,
+    ) -> crate::Result<CollectionEngineSet> {
+        let key = (database_id, tenant_id, collection.to_owned());
+        let generation = catalog.relations_generation();
+        {
+            let cached = self.cached.read().unwrap_or_else(|p| p.into_inner());
+            if cached.generation == generation
+                && let Some(engines) = cached.collection_engines.get(&key)
+            {
+                return Ok(*engines);
+            }
+        }
+        let engines =
+            engines::derive_collection_engines(catalog, database_id, tenant_id, collection)?;
+        let mut cached = self.cached.write().unwrap_or_else(|p| p.into_inner());
+        cached.advance_to(generation);
+        if cached.generation == generation {
+            cached.collection_engines.insert(key, engines);
+        }
+        Ok(engines)
+    }
 }
 
 /// Which committed collection row a config pin derives from.
@@ -201,6 +236,7 @@ impl Cached {
             self.configs.clear();
             self.restore_configs.clear();
             self.kv_declared.clear();
+            self.collection_engines.clear();
             self.generation = generation;
         }
     }
@@ -345,236 +381,5 @@ impl CollectionSource for Committed<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::security::catalog::MaterializedSumDef;
-    use crate::control::server::shared::ddl::neutral::collection::register::build_doc_config_from_stored;
-    use nodedb_physical::physical_plan::TextFieldSet;
-    use nodedb_types::TenantId;
-
-    fn key(name: &str) -> ConfigPinKey {
-        ConfigPinKey {
-            database_id: DatabaseId::DEFAULT,
-            tenant_id: TenantId::new(1),
-            collection: name.into(),
-        }
-    }
-
-    fn pin(cache: &ConfigPinCache, catalog: &SystemCatalog, name: &str) -> Arc<ConfigPin> {
-        cache
-            .config_pin(catalog, &key(name))
-            .expect("pin")
-            .expect("an active collection has a pin")
-    }
-
-    /// A pin's digest is the digest the core stores for the same
-    /// collection, and its wire bytes hash to it.
-    #[test]
-    fn a_pin_digest_equals_the_core_config_digest() {
-        let catalog = SystemCatalog::open_in_memory().expect("catalog");
-        let mut coll = StoredCollection::stamped_for_test(1, "orders", "owner");
-        coll.fields = vec![("sku".into(), "STRING".into())];
-        coll.append_only = true;
-        catalog
-            .put_collection(DatabaseId::DEFAULT, &coll)
-            .expect("put");
-        let config = build_doc_config_from_stored(
-            &catalog,
-            TenantId::new(1),
-            &coll,
-            &stored_indexes(&coll),
-            TextFieldSet::default(),
-        )
-        .expect("config");
-        let pinned = pin(&ConfigPinCache::new(), &catalog, "orders");
-        assert_ne!(config.digest, 0);
-        assert_eq!(pinned.digest, config.digest);
-        assert_eq!(
-            pinned.digest,
-            nodedb_physical::physical_plan::pin_digest(&pinned.wire)
-        );
-    }
-
-    /// The cache answers the pin it holds while the catalog is unchanged,
-    /// and a fresh pin after a DDL that changes the config: an ALTER of the
-    /// collection, or a sum binding added on another collection.
-    #[test]
-    fn a_ddl_that_changes_the_config_gives_a_fresh_pin() {
-        let catalog = SystemCatalog::open_in_memory().expect("catalog");
-        let cache = ConfigPinCache::new();
-        let mut source = StoredCollection::stamped_for_test(1, "entries", "owner");
-        let mut target = StoredCollection::stamped_for_test(1, "accounts", "owner");
-        catalog
-            .put_collection(DatabaseId::DEFAULT, &source)
-            .expect("put");
-        catalog
-            .put_collection(DatabaseId::DEFAULT, &target)
-            .expect("put");
-
-        let first = pin(&cache, &catalog, "entries");
-        assert!(Arc::ptr_eq(&first, &pin(&cache, &catalog, "entries")));
-
-        target.materialized_sums.push(MaterializedSumDef {
-            target_collection: target.name.clone(),
-            target_column: "balance".into(),
-            source_collection: source.name.clone(),
-            join_column: "account_id".into(),
-            value_expr: nodedb_query::expr::SqlExpr::Column("amount".into()),
-        });
-        catalog
-            .put_collection(DatabaseId::DEFAULT, &target)
-            .expect("put");
-        let bound = pin(&cache, &catalog, "entries");
-        assert_ne!(bound.digest, first.digest);
-
-        source.append_only = true;
-        catalog
-            .put_collection(DatabaseId::DEFAULT, &source)
-            .expect("put");
-        let altered = pin(&cache, &catalog, "entries");
-        assert_ne!(altered.digest, bound.digest);
-    }
-
-    #[test]
-    fn a_missing_or_dropped_collection_has_no_pin() {
-        let catalog = SystemCatalog::open_in_memory().expect("catalog");
-        let cache = ConfigPinCache::new();
-        assert!(
-            cache
-                .config_pin(&catalog, &key("ghost"))
-                .expect("lookup")
-                .is_none()
-        );
-        let mut coll = StoredCollection::stamped_for_test(1, "gone", "owner");
-        coll.is_active = false;
-        catalog
-            .put_collection(DatabaseId::DEFAULT, &coll)
-            .expect("put");
-        assert!(
-            cache
-                .config_pin(&catalog, &key("gone"))
-                .expect("lookup")
-                .is_none()
-        );
-    }
-
-    /// A RESTORE pin derives from the committed row, active or not. The
-    /// active pin of a dropped row stays `None`. A missing row has neither.
-    #[test]
-    fn a_restore_pin_derives_from_a_dropped_row() {
-        let catalog = SystemCatalog::open_in_memory().expect("catalog");
-        let cache = ConfigPinCache::new();
-        let mut coll = StoredCollection::stamped_for_test(1, "gone", "owner");
-        coll.is_active = false;
-        catalog
-            .put_collection(DatabaseId::DEFAULT, &coll)
-            .expect("put");
-        assert!(
-            cache
-                .config_pin(&catalog, &key("gone"))
-                .expect("lookup")
-                .is_none()
-        );
-        let restored = cache
-            .restore_pin(&catalog, &key("gone"))
-            .expect("lookup")
-            .expect("a dropped committed row has a restore pin");
-        assert_eq!(
-            restored.digest,
-            nodedb_physical::physical_plan::pin_digest(&restored.wire)
-        );
-        assert!(
-            cache
-                .restore_pin(&catalog, &key("ghost"))
-                .expect("lookup")
-                .is_none()
-        );
-    }
-
-    /// A KV collection's declared columns come from its typed schema, the
-    /// key column left out. A DDL that changes the schema gives fresh
-    /// columns. A missing collection declares none.
-    #[test]
-    fn kv_declared_columns_follow_the_committed_schema() {
-        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
-
-        let catalog = SystemCatalog::open_in_memory().expect("catalog");
-        let cache = ConfigPinCache::new();
-        let schema = |value: ColumnType| {
-            StrictSchema::new(vec![
-                ColumnDef::required("id", ColumnType::String).with_primary_key(),
-                ColumnDef::nullable("v", value),
-            ])
-            .expect("schema")
-        };
-        let mut coll = StoredCollection::stamped_for_test(1, "counters", "owner");
-        coll.collection_type = nodedb_types::CollectionType::kv(schema(ColumnType::String));
-        catalog
-            .put_collection(DatabaseId::DEFAULT, &coll)
-            .expect("put");
-        let columns = |name: &str| {
-            cache
-                .kv_declared_columns(
-                    &catalog,
-                    TenantId::new(1),
-                    &QualifiedCollection::new(DatabaseId::DEFAULT, name),
-                )
-                .expect("lookup")
-        };
-        assert!(
-            columns("counters")
-                .columns("counters")
-                .expect("resolved")
-                .is_empty()
-        );
-
-        coll.collection_type = nodedb_types::CollectionType::kv(schema(ColumnType::Int64));
-        catalog
-            .put_collection(DatabaseId::DEFAULT, &coll)
-            .expect("put");
-        let resolved = columns("counters");
-        let declared = resolved.columns("counters").expect("resolved");
-        assert_eq!(declared.len(), 1);
-        assert_eq!(declared[0].name, "v");
-
-        assert!(
-            columns("ghost")
-                .columns("ghost")
-                .expect("resolved")
-                .is_empty()
-        );
-
-        // The lookup takes its database from the collection name. The same
-        // name in another database is another collection, with no columns.
-        let other = QualifiedCollection::new(DatabaseId::new(5), "counters");
-        assert!(
-            cache
-                .kv_declared_columns(&catalog, TenantId::new(1), &other)
-                .expect("lookup")
-                .columns(other.as_str())
-                .expect("resolved")
-                .is_empty()
-        );
-    }
-
-    /// The CRS pin holds while the catalog shares its set, and changes once
-    /// a CRS is defined.
-    #[test]
-    fn a_crs_definition_gives_a_fresh_crs_pin() {
-        let catalog = SystemCatalog::open_in_memory().expect("catalog");
-        let cache = ConfigPinCache::new();
-        let empty = cache.crs_pin(&catalog).expect("pin");
-        assert!(Arc::ptr_eq(&empty, &cache.crs_pin(&catalog).expect("pin")));
-        let srid = nodedb_crs::Srid::new(910_020).expect("srid");
-        let def =
-            nodedb_crs::parse_proj_string(srid, "user tm", "+proj=tmerc +lon_0=101 +ellps=GRS80")
-                .expect("def");
-        catalog.define_custom_crs(&def).expect("define");
-        let defined = cache.crs_pin(&catalog).expect("pin");
-        assert_ne!(defined.digest, empty.digest);
-        assert_eq!(
-            *defined,
-            crs_pin_of(&catalog.custom_crs_set()).expect("pin")
-        );
-    }
-}
+#[path = "config_pin_cache_tests.rs"]
+mod tests;

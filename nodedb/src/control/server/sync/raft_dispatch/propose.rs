@@ -107,6 +107,7 @@ pub(crate) async fn propose_sync_write(
     proposer: &Arc<AsyncRaftProposer>,
     deadline: StatementDeadline,
 ) -> crate::Result<Vec<u8>> {
+    crate::control::server::shared::write_admission::check_entry_memory_pressure(state, &entry)?;
     if let Some(response) =
         crate::control::planner::calvin::sequence_replicated_graph_write(state, &entry).await?
     {
