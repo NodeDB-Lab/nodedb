@@ -11,11 +11,13 @@ use std::ops::ControlFlow;
 use nodedb_types::StorageKey;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
-use super::history_bytes::{apply_versioned_delta, insert_counted, remove_counted};
+use super::history_bytes::{
+    VersionedDelta, apply_versioned_delta, insert_versioned_counted, remove_all_in_range_counted,
+    remove_versioned_counted,
+};
 use super::index_visible::{EntryRange, for_each_visible_entry, upper_value_bound};
 use super::value::{TAG_LIVE, TAG_TOMBSTONE, VersionedIndexEntry};
 use crate::engine::sparse::btree::{KeyedTable, SparseEngine, invalid_storage_key_err, redb_err};
-use crate::engine::storage_bytes::StorageDelta;
 
 /// Keys carry the leading `{database_id}:` component.
 pub(crate) const INDEXES_VERSIONED: TableDefinition<&str, &[u8]> =
@@ -47,8 +49,8 @@ impl SparseEngine {
         let mut t = txn
             .open_table(INDEXES_VERSIONED)
             .map_err(|e| redb_err("open table", e))?;
-        let mut delta = StorageDelta::default();
-        insert_counted(&mut t, &key, &[TAG_LIVE], &mut delta)?;
+        let mut delta = VersionedDelta::default();
+        insert_versioned_counted(&mut t, &key, &[TAG_LIVE], &mut delta)?;
         apply_versioned_delta(txn, delta)
     }
 
@@ -62,8 +64,8 @@ impl SparseEngine {
         let mut t = txn
             .open_table(INDEXES_VERSIONED)
             .map_err(|e| redb_err("open table", e))?;
-        let mut delta = StorageDelta::default();
-        insert_counted(&mut t, &key, &[TAG_TOMBSTONE], &mut delta)?;
+        let mut delta = VersionedDelta::default();
+        insert_versioned_counted(&mut t, &key, &[TAG_TOMBSTONE], &mut delta)?;
         apply_versioned_delta(txn, delta)
     }
 
@@ -83,8 +85,8 @@ impl SparseEngine {
         let mut t = txn
             .open_table(INDEXES_VERSIONED)
             .map_err(|e| redb_err("open table", e))?;
-        let mut delta = StorageDelta::default();
-        remove_counted(&mut t, &key, &mut delta)?;
+        let mut delta = VersionedDelta::default();
+        remove_versioned_counted(&mut t, &key, &mut delta)?;
         apply_versioned_delta(txn, delta)
     }
 
@@ -147,18 +149,10 @@ impl SparseEngine {
         let mut t = txn
             .open_table(INDEXES_VERSIONED)
             .map_err(|e| redb_err("open table", e))?;
-        let keys: Vec<String> = t
-            .range(lo.as_str()..hi.as_str())
-            .map_err(|e| redb_err("range", e))?
-            .map(|r| r.map(|(k, _)| k.value().to_string()))
-            .collect::<Result<_, _>>()
-            .map_err(|e| redb_err("entry", e))?;
-        let mut delta = StorageDelta::default();
-        for key in &keys {
-            remove_counted(&mut t, key, &mut delta)?;
-        }
+        let mut delta = VersionedDelta::default();
+        let removed = remove_all_in_range_counted(&mut t, &lo, &hi, &mut delta)?;
         apply_versioned_delta(txn, delta)?;
-        Ok(keys.len())
+        Ok(removed)
     }
 
     /// Every field of `coll` that holds an entry and starts with
@@ -415,9 +409,9 @@ impl SparseEngine {
         let mut t = txn
             .open_table(INDEXES_VERSIONED)
             .map_err(|e| redb_err("open table", e))?;
-        let mut delta = StorageDelta::default();
+        let mut delta = VersionedDelta::default();
         for key in keys.iter() {
-            insert_counted(&mut t, key, &[TAG_LIVE], &mut delta)?;
+            insert_versioned_counted(&mut t, key, &[TAG_LIVE], &mut delta)?;
         }
         apply_versioned_delta(txn, delta)
     }
