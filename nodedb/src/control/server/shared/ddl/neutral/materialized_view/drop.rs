@@ -2,12 +2,11 @@
 
 //! Protocol-neutral `DROP MATERIALIZED VIEW [IF EXISTS]` handler.
 //!
-//! The DIRECT catalog path (`propose_catalog_entry` for the compound
-//! `DeleteMaterializedView` definition+target deletion), the token-based name / IF EXISTS
-//! extraction, and the pre-check existence gate are shared by every protocol.
+//! Authorization via [`super::super::object_permission::require_drop_materialized_view`]
+//! runs unconditionally before reading `mv_registry` or catalog state so `IF EXISTS`
+//! never leaks existence or bypasses policy checks.
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -17,41 +16,22 @@ fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
 }
 
-/// Whether a materialized view exists in the in-memory registry for the
-/// identity tenant. Used by the router's IF EXISTS short-circuit guard.
-pub fn materialized_view_exists(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    database_id: DatabaseId,
-    name: &str,
-) -> bool {
-    let tid = identity.tenant_id.as_u64();
-    state.mv_registry.get_def(database_id, tid, name).is_some()
-}
-
 pub async fn drop_materialized_view(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
-    parts: &[&str],
+    name: &str,
+    if_exists: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    if parts.len() < 4 {
-        return Err(err(
-            "42601",
-            "syntax: DROP MATERIALIZED VIEW [IF EXISTS] <name>".to_string(),
-        ));
-    }
+    super::super::object_permission::require_drop_materialized_view(
+        state,
+        identity,
+        database_id,
+        name,
+        "drop materialized views",
+    )?;
 
     let tenant_id = identity.tenant_id;
-
-    let (name, if_exists) = if parts.len() >= 6
-        && parts[3].to_uppercase() == "IF"
-        && parts[4].to_uppercase() == "EXISTS"
-    {
-        (parse_ident_token(parts[5])?, true)
-    } else {
-        (parse_ident_token(parts[3])?, false)
-    };
 
     // Streaming MVs live in the Event-Plane registry (`mv_registry`), not the
     // periodic MV catalog. Handle them first: delete the catalog record and
@@ -59,13 +39,13 @@ pub async fn drop_materialized_view(
     // below when no streaming MV of this name exists, preserving IF EXISTS.
     if state
         .mv_registry
-        .get_def(database_id, tenant_id.as_u64(), &name)
+        .get_def(database_id, tenant_id.as_u64(), name)
         .is_some()
     {
         let entry = crate::control::catalog_entry::CatalogEntry::DeleteStreamingMaterializedView {
             database_id: database_id.as_u64(),
             tenant_id: tenant_id.as_u64(),
-            name: name.clone(),
+            name: name.to_string(),
         };
         crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
             .await
@@ -79,14 +59,12 @@ pub async fn drop_materialized_view(
 
     // Pre-check existence so `IF EXISTS` + missing is a no-op
     // that never touches raft.
-    let exists_before = matches!(
-        state.credentials.catalog().get_materialized_view(
-            database_id.as_u64(),
-            tenant_id.as_u64(),
-            &name
-        ),
-        Ok(Some(_))
-    );
+    let exists_before = state
+        .credentials
+        .catalog()
+        .get_materialized_view(database_id.as_u64(), tenant_id.as_u64(), name)
+        .map_err(|error| DdlError::from_error(&error))?
+        .is_some();
     if !exists_before && !if_exists {
         return Err(err(
             "42P01",
@@ -103,7 +81,7 @@ pub async fn drop_materialized_view(
     let entry = crate::control::catalog_entry::CatalogEntry::DeleteMaterializedView {
         database_id: database_id.as_u64(),
         tenant_id: tenant_id.as_u64(),
-        name: name.clone(),
+        name: name.to_string(),
         // Frozen by the proposer's stamp.
         target_descriptor_version: 0,
         target_hlc: nodedb_types::Hlc::ZERO,

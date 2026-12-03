@@ -449,7 +449,7 @@ impl TestServer {
 
     /// Connect the harness client to a just-spawned server and assemble the
     /// `TestServer`. `dir` becomes the new `_dir` field.
-    async fn connect_and_build(
+    pub(super) async fn connect_and_build(
         spawned: SpawnedServer,
         dir: tempfile::TempDir,
         auth_mode: AuthMode,

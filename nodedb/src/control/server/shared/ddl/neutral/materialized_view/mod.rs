@@ -9,6 +9,6 @@ pub mod show;
 pub mod streaming_parse;
 
 pub use create::create_materialized_view;
-pub use drop::{drop_materialized_view, materialized_view_exists};
+pub use drop::drop_materialized_view;
 pub use refresh::refresh_materialized_view;
 pub use show::show_materialized_views;

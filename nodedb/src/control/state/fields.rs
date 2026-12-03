@@ -94,10 +94,8 @@ pub struct SharedState {
     pub(super) audit_retention_days: u32,
     /// Maximum total audit entries in the catalog (0 = unlimited).
     pub(super) audit_max_entries: u64,
-    /// Idle session timeout in seconds (0 = no timeout).
-    pub(super) idle_timeout_secs: u64,
-    /// Absolute session lifetime in seconds (0 = disabled).
-    pub(super) session_absolute_timeout_secs: u64,
+    /// Session timeout and DDL authorization policy, read once at startup.
+    pub(super) session_auth: super::session_auth::SessionAuthPolicy,
     /// Cluster topology. Boot wires it from the cluster handle before the
     /// state is shared; `None` only on a state no boot wired.
     pub cluster_topology: Option<Arc<RwLock<nodedb_cluster::ClusterTopology>>>,

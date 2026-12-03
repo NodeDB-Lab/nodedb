@@ -136,25 +136,15 @@ pub(super) async fn try_typed(
         ),
 
         NodedbStatement::StreamView(StreamViewStmt::DropMaterializedView { name, if_exists }) => {
-            // IF EXISTS short-circuit: a DROP of a
-            // non-existing materialized view returns the tag before the token
-            // handler runs. The existence check reads the in-memory registry
-            // (`mv_registry`) for the identity tenant. The `if_exists: false`
-            // case and the existing-view case fall through to
-            // `drop_materialized_view`, which re-derives the name / IF EXISTS
-            // from `parts` (and runs its own catalog-based existence check).
-            if *if_exists
-                && !materialized_view::materialized_view_exists(state, identity, database_id, name)
-            {
-                return Some(Ok(vec![DdlResult::Status {
-                    command: "DROP MATERIALIZED VIEW".to_string(),
-                    rows_affected: None,
-                }]));
-            }
-            let parts: Vec<&str> = sql.split_whitespace().collect();
             Some(
-                materialized_view::drop_materialized_view(state, identity, database_id, &parts)
-                    .await,
+                materialized_view::drop_materialized_view(
+                    state,
+                    identity,
+                    database_id,
+                    name,
+                    *if_exists,
+                )
+                .await,
             )
         }
 

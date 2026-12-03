@@ -27,6 +27,25 @@ use crate::control::state::SharedState;
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::{require_tenant_admin, status};
 
+/// Expand `privilege` into the canonical keys persisted in `_system.database_grants`.
+///
+/// `ALL` expands to every database privilege. `CREATE COLLECTION` maps to
+/// `"CREATE_COLLECTION"` so `GRANT CREATE COLLECTION ON DATABASE ...` matches
+/// what `authorize_database_permission` queries.
+fn resolve_database_privileges(privilege: &str) -> Vec<&str> {
+    if privilege.eq_ignore_ascii_case("ALL") {
+        vec!["ALL", "CREATE_COLLECTION", "SELECT"]
+    } else if privilege.eq_ignore_ascii_case("CREATE COLLECTION")
+        || privilege.eq_ignore_ascii_case("CREATE_COLLECTION")
+    {
+        vec!["CREATE_COLLECTION"]
+    } else if privilege.eq_ignore_ascii_case("SELECT") {
+        vec!["SELECT"]
+    } else {
+        vec![privilege]
+    }
+}
+
 /// Handle `GRANT <privilege> ON DATABASE <name> TO <user>`.
 ///
 /// Accepted privileges: `ALL`, `CREATE COLLECTION`, `SELECT`.
@@ -51,11 +70,7 @@ pub async fn grant_database(
     let user_record = super::super::role_checks::visible_user(state, grantee)
         .ok_or_else(|| DdlError::new("42704", format!("user '{grantee}' does not exist")))?;
 
-    let privileges: Vec<&str> = if privilege.eq_ignore_ascii_case("ALL") {
-        vec!["ALL", "CREATE_COLLECTION", "SELECT"]
-    } else {
-        vec![privilege]
-    };
+    let privileges = resolve_database_privileges(privilege);
 
     for priv_name in &privileges {
         propose_catalog_entry_async(
@@ -63,7 +78,7 @@ pub async fn grant_database(
             &CatalogEntry::PutDatabaseGrant {
                 db_id: db_id.as_u64(),
                 user_id: user_record.user_id,
-                privilege: priv_name.to_string(),
+                privilege: (*priv_name).to_string(),
             },
         )
         .await
@@ -100,11 +115,7 @@ pub async fn revoke_database(
     let user_record = super::super::role_checks::visible_user(state, grantee)
         .ok_or_else(|| DdlError::new("42704", format!("user '{grantee}' does not exist")))?;
 
-    let privileges: Vec<&str> = if privilege.eq_ignore_ascii_case("ALL") {
-        vec!["ALL", "CREATE_COLLECTION", "SELECT"]
-    } else {
-        vec![privilege]
-    };
+    let privileges = resolve_database_privileges(privilege);
 
     for priv_name in &privileges {
         propose_catalog_entry_async(
@@ -112,7 +123,7 @@ pub async fn revoke_database(
             &CatalogEntry::DeleteDatabaseGrant {
                 db_id: db_id.as_u64(),
                 user_id: user_record.user_id,
-                privilege: priv_name.to_string(),
+                privilege: (*priv_name).to_string(),
             },
         )
         .await

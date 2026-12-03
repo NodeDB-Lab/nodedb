@@ -8,6 +8,7 @@
 
 mod config_toml;
 mod connect;
+mod ddl_authorization;
 mod lifecycle;
 mod process;
 mod query;

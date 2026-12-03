@@ -12,6 +12,7 @@ use crate::types::DatabaseId;
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::collection;
 use super::super::maintenance;
+use super::super::object_permission;
 use super::super::sequence::{self, CreateSequenceRequest};
 use super::helpers::collection_exists;
 
@@ -38,6 +39,14 @@ pub(super) async fn try_typed(
             flags,
             balanced_raw,
         }) => {
+            if let Err(err) = object_permission::require_create_permission(
+                state,
+                identity,
+                database_id,
+                "collections and tables",
+            ) {
+                return Some(Err(err));
+            }
             if *if_not_exists && collection_exists(state, identity, name, database_id) {
                 return Some(Ok(vec![DdlResult::Status {
                     command: "CREATE COLLECTION".to_string(),
@@ -70,6 +79,14 @@ pub(super) async fn try_typed(
             flags,
             balanced_raw,
         }) => {
+            if let Err(err) = object_permission::require_create_permission(
+                state,
+                identity,
+                database_id,
+                "collections and tables",
+            ) {
+                return Some(Err(err));
+            }
             if *if_not_exists && collection_exists(state, identity, name, database_id) {
                 return Some(Ok(vec![DdlResult::Status {
                     command: "CREATE TABLE".to_string(),
@@ -166,6 +183,14 @@ pub(super) async fn try_typed(
             gap_free,
             scope: _,
         }) => {
+            if let Err(err) = object_permission::require_tenant_wide(
+                state,
+                identity,
+                database_id,
+                "create sequences",
+            ) {
+                return Some(Err(err));
+            }
             // IF NOT EXISTS on a non-existing sequence falls through to the
             // planner (no create arm matches `if_not_exists: true`), so this
             // returns None.

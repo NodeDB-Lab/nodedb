@@ -315,12 +315,27 @@ impl SharedState {
 
     /// Get the idle session timeout in seconds (0 = no timeout).
     pub fn idle_timeout_secs(&self) -> u64 {
-        self.idle_timeout_secs
+        self.session_auth.idle_timeout_secs
     }
 
     /// Get the absolute session lifetime in seconds (0 = disabled).
     pub fn session_absolute_timeout_secs(&self) -> u64 {
-        self.session_absolute_timeout_secs
+        self.session_auth.session_absolute_timeout_secs
+    }
+
+    /// DDL authorization policy chosen by `[auth] ddl_authorization`.
+    pub fn ddl_authorization(&self) -> crate::config::auth::DdlAuthorizationMode {
+        self.session_auth.ddl_authorization
+    }
+
+    /// Override `[auth] ddl_authorization` for unit tests. Requires `&mut`, so
+    /// it must be called before wrapping `SharedState` in an `Arc`.
+    #[cfg(test)]
+    pub(crate) fn set_ddl_authorization_for_test(
+        &mut self,
+        mode: crate::config::auth::DdlAuthorizationMode,
+    ) {
+        self.session_auth.ddl_authorization = mode;
     }
 
     /// Override the idle and absolute session-timeout fields. Intended for
@@ -328,8 +343,8 @@ impl SharedState {
     /// need a short idle window to exercise the listener watchdog. Requires
     /// `&mut`, so it must be called before the state is wrapped in an `Arc`.
     pub fn set_session_timeouts_for_test(&mut self, idle_secs: u64, absolute_secs: u64) {
-        self.idle_timeout_secs = idle_secs;
-        self.session_absolute_timeout_secs = absolute_secs;
+        self.session_auth.idle_timeout_secs = idle_secs;
+        self.session_auth.session_absolute_timeout_secs = absolute_secs;
     }
 
     /// Check tenant quota before dispatching a request. Returns Ok if allowed.
