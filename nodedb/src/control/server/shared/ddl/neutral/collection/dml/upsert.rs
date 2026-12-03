@@ -49,7 +49,7 @@ pub async fn upsert_document(
         tenant_id: identity.tenant_id,
     };
     let implicit = !in_block(txn_ctx)
-        && (parsed.rows.len() > 1
+        && (parsed.has_heterogeneous_keys()
             || [DmlEvent::Insert, DmlEvent::Update]
                 .into_iter()
                 .any(|event| fires_joined_body(state, scope, &parsed.coll_name, event)));

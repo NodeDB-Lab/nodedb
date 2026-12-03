@@ -41,12 +41,12 @@ pub async fn insert_document(
         return Some(Err(error));
     }
 
-    // A multi-row object-literal write (which may split into several batches)
+    // A heterogeneous object-literal write (which splits into several batches)
     // or a write that fires a BEFORE, INSTEAD OF or SYNC AFTER body runs in
     // an implicit transaction so all batches and bodies commit or roll back
     // atomically.
     let implicit = !in_block(txn_ctx)
-        && (parsed.rows.len() > 1
+        && (parsed.has_heterogeneous_keys()
             || fires_joined_body(
                 state,
                 TriggerScope {
