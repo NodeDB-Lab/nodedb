@@ -107,6 +107,14 @@ async fn create_text_index(
     let collection = stmt.header.collection.clone();
     let tenant_id = identity.tenant_id;
 
+    super::support::ensure_index_target_supported(
+        state,
+        database_id,
+        tenant_id,
+        &collection,
+        command,
+    )?;
+
     // An analyzer name the registry does not know resolves to the standard
     // analyzer at query time, so a typo silently changes how the collection is
     // tokenized. Reject it here, where the user can still fix the statement.

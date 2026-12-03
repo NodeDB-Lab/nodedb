@@ -111,6 +111,14 @@ pub async fn create_vector_index(
     let field_name = stmt.header.column().to_string();
     let tenant_id = identity.tenant_id;
 
+    super::support::ensure_index_target_supported(
+        state,
+        database_id,
+        tenant_id,
+        collection,
+        CONTEXT,
+    )?;
+
     let existing = state
         .credentials
         .catalog()
