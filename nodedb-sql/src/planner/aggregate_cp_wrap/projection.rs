@@ -16,6 +16,7 @@ use crate::planner::cp_projection::ast_calls_sequence_accessor;
 use crate::planner::group_key_bind::{
     GroupKeyColumns, computed_key_row_names, require_grouped_columns,
 };
+use crate::planner::select::helpers::unaliased_item_name;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;
@@ -224,7 +225,7 @@ pub(super) fn aggregate_cp_projection(
     let mut projection = Vec::with_capacity(items.len());
     for (item, slots) in items.iter().zip(by_item) {
         let (expr, alias) = match item {
-            ast::SelectItem::UnnamedExpr(expr) => (expr, format!("{expr}").to_lowercase()),
+            ast::SelectItem::UnnamedExpr(expr) => (expr, unaliased_item_name(expr)),
             ast::SelectItem::ExprWithAlias { expr, alias } => (expr, normalize_ident(alias)),
             ast::SelectItem::ExprWithAliases { .. }
             | ast::SelectItem::Wildcard(_)

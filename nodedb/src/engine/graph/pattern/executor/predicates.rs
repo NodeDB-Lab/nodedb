@@ -47,6 +47,9 @@ pub struct PropertyLookup<'a> {
     /// The reading transaction's staged edge puts in the collection. A
     /// staged put's property object replaces the stored one.
     pub staged_edges: Option<&'a super::edge_props::StagedEdgeProperties>,
+    /// The node collection's schema when it stores strict rows (Binary
+    /// Tuples). `None` reads a node document as msgpack.
+    pub strict_schema: Option<&'a nodedb_types::columnar::StrictSchema>,
 }
 
 /// How a node's document is read.

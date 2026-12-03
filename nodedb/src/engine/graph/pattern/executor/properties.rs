@@ -141,6 +141,13 @@ fn fetch_node_doc(
         return Ok(None);
     };
 
+    if let Some(schema) = props.strict_schema
+        && let Some(doc) =
+            crate::data::executor::strict_format::binary_tuple_to_row_value(&bytes, schema)
+    {
+        return Ok(Some(doc));
+    }
+
     // A stored body is an object context: a plain map or a native object.
     let doc = nodedb_types::decode_object(&bytes).map_err(|e| crate::Error::Serialization {
         format: "msgpack".into(),

@@ -79,6 +79,52 @@ impl SqlCatalog for Catalog {
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
                 text_indexes: None,
             }),
+            // Columnar collection with composite PK and a declared INT column.
+            "comp_probe" => Some(CollectionInfo {
+                name: "comp_probe".into(),
+                engine: EngineType::Columnar,
+                columns: vec![
+                    ColumnInfo {
+                        name: "region".into(),
+                        data_type: SqlDataType::String,
+                        nullable: false,
+                        is_primary_key: true,
+                        default: None,
+                        raw_type: Some("TEXT PRIMARY KEY".into()),
+                        int_width: None,
+                        float_width: None,
+                    },
+                    ColumnInfo {
+                        name: "id".into(),
+                        data_type: SqlDataType::Int64,
+                        nullable: false,
+                        is_primary_key: true,
+                        default: None,
+                        raw_type: Some("INT PRIMARY KEY".into()),
+                        int_width: Some(nodedb_types::columnar::IntWidth::I32),
+                        float_width: None,
+                    },
+                    ColumnInfo {
+                        name: "x".into(),
+                        data_type: SqlDataType::Int64,
+                        nullable: true,
+                        is_primary_key: false,
+                        default: None,
+                        raw_type: Some("INT".into()),
+                        int_width: Some(nodedb_types::columnar::IntWidth::I32),
+                        float_width: None,
+                    },
+                ],
+                primary_key: Some("id".into()),
+                has_auto_tier: false,
+                indexes: Vec::new(),
+                bitemporal: false,
+                primary: nodedb_types::PrimaryEngine::Document,
+                vector_primary: None,
+                partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                open_schema: CollectionInfo::open_schema_for(EngineType::Columnar),
+                text_indexes: None,
+            }),
             _ => None,
         };
         Ok(info)
@@ -139,4 +185,58 @@ fn upsert_on_conflict_in_range_values_are_accepted() {
         &Catalog,
     )
     .expect("in-range i32 literal must be accepted");
+}
+
+// ---- clauses the engine does not evaluate are refused ----
+
+#[test]
+fn on_conflict_do_update_where_is_refused_not_ignored() {
+    let err = plan_sql(
+        "INSERT INTO probe (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = 2 WHERE probe.n IS NULL",
+        &Catalog,
+    )
+    .expect_err("the WHERE is not evaluated, so the statement must not plan");
+    assert!(
+        matches!(&err, SqlError::FeatureNotSupported { detail } if detail.contains("WHERE")),
+        "expected FeatureNotSupported naming WHERE, got {err:?}"
+    );
+}
+
+#[test]
+fn on_conflict_target_other_than_the_primary_key_is_refused() {
+    let err = plan_sql(
+        "INSERT INTO probe (id, n) VALUES (1, 1) ON CONFLICT (n) DO UPDATE SET n = 2",
+        &Catalog,
+    )
+    .expect_err("the conflict is decided by the primary key, not by n");
+    assert!(
+        matches!(&err, SqlError::FeatureNotSupported { detail } if detail.contains("primary key")),
+        "expected FeatureNotSupported naming the primary key, got {err:?}"
+    );
+}
+
+#[test]
+fn on_conflict_composite_pk_accepts_full_key_and_refuses_partial_key() {
+    plan_sql(
+        "INSERT INTO comp_probe (region, id, x) VALUES ('eu', 1, 2) ON CONFLICT (region, id) DO UPDATE SET x = 3",
+        &Catalog,
+    )
+    .expect("full composite primary key must be accepted");
+    plan_sql(
+        "INSERT INTO comp_probe (region, id, x) VALUES ('eu', 1, 2) ON CONFLICT (id, region) DO NOTHING",
+        &Catalog,
+    )
+    .expect("reordered composite primary key must be accepted");
+    for sql in [
+        "INSERT INTO comp_probe (region, id, x) VALUES ('eu', 1, 2) ON CONFLICT (id) DO UPDATE SET x = 3",
+        "INSERT INTO comp_probe (region, id, x) VALUES ('eu', 1, 2) ON CONFLICT (region) DO NOTHING",
+        "INSERT INTO comp_probe (region, id, x) VALUES ('eu', 1, 2) ON CONFLICT (region, region) DO NOTHING",
+    ] {
+        let err =
+            plan_sql(sql, &Catalog).expect_err("partial or duplicate composite key must fail");
+        assert!(
+            matches!(&err, SqlError::FeatureNotSupported { detail } if detail.contains("primary key")),
+            "{sql}: expected FeatureNotSupported naming the primary key, got {err:?}"
+        );
+    }
 }

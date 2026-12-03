@@ -294,4 +294,52 @@ mod tests {
         assert_eq!(names(&rows), vec!["bob", "carol"]);
         assert_eq!(rows[0]["rank"], decimal("2.5"));
     }
+
+    /// Two matches whose projected columns are equal (here both `b.missing`
+    /// are NULL) stay two rows after coordinator `row_fingerprint` dedup when
+    /// `DISTINCT` is absent, are bounded by `LIMIT`, and collapse to one row
+    /// under `DISTINCT`. Hidden match keys are stripped on exit.
+    #[test]
+    fn projected_non_distinct_rows_with_equal_values_survive_coordinator_dedup() {
+        use super::super::core::triple::tests::{make_sparse, props_for};
+        use super::super::edge_props::tests::{graph_with, run};
+        use super::super::row::row_fingerprint;
+
+        let core_a = graph_with(vec![("bob", Default::default())]);
+        let core_b = graph_with(vec![("carol", Default::default())]);
+        let (sparse, _sdir) = make_sparse();
+
+        let coord_finish = |text: &str| {
+            let query = parse(text).unwrap();
+            let mut merged = Vec::new();
+            for (csr, store, _dir) in [&core_a, &core_b] {
+                let props = props_for(&sparse, csr);
+                merged.extend(run(text, csr, store, &props));
+            }
+            let mut seen = HashSet::new();
+            let deduped: Vec<BindingRow> = merged
+                .into_iter()
+                .filter(|r| seen.insert(row_fingerprint(r).unwrap()))
+                .collect();
+            finish_match_rows(&query, deduped).unwrap()
+        };
+
+        let all = coord_finish("MATCH (a)-[:KNOWS]->(b) IN 'col' RETURN b.missing");
+        assert_eq!(all.len(), 2, "equal projected NULLs stay one row per match");
+        assert!(
+            all.iter()
+                .all(|r| r.len() == 1 && r.get("b.missing") == Some(&Value::Null)),
+            "hidden keys stripped: {all:?}"
+        );
+
+        let limited = coord_finish("MATCH (a)-[:KNOWS]->(b) IN 'col' RETURN b.missing LIMIT 1");
+        assert_eq!(limited.len(), 1, "LIMIT caps the merged projected rows");
+
+        let distinct = coord_finish("MATCH (a)-[:KNOWS]->(b) IN 'col' RETURN DISTINCT b.missing");
+        assert_eq!(
+            distinct.len(),
+            1,
+            "DISTINCT collapses equal projected rows across cores"
+        );
+    }
 }

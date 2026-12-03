@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use nodedb_sql::parser::preprocess::lex::{
-    find_ascii_case_insensitive, keyword_position_outside_literals,
+    find_ascii_case_insensitive, first_sql_word, keyword_position_outside_literals,
 };
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -36,84 +36,165 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_
     sql: &str,
     keyword: &str,
 ) -> Option<Result<ParsedInsert, DdlError>> {
-    let crs = crate::control::crs_context::crs_context_for(state);
-    let (sql, returning_clause) = split_returning(sql);
-    let kw_pos = find_ascii_case_insensitive(sql, keyword)?;
-    let after_into = sql[kw_pos + keyword.len()..].trim_start();
-    let coll_name_str = after_into.split_whitespace().next()?;
+    let verb = keyword.split_whitespace().next()?;
+    let (sql, returning_clause) = split_returning(sql.trim_end());
+    let after_into = after_verb_into(sql, verb)?;
+    let (coll_name_str, after_coll_name) = split_collection_token(after_into)?;
     let coll_name = resolve_name_token(coll_name_str);
 
     // Check if collection is schemaless. Let the SQL path handle typed INSERT
     // with VALUES syntax, but always handle here for pre-write concerns:
     // - UPSERT (triggers + nodedb-sql handles the routing)
-    // - { } object literal syntax (triggers + nodedb-sql handles the routing)
+    // - { } and [{ }] object literal syntax (triggers + nodedb-sql handles routing)
     let tenant_id = identity.tenant_id;
     let is_upsert = keyword.starts_with("UPSERT");
-    let after_coll_trimmed = after_into[coll_name_str.len()..].trim_start();
-    let is_object_literal =
-        after_coll_trimmed.starts_with('{') || after_coll_trimmed.starts_with('[');
+    let is_object_literal = after_coll_name.starts_with('{') || after_coll_name.starts_with('[');
     let mut coll_type: Option<nodedb_types::CollectionType> = None;
     let catalog = state.credentials.catalog();
     if let Ok(Some(coll)) = catalog.get_collection(database_id, tenant_id.as_u64(), &coll_name) {
         // Skip non-schemaless collections for standard VALUES INSERT (let SQL path handle).
-        // But always handle here for: UPSERT, { } object literal (any collection type).
+        // But always handle here for: UPSERT, { } / [{ }] object literal (any collection type).
         if !is_upsert && !is_object_literal && !coll.collection_type.is_schemaless() {
             return None;
         }
         coll_type = Some(coll.collection_type.clone());
     }
 
-    // Determine which form this statement uses: { } object literal or (cols) VALUES (vals).
-    // If { }, rewrite to VALUES SQL via nodedb-sql's preprocess, then parse that.
-    let after_coll_name = after_into[coll_name_str.len()..].trim_start();
-    if after_coll_name.starts_with('{') || after_coll_name.starts_with('[') {
-        // The rewriter's own diagnostic is carried through verbatim. It is the
-        // only place that knows WHY the literal was rejected — a malformed
-        // field, or a trailing clause the brace form cannot carry — and
-        // replacing it with a generic message would tell the author that
-        // something failed without telling them what to change.
-        match nodedb_sql::parser::preprocess::preprocess(sql) {
-            // The preprocessed SQL is always INSERT INTO regardless of original keyword.
-            Ok(Some(preprocessed)) => {
-                return with_returning(
-                    parse_values_form(
-                        &preprocessed.sql,
-                        "INSERT INTO ",
-                        &coll_name,
-                        coll_type,
-                        &crs,
-                        tenant_id,
-                    ),
-                    returning_clause,
-                );
-            }
-            Ok(None) => {
-                return Some(Err(ddl_err(
-                    "42601",
-                    "failed to parse object literal in INSERT/UPSERT statement",
-                )));
-            }
-            Err(error) => return Some(Err(ddl_err("42601", error.to_string()))),
-        }
+    // Parse { } and [{ }] object literals directly without filling missing keys
+    // with NULL so heterogeneous rows keep omitted DEFAULTs and UPSERTs preserve
+    // unmentioned stored fields.
+    if is_object_literal {
+        return with_returning(
+            parse_object_literal_form(after_coll_name, &coll_name, coll_type, tenant_id),
+            returning_clause,
+        );
     }
 
+    let crs = crate::control::crs_context::crs_context_for(state);
     with_returning(
         parse_values_form(sql, keyword, &coll_name, coll_type, &crs, tenant_id),
         returning_clause,
     )
 }
 
+/// Return the slice after `<verb> INTO <ws>`, skipping leading comments.
+fn after_verb_into<'a>(sql: &'a str, verb: &str) -> Option<&'a str> {
+    let first = first_sql_word(sql)?;
+    if !first.eq_ignore_ascii_case(verb) {
+        return None;
+    }
+    let verb_end = first.as_ptr() as usize - sql.as_ptr() as usize + first.len();
+    let rest = sql.get(verb_end..)?;
+    let rest = rest.strip_prefix(char::is_whitespace)?.trim_start();
+    if !nodedb_types::starts_with_ascii_case_insensitive(rest, "INTO") {
+        return None;
+    }
+    let rest = rest.get("INTO".len()..)?;
+    rest.strip_prefix(char::is_whitespace).map(str::trim_start)
+}
+
+/// Split the collection token (quoted or bare) from the trimmed clause following it.
+fn split_collection_token(after_into: &str) -> Option<(&str, &str)> {
+    let bytes = after_into.as_bytes();
+    let end = if bytes.first() == Some(&b'"') {
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        i
+    } else {
+        after_into
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | '[' | '('))
+            .unwrap_or(after_into.len())
+    };
+    if end == 0 {
+        return None;
+    }
+    Some((&after_into[..end], after_into[end..].trim_start()))
+}
+
+/// Parse `{ ... }` or `[{ ... }, ...]` strictly without padding omitted keys.
+fn parse_object_literal_form(
+    literal: &str,
+    coll_name: &str,
+    coll_type: Option<nodedb_types::CollectionType>,
+    tenant_id: crate::types::TenantId,
+) -> Option<Result<ParsedInsert, DdlError>> {
+    let parsed = if literal.starts_with('[') {
+        nodedb_sql::parser::object_literal::parse_object_literal_array_complete(literal)?
+    } else {
+        nodedb_sql::parser::object_literal::parse_object_literal_complete(literal)?
+            .map(|fields| vec![fields])
+    };
+    let objects = match parsed {
+        Ok(objects) => objects,
+        Err(error) => return Some(Err(DdlError::from_sql_error(error, tenant_id))),
+    };
+    if objects.is_empty() || objects.iter().any(HashMap::is_empty) {
+        return Some(Err(ddl_err(
+            "42601",
+            "failed to parse object literal in INSERT/UPSERT statement",
+        )));
+    }
+    let rows = objects
+        .into_iter()
+        .map(|fields| ParsedRow {
+            doc_id: extract_doc_id(&fields),
+            fields,
+        })
+        .collect();
+    Some(Ok(ParsedInsert {
+        coll_name: coll_name.to_string(),
+        rows,
+        // Stamped by `parse_write_statement`, which owns the split.
+        returning_clause: None,
+        collection_type: coll_type,
+    }))
+}
+
+/// Extract row identity from object-literal fields or mint a fresh UUIDv7.
+fn extract_doc_id(fields: &HashMap<String, nodedb_types::Value>) -> String {
+    for candidate in ["id", "document_id", "key"] {
+        if let Some((_, value)) = fields
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(candidate))
+            && let Some(id) = nodedb_types::row_identity::value_to_pk_string(value)
+            && !id.is_empty()
+        {
+            return id;
+        }
+    }
+    nodedb_types::id_gen::uuid_v7()
+}
+
 /// Split a trailing `RETURNING <columns>` off the statement text.
 ///
 /// Returns the statement without the clause plus the projected column list.
-/// The keyword is located outside string literals so a value containing the
-/// word is data, not a clause.
+/// An empty `RETURNING` clause is left on the text so the literal parser refuses
+/// it by name. The keyword is located outside string literals so a value
+/// containing the word is data, not a clause.
 fn split_returning(sql: &str) -> (&str, Option<String>) {
     match keyword_position_outside_literals(sql, RETURNING_KEYWORD) {
-        Some(pos) => (
-            &sql[..pos],
-            Some(sql[pos + RETURNING_KEYWORD.len()..].trim().to_string()),
-        ),
+        Some(pos) => {
+            let clause = sql[pos + RETURNING_KEYWORD.len()..]
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            if clause.is_empty() {
+                (sql, None)
+            } else {
+                (&sql[..pos], Some(clause.to_string()))
+            }
+        }
         None => (sql, None),
     }
 }
@@ -268,5 +349,43 @@ mod tests {
             parsed.rows[1].fields.get("n"),
             Some(&nodedb_types::Value::Integer(3))
         );
+    }
+
+    #[test]
+    fn heterogeneous_object_literal_array_keeps_omitted_keys_absent() {
+        let sql = "INSERT INTO c [{ id: 'a', tag: 'x' }, { id: 'b' }];";
+        let after = after_verb_into(sql, "INSERT").expect("matches INSERT INTO");
+        let (coll, lit) = split_collection_token(after).expect("collection token");
+        assert_eq!(coll, "c");
+        let parsed = parse_object_literal_form(lit, coll, None, crate::types::TenantId::new(1))
+            .expect("recognized")
+            .expect("parses");
+        assert_eq!(parsed.rows[0].doc_id, "a");
+        assert!(parsed.rows[0].fields.contains_key("tag"));
+        assert_eq!(parsed.rows[1].doc_id, "b");
+        assert!(
+            !parsed.rows[1].fields.contains_key("tag"),
+            "omitted key must stay absent, got: {:?}",
+            parsed.rows[1].fields
+        );
+    }
+
+    #[test]
+    fn object_literal_trailing_clause_and_empty_returning_are_refused() {
+        for sql in [
+            "INSERT INTO c [{ id: 'a' }] ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO c { id: 'a' } RETURNING",
+        ] {
+            let (body, ret) = split_returning(sql);
+            assert!(ret.is_none(), "{sql}");
+            let after = after_verb_into(body, "INSERT").expect("matches");
+            let (coll, lit) = split_collection_token(after).expect("coll");
+            assert!(
+                parse_object_literal_form(lit, coll, None, crate::types::TenantId::new(1))
+                    .expect("recognized")
+                    .is_err(),
+                "{sql} must fail"
+            );
+        }
     }
 }

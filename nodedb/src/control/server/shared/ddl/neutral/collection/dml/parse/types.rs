@@ -25,6 +25,22 @@ pub(in crate::control::server::shared::ddl::neutral::collection) struct ParsedIn
     pub collection_type: Option<nodedb_types::CollectionType>,
 }
 
+impl ParsedInsert {
+    /// True when parsed rows do not all share the same key set, so the
+    /// statement splits into multiple SQL batches.
+    pub(in crate::control::server::shared::ddl::neutral::collection) fn has_heterogeneous_keys(
+        &self,
+    ) -> bool {
+        let Some((first, rest)) = self.rows.split_first() else {
+            return false;
+        };
+        rest.iter().any(|row| {
+            row.fields.len() != first.fields.len()
+                || row.fields.keys().any(|k| !first.fields.contains_key(k))
+        })
+    }
+}
+
 pub(in crate::control::server::shared::ddl::neutral::collection) fn extract_vector_fields(
     fields: &HashMap<String, nodedb_types::Value>,
 ) -> Vec<(String, Vec<f32>)> {

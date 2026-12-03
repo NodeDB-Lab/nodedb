@@ -15,9 +15,11 @@
 //! - An operand with no plan-time type defers the pair to the runtime
 //!   comparison, `nodedb_types::Value::sql_order`.
 //!
-//! A primary-key column keeps its literal as written: the engines derive a
-//! row's identity from the literal's own text on the write and the read
-//! side. The literal is still checked against the key's type.
+//! A non-instant primary-key column keeps its literal as written: the engines
+//! derive a row's identity from the literal's own text on the write and the read
+//! side. The literal is still checked against the key's type. An instant-typed
+//! primary key (`TIMESTAMP` / `TIMESTAMPTZ`) is coerced like any other instant
+//! column so numeric and string spellings resolve to the same stored instant.
 //!
 //! Two numeric operands of one class compare at run time as they are. Every
 //! engine stores a decimal typed, so `1.5 = 1.50` holds there.
@@ -141,11 +143,9 @@ fn resolve_pair(
                 return Ok(());
             }
             let read = if a.class == CompareClass::Instant && b.class == CompareClass::Numeric {
-                let keep = is_primary_key(left, scope);
-                epoch_literal(right, a, keep)?
+                epoch_literal(right, a)?
             } else if a.class == CompareClass::Numeric && b.class == CompareClass::Instant {
-                let keep = is_primary_key(right, scope);
-                epoch_literal(left, b, keep)?
+                epoch_literal(left, b)?
             } else {
                 false
             };
@@ -156,11 +156,11 @@ fn resolve_pair(
             }
         }
         (OperandType::Untyped, OperandType::Typed(target)) => {
-            let keep = is_primary_key(right, scope);
+            let keep = is_exempt_primary_key(right, scope);
             coerce_untyped(left, target, keep)
         }
         (OperandType::Typed(target), OperandType::Untyped) => {
-            let keep = is_primary_key(left, scope);
+            let keep = is_exempt_primary_key(left, scope);
             coerce_untyped(right, target, keep)
         }
         (
@@ -180,27 +180,29 @@ fn undefined(op: &'static str, left: PgType, right: PgType) -> SqlError {
     }
 }
 
-/// Whether `expr` is a primary-key column of `scope`.
-fn is_primary_key(expr: &SqlExpr, scope: &ColumnScope<'_>) -> bool {
+/// Whether `column` keeps its comparison literal as written. Non-instant
+/// primary keys do; instant-typed keys coerce to typed instants.
+fn keeps_key_literal(column: &ColumnInfo) -> bool {
+    column.is_primary_key && !crate::planner::declared_type_coerce::is_instant(&column.data_type)
+}
+
+/// Whether `expr` is a non-instant primary-key column of `scope`.
+fn is_exempt_primary_key(expr: &SqlExpr, scope: &ColumnScope<'_>) -> bool {
     let SqlExpr::Column { table, name } = expr else {
         return false;
     };
     scope
         .declared_column(table.as_deref(), name)
-        .is_some_and(|column| column.is_primary_key)
+        .is_some_and(keeps_key_literal)
 }
 
 /// Replace a numeric literal `number` compared with the instant `instant`
-/// by the instant it names in epoch milliseconds. `keep` leaves the literal
-/// as written. `false` when `number` is no literal: such an operand has no
-/// instant reading.
-fn epoch_literal(number: &mut SqlExpr, instant: PgType, keep: bool) -> Result<bool> {
+/// by the instant it names in epoch milliseconds. `false` when `number` is no
+/// literal: such an operand has no instant reading.
+fn epoch_literal(number: &mut SqlExpr, instant: PgType) -> Result<bool> {
     let SqlExpr::Literal(value) = number else {
         return Ok(false);
     };
-    if keep {
-        return Ok(true);
-    }
     let declared = if instant.cast == Some(nodedb_query::CastType::Timestamptz) {
         SqlDataType::Timestamptz
     } else {
@@ -261,7 +263,8 @@ pub(crate) fn read_untyped(text: &str, target: PgType) -> Result<SqlValue> {
 
 /// The value a literal compared with `column` reads as, by the rule
 /// [`type_comparisons`] applies to a query literal. `symbol` names the
-/// operator for an error. A primary key keeps its literal as written. A
+/// operator for an error. A non-instant primary key keeps its literal as
+/// written; an instant-typed primary key coerces like any instant column. A
 /// literal of a family the column does not compare with is `42883`.
 pub fn coerce_column_literal(
     column: &ColumnInfo,
@@ -277,14 +280,18 @@ pub fn coerce_column_literal(
                 return Ok(value);
             };
             let typed = read_untyped(text, target)?;
-            Ok(if column.is_primary_key { value } else { typed })
+            Ok(if keeps_key_literal(column) {
+                value
+            } else {
+                typed
+            })
         }
         OperandType::Typed(literal) if literal.class == target.class => Ok(value),
         OperandType::Typed(literal)
             if target.class == CompareClass::Instant && literal.class == CompareClass::Numeric =>
         {
             let mut expr = SqlExpr::Literal(value);
-            epoch_literal(&mut expr, target, column.is_primary_key)?;
+            epoch_literal(&mut expr, target)?;
             let SqlExpr::Literal(value) = expr else {
                 return Err(undefined(symbol, target, literal));
             };
@@ -297,6 +304,8 @@ pub fn coerce_column_literal(
 
 #[cfg(test)]
 mod tests {
+    use nodedb_types::datetime::NdbDateTime;
+
     use super::*;
     use crate::resolver::columns::{ResolvedTable, TableScope};
     use crate::types::{CollectionInfo, EngineType};
@@ -583,5 +592,59 @@ mod tests {
             coerce_column_literal(&id, "=", SqlValue::Int(5)),
             Ok(SqlValue::Int(5))
         );
+        let pk_at = column("pk_at", SqlDataType::Timestamp, true);
+        let early = SqlValue::Timestamp(NdbDateTime::from_micros(1_583_402_400_000_000));
+        assert_eq!(
+            coerce_column_literal(&pk_at, "=", SqlValue::Int(1_583_402_400_000)),
+            Ok(early.clone())
+        );
+        assert_eq!(
+            coerce_column_literal(&pk_at, "=", SqlValue::String("2020-03-05 10:00:00".into())),
+            Ok(early)
+        );
+    }
+
+    /// An instant-typed primary key coerces on every comparison operator just
+    /// like a non-key instant column.
+    #[test]
+    fn an_instant_primary_key_coerces_on_comparisons() {
+        let mut tables = table_scope();
+        let pk_at = column("pk_at", SqlDataType::Timestamp, true);
+        let early_dt = NdbDateTime::from_micros(1_583_402_400_000_000);
+        let info = CollectionInfo {
+            name: "tk".into(),
+            engine: EngineType::DocumentStrict,
+            columns: vec![pk_at],
+            primary_key: Some("pk_at".into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
+            text_indexes: None,
+        };
+        tables
+            .add(ResolvedTable {
+                name: info.name.clone(),
+                alias: None,
+                info,
+            })
+            .expect("add instant-key table");
+        let scope = ColumnScope::Relations(&tables);
+        for op in [BinaryOp::Eq, BinaryOp::Gt, BinaryOp::Le] {
+            let mut expr = cmp(col("pk_at"), op, lit(SqlValue::Int(1_583_402_400_000)));
+            type_comparisons(&mut expr, &scope).expect("numeric epoch coerces");
+            assert_eq!(right_literal(&expr), &SqlValue::Timestamp(early_dt));
+
+            let mut text_expr = cmp(
+                col("pk_at"),
+                op,
+                lit(SqlValue::String("2020-03-05 10:00:00".into())),
+            );
+            type_comparisons(&mut text_expr, &scope).expect("text instant coerces");
+            assert_eq!(right_literal(&text_expr), &SqlValue::Timestamp(early_dt));
+        }
     }
 }
