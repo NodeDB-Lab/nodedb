@@ -10,6 +10,7 @@ mod config_toml;
 mod connect;
 mod ddl_authorization;
 mod lifecycle;
+mod metering;
 mod process;
 mod query;
 mod resp_user;

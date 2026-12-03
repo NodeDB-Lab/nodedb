@@ -86,6 +86,9 @@ pub(super) struct TuningOverrides {
     /// permission check without the shipped `open` default admitting
     /// every caller.
     pub(super) ddl_authorization: Option<&'static str>,
+    /// Writes `[auth.metering] enabled = true`, so usage and scope quotas
+    /// account the work a test runs.
+    pub(super) metering: bool,
 }
 
 impl TuningOverrides {
@@ -219,6 +222,14 @@ impl TuningOverrides {
             ..Self::default()
         }
     }
+
+    /// Boot with usage metering on.
+    pub(super) fn metering() -> Self {
+        Self {
+            metering: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Write `nodedb.toml` into `dir` and return its path.
@@ -250,6 +261,9 @@ pub(super) fn write_config(dir: &Path, auth_mode: AuthMode, tuning: TuningOverri
     ));
     if let Some(mode) = tuning.ddl_authorization {
         toml.push_str(&format!("ddl_authorization = \"{mode}\"\n"));
+    }
+    if tuning.metering {
+        toml.push_str("\n[auth.metering]\nenabled = true\n");
     }
     // A test's own client connections are still open at shutdown. The
     // production drain outlives the harness's 20s SIGTERM patience, so the
