@@ -13,6 +13,8 @@ use crate::control::trigger::dml_hook::classify_dml_write;
 use crate::control::trigger::statement_txn::fires_joined_body;
 use crate::control::trigger::{DmlEvent, TriggerScope};
 
+use super::row_triggers::has_check_constraints;
+
 /// The trigger events a write task can fire. An `UPSERT` is an INSERT or an
 /// UPDATE, decided by its probe. A `MERGE` inserts, updates and deletes.
 pub(super) fn task_events(task: &PhysicalTask) -> Option<(String, Vec<DmlEvent>)> {
@@ -46,12 +48,15 @@ pub fn statement_fires_joined_body(state: &SharedState, tasks: &[PhysicalTask]) 
 }
 
 /// Whether a statement outside a transaction block runs in an implicit
-/// transaction. It does in four cases:
+/// transaction. It does in five cases:
 ///
 /// - It holds a predicate write that follows another write. A request of
 ///   several statements plans as one task set, and each later statement must
 ///   read the rows the earlier ones wrote, which only the block's staging scan
 ///   does.
+/// - It holds a point UPDATE of a collection with CHECK constraints that an
+///   earlier write of the request writes. Its CHECK then reads the row that
+///   write left, which only the transaction holds.
 /// - It fires a joined body.
 /// - It is an `INSERT ... SELECT`, `MERGE`, or `UPDATE ... FROM`, whose writes
 ///   stage into an implicit transaction and commit or roll back atomically.
@@ -72,7 +77,34 @@ pub fn statement_needs_implicit_txn(
             )
         })
         || statement_fires_joined_body(state, tasks)
-        || orchestrated_returning_can_fail(state, tasks))
+        || orchestrated_returning_can_fail(state, tasks)
+        || updates_checked_row_after_write(state, tasks)?)
+}
+
+/// Whether a point UPDATE of `tasks` writes a collection with CHECK
+/// constraints that an earlier write of `tasks` also writes.
+fn updates_checked_row_after_write(
+    state: &SharedState,
+    tasks: &[PhysicalTask],
+) -> crate::Result<bool> {
+    let mut written: Vec<String> = Vec::new();
+    for task in tasks {
+        let Some(info) = classify_dml_write(&task.plan) else {
+            continue;
+        };
+        let point_update = matches!(
+            task.plan,
+            PhysicalPlan::Document(DocumentOp::PointUpdate { .. })
+        );
+        if point_update
+            && written.contains(&info.collection)
+            && has_check_constraints(state, task.database_id, task.tenant_id, &info.collection)?
+        {
+            return Ok(true);
+        }
+        written.push(info.collection);
+    }
+    Ok(false)
 }
 
 /// Whether a predicate write of `tasks` must read the writes ahead of it in the
