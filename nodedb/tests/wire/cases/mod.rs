@@ -39,6 +39,7 @@ mod bitemporal_index_convert;
 mod bitemporal_predicate_writes;
 mod bitemporal_statement_cut;
 mod bitemporal_valid_time_range;
+mod budget_emergency_recovery_457;
 mod bulk_dml_event_emission;
 mod calvin_bulk_update_state_transition;
 mod calvin_dependent_read_refusal;

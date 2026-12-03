@@ -87,3 +87,7 @@ pub(super) fn replay_wal_and_rebuild_indexes(
     // `restore_columnar_geometry_indexes` during checkpoint restore.
     Ok(captures)
 }
+
+#[cfg(test)]
+#[path = "boot_replay_tests.rs"]
+mod tests;

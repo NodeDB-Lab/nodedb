@@ -77,6 +77,10 @@ pub(super) struct TuningOverrides {
     /// window: `txn_snapshot_max_age_secs = 2` and 5 s statement deadlines,
     /// so a superseded version leaves about 12 s after its successor.
     pub(super) fast_version_cleanup: bool,
+    /// Overrides `[server] memory_limit`.
+    pub(super) memory_limit: Option<usize>,
+    /// Overrides `[engines] document_strict_budget_fraction`.
+    pub(super) document_strict_budget_fraction: Option<f64>,
 }
 
 impl TuningOverrides {
@@ -188,6 +192,20 @@ impl TuningOverrides {
             ..Self::default()
         }
     }
+
+    /// Boot with an explicit `[server] memory_limit` and `[engines] document_strict_budget_fraction`.
+    pub(super) fn document_strict_budget(
+        memory_limit: usize,
+        fraction: f64,
+        fast_version_cleanup: bool,
+    ) -> Self {
+        Self {
+            memory_limit: Some(memory_limit),
+            document_strict_budget_fraction: Some(fraction),
+            fast_version_cleanup,
+            ..Self::default()
+        }
+    }
 }
 
 /// Write `nodedb.toml` into `dir` and return its path.
@@ -196,7 +214,16 @@ pub(super) fn write_config(dir: &Path, auth_mode: AuthMode, tuning: TuningOverri
         AuthMode::Trust => ("trust", 0u32, 0u64),
         AuthMode::Password => ("password", 5u32, 300u64),
     };
-    let mut toml = format!(
+    let mut toml = String::new();
+    if let Some(memory_limit) = tuning.memory_limit {
+        toml.push_str(&format!("[server]\nmemory_limit = {memory_limit}\n\n"));
+    }
+    if let Some(fraction) = tuning.document_strict_budget_fraction {
+        toml.push_str(&format!(
+            "[engines]\ndocument_strict_budget_fraction = {fraction}\n\n"
+        ));
+    }
+    toml.push_str(&format!(
         "[auth]\n\
          mode = \"{mode}\"\n\
          superuser_name = \"nodedb\"\n\
@@ -207,7 +234,7 @@ pub(super) fn write_config(dir: &Path, auth_mode: AuthMode, tuning: TuningOverri
          max_connections_per_user = 0\n\
          password_expiry_days = 0\n\
          audit_retention_days = 0\n"
-    );
+    ));
     // A test's own client connections are still open at shutdown. The
     // production drain outlives the harness's 20s SIGTERM patience, so the
     // server would be force-killed instead of exiting gracefully.

@@ -1021,3 +1021,70 @@ fn batch_insert_policy_denial_rolls_back_every_row_and_event() {
         assert!(stored(&core, Surrogate(4403)).is_some());
     }
 }
+
+#[test]
+fn batch_insert_exceeding_remaining_headroom_rejects_with_backpressure_before_apply() {
+    use nodedb_mem::{EngineId, EngineLimits, GovernorConfig, MemoryGovernor};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let strict_schema = nodedb_types::columnar::StrictSchema::new(vec![
+        nodedb_types::columnar::ColumnDef::required(
+            "_rowid",
+            nodedb_types::columnar::ColumnType::Int64,
+        ),
+        nodedb_types::columnar::ColumnDef::nullable(
+            "body",
+            nodedb_types::columnar::ColumnType::String,
+        ),
+    ])
+    .expect("schema");
+    core.doc_configs.insert(
+        (DatabaseId::DEFAULT, TenantId::new(TID), COLL.to_string()),
+        CollectionConfig::new(COLL).with_storage_mode(
+            nodedb_physical::physical_plan::StorageMode::Strict {
+                schema: strict_schema,
+            },
+        ),
+    );
+
+    let gov = MemoryGovernor::new(GovernorConfig {
+        global_ceiling: 1_000_000,
+        engine_limits: EngineLimits::uniform(1_000),
+    })
+    .expect("gov");
+    // 500 bytes used (below Emergency 95%), so 500 bytes headroom remain.
+    let token = gov
+        .try_reserve(
+            DatabaseId::DEFAULT,
+            TenantId::new(TID),
+            EngineId::DocumentStrict,
+            500,
+        )
+        .expect("reserve 50%");
+    std::mem::forget(token);
+    core.set_governor_for_testing(std::sync::Arc::new(gov));
+
+    let large_body = "x".repeat(400);
+    let documents = vec![
+        (
+            "d1".to_string(),
+            doc_format::encode_to_msgpack(&serde_json::json!({"body": large_body})),
+        ),
+        (
+            "d2".to_string(),
+            doc_format::encode_to_msgpack(&serde_json::json!({"body": large_body})),
+        ),
+    ];
+    let surrogates = [Surrogate(4501), Surrogate(4502)];
+    let response = insert_page(&mut core, &documents, &surrogates, false);
+    assert_eq!(response.status, Status::Error);
+    assert_eq!(
+        response.error_code.as_deref(),
+        Some(&crate::bridge::envelope::ErrorCode::Backpressure {
+            engine: EngineId::DocumentStrict.to_string(),
+        })
+    );
+    assert!(stored(&core, Surrogate(4501)).is_none());
+    assert!(stored(&core, Surrogate(4502)).is_none());
+}

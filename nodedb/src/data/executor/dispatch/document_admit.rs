@@ -1,59 +1,141 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Pre-dispatch decisions about a document operation: whether it mutates (and
-//! therefore has to clear the memory-pressure gate), and which temporal slice a
-//! scan reads.
-//!
-//! Separate from the dispatch match itself because both are properties of the
-//! op alone — no `CoreLoop` state is consulted — so they are decided once, in
-//! one place, rather than re-derived at each call site.
+//! therefore has to clear the memory-pressure gate), which memory engines it
+//! loads, and which temporal slice a scan reads.
 
-use nodedb_physical::physical_plan::DocumentOp;
+use nodedb_mem::EngineId;
+use nodedb_physical::physical_plan::{DocumentOp, DocumentResolvedMutation};
 use nodedb_types::SystemTimeScope;
 
+use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::document::read::DocScanMode;
 
-/// The engines every document write loads, in the order the pressure gate
-/// checks them. Full-text indexing is a side effect of every document write.
-pub(super) const DOCUMENT_WRITE_ENGINES: [nodedb_mem::EngineId; 2] = [
-    nodedb_mem::EngineId::DocumentSchemaless,
-    nodedb_mem::EngineId::Fts,
-];
+fn push_collection_engines(
+    core: &CoreLoop,
+    db: u64,
+    tid: u64,
+    collection: &str,
+    out: &mut Vec<EngineId>,
+) {
+    let doc_engine = core.document_engine_for(db, tid, collection);
+    if !out.contains(&doc_engine) {
+        out.push(doc_engine);
+    }
+    if core
+        .doc_config(db, tid, collection)
+        .is_some_and(|cfg| !cfg.text_fields.is_empty())
+        && !out.contains(&EngineId::Fts)
+    {
+        out.push(EngineId::Fts);
+    }
+}
 
-/// Whether the op mutates stored state.
+pub(in crate::data::executor) fn document_collection_engines(
+    core: &CoreLoop,
+    db: u64,
+    tid: u64,
+    collection: &str,
+) -> Vec<EngineId> {
+    let mut engines = Vec::with_capacity(2);
+    push_collection_engines(core, db, tid, collection, &mut engines);
+    engines
+}
+
+/// Resolve the memory engine budgets that a growing document write loads:
+/// `DocumentStrict` vs `DocumentSchemaless` per target collection, plus `Fts`
+/// only when the target collection maintains full-text index fields.
+pub(in crate::data::executor) fn document_write_engines(
+    core: &CoreLoop,
+    db: u64,
+    tid: u64,
+    op: &DocumentOp,
+) -> Vec<EngineId> {
+    let mut engines = Vec::with_capacity(3);
+    match op {
+        DocumentOp::PointPut { collection, .. }
+        | DocumentOp::PointInsert { collection, .. }
+        | DocumentOp::PointUpdate { collection, .. }
+        | DocumentOp::BatchInsert { collection, .. }
+        | DocumentOp::BulkUpdate { collection, .. }
+        | DocumentOp::Upsert { collection, .. }
+        | DocumentOp::BatchUpsert { collection, .. }
+        | DocumentOp::BackfillIndex { collection, .. }
+        | DocumentOp::ApplyBalanceDelta { collection, .. } => {
+            push_collection_engines(core, db, tid, collection.as_str(), &mut engines);
+        }
+        DocumentOp::UpdateFromJoin {
+            target_collection, ..
+        }
+        | DocumentOp::Merge {
+            target_collection, ..
+        }
+        | DocumentOp::InsertSelect {
+            target_collection, ..
+        } => {
+            push_collection_engines(core, db, tid, target_collection.as_str(), &mut engines);
+        }
+        DocumentOp::ResolvedWrite { mutations, .. } => {
+            for mutation in mutations {
+                if let DocumentResolvedMutation::Put { collection, .. } = mutation {
+                    push_collection_engines(core, db, tid, collection.as_str(), &mut engines);
+                }
+            }
+        }
+        _ => {}
+    }
+    engines
+}
+
+/// Whether the op performs a memory-growing mutation subject to write backpressure.
 ///
-/// Enumerated rather than inferred so a new mutating variant has to be named
-/// here to be admitted: a write that slipped through as a read would bypass the
-/// engine-pressure gate entirely.
-pub(super) fn is_document_write(op: &DocumentOp) -> bool {
-    matches!(
-        op,
+/// Deletes (`PointDelete`, `BulkDelete`, delete-only `ResolvedWrite`) are exempt
+/// so callers can reclaim space when an engine reaches `Emergency` pressure.
+pub(in crate::data::executor) fn is_document_write(op: &DocumentOp) -> bool {
+    match op {
         DocumentOp::PointPut { .. }
-            | DocumentOp::PointInsert { .. }
-            | DocumentOp::PointUpdate { .. }
-            | DocumentOp::PointDelete { .. }
-            | DocumentOp::BatchInsert { .. }
-            | DocumentOp::BulkUpdate { .. }
-            | DocumentOp::BulkDelete { .. }
-            | DocumentOp::UpdateFromJoin { .. }
-            | DocumentOp::Upsert { .. }
-            | DocumentOp::BatchUpsert { .. }
-            | DocumentOp::InsertSelect { .. }
-            | DocumentOp::BackfillIndex { .. }
-            | DocumentOp::Merge { .. }
-            | DocumentOp::ApplyBalanceDelta { .. }
-            | DocumentOp::ResolvedWrite { .. }
-    )
+        | DocumentOp::PointInsert { .. }
+        | DocumentOp::PointUpdate { .. }
+        | DocumentOp::BatchInsert { .. }
+        | DocumentOp::BulkUpdate { .. }
+        | DocumentOp::UpdateFromJoin { .. }
+        | DocumentOp::Upsert { .. }
+        | DocumentOp::BatchUpsert { .. }
+        | DocumentOp::InsertSelect { .. }
+        | DocumentOp::BackfillIndex { .. }
+        | DocumentOp::Merge { .. }
+        | DocumentOp::ApplyBalanceDelta { .. } => true,
+        DocumentOp::ResolvedWrite { mutations, .. } => mutations
+            .iter()
+            .any(|m| matches!(m, DocumentResolvedMutation::Put { .. })),
+        DocumentOp::PointDelete { .. }
+        | DocumentOp::BulkDelete { .. }
+        | DocumentOp::Truncate { .. }
+        | DocumentOp::DropIndex { .. }
+        | DocumentOp::PointGet { .. }
+        | DocumentOp::Scan { .. }
+        | DocumentOp::RangeScan { .. }
+        | DocumentOp::Register { .. }
+        | DocumentOp::IndexLookup { .. }
+        | DocumentOp::IndexedFetch { .. }
+        | DocumentOp::EstimateCount { .. }
+        | DocumentOp::MaterializeScan { .. }
+        | DocumentOp::ResolveWrite(_) => false,
+    }
 }
 
 /// Whether the op adds or removes stored document versions or index entry
-/// versions: every write, plus `TRUNCATE` (tombstones) and `DROP INDEX`
-/// (removes the field's entries).
+/// versions: every write, plus `DELETE`, `TRUNCATE` (tombstones), and
+/// `DROP INDEX` (removes the field's entries).
 pub(super) fn changes_document_history(op: &DocumentOp) -> bool {
     is_document_write(op)
         || matches!(
             op,
-            DocumentOp::Truncate { .. } | DocumentOp::DropIndex { .. }
+            DocumentOp::PointDelete { .. }
+                | DocumentOp::BulkDelete { .. }
+                | DocumentOp::ResolvedWrite { .. }
+                | DocumentOp::Truncate { .. }
+                | DocumentOp::DropIndex { .. }
         )
 }
 
@@ -182,5 +264,155 @@ mod tests {
             Some(Some(5))
         );
         assert_eq!(point_cut(&SystemTimeScope::AllVersions), None);
+    }
+
+    #[test]
+    fn document_write_engines_resolves_mode_and_fts_only_when_indexed() {
+        use crate::data::executor::core_loop::tests::{declare_text_fields, make_core_with_dir};
+        use crate::engine::document::store::CollectionConfig;
+        use nodedb_physical::physical_plan::{DocumentOp, StorageMode};
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+        use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Surrogate, TenantId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let tid = 1u64;
+        let strict_schema = StrictSchema::new(vec![
+            ColumnDef::required("_rowid", ColumnType::Int64),
+            ColumnDef::nullable("title", ColumnType::String),
+        ])
+        .expect("schema");
+        core.doc_configs.insert(
+            (
+                DatabaseId::DEFAULT,
+                TenantId::new(tid),
+                "strict_plain".into(),
+            ),
+            CollectionConfig::new("strict_plain").with_storage_mode(StorageMode::Strict {
+                schema: strict_schema.clone(),
+            }),
+        );
+        core.doc_configs.insert(
+            (DatabaseId::DEFAULT, TenantId::new(tid), "strict_fts".into()),
+            CollectionConfig::new("strict_fts").with_storage_mode(StorageMode::Strict {
+                schema: strict_schema,
+            }),
+        );
+        declare_text_fields(&mut core, tid, "strict_fts", &["title"]);
+
+        let put_in = |name: &str| DocumentOp::PointPut {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, name),
+            document_id: "k1".into(),
+            value: vec![0x80],
+            surrogate: Surrogate::new(1),
+            pk_bytes: Vec::new(),
+            returning: None,
+            rls_filters: Vec::new(),
+            resolved_sum_targets: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
+        };
+
+        assert_eq!(
+            document_write_engines(&core, 0, tid, &put_in("loose_plain")),
+            vec![EngineId::DocumentSchemaless]
+        );
+        assert_eq!(
+            document_write_engines(&core, 0, tid, &put_in("strict_plain")),
+            vec![EngineId::DocumentStrict]
+        );
+        assert_eq!(
+            document_write_engines(&core, 0, tid, &put_in("strict_fts")),
+            vec![EngineId::DocumentStrict, EngineId::Fts]
+        );
+    }
+
+    #[test]
+    fn non_growing_document_ops_are_exempt_from_pressure_but_track_history_changes() {
+        use nodedb_physical::physical_plan::{DocIndexFence, DocIndexOwner, DocumentOp};
+        use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Surrogate};
+
+        let coll = QualifiedCollection::new(DatabaseId::DEFAULT, "orders");
+        let delete_op = DocumentOp::PointDelete {
+            collection: coll.clone(),
+            document_id: "d1".into(),
+            surrogate: Some(Surrogate::new(1)),
+            pk_bytes: Vec::new(),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+        };
+        let bulk_delete = DocumentOp::BulkDelete {
+            collection: coll.clone(),
+            filters: Vec::new(),
+            returning: None,
+            ollp_predicted_surrogates: None,
+            ollp_predicted_edges: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+            declared_primary_key: None,
+            system_time: Default::default(),
+        };
+        let resolved_delete_only = DocumentOp::ResolvedWrite {
+            mutations: vec![DocumentResolvedMutation::Delete {
+                collection: coll.clone(),
+                document_id: "d1".into(),
+                surrogate: Surrogate::new(1),
+                pk_bytes: Vec::new(),
+                precondition: None,
+                resolved_sum_targets: Vec::new(),
+            }],
+            response_payload: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        };
+        let truncate_op = DocumentOp::Truncate {
+            collection: coll.clone(),
+            restart_identity: false,
+            resolved_sum_targets: Vec::new(),
+            declared_primary_key: None,
+        };
+        let drop_index = DocumentOp::DropIndex {
+            collection: coll.clone(),
+            field: "a".into(),
+            owner: DocIndexOwner::Named("idx".into()),
+            fence: DocIndexFence::default(),
+        };
+        let register_op = DocumentOp::Register {
+            collection: coll,
+            indexes: Vec::new(),
+            crdt_enabled: false,
+            storage_mode: nodedb_physical::physical_plan::StorageMode::Schemaless,
+            enforcement: Default::default(),
+            bitemporal: false,
+            conflict_policy: None,
+            timeseries: None,
+            vector_primary: None,
+            vector_fields: Vec::new(),
+            declared_columns: Vec::new(),
+            declared_key: None,
+            text_fields: Default::default(),
+            incarnation: Default::default(),
+            digest: 0,
+            added_columns: Vec::new(),
+            pending: None,
+        };
+
+        for op in [
+            &delete_op,
+            &bulk_delete,
+            &resolved_delete_only,
+            &truncate_op,
+            &drop_index,
+        ] {
+            assert!(!is_document_write(op), "{op:?} must be exempt");
+            assert!(
+                changes_document_history(op),
+                "{op:?} must still recharge history"
+            );
+        }
+        assert!(!is_document_write(&register_op));
+        assert!(!changes_document_history(&register_op));
     }
 }

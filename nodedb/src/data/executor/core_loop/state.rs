@@ -221,13 +221,11 @@ pub struct CoreLoop {
     pub(in crate::data::executor) columnar_memtable_mem:
         HashMap<(DatabaseId, TenantId, String), nodedb_mem::ReservationToken>,
 
-    /// Live charge of the bytes each tenant's document versions and index
-    /// entry versions hold, history included, to the document engine's
-    /// budget. Recharged via `recharge_document_history` after every
-    /// document write, so the charge tracks the store's history counter.
-    /// Key: (DatabaseId, TenantId).
+    /// Live charge of each document engine's reclaimable versioned history
+    /// per `(EngineId, DatabaseId, TenantId)`. Recharged via
+    /// `recharge_document_history` after every document change.
     pub(in crate::data::executor) document_history_mem:
-        HashMap<(DatabaseId, TenantId), nodedb_mem::ReservationToken>,
+        HashMap<(nodedb_mem::EngineId, DatabaseId, TenantId), nodedb_mem::ReservationToken>,
 
     /// Per-collection columnar mutation engines for plain/spatial profiles.
     /// Uses `nodedb-columnar`'s `MutationEngine` with full INSERT/UPDATE/DELETE.

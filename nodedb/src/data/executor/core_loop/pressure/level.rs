@@ -70,14 +70,15 @@ impl ThrottleLevel {
     }
 }
 
-/// `Warning` is informational: the core keeps full intake until the budget
-/// is at risk.
+/// Engine memory pressure never suspends SPSC intake: `Emergency` throttles
+/// intake so reads, deletes, truncates, drops, purges, and `Register` drain
+/// while growing writes fast-fail on arrival. Only a saturated response ring
+/// suspends intake.
 impl From<PressureLevel> for ThrottleLevel {
     fn from(level: PressureLevel) -> Self {
         match level {
             PressureLevel::Normal | PressureLevel::Warning => Self::Full,
-            PressureLevel::Critical => Self::Throttled,
-            PressureLevel::Emergency => Self::Suspended,
+            PressureLevel::Critical | PressureLevel::Emergency => Self::Throttled,
         }
     }
 }
@@ -145,5 +146,12 @@ mod tests {
             ThrottleLevel::from(PressureLevel::Warning),
             ThrottleLevel::Full
         );
+    }
+
+    #[test]
+    fn emergency_memory_pressure_throttles_without_suspending_intake() {
+        let level = ThrottleLevel::from(PressureLevel::Emergency);
+        assert_eq!(level, ThrottleLevel::Throttled);
+        assert!(!level.suspends_reads());
     }
 }

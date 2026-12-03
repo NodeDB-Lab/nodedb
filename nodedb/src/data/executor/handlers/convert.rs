@@ -144,14 +144,21 @@ impl CoreLoop {
         collection: &str,
         target: &StorageMode,
     ) {
-        let key = (
-            crate::types::DatabaseId::new(database_id),
-            crate::types::TenantId::new(tid),
-            collection.to_string(),
-        );
+        let db = crate::types::DatabaseId::new(database_id);
+        let tenant = crate::types::TenantId::new(tid);
+        let key = (db, tenant, collection.to_string());
         if let Some(config) = self.doc_configs.get_mut(&key) {
             config.storage_mode = target.clone();
             config.digest = 0;
+        }
+        if let Err(e) = self.recharge_document_history(db, tenant) {
+            crate::diag::history_charge_stale(&e, "convert collection");
+            tracing::warn!(
+                core = self.core_id,
+                %collection,
+                error = %e,
+                "document history recharge after convert failed; the prior charge stays"
+            );
         }
     }
 

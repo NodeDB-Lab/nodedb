@@ -7,7 +7,7 @@ use std::sync::Arc;
 use nodedb_array::schema::ArraySchema;
 use nodedb_array::types::ArrayId;
 
-use crate::bridge::envelope::{ErrorCode, Response};
+use crate::bridge::envelope::{Admission, ErrorCode, Response};
 use nodedb_mem;
 use nodedb_physical::physical_plan::ArrayOp;
 use nodedb_types::SystemTimeScope;
@@ -24,9 +24,12 @@ impl CoreLoop {
         task: &ExecutionTask,
         op: &ArrayOp,
     ) -> Response {
-        // Pressure guard for write operations.
-        let is_write = matches!(op, ArrayOp::Put { .. } | ArrayOp::Delete { .. });
-        if is_write && let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Array) {
+        // Pressure guard for admitted growing writes; deletes/compactions/drops stay exempt.
+        let is_write = matches!(op, ArrayOp::Put { .. });
+        if matches!(task.request.admission, Admission::Admitted)
+            && is_write
+            && let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Array)
+        {
             return r;
         }
         // A write, flush or compaction addresses an array this core may not

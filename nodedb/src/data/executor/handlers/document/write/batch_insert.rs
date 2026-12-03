@@ -38,7 +38,52 @@ impl CoreLoop {
         {
             return self.response_error(task, refusal);
         }
+        if let Some(refusal) = self.batch_insert_memory_pressure_refusal(
+            task,
+            params.tid,
+            params.collection,
+            params.documents,
+        ) {
+            return refusal;
+        }
         self.execute_document_batch_insert_indexed(task, params)
+    }
+
+    fn batch_insert_memory_pressure_refusal(
+        &self,
+        task: &ExecutionTask,
+        tid: u64,
+        collection: &str,
+        documents: &[(String, Vec<u8>)],
+    ) -> Option<Response> {
+        if !matches!(
+            task.request.admission,
+            crate::bridge::envelope::Admission::Admitted
+        ) {
+            return None;
+        }
+        let db_id = task.request.database_id.as_u64();
+        let estimated_delta: usize = documents.iter().map(|(_, v)| v.len()).sum();
+        for engine in crate::data::executor::dispatch::document_collection_engines(
+            self, db_id, tid, collection,
+        ) {
+            if let Some(refusal) = self.check_engine_pressure(task, engine) {
+                return Some(refusal);
+            }
+            let available = self.governor.budget(engine).available();
+            if estimated_delta > available {
+                if let Some(ref m) = self.metrics {
+                    m.record_backpressure_emergency(&engine.to_string());
+                }
+                return Some(self.response_error(
+                    task,
+                    crate::bridge::envelope::ErrorCode::Backpressure {
+                        engine: engine.to_string(),
+                    },
+                ));
+            }
+        }
+        None
     }
 
     /// Atomic, fully-indexed batch insert (surrogates parallel to documents).
