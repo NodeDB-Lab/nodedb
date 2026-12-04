@@ -66,11 +66,12 @@ fn plan_insert_rows(
         &target_scope,
         &info.columns,
         info.primary_key.as_deref(),
+        catalog,
     )? {
         OnConflict::None => false,
         OnConflict::DoNothing => true,
-        OnConflict::DoUpdate(updates) => {
-            return plan_upsert_with_on_conflict(ins, catalog, updates);
+        OnConflict::DoUpdate { updates, volatile } => {
+            return plan_upsert_with_on_conflict(ins, catalog, updates, volatile);
         }
     };
 
@@ -116,9 +117,10 @@ fn plan_insert_rows(
         return build_kv_insert_plan(KvInsertParams {
             collection: table_name,
             columns: &columns,
-            rows_ast,
+            rows_ast: &rows_ast,
             intent,
             on_conflict_updates: Vec::new(),
+            on_conflict_volatile: false,
             pk_col: info.primary_key.as_deref(),
             declared_columns: &info.columns,
             catalog,
@@ -128,11 +130,11 @@ fn plan_insert_rows(
     // Positional INSERT (no column list): bind values to the collection's
     // declared column order so named projections/predicates can find them.
     // No-op for named inserts and schemaless collections.
-    let columns = resolve_insert_columns(columns, &info, rows_ast)?;
+    let columns = resolve_insert_columns(columns, &info, &rows_ast)?;
 
     // One typing pass for every remaining engine: defaults materialized,
     // then every cell coerced and range-checked against its declared type.
-    let typed = typed_rows(&info, &columns, rows_ast, catalog)?;
+    let typed = typed_rows(&info, &columns, &rows_ast, catalog)?;
 
     // Vector-primary collection: bypass document encoding. The row's
     // existence intent travels with the plan, as it does for KV.

@@ -92,7 +92,7 @@ fn plan_merge_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<Ve
         &clause_scope,
         &target_scope,
         &target_info,
-        &catalog.crs_context(),
+        catalog,
     )?;
 
     // ── Dispatch to engine rules ──

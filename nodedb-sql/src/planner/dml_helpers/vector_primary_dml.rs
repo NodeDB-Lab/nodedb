@@ -39,6 +39,7 @@ pub(crate) struct VectorPrimaryUpdateParams<'a> {
     pub filters: Vec<Filter>,
     pub target_keys: Vec<SqlValue>,
     pub returning: Option<crate::types::ResolvedReturning>,
+    pub volatile_defaults: bool,
 }
 
 /// Build a `SqlPlan::VectorPrimaryUpdate`.
@@ -58,6 +59,7 @@ pub(crate) fn build_vector_primary_update_plan(
         filters,
         target_keys,
         returning,
+        volatile_defaults,
     } = params;
     let mut new_vector: Option<Vec<f32>> = None;
     let mut payload_assignments = Vec::with_capacity(assignments.len());
@@ -90,6 +92,7 @@ pub(crate) fn build_vector_primary_update_plan(
             target_keys,
             returning,
             primary_key: info.primary_key.clone(),
+            volatile_defaults,
         },
     )])
 }

@@ -125,6 +125,8 @@ pub(in super::super) fn convert_vector_primary_insert(
         ctx,
     } = args;
     let r = routing(ctx, collection);
+    super::write_checks::check_not_null_vector_primary_rows(ctx, collection, cfg.field, rows)?;
+    super::write_checks::check_not_null_assignments(ctx, collection, on_conflict_updates)?;
     let collection = r.collection.as_str();
     let declared = declared_pk(ctx, r.key, primary_key)?;
     let update_values = if on_conflict_updates.is_empty() {
@@ -382,6 +384,7 @@ pub(in super::super) fn convert_vector_primary_update(
         });
     }
     let r = routing(ctx, collection);
+    super::write_checks::check_not_null_assignments(ctx, collection, assignments)?;
     let targets = write_targets(ctx, r.key, filters, target_keys)?;
     let payload_patch: Vec<(String, UpdateValue)> = assignments_to_update_values(assignments)?;
     Ok(vec![task(

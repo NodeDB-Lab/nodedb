@@ -294,6 +294,7 @@ mod tests {
             filters: Vec::new(),
             target_keys: vec![SqlValue::String("k1".to_string())],
             returning: None,
+            volatile_defaults: false,
         }];
 
         let refused = convert_bound(&plans, TENANT, &mut ctx).await;
@@ -334,6 +335,7 @@ mod tests {
                 SqlValue::String("k2".to_string()),
             ],
             returning: None,
+            volatile_defaults: false,
         }];
 
         let tasks = convert_resolving_misses(&plans, TENANT, &mut ctx)

@@ -98,6 +98,7 @@ pub fn plan_kv_counter_fresh_row(
         rows_ast: std::slice::from_ref(&row),
         intent: KvInsertIntent::Put,
         on_conflict_updates: Vec::new(),
+        on_conflict_volatile: false,
         pk_col: info.primary_key.as_deref(),
         declared_columns: &info.columns,
         catalog,

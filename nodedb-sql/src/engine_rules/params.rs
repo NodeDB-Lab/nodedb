@@ -83,6 +83,7 @@ pub struct UpdateParams {
     pub filters: Vec<Filter>,
     pub target_keys: Vec<SqlValue>,
     pub returning: Option<crate::types::ResolvedReturning>,
+    pub volatile_defaults: bool,
 }
 
 /// Parameters for planning an `UPDATE target SET ... FROM src WHERE ...` operation.

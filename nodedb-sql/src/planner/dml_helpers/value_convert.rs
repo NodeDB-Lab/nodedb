@@ -14,23 +14,52 @@ use crate::error::{Result, SqlError};
 use crate::resolver::expr::convert_value;
 use crate::types::*;
 
-pub(crate) fn convert_value_rows(
+/// One parsed cell of a `VALUES` tuple: either a resolved value expression or
+/// the `DEFAULT` keyword.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ValuesCell {
+    Value(SqlValue),
+    Default,
+}
+
+/// Whether `expr` is the unquoted SQL `DEFAULT` keyword.
+///
+/// `sqlparser` parses an unquoted `default` / `DEFAULT` inside `VALUES (...)`
+/// or `SET col = DEFAULT` as `Expr::Identifier` with `quote_style: None`. A
+/// double-quoted `"default"` carries `quote_style: Some('"')` and remains an
+/// identifier expression.
+pub(crate) fn is_default_keyword(expr: &ast::Expr) -> bool {
+    matches!(
+        expr,
+        ast::Expr::Identifier(ident)
+            if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default")
+    )
+}
+
+pub(crate) fn convert_value_cells(
     columns: &[String],
     rows: &[ast::Parens<Vec<ast::Expr>>],
     crs: &CrsContext<'_>,
-) -> Result<Vec<Vec<(String, SqlValue)>>> {
+) -> Result<Vec<Vec<(String, ValuesCell)>>> {
     rows.iter()
         .map(|row| {
             row.iter()
                 .enumerate()
                 .map(|(i, expr)| {
                     let col = columns.get(i).cloned().unwrap_or_else(|| format!("col{i}"));
-                    let val = expr_to_sql_value(expr, crs)?;
-                    Ok((col, val))
+                    let cell = expr_to_values_cell(expr, crs)?;
+                    Ok((col, cell))
                 })
                 .collect::<Result<Vec<_>>>()
         })
         .collect()
+}
+
+pub(crate) fn expr_to_values_cell(expr: &ast::Expr, crs: &CrsContext<'_>) -> Result<ValuesCell> {
+    if is_default_keyword(expr) {
+        return Ok(ValuesCell::Default);
+    }
+    expr_to_sql_value(expr, crs).map(ValuesCell::Value)
 }
 
 /// One `VALUES` cell written as text, resolved by the `VALUES` cell rule:

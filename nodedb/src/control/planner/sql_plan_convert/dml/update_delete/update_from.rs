@@ -52,6 +52,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update_from(
     } = params;
     let collection_key = ctx.collection_key(collection);
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
+    super::super::write_checks::check_not_null_assignments(ctx, collection, assignments)?;
     // The source is any SELECT: its own filters (the WHERE conjuncts over
     // the source alone, or a CTE body's WHERE) and its read policy apply.
     // The whole source is read before the first write, so no collection is

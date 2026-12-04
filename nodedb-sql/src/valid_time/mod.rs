@@ -26,4 +26,4 @@ pub(crate) use interval_clause::{ClauseBound, ClauseValue, ValidTimeClause};
 pub(crate) use refuse::{
     KV_WRITE, SPATIAL_WRITE, VECTOR_PRIMARY_WRITE, refuse_assign, refuse_row_intervals,
 };
-pub(crate) use rows::extract_valid_rows;
+pub(crate) use rows::extract_valid_cell_rows;

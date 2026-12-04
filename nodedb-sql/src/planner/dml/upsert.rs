@@ -21,7 +21,7 @@ use crate::types::*;
 ///
 /// Same parsing as INSERT but routes through `engine_rules.plan_upsert()`.
 pub fn plan_upsert(ins: &ast::Insert, catalog: &dyn SqlCatalog) -> Result<Vec<SqlPlan>> {
-    let plans = plan_upsert_rows(ins, catalog, "UPSERT", Vec::new())?;
+    let plans = plan_upsert_rows(ins, catalog, "UPSERT", Vec::new(), false)?;
     let alias = ins
         .table_alias
         .as_ref()
@@ -40,8 +40,15 @@ pub(super) fn plan_upsert_with_on_conflict(
     ins: &ast::Insert,
     catalog: &dyn SqlCatalog,
     on_conflict_updates: Vec<(String, SqlExpr)>,
+    on_conflict_volatile: bool,
 ) -> Result<Vec<SqlPlan>> {
-    plan_upsert_rows(ins, catalog, "INSERT ... ON CONFLICT", on_conflict_updates)
+    plan_upsert_rows(
+        ins,
+        catalog,
+        "INSERT ... ON CONFLICT",
+        on_conflict_updates,
+        on_conflict_volatile,
+    )
 }
 
 /// The shared body of `UPSERT` and `INSERT ... ON CONFLICT DO UPDATE`.
@@ -54,6 +61,7 @@ fn plan_upsert_rows(
     catalog: &dyn SqlCatalog,
     verb: &str,
     mut on_conflict_updates: Vec<(String, SqlExpr)>,
+    on_conflict_volatile: bool,
 ) -> Result<Vec<SqlPlan>> {
     let (table_name, info) = resolve_target(ins, verb, catalog)?;
     let columns = insert_columns(&ins.columns, &target_scope(&table_name, &info)?)?;
@@ -77,9 +85,10 @@ fn plan_upsert_rows(
         return build_kv_insert_plan(KvInsertParams {
             collection: table_name,
             columns: &columns,
-            rows_ast,
+            rows_ast: &rows_ast,
             intent: KvInsertIntent::Put,
             on_conflict_updates,
+            on_conflict_volatile,
             pk_col: info.primary_key.as_deref(),
             declared_columns: &info.columns,
             catalog,
@@ -88,9 +97,9 @@ fn plan_upsert_rows(
 
     // Positional UPSERT (no column list): bind to the collection's declared
     // column order — see `plan_insert` for the full rationale.
-    let columns = resolve_insert_columns(columns, &info, rows_ast)?;
+    let columns = resolve_insert_columns(columns, &info, &rows_ast)?;
 
-    let typed = typed_rows(&info, &columns, rows_ast, catalog)?;
+    let typed = typed_rows(&info, &columns, &rows_ast, catalog)?;
     // `DO UPDATE SET` sets valid time the way `UPDATE ... SET` does.
     let on_conflict_valid_time = crate::valid_time::extract_valid_assign(
         &table_name,
@@ -121,7 +130,7 @@ fn plan_upsert_rows(
             collection: &table_name,
             vpc,
             rows: typed.rows,
-            volatile_defaults: typed.volatile_defaults,
+            volatile_defaults: typed.volatile_defaults || on_conflict_volatile,
             intent: VectorPrimaryInsertIntent::Upsert,
             on_conflict_updates,
             primary_key: info.primary_key.clone(),
@@ -135,7 +144,7 @@ fn plan_upsert_rows(
         columns,
         rows: typed.rows,
         valid_time: typed.valid_time,
-        volatile_defaults: typed.volatile_defaults,
+        volatile_defaults: typed.volatile_defaults || on_conflict_volatile,
         on_conflict_updates,
         on_conflict_valid_time,
         column_schema,

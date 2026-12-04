@@ -428,6 +428,7 @@ mod tests {
                 filters: Vec::new(),
                 target_keys: vec![SqlValue::String("k".to_string())],
                 returning: None,
+                volatile_defaults: false,
             },
             SqlPlan::Delete {
                 returning: None,

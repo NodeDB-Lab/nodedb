@@ -190,12 +190,14 @@ pub(crate) fn convert_collection_type(
 /// default is judged against exactly the type its column will carry at
 /// INSERT time.
 pub(crate) fn declared_column_info(name: &str, type_str: &str) -> ColumnInfo {
+    let (_, is_pk, is_not_null, default) =
+        nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_str);
     ColumnInfo {
         name: name.to_string(),
         data_type: parse_type_str(type_str),
-        nullable: true,
+        nullable: !is_not_null && !is_pk,
         is_primary_key: false,
-        default: declared_default(type_str),
+        default,
         raw_type: Some(type_str.to_string()),
         int_width: IntWidth::from_declared_type(type_str),
         float_width: FloatWidth::from_declared_type(type_str),

@@ -155,6 +155,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_timeseries_ingest(
 ) -> crate::Result<Vec<PhysicalTask>> {
     let collection_key = nodedb_types::CollectionKey::from_bare(ctx.database_id, collection);
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
+    super::super::dml::check_not_null_rows(ctx, collection, rows)?;
     let vshard = collection_key.vshard();
     let mut payload = Vec::with_capacity(rows.len() * 128);
     write_msgpack_array_header(&mut payload, rows.len());

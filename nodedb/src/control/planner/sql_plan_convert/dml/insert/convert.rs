@@ -71,6 +71,7 @@ pub(in super::super::super) fn convert_insert(
     // A row that supplies a generated column is refused: the engine computes
     // it on every write.
     super::super::write_checks::refuse_generated_cells(user_collection, &gates.generated, rows)?;
+    super::super::write_checks::check_not_null_rows(ctx, user_collection, rows)?;
     let is_crdt = gates.crdt;
     let row_valid_times = match route {
         WriteRoute::Document => {

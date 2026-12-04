@@ -409,6 +409,7 @@ mod tests {
             filters: Vec::new(),
             target_keys: Vec::new(),
             returning: None,
+            volatile_defaults: false,
         };
         let tasks = convert(&[plan], TENANT, &ctx()).expect("converts");
         match &tasks[0].plan {

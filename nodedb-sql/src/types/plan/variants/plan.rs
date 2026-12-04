@@ -130,6 +130,8 @@ pub enum SqlPlan {
         filters: Vec<Filter>,
         target_keys: Vec<SqlValue>,
         returning: Option<crate::types::ResolvedReturning>,
+        /// Whether any `SET col = DEFAULT` evaluated a volatile default at plan time.
+        volatile_defaults: bool,
     },
     /// `UPDATE target SET col = src.col2 FROM src WHERE target.id = src.id`
     ///
