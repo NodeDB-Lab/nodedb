@@ -31,6 +31,7 @@ use tracing::warn;
 
 use super::core_loop::CoreLoop;
 use crate::data::executor::core_loop::write_note::KeyRepr;
+use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 
 impl CoreLoop {
@@ -55,7 +56,7 @@ impl CoreLoop {
         record_lsn: u64,
         tombstones: &nodedb_wal::TombstoneSet,
     ) -> Option<usize> {
-        let (disc, collection, key, _ttl_ms, expire_at_ms) =
+        let (disc, collection, key, ttl_ms, expire_at_ms) =
             zerompk::from_msgpack::<(&str, String, Vec<u8>, u64, u64)>(payload).ok()?;
         if disc != "kv_expire" {
             return None;
@@ -69,6 +70,12 @@ impl CoreLoop {
         }
         self.record_kv_ttl_undo(database_id, tenant_id, &collection, &key);
 
+        let search_target = KvSearchTarget::new(database_id, tenant_id, &collection);
+        let immediate_surrogate = if ttl_ms == 0 {
+            self.kv_key_surrogate_for_search(search_target, &key)
+        } else {
+            None
+        };
         let applied = self.kv_engine.expire_with_absolute_expiry(
             database_id,
             tenant_id,
@@ -84,6 +91,10 @@ impl CoreLoop {
                 "WAL kv_expire replay: key absent at this point in LSN order, skipping record"
             );
             return Some(0);
+        }
+        if let Some(s) = immediate_surrogate {
+            let sys_to = self.bitemporal_ordinal();
+            self.remove_kv_row_search_replay(search_target, s, sys_to, record_lsn);
         }
         self.note_replay_write(
             database_id,

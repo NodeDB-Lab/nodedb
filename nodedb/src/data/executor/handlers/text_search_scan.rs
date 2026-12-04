@@ -222,7 +222,13 @@ impl CoreLoop {
         // The body encoding of this collection's sparse rows, resolved from
         // its registered kind. A vector-primary sidecar decoded as a document
         // body renders `[4,"alice"]`.
+        let non_sparse = self.is_non_sparse_collection(database_id.as_u64(), p.tid, p.collection);
         let format = self.sparse_body_format(database_id, tenant, p.collection);
+        let body_format = if non_sparse {
+            crate::data::executor::sparse_body_format::SparseBodyFormatRef::Document
+        } else {
+            format.as_format_ref()
+        };
         let identity_column = self.identity_column(database_id.as_u64(), p.tid, p.collection);
         let coll_key = (database_id, tenant, p.collection.to_string());
         let overlay = match task.request.txn_id.filter(|_| cut.merge_overlay) {
@@ -244,8 +250,8 @@ impl CoreLoop {
             {
                 return Ok(ControlFlow::Continue(()));
             }
-            let image = text_row_image(key, bytes, format.as_format_ref(), &identity_column)?;
-            let value = decode_scanned_row(bytes, Some(image.as_slice()), format.as_format_ref())?;
+            let image = text_row_image(key, bytes, body_format, &identity_column)?;
+            let value = decode_scanned_row(bytes, Some(image.as_slice()), body_format)?;
             sink.push(
                 key.surrogate(),
                 DocumentRow {
@@ -264,52 +270,75 @@ impl CoreLoop {
             })
         };
         if overlay.is_none_or(|o| o.base_visible(&coll_key)) {
-            match cut.at {
-                None => {
-                    self.for_each_current_row(
-                        database_id.as_u64(),
-                        p.tid,
-                        p.collection,
-                        |key, bytes| {
+            if non_sparse {
+                for (surrogate, bytes) in self.engine_rows_with_surrogates_at(
+                    database_id.as_u64(),
+                    p.tid,
+                    p.collection,
+                    cut.at,
+                )? {
+                    if deadline.expired() {
+                        return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                    }
+                    let key = StorageKey::for_surrogate(surrogate);
+                    if staged_row(&key)? {
+                        continue;
+                    }
+                    if emit(&key, &bytes)?.is_break() {
+                        stopped = true;
+                        break;
+                    }
+                }
+            } else {
+                match cut.at {
+                    None => {
+                        self.for_each_current_row(
+                            database_id.as_u64(),
+                            p.tid,
+                            p.collection,
+                            |key, bytes| {
+                                if deadline.expired() {
+                                    return Err(crate::Error::DataPlane(
+                                        ErrorCode::DeadlineExceeded,
+                                    ));
+                                }
+                                if staged_row(key)? {
+                                    return Ok(ControlFlow::Continue(()));
+                                }
+                                let flow = emit(key, bytes)?;
+                                stopped = flow.is_break();
+                                Ok(flow)
+                            },
+                        )?;
+                    }
+                    // A read at a cut scores each row's version visible there.
+                    Some(at) => {
+                        let rows = self.sparse.versioned_scan_as_of(
+                            crate::engine::sparse::btree_versioned::VersionedScanParams {
+                                database_id: database_id.as_u64(),
+                                tenant: p.tid,
+                                coll: p.collection,
+                                sys_cutoff: Some(at),
+                                valid_at_ms: None,
+                                limit: usize::MAX,
+                            },
+                            &|_, _| true,
+                            &|| deadline.expired(),
+                        )?;
+                        if deadline.tripped() {
+                            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                        }
+                        for (key, bytes) in &rows {
                             if deadline.expired() {
                                 return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
                             }
                             if staged_row(key)? {
-                                return Ok(ControlFlow::Continue(()));
+                                continue;
                             }
-                            let flow = emit(key, bytes)?;
-                            stopped = flow.is_break();
-                            Ok(flow)
-                        },
-                    )?;
-                }
-                // A read at a cut scores each row's version visible there.
-                Some(at) => {
-                    let rows = self.sparse.versioned_scan_as_of(
-                        crate::engine::sparse::btree_versioned::VersionedScanParams {
-                            database_id: database_id.as_u64(),
-                            tenant: p.tid,
-                            coll: p.collection,
-                            sys_cutoff: Some(at),
-                            valid_at_ms: None,
-                            limit: usize::MAX,
-                        },
-                        &|_, _| true,
-                        &|| deadline.expired(),
-                    )?;
-                    if deadline.tripped() {
-                        return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
-                    }
-                    for (key, bytes) in &rows {
-                        if deadline.expired() {
-                            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
-                        }
-                        if staged_row(key)? {
-                            continue;
-                        }
-                        if emit(key, bytes)?.is_break() {
-                            stopped = true;
-                            break;
+                            if emit(key, bytes)?.is_break() {
+                                stopped = true;
+                                break;
+                            }
                         }
                     }
                 }

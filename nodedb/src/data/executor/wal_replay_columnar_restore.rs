@@ -25,6 +25,7 @@ use super::core_loop::CoreLoop;
 use super::wal_replay_columnar_truncate::TruncateFloors;
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan};
 use crate::data::executor::handlers::columnar_write::restore_ingest::schema_row_values;
+use crate::data::executor::handlers::columnar_write::{ColumnarSearchRow, ColumnarSearchTarget};
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::ingest_valid_time::{IngestTemporal, RowOrigin};
 use crate::data::executor::task::ExecutionTask;
@@ -287,6 +288,33 @@ impl CoreLoop {
             let mut undo = Vec::new();
             Self::push_geometry_index_undo(&mut undo, delta);
             self.record_redo_undo(undo);
+        }
+        if self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, &schema) {
+            let search_rows: Vec<ColumnarSearchRow> = rows
+                .iter()
+                .zip(&redo.versions)
+                .filter(|(_, version)| version.sys_to.is_none())
+                .map(|(values, version)| ColumnarSearchRow {
+                    surrogate,
+                    values: values.clone(),
+                    sys_from: version.sys_from,
+                })
+                .collect();
+            if !search_rows.is_empty() {
+                let mut search_undo = Vec::new();
+                self.publish_columnar_search_rows(
+                    ColumnarSearchTarget {
+                        database_id: key.0.as_u64(),
+                        tid: key.1.as_u64(),
+                        collection,
+                        schema: &schema,
+                    },
+                    &search_rows,
+                    recording.then_some(&mut search_undo),
+                )
+                .map_err(ErrorCode::from)?;
+                self.record_redo_undo(search_undo);
+            }
         }
         let written = rows.len();
         if written > 0 {

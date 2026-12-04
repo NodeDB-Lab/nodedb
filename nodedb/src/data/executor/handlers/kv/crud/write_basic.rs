@@ -5,6 +5,7 @@
 
 use tracing::debug;
 
+use super::super::search_index::KvSearchTarget;
 use super::types::KvWriteParams;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
@@ -42,6 +43,8 @@ impl CoreLoop {
 
         // See `CoreLoop::kv_ttl_now_ms` for the precedence this resolves.
         let now_ms: u64 = self.kv_ttl_now_ms(task);
+        let search_target = KvSearchTarget::new(params.did, params.tid, params.collection);
+        let undo = self.begin_kv_search_undo(search_target, params.key);
         let old = match self.kv_engine.put(crate::engine::kv::KvPutParams {
             database_id: params.did,
             tenant_id: params.tid,
@@ -55,6 +58,7 @@ impl CoreLoop {
             Ok(old) => old,
             Err(e) => return Err(self.response_error(task, e)),
         };
+        self.sync_kv_key_search_or_rollback(task, search_target, params.key, undo)?;
         if let Some(ref m) = self.metrics {
             m.record_kv_put();
         }
@@ -160,6 +164,8 @@ impl CoreLoop {
             return self.response_error(task, kv_duplicate_key(collection, key));
         }
 
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let undo = self.begin_kv_search_undo(search_target, key);
         if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
             database_id: did,
             tenant_id: tid,
@@ -171,6 +177,9 @@ impl CoreLoop {
             surrogate,
         }) {
             return self.response_error(task, e);
+        }
+        if let Err(response) = self.sync_kv_key_search_or_rollback(task, search_target, key, undo) {
+            return response;
         }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();
@@ -260,6 +269,8 @@ impl CoreLoop {
             return self.response_affected(task, 0);
         }
 
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let undo = self.begin_kv_search_undo(search_target, key);
         if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
             database_id: did,
             tenant_id: tid,
@@ -271,6 +282,9 @@ impl CoreLoop {
             surrogate,
         }) {
             return self.response_error(task, e);
+        }
+        if let Err(response) = self.sync_kv_key_search_or_rollback(task, search_target, key, undo) {
+            return response;
         }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();

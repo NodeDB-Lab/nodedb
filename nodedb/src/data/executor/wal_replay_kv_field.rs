@@ -17,6 +17,7 @@ use tracing::warn;
 use super::core_loop::CoreLoop;
 use super::handlers::kv::field_compute::merge_field_updates;
 use crate::data::executor::core_loop::write_note::KeyRepr;
+use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 
 impl CoreLoop {
     /// Decode + tombstone-gate + replay one `kv_field_set` WAL record.
@@ -97,6 +98,11 @@ impl CoreLoop {
             self.replay_kv_write_refused("field_set", record_lsn, e);
             return Some(0);
         }
+        self.sync_kv_key_search_replay(
+            KvSearchTarget::new(database_id, tenant_id, &collection),
+            &key,
+            record_lsn,
+        );
         self.note_replay_write(
             database_id,
             tenant_id,

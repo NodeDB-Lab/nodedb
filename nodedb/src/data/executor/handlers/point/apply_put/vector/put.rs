@@ -12,7 +12,11 @@ use super::types::{VectorFieldInsert, VectorIndexPutParams};
 
 /// A document vector field whose width differs from its index: the
 /// caller's data error, SQLSTATE `22000`, naming the field.
-fn field_dimension_mismatch(field_name: &str, expected: usize, got: usize) -> crate::Error {
+pub(in crate::data::executor) fn field_dimension_mismatch(
+    field_name: &str,
+    expected: usize,
+    got: usize,
+) -> crate::Error {
     crate::Error::DataException {
         detail: format!(
             "{field_name}: {}",
@@ -259,7 +263,7 @@ impl CoreLoop {
 
     /// `ensure_vector_collection`, plus an undo entry when the call creates
     /// the index.
-    fn ensure_vector_collection_with_undo(
+    pub(in crate::data::executor) fn ensure_vector_collection_with_undo(
         &mut self,
         index_key: &VectorIndexKey,
         config_key: &VectorIndexKey,
@@ -298,7 +302,7 @@ impl CoreLoop {
     /// the index has materialized, then the width the materialized index
     /// actually carries. Both matter: the first write would otherwise define
     /// the width and silently supersede the declaration.
-    fn check_vector_width(
+    pub(in crate::data::executor) fn check_vector_width(
         &self,
         index_key: &(nodedb_types::DatabaseId, crate::types::TenantId, String),
         field_name: &str,
@@ -334,7 +338,7 @@ impl CoreLoop {
     /// (`DeleteVector` for a recorded node, `DisplacedVector` for an
     /// unrecorded node bound to the surrogate), and an `InsertVector` entry
     /// for the node it inserts.
-    fn remove_then_insert_vector_field(
+    pub(in crate::data::executor) fn remove_then_insert_vector_field(
         &mut self,
         params: VectorFieldInsert<'_>,
         undo: &mut Vec<UndoEntry>,

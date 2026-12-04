@@ -194,10 +194,13 @@ impl CoreLoop {
             BuildPass::Full(_) => None,
             BuildPass::CatchUp(catch_up) => Some(catch_up.previous.scratch_path().to_path_buf()),
         };
+        let engine_rows =
+            self.engine_live_rows_with_ordinals(key.0.as_u64(), key.1.as_u64(), &key.2)?;
         let job = TextBuildJob {
             pass,
             text_fields: shared.text_fields.to_vec(),
             config: self.doc_configs.get(key).cloned(),
+            engine_rows,
             scratch_path: SpillKind::TextRebuild
                 .core_dir(&self.data_dir, self.core_id)
                 .join(format!("rebuild-{token}-{round}.redb")),
@@ -236,6 +239,9 @@ impl CoreLoop {
             .inverted
             .has_collection_rows(db, target.tenant_id, &target.collection)?
         {
+            return Ok(true);
+        }
+        if self.has_live_engine_rows(db, tid, &target.collection) {
             return Ok(true);
         }
         let txn = self

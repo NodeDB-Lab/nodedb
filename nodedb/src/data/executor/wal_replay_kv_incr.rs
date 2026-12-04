@@ -27,6 +27,7 @@ use tracing::warn;
 use super::core_loop::CoreLoop;
 use crate::data::executor::core_loop::write_note::KeyRepr;
 use crate::data::executor::handlers::kv::declared_body::fit_replayed_kv_image;
+use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 use crate::engine::kv::{AtomicError, AtomicKeyCtx, IncrStep, Incremented};
 
 /// The decoded `kv_incr` record.
@@ -98,6 +99,11 @@ impl CoreLoop {
         };
         let applied = self.log_kv_incr_result(&collection, &key, delta, record_lsn, result);
         if applied > 0 {
+            self.sync_kv_key_search_replay(
+                KvSearchTarget::new(database_id, tenant_id, &collection),
+                &key,
+                record_lsn,
+            );
             self.note_replay_write(
                 database_id,
                 tenant_id,

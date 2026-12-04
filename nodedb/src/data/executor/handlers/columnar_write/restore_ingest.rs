@@ -25,6 +25,7 @@ use crate::data::executor::task::ExecutionTask;
 
 use super::row_ingest::{RowIngestOutcome, RowIngestParams};
 use super::schema::ndb_field_to_value;
+use super::search_index::ColumnarSearchRow;
 
 impl CoreLoop {
     /// Install every row of a RESTORE re-issue at its carried stamps, or
@@ -125,6 +126,12 @@ impl CoreLoop {
                 .map_err(|error| self.response_error(task, error))?
         };
 
+        let collect_search = self.columnar_needs_search_index(
+            engine_key.0.as_u64(),
+            engine_key.1.as_u64(),
+            &engine_key.2,
+            schema,
+        );
         let Some(engine) = self.columnar_engines.get_mut(engine_key) else {
             return Err(self.response_error(
                 task,
@@ -151,7 +158,14 @@ impl CoreLoop {
         let mut accepted = 0;
         let mut stored_rows = Vec::new();
         let mut accepted_geometry = Vec::new();
-        for ((values, result), geometry) in rows.into_iter().zip(results).zip(geometry_rows) {
+        let mut search_rows = Vec::new();
+        for (row_idx, (((mut values, version), result), geometry)) in rows
+            .into_iter()
+            .zip(restored_versions)
+            .zip(results)
+            .zip(geometry_rows)
+            .enumerate()
+        {
             let Some(sys_from) = result.wal_records.iter().find_map(|record| match record {
                 nodedb_columnar::wal_record::ColumnarWalRecord::InsertRow { sys_from, .. } => {
                     Some(*sys_from)
@@ -161,6 +175,21 @@ impl CoreLoop {
                 continue;
             };
             accepted += 1;
+            if collect_search
+                && version.sys_to.is_none()
+                && let Some(surrogate) = surrogates.get(row_idx).copied()
+            {
+                let search_values = if collect_stored_rows {
+                    values.clone()
+                } else {
+                    std::mem::take(&mut values)
+                };
+                search_rows.push(ColumnarSearchRow {
+                    surrogate,
+                    values: search_values,
+                    sys_from,
+                });
+            }
             if collect_stored_rows {
                 stored_rows.push(values);
             }
@@ -173,6 +202,7 @@ impl CoreLoop {
             accepted,
             stored_rows,
             geometry_rows: accepted_geometry,
+            search_rows,
         })
     }
 }

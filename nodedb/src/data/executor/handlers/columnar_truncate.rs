@@ -71,10 +71,19 @@ impl CoreLoop {
         let db = task.request.database_id;
         let tid = task.request.tenant_id;
         let key = (db, tid, collection.to_string());
+        let mut undo_log = undo_log;
         if let TruncateHistory::Close { system_from } = history {
             return self.close_columnar_collection(task, &key, system_from, undo_log);
         }
 
+        if !self.columnar_engines.contains_key(&key) {
+            return self.truncate_response(task, 0);
+        }
+        let erase_ordinal = self.bitemporal_ordinal();
+        if let Err(e) = self.truncate_columnar_search(&key, erase_ordinal, undo_log.as_deref_mut())
+        {
+            return self.response_error(task, e);
+        }
         let engine = match self.columnar_engines.get_mut(&key) {
             Some(engine) => engine,
             None => return self.truncate_response(task, 0),

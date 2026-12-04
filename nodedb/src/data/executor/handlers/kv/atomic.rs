@@ -7,6 +7,7 @@ use nodedb_query::msgpack_scan::{KvBodyShape, kv_body_shape};
 use tracing::debug;
 
 use super::declared_body::fit_and_admit_kv_image;
+use super::search_index::KvSearchTarget;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
@@ -105,6 +106,8 @@ impl CoreLoop {
         let admit = |image: &[u8]| {
             fit_and_admit_kv_image(image, declared, rls_write_check, key, tid, collection, &crs)
         };
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let undo = self.begin_kv_search_undo(search_target, key);
         match self.kv_engine.incr(
             crate::engine::kv::AtomicKeyCtx {
                 database_id: did,
@@ -120,6 +123,11 @@ impl CoreLoop {
             &admit,
         ) {
             Ok(Incremented { value, written }) => {
+                if let Err(response) =
+                    self.sync_kv_key_search_or_rollback(task, search_target, key, undo)
+                {
+                    return response;
+                }
                 if let Some(ref m) = self.metrics {
                     m.record_kv_put();
                 }
@@ -177,6 +185,8 @@ impl CoreLoop {
         let admit = |image: &[u8]| {
             fit_and_admit_kv_image(image, declared, rls_write_check, key, tid, collection, &crs)
         };
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let undo = self.begin_kv_search_undo(search_target, key);
         match self.kv_engine.incr_float(
             crate::engine::kv::AtomicKeyCtx {
                 database_id: did,
@@ -191,6 +201,11 @@ impl CoreLoop {
             &admit,
         ) {
             Ok(Incremented { value, written }) => {
+                if let Err(response) =
+                    self.sync_kv_key_search_or_rollback(task, search_target, key, undo)
+                {
+                    return response;
+                }
                 if let Some(ref m) = self.metrics {
                     m.record_kv_put();
                 }
@@ -249,6 +264,8 @@ impl CoreLoop {
         let admit = |image: &[u8]| {
             fit_and_admit_kv_image(image, declared, rls_write_check, key, tid, collection, &crs)
         };
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let undo = self.begin_kv_search_undo(search_target, key);
         let result = match self.kv_engine.cas(
             crate::engine::kv::AtomicKeyCtx {
                 database_id: did,
@@ -267,6 +284,11 @@ impl CoreLoop {
         };
 
         if let Some(written) = &result.written {
+            if let Err(response) =
+                self.sync_kv_key_search_or_rollback(task, search_target, key, undo)
+            {
+                return response;
+            }
             if let Some(ref m) = self.metrics {
                 m.record_kv_put();
             }
@@ -333,6 +355,8 @@ impl CoreLoop {
         let admit = |image: &[u8]| {
             fit_and_admit_kv_image(image, declared, rls_write_check, key, tid, collection, &crs)
         };
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let undo = self.begin_kv_search_undo(search_target, key);
         let crate::engine::kv::GetSetResult { old, written } = match self.kv_engine.getset(
             crate::engine::kv::AtomicKeyCtx {
                 database_id: did,
@@ -349,6 +373,9 @@ impl CoreLoop {
             Err(error) => return self.response_atomic_error(task, collection, error),
         };
 
+        if let Err(response) = self.sync_kv_key_search_or_rollback(task, search_target, key, undo) {
+            return response;
+        }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();
         }
