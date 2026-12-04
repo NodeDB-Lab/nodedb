@@ -10,7 +10,7 @@
 //! - catalog: `ProviderScan` input, coordinator-local
 //! - single collection: per-shard `Aggregate`
 
-use nodedb_sql::types::{Filter, SortKey, SqlExpr, SqlPlan};
+use nodedb_sql::types::{Filter, Projection, SortKey, SqlExpr, SqlPlan};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -63,17 +63,33 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
 
     // Only a plain current-state scan of one collection aggregates per
     // shard. Every other input — a join, a derived table, a constant result,
-    // a union, a raw timeseries scan, a temporal scan — lowers to one
-    // relation the coordinator materializes, so the aggregate runs once over
-    // exactly the rows that input produces.
+    // a union, a raw timeseries scan, a temporal scan, or a scan carrying
+    // LIMIT/OFFSET/DISTINCT/ORDER BY/window functions/computed projections —
+    // lowers to one relation the coordinator materializes, so the aggregate
+    // runs once over exactly the rows that input produces.
     let (raw_collection, engine, filters_ref) = match input {
         SqlPlan::Scan {
             collection,
+            alias: _,
             engine,
             filters,
+            projection,
+            sort_keys,
+            limit,
+            offset,
+            distinct,
+            window_functions,
             temporal,
-            ..
-        } if !temporal.is_temporal() => (collection.clone(), engine, filters.as_slice()),
+        } if !temporal.is_temporal()
+            && limit.is_none()
+            && *offset == 0
+            && !*distinct
+            && sort_keys.is_empty()
+            && window_functions.is_empty()
+            && !has_computed_projection(projection) =>
+        {
+            (collection.clone(), engine, filters.as_slice())
+        }
         _ => {
             return super::input_sourced::convert_input_sourced_aggregate(
                 super::input_sourced::InputSourcedAggregateParams {
@@ -236,6 +252,17 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
         post_set_op: PostSetOp::None,
         txn_id: None,
     }])
+}
+
+/// Whether `projection` computes or renames any column rather than reading
+/// stored columns verbatim.
+fn has_computed_projection(projection: &[Projection]) -> bool {
+    projection.iter().any(|p| {
+        matches!(
+            p,
+            Projection::Computed { .. } | Projection::CpComputed { .. }
+        )
+    })
 }
 
 #[cfg(test)]
