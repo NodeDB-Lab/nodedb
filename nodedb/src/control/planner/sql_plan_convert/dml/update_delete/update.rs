@@ -11,7 +11,7 @@ use nodedb_physical::physical_plan::*;
 use crate::control::planner::sql_plan_convert::convert::ConvertContext;
 use crate::control::planner::sql_plan_convert::filter::serialize_filters;
 use crate::control::planner::sql_plan_convert::value::{
-    assignments_to_update_values, sql_value_to_bytes, sql_value_to_msgpack, sql_value_to_string,
+    assignments_to_update_values, sql_value_to_bytes, sql_value_to_string,
 };
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
@@ -55,6 +55,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         collection,
     );
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
+    super::super::write_checks::check_not_null_assignments(ctx, collection, assignments)?;
     let collection = coll_qualified.as_str();
     let vshard = collection_key.vshard();
     let filter_bytes = serialize_filters(filters)?;
@@ -70,28 +71,8 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     };
 
     if matches!(engine, EngineType::KeyValue) {
-        if let Some((field, _)) = assignments
-            .iter()
-            .find(|(_, expr)| !matches!(expr, SqlExpr::Literal(_)))
-        {
-            return Err(crate::Error::BadRequest {
-                detail: format!(
-                    "UPDATE with non-literal RHS on KV engine (field '{field}') \
-                     is not yet supported; use a literal value"
-                ),
-            });
-        }
         // No document store: a WHERE with no PK still routes to KV, not `DocumentOp::BulkUpdate`.
         if target_keys.is_empty() {
-            let literal_updates: Vec<(String, Vec<u8>)> = assignments
-                .iter()
-                .filter_map(|(field, expr)| match expr {
-                    SqlExpr::Literal(val) => {
-                        Some(sql_value_to_msgpack(val).map(|bytes| (field.clone(), bytes)))
-                    }
-                    _ => None,
-                })
-                .collect::<crate::Result<_>>()?;
             return Ok(vec![PhysicalTask {
                 tenant_id,
                 vshard_id: vshard,
@@ -101,7 +82,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                     // Resolved from the catalog before the write is journaled.
                     declared_columns: KvDeclaredColumns::pending(),
                     filters: filter_bytes,
-                    updates: literal_updates,
+                    updates,
                     rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
                     // Attached by `inject_returning_spec` after plan conversion.
                     returning: None,
@@ -114,16 +95,6 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         }
         let mut tasks = Vec::new();
         for key in target_keys {
-            let field_updates: Vec<(String, Vec<u8>)> = assignments
-                .iter()
-                .filter_map(|(field, expr)| {
-                    if let SqlExpr::Literal(val) = expr {
-                        Some(sql_value_to_msgpack(val).map(|bytes| (field.clone(), bytes)))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<crate::Result<_>>()?;
             let key_bytes = sql_value_to_bytes(key)?;
             // Content-addressed identity: keeps the surrogate the original insert assigned.
             let surrogate = ctx.surrogate_for_pk(collection_key, &key_bytes)?;
@@ -135,7 +106,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
                     collection: qualified_collection.clone(),
                     declared_columns: KvDeclaredColumns::pending(),
                     key: key_bytes,
-                    updates: field_updates,
+                    updates: updates.clone(),
                     surrogate,
                     // SQL UPDATE: an absent key is `UPDATE 0`, never a create.
                     if_present: true,

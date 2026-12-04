@@ -136,12 +136,16 @@ pub(super) async fn handle_hset(
     let key = cmd.args[0].clone();
     // Each value is msgpack-encoded: the field-set merge decodes every
     // update as msgpack, the same encoding the SQL UPDATE lowering emits.
-    let updates: Vec<(String, Vec<u8>)> = cmd.args[1..]
+    let updates: Vec<(String, nodedb_physical::physical_plan::UpdateValue)> = cmd.args[1..]
         .chunks(2)
         .filter_map(|pair| {
             let field = std::str::from_utf8(&pair[0]).ok()?.to_string();
             let value = nodedb_types::Value::String(String::from_utf8_lossy(&pair[1]).into_owned());
-            Some((field, nodedb_types::value_to_msgpack(&value).ok()?))
+            let encoded = nodedb_types::value_to_msgpack(&value).ok()?;
+            Some((
+                field,
+                nodedb_physical::physical_plan::UpdateValue::Literal(encoded),
+            ))
         })
         .collect();
 

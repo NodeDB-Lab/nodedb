@@ -13,7 +13,7 @@ use crate::data::executor::handlers::kv::predicate::KvPredicateCtx;
 use crate::data::executor::handlers::kv::rls::admit_kv_row;
 use crate::data::executor::response_codec;
 use crate::engine::kv::current_ms;
-use nodedb_physical::physical_plan::{DeclaredColumn, KvResolveOutcome};
+use nodedb_physical::physical_plan::{DeclaredColumn, KvResolveOutcome, UpdateValue};
 use nodedb_types::DatabaseId;
 
 impl CoreLoop {
@@ -23,7 +23,7 @@ impl CoreLoop {
     pub(super) fn resolve_kv_predicate_update(
         &self,
         ctx: KvPredicateCtx<'_>,
-        updates: &[(String, Vec<u8>)],
+        updates: &[(String, UpdateValue)],
         declared: &[DeclaredColumn],
     ) -> ResolveResult {
         let KvPredicateCtx {
@@ -36,19 +36,27 @@ impl CoreLoop {
             rls_filters,
         } = ctx;
         let now_ms = current_ms();
+        let crs = self.crs_context();
         let matched = self.kv_predicate_matches(did, tid, collection, filters, now_ms)?;
 
         let mut writes: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::with_capacity(matched.len());
         for (key, body) in matched {
-            let computed =
-                merge_field_updates(collection, Some(body.as_slice()), updates, declared)?;
+            let computed = merge_field_updates(
+                collection,
+                &key,
+                Some(body.as_slice()),
+                updates,
+                declared,
+                true,
+                &crs,
+            )?;
             admit_kv_row(
                 rls_write_check,
                 &computed.new_value,
                 &key,
                 tid,
                 collection,
-                &self.crs_context(),
+                &crs,
             )?;
             self.check_kv_constraints(did, tid, collection, &computed.new_value, &key)?;
             writes.push((key, body, computed.new_value));

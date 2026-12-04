@@ -22,7 +22,7 @@
 //! resolves a stable overlay slot per key and the plan surrogate is ignored
 //! here.
 
-use nodedb_physical::physical_plan::{DeclaredColumn, KvOp};
+use nodedb_physical::physical_plan::{DeclaredColumn, KvOp, UpdateValue};
 
 use super::context::StageCtx;
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -188,7 +188,7 @@ impl CoreLoop {
         &mut self,
         ctx: &StageCtx<'_>,
         key: &[u8],
-        updates: &[(String, Vec<u8>)],
+        updates: &[(String, UpdateValue)],
         if_present: bool,
         (rls_write_check, declared): super::stage_kv_atomic::ImageRules<'_>,
     ) -> Response {
@@ -209,11 +209,19 @@ impl CoreLoop {
                 Err(e) => self.response_error(ctx.task, e),
             };
         }
-        let computed =
-            match merge_field_updates(ctx.collection, current.as_deref(), updates, declared) {
-                Ok(c) => c,
-                Err(e) => return self.response_error(ctx.task, e),
-            };
+        let crs = self.crs_context();
+        let computed = match merge_field_updates(
+            ctx.collection,
+            key,
+            current.as_deref(),
+            updates,
+            declared,
+            if_present,
+            &crs,
+        ) {
+            Ok(c) => c,
+            Err(e) => return self.response_error(ctx.task, e),
+        };
         if let Err(e) = self.stage_admit_kv_image(ctx, &computed.new_value, rls_write_check) {
             return self.response_error(ctx.task, e);
         }

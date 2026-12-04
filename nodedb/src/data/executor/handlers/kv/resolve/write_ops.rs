@@ -274,9 +274,12 @@ impl CoreLoop {
 
         let computed = crate::data::executor::handlers::kv::field_compute::merge_field_updates(
             collection,
+            key,
             current.as_deref(),
             updates,
             declared,
+            if_present,
+            &self.crs_context(),
         )?;
         admit_kv_row(
             rls_write_check,

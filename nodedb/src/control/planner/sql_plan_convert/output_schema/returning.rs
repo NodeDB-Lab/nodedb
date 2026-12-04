@@ -24,7 +24,7 @@ use nodedb_sql::types::query::Projection;
 
 use crate::control::server::response_shape::schema::OutputSchema;
 
-use super::columns::{column_types_for, ordered_columns_for, schema_from_projection};
+use super::columns::{StarSide, column_types_for, declared_key_for, schema_from_star_sides};
 
 /// The output schema a write announces for `returning` against `collection`.
 ///
@@ -41,8 +41,11 @@ pub fn build_returning_schema<C: SqlCatalog + ?Sized>(
         return Ok(OutputSchema::default());
     };
     let types = column_types_for(catalog, database_id, collection)?;
-    let ordered_cols = ordered_columns_for(catalog, database_id, collection)?;
-    Ok(schema_from_projection(projection, &types, &ordered_cols))
+    let side = StarSide::for_collection(catalog, database_id, collection)?;
+    Ok(OutputSchema {
+        declared_key: declared_key_for(catalog, database_id, collection)?,
+        ..schema_from_star_sides(projection, &types, std::slice::from_ref(&side))
+    })
 }
 
 #[cfg(test)]

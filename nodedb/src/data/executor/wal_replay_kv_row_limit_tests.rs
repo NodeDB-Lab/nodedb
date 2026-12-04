@@ -104,7 +104,10 @@ fn a_size_refused_field_set_replays_the_same_on_every_replica() {
         &encode_kv_field_set(
             COLLECTION,
             b"k",
-            &[("b".to_string(), text(half))],
+            &[(
+                "b".to_string(),
+                nodedb_physical::physical_plan::UpdateValue::Literal(text(half)),
+            )],
             7,
             true,
             &[],

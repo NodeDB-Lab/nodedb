@@ -44,6 +44,7 @@ use crate::data::executor::response_codec::ReturningRowsReply;
 use crate::control::sequence::SequenceAccess;
 
 use super::compose::kernel::{project_row, redact_rows, stamp_computed_columns};
+use super::compose::star::expanded_star_columns;
 use super::project::cell_keys;
 use super::redaction::RedactionCtx;
 use super::schema::OutputSchema;
@@ -114,6 +115,24 @@ pub fn shape_returning_rows(
         &nodedb_crs::CrsContext::new(crs_set),
     )?;
 
+    if let Some(schema) = projection
+        && schema.is_star
+        && schema.star.expanded
+        && !schema.star.spans.is_empty()
+    {
+        let (lookup_keys, display_names) = expanded_star_columns(schema, &rows);
+        let keys = cell_keys(&display_names);
+        let projected: Vec<ShapedRow> = rows
+            .iter()
+            .map(|row| project_row(row, &lookup_keys, &display_names, &keys))
+            .collect();
+        let column_types = ShapedRows::text_types(display_names.len());
+        return Ok(ShapedRows::from_rows(
+            display_names,
+            column_types,
+            projected,
+        ));
+    }
     let Some(schema) = announced else {
         let column_types = ShapedRows::text_types(columns.len());
         return Ok(ShapedRows::from_rows(columns, column_types, rows));

@@ -19,7 +19,7 @@ use super::super::types::ShapedRow;
 /// engine-added column stays visible that way: the audit triple of a
 /// document version is one. A key of a join side the star does not reach
 /// stays out. The strict `__*_ms` slots and every working key stay hidden.
-pub(super) fn expanded_star_columns(
+pub(in crate::control::server::response_shape) fn expanded_star_columns(
     schema: &OutputSchema,
     rows: &[ShapedRow],
 ) -> (Vec<String>, Vec<String>) {

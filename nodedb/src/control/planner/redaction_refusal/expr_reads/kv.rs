@@ -18,9 +18,16 @@ pub(super) fn reads(op: &KvOp, out: &mut NodeReads) -> crate::Result<()> {
             out.computed_bytes(computed_columns)?;
             out.sort_keys(sort_keys);
         }
-        KvOp::InsertOnConflictUpdate { updates, .. } => out.updates(updates),
-        // The assignments carry encoded literals, so only the predicate reads.
-        KvOp::PredicateUpdate { filters, .. } | KvOp::PredicateDelete { filters, .. } => {
+        KvOp::InsertOnConflictUpdate { updates, .. } | KvOp::FieldSet { updates, .. } => {
+            out.updates(updates);
+        }
+        KvOp::PredicateUpdate {
+            filters, updates, ..
+        } => {
+            out.filter_bytes(filters)?;
+            out.updates(updates);
+        }
+        KvOp::PredicateDelete { filters, .. } => {
             out.filter_bytes(filters)?;
         }
         KvOp::ResolveWrite(inner) => reads(inner, out)?,
@@ -41,7 +48,6 @@ pub(super) fn reads(op: &KvOp, out: &mut NodeReads) -> crate::Result<()> {
         | KvOp::BatchPut { .. }
         | KvOp::RegisterIndex { .. }
         | KvOp::DropIndex { .. }
-        | KvOp::FieldSet { .. }
         | KvOp::Truncate { .. }
         | KvOp::Incr { .. }
         | KvOp::IncrFloat { .. }

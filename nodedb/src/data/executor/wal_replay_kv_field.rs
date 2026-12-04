@@ -42,7 +42,7 @@ impl CoreLoop {
                 &str,
                 String,
                 Vec<u8>,
-                Vec<(String, Vec<u8>)>,
+                Vec<(String, nodedb_physical::physical_plan::UpdateValue)>,
                 u32,
                 bool,
                 Vec<nodedb_physical::physical_plan::DeclaredColumn>,
@@ -67,10 +67,13 @@ impl CoreLoop {
         }
         let computed = match merge_field_updates(
             &collection,
+            &key,
             current.as_deref(),
             &updates,
             // The columns the live merge re-typed under, which the record holds.
             &declared,
+            if_present,
+            &self.crs_context(),
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -197,8 +200,10 @@ mod tests {
             .get(DatabaseId::DEFAULT.as_u64(), TID, collection, key, now_ms)
     }
 
-    fn json_field_bytes(value: serde_json::Value) -> Vec<u8> {
-        nodedb_types::json_to_msgpack(&value).expect("encode field value")
+    fn json_field_bytes(value: serde_json::Value) -> nodedb_physical::physical_plan::UpdateValue {
+        nodedb_physical::physical_plan::UpdateValue::Literal(
+            nodedb_types::json_to_msgpack(&value).expect("encode field value"),
+        )
     }
 
     #[test]
@@ -238,9 +243,12 @@ mod tests {
             .expect("encode seed doc");
         let expected = super::merge_field_updates(
             "players",
+            b"p1",
             Some(&seed),
             &[("mana".to_string(), json_field_bytes(serde_json::json!(5)))],
             &[],
+            false,
+            &nodedb_crs::CrsContext::builtin_only(),
         )
         .expect("live merge")
         .new_value;
@@ -274,9 +282,12 @@ mod tests {
 
         let expected = super::merge_field_updates(
             "players",
+            b"fresh",
             None,
             &[("hp".to_string(), json_field_bytes(serde_json::json!(100)))],
             &[],
+            false,
+            &nodedb_crs::CrsContext::builtin_only(),
         )
         .expect("live merge")
         .new_value;
@@ -323,9 +334,12 @@ mod tests {
 
         let live = super::merge_field_updates(
             "players",
+            b"p2",
             Some(b"42"),
             &[("hp".to_string(), json_field_bytes(serde_json::json!(1)))],
             &[],
+            false,
+            &nodedb_crs::CrsContext::builtin_only(),
         );
         assert!(
             matches!(

@@ -374,7 +374,7 @@ pub(super) fn field_set(
     database_id: DatabaseId,
     target: Target<'_>,
     key: &[u8],
-    updates: &[(String, Vec<u8>)],
+    updates: &[(String, nodedb_physical::physical_plan::UpdateValue)],
     surrogate: u32,
     if_present: bool,
     returning: ReturningFields<'_>,

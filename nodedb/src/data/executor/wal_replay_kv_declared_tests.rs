@@ -205,7 +205,10 @@ fn a_field_set_replays_the_row_it_stored_live_after_a_later_int_declaration() {
         collection: collection(),
         declared_columns: KvDeclaredColumns::none(),
         key: b"row".to_vec(),
-        updates: vec![("x".to_string(), text)],
+        updates: vec![(
+            "x".to_string(),
+            nodedb_physical::physical_plan::UpdateValue::Literal(text),
+        )],
         surrogate: Surrogate::new(1),
         if_present: false,
         rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
