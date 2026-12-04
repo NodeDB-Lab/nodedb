@@ -6,15 +6,22 @@
 //! the responses of the earlier statements, then the ErrorResponse of the failed one,
 //! as PostgreSQL does. Statements after the failed one do not run.
 
+use nodedb_sql::txn_control::classify as classify_txn_control;
 use pgwire::api::portal::Format;
 use pgwire::api::results::Response;
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
+use super::super::types::error_to_pg;
 use super::core::NodeDbPgHandler;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::session::SessionId;
+use crate::control::server::shared::request_runner::{
+    is_session_reset_statement, statement_opens_implicit_txn,
+};
 use crate::control::server::shared::session::audit_context::AuditScope;
-use crate::control::server::shared::sql_split::split_sql_statements;
+use crate::control::server::shared::session::{
+    SessionId, TransactionState, lifecycle, pending_shard_reads,
+};
+use crate::control::server::shared::sql_split::{split_sql_statements, split_statements};
 
 impl NodeDbPgHandler {
     /// Execute a SQL query: session state → identity → DDL check → quota → plan → perms → dispatch.
@@ -44,8 +51,10 @@ impl NodeDbPgHandler {
 
     /// [`Self::execute_sql`] for a simple-query message.
     ///
-    /// An error at statement k answers the responses of statements 1 to k-1, then the error.
-    /// See [`answer_after_error`] for the cases that return the error alone.
+    /// Runs idle multi-statement requests without explicit transaction control
+    /// in an implicit transaction block so a later error rolls back earlier
+    /// writes cleanly. An error at statement k answers the responses of
+    /// statements 1 to k-1, then the error.
     pub(super) async fn execute_simple_query(
         &self,
         identity: &AuthenticatedIdentity,
@@ -54,9 +63,107 @@ impl NodeDbPgHandler {
         requested: &Format,
     ) -> PgWireResult<Vec<Response>> {
         let (all, outcome) = self
-            .execute_statements(identity, session_id, sql, requested)
+            .execute_simple_statements(identity, session_id, sql, requested)
             .await;
         answer_after_error(all, outcome)
+    }
+
+    async fn run_tracked_statement(
+        &self,
+        identity: &AuthenticatedIdentity,
+        session_id: SessionId,
+        stmt: &str,
+        requested: &Format,
+    ) -> PgWireResult<Vec<Response>> {
+        // Each statement runs under its own `statement_timeout`, as in
+        // PostgreSQL 13+. A `SET statement_timeout` bounds the rest.
+        let _statement_scope = self.enter_statement_deadline(session_id);
+        // Each statement's DDL proposals carry that statement's own text.
+        let _audit = AuditScope::statement(identity, stmt);
+        if let Some(binding) = self.sessions.binding(session_id) {
+            binding.set_statement_text(stmt);
+        }
+        self.execute_single_sql(identity, session_id, stmt, requested)
+            .await
+    }
+
+    /// Run each statement of a simple-query string, wrapping idle
+    /// multi-statement batches without explicit transaction control in a lazy
+    /// implicit transaction block.
+    async fn execute_simple_statements(
+        &self,
+        identity: &AuthenticatedIdentity,
+        session_id: SessionId,
+        sql: &str,
+        requested: &Format,
+    ) -> (Vec<Response>, PgWireResult<()>) {
+        let statements = split_statements(sql);
+        if statements.is_empty() {
+            return (vec![Response::EmptyQuery], Ok(()));
+        }
+        if statements.len() == 1 {
+            let mut all = Vec::new();
+            return match self
+                .run_tracked_statement(identity, session_id, &statements[0].text, requested)
+                .await
+            {
+                Ok(mut resp) => {
+                    all.append(&mut resp);
+                    (all, Ok(()))
+                }
+                Err(error) => (all, Err(error)),
+            };
+        }
+
+        let use_implicit = self.sessions.transaction_state(session_id) == TransactionState::Idle
+            && !statements.iter().any(|s| {
+                let text = s.text.trim();
+                classify_txn_control(text).is_some() || is_session_reset_statement(text)
+            });
+
+        let mut opened_implicit = false;
+        let mut all = Vec::new();
+        for stmt in &statements {
+            let trimmed = stmt.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if use_implicit && !opened_implicit && statement_opens_implicit_txn(trimmed) {
+                if let Err(err) = lifecycle::run_begin(&self.sessions, session_id) {
+                    return (all, Err(error_to_pg(&err)));
+                }
+                opened_implicit = true;
+            }
+            match self
+                .run_tracked_statement(identity, session_id, trimmed, requested)
+                .await
+            {
+                Ok(mut resp) => all.append(&mut resp),
+                Err(error) => {
+                    if opened_implicit {
+                        pending_shard_reads::record_pending(&self.sessions, session_id);
+                        let dp = super::transaction_cmds::PgwireTxnDp { handler: self };
+                        let _ = lifecycle::run_rollback(
+                            &self.sessions,
+                            session_id,
+                            identity,
+                            &self.state,
+                            &dp,
+                        )
+                        .await;
+                    }
+                    return (all, Err(error));
+                }
+            }
+        }
+
+        if opened_implicit
+            && self.sessions.transaction_state(session_id) != TransactionState::Idle
+            && let Err(commit_err) = self.commit_implicit_block(identity, session_id).await
+        {
+            return (all, Err(commit_err));
+        }
+        (all, Ok(()))
     }
 
     /// Run each statement of `sql` in order and stop at the first error.
@@ -76,16 +183,8 @@ impl NodeDbPgHandler {
         }
         let mut all = Vec::new();
         for stmt in statements {
-            // Each statement runs under its own `statement_timeout`, as in
-            // PostgreSQL 13+. A `SET statement_timeout` bounds the rest.
-            let _statement_scope = self.enter_statement_deadline(session_id);
-            // Each statement's DDL proposals carry that statement's own text.
-            let _audit = AuditScope::statement(identity, &stmt);
-            if let Some(binding) = self.sessions.binding(session_id) {
-                binding.set_statement_text(&stmt);
-            }
             match self
-                .execute_single_sql(identity, session_id, &stmt, requested)
+                .run_tracked_statement(identity, session_id, &stmt, requested)
                 .await
             {
                 Ok(mut resp) => all.append(&mut resp),

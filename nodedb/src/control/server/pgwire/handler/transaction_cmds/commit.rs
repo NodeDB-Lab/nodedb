@@ -52,31 +52,54 @@ impl NodeDbPgHandler {
         identity: &AuthenticatedIdentity,
         session_id: SessionId,
     ) -> PgWireResult<Vec<Response>> {
+        match self.commit_session_outcome(identity, session_id).await? {
+            CommitOutcome::Committed => Ok(vec![Response::Execution(Tag::new("COMMIT"))]),
+            CommitOutcome::RolledBack => Ok(vec![Response::Execution(Tag::new("ROLLBACK"))]),
+            CommitOutcome::Aborted { reason } => Err(commit_abort_to_pgerror(&reason)),
+        }
+    }
+
+    /// Commit an implicit transaction opened for a multi-statement simple query,
+    /// emitting no `COMMIT` tag on success.
+    pub(in crate::control::server::pgwire::handler) async fn commit_implicit_block(
+        &self,
+        identity: &AuthenticatedIdentity,
+        session_id: SessionId,
+    ) -> PgWireResult<()> {
+        match self.commit_session_outcome(identity, session_id).await? {
+            CommitOutcome::Committed | CommitOutcome::RolledBack => Ok(()),
+            CommitOutcome::Aborted { reason } => Err(commit_abort_to_pgerror(&reason)),
+        }
+    }
+
+    async fn commit_session_outcome(
+        &self,
+        identity: &AuthenticatedIdentity,
+        session_id: SessionId,
+    ) -> PgWireResult<CommitOutcome> {
         let dp = PgwireTxnDp { handler: self };
         let sync_database = crate::control::mirror::source::sync::commit_sync_database(
             &self.state,
             &self.sessions,
             session_id,
         );
-        match commit::run_commit(&self.sessions, session_id, identity, &self.state, &dp).await {
-            CommitOutcome::Committed => {
-                if let Some(database) = sync_database {
-                    crate::control::mirror::source::sync::await_mirror_sync(&self.state, database)
-                        .await
-                        .map_err(|error| {
-                            let (severity, code, message) = error_to_sqlstate(&error);
-                            PgWireError::UserError(Box::new(ErrorInfo::new(
-                                severity.to_owned(),
-                                code.to_owned(),
-                                message,
-                            )))
-                        })?;
-                }
-                Ok(vec![Response::Execution(Tag::new("COMMIT"))])
-            }
-            CommitOutcome::RolledBack => Ok(vec![Response::Execution(Tag::new("ROLLBACK"))]),
-            CommitOutcome::Aborted { reason } => Err(commit_abort_to_pgerror(&reason)),
+        let outcome =
+            commit::run_commit(&self.sessions, session_id, identity, &self.state, &dp).await;
+        if matches!(outcome, CommitOutcome::Committed)
+            && let Some(database) = sync_database
+        {
+            crate::control::mirror::source::sync::await_mirror_sync(&self.state, database)
+                .await
+                .map_err(|error| {
+                    let (severity, code, message) = error_to_sqlstate(&error);
+                    PgWireError::UserError(Box::new(ErrorInfo::new(
+                        severity.to_owned(),
+                        code.to_owned(),
+                        message,
+                    )))
+                })?;
         }
+        Ok(outcome)
     }
 }
 
