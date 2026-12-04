@@ -37,6 +37,7 @@ use std::borrow::Cow;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::write_note::KeyRepr;
 use crate::data::executor::handlers::kv::declared_body::coerce_kv_body;
+use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use nodedb_physical::physical_plan::DeclaredColumn;
 use nodedb_types::Surrogate;
@@ -134,6 +135,11 @@ impl CoreLoop {
             self.replay_kv_write_refused("put", record_lsn, e);
             return Some(0);
         }
+        self.sync_kv_key_search_replay(
+            KvSearchTarget::new(database_id, tenant_id, &collection),
+            &key,
+            record_lsn,
+        );
         self.note_replay_write(
             database_id,
             tenant_id,
@@ -198,6 +204,13 @@ impl CoreLoop {
                 return Some(0);
             }
         };
+        if rewritten.is_some() {
+            self.sync_kv_key_search_replay(
+                KvSearchTarget::new(database_id, tenant_id, &collection),
+                &key,
+                record_lsn,
+            );
+        }
         self.note_replay_write(
             database_id,
             tenant_id,
@@ -295,6 +308,12 @@ impl CoreLoop {
         if let Err(e) = written {
             self.replay_kv_write_refused("batch_put", record_lsn, e);
             return Some(0);
+        }
+        if self.kv_needs_search_index(database_id, tenant_id, &collection) {
+            let search_target = KvSearchTarget::new(database_id, tenant_id, &collection);
+            for (entry_key, _) in &entries {
+                self.sync_kv_key_search_replay(search_target, entry_key, record_lsn);
+            }
         }
         for (entry_key, _entry_value) in &entries {
             self.note_replay_write(

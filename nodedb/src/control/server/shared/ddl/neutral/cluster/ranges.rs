@@ -22,7 +22,7 @@
 use serde_json::{Map, Number, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -33,6 +33,17 @@ fn float_cell(v: f64) -> JsonValue {
         .map(JsonValue::Number)
         .unwrap_or(JsonValue::Null)
 }
+
+/// Columns of `show_ranges`.
+pub(crate) const SHOW_RANGES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("vshard_id", DdlColType::Int8),
+    ColumnSpec::new("group_id", DdlColType::Int8),
+    ColumnSpec::new("leaseholder", DdlColType::Int8),
+    ColumnSpec::new("replicas", DdlColType::Text),
+    ColumnSpec::new("qps", DdlColType::Float8),
+    ColumnSpec::new("p99_latency_ms", DdlColType::Float8),
+    ColumnSpec::new("requests_total", DdlColType::Int8),
+];
 
 /// SHOW RANGES — list vshards with leaseholder, replicas, and the live
 /// per-vshard load signals (QPS, p99 latency) the rebalancer uses for
@@ -57,24 +68,8 @@ pub fn show_ranges(
         None => return Err(cluster_not_started("cluster routing table")),
     };
 
-    let columns = vec![
-        "vshard_id".to_string(),
-        "group_id".to_string(),
-        "leaseholder".to_string(),
-        "replicas".to_string(),
-        "qps".to_string(),
-        "p99_latency_ms".to_string(),
-        "requests_total".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Float8,
-        DdlColType::Float8,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(SHOW_RANGES_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_RANGES_COLUMNS);
 
     let mut rows = Vec::new();
 

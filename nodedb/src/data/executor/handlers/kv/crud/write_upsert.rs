@@ -4,6 +4,7 @@
 
 use tracing::debug;
 
+use super::super::search_index::KvSearchTarget;
 use super::types::KvInsertOnConflictUpdateParams;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
@@ -75,6 +76,8 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let undo = self.begin_kv_search_undo(search_target, key);
         if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
             database_id: did,
             tenant_id: tid,
@@ -86,6 +89,9 @@ impl CoreLoop {
             surrogate,
         }) {
             return self.response_error(task, e);
+        }
+        if let Err(response) = self.sync_kv_key_search_or_rollback(task, search_target, key, undo) {
+            return response;
         }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();

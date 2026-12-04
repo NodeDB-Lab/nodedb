@@ -168,37 +168,56 @@ pub fn hybrid_hit_surrogates(bytes: &[u8]) -> Vec<u32> {
 /// relational rows for the post-processing tail.
 ///
 /// A hybrid hit is a bare map `{doc_id: <surrogate hex | __local_ sentinel>,
-/// <score alias>: f64, vector_rank?, text_rank?}` — no document body. Every
-/// field is preserved; `doc_id` is resolved to the user PK via
-/// `resolve_pk_from_hex` and injected as `id` (the column `SELECT id` reads),
-/// mirroring the Control-Plane hybrid translator. An unresolvable `doc_id`
-/// (sentinel or unknown surrogate) leaves the row without an `id`.
+/// <score alias>: f64, vector_rank?, text_rank?, body?: <doc msgpack>}`. Any
+/// attached document `body` (plain map or native object `[7, {...}]`) decodes
+/// through [`nodedb_types::decode_object`] and merges its fields into the row
+/// without overwriting existing hit metadata (score alias, `doc_id`, rank
+/// fields). When the row still lacks `id`, `doc_id` resolves to the user PK
+/// via `resolve_pk_from_hex` and is injected as `id`. A stored body that does
+/// not decode fails the call with a serialization error.
 pub fn flatten_hybrid_hits_to_relational_rows(
     bytes: &[u8],
     resolve_pk_from_hex: impl Fn(&str) -> Option<String>,
-) -> Vec<u8> {
+) -> crate::Result<Vec<u8>> {
     use nodedb_types::Value;
 
     let Ok(Value::Array(hits)) = nodedb_types::value_from_msgpack(bytes) else {
-        return bytes.to_vec();
+        return Ok(bytes.to_vec());
     };
 
-    let rows: Vec<Vec<u8>> = hits
-        .into_iter()
-        .filter_map(|hit| {
-            let Value::Object(mut fields) = hit else {
-                return None;
-            };
-            if let Some(Value::String(hex)) = fields.get("doc_id").cloned()
-                && let Some(pk) = resolve_pk_from_hex(&hex)
-            {
-                fields.insert("id".to_string(), Value::String(pk));
+    let mut rows: Vec<Vec<u8>> = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let Value::Object(mut fields) = hit else {
+            continue;
+        };
+        if matches!(fields.get("body"), Some(Value::Bytes(_)))
+            && let Some(Value::Bytes(raw)) = fields.remove("body")
+        {
+            let decoded =
+                nodedb_types::decode_object(&raw).map_err(|e| crate::Error::Serialization {
+                    format: "msgpack".into(),
+                    detail: format!("hybrid hit carries a stored body that does not decode: {e}"),
+                })?;
+            if let Value::Object(body_fields) = decoded {
+                for (k, v) in body_fields {
+                    fields.entry(k).or_insert(v);
+                }
             }
-            nodedb_types::value_to_msgpack(&Value::Object(fields)).ok()
-        })
-        .collect();
+        }
+        if !fields.contains_key("id")
+            && let Some(pk) = fields.get("doc_id").and_then(|v| match v {
+                Value::String(hex) => resolve_pk_from_hex(hex),
+                _ => None,
+            })
+        {
+            fields.insert("id".to_string(), Value::String(pk));
+        }
+        if let Ok(encoded) = nodedb_types::value_to_msgpack(&Value::Object(fields)) {
+            rows.push(encoded);
+        }
+    }
 
-    encode_binary_rows(&rows)
+    Ok(encode_binary_rows(&rows))
 }
 
 #[cfg(test)]
@@ -316,9 +335,12 @@ mod tests {
         );
         let input = nodedb_types::value_to_msgpack(&Value::Array(vec![hit])).unwrap();
 
-        let rows = decode_rows(&flatten_hybrid_hits_to_relational_rows(&input, |hex| {
-            (hex == "0000000a").then(|| "doc-ten".to_string())
-        }));
+        let rows = decode_rows(
+            &flatten_hybrid_hits_to_relational_rows(&input, |hex| {
+                (hex == "0000000a").then(|| "doc-ten".to_string())
+            })
+            .unwrap(),
+        );
         assert_eq!(rows.len(), 1);
         // doc_id resolved and injected as `id`; the score alias is preserved.
         assert_eq!(rows[0].get("id"), Some(&Value::String("doc-ten".into())));
@@ -327,6 +349,41 @@ mod tests {
             rows[0].get("doc_id"),
             Some(&Value::String("0000000a".into()))
         );
+    }
+
+    #[test]
+    fn hybrid_hits_merge_body_fields_without_overwriting_score() {
+        let doc = bare_doc(vec![
+            ("id", Value::Integer(42)),
+            ("title", Value::String("consensus".into())),
+            ("body", Value::String("full text".into())),
+            ("score", Value::Float(999.0)),
+        ]);
+        let hit = Value::Object(
+            [
+                ("doc_id".to_string(), Value::String("0000002a".into())),
+                ("score".to_string(), Value::Float(0.75)),
+                ("body".to_string(), Value::Bytes(doc)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let input = nodedb_types::value_to_msgpack(&Value::Array(vec![hit])).unwrap();
+
+        let rows = decode_rows(
+            &flatten_hybrid_hits_to_relational_rows(&input, |_| Some("fallback".into())).unwrap(),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("id"), Some(&Value::Integer(42)));
+        assert_eq!(
+            rows[0].get("title"),
+            Some(&Value::String("consensus".into()))
+        );
+        assert_eq!(
+            rows[0].get("body"),
+            Some(&Value::String("full text".into()))
+        );
+        assert_eq!(rows[0].get("score"), Some(&Value::Float(0.75)));
     }
 
     fn hit(surrogate: u32, body: Option<Vec<u8>>) -> TestHit {

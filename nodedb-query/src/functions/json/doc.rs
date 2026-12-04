@@ -55,6 +55,17 @@ fn path_steps(
 /// nothing.
 fn resolve(function: &'static str, args: &[Value]) -> Result<Option<Value>, EvalError> {
     let doc = args.first().unwrap_or(&Value::Null);
+    if matches!(doc, Value::Null) {
+        return Ok(None);
+    }
+    if !matches!(doc, Value::Object(_) | Value::Array(_) | Value::String(_)) {
+        return Err(EvalError::ArgumentType {
+            function,
+            position: 1,
+            expected: "a JSON document",
+            got: doc.type_name(),
+        });
+    }
     let path = args.get(1).unwrap_or(&Value::Null);
     let Some(steps) = path_steps(function, 2, path)? else {
         return Ok(None);

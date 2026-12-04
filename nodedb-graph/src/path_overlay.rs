@@ -221,9 +221,9 @@ impl<'a> PathGate<'a> {
     /// durable surrogate to gate on.
     fn admits_durable(&self, csr: &CsrIndex, id: u32, name: &str) -> bool {
         self.endpoints.contains(&name)
-            || self.frontier_bitmap.is_none_or(|bm| {
-                bm.contains(nodedb_types::Surrogate::new(csr.node_surrogate_raw(id)))
-            })
+            || self
+                .frontier_bitmap
+                .is_none_or(|bm| csr.node_matches_surrogate_bitmap(None, id, bm))
     }
 }
 
@@ -324,8 +324,8 @@ mod tests {
 
         let mut csr = CsrIndex::new(test_memory());
         csr.add_edge("a", "KNOWS", "c").unwrap();
-        csr.set_node_surrogate("a", Surrogate::new(1));
-        csr.set_node_surrogate("c", Surrogate::new(3));
+        csr.set_node_surrogate("", "a", Surrogate::new(1));
+        csr.set_node_surrogate("", "c", Surrogate::new(3));
         let mut bm = SurrogateBitmap::new();
         bm.insert(Surrogate::new(99));
         let mut ov = GraphOverlayDelta::new();

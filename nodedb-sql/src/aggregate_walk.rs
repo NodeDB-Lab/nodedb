@@ -189,13 +189,22 @@ impl Visitor for AggregateExtractor<'_> {
                 });
                 return ControlFlow::Break(());
             }
-            let (args, distinct) = match function_args_and_distinct(f, self.scope) {
+            let (mut args, distinct) = match function_args_and_distinct(f, self.scope) {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     self.error = Some(e);
                     return ControlFlow::Break(());
                 }
             };
+            let fn_name = function_name(f);
+            if let Err(e) = crate::planner::compare_type::type_function_call(
+                &fn_name,
+                &mut args,
+                &crate::resolver::ColumnScope::Relations(self.scope),
+            ) {
+                self.error = Some(e);
+                return ControlFlow::Break(());
+            }
             let filter = match aggregate_filter(f, self.scope) {
                 Ok(filter) => filter,
                 Err(e) => {

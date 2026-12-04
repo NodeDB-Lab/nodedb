@@ -13,6 +13,8 @@
 
 use std::sync::atomic::Ordering;
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use serde_json::{Map, Value as JsonValue};
 
@@ -29,6 +31,14 @@ use super::super::result::{DdlError, DdlResult};
 fn err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
 }
+
+/// Columns of `subscribe_to`.
+pub(crate) const SUBSCRIBE_TO_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("subscription_id", DdlColType::Text),
+    ColumnSpec::new("topic", DdlColType::Text),
+    ColumnSpec::new("group", DdlColType::Text),
+    ColumnSpec::new("backlog", DdlColType::Text),
+];
 
 /// SUBSCRIBE TO <topic> [GROUP <group>] [SINCE <seq>]
 pub fn subscribe_to(
@@ -106,12 +116,7 @@ pub fn subscribe_to(
         .get_buffer(database_id, tenant_id, &stream_name);
     let sub_id = state.request_id_counter.fetch_add(1, Ordering::Relaxed);
 
-    let columns = vec![
-        "subscription_id".to_string(),
-        "topic".to_string(),
-        "group".to_string(),
-        "backlog".to_string(),
-    ];
+    let columns = ColumnSpec::names(SUBSCRIBE_TO_COLUMNS);
     let mut row = Map::new();
     row.insert(
         "subscription_id".to_string(),

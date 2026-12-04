@@ -68,6 +68,46 @@ pub enum DocumentCut {
     },
 }
 
+/// Whether `predicate` reads a property of a node variable: `a.field` where
+/// `a` is not a relationship. The data plane leaves these to the control plane
+/// when a query reads node properties, because the node's document may live on
+/// another core.
+pub(super) fn is_node_property_predicate(
+    predicate: &WherePredicate,
+    edge_vars: &std::collections::HashSet<String>,
+) -> bool {
+    match predicate {
+        WherePredicate::Equals { binding, field, .. }
+        | WherePredicate::Comparison { binding, field, .. } => {
+            !field.is_empty() && !edge_vars.contains(binding)
+        }
+        WherePredicate::NotExists { .. } => false,
+    }
+}
+
+/// Keep the rows that satisfy a property predicate, reading each node's
+/// document through `tail`.
+pub(super) fn apply_property_predicate(
+    rows: &[BindingRow],
+    predicate: &WherePredicate,
+    tail: &QueryTail<'_>,
+) -> Result<Vec<BindingRow>, crate::Error> {
+    match predicate {
+        WherePredicate::Equals {
+            binding,
+            field,
+            value,
+        } => filter_by(rows, tail, binding, field, ComparisonOp::Eq, value),
+        WherePredicate::Comparison {
+            binding,
+            field,
+            op,
+            value,
+        } => filter_by(rows, tail, binding, field, *op, value),
+        WherePredicate::NotExists { .. } => Ok(rows.to_vec()),
+    }
+}
+
 /// Apply a WHERE predicate to filter rows.
 ///
 /// `varlen_caps` carries the same per-expansion caps as the outer query so a
@@ -116,7 +156,7 @@ pub(super) fn apply_predicate(
                 // as the outer query (`IN '<collection>'`) so NOT EXISTS never
                 // consults another collection's edges.
                 sub_state.collection_filter =
-                    super::expansion::resolve_collection_filter(tail.props.collection, csr);
+                    super::expansion::resolve_collection_filter(tail.docs.collection(), csr);
                 // NOT EXISTS sub-patterns check structural connectivity
                 // against already-bound variables — no anchor enumeration
                 // occurs, so the frontier bitmap does not apply here.

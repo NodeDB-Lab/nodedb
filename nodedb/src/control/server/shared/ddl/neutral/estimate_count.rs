@@ -6,6 +6,8 @@
 //! approximate count derived from HLL statistics and returns a single text row.
 //! The handler builds [`DdlResult`] directly and carries no pgwire types.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::bridge::envelope::PhysicalPlan;
@@ -17,6 +19,10 @@ use nodedb_physical::physical_plan::DocumentOp;
 
 use super::super::result::{DdlError, DdlResult};
 use super::read_gate::CollectionReadGate;
+
+/// Columns of `estimate_count`.
+pub(crate) const ESTIMATE_COUNT_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("estimate_count", DdlColType::Text)];
 
 /// Execute `SELECT ESTIMATE_COUNT('collection', 'field')`.
 pub async fn estimate_count(
@@ -71,7 +77,7 @@ pub async fn estimate_count(
                         crate::data::executor::response_codec::decode_payload_to_json(
                             &resp.payload,
                         );
-                    let columns = vec!["estimate_count".to_string()];
+                    let columns = ColumnSpec::names(ESTIMATE_COUNT_COLUMNS);
                     let mut row = Map::new();
                     row.insert(
                         "estimate_count".to_string(),

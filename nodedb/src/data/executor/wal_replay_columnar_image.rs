@@ -28,7 +28,9 @@ use super::core_loop::CoreLoop;
 use super::wal_replay_columnar_truncate::TruncateFloors;
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan};
 use crate::data::executor::handlers::columnar_mutation_apply::ColumnarDeleteMode;
-use crate::data::executor::handlers::columnar_write::ndb_field_to_value;
+use crate::data::executor::handlers::columnar_write::{
+    ColumnarSearchRow, ColumnarSearchTarget, ndb_field_to_value,
+};
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{DatabaseId, Lsn, TenantId};
@@ -377,7 +379,20 @@ impl CoreLoop {
                     )
                 })?;
         }
-        let objects: Vec<Value> = images.into_iter().map(|(_, _, image, _)| image).collect();
+        let needs_search =
+            self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, &schema);
+        let mut search_rows = Vec::new();
+        let mut objects = Vec::with_capacity(images.len());
+        for (surrogate, values, image, stamp) in images {
+            if needs_search {
+                search_rows.push(ColumnarSearchRow {
+                    surrogate,
+                    values,
+                    sys_from: stamp,
+                });
+            }
+            objects.push(image);
+        }
         let delta = self
             .index_columnar_geometry_columns(task, &schema, collection, &objects)
             .map_err(ErrorCode::from)?;
@@ -385,6 +400,21 @@ impl CoreLoop {
             let mut undo = Vec::new();
             Self::push_geometry_index_undo(&mut undo, delta);
             self.record_redo_undo(undo);
+        }
+        if !search_rows.is_empty() {
+            let mut search_undo = Vec::new();
+            self.publish_columnar_search_rows(
+                ColumnarSearchTarget {
+                    database_id: key.0.as_u64(),
+                    tid: key.1.as_u64(),
+                    collection,
+                    schema: &schema,
+                },
+                &search_rows,
+                recording.then_some(&mut search_undo),
+            )
+            .map_err(ErrorCode::from)?;
+            self.record_redo_undo(search_undo);
         }
 
         let written = priors.len() + objects.len();

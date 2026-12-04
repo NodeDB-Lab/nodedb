@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 pub mod describe;
+mod dsl_columns;
 pub mod execute;
 mod param_array;
 pub mod param_bind;

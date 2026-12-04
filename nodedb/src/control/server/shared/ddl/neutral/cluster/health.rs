@@ -8,11 +8,20 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::{cluster_not_started, ddl_err, node_state_str};
+
+/// Columns of `show_peer_health`.
+pub(crate) const SHOW_PEER_HEALTH_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("node_id", DdlColType::Int8),
+    ColumnSpec::new("address", DdlColType::Text),
+    ColumnSpec::new("node_state", DdlColType::Text),
+    ColumnSpec::new("circuit", DdlColType::Text),
+    ColumnSpec::new("failures", DdlColType::Int8),
+];
 
 /// SHOW PEER HEALTH — circuit breaker state for all known peers.
 ///
@@ -41,20 +50,8 @@ pub fn show_peer_health(
     let topo = topo.read().unwrap_or_else(|p| p.into_inner());
     let cb = transport.circuit_breaker();
 
-    let columns = vec![
-        "node_id".to_string(),
-        "address".to_string(),
-        "node_state".to_string(),
-        "circuit".to_string(),
-        "failures".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(SHOW_PEER_HEALTH_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_PEER_HEALTH_COLUMNS);
 
     let mut nodes: Vec<_> = topo
         .all_nodes()

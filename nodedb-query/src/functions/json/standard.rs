@@ -2,54 +2,93 @@
 
 //! SQL/JSON standard functions: JSON_VALUE, JSON_QUERY, JSON_EXISTS.
 
+use std::borrow::Cow;
+
 use nodedb_types::Value;
 
 use super::path::{parse_jsonpath, walk_path};
-use super::pg_ops::value_to_text;
+use super::pg_ops::{coerce_json_string, value_to_text};
+use crate::expr::EvalError;
+
+fn parse_standard_target<'a>(
+    target: &'a Value,
+    function: &'static str,
+) -> Result<Option<Cow<'a, Value>>, EvalError> {
+    match target {
+        Value::Null => Ok(None),
+        Value::Object(_) | Value::Array(_) => Ok(Some(Cow::Borrowed(target))),
+        Value::String(_) => Ok(Some(coerce_json_string(target))),
+        other => Err(EvalError::ArgumentType {
+            function,
+            position: 1,
+            expected: "a JSON value",
+            got: other.type_name(),
+        }),
+    }
+}
+
+fn require_path_str<'a>(
+    path: &'a Value,
+    function: &'static str,
+) -> Result<Option<&'a str>, EvalError> {
+    match path {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.as_str())),
+        other => Err(EvalError::ArgumentType {
+            function,
+            position: 2,
+            expected: "text",
+            got: other.type_name(),
+        }),
+    }
+}
 
 /// `JSON_VALUE(json, path)` — extract a scalar value at JSONPath. Returns text or Null.
-pub(super) fn json_value(target: &Value, path: &Value) -> Value {
-    let path_str = match path.as_str() {
-        Some(s) => s,
-        None => return Value::Null,
+pub(super) fn json_value(target: &Value, path: &Value) -> Result<Value, EvalError> {
+    let Some(target) = parse_standard_target(target, "json_value")? else {
+        return Ok(Value::Null);
     };
-    let steps = match parse_jsonpath(path_str) {
-        Ok(s) => s,
-        Err(_) => return Value::Null,
+    let Some(path_str) = require_path_str(path, "json_value")? else {
+        return Ok(Value::Null);
     };
-    match walk_path(target, &steps) {
+    let Ok(steps) = parse_jsonpath(path_str) else {
+        return Ok(Value::Null);
+    };
+    Ok(match walk_path(&target, &steps) {
         Some(v) => value_to_text(v.clone()),
         None => Value::Null,
-    }
+    })
 }
 
 /// `JSON_QUERY(json, path)` — extract a subtree at JSONPath. Returns Json or Null.
-pub(super) fn json_query(target: &Value, path: &Value) -> Value {
-    let path_str = match path.as_str() {
-        Some(s) => s,
-        None => return Value::Null,
+pub(super) fn json_query(target: &Value, path: &Value) -> Result<Value, EvalError> {
+    let Some(target) = parse_standard_target(target, "json_query")? else {
+        return Ok(Value::Null);
     };
-    let steps = match parse_jsonpath(path_str) {
-        Ok(s) => s,
-        Err(_) => return Value::Null,
+    let Some(path_str) = require_path_str(path, "json_query")? else {
+        return Ok(Value::Null);
     };
-    walk_path(target, &steps).cloned().unwrap_or(Value::Null)
+    let Ok(steps) = parse_jsonpath(path_str) else {
+        return Ok(Value::Null);
+    };
+    Ok(walk_path(&target, &steps).cloned().unwrap_or(Value::Null))
 }
 
 /// `JSON_EXISTS(json, path)` — returns true if path resolves to a non-null value.
-pub(super) fn json_exists(target: &Value, path: &Value) -> Value {
-    let path_str = match path.as_str() {
-        Some(s) => s,
-        None => return Value::Bool(false),
+pub(super) fn json_exists(target: &Value, path: &Value) -> Result<Value, EvalError> {
+    let Some(target) = parse_standard_target(target, "json_exists")? else {
+        return Ok(Value::Null);
     };
-    let steps = match parse_jsonpath(path_str) {
-        Ok(s) => s,
-        Err(_) => return Value::Bool(false),
+    let Some(path_str) = require_path_str(path, "json_exists")? else {
+        return Ok(Value::Null);
     };
-    match walk_path(target, &steps) {
+    let Ok(steps) = parse_jsonpath(path_str) else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(match walk_path(&target, &steps) {
         Some(Value::Null) | None => Value::Bool(false),
         Some(_) => Value::Bool(true),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -76,7 +115,7 @@ mod tests {
     fn json_value_key() {
         let o = obj(&[("name", Value::String("alice".into()))]);
         assert_eq!(
-            json_value(&o, &Value::String("$.name".into())),
+            json_value(&o, &Value::String("$.name".into())).unwrap(),
             Value::String("alice".into())
         );
     }
@@ -86,7 +125,7 @@ mod tests {
         let inner = obj(&[("z", Value::Integer(42))]);
         let o = obj(&[("a", obj(&[("b", inner)]))]);
         assert_eq!(
-            json_value(&o, &Value::String("$.a.b.z".into())),
+            json_value(&o, &Value::String("$.a.b.z".into())).unwrap(),
             Value::String("42".into())
         );
     }
@@ -95,7 +134,7 @@ mod tests {
     fn json_value_array_index() {
         let o = obj(&[("arr", arr(vec![Value::Integer(10), Value::Integer(20)]))]);
         assert_eq!(
-            json_value(&o, &Value::String("$.arr[1]".into())),
+            json_value(&o, &Value::String("$.arr[1]".into())).unwrap(),
             Value::String("20".into())
         );
     }
@@ -104,7 +143,7 @@ mod tests {
     fn json_value_missing_returns_null() {
         let o = obj(&[]);
         assert_eq!(
-            json_value(&o, &Value::String("$.missing".into())),
+            json_value(&o, &Value::String("$.missing".into())).unwrap(),
             Value::Null
         );
     }
@@ -115,14 +154,17 @@ mod tests {
     fn json_query_returns_subtree() {
         let inner = obj(&[("x", Value::Integer(1))]);
         let o = obj(&[("sub", inner.clone())]);
-        assert_eq!(json_query(&o, &Value::String("$.sub".into())), inner);
+        assert_eq!(
+            json_query(&o, &Value::String("$.sub".into())).unwrap(),
+            inner
+        );
     }
 
     #[test]
     fn json_query_missing_returns_null() {
         let o = obj(&[]);
         assert_eq!(
-            json_query(&o, &Value::String("$.missing".into())),
+            json_query(&o, &Value::String("$.missing".into())).unwrap(),
             Value::Null
         );
     }
@@ -136,7 +178,7 @@ mod tests {
         ]);
         let o = obj(&[("a", a)]);
         assert_eq!(
-            json_query(&o, &Value::String("$.a[2]".into())),
+            json_query(&o, &Value::String("$.a[2]".into())).unwrap(),
             Value::Integer(3)
         );
     }
@@ -147,7 +189,7 @@ mod tests {
     fn json_exists_present() {
         let o = obj(&[("k", Value::Integer(1))]);
         assert_eq!(
-            json_exists(&o, &Value::String("$.k".into())),
+            json_exists(&o, &Value::String("$.k".into())).unwrap(),
             Value::Bool(true)
         );
     }
@@ -156,7 +198,7 @@ mod tests {
     fn json_exists_missing() {
         let o = obj(&[]);
         assert_eq!(
-            json_exists(&o, &Value::String("$.missing".into())),
+            json_exists(&o, &Value::String("$.missing".into())).unwrap(),
             Value::Bool(false)
         );
     }
@@ -165,7 +207,7 @@ mod tests {
     fn json_exists_null_value_is_false() {
         let o = obj(&[("k", Value::Null)]);
         assert_eq!(
-            json_exists(&o, &Value::String("$.k".into())),
+            json_exists(&o, &Value::String("$.k".into())).unwrap(),
             Value::Bool(false)
         );
     }
@@ -175,20 +217,26 @@ mod tests {
     #[test]
     fn json_value_malformed_path_returns_null() {
         let o = obj(&[]);
-        assert_eq!(json_value(&o, &Value::String("$.[bad".into())), Value::Null);
+        assert_eq!(
+            json_value(&o, &Value::String("$.[bad".into())).unwrap(),
+            Value::Null
+        );
     }
 
     #[test]
     fn json_query_recursive_descent_returns_null() {
         let o = obj(&[]);
-        assert_eq!(json_query(&o, &Value::String("$..key".into())), Value::Null);
+        assert_eq!(
+            json_query(&o, &Value::String("$..key".into())).unwrap(),
+            Value::Null
+        );
     }
 
     #[test]
     fn json_exists_filter_expr_returns_false() {
         let o = obj(&[]);
         assert_eq!(
-            json_exists(&o, &Value::String("$.arr[?(@>5)]".into())),
+            json_exists(&o, &Value::String("$.arr[?(@>5)]".into())).unwrap(),
             Value::Bool(false)
         );
     }

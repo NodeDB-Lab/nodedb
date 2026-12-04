@@ -41,7 +41,7 @@ use crate::data::executor::handlers::rag_key::RagKey;
 use crate::engine::graph::edge_store::Direction;
 use crate::engine::graph::traversal_options::GraphTraversalOptions;
 use crate::query::fusion::reciprocal_rank_fusion_weighted;
-use crate::types::{DatabaseId, TenantId};
+use crate::types::{DatabaseId, TenantId, TxnId};
 
 use super::super::hop::{NeighborHopParams, execute_neighbor_hop};
 use super::super::shard_reads::ShardReadLog;
@@ -55,6 +55,7 @@ pub async fn serve_rag_plan(
     tenant_id: TenantId,
     database_id: DatabaseId,
     plan: &PhysicalPlan,
+    txn_id: Option<TxnId>,
     linearizable: bool,
 ) -> Option<crate::Result<Response>> {
     state.cluster_routing.as_ref()?;
@@ -75,6 +76,7 @@ pub async fn serve_rag_plan(
             RagScope {
                 tenant_id,
                 database_id,
+                txn_id,
                 linearizable,
                 read_scope: *read_scope,
             },
@@ -88,6 +90,7 @@ pub async fn serve_rag_plan(
 struct RagScope {
     tenant_id: TenantId,
     database_id: DatabaseId,
+    txn_id: Option<TxnId>,
     linearizable: bool,
     /// The bitemporal cut every hop of the expansion reads.
     read_scope: nodedb_physical::physical_plan::GraphReadScope,
@@ -115,6 +118,7 @@ async fn run(state: &SharedState, scope: RagScope, plan: &PhysicalPlan) -> crate
     let RagScope {
         tenant_id,
         database_id,
+        txn_id,
         linearizable,
         ..
     } = scope;
@@ -131,6 +135,7 @@ async fn run(state: &SharedState, scope: RagScope, plan: &PhysicalPlan) -> crate
             tenant_id,
             database_id,
             vshard,
+            txn_id,
             linearizable,
         },
         plan,
@@ -170,6 +175,7 @@ async fn run(state: &SharedState, scope: RagScope, plan: &PhysicalPlan) -> crate
                 collection: qualified.clone(),
                 surrogates: hit_surrogates,
                 names: Vec::new(),
+                txn_id,
                 linearizable,
                 learn_collection: true,
             },
@@ -226,6 +232,7 @@ async fn run(state: &SharedState, scope: RagScope, plan: &PhysicalPlan) -> crate
                 collection: qualified.clone(),
                 surrogates: Vec::new(),
                 names: walk.order.clone(),
+                txn_id,
                 linearizable,
                 learn_collection: false,
             },
@@ -369,8 +376,7 @@ async fn walk_from_seeds(
                 linearizable: scope.linearizable,
                 edge_predicate: &[],
                 with_properties: false,
-                // A RAG fusion plan carries no session transaction.
-                txn_id: None,
+                txn_id: scope.txn_id,
                 read_scope: scope.read_scope,
             },
         )

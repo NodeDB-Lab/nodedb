@@ -9,6 +9,7 @@
 use tracing::debug;
 
 use super::declared_body::fit_kv_image;
+use super::search_index::KvSearchTarget;
 use super::transfer_compute::{TransferError, compute_transfer};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
@@ -183,7 +184,11 @@ impl CoreLoop {
         } else {
             [credit, debit]
         };
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let needs_search = self.kv_needs_search_index(did, tid, collection);
+        let mut undo = Vec::new();
         for (key, value, surrogate) in ordered {
+            let prior_entry = self.kv_put_undo_entry(search_target, key);
             if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
                 database_id: did,
                 tenant_id: tid,
@@ -194,7 +199,13 @@ impl CoreLoop {
                 now_ms,
                 surrogate,
             }) {
-                return self.response_error(task, e);
+                return self.rollback_kv_error(task, did, tid, undo, e.into());
+            }
+            undo.push(prior_entry);
+            if needs_search
+                && let Err(e) = self.sync_kv_key_search(search_target, key, Some(&mut undo))
+            {
+                return self.rollback_kv_error(task, did, tid, undo, e);
             }
         }
 
@@ -325,8 +336,23 @@ impl CoreLoop {
         }
 
         // Step 2: Delete from source, insert at dest — atomic (single core).
+        let src_target = KvSearchTarget::new(did, tid, source_collection);
+        let dst_target = KvSearchTarget::new(did, tid, dest_collection);
+        let src_surrogate = self.kv_key_surrogate_for_search(src_target, item_key);
+        let src_prior = self.kv_delete_search_undo(src_target, item_key);
+        let mut undo = Vec::new();
         self.kv_engine
             .delete(did, tid, source_collection, &[item_key.to_vec()], now_ms);
+        if let Some(entry) = src_prior {
+            undo.push(entry);
+        }
+        if let Some(s) = src_surrogate {
+            let sys_to = self.bitemporal_ordinal();
+            if let Err(e) = self.remove_kv_row_search(src_target, s, sys_to, Some(&mut undo)) {
+                return self.rollback_kv_error(task, did, tid, undo, e);
+            }
+        }
+        let dst_prior = self.kv_put_undo_entry(dst_target, dest_key);
         if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
             database_id: did,
             tenant_id: tid,
@@ -337,7 +363,11 @@ impl CoreLoop {
             now_ms,
             surrogate,
         }) {
-            return self.response_error(task, e);
+            return self.rollback_kv_error(task, did, tid, undo, e.into());
+        }
+        undo.push(dst_prior);
+        if let Err(e) = self.sync_kv_key_search(dst_target, dest_key, Some(&mut undo)) {
+            return self.rollback_kv_error(task, did, tid, undo, e);
         }
 
         if let Some(ref m) = self.metrics {

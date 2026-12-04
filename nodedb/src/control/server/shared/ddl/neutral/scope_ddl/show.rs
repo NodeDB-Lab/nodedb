@@ -2,6 +2,8 @@
 
 //! Scope introspection: `SHOW SCOPES` / `SHOW SCOPE '<name>'`.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -10,6 +12,28 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 
+/// Columns of `show_scopes`.
+pub(crate) const SHOW_SCOPE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("permission", DdlColType::Text),
+    ColumnSpec::new("collection", DdlColType::Text),
+];
+
+/// Columns of `SHOW SCOPES`, the list of every scope definition.
+pub(crate) const SHOW_SCOPES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("grants", DdlColType::Text),
+    ColumnSpec::new("includes", DdlColType::Text),
+    ColumnSpec::new("created_by", DdlColType::Text),
+];
+
+/// Whether `parts` (the statement split on whitespace) names one scope to
+/// resolve, `SHOW SCOPE '<name>'`, and not the list of every scope.
+pub(crate) fn names_one_scope(parts: &[&str]) -> bool {
+    parts.len() >= 3
+        && parts[1].eq_ignore_ascii_case("SCOPE")
+        && !parts[2].eq_ignore_ascii_case("GRANTS")
+}
+
 /// SHOW SCOPES / SHOW SCOPE '<name>' / SHOW SCOPES FOR <type> '<id>'
 pub fn show_scopes(
     state: &SharedState,
@@ -17,11 +41,10 @@ pub fn show_scopes(
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     // SHOW SCOPE '<name>' — resolve a single scope.
-    if parts.len() >= 3 && parts[1].to_uppercase() == "SCOPE" && parts[2].to_uppercase() != "GRANTS"
-    {
+    if names_one_scope(parts) {
         let name = parts[2].trim_matches('\'');
         let resolved = state.scope_defs.resolve(name);
-        let columns = vec!["permission".to_string(), "collection".to_string()];
+        let columns = ColumnSpec::names(SHOW_SCOPE_COLUMNS);
         let rows: Vec<_> = resolved
             .iter()
             .map(|(perm, coll)| {
@@ -36,12 +59,7 @@ pub fn show_scopes(
 
     // SHOW SCOPES — list all scope definitions.
     let scopes = state.scope_defs.list();
-    let columns = vec![
-        "name".to_string(),
-        "grants".to_string(),
-        "includes".to_string(),
-        "created_by".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_SCOPES_COLUMNS);
 
     let rows: Vec<_> = scopes
         .iter()

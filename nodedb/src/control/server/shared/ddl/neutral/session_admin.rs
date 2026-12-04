@@ -26,6 +26,8 @@
 //! overlap textually. Both read the node-wide audit log and both require
 //! superuser.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -45,6 +47,24 @@ fn status(command: &str) -> Vec<DdlResult> {
     }]
 }
 
+/// Columns of `show_sessions`.
+pub(crate) const SHOW_SESSIONS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("session_id", DdlColType::Text),
+    ColumnSpec::new("user_id", DdlColType::Text),
+    ColumnSpec::new("db_user", DdlColType::Text),
+    ColumnSpec::new("auth_method", DdlColType::Text),
+    ColumnSpec::new("connected_at", DdlColType::Text),
+    ColumnSpec::new("last_active", DdlColType::Text),
+    ColumnSpec::new("idle_seconds", DdlColType::Text),
+    ColumnSpec::new("client_ip", DdlColType::Text),
+    ColumnSpec::new("protocol", DdlColType::Text),
+    ColumnSpec::new("current_database", DdlColType::Text),
+    ColumnSpec::new("bytes_in", DdlColType::Text),
+    ColumnSpec::new("bytes_out", DdlColType::Text),
+    ColumnSpec::new("current_statement", DdlColType::Text),
+    ColumnSpec::new("token_expires_in_secs", DdlColType::Text),
+];
+
 /// SHOW SESSIONS
 pub fn show_sessions(
     state: &SharedState,
@@ -57,22 +77,7 @@ pub fn show_sessions(
 
     let sessions = state.session_registry.list_all();
 
-    let columns = vec![
-        "session_id".to_string(),
-        "user_id".to_string(),
-        "db_user".to_string(),
-        "auth_method".to_string(),
-        "connected_at".to_string(),
-        "last_active".to_string(),
-        "idle_seconds".to_string(),
-        "client_ip".to_string(),
-        "protocol".to_string(),
-        "current_database".to_string(),
-        "bytes_in".to_string(),
-        "bytes_out".to_string(),
-        "current_statement".to_string(),
-        "token_expires_in_secs".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_SESSIONS_COLUMNS);
 
     let rows: Vec<Map<String, JsonValue>> = sessions
         .iter()
@@ -275,6 +280,12 @@ pub fn kill_user_sessions(
     Ok(status(&format!("KILL {killed}")))
 }
 
+/// Columns of `verify_audit_chain`.
+pub(crate) const VERIFY_AUDIT_CHAIN_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("status", DdlColType::Text),
+    ColumnSpec::new("entries", DdlColType::Text),
+];
+
 /// VERIFY AUDIT CHAIN
 ///
 /// Verifies the whole chain: persisted catalog rows plus the in-memory buffer, merged by seq.
@@ -292,7 +303,7 @@ pub fn verify_audit_chain(
         .map_err(|e| DdlError::from_error_in_context("audit log read failed", &e))?;
     match report.broken_at {
         None => {
-            let columns = vec!["status".to_string(), "entries".to_string()];
+            let columns = ColumnSpec::names(VERIFY_AUDIT_CHAIN_COLUMNS);
             let mut row = Map::new();
             row.insert("status".to_string(), JsonValue::String("VALID".to_string()));
             row.insert(

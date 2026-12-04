@@ -34,6 +34,18 @@ pub async fn plan_authorized_sql(
     sql: &str,
     database_id: DatabaseId,
 ) -> Result<(Vec<PhysicalTask>, OutputSchema, QueryLeaseScope), DdlError> {
+    plan_authorized_sql_with_snapshot(state, identity, sql, database_id, None).await
+}
+
+/// Like [`plan_authorized_sql`], pinning any transaction-block snapshot read
+/// cut (`txn_snapshot`) onto every planned task.
+pub async fn plan_authorized_sql_with_snapshot(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    sql: &str,
+    database_id: DatabaseId,
+    txn_snapshot: Option<crate::control::server::shared::session::TxnSnapshotCut>,
+) -> Result<(Vec<PhysicalTask>, OutputSchema, QueryLeaseScope), DdlError> {
     // Internal DDL scans still plan in the caller-selected database context.
     let scope = RequestAuthScope::for_database(identity, state.auth_stores(), database_id)?;
     crate::control::security::auth_fence::admit_permission_view(state, identity.tenant_id)
@@ -51,6 +63,7 @@ pub async fn plan_authorized_sql(
         ),
     };
     let query_ctx = QueryContext::for_state(state);
+    query_ctx.set_txn_snapshot(txn_snapshot);
     let (tasks, output_schema, versions, _) = query_ctx
         .plan_sql_with_rls_and_versions(sql, identity.tenant_id, database_id, &sec)
         .await

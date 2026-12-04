@@ -11,6 +11,8 @@
 //! construction run here. The result is the protocol-neutral `DdlResult` over
 //! `ShapedRows`.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -26,6 +28,13 @@ use super::super::result::{DdlError, DdlResult};
 fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
 }
+
+/// Columns of `explain_permission`.
+pub(crate) const EXPLAIN_PERMISSION_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("check", DdlColType::Text),
+    ColumnSpec::new("result", DdlColType::Text),
+    ColumnSpec::new("source", DdlColType::Text),
+];
 
 /// EXPLAIN PERMISSION <perm> ON <collection> FOR AUTH USER '<id>'
 pub fn explain_permission(
@@ -75,11 +84,7 @@ pub fn explain_permission(
         state,
     );
 
-    let columns = vec![
-        "check".to_string(),
-        "result".to_string(),
-        "source".to_string(),
-    ];
+    let columns = ColumnSpec::names(EXPLAIN_PERMISSION_COLUMNS);
 
     let mut rows: Vec<Map<String, JsonValue>> = explanation
         .steps
@@ -109,6 +114,13 @@ pub fn explain_permission(
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
 
+/// Columns of `explain_scope`.
+pub(crate) const EXPLAIN_SCOPE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("scope", DdlColType::Text),
+    ColumnSpec::new("source", DdlColType::Text),
+    ColumnSpec::new("resolved_grants", DdlColType::Text),
+];
+
 /// EXPLAIN SCOPE FOR AUTH USER '<id>'
 pub fn explain_scope(
     state: &SharedState,
@@ -125,11 +137,7 @@ pub fn explain_scope(
     let org_ids = state.orgs.orgs_for_user(user_id);
     let effective = state.scope_grants.effective_scopes(user_id, &org_ids);
 
-    let columns = vec![
-        "scope".to_string(),
-        "source".to_string(),
-        "resolved_grants".to_string(),
-    ];
+    let columns = ColumnSpec::names(EXPLAIN_SCOPE_COLUMNS);
 
     let rows: Vec<Map<String, JsonValue>> = effective
         .iter()
@@ -162,6 +170,10 @@ pub fn explain_scope(
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
+
+/// Columns of `assert_visible`.
+pub(crate) const ASSERT_VISIBLE_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("visible", DdlColType::Text)];
 
 /// `SELECT nodedb_assert_visible('<collection>', '<row_id>', '<user_id>')`
 ///
@@ -224,7 +236,7 @@ pub fn assert_visible(
     );
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["visible".to_string()],
+        ColumnSpec::names(ASSERT_VISIBLE_COLUMNS),
         vec![row],
     ))])
 }

@@ -74,6 +74,12 @@ pub(super) fn is_dsl_statement(sql: &str) -> bool {
     {
         return true;
     }
+    // Introspection statements the router recognises by their text and whose
+    // columns it declares. Some have no typed variant, so the typed parse above
+    // does not see them.
+    if crate::control::server::shared::ddl::neutral::router::describe_columns(sql).is_some() {
+        return true;
+    }
     upper.starts_with("SEARCH ")
         || upper.starts_with("GRAPH ")
         || upper.starts_with("MATCH ")

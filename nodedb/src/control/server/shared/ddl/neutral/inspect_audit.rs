@@ -13,6 +13,7 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::audit::AuditEntry;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
@@ -40,29 +41,16 @@ fn require_superuser(identity: &AuthenticatedIdentity) -> Result<(), DdlError> {
     }
 }
 
-/// Shared column names + types for all audit SHOW commands.
-fn audit_columns() -> (Vec<String>, Vec<DdlColType>) {
-    (
-        vec![
-            "seq".to_string(),
-            "timestamp_us".to_string(),
-            "event".to_string(),
-            "tenant_id".to_string(),
-            "database_id".to_string(),
-            "source".to_string(),
-            "detail".to_string(),
-        ],
-        vec![
-            DdlColType::Int8,
-            DdlColType::Int8,
-            DdlColType::Text,
-            DdlColType::Int8,
-            DdlColType::Int8,
-            DdlColType::Text,
-            DdlColType::Text,
-        ],
-    )
-}
+/// Columns of the `SHOW AUDIT` family, shared by every audit `SHOW` command.
+pub(crate) const AUDIT_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("seq", DdlColType::Int8),
+    ColumnSpec::new("timestamp_us", DdlColType::Int8),
+    ColumnSpec::new("event", DdlColType::Text),
+    ColumnSpec::new("tenant_id", DdlColType::Int8),
+    ColumnSpec::new("database_id", DdlColType::Int8),
+    ColumnSpec::new("source", DdlColType::Text),
+    ColumnSpec::new("detail", DdlColType::Text),
+];
 
 /// One SHOW AUDIT row. The `event` column is the snake_case event name.
 fn audit_row(entry: &AuditEntry) -> Map<String, JsonValue> {
@@ -108,7 +96,10 @@ fn audit_rows(
         .recent_audit_entries(limit, filter)
         .map_err(|e| DdlError::from_error(&e))?;
     let rows = entries.iter().rev().map(audit_row).collect();
-    let (columns, column_types) = audit_columns();
+    let (columns, column_types) = (
+        ColumnSpec::names(AUDIT_COLUMNS),
+        ColumnSpec::types(AUDIT_COLUMNS),
+    );
     Ok(vec![DdlResult::Rows(ShapedRows::from_json_rows(
         columns,
         column_types,

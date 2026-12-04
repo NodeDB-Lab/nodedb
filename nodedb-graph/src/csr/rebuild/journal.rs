@@ -47,12 +47,17 @@ pub(crate) enum CsrWriteOp {
         name: String,
     },
     SetNodeSurrogate {
+        collection: String,
         node: String,
         surrogate: u32,
     },
     RestoreNodeSurrogate {
+        collection: String,
         node: String,
         prior: u32,
+    },
+    ClearCollectionSurrogates {
+        collection: String,
     },
     AddNodeLabel {
         node: String,
@@ -81,6 +86,7 @@ impl CsrWriteOp {
             Self::AddNode { .. } => "add_node",
             Self::SetNodeSurrogate { .. } => "set_node_surrogate",
             Self::RestoreNodeSurrogate { .. } => "restore_node_surrogate",
+            Self::ClearCollectionSurrogates { .. } => "clear_collection_surrogates",
             Self::AddNodeLabel { .. } => "add_node_label",
             Self::RemoveNodeLabel { .. } => "remove_node_label",
             Self::WithdrawNewestNode { .. } => "withdraw_newest_node",
@@ -111,10 +117,14 @@ impl CsrWriteOp {
                 dst,
                 collection,
             } => src.len() + label.len() + dst.len() + collection.len(),
-            Self::RemoveNodeEdges { node }
-            | Self::SetNodeSurrogate { node, .. }
-            | Self::RestoreNodeSurrogate { node, .. }
-            | Self::WithdrawNewestNode { node } => node.len(),
+            Self::RemoveNodeEdges { node } | Self::WithdrawNewestNode { node } => node.len(),
+            Self::SetNodeSurrogate {
+                collection, node, ..
+            }
+            | Self::RestoreNodeSurrogate {
+                collection, node, ..
+            } => collection.len() + node.len(),
+            Self::ClearCollectionSurrogates { collection } => collection.len(),
             Self::AddNode { name } => name.len(),
             Self::AddNodeLabel { node, label } | Self::RemoveNodeLabel { node, label } => {
                 node.len() + label.len()
@@ -249,12 +259,24 @@ impl CsrIndex {
                 OpOutcome::Applied
             }
             CsrWriteOp::AddNode { name } => OpOutcome::of(&self.ensure_node(name)),
-            CsrWriteOp::SetNodeSurrogate { node, surrogate } => {
-                self.apply_set_node_surrogate(node, *surrogate);
+            CsrWriteOp::SetNodeSurrogate {
+                collection,
+                node,
+                surrogate,
+            } => {
+                self.apply_set_node_surrogate(collection, node, *surrogate);
                 OpOutcome::Applied
             }
-            CsrWriteOp::RestoreNodeSurrogate { node, prior } => {
-                self.apply_restore_node_surrogate(node, *prior);
+            CsrWriteOp::RestoreNodeSurrogate {
+                collection,
+                node,
+                prior,
+            } => {
+                self.apply_restore_node_surrogate(collection, node, *prior);
+                OpOutcome::Applied
+            }
+            CsrWriteOp::ClearCollectionSurrogates { collection } => {
+                self.apply_clear_collection_surrogates(collection);
                 OpOutcome::Applied
             }
             CsrWriteOp::AddNodeLabel { node, label } => {

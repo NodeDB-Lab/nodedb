@@ -7,12 +7,22 @@
 //! per chunk. The handler builds [`DdlResult`] directly and carries no pgwire
 //! types.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::server::response_shape::types::ShapedRows;
 
 use super::super::result::{DdlError, DdlResult};
+
+/// Columns of `execute_chunk_text`.
+pub(crate) const EXECUTE_CHUNK_TEXT_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("index", DdlColType::Text),
+    ColumnSpec::new("start", DdlColType::Text),
+    ColumnSpec::new("end", DdlColType::Text),
+    ColumnSpec::new("text", DdlColType::Text),
+];
 
 /// Execute `NDB_CHUNK_TEXT(text, chunk_size, overlap, strategy)` and return rows.
 ///
@@ -129,12 +139,7 @@ pub fn execute_chunk_text(sql: &str) -> Result<Vec<DdlResult>, DdlError> {
     let chunks = nodedb_query::chunk_text(&text_val, chunk_size, overlap, strategy)
         .map_err(|e| err("22023", &e.to_string()))?;
 
-    let columns = vec![
-        "index".to_string(),
-        "start".to_string(),
-        "end".to_string(),
-        "text".to_string(),
-    ];
+    let columns = ColumnSpec::names(EXECUTE_CHUNK_TEXT_COLUMNS);
     let rows: Vec<Map<String, JsonValue>> = chunks
         .iter()
         .map(|c| {

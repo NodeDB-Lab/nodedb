@@ -7,11 +7,19 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::ddl_err;
+
+/// Columns of `show_migrations`.
+pub(crate) const SHOW_MIGRATIONS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("vshard_id", DdlColType::Int8),
+    ColumnSpec::new("phase", DdlColType::Text),
+    ColumnSpec::new("elapsed_ms", DdlColType::Int8),
+    ColumnSpec::new("active", DdlColType::Text),
+];
 
 /// SHOW MIGRATIONS — list active and recent migrations.
 ///
@@ -36,18 +44,8 @@ pub fn show_migrations(
 
     let snapshots = tracker.snapshot();
 
-    let columns = vec![
-        "vshard_id".to_string(),
-        "phase".to_string(),
-        "elapsed_ms".to_string(),
-        "active".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Text,
-    ];
+    let columns = ColumnSpec::names(SHOW_MIGRATIONS_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_MIGRATIONS_COLUMNS);
 
     let mut rows = Vec::new();
     for s in &snapshots {

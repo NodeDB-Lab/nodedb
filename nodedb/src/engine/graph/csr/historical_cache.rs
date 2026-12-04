@@ -239,7 +239,7 @@ fn build(key: &HistoricalCsrKey, source: &HistoricalCsrSource<'_>) -> crate::Res
             (&edge.dst, edge.dst_surrogate),
         ] {
             if let Some(surrogate) = surrogate {
-                csr.set_node_surrogate(node, surrogate);
+                csr.set_node_surrogate(&edge.collection, node, surrogate);
             }
         }
     }
@@ -457,7 +457,7 @@ mod tests {
             .get_or_build(key(200), source(&f, 1_000, 4))
             .expect("build");
         assert_eq!(
-            csr.node_surrogate("x"),
+            csr.node_surrogate("g", "x"),
             Some(nodedb_types::Surrogate::new(10))
         );
         let id = csr.node_id_raw("x").expect("x at the cut");

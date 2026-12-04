@@ -11,4 +11,5 @@ pub mod show;
 pub use create::create_topic;
 pub use drop::drop_topic;
 pub use publish::handle_publish;
+pub(crate) use show::SHOW_TOPICS_COLUMNS;
 pub use show::show_topics;

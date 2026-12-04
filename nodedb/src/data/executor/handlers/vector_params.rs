@@ -187,6 +187,19 @@ impl CoreLoop {
         }
         self.vector_params.insert(index_key.clone(), params);
         self.index_configs.insert(index_key, config);
+        if self.is_non_sparse_collection(database_id, tid, collection)
+            && let Err(e) =
+                self.backfill_engine_vector_index(super::engine_row_body::EngineVectorBackfill {
+                    database_id,
+                    tid,
+                    collection,
+                    field_name,
+                    declared_dim: resolved_dim,
+                    skip_invalid: false,
+                })
+        {
+            return self.response_error(task, e);
+        }
         self.response_ok(task)
     }
 }

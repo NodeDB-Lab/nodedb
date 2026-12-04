@@ -86,6 +86,9 @@ pub(in crate::data::executor) struct TextBuildJob {
     /// The collection's registered config. The job reads only its storage
     /// mode, to decode stored bodies.
     pub config: Option<CollectionConfig>,
+    /// Live `(surrogate, ordinal, msgpack_map)` rows captured on the owning
+    /// core for non-sparse collections (Columnar and KV).
+    pub engine_rows: Vec<(nodedb_types::Surrogate, i64, Vec<u8>)>,
     /// The scratch database file. The job creates it, and removes it on an
     /// error or a cancel.
     pub scratch_path: PathBuf,
@@ -162,7 +165,7 @@ impl TextBuildJob {
             BuildPass::Full(ticket) => {
                 // No declared field: the rebuilt index holds no text.
                 if !self.text_fields.is_empty() {
-                    derive_all(ticket, target, &mut batch)?;
+                    derive_all(ticket, target, &self.engine_rows, &mut batch)?;
                 }
             }
             BuildPass::CatchUp(catch_up) => {
@@ -171,7 +174,7 @@ impl TextBuildJob {
                     check_cancel(&self.cancel)
                 })?;
                 if !self.text_fields.is_empty() {
-                    rederive_touched(catch_up, target, &mut batch)?;
+                    rederive_touched(catch_up, target, &self.engine_rows, &mut batch)?;
                 }
             }
         }
@@ -180,11 +183,12 @@ impl TextBuildJob {
     }
 }
 
-/// Replay every stored version, then the frames of every document with no
-/// stored version.
+/// Replay every stored version, then any captured Columnar/KV live rows,
+/// then the frames of every document with no stored version.
 fn derive_all(
     ticket: &FtsRebuildTicket,
     target: ReplayTarget<'_>,
+    engine_rows: &[(nodedb_types::Surrogate, i64, Vec<u8>)],
     batch: &mut Batch<'_>,
 ) -> crate::Result<()> {
     let (database_id, tid) = (ticket.database_id(), ticket.tid());
@@ -216,6 +220,29 @@ fn derive_all(
     )?;
     drop(documents);
 
+    if !engine_rows.is_empty() {
+        let engine_target = ReplayTarget {
+            config: None,
+            ..target
+        };
+        for (surrogate, ordinal, body) in engine_rows {
+            stored.insert(surrogate.as_u32());
+            replay_version_into(
+                engine_target,
+                batch.txn()?,
+                TextVersion {
+                    database_id,
+                    tid,
+                    collection,
+                    surrogate: *surrogate,
+                    ordinal: *ordinal,
+                    body: Some(body.as_slice()),
+                },
+            )?;
+            batch.replayed(1)?;
+        }
+    }
+
     ticket.for_each_snapshot_frame(&mut |synced| {
         if stored.contains(synced.surrogate.as_u32()) {
             // A skipped frame still moves the walk.
@@ -243,9 +270,39 @@ fn derive_all(
 fn rederive_touched(
     catch_up: &FtsCatchUp,
     target: ReplayTarget<'_>,
+    engine_rows: &[(nodedb_types::Surrogate, i64, Vec<u8>)],
     batch: &mut Batch<'_>,
 ) -> crate::Result<()> {
     let ticket = &catch_up.ticket;
+    if !engine_rows.is_empty() {
+        let engine_target = ReplayTarget {
+            config: None,
+            ..target
+        };
+        let by_surrogate: std::collections::HashMap<u32, (i64, &[u8])> = engine_rows
+            .iter()
+            .map(|(s, ord, body)| (s.as_u32(), (*ord, body.as_slice())))
+            .collect();
+        for raw in &catch_up.touched {
+            let (ordinal, body) = by_surrogate
+                .get(&raw)
+                .map_or((0, None), |(ord, b)| (*ord, Some(*b)));
+            replay_version_into(
+                engine_target,
+                batch.txn()?,
+                TextVersion {
+                    database_id: ticket.database_id(),
+                    tid: ticket.tid(),
+                    collection: ticket.collection(),
+                    surrogate: nodedb_types::Surrogate::new(raw),
+                    ordinal,
+                    body,
+                },
+            )?;
+            batch.replayed(1)?;
+        }
+        return Ok(());
+    }
     for raw in &catch_up.touched {
         let doc = DocRef {
             database_id: ticket.database_id(),

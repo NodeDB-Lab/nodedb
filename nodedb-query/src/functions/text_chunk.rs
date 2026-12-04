@@ -4,42 +4,51 @@
 //!
 //! The scalar form returns the chunk texts as an array, split on character
 //! boundaries, the default strategy of the `SELECT * FROM NDB_CHUNK_TEXT(...)`
-//! table function. `overlap` is 0 when omitted. A `NULL` or non-text `text`,
-//! a `chunk_size` of 0 or less, or an `overlap` not below `chunk_size` gives
-//! `NULL`.
+//! table function. `overlap` is 0 when omitted. A `NULL` argument gives `NULL`,
+//! wrong argument types fail with `EvalError::ArgumentType`, and out-of-range
+//! bounds give `NULL`.
 
 use nodedb_types::Value;
 
+use super::shared::{req_int_arg, req_text_arg};
 use crate::chunk_text::{ChunkStrategy, chunk_text};
+use crate::expr::EvalError;
 
-pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Value> {
+pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
     if name != "ndb_chunk_text" {
         return None;
     }
-    Some(eval_chunk_text(args).unwrap_or(Value::Null))
+    Some(eval_chunk_text(args))
 }
 
-fn eval_chunk_text(args: &[Value]) -> Option<Value> {
-    let text = args.first()?.as_str()?;
-    let chunk_size = count_arg(args.get(1)?)?;
-    let overlap = match args.get(2) {
-        Some(value) => count_arg(value)?,
-        None => 0,
+fn eval_chunk_text(args: &[Value]) -> Result<Value, EvalError> {
+    let Some(text) = req_text_arg(args, 0, "ndb_chunk_text")? else {
+        return Ok(Value::Null);
     };
-    let chunks = chunk_text(text, chunk_size, overlap, ChunkStrategy::Character).ok()?;
-    Some(Value::Array(
+    let Some(chunk_size_i) = req_int_arg(args, 1, "ndb_chunk_text")? else {
+        return Ok(Value::Null);
+    };
+    let overlap_i = if args.len() >= 3 {
+        let Some(ov) = req_int_arg(args, 2, "ndb_chunk_text")? else {
+            return Ok(Value::Null);
+        };
+        ov
+    } else {
+        0
+    };
+    let (Ok(chunk_size), Ok(overlap)) = (usize::try_from(chunk_size_i), usize::try_from(overlap_i))
+    else {
+        return Ok(Value::Null);
+    };
+    let Ok(chunks) = chunk_text(&text, chunk_size, overlap, ChunkStrategy::Character) else {
+        return Ok(Value::Null);
+    };
+    Ok(Value::Array(
         chunks
             .into_iter()
             .map(|chunk| Value::String(chunk.text))
             .collect(),
     ))
-}
-
-fn count_arg(value: &Value) -> Option<usize> {
-    match value {
-        Value::Integer(n) => usize::try_from(*n).ok(),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -53,7 +62,7 @@ mod tests {
     #[test]
     fn splits_into_character_chunks() {
         let out = try_eval("ndb_chunk_text", &[text("abcdef"), Value::Integer(4)]);
-        assert_eq!(out, Some(Value::Array(vec![text("abcd"), text("ef")])));
+        assert_eq!(out, Some(Ok(Value::Array(vec![text("abcd"), text("ef")]))));
     }
 
     #[test]
@@ -62,21 +71,24 @@ mod tests {
             "ndb_chunk_text",
             &[text("abcdef"), Value::Integer(4), Value::Integer(2)],
         );
-        assert_eq!(out, Some(Value::Array(vec![text("abcd"), text("cdef")])));
+        assert_eq!(
+            out,
+            Some(Ok(Value::Array(vec![text("abcd"), text("cdef")])))
+        );
     }
 
     #[test]
     fn invalid_sizes_are_null() {
         assert_eq!(
             try_eval("ndb_chunk_text", &[text("abc"), Value::Integer(0)]),
-            Some(Value::Null)
+            Some(Ok(Value::Null))
         );
         assert_eq!(
             try_eval(
                 "ndb_chunk_text",
                 &[text("abc"), Value::Integer(2), Value::Integer(2)]
             ),
-            Some(Value::Null)
+            Some(Ok(Value::Null))
         );
     }
 
@@ -84,7 +96,7 @@ mod tests {
     fn null_text_is_null() {
         assert_eq!(
             try_eval("ndb_chunk_text", &[Value::Null, Value::Integer(2)]),
-            Some(Value::Null)
+            Some(Ok(Value::Null))
         );
     }
 }

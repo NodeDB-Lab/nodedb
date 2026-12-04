@@ -11,12 +11,12 @@
 //! needs injecting, under that same column, when the row has no body (a
 //! headless FTS-indexed row with no document ever written).
 //!
-//! `TextOp::HybridSearch` / `HybridSearchTriple` hits never fetch a document
-//! body at all — the row is just `{doc_id, <score alias>, vector_rank?,
-//! text_rank?}` with `doc_id` set to the raw surrogate hex (or a
-//! `__local_<id>` sentinel for a vector-leg hit with no surrogate binding).
-//! This is the genuine gap: without this translator `SELECT id` against a
-//! hybrid query has no `id` field to read at all. Both paths resolve through
+//! `TextOp::HybridSearch` / `HybridSearchTriple` hits carry `{doc_id,
+//! <score alias>, vector_rank?, text_rank?, body?}` with `doc_id` set to the
+//! raw surrogate hex (or a `__local_<id>` sentinel for a vector-leg hit with
+//! no surrogate binding) and optional normalized msgpack document `body`. The
+//! translator flattens any attached `body` into top-level fields without
+//! overwriting hit metadata, and resolves `doc_id` through
 //! [`super::pk_resolve::resolve_surrogate_pks`], the resolver the vector
 //! translator uses.
 
@@ -122,14 +122,16 @@ fn identity_column(
 
 /// Decode the DP-side JSON/msgpack array of `HybridSearchHit`-shaped rows
 /// (`{doc_id: <surrogate hex or __local_ sentinel>, <score alias>: f64,
-/// vector_rank?, text_rank?}`), resolve each row's `doc_id` surrogate to the
-/// user PK via the catalog, and inject it as `id` — the field name every
-/// `SELECT id` projection looks up. A storage key must never reach a client,
-/// so `doc_id` itself is rewritten to the row's identity too: the catalog PK
-/// when one is declared, else the surrogate's decimal string. A `__local_`
-/// sentinel (no surrogate binding) passes through untouched in both fields.
-/// A payload that does not decode fails the call, and one that is not a row
-/// array returns unchanged. A resolver error fails the call.
+/// vector_rank?, text_rank?, body?: <doc msgpack>}`), flatten any attached
+/// document `body` into top-level fields without overwriting hit metadata,
+/// resolve each row's `doc_id` surrogate to the user PK via the catalog, and
+/// inject it as `id` when the body does not already carry one. A storage key
+/// must never reach a client, so `doc_id` itself is rewritten to the row's
+/// identity too: the catalog PK when one is declared, else the surrogate's
+/// decimal string. A `__local_` sentinel (no surrogate binding) passes through
+/// untouched in both fields. A payload or attached body that does not decode
+/// fails the call, and one that is not a row array returns unchanged. A
+/// resolver error fails the call.
 pub async fn translate_hybrid_search_payload(
     payload: &[u8],
     state: &SharedState,
@@ -144,6 +146,26 @@ pub async fn translate_hybrid_search_payload(
     let Value::Array(mut rows) = decode_row_payload_value(payload, RowContext::Flat)? else {
         return Ok(payload.to_vec());
     };
+
+    for row in &mut rows {
+        let Value::Object(map) = row else {
+            continue;
+        };
+        if matches!(map.get("body"), Some(Value::Bytes(_)))
+            && let Some(Value::Bytes(raw)) = map.remove("body")
+        {
+            let decoded =
+                nodedb_types::decode_object(&raw).map_err(|e| crate::Error::Serialization {
+                    format: "msgpack".into(),
+                    detail: format!("hybrid hit carries a stored body that does not decode: {e}"),
+                })?;
+            if let Value::Object(body_fields) = decoded {
+                for (k, v) in body_fields {
+                    map.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
 
     let bound: Vec<(usize, Surrogate)> = rows
         .iter()
@@ -171,7 +193,8 @@ pub async fn translate_hybrid_search_payload(
             .get(*surrogate)
             .map(str::to_owned)
             .unwrap_or_else(|| surrogate.as_u32().to_string());
-        map.insert("id".to_string(), Value::String(identity.clone()));
+        map.entry("id".to_string())
+            .or_insert_with(|| Value::String(identity.clone()));
         map.insert("doc_id".to_string(), Value::String(identity));
     }
 

@@ -18,6 +18,8 @@
 //! registry calls, and the audit records run here. The result is the
 //! protocol-neutral [`DdlResult`] / [`DdlError`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -217,6 +219,15 @@ pub fn revoke_delegation(
     Ok(status("REVOKE DELEGATION"))
 }
 
+/// Columns of `show_delegations`.
+pub(crate) const SHOW_DELEGATIONS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("delegator", DdlColType::Text),
+    ColumnSpec::new("delegate", DdlColType::Text),
+    ColumnSpec::new("scopes", DdlColType::Text),
+    ColumnSpec::new("expires_at", DdlColType::Text),
+    ColumnSpec::new("reason", DdlColType::Text),
+];
+
 /// SHOW DELEGATIONS
 pub fn show_delegations(
     state: &SharedState,
@@ -230,13 +241,7 @@ pub fn show_delegations(
             && auth_user_visible(state, identity, &d.delegate_user_id)
     });
 
-    let columns = vec![
-        "delegator".to_string(),
-        "delegate".to_string(),
-        "scopes".to_string(),
-        "expires_at".to_string(),
-        "reason".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_DELEGATIONS_COLUMNS);
 
     let rows: Vec<Map<String, JsonValue>> = delegations
         .iter()

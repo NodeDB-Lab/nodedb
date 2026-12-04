@@ -291,6 +291,15 @@ impl TextFields {
         if self.valid_until_ms.is_some() {
             n += 1;
         }
+        if self.bm25_query.is_some() {
+            n += 1;
+        }
+        if self.bm25_field.is_some() {
+            n += 1;
+        }
+        if self.text_k.is_some() {
+            n += 1;
+        }
         n
     }
 }

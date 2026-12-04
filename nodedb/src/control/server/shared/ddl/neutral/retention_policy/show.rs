@@ -18,12 +18,25 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 use crate::engine::timeseries::retention_policy::types::ArchiveTarget;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `show_retention_policy`.
+pub(crate) const SHOW_RETENTION_POLICY_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("policy_name", DdlColType::Text),
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("enabled", DdlColType::Text),
+    ColumnSpec::new("auto_tier", DdlColType::Text),
+    ColumnSpec::new("tier_count", DdlColType::Int8),
+    ColumnSpec::new("tiers", DdlColType::Text),
+    ColumnSpec::new("eval_interval", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+    ColumnSpec::new("created_at", DdlColType::Int8),
+];
 
 /// SHOW RETENTION POLICY ON <collection>
 /// SHOW RETENTION POLICIES
@@ -45,28 +58,8 @@ pub fn show_retention_policy(
         .retention_policy_registry
         .list_for_tenant_in_database(database_id.as_u64(), tenant_id);
 
-    let columns = vec![
-        "policy_name".to_string(),
-        "collection".to_string(),
-        "enabled".to_string(),
-        "auto_tier".to_string(),
-        "tier_count".to_string(),
-        "tiers".to_string(),
-        "eval_interval".to_string(),
-        "owner".to_string(),
-        "created_at".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(SHOW_RETENTION_POLICY_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_RETENTION_POLICY_COLUMNS);
 
     let mut rows = Vec::new();
     for policy in &policies {

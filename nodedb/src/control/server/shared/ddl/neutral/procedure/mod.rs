@@ -12,4 +12,5 @@ pub mod show;
 pub use call::call_procedure;
 pub use create::create_procedure;
 pub use drop::drop_procedure;
+pub(crate) use show::SHOW_PROCEDURES_COLUMNS;
 pub use show::show_procedures;

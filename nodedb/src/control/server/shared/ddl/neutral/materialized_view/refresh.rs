@@ -117,18 +117,33 @@ pub async fn refresh_materialized_view(
 /// row shape its plan produces: wrapped scan rows (`{id, data: {...}}`)
 /// unwrap to the logical row map, and flat aggregate/join rows stay as
 /// they are. Plain and native rows decode alike.
-async fn execute_select(
+pub(crate) async fn execute_select(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
     sql: &str,
 ) -> Result<Vec<ShapedRow>, DdlError> {
+    execute_select_in_txn(state, identity, database_id, sql, None, None).await
+}
+
+/// Plan and execute a `SELECT` inside an optional transaction context,
+/// pinning `txn_snapshot` at plan time and stamping `txn_id` on every task so
+/// reads observe uncommitted staged writes (read-your-own-writes).
+pub(crate) async fn execute_select_in_txn(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    sql: &str,
+    txn_id: Option<crate::types::TxnId>,
+    txn_snapshot: Option<crate::control::server::shared::session::TxnSnapshotCut>,
+) -> Result<Vec<ShapedRow>, DdlError> {
     let (tasks, _output_schema, _lease_scope) =
-        crate::control::server::shared::ddl::neutral::planning::plan_authorized_sql(
+        crate::control::server::shared::ddl::neutral::planning::plan_authorized_sql_with_snapshot(
             state,
             identity,
             sql,
             database_id,
+            txn_snapshot,
         )
         .await
         .map_err(|error| {
@@ -136,7 +151,8 @@ async fn execute_select(
         })?;
 
     let mut rows: Vec<ShapedRow> = Vec::new();
-    for task in tasks {
+    for mut task in tasks {
+        task.txn_id = txn_id;
         let row_context = crate::bridge::envelope::describe_row_context(&task.plan);
         let emitter =
             crate::control::security::audit::ArcAuditEmitter(std::sync::Arc::clone(&state.audit));

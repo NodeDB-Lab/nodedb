@@ -6,6 +6,8 @@
 //! and the exact column set / per-column text encoding run here. The result is
 //! the protocol-neutral [`DdlResult::Rows`] over [`ShapedRows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -15,6 +17,19 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `show_triggers`.
+pub(crate) const SHOW_TRIGGERS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("timing", DdlColType::Text),
+    ColumnSpec::new("events", DdlColType::Text),
+    ColumnSpec::new("granularity", DdlColType::Text),
+    ColumnSpec::new("execution", DdlColType::Text),
+    ColumnSpec::new("enabled", DdlColType::Text),
+    ColumnSpec::new("priority", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+];
 
 /// Handle `SHOW TRIGGERS [ON <collection>]`
 pub fn show_triggers(
@@ -32,17 +47,7 @@ pub fn show_triggers(
         None
     };
 
-    let columns = vec![
-        "name".to_string(),
-        "collection".to_string(),
-        "timing".to_string(),
-        "events".to_string(),
-        "granularity".to_string(),
-        "execution".to_string(),
-        "enabled".to_string(),
-        "priority".to_string(),
-        "owner".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_TRIGGERS_COLUMNS);
 
     let triggers = state
         .trigger_registry

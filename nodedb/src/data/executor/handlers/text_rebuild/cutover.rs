@@ -9,9 +9,10 @@
 
 use redb::WriteTransaction;
 
-use nodedb_types::Surrogate;
+use nodedb_types::{StorageKey, Surrogate};
 
 use super::rederive::{DocRef, rederive_doc};
+use super::replay::{ReplayTarget, TextVersion, replay_version_into};
 use crate::data::executor::core_loop::CoreLoop;
 
 impl CoreLoop {
@@ -26,6 +27,35 @@ impl CoreLoop {
         touched: &[u32],
     ) -> crate::Result<()> {
         let target = self.live_replay_target(database_id, tid, collection);
+        if self.is_non_sparse_collection(database_id, tid, collection) {
+            let engine_target = ReplayTarget {
+                config: None,
+                ..target
+            };
+            for &raw in touched {
+                let surrogate = Surrogate::new(raw);
+                let body = self.engine_row_body_at(
+                    database_id,
+                    tid,
+                    collection,
+                    &StorageKey::for_surrogate(surrogate),
+                    None,
+                )?;
+                replay_version_into(
+                    engine_target,
+                    txn,
+                    TextVersion {
+                        database_id,
+                        tid,
+                        collection,
+                        surrogate,
+                        ordinal: 0,
+                        body: body.as_deref(),
+                    },
+                )?;
+            }
+            return Ok(());
+        }
         for &raw in touched {
             rederive_doc(
                 txn,

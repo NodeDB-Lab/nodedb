@@ -97,6 +97,7 @@ fn is_data_error(error: &nodedb_sql::SqlError) -> bool {
             | SqlError::DivisionByZero
             | SqlError::DataException { .. }
             | SqlError::MathDomain(_)
+            | SqlError::UndefinedFunctionSignature { .. }
     )
 }
 

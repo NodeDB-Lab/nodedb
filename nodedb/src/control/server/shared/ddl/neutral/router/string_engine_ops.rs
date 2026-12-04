@@ -259,15 +259,7 @@ pub(super) async fn try_string(
     {
         return Some(match parsed {
             Ok((collection, params)) => {
-                dsl::search_fusion(
-                    state,
-                    identity,
-                    database_id,
-                    collection,
-                    params,
-                    txn_ctx.linearizable_reads(),
-                )
-                .await
+                dsl::search_fusion(state, identity, database_id, collection, params, txn_ctx).await
             }
             Err(e) => Err(DdlError::from_sql_error(e, identity.tenant_id)),
         });
@@ -374,7 +366,7 @@ fn crdt_transaction_error() -> DdlError {
 
 /// `SELECT * FROM RANGE(<index>, <min>, <max>)`, the sorted-index range read.
 /// A top-level `BETWEEN` marks a standard SQL range instead.
-fn is_sorted_index_range(sql: &str) -> bool {
+pub(super) fn is_sorted_index_range(sql: &str) -> bool {
     if !mentions(sql, "RANGE") {
         return false;
     }

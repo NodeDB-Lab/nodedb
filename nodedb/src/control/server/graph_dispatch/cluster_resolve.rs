@@ -15,7 +15,7 @@ use crate::control::gateway::version_set::GatewayVersionSet;
 use crate::control::gateway::{RouteDecision, TaskRoute};
 use crate::control::server::exchange::execute_plan_all_local_cores;
 use crate::control::state::SharedState;
-use crate::types::{DatabaseId, TenantId, TraceId};
+use crate::types::{DatabaseId, TenantId, TraceId, TxnId};
 
 /// Parameters for [`dispatch_superstep_to_node`].
 pub(in crate::control::server::graph_dispatch) struct DispatchSuperstepParams<'a> {
@@ -29,6 +29,8 @@ pub(in crate::control::server::graph_dispatch) struct DispatchSuperstepParams<'a
     pub(in crate::control::server::graph_dispatch) version_set: &'a GatewayVersionSet,
     /// The superstep reads linearizably: each serving node confirms first.
     pub(in crate::control::server::graph_dispatch) linearizable: bool,
+    /// Active session transaction, when the read merges staged writes.
+    pub(in crate::control::server::graph_dispatch) txn_id: Option<TxnId>,
 }
 
 /// One owner node's answer to a graph superstep: its payload.
@@ -57,6 +59,7 @@ pub(in crate::control::server::graph_dispatch) async fn dispatch_superstep_to_no
         plan,
         version_set,
         linearizable,
+        txn_id,
     } = args;
     if is_local {
         // Local node: fan across ALL local cores and merge. The per-core
@@ -83,8 +86,7 @@ pub(in crate::control::server::graph_dispatch) async fn dispatch_superstep_to_no
             database_id,
             plan,
             TraceId::ZERO,
-            // This resolve path carries no session-transaction context.
-            None,
+            txn_id,
         )
         .await?;
         Ok(NodeRead {
@@ -108,8 +110,7 @@ pub(in crate::control::server::graph_dispatch) async fn dispatch_superstep_to_no
             trace_id: TraceId::ZERO,
             deadline_ms,
             version_set,
-            // This resolve path carries no session-transaction context.
-            txn_id: None,
+            txn_id,
             linearizable,
             user_roles: &[],
         })

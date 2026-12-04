@@ -12,4 +12,5 @@ pub mod show;
 pub use commit::commit_offset;
 pub use create::create_consumer_group;
 pub use drop::drop_consumer_group;
+pub(crate) use show::SHOW_CONSUMER_GROUPS_COLUMNS;
 pub use show::{show_consumer_groups, show_partitions};

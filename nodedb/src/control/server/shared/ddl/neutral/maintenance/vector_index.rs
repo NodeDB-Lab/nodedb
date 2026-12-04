@@ -13,6 +13,8 @@
 //! `String` form. The Data Plane dispatch paths (`dispatch_to_data_plane`,
 //! plan construction, ordering) run here.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::bridge::envelope::PhysicalPlan;
@@ -26,6 +28,12 @@ use nodedb_physical::physical_plan::VectorOp;
 use super::super::super::result::{DdlError, DdlResult};
 use super::collection_column::parse_collection_column;
 use super::support::ddl_err;
+
+/// Columns of `handle_show_vector_index`.
+pub(crate) const SHOW_VECTOR_INDEX_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("property", DdlColType::Text),
+    ColumnSpec::new("value", DdlColType::Text),
+];
 
 /// Handle `SHOW VECTOR INDEX status ON collection.column`.
 ///
@@ -69,7 +77,7 @@ pub async fn handle_show_vector_index(
     let stats: nodedb_types::VectorIndexStats = zerompk::from_msgpack(&resp.payload)
         .map_err(|e| DdlError::internal(format!("decode vector stats: {e}")))?;
 
-    let columns = vec!["property".to_string(), "value".to_string()];
+    let columns = ColumnSpec::names(SHOW_VECTOR_INDEX_COLUMNS);
 
     let mut pairs: Vec<(&str, String)> = vec![
         ("dimensions", stats.dimensions.to_string()),

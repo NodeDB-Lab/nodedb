@@ -95,6 +95,7 @@ pub async fn crdt_state(
             // No session reaches this handler, so its read takes the strong
             // default (see `DmlTxnCtx::linearizable_reads`).
             linearizable: true,
+            txn_id: None,
         },
     )
     .await

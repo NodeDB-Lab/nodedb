@@ -31,6 +31,8 @@
 
 use std::collections::HashMap;
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::bridge::envelope::PhysicalPlan;
@@ -46,6 +48,10 @@ use nodedb_physical::physical_plan::{BatchEdge, GraphOp};
 use super::super::super::result::{DdlError, DdlResult};
 use super::parse::parse_edge_columns;
 use super::support::ddl_err;
+
+/// Columns of `create_graph_index`.
+pub(crate) const CREATE_GRAPH_INDEX_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("edges_created", DdlColType::Text)];
 
 pub async fn create_graph_index(
     state: &SharedState,
@@ -323,7 +329,7 @@ pub async fn create_graph_index(
     );
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["edges_created".to_string()],
+        ColumnSpec::names(CREATE_GRAPH_INDEX_COLUMNS),
         vec![row],
     ))])
 }

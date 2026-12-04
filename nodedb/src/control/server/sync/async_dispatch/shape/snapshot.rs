@@ -291,6 +291,7 @@ pub(super) async fn document_snapshot(
             // A sync client's snapshot has no read-consistency setting, so it
             // takes the strong default.
             linearizable: true,
+            txn_id: None,
         },
     )
     .await

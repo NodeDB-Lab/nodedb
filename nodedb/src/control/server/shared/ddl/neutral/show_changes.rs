@@ -9,6 +9,8 @@
 //!
 //! The handler builds [`DdlResult`] directly and carries no pgwire types.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use serde_json::{Map, Value as JsonValue};
 
@@ -53,6 +55,15 @@ fn since_value(rest: &str) -> Result<String, DdlError> {
         "SHOW CHANGES: unterminated quoted string after SINCE",
     ))
 }
+
+/// Columns of `show_changes`.
+pub(crate) const SHOW_CHANGES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("operation", DdlColType::Text),
+    ColumnSpec::new("document_id", DdlColType::Text),
+    ColumnSpec::new("timestamp_ms", DdlColType::Text),
+    ColumnSpec::new("lsn", DdlColType::Text),
+];
 
 /// Execute `SHOW CHANGES FOR <collection> [SINCE <timestamp>] [LIMIT <n>]`.
 pub fn show_changes(
@@ -135,13 +146,7 @@ pub fn show_changes(
             })?
             .events;
 
-        let columns = vec![
-            "collection".to_string(),
-            "operation".to_string(),
-            "document_id".to_string(),
-            "timestamp_ms".to_string(),
-            "lsn".to_string(),
-        ];
+        let columns = ColumnSpec::names(SHOW_CHANGES_COLUMNS);
 
         let mut rows = Vec::with_capacity(changes.len());
         for change in &changes {

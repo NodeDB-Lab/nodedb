@@ -16,8 +16,8 @@ use nodedb_types::columnar::ColumnarSchema;
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_write::{
-    GeometryIndexDelta, RemovedColumnarRow, RemovedSpatialEntry, row_values_to_object,
-    schema_has_geometry,
+    ColumnarSearchTarget, GeometryIndexDelta, RemovedColumnarRow, RemovedSpatialEntry,
+    engine_location_surrogate, row_values_to_object, schema_has_geometry, wal_insert_sys_from,
 };
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::handlers::transaction::undo::memory::abort_error;
@@ -152,6 +152,8 @@ impl CoreLoop {
         };
         let has_geometry = schema_has_geometry(schema);
         let collection = key.2.as_str();
+        let needs_search =
+            self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, schema);
         let row_count_before = self
             .columnar_engines
             .get(key)
@@ -165,6 +167,7 @@ impl CoreLoop {
         };
         let mut spatial_removed: Vec<RemovedSpatialEntry> = Vec::new();
         let mut geometry_delta = GeometryIndexDelta::default();
+        let mut search_undo: Vec<UndoEntry> = Vec::new();
         // Every pre-image is read before the first update unbinds a PK: it
         // names the R-tree entries the old row owns.
         let old_pks = rows.iter().map(|r| &r.0);
@@ -206,14 +209,25 @@ impl CoreLoop {
                             .map(|loc| (nb.clone(), loc)),
                         _ => None,
                     };
-                    // A flushed row's surrogate lives in its segment's
-                    // sidecar, which the engine does not hold. The
-                    // replacement row keeps it.
+                    let old_surrogate = old_location.and_then(|loc| {
+                        engine_location_surrogate(
+                            engine,
+                            &self.columnar_flushed_surrogates,
+                            key,
+                            loc,
+                        )
+                    });
+                    let displaced_surrogate = displaced_entry.as_ref().and_then(|(_, loc)| {
+                        engine_location_surrogate(
+                            engine,
+                            &self.columnar_flushed_surrogates,
+                            key,
+                            *loc,
+                        )
+                    });
                     let flushed_surrogate = old_location
                         .filter(|loc| loc.segment_id != engine.memtable_segment_id())
-                        .and_then(|loc| {
-                            flushed_row_surrogate(&self.columnar_flushed_surrogates, key, loc)
-                        });
+                        .and(old_surrogate);
                     let updated = match &closing {
                         Some(tombstone) => engine.update_closing(
                             old_pk,
@@ -225,25 +239,42 @@ impl CoreLoop {
                         None => engine.update(old_pk, new_row, flushed_surrogate, stamp),
                     };
                     updated
-                        .map(|_| (old_location, new_pk_bytes, displaced_entry))
+                        .map(|res| {
+                            let new_sys_from = wal_insert_sys_from(&res.wal_records, stamp);
+                            (
+                                old_location,
+                                new_pk_bytes,
+                                displaced_entry,
+                                old_surrogate,
+                                displaced_surrogate,
+                                new_sys_from,
+                            )
+                        })
                         .map_err(crate::Error::from)
                 }
                 None => Err(engine_missing(collection)),
             };
-            let (old_location, new_pk_bytes, displaced_entry) = match applied {
+            let (
+                old_location,
+                new_pk_bytes,
+                displaced_entry,
+                old_surrogate,
+                displaced_surrogate,
+                new_sys_from,
+            ) = match applied {
                 Ok(capture) => capture,
                 Err(error) => {
-                    let mut undo = Vec::new();
-                    push_removed_spatial_undo(&mut undo, spatial_removed);
-                    Self::push_geometry_index_undo(&mut undo, geometry_delta);
-                    undo.push(UndoEntry::ColumnarUpdate {
-                        collection_key: key.clone(),
-                        row_count_before,
-                        inserted_pks: outcome.inserted_pks,
-                        displaced: outcome.displaced,
-                        restored: outcome.restored,
-                    });
-                    return Err(self.reverse_columnar_statement(key, undo, error));
+                    return Err(self.rollback_columnar_update(
+                        key,
+                        UpdateRollback {
+                            row_count_before,
+                            outcome,
+                            undo: search_undo,
+                            spatial_removed,
+                            geometry_delta,
+                        },
+                        error,
+                    ));
                 }
             };
             outcome.affected += 1;
@@ -255,6 +286,33 @@ impl CoreLoop {
             }
             if let Some(d) = displaced_entry {
                 outcome.displaced.push(d);
+            }
+            if needs_search
+                && let Err(error) = self.apply_columnar_update_search(
+                    ColumnarSearchTarget {
+                        database_id: key.0.as_u64(),
+                        tid: key.1.as_u64(),
+                        collection,
+                        schema,
+                    },
+                    old_surrogate,
+                    displaced_surrogate,
+                    new_row,
+                    new_sys_from,
+                    Some(&mut search_undo),
+                )
+            {
+                return Err(self.rollback_columnar_update(
+                    key,
+                    UpdateRollback {
+                        row_count_before,
+                        outcome,
+                        undo: search_undo,
+                        spatial_removed,
+                        geometry_delta,
+                    },
+                    error,
+                ));
             }
             if has_geometry {
                 if let Some(row) = &pre_image {
@@ -274,17 +332,17 @@ impl CoreLoop {
                 ) {
                     Ok(delta) => delta,
                     Err(error) => {
-                        let mut undo = Vec::new();
-                        push_removed_spatial_undo(&mut undo, spatial_removed);
-                        Self::push_geometry_index_undo(&mut undo, geometry_delta);
-                        undo.push(UndoEntry::ColumnarUpdate {
-                            collection_key: key.clone(),
-                            row_count_before,
-                            inserted_pks: outcome.inserted_pks,
-                            displaced: outcome.displaced,
-                            restored: outcome.restored,
-                        });
-                        return Err(self.reverse_columnar_statement(key, undo, error));
+                        return Err(self.rollback_columnar_update(
+                            key,
+                            UpdateRollback {
+                                row_count_before,
+                                outcome,
+                                undo: search_undo,
+                                spatial_removed,
+                                geometry_delta,
+                            },
+                            error,
+                        ));
                     }
                 };
                 geometry_delta.removed.extend(delta.removed);
@@ -293,88 +351,9 @@ impl CoreLoop {
         }
 
         if let Some(log) = undo_log {
+            log.extend(search_undo);
             push_removed_spatial_undo(log, spatial_removed);
             Self::push_geometry_index_undo(log, geometry_delta);
-        }
-        Ok(outcome)
-    }
-
-    /// Remove the keys `pks` binds, as `mode` says: `MutationEngine::close`
-    /// or `MutationEngine::delete`. A removed row stays as history. For a collection with geometry columns
-    /// each row's R-tree entries go too. When `undo_log` is `Some`, every
-    /// in-memory change this makes is recorded on it.
-    ///
-    /// The statement applies whole or not at all. Every pre-image is read
-    /// before the first row is removed, so a pre-image that does not read
-    /// changes nothing. A row the engine refuses restores the rows this
-    /// statement already removed and returns the engine's error. A reversal
-    /// that fails returns `RollbackFailed`, which fail-stops the core.
-    pub(in crate::data::executor) fn apply_columnar_delete_pks(
-        &mut self,
-        key: &ColumnarEngineKey,
-        schema: &ColumnarSchema,
-        pks: &[Value],
-        mode: ColumnarDeleteMode,
-        undo_log: Option<&mut Vec<UndoEntry>>,
-    ) -> crate::Result<ColumnarDeleteOutcome> {
-        let system_from = match mode {
-            ColumnarDeleteMode::Close { system_from } if schema.is_bitemporal() => {
-                return self.apply_columnar_close_pks(key, schema, pks, system_from, undo_log);
-            }
-            ColumnarDeleteMode::Close { system_from }
-            | ColumnarDeleteMode::Erase { system_from } => system_from,
-        };
-        let stamp = self.columnar_system_ordinal(system_from, 0);
-        let has_geometry = schema_has_geometry(schema);
-        let collection = key.2.as_str();
-        let mut outcome = ColumnarDeleteOutcome {
-            affected: 0,
-            restored: Vec::new(),
-            closed_from: None,
-        };
-        let mut spatial_removed: Vec<RemovedSpatialEntry> = Vec::new();
-        let pre_images = self.read_geometry_pre_images(key, has_geometry, pks.iter())?;
-
-        for (pk, pre_image) in pks.iter().zip(pre_images) {
-            let pk_bytes = encode_pk(pk);
-            let applied = match self.columnar_engines.get_mut(key) {
-                Some(engine) => {
-                    // Read the location before the delete removes the PK
-                    // binding.
-                    let location = engine.pk_index().get(&pk_bytes).copied();
-                    engine
-                        .delete(pk, stamp)
-                        .map(|_| location)
-                        .map_err(crate::Error::from)
-                }
-                None => Err(engine_missing(collection)),
-            };
-            let location = match applied {
-                Ok(location) => location,
-                Err(error) => {
-                    let mut undo = Vec::new();
-                    push_removed_spatial_undo(&mut undo, spatial_removed);
-                    undo.push(outcome.undo_entry(key.clone()));
-                    return Err(self.reverse_columnar_statement(key, undo, error));
-                }
-            };
-            outcome.affected += 1;
-            if let Some(loc) = location {
-                outcome.restored.push((pk_bytes, loc));
-            }
-            if let Some(row) = &pre_image {
-                let removed = RemovedColumnarRow {
-                    row,
-                    sys_to: self.columnar_row_end(key, location),
-                };
-                spatial_removed.extend(self.remove_columnar_row_spatial_entries(
-                    key.0, key.1, collection, schema, removed,
-                ));
-            }
-        }
-
-        if let Some(log) = undo_log {
-            push_removed_spatial_undo(log, spatial_removed);
         }
         Ok(outcome)
     }
@@ -385,7 +364,7 @@ impl CoreLoop {
     ///
     /// `Err` on the first pre-image that does not read: a corrupt row would
     /// otherwise keep its R-tree entries after it is gone.
-    fn read_geometry_pre_images<'v>(
+    pub(super) fn read_geometry_pre_images<'v>(
         &self,
         key: &ColumnarEngineKey,
         has_geometry: bool,
@@ -401,6 +380,27 @@ impl CoreLoop {
         .collect()
     }
 
+    /// Reverse a failed columnar UPDATE statement's search, spatial, and engine
+    /// mutations.
+    fn rollback_columnar_update(
+        &mut self,
+        key: &ColumnarEngineKey,
+        state: UpdateRollback,
+        error: crate::Error,
+    ) -> crate::Error {
+        let mut undo = state.undo;
+        push_removed_spatial_undo(&mut undo, state.spatial_removed);
+        Self::push_geometry_index_undo(&mut undo, state.geometry_delta);
+        undo.push(UndoEntry::ColumnarUpdate {
+            collection_key: key.clone(),
+            row_count_before: state.row_count_before,
+            inserted_pks: state.outcome.inserted_pks,
+            displaced: state.outcome.displaced,
+            restored: state.outcome.restored,
+        });
+        self.reverse_columnar_statement(key, undo, error)
+    }
+
     /// Reverse the in-memory changes `undo` records for a statement that
     /// stopped at `error`, last change first. The answer is `error`, or
     /// `RollbackFailed` when a change does not reverse: the core's state is
@@ -414,6 +414,15 @@ impl CoreLoop {
         let reversal = self.undo_memory_effects(key.0.as_u64(), key.1.as_u64(), undo);
         abort_error(error, reversal)
     }
+}
+
+/// State reversed when a columnar UPDATE statement fails mid-batch.
+struct UpdateRollback {
+    row_count_before: usize,
+    outcome: ColumnarUpdateOutcome,
+    undo: Vec<UndoEntry>,
+    spatial_removed: Vec<RemovedSpatialEntry>,
+    geometry_delta: GeometryIndexDelta,
 }
 
 /// The error for a columnar engine that is absent mid-statement.

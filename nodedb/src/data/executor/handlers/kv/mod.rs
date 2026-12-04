@@ -23,6 +23,8 @@ pub(in crate::data::executor) mod rls;
 mod scan;
 mod scan_read;
 pub(in crate::data::executor) mod scan_versioned;
+pub(in crate::data::executor) mod search_index;
+pub(in crate::data::executor) mod search_remove;
 pub(in crate::data::executor) mod sorted;
 mod sorted_at;
 pub(in crate::data::executor) mod sorted_index_compute;

@@ -38,9 +38,6 @@ impl CsrIndex {
                 self.buffer_out_collections.push(Vec::new());
                 self.buffer_in_collections.push(Vec::new());
                 self.node_label_bits.push(0);
-                // Surrogate is populated later by the EdgePut handler; start
-                // with the ZERO sentinel so unset nodes are never in a bitmap.
-                self.node_surrogates.push(0);
                 self.access_counts
                     .push(std::sync::atomic::AtomicU32::new(0));
                 Ok(id)
@@ -107,18 +104,24 @@ impl CsrIndex {
 
     // ── Surrogate methods ──
 
-    /// Set the surrogate for a node, identified by its user-visible name.
+    /// Set the surrogate for `(collection, node)`, identified by user-visible
+    /// names.
     ///
-    /// Call once per node after `add_edge` / `add_edge_weighted` has allocated
-    /// a CSR-local id for it. If the node is not yet interned this is a no-op
-    /// (the edge insertion that follows will intern it and a subsequent call
-    /// with the correct surrogate will set it). Calling with `Surrogate::ZERO`
-    /// is a no-op — the zero sentinel is the initial state and has no meaning.
-    pub fn set_node_surrogate(&mut self, node: &str, surrogate: nodedb_types::Surrogate) {
+    /// Call once per node after `add_edge_in_collection` / `put_edge_in_collection`
+    /// has allocated a CSR-local id for it. If the node is not yet interned
+    /// this is a no-op and does not intern `collection`. Calling with
+    /// `Surrogate::ZERO` is a no-op.
+    pub fn set_node_surrogate(
+        &mut self,
+        collection: &str,
+        node: &str,
+        surrogate: nodedb_types::Surrogate,
+    ) {
         let raw = surrogate.as_u32();
-        self.apply_set_node_surrogate(node, raw);
+        self.apply_set_node_surrogate(collection, node, raw);
         self.journal_record(
             || CsrWriteOp::SetNodeSurrogate {
+                collection: collection.to_string(),
                 node: node.to_string(),
                 surrogate: raw,
             },
@@ -127,27 +130,29 @@ impl CsrIndex {
     }
 
     /// The surrogate bind itself, unjournaled. `raw == 0` is a no-op.
-    pub(crate) fn apply_set_node_surrogate(&mut self, node: &str, raw: u32) {
+    pub(crate) fn apply_set_node_surrogate(&mut self, collection: &str, node: &str, raw: u32) {
         if raw == 0 {
             return;
         }
-        if let Some(&id) = self.node_to_id.get(node)
-            && let Some(slot) = self.node_surrogates.get_mut(id as usize)
+        let Some(&local_id) = self.node_to_id.get(node) else {
+            return;
+        };
+        let cid = self.ensure_collection(collection);
+        if let Some(old) = self.collection_surrogates.insert((cid, local_id), raw)
+            && old != raw
+            && self.surrogate_to_local.get(&old) == Some(&(cid, local_id))
         {
-            *slot = raw;
-            self.surrogate_to_local.insert(raw, id);
+            self.surrogate_to_local.remove(&old);
         }
+        self.surrogate_to_local.insert(raw, (cid, local_id));
     }
 
-    /// Forward lookup: the `Surrogate` bound to a node by name, or `None` if the
-    /// node is unknown to this partition or has no surrogate set (ZERO sentinel).
-    ///
-    /// A graph node and its same-pk document share one global surrogate, so this
-    /// is the bridge from a MATCH binding's node name to the document storage key
-    /// (`StorageKey::for_surrogate`) used to fetch the node's properties.
-    pub fn node_surrogate(&self, node: &str) -> Option<nodedb_types::Surrogate> {
+    /// Forward lookup: the `Surrogate` bound to `(collection, node)`, or `None`
+    /// if the node or collection is unknown to this partition or has no
+    /// surrogate set.
+    pub fn node_surrogate(&self, collection: &str, node: &str) -> Option<nodedb_types::Surrogate> {
         let &local_id = self.node_to_id.get(node)?;
-        let raw = self.node_surrogate_raw(local_id);
+        let raw = self.node_surrogate_raw(collection, local_id);
         if raw == 0 {
             None
         } else {
@@ -155,12 +160,22 @@ impl CsrIndex {
         }
     }
 
-    /// Return the raw surrogate `u32` for a CSR-local node id.
+    /// Return the raw surrogate `u32` for `(collection, local_id)`.
     ///
-    /// Returns `0` (the ZERO sentinel) when the node has no surrogate set.
-    pub fn node_surrogate_raw(&self, local_id: u32) -> u32 {
-        self.node_surrogates
-            .get(local_id as usize)
+    /// Returns `0` (the ZERO sentinel) when the collection or binding is absent.
+    pub fn node_surrogate_raw(&self, collection: &str, local_id: u32) -> u32 {
+        let Some(cid) = self.collection_id(collection) else {
+            return 0;
+        };
+        self.node_surrogate_raw_in(cid, local_id)
+    }
+
+    /// Return the raw surrogate `u32` for `(collection_id, local_id)`.
+    ///
+    /// Returns `0` (the ZERO sentinel) when no binding exists for that pair.
+    pub fn node_surrogate_raw_in(&self, collection_id: u32, local_id: u32) -> u32 {
+        self.collection_surrogates
+            .get(&(collection_id, local_id))
             .copied()
             .unwrap_or(0)
     }
@@ -168,42 +183,100 @@ impl CsrIndex {
     /// Resolve a node name to its CSR-local id.
     ///
     /// The name table is rebuilt from durable storage on every open, so this
-    /// resolution always works; the surrogate table is not, which is why a
-    /// name-seeded read must not be routed through
-    /// [`Self::local_id_for_surrogate`].
+    /// resolution always works.
     pub fn local_id_for_node(&self, node: &str) -> Option<u32> {
         self.node_to_id.get(node).copied()
     }
 
-    /// Resolve a `Surrogate` to its CSR-local node id without touching the
-    /// node-name table.
+    /// Resolve a `Surrogate` in `collection` to its CSR-local node id without
+    /// touching the node-name table.
     ///
-    /// This is the entry point for reads that stay in the surrogate domain:
-    /// seeding a traversal through [`Self::node_id_for_surrogate`] would
-    /// materialize a name only to hash it straight back to this same id.
-    /// Returns `None` for `Surrogate::ZERO` and for surrogates never bound
-    /// in this partition.
-    pub fn local_id_for_surrogate(&self, surrogate: nodedb_types::Surrogate) -> Option<u32> {
+    /// Returns `None` for `Surrogate::ZERO`, for unknown collections, and for
+    /// surrogates bound to another collection or unbound in this partition.
+    pub fn local_id_for_surrogate(
+        &self,
+        collection: &str,
+        surrogate: nodedb_types::Surrogate,
+    ) -> Option<u32> {
         let raw = surrogate.as_u32();
         if raw == 0 {
             return None;
         }
-        self.surrogate_to_local.get(&raw).copied()
+        let cid = self.collection_id(collection)?;
+        let &(bound_cid, local_id) = self.surrogate_to_local.get(&raw)?;
+        (bound_cid == cid).then_some(local_id)
     }
 
-    /// Look up the user-visible node name bound to a `Surrogate`.
+    /// Look up the user-visible node name bound to `surrogate` in `collection`.
     ///
-    /// Returns `None` for `Surrogate::ZERO` and for surrogates that have
-    /// never been bound to a node in this partition. Used by cross-engine
-    /// fusion (graph RAG) to translate a vector-side surrogate into a
-    /// graph BFS seed name.
-    pub fn node_id_for_surrogate(&self, surrogate: nodedb_types::Surrogate) -> Option<&str> {
-        let raw = surrogate.as_u32();
-        if raw == 0 {
-            return None;
-        }
-        let local_id = *self.surrogate_to_local.get(&raw)?;
+    /// Returns `None` for `Surrogate::ZERO`, for unknown collections, and for
+    /// surrogates bound to another collection or unbound in this partition.
+    pub fn node_id_for_surrogate(
+        &self,
+        collection: &str,
+        surrogate: nodedb_types::Surrogate,
+    ) -> Option<&str> {
+        let local_id = self.local_id_for_surrogate(collection, surrogate)?;
         self.id_to_node.get(local_id as usize).map(String::as_str)
+    }
+
+    /// Whether `local_id` carries a non-zero surrogate present in `bm`.
+    ///
+    /// When `collection_id` is `Some(cid)`, checks only `(cid, local_id)`.
+    /// When `None`, checks every interned collection in this partition and
+    /// returns `true` if any bound non-zero surrogate for `local_id` is in `bm`.
+    pub fn node_matches_surrogate_bitmap(
+        &self,
+        collection_id: Option<u32>,
+        local_id: u32,
+        bm: &nodedb_types::SurrogateBitmap,
+    ) -> bool {
+        match collection_id {
+            Some(cid) => {
+                let raw = self.node_surrogate_raw_in(cid, local_id);
+                raw != 0 && bm.contains(nodedb_types::Surrogate::new(raw))
+            }
+            None => (0..self.id_to_collection.len() as u32).any(|cid| {
+                let raw = self.node_surrogate_raw_in(cid, local_id);
+                raw != 0 && bm.contains(nodedb_types::Surrogate::new(raw))
+            }),
+        }
+    }
+
+    /// Remove all surrogate bindings belonging to `collection`.
+    pub fn clear_collection_surrogates(&mut self, collection: &str) {
+        self.apply_clear_collection_surrogates(collection);
+        self.journal_record(
+            || CsrWriteOp::ClearCollectionSurrogates {
+                collection: collection.to_string(),
+            },
+            OpOutcome::Applied,
+        );
+    }
+
+    /// Unjournaled removal of all surrogate bindings for `collection`.
+    pub(crate) fn apply_clear_collection_surrogates(&mut self, collection: &str) {
+        let Some(cid) = self.collection_id(collection) else {
+            return;
+        };
+        let mut removed_raws = Vec::new();
+        self.collection_surrogates.retain(|&(c, _), &mut raw| {
+            if c == cid {
+                removed_raws.push(raw);
+                false
+            } else {
+                true
+            }
+        });
+        for raw in removed_raws {
+            if self
+                .surrogate_to_local
+                .get(&raw)
+                .is_some_and(|&(c, _)| c == cid)
+            {
+                self.surrogate_to_local.remove(&raw);
+            }
+        }
     }
 
     // ── Node label methods ──

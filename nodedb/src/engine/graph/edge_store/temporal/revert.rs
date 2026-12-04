@@ -166,8 +166,12 @@ impl EdgeStore {
                 .map_err(|e| redb_err("open node_surrogates", e))?;
             for (node, prior) in &written.prior_bindings {
                 let restored = match prior {
-                    Some(raw) => surrogates.insert((d, t, node.as_str()), *raw).map(drop),
-                    None => surrogates.remove((d, t, node.as_str())).map(drop),
+                    Some(raw) => surrogates
+                        .insert((d, t, edge.collection, node.as_str()), *raw)
+                        .map(drop),
+                    None => surrogates
+                        .remove((d, t, edge.collection, node.as_str()))
+                        .map(drop),
                 };
                 restored.map_err(|e| redb_err("restore node surrogate", e))?;
             }
@@ -369,7 +373,7 @@ mod tests {
             .scan_all_node_surrogates()
             .expect("scan bindings")
             .into_iter()
-            .map(|record| (record.2, record.3))
+            .map(|record| (record.3, record.4))
             .collect();
         bindings.sort();
         assert_eq!(bindings, vec![("a".to_string(), 1), ("b".to_string(), 2)]);

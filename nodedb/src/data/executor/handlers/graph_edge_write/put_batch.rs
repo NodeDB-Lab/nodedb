@@ -162,8 +162,16 @@ impl CoreLoop {
                         },
                     )));
                     let partition = self.csr_partition_mut(database_id, tid);
-                    partition.set_node_surrogate(&edge.src_id, edge.src_surrogate);
-                    partition.set_node_surrogate(&edge.dst_id, edge.dst_surrogate);
+                    partition.set_node_surrogate(
+                        edge.collection.as_str(),
+                        &edge.src_id,
+                        edge.src_surrogate,
+                    );
+                    partition.set_node_surrogate(
+                        edge.collection.as_str(),
+                        &edge.dst_id,
+                        edge.dst_surrogate,
+                    );
                     landed.push(target.undo(version, csr_prior));
                 }
                 Err(e) => return self.refuse_edge_batch(task, landed, e.into()),

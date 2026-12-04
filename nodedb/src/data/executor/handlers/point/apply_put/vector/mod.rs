@@ -10,4 +10,7 @@ mod put;
 mod remove;
 mod types;
 
-pub(in crate::data::executor) use types::{VectorIndexDelta, VectorIndexPutParams};
+pub(in crate::data::executor) use put::field_dimension_mismatch;
+pub(in crate::data::executor) use types::{
+    VectorFieldInsert, VectorIndexDelta, VectorIndexPutParams,
+};

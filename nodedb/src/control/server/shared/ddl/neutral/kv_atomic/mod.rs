@@ -19,6 +19,10 @@ pub mod dispatch;
 pub mod handlers;
 
 pub(crate) use dispatch::{
+    KV_CAS_COLUMNS, KV_DECR_COLUMNS, KV_GETSET_COLUMNS, KV_INCR_COLUMNS, KV_INCR_FLOAT_COLUMNS,
+    TRANSFER_COLUMNS,
+};
+pub(crate) use dispatch::{
     KvAtomicDispatch, dispatch_and_respond, error_to_ddl, name_arg, parse_function_args,
     single_text_col, split_args, unquote,
 };

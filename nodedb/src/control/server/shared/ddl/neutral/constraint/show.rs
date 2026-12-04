@@ -5,6 +5,8 @@
 //! The result is a protocol-neutral [`DdlResult::Rows`] with four text
 //! columns.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use nodedb_types::DatabaseId;
 use serde_json::{Map, Value as JsonValue};
@@ -16,6 +18,14 @@ use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 
 use super::support::err;
+
+/// Columns of `show_constraints`.
+pub(crate) const SHOW_CONSTRAINTS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("kind", DdlColType::Text),
+    ColumnSpec::new("field", DdlColType::Text),
+    ColumnSpec::new("detail", DdlColType::Text),
+];
 
 /// Handle `SHOW CONSTRAINTS ON <collection>`.
 ///
@@ -40,12 +50,7 @@ pub fn show_constraints(
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", &format!("collection '{coll_name}' not found")))?;
 
-    let columns = vec![
-        "name".to_string(),
-        "kind".to_string(),
-        "field".to_string(),
-        "detail".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_CONSTRAINTS_COLUMNS);
 
     let mut rows: Vec<Map<String, JsonValue>> = Vec::new();
 

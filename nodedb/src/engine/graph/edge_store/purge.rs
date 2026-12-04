@@ -17,7 +17,7 @@ use super::home_bytes::EdgeStorageDelta;
 use super::node_labels::{NODE_LABEL_VERSIONS, parse_version_key};
 use super::stats::table::{GRAPH_STATS, collection_stat_prefix};
 use super::storage_bytes::{EDGE_COUNTER, EdgeKey, drain_counted, every_row, retire_edge_bytes};
-use super::store::{EDGES, EdgeStore, REVERSE_EDGES, redb_err};
+use super::store::{EDGES, EdgeStore, NODE_SURROGATES, REVERSE_EDGES, redb_err};
 use super::temporal::parse_versioned_edge_key;
 use super::temporal::visibility::{EDGE_APPLIED, EDGE_CUTS};
 use crate::engine::storage_bytes::DroppedScope;
@@ -361,6 +361,14 @@ impl EdgeStore {
                 every_row,
                 &mut delta,
                 "edge applied purge",
+            )?;
+            let mut surrogates = write_txn
+                .open_table(NODE_SURROGATES)
+                .map_err(|e| redb_err("open node_surrogates", e))?;
+            drain_range(
+                &mut surrogates,
+                (db, t, collection, "")..(db, t, prefix.as_str(), ""),
+                "node surrogates purge",
             )?;
         }
         delta.apply(&write_txn, EDGE_COUNTER)?;

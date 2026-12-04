@@ -5,6 +5,7 @@
 use nodedb_query::msgpack_scan::{KvBodyShape, kv_body_shape};
 use tracing::debug;
 
+use super::search_index::KvSearchTarget;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec;
@@ -204,6 +205,8 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
+        let search_target = KvSearchTarget::new(did, tid, collection);
+        let undo = self.begin_kv_search_undo(search_target, key);
         if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
             database_id: did,
             tenant_id: tid,
@@ -215,6 +218,9 @@ impl CoreLoop {
             surrogate,
         }) {
             return self.response_error(task, e);
+        }
+        if let Err(response) = self.sync_kv_key_search_or_rollback(task, search_target, key, undo) {
+            return response;
         }
         let op = if current.is_some() {
             crate::event::WriteOp::Update

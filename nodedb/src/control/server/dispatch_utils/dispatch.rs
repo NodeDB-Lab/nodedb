@@ -442,9 +442,10 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
         // the plan reaching a core is self-contained. Plans with no Exchange
         // node pass through unchanged. Catalog materialization is
         // identity-scoped and already done upstream on the pgwire and native
-        // paths. The internal funnel is not session-transaction-scoped, so the
-        // transaction id is `None`. An owned read (COPY, cursors, view refresh,
-        // constraint subqueries) is strong, so every leg confirms.
+        // paths. Thread `txn_id` through so callers executing inside a session
+        // transaction (e.g. MATCH node-property fetches) observe staged writes.
+        // An owned read (COPY, cursors, view refresh, constraint subqueries)
+        // is strong, so every leg confirms.
         let resolved = crate::control::server::exchange::resolve_exchange_in_plan(
             shared,
             plan,
@@ -452,7 +453,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
                 database_id,
                 tenant_id,
                 trace_id,
-                txn_id: None,
+                txn_id,
                 linearizable: read_route == ReadRoute::Owned,
                 requester: requester.as_ref(),
                 allow_local_spill: true,

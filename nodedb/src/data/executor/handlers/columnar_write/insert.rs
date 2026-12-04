@@ -164,10 +164,25 @@ impl CoreLoop {
         let accepted = outcome.accepted;
         let geometry_deltas =
             self.publish_columnar_geometry(task, collection, outcome.geometry_rows);
-        if let Some(undo_log) = spatial_undo {
+        let mut spatial_undo = spatial_undo;
+        if let Some(undo_log) = spatial_undo.as_deref_mut() {
             for delta in geometry_deltas {
                 Self::push_geometry_index_undo(undo_log, delta);
             }
+        }
+        if !outcome.search_rows.is_empty()
+            && let Err(e) = self.publish_columnar_search_rows(
+                super::ColumnarSearchTarget {
+                    database_id: task.request.database_id.as_u64(),
+                    tid,
+                    collection,
+                    schema: &schema,
+                },
+                &outcome.search_rows,
+                spatial_undo,
+            )
+        {
+            return self.response_error(task, e);
         }
 
         if let Err(response) = self.flush_columnar_memtable_if_needed(task, &engine_key, collection)

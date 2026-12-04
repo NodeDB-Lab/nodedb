@@ -4,6 +4,7 @@
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::write_note::KeyRepr;
+use crate::data::executor::handlers::kv::search_index::KvSearchTarget;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::wal_replay::kv_put::KvReplayRecord;
 
@@ -320,8 +321,28 @@ impl CoreLoop {
                             .collect();
                         self.record_redo_undo(undo);
                     }
+                    let search_target = KvSearchTarget::new(database_id, tenant_id, &collection);
+                    let search_surrogates: Vec<_> =
+                        if self.kv_needs_search_index(database_id, tenant_id, &collection) {
+                            keys.iter()
+                                .filter_map(|key| {
+                                    self.kv_key_surrogate_for_search(search_target, key)
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     self.kv_engine
                         .delete(database_id, tenant_id, &collection, &keys, now_ms);
+                    if !search_surrogates.is_empty() {
+                        let sys_to = self.bitemporal_ordinal();
+                        self.truncate_kv_search_replay(
+                            search_target,
+                            &search_surrogates,
+                            sys_to,
+                            record_lsn,
+                        );
+                    }
                     for deleted_key in &keys {
                         self.note_replay_write(
                             database_id,
@@ -355,7 +376,18 @@ impl CoreLoop {
                             rows,
                         }]);
                     }
+                    let search_target = KvSearchTarget::new(database_id, tenant_id, &collection);
+                    let search_surrogates = self.kv_collection_surrogates_for_search(search_target);
                     self.kv_engine.truncate(database_id, tenant_id, &collection);
+                    if !search_surrogates.is_empty() {
+                        let sys_to = self.bitemporal_ordinal();
+                        self.truncate_kv_search_replay(
+                            search_target,
+                            &search_surrogates,
+                            sys_to,
+                            record_lsn,
+                        );
+                    }
                     self.note_replay_wipe(database_id, tenant_id, &collection, record_lsn);
                     deletes += 1;
                     continue;

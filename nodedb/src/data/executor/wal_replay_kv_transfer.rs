@@ -14,6 +14,7 @@ use tracing::warn;
 
 use super::core_loop::CoreLoop;
 use super::handlers::kv::declared_body::fit_kv_image;
+use super::handlers::kv::search_index::KvSearchTarget;
 use super::handlers::kv::transfer_compute::{TransferError, compute_transfer};
 use crate::data::executor::core_loop::write_note::KeyRepr;
 
@@ -175,6 +176,11 @@ impl CoreLoop {
                 self.replay_kv_write_refused("transfer", p.record_lsn, e);
                 return 0;
             }
+            self.sync_kv_key_search_replay(
+                KvSearchTarget::new(p.database_id, p.tenant_id, p.collection),
+                key,
+                p.record_lsn,
+            );
         }
         self.note_replay_write(
             p.database_id,
@@ -259,6 +265,8 @@ impl CoreLoop {
             self.replay_kv_write_refused("transfer_item", p.record_lsn, e.into());
             return (0, 0);
         }
+        let src_target = KvSearchTarget::new(p.database_id, p.tenant_id, p.source_collection);
+        let src_surrogate = self.kv_key_surrogate_for_search(src_target, p.item_key);
         self.kv_engine.delete(
             p.database_id,
             p.tenant_id,
@@ -266,6 +274,10 @@ impl CoreLoop {
             &[p.item_key.to_vec()],
             p.now_ms,
         );
+        if let Some(s) = src_surrogate {
+            let sys_to = self.bitemporal_ordinal();
+            self.remove_kv_row_search_replay(src_target, s, sys_to, p.record_lsn);
+        }
         if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
             database_id: p.database_id,
             tenant_id: p.tenant_id,
@@ -279,6 +291,11 @@ impl CoreLoop {
             self.replay_kv_write_refused("transfer_item", p.record_lsn, e);
             return (0, 0);
         }
+        self.sync_kv_key_search_replay(
+            KvSearchTarget::new(p.database_id, p.tenant_id, p.dest_collection),
+            p.dest_key,
+            p.record_lsn,
+        );
 
         self.note_replay_write(
             p.database_id,

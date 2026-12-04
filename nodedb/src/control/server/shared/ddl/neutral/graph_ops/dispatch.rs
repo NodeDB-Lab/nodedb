@@ -246,6 +246,7 @@ pub async fn dispatch_graph(
                         params,
                         linearizable,
                         temporal,
+                        txn_ctx,
                     },
                 )
                 .await,

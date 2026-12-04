@@ -14,6 +14,8 @@
 //! run here. The result is the protocol-neutral [`DdlResult`] over
 //! [`ShapedRows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -172,6 +174,14 @@ fn drop_org(
     Ok(status("DROP ORG"))
 }
 
+/// Columns of `show_orgs`.
+pub(crate) const SHOW_ORGS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("org_id", DdlColType::Text),
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("tenant_id", DdlColType::Text),
+    ColumnSpec::new("status", DdlColType::Text),
+];
+
 /// SHOW ORGS [IN TENANT <id>]
 pub fn show_orgs(
     state: &SharedState,
@@ -192,12 +202,7 @@ pub fn show_orgs(
 
     let orgs = state.orgs.list(tenant_filter);
 
-    let columns = vec![
-        "org_id".to_string(),
-        "name".to_string(),
-        "tenant_id".to_string(),
-        "status".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_ORGS_COLUMNS);
 
     let rows: Vec<_> = orgs
         .iter()
@@ -216,6 +221,14 @@ pub fn show_orgs(
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
+
+/// Columns of `show_members`.
+pub(crate) const SHOW_MEMBERS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("user_id", DdlColType::Text),
+    ColumnSpec::new("org_id", DdlColType::Text),
+    ColumnSpec::new("role", DdlColType::Text),
+    ColumnSpec::new("joined_at", DdlColType::Text),
+];
 
 /// SHOW MEMBERS OF ORG '<org_id>'
 pub fn show_members(
@@ -236,12 +249,7 @@ pub fn show_members(
     }
     let members = state.orgs.members_of(org_id);
 
-    let columns = vec![
-        "user_id".to_string(),
-        "org_id".to_string(),
-        "role".to_string(),
-        "joined_at".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_MEMBERS_COLUMNS);
 
     let rows: Vec<_> = members
         .iter()

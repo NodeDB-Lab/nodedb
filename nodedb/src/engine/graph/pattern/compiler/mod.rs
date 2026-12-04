@@ -17,6 +17,7 @@
 //! ```
 
 mod bindings;
+mod chain_nodes;
 mod clauses;
 mod helpers;
 mod parser;

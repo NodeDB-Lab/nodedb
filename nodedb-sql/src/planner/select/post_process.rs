@@ -18,8 +18,8 @@
 use crate::error::{Result, SqlError};
 use crate::planner::qualified_name;
 use crate::types::{
-    DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, LateralLoopPlan,
-    LateralTopKPlan, RangeScanPlan, RecursiveScanPlan, TextSearchPlan, TimeseriesScanPlan,
+    DocumentIndexLookupPlan, LateralLoopPlan, LateralTopKPlan, RangeScanPlan, RecursiveScanPlan,
+    TextSearchPlan, TimeseriesScanPlan,
 };
 use crate::types::{Projection, SortKey, SqlExpr, SqlPlan};
 
@@ -192,8 +192,6 @@ fn body_projection_mut(plan: &mut SqlPlan) -> Option<&mut Vec<Projection>> {
         | SqlPlan::MultiVectorSearch { projection, .. }
         | SqlPlan::SparseSearch { projection, .. }
         | SqlPlan::TextSearch(TextSearchPlan { projection, .. })
-        | SqlPlan::HybridSearch(HybridSearchPlan { projection, .. })
-        | SqlPlan::HybridSearchTriple(HybridSearchTriplePlan { projection, .. })
         | SqlPlan::SpatialScan { projection, .. }
         | SqlPlan::RecursiveScan(RecursiveScanPlan { projection, .. })
         | SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })

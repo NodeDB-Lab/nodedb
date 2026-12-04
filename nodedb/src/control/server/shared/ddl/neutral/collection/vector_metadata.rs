@@ -10,6 +10,8 @@
 //! [`ShapedRows`] (all-text columns, including `dimensions` /
 //! `strict_dimensions`).
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
 use nodedb_types::DatabaseId;
 use serde_json::{Map, Value as JsonValue};
@@ -167,6 +169,16 @@ pub async fn handle_set_vector_metadata(
     }])
 }
 
+/// Columns of `handle_show_vector_models`.
+pub(crate) const SHOW_VECTOR_MODELS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("column", DdlColType::Text),
+    ColumnSpec::new("model", DdlColType::Text),
+    ColumnSpec::new("dimensions", DdlColType::Text),
+    ColumnSpec::new("created_at", DdlColType::Text),
+    ColumnSpec::new("strict_dimensions", DdlColType::Text),
+];
+
 /// Handle `SHOW VECTOR MODELS` — list the current database's vector columns
 /// with their model metadata.
 pub fn handle_show_vector_models(
@@ -182,14 +194,7 @@ pub fn handle_show_vector_models(
         .list_vector_models(database_id.as_u64(), tenant_id)
         .map_err(|e| DdlError::from_error(&e))?;
 
-    let columns = vec![
-        "collection".to_string(),
-        "column".to_string(),
-        "model".to_string(),
-        "dimensions".to_string(),
-        "created_at".to_string(),
-        "strict_dimensions".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_VECTOR_MODELS_COLUMNS);
 
     let rows: Vec<Map<String, JsonValue>> = entries
         .iter()
@@ -222,6 +227,10 @@ pub fn handle_show_vector_models(
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
+
+/// Columns of `handle_vector_metadata_query`.
+pub(crate) const VECTOR_METADATA_QUERY_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("vector_metadata", DdlColType::Text)];
 
 /// Handle `SELECT VECTOR_METADATA('collection', 'column')` — return JSON.
 pub fn handle_vector_metadata_query(
@@ -256,7 +265,7 @@ pub fn handle_vector_metadata_query(
     row.insert("vector_metadata".to_string(), JsonValue::String(json));
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["vector_metadata".to_string()],
+        ColumnSpec::names(VECTOR_METADATA_QUERY_COLUMNS),
         vec![row],
     ))])
 }

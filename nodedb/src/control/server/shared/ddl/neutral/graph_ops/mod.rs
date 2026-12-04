@@ -25,3 +25,6 @@ pub mod support;
 pub mod traverse;
 
 pub use dispatch::dispatch_graph;
+
+pub(crate) use response::GRAPH_RESULT_COLUMNS;
+pub(crate) use stats::{GRAPH_STATS_COMPACT_COLUMNS, GRAPH_STATS_VERBOSE_COLUMNS};

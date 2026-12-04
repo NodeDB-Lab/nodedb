@@ -219,8 +219,14 @@ impl CoreLoop {
         // the bytes. A vector-primary sidecar and a schemaless document body
         // are both valid MessagePack maps with the same header, so sniffing
         // necessarily mis-reads one of them.
+        let non_sparse = self.is_non_sparse_collection(database_id, tid, collection);
         let format =
             self.sparse_body_format(DatabaseId::new(database_id), TenantId::new(tid), collection);
+        let body_format = if non_sparse {
+            crate::data::executor::sparse_body_format::SparseBodyFormatRef::Document
+        } else {
+            format.as_format_ref()
+        };
         let identity_column = self.identity_column(database_id, tid, collection);
         let mut rows: Vec<DocumentRow> = Vec::new();
         let mut surrogates: Vec<Surrogate> = Vec::new();
@@ -229,18 +235,23 @@ impl CoreLoop {
                 return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
             }
             let storage_key = nodedb_types::StorageKey::for_surrogate(surrogate);
-            let bytes_opt =
-                self.overlay_or_base_body(txn_id, &coll_key, &storage_key, || match at {
-                    None => self.current_row_body(database_id, tid, collection, &storage_key),
-                    Some(ordinal) => self.sparse.versioned_get_as_of(
-                        database_id,
-                        tid,
-                        collection,
-                        &storage_key,
-                        Some(ordinal),
-                        None,
-                    ),
-                })?;
+            let bytes_opt = self.overlay_or_base_body(txn_id, &coll_key, &storage_key, || {
+                if non_sparse {
+                    self.engine_row_body_at(database_id, tid, collection, &storage_key, at)
+                } else {
+                    match at {
+                        None => self.current_row_body(database_id, tid, collection, &storage_key),
+                        Some(ordinal) => self.sparse.versioned_get_as_of(
+                            database_id,
+                            tid,
+                            collection,
+                            &storage_key,
+                            Some(ordinal),
+                            None,
+                        ),
+                    }
+                }
+            })?;
             // A surrogate with no body was indexed for FTS without a document
             // write (FtsIndex frames synced from Lite). Its row is the
             // surrogate-derived key alone. Under a filter or RLS gate such a
@@ -249,13 +260,8 @@ impl CoreLoop {
                 Some(ref bytes) => {
                     // The image carries the row identity under the identity
                     // column, the same image the document scan returns.
-                    let image = text_row_image(
-                        &storage_key,
-                        bytes,
-                        format.as_format_ref(),
-                        &identity_column,
-                    )?;
-                    decode_scanned_row(bytes, Some(image.as_slice()), format.as_format_ref())?
+                    let image = text_row_image(&storage_key, bytes, body_format, &identity_column)?;
+                    decode_scanned_row(bytes, Some(image.as_slice()), body_format)?
                 }
                 None => serde_json::Value::Object(serde_json::Map::new()),
             };

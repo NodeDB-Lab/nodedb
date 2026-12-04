@@ -6,5 +6,7 @@ mod create;
 mod manage;
 mod parse;
 
+pub(crate) use create::CREATE_API_KEY_COLUMNS;
 pub use create::create_api_key;
+pub(crate) use manage::LIST_API_KEYS_COLUMNS;
 pub use manage::{list_api_keys, revoke_api_key};

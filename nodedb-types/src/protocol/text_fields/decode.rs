@@ -307,6 +307,15 @@ impl<'a> zerompk::FromMessagePack<'a> for TextFields {
                 FID_VALID_UNTIL_MS => {
                     out.valid_until_ms = Some(reader.read_i64()?);
                 }
+                FID_BM25_QUERY => {
+                    out.bm25_query = Some(reader.read_string()?.into_owned());
+                }
+                FID_BM25_FIELD => {
+                    out.bm25_field = Some(reader.read_string()?.into_owned());
+                }
+                FID_TEXT_K => {
+                    out.text_k = Some(reader.read_f64()?);
+                }
                 // A field ID the encoder never writes is a malformed frame.
                 unknown => {
                     return Err(zerompk::Error::UnknownKey(format!(

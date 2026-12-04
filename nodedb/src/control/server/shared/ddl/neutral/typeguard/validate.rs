@@ -15,12 +15,21 @@ use nodedb_types::{DatabaseId, Value};
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 use crate::data::executor::response_codec::{RowContext, decode_row_payload_value};
 use crate::types::TraceId;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `VALIDATE TYPEGUARD`: one row per violation.
+pub(crate) const VALIDATE_TYPEGUARD_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("document_id", DdlColType::Text),
+    ColumnSpec::new("field", DdlColType::Text),
+    ColumnSpec::new("violation", DdlColType::Text),
+];
 
 /// Handle `VALIDATE TYPEGUARD ON <collection>`.
 ///
@@ -45,11 +54,7 @@ pub async fn validate_typeguard(
             super::parse::err("42P01", &format!("collection '{coll_name}' not found"))
         })?;
 
-    let columns = vec![
-        "document_id".to_string(),
-        "field".to_string(),
-        "violation".to_string(),
-    ];
+    let columns = ColumnSpec::names(VALIDATE_TYPEGUARD_COLUMNS);
 
     if coll.type_guards.is_empty() {
         // No type guards — return empty result.

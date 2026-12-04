@@ -10,7 +10,7 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::bridge::envelope::{ErrorCode, Response, Status};
-use crate::control::server::response_shape::types::ShapedRows;
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, TraceId, VShardId};
 use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
@@ -227,6 +227,19 @@ pub async fn drop_in_engine(
     Ok(())
 }
 
+/// The column of `SELECT RANK(index, key)`.
+pub(crate) const RANK_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("rank", DdlColType::Text)];
+
+/// The column of `SELECT SORTED_COUNT(index)`.
+pub(crate) const SORTED_COUNT_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("sorted_count", DdlColType::Text)];
+
+/// The columns of `TOPK` and `RANGE`: each row is one ranked key.
+pub(crate) const RANKED_KEYS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("rank", DdlColType::Text),
+    ColumnSpec::new("key", DdlColType::Text),
+];
+
 /// A read's reply as a single-row JSON response.
 pub(super) fn respond_json(resp: &Response, col_name: &str) -> Vec<DdlResult> {
     let payload_text = crate::data::executor::response_codec::decode_payload_to_json(&resp.payload);
@@ -261,7 +274,7 @@ pub(super) fn respond_rows(resp: &Response) -> Result<Vec<DdlResult>, DdlError> 
     }
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["rank".to_string(), "key".to_string()],
+        ColumnSpec::names(RANKED_KEYS_COLUMNS),
         rows,
     ))])
 }

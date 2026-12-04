@@ -207,6 +207,9 @@ impl KvEngine {
         at: i64,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return Vec::new();
+        }
         self.tables.get(&tkey).map_or_else(Vec::new, |table| {
             table
                 .rows_at(at, wall_ms_at(at), None)
@@ -219,8 +222,9 @@ impl KvEngine {
     /// Whether this core holds a table for `collection`: a KV collection
     /// with at least one stored version, live or ended.
     pub fn has_collection(&self, database_id: u64, tenant_id: u64, collection: &str) -> bool {
-        self.tables
-            .contains_key(&table_key(database_id, tenant_id, collection))
+        let tkey = table_key(database_id, tenant_id, collection);
+        self.table_identity_matches(tkey, database_id, tenant_id, collection)
+            && self.tables.contains_key(&tkey)
     }
 
     /// The wall-clock millisecond a read at ordinal `at` judges expiry

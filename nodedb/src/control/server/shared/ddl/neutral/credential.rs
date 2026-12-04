@@ -23,6 +23,7 @@ use crate::control::security::source_credential::{
     CredentialKind, CredentialSecret, StoredCredential, seal_secret,
 };
 use crate::control::server::response_shape::types::ShapedRows;
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType};
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
@@ -132,6 +133,14 @@ pub async fn drop_credential(
     Ok(status(COMMAND))
 }
 
+/// Columns of `SHOW CREDENTIALS`.
+pub(crate) const SHOW_CREDENTIALS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("type", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+    ColumnSpec::new("created_at_ms", DdlColType::Text),
+];
+
 /// Handle `SHOW CREDENTIALS`: name, type, owner and creation time.
 pub fn show_credentials(
     state: &SharedState,
@@ -142,9 +151,7 @@ pub fn show_credentials(
         .credentials
         .catalog()
         .list_credentials(identity.tenant_id.as_u64())?;
-    let columns = ["name", "type", "owner", "created_at_ms"]
-        .map(str::to_string)
-        .to_vec();
+    let columns = ColumnSpec::names(SHOW_CREDENTIALS_COLUMNS);
     let rows = rows
         .iter()
         .map(|row| {

@@ -12,7 +12,7 @@ use serde_json::{Map, Value as JsonValue};
 use crate::bridge::envelope::Status;
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::{AuthenticatedIdentity, Permission};
-use crate::control::server::response_shape::types::ShapedRows;
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TraceId, VShardId};
@@ -215,6 +215,26 @@ pub(crate) fn error_to_ddl(error: &crate::Error) -> DdlError {
     }
 }
 
+/// The column of `SELECT KV_INCR(...)`: the function name in lower case.
+pub(crate) const KV_INCR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_incr", DdlColType::Text)];
+
+/// The column of `SELECT KV_DECR(...)`: the function name in lower case.
+pub(crate) const KV_DECR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_decr", DdlColType::Text)];
+
+/// The column of `SELECT KV_INCR_FLOAT(...)`: the function name in lower case.
+pub(crate) const KV_INCR_FLOAT_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("kv_incr_float", DdlColType::Text)];
+
+/// The column of `SELECT KV_CAS(...)`: the function name in lower case.
+pub(crate) const KV_CAS_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_cas", DdlColType::Text)];
+
+/// The column of `SELECT KV_GETSET(...)`: the function name in lower case.
+pub(crate) const KV_GETSET_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("kv_getset", DdlColType::Text)];
+
+/// The column of `SELECT TRANSFER(...)`: the function name in lower case.
+pub(crate) const TRANSFER_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("transfer", DdlColType::Text)];
+
 /// Build a single-text-column row set carrying `text` under `col`.
 pub(crate) fn single_text_col(col: &str, text: String) -> DdlResult {
     let mut row = Map::new();
@@ -395,5 +415,20 @@ mod tests {
         assert_eq!(name_arg("Counters").unwrap(), "counters");
         assert_eq!(name_arg("\"Counters\"").unwrap(), "Counters");
         assert!(name_arg("bad-name").is_err());
+    }
+
+    /// The dispatcher names its column after the function. The declared lists
+    /// carry the same names for Describe.
+    #[test]
+    fn declared_columns_are_the_lower_case_function_names() {
+        assert_eq!(KV_INCR_COLUMNS[0].name, "KV_INCR".to_lowercase());
+        assert_eq!(KV_DECR_COLUMNS[0].name, "KV_DECR".to_lowercase());
+        assert_eq!(
+            KV_INCR_FLOAT_COLUMNS[0].name,
+            "KV_INCR_FLOAT".to_lowercase()
+        );
+        assert_eq!(KV_CAS_COLUMNS[0].name, "KV_CAS".to_lowercase());
+        assert_eq!(KV_GETSET_COLUMNS[0].name, "KV_GETSET".to_lowercase());
+        assert_eq!(TRANSFER_COLUMNS[0].name, "TRANSFER".to_lowercase());
     }
 }

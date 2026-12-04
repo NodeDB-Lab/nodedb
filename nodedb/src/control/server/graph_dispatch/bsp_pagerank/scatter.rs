@@ -134,6 +134,7 @@ pub(super) async fn scatter_superstep(
                     plan,
                     version_set: &version_set,
                     linearizable,
+                    txn_id: None,
                 },
             )
             .await?;

@@ -17,7 +17,9 @@ use crate::engine::graph::pattern::executor::types::{
 };
 use crate::engine::graph::pattern::executor::varlen_named::{self, NameOrId};
 
-use super::binding::{bind_node, binding_compatible, resolve_binding};
+use super::binding::{
+    bind_node, bind_unnamed_parts, bind_unnamed_source, binding_compatible, resolve_binding,
+};
 
 /// Execute a single triple `(src)-[edge]->(dst)` against a binding row.
 ///
@@ -102,6 +104,12 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                 // be dropped by a `WHERE`/projection that references it.
                 let mut source_row = input_row.clone();
                 bind_node(&mut source_row, &triple.src, csr, src_id);
+                bind_unnamed_source(
+                    &mut source_row,
+                    triple,
+                    triple_idx,
+                    csr.node_name_raw(src_id),
+                );
                 state.record_truncation(VarLenResume {
                     triple_idx,
                     source_row,
@@ -119,6 +127,12 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
             if !expansion.boundary.is_empty() && state.is_remote_node.is_some() {
                 let mut source_row = input_row.clone();
                 bind_node(&mut source_row, &triple.src, csr, src_id);
+                bind_unnamed_source(
+                    &mut source_row,
+                    triple,
+                    triple_idx,
+                    csr.node_name_raw(src_id),
+                );
                 varlen_named::record_boundary_resumes(
                     state,
                     triple_idx,
@@ -134,6 +148,14 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                 let mut row = input_row.clone();
                 bind_node(&mut row, &triple.src, csr, src_id);
                 bind_node(&mut row, &triple.dst, csr, dst_id);
+                bind_unnamed_parts(
+                    &mut row,
+                    triple,
+                    triple_idx,
+                    csr.node_name_raw(src_id),
+                    csr.node_name_raw(dst_id),
+                    None,
+                );
                 if let Some(ref edge_name) = triple.edge.name {
                     row.insert(edge_name.clone(), Value::String(path));
                 }
@@ -151,6 +173,14 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                         let mut row = input_row.clone();
                         bind_node(&mut row, &triple.src, csr, src_id);
                         bind_node(&mut row, &triple.dst, csr, dst_id);
+                        bind_unnamed_parts(
+                            &mut row,
+                            triple,
+                            triple_idx,
+                            csr.node_name_raw(src_id),
+                            csr.node_name_raw(dst_id),
+                            None,
+                        );
                         if let Some(ref edge_name) = triple.edge.name {
                             row.insert(edge_name.clone(), Value::String(path));
                         }
@@ -163,6 +193,14 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                         let mut row = input_row.clone();
                         bind_node(&mut row, &triple.src, csr, src_id);
                         overlay_expand::bind_name(&mut row, &triple.dst, &dst_name);
+                        bind_unnamed_parts(
+                            &mut row,
+                            triple,
+                            triple_idx,
+                            csr.node_name_raw(src_id),
+                            &dst_name,
+                            None,
+                        );
                         if let Some(ref edge_name) = triple.edge.name {
                             row.insert(edge_name.clone(), Value::String(path));
                         }
@@ -247,6 +285,14 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                 let mut row = input_row.clone();
                 bind_node(&mut row, &triple.src, csr, src_id);
                 bind_node(&mut row, &triple.dst, csr, dst_id);
+                bind_unnamed_parts(
+                    &mut row,
+                    triple,
+                    triple_idx,
+                    csr.node_name_raw(src_id),
+                    csr.node_name_raw(dst_id),
+                    Some(csr.label_name(lid)),
+                );
                 if let Some(ref edge_name) = triple.edge.name {
                     let src_name = csr.node_name_raw(src_id);
                     let dst_name = csr.node_name_raw(dst_id);
@@ -286,6 +332,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     use crate::engine::graph::pattern::compiler::parse;
     use crate::engine::graph::pattern::executor::core::{MatchExecCtx, execute, rows_to_msgpack};
     use crate::engine::graph::pattern::executor::expansion;
+    use crate::engine::graph::pattern::executor::late_tail::execute_and_finish;
     use crate::engine::graph::pattern::executor::predicates::{
         PropertyLookup, check_property_for_test as check,
     };
@@ -618,10 +665,10 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let (mut csr, store, _dir) = make_social_graph();
         let (sparse, _sdir) = make_sparse();
         // Assign surrogates: alice=1, bob=2, carol=3, dave=4.
-        csr.set_node_surrogate("alice", Surrogate::new(1));
-        csr.set_node_surrogate("bob", Surrogate::new(2));
-        csr.set_node_surrogate("carol", Surrogate::new(3));
-        csr.set_node_surrogate("dave", Surrogate::new(4));
+        csr.set_node_surrogate("col", "alice", Surrogate::new(1));
+        csr.set_node_surrogate("col", "bob", Surrogate::new(2));
+        csr.set_node_surrogate("col", "carol", Surrogate::new(3));
+        csr.set_node_surrogate("col", "dave", Surrogate::new(4));
         // Build the lookup AFTER mutating the CSR so the immutable borrow does
         // not overlap the surrogate assignments above.
         let props = props_for(&sparse, &csr);
@@ -930,8 +977,8 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let (sparse, _sdir) = make_sparse();
         // alice/bob share their surrogate with their stored document (the real
         // keying): node → surrogate → StorageKey → sparse.
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
-        csr.set_node_surrogate("bob", nodedb_types::Surrogate::new(2));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "bob", nodedb_types::Surrogate::new(2));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -948,7 +995,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a.age = '30' RETURN a, b").unwrap();
         assert_eq!(query.collection.as_deref(), Some("col"));
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -960,8 +1007,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1, "only alice(age=30) matches");
         assert_eq!(rows[0]["a"], s("alice"));
@@ -978,7 +1024,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
 
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "carol")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let ms = 1_700_000_000_123_i64;
         let before = ms * nodedb_types::NANOS_PER_MS + 1;
         let cut = before + 1;
@@ -1019,7 +1065,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 },
                 ..props_for(&sparse, &csr)
             };
-            execute(
+            execute_and_finish(
                 &query,
                 MatchExecCtx {
                     csr: &csr,
@@ -1032,7 +1078,6 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 },
             )
             .unwrap()
-            .rows
             .len()
         };
         assert_eq!(admins_at(Some(cut)), 1, "the version before the cut holds");
@@ -1046,7 +1091,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     fn property_equals_no_match_returns_empty() {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "carol")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -1056,7 +1101,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
 
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a.age = '99' RETURN a, b").unwrap();
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1068,8 +1113,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
         assert!(rows.is_empty(), "no node has age=99; got {rows:?}");
     }
 
@@ -1083,8 +1127,8 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         // Both nodes have a surrogate, but only alice has a document stored at
         // its surrogate key; bob's surrogate resolves to no stored row → fetch
         // returns None → bob is excluded.
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
-        csr.set_node_surrogate("bob", nodedb_types::Surrogate::new(2));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "bob", nodedb_types::Surrogate::new(2));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -1094,7 +1138,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
 
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a.age >= '20' RETURN a, b").unwrap();
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1106,8 +1150,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
         assert_eq!(rows.len(), 1, "bob has no document so is excluded");
         assert_eq!(rows[0]["a"], s("alice"));
     }
@@ -1140,7 +1183,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let query = parse("MATCH (a)-[:KNOWS]->(b) WHERE a.age = '30' RETURN a, b").unwrap();
         assert_eq!(query.collection, None);
 
-        let result = execute(
+        let result = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1169,7 +1212,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let (sparse, _sdir) = make_sparse();
         // alice has a surrogate + document; "ghost" is unknown to the CSR so its
         // surrogate resolves to None → missing-document branch.
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         put_node_doc(
             &sparse,
             nodedb_types::Surrogate::new(1),
@@ -1208,7 +1251,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     fn property_projection_returns_stored_values() {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "bob")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -1223,7 +1266,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a = 'alice' RETURN a.name, a.age, b")
                 .unwrap();
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1235,8 +1278,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["a.name"], s("Alice"), "string property projected");
@@ -1259,13 +1301,13 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "bob")]);
         let (sparse, _sdir) = make_sparse();
         // alice has a surrogate but NO document stored at its key → fetch None.
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
 
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a = 'alice' RETURN a.name").unwrap();
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1277,8 +1319,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["a.name"], Value::Null, "absent document → NULL");
@@ -1290,7 +1331,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     fn property_projection_missing_field_is_null() {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "bob")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -1301,7 +1342,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a = 'alice' RETURN a.age").unwrap();
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1313,8 +1354,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["a.age"], Value::Null, "missing field → NULL");
@@ -1348,7 +1388,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let query = parse("MATCH (a)-[:KNOWS]->(b) WHERE a = 'alice' RETURN a.name").unwrap();
         assert_eq!(query.collection, None);
 
-        let result = execute(
+        let result = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1372,7 +1412,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
     fn property_projection_alias_and_identity() {
         let (mut csr, store, _dir) = make_csr(&[("alice", "KNOWS", "bob")]);
         let (sparse, _sdir) = make_sparse();
-        csr.set_node_surrogate("alice", nodedb_types::Surrogate::new(1));
+        csr.set_node_surrogate("col", "alice", nodedb_types::Surrogate::new(1));
         let props = props_for(&sparse, &csr);
         put_node_doc(
             &sparse,
@@ -1384,7 +1424,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a = 'alice' RETURN a.name AS who, a")
                 .unwrap();
 
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1396,8 +1436,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["who"], s("Alice"), "property keyed by alias");
@@ -1466,7 +1505,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
             [(1u32, "alice", "Alice", 30i64), (2, "carol", "Carol", 19)]
         {
             let surrogate = nodedb_types::Surrogate::new(id);
-            csr.set_node_surrogate(node_name, surrogate);
+            csr.set_node_surrogate("col", node_name, surrogate);
             let tuple = encoder
                 .encode(&[
                     Value::String(node_name.into()),
@@ -1493,7 +1532,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
         let query =
             parse("MATCH (a)-[:KNOWS]->(b) IN 'col' WHERE a.age >= 25 RETURN a.name, a.age")
                 .unwrap();
-        let rows = execute(
+        let rows = execute_and_finish(
             &query,
             MatchExecCtx {
                 csr: &csr,
@@ -1505,8 +1544,7 @@ pub(in crate::engine::graph::pattern::executor) mod tests {
                 overlay: None,
             },
         )
-        .unwrap()
-        .rows;
+        .unwrap();
 
         assert_eq!(rows.len(), 1, "only alice has age >= 25: {rows:?}");
         assert_eq!(rows[0]["a.name"], s("Alice"));
