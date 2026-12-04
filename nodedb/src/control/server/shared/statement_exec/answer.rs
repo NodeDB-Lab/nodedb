@@ -32,6 +32,18 @@ pub(crate) struct StatementAnswer {
     pub(crate) last_lsn: u64,
 }
 
+impl StatementAnswer {
+    /// An empty answer for a planned statement that emitted no tasks.
+    pub(crate) fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            warnings: Vec::new(),
+            tag: None,
+            last_lsn: 0,
+        }
+    }
+}
+
 /// One statement's answer, accumulated across its tasks.
 pub(crate) struct StatementFold {
     rows: Vec<ShapedRows>,

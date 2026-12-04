@@ -165,6 +165,23 @@ impl<'s> OpenSystemTxn<'s> {
         })
     }
 
+    /// Bind this connection scope's read session to the owned session, so
+    /// `read_scope::current_txn_id()` and `read_scope::current_sequence_values()`
+    /// resolve during statements run inside an owned system transaction.
+    pub(crate) fn enter_read_scope(
+        &self,
+    ) -> Option<crate::control::server::shared::session::read_scope::ReadConsistencyScope> {
+        match self.session.as_ref()? {
+            TxnSession::Owned(scope) => {
+                Some(crate::control::server::shared::session::read_scope::enter(
+                    scope.sessions_arc(),
+                    scope.session_id(),
+                ))
+            }
+            TxnSession::Joined { .. } => None,
+        }
+    }
+
     /// Stage one planned statement now. A statement carrying a write the
     /// transaction cannot buffer is refused before any of its tasks runs.
     /// `index` in a returned error counts tasks within this statement.

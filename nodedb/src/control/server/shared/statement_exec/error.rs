@@ -11,6 +11,7 @@ use crate::types::TenantId;
 use super::StatementMap;
 
 /// Why a statement stopped. Each protocol renders it in its own error shape.
+#[derive(Debug)]
 pub(crate) enum StatementError {
     /// A Control-Plane error.
     Error(crate::Error),

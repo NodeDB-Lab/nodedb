@@ -64,4 +64,16 @@ impl SessionSequenceValues {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
     }
+
+    /// Copy every recorded sequence value from `source` into `self`.
+    pub fn copy_from(&self, source: &SessionSequenceValues) {
+        let entries: Vec<(String, i64)> = {
+            let guard = source.values.lock().unwrap_or_else(|p| p.into_inner());
+            guard.iter().map(|(k, v)| (k.clone(), *v)).collect()
+        };
+        let mut target = self.values.lock().unwrap_or_else(|p| p.into_inner());
+        for (k, v) in entries {
+            target.insert(k, v);
+        }
+    }
 }
