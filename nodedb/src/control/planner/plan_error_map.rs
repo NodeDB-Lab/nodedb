@@ -37,9 +37,12 @@ pub(crate) fn map_plan_error(
         }
         // Two typed operands with no comparison operator between them:
         // `42883`, as PostgreSQL gives it.
-        nodedb_sql::SqlError::UndefinedOperator { .. } => crate::Error::UndefinedOperator {
-            detail: error.to_string(),
-        },
+        nodedb_sql::SqlError::UndefinedOperator { .. }
+        | nodedb_sql::SqlError::UndefinedFunctionSignature { .. } => {
+            crate::Error::UndefinedOperator {
+                detail: error.to_string(),
+            }
+        }
         // A per-row sequence accessor and a search function outside its
         // search plan are refusals, not syntax errors, so they keep SQLSTATE
         // `0A000` rather than the syntax class `42601`.

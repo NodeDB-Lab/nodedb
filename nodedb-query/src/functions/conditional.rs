@@ -2,7 +2,7 @@
 
 //! Conditional scalar functions: coalesce, nullif, greatest, least.
 
-use crate::value_ops::compare_values;
+use crate::value_ops::{coerced_eq, compare_values};
 use nodedb_types::Value;
 
 pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Value> {
@@ -16,7 +16,7 @@ pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Value> {
             Value::Null
         }
         "nullif" => {
-            if args.len() >= 2 && args[0] == args[1] {
+            if args.len() >= 2 && coerced_eq(&args[0], &args[1]) {
                 Value::Null
             } else {
                 args.first().cloned().unwrap_or(Value::Null)

@@ -28,8 +28,6 @@ const INT64_ONLY: &[ColumnType] = &[ColumnType::Int64];
 
 const VECTOR_ONLY: &[ColumnType] = &[ColumnType::Vector(0)];
 
-const TIMESTAMP_TYPES: &[ColumnType] = &[ColumnType::Timestamp, ColumnType::Timestamptz];
-
 const ARRAY_ONLY: &[ColumnType] = &[ColumnType::Array];
 
 // ── Helper constructors ──────────────────────────────────────────────────────
@@ -151,7 +149,7 @@ pub static GRAPH_SCORE_ARGS: &[ArgTypeSpec] =
 
 // ── Timeseries ────────────────────────────────────────────────────────────────
 
-pub static TIME_BUCKET_ARGS: &[ArgTypeSpec] = &[any("interval"), typed("ts", TIMESTAMP_TYPES)];
+pub static TIME_BUCKET_ARGS: &[ArgTypeSpec] = &[any("interval"), any("ts")];
 
 pub static TS_PERCENTILE_ARGS: &[ArgTypeSpec] = &[any("expr"), typed("percentile", FLOAT64_ONLY)];
 
@@ -268,7 +266,7 @@ pub static PG_TO_TSQUERY_ARGS: &[ArgTypeSpec] = &[typed("config", TEXT), typed("
 pub static PG_TS_RANK_ARGS: &[ArgTypeSpec] = &[
     any("tsvector"),
     any("tsquery"),
-    typed("weights", FLOAT64_ONLY),
+    any("weights"),
     typed("normalization", INT64_ONLY),
 ];
 
@@ -356,7 +354,7 @@ pub static DATE_PART_ARGS: &[ArgTypeSpec] = &[typed("part", TEXT), any("ts")];
 
 /// `date_add(ts, duration)` / `datetime_add(ts, duration)` /
 /// `date_sub(ts, duration)` / `datetime_sub(ts, duration)`.
-pub static DATE_ARITH_ARGS: &[ArgTypeSpec] = &[any("ts"), typed("duration", TEXT)];
+pub static DATE_ARITH_ARGS: &[ArgTypeSpec] = &[any("ts"), any("duration")];
 
 /// `date_diff(ts1, ts2)` / `datediff(ts1, ts2)`.
 pub static DATE_DIFF_ARGS: &[ArgTypeSpec] = &[any("ts1"), any("ts2")];

@@ -138,7 +138,10 @@ fn buffer(
     let def = ctx
         .resolve(g.srid)
         .map_err(|source| EvalError::Crs { function, source })?;
-    let out = nodedb_spatial::ops::buffer(g.geometry(), distance, segments_arg(args, 2), &def)
+    let Some(segments) = segments_arg(args, 2, function)? else {
+        return Ok(Value::Null);
+    };
+    let out = nodedb_spatial::ops::buffer(g.geometry(), distance, segments, &def)
         .map_err(|e| geometry_fault(function, e))?;
     Ok(Value::Geometry(g.with_geometry(out)))
 }

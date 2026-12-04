@@ -206,26 +206,38 @@ fn convert_window_args(
     name: &str,
     scope: &TableScope,
 ) -> Result<Vec<SqlExpr>> {
-    let ast::FunctionArguments::List(list) = &func.args else {
-        return Ok(Vec::new());
-    };
-
-    let mut args = Vec::with_capacity(list.args.len());
-    for arg in &list.args {
-        match arg {
-            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
-                args.push(convert_expr(e, &ColumnScope::Relations(scope))?)
+    let mut args = match &func.args {
+        ast::FunctionArguments::List(list) => {
+            let mut args = Vec::with_capacity(list.args.len());
+            for arg in &list.args {
+                match arg {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
+                        args.push(convert_expr(e, &ColumnScope::Relations(scope))?)
+                    }
+                    // `COUNT(*) OVER (...)` — a wildcard carries no value to evaluate.
+                    // The evaluator counts frame rows when no argument is present.
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard)
+                        if name == "count" && list.args.len() == 1 =>
+                    {
+                        args.push(SqlExpr::Wildcard)
+                    }
+                    other => {
+                        return Err(SqlError::Unsupported {
+                            detail: format!("argument form in '{name}() OVER (...)': {other:?}"),
+                        });
+                    }
+                }
             }
-            // `COUNT(*) OVER (...)` — a wildcard carries no value to evaluate.
-            // The evaluator counts frame rows when no argument is present.
-            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => {}
-            other => {
-                return Err(SqlError::Unsupported {
-                    detail: format!("argument form in '{name}() OVER (...)': {other:?}"),
-                });
-            }
+            args
         }
-    }
+        _ => Vec::new(),
+    };
+    crate::planner::compare_type::type_function_call(
+        name,
+        &mut args,
+        &ColumnScope::Relations(scope),
+    )?;
+    args.retain(|a| !matches!(a, SqlExpr::Wildcard));
     Ok(args)
 }
 
@@ -432,5 +444,79 @@ mod tests {
         let specs = extract_window_functions(&select, &reg, &open_scope("ticks")).unwrap();
         assert_eq!(specs[0].partition_by.len(), 1);
         assert_eq!(specs[0].order_by.len(), 1);
+    }
+
+    fn strict_typed_scope() -> TableScope {
+        use crate::resolver::columns::ResolvedTable;
+        use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlDataType};
+
+        let col = |name: &str, data_type: SqlDataType| ColumnInfo {
+            name: name.into(),
+            data_type,
+            nullable: true,
+            is_primary_key: false,
+            default: None,
+            raw_type: None,
+            int_width: None,
+            float_width: None,
+        };
+        let info = CollectionInfo {
+            name: "t".into(),
+            engine: EngineType::DocumentStrict,
+            columns: vec![col("id", SqlDataType::Int64), col("g", SqlDataType::String)],
+            primary_key: None,
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
+            text_indexes: None,
+        };
+        TableScope::single(ResolvedTable {
+            name: info.name.clone(),
+            alias: None,
+            info,
+        })
+        .expect("single-relation scope")
+    }
+
+    #[test]
+    fn window_args_validate_types_and_coerce_untyped_literals() {
+        let reg = FunctionRegistry::new();
+        let scope = strict_typed_scope();
+
+        let bad_sum = select_of("SELECT sum(g) OVER () FROM t");
+        assert!(matches!(
+            extract_window_functions(&bad_sum, &reg, &scope),
+            Err(SqlError::UndefinedFunctionSignature { .. })
+        ));
+
+        let bad_arity = select_of("SELECT row_number(1) OVER () FROM t");
+        assert!(matches!(
+            extract_window_functions(&bad_arity, &reg, &scope),
+            Err(SqlError::UndefinedFunctionSignature { .. })
+        ));
+
+        let bad_ntile = select_of("SELECT ntile('bad') OVER () FROM t");
+        assert!(matches!(
+            extract_window_functions(&bad_ntile, &reg, &scope),
+            Err(SqlError::InvalidTextRepresentation { .. })
+        ));
+
+        let coerced_lag = select_of("SELECT lag(id, '1') OVER (ORDER BY id) AS prev FROM t");
+        let specs = extract_window_functions(&coerced_lag, &reg, &scope).unwrap();
+        assert!(matches!(
+            specs[0].args.as_slice(),
+            [
+                SqlExpr::Column { .. },
+                SqlExpr::Literal(crate::types::SqlValue::Int(1))
+            ]
+        ));
+
+        let count_star = select_of("SELECT count(*) OVER () AS c FROM t");
+        let specs = extract_window_functions(&count_star, &reg, &scope).unwrap();
+        assert!(specs[0].args.is_empty());
     }
 }

@@ -19,41 +19,69 @@
 
 use nodedb_types::Value;
 
+use super::super::shared::{req_int_arg, req_num_arg, req_text_arg};
+use crate::expr::EvalError;
+
 /// Dispatch entry for PG FTS functions.  Returns `None` for unrecognised names.
-pub fn try_eval_fts(name: &str, args: &[Value]) -> Option<Value> {
+pub fn try_eval_fts(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
     match name {
         "pg_fts_match" => Some(eval_pg_fts_match(args)),
-        "pg_to_tsquery" | "pg_plainto_tsquery" | "pg_websearch_to_tsquery" => {
-            Some(eval_tsquery_passthrough(args))
+        "pg_to_tsquery" => Some(eval_tsquery_passthrough("pg_to_tsquery", args)),
+        "pg_plainto_tsquery" => Some(eval_tsquery_passthrough("pg_plainto_tsquery", args)),
+        "pg_websearch_to_tsquery" => {
+            Some(eval_tsquery_passthrough("pg_websearch_to_tsquery", args))
         }
-        "pg_phraseto_tsquery" => {
-            // Phrase queries are unsupported.  Return Null so that filter
-            // expressions on unsupported query types produce no matches
-            // rather than a runtime error at the row-scan layer.
-            Some(Value::Null)
-        }
-        "pg_to_tsvector" => {
-            // tsvector cast — just return the text value unchanged.
-            Some(
-                args.last()
-                    .and_then(|v| {
-                        if let Value::String(s) = v {
-                            Some(Value::String(s.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(Value::Null),
-            )
-        }
-        "pg_ts_rank" => {
-            // ts_rank maps to BM25 score; at the scalar level we return 0.0
-            // (actual scoring happens in the BM25 search path, not here).
-            Some(Value::Float(0.0))
-        }
+        "pg_phraseto_tsquery" => Some(eval_phraseto_tsquery(args)),
+        "pg_to_tsvector" => Some(eval_to_tsvector(args)),
+        "pg_ts_rank" => Some(eval_pg_ts_rank(args)),
         "pg_ts_headline" => Some(eval_pg_ts_headline(args)),
         _ => None,
     }
+}
+
+fn eval_phraseto_tsquery(args: &[Value]) -> Result<Value, EvalError> {
+    for idx in 0..args.len().min(2) {
+        req_text_arg(args, idx, "pg_phraseto_tsquery")?;
+    }
+    Ok(Value::Null)
+}
+
+fn eval_to_tsvector(args: &[Value]) -> Result<Value, EvalError> {
+    if args.is_empty() {
+        return Ok(Value::Null);
+    }
+    if args.len() >= 2 {
+        if req_text_arg(args, 0, "pg_to_tsvector")?.is_none() {
+            return Ok(Value::Null);
+        }
+        return req_text_arg(args, 1, "pg_to_tsvector")
+            .map(|opt| opt.map_or(Value::Null, Value::String));
+    }
+    req_text_arg(args, 0, "pg_to_tsvector").map(|opt| opt.map_or(Value::Null, Value::String))
+}
+
+fn eval_pg_ts_rank(args: &[Value]) -> Result<Value, EvalError> {
+    if args.len() < 2 {
+        return Ok(Value::Null);
+    }
+    if req_text_arg(args, 0, "pg_ts_rank")?.is_none()
+        || req_text_arg(args, 1, "pg_ts_rank")?.is_none()
+    {
+        return Ok(Value::Null);
+    }
+    if let Some(weights) = args.get(2) {
+        match weights {
+            Value::Null => return Ok(Value::Null),
+            Value::Array(_) => {}
+            _ => {
+                req_num_arg(args, 2, "pg_ts_rank")?;
+            }
+        }
+    }
+    if args.len() >= 4 && req_int_arg(args, 3, "pg_ts_rank")?.is_none() {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Float(0.0))
 }
 
 /// `pg_fts_match(document_text, tsquery_text)` → Bool.
@@ -64,20 +92,19 @@ pub fn try_eval_fts(name: &str, args: &[Value]) -> Option<Value> {
 ///
 /// This is the scalar fallback used when there is no BM25 index; the indexed
 /// path is handled by `SearchTrigger::TextMatch` in the planner.
-fn eval_pg_fts_match(args: &[Value]) -> Value {
-    let doc = match args.first() {
-        Some(Value::String(s)) => s.to_ascii_lowercase(),
-        _ => return Value::Null,
+fn eval_pg_fts_match(args: &[Value]) -> Result<Value, EvalError> {
+    let Some(doc) = req_text_arg(args, 0, "pg_fts_match")? else {
+        return Ok(Value::Null);
     };
-    let query = match args.get(1) {
-        Some(Value::String(s)) => s.clone(),
-        _ => return Value::Null,
+    let Some(query) = req_text_arg(args, 1, "pg_fts_match")? else {
+        return Ok(Value::Null);
     };
+    let doc = doc.to_ascii_lowercase();
     let terms = extract_terms(&query);
     if terms.is_empty() {
-        return Value::Bool(false);
+        return Ok(Value::Bool(false));
     }
-    Value::Bool(terms.iter().all(|t| doc.contains(t.as_str())))
+    Ok(Value::Bool(terms.iter().all(|t| doc.contains(t.as_str()))))
 }
 
 /// Extract searchable terms from a tsquery string by stripping operators.
@@ -95,36 +122,36 @@ fn extract_terms(query: &str) -> Vec<String> {
 /// These functions produce a tsquery text value.  The last argument is the
 /// query string (optional first argument is the language, which is ignored at
 /// the scalar layer — language configuration is handled at the index level).
-fn eval_tsquery_passthrough(args: &[Value]) -> Value {
-    // If 2 args, first is language (ignored), second is query text.
-    // If 1 arg, it is the query text.
-    let query_val = if args.len() >= 2 {
-        args.get(1)
-    } else {
-        args.first()
-    };
-    match query_val {
-        Some(Value::String(s)) => Value::String(s.clone()),
-        _ => Value::Null,
+fn eval_tsquery_passthrough(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
+    if args.is_empty() {
+        return Ok(Value::Null);
     }
+    if args.len() >= 2 {
+        if req_text_arg(args, 0, function)?.is_none() {
+            return Ok(Value::Null);
+        }
+        return req_text_arg(args, 1, function).map(|opt| opt.map_or(Value::Null, Value::String));
+    }
+    req_text_arg(args, 0, function).map(|opt| opt.map_or(Value::Null, Value::String))
 }
 
 /// `pg_ts_headline(document, query[, options])` → String.
 ///
 /// Returns a snippet of the document with matched query terms marked.
 /// Uses simple term highlighting: matches are wrapped in `<b>…</b>`.
-fn eval_pg_ts_headline(args: &[Value]) -> Value {
-    let doc = match args.first() {
-        Some(Value::String(s)) => s.clone(),
-        _ => return Value::Null,
+fn eval_pg_ts_headline(args: &[Value]) -> Result<Value, EvalError> {
+    let Some(doc) = req_text_arg(args, 0, "pg_ts_headline")? else {
+        return Ok(Value::Null);
     };
-    let query = match args.get(1) {
-        Some(Value::String(s)) => s.clone(),
-        _ => return Value::Null,
+    let Some(query) = req_text_arg(args, 1, "pg_ts_headline")? else {
+        return Ok(Value::Null);
     };
+    if args.len() >= 3 && req_text_arg(args, 2, "pg_ts_headline")?.is_none() {
+        return Ok(Value::Null);
+    }
     let terms = extract_terms(&query);
     if terms.is_empty() {
-        return Value::String(doc);
+        return Ok(Value::String(doc));
     }
 
     // Build a simple highlight: find first sentence/window that contains a
@@ -151,7 +178,7 @@ fn eval_pg_ts_headline(args: &[Value]) -> Value {
             result.replace_range(*start..*end, &format!("<b>{matched}</b>"));
         }
     }
-    Value::String(result)
+    Ok(Value::String(result))
 }
 
 #[cfg(test)]
@@ -167,43 +194,45 @@ mod tests {
         let result = eval_pg_fts_match(&[
             s("The quick brown fox jumps over the lazy dog"),
             s("quick & fox"),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(result, Value::Bool(true));
     }
 
     #[test]
     fn fts_match_missing_term() {
-        let result = eval_pg_fts_match(&[s("The quick brown fox"), s("quick & cat")]);
+        let result = eval_pg_fts_match(&[s("The quick brown fox"), s("quick & cat")]).unwrap();
         assert_eq!(result, Value::Bool(false));
     }
 
     #[test]
     fn fts_match_prefix_stripped() {
-        let result = eval_pg_fts_match(&[s("rustlang is great"), s("rust:*")]);
+        let result = eval_pg_fts_match(&[s("rustlang is great"), s("rust:*")]).unwrap();
         assert_eq!(result, Value::Bool(true));
     }
 
     #[test]
     fn fts_match_null_doc() {
-        let result = eval_pg_fts_match(&[Value::Null, s("query")]);
+        let result = eval_pg_fts_match(&[Value::Null, s("query")]).unwrap();
         assert_eq!(result, Value::Null);
     }
 
     #[test]
     fn tsquery_passthrough_one_arg() {
-        let result = eval_tsquery_passthrough(&[s("rust & lang")]);
+        let result = eval_tsquery_passthrough("pg_to_tsquery", &[s("rust & lang")]).unwrap();
         assert_eq!(result, s("rust & lang"));
     }
 
     #[test]
     fn tsquery_passthrough_two_args_uses_second() {
-        let result = eval_tsquery_passthrough(&[s("english"), s("rust")]);
+        let result = eval_tsquery_passthrough("pg_to_tsquery", &[s("english"), s("rust")]).unwrap();
         assert_eq!(result, s("rust"));
     }
 
     #[test]
     fn ts_headline_wraps_terms() {
-        let result = eval_pg_ts_headline(&[s("The quick brown fox jumps"), s("quick & fox")]);
+        let result =
+            eval_pg_ts_headline(&[s("The quick brown fox jumps"), s("quick & fox")]).unwrap();
         match result {
             Value::String(s) => {
                 assert!(s.contains("<b>quick</b>") || s.contains("<b>fox</b>"));

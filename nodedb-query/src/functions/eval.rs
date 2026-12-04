@@ -29,8 +29,8 @@ use super::{
 ///
 /// Geo functions resolve SRIDs through `crs`.
 pub fn eval_function(name: &str, args: &[Value], crs: &CrsContext<'_>) -> Result<Value, EvalError> {
-    if let Some(v) = string::try_eval(name, args) {
-        return Ok(v);
+    if let Some(r) = string::try_eval(name, args) {
+        return r;
     }
     if let Some(r) = math::try_eval(name, args) {
         return r;
@@ -38,11 +38,11 @@ pub fn eval_function(name: &str, args: &[Value], crs: &CrsContext<'_>) -> Result
     if let Some(v) = conditional::try_eval(name, args) {
         return Ok(v);
     }
-    if let Some(v) = id::try_eval(name, args) {
-        return Ok(v);
+    if let Some(r) = id::try_eval(name, args) {
+        return r;
     }
-    if let Some(v) = datetime::try_eval(name, args) {
-        return Ok(v);
+    if let Some(r) = datetime::try_eval(name, args) {
+        return r;
     }
     if let Some(r) = json::try_eval(name, args) {
         return r;
@@ -50,20 +50,20 @@ pub fn eval_function(name: &str, args: &[Value], crs: &CrsContext<'_>) -> Result
     if let Some(v) = types::try_eval(name, args) {
         return Ok(v);
     }
-    if let Some(v) = array::try_eval(name, args) {
-        return Ok(v);
+    if let Some(r) = array::try_eval(name, args) {
+        return r;
     }
-    if let Some(v) = fts::try_eval_fts(name, args) {
-        return Ok(v);
+    if let Some(r) = fts::try_eval_fts(name, args) {
+        return r;
     }
-    if let Some(v) = system::try_eval(name, args) {
-        return Ok(v);
+    if let Some(r) = system::try_eval(name, args) {
+        return r;
     }
     if let Some(r) = vector::try_eval(name, args) {
         return r;
     }
-    if let Some(v) = text_chunk::try_eval(name, args) {
-        return Ok(v);
+    if let Some(r) = text_chunk::try_eval(name, args) {
+        return r;
     }
     // Geo / Spatial functions — delegated to geo_functions module. A geo
     // fault (undefined or mixed SRID, projection domain) fails the call.
@@ -523,6 +523,76 @@ mod tests {
         match eval_fn("version", vec![]) {
             Value::String(s) => assert!(s.contains("PostgreSQL")),
             other => panic!("expected Value::String, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wrong_type_arguments_error_and_null_propagates() {
+        let wrong_cases: [(&str, Vec<Value>); 16] = [
+            ("upper", vec![Value::Integer(1)]),
+            ("abs", vec![text("5")]),
+            ("abs", vec![Value::Bool(true)]),
+            ("is_nanoid", vec![Value::Integer(1)]),
+            ("uuid_version", vec![Value::Integer(1)]),
+            ("id_type", vec![Value::Integer(1)]),
+            ("extract", vec![text("year"), Value::Integer(1)]),
+            ("time_bucket", vec![Value::Integer(1), Value::Integer(300)]),
+            ("array_length", vec![Value::Integer(1)]),
+            ("array_contains", vec![Value::Integer(1), text("a")]),
+            ("json_extract", vec![Value::Integer(1), text("$.a")]),
+            ("json_exists", vec![text("{}"), Value::Integer(1)]),
+            (
+                "json_merge",
+                vec![Value::Integer(1), Value::Object(Default::default())],
+            ),
+            ("pg_to_tsvector", vec![text("english"), Value::Integer(1)]),
+            ("ndb_chunk_text", vec![Value::Integer(1), Value::Integer(2)]),
+            ("format_type", vec![text("int"), Value::Integer(-1)]),
+        ];
+        for (name, args) in wrong_cases {
+            let err = eval_function(name, &args, &crs()).unwrap_err();
+            assert!(
+                matches!(err, EvalError::ArgumentType { .. }),
+                "{name}({args:?}) expected ArgumentType, got {err:?}"
+            );
+        }
+
+        for (name, args) in [
+            ("st_geohash", vec![text("a"), text("a"), Value::Integer(6)]),
+            ("st_x", vec![Value::Integer(1)]),
+        ] {
+            let err = eval_function(name, &args, &crs()).unwrap_err();
+            assert!(
+                matches!(err, EvalError::ArgumentType { .. }),
+                "{name}({args:?}) expected ArgumentType, got {err:?}"
+            );
+        }
+
+        for (name, args) in [
+            ("upper", vec![Value::Null]),
+            ("abs", vec![Value::Null]),
+            ("is_nanoid", vec![Value::Null]),
+            ("uuid_version", vec![Value::Null]),
+            ("id_type", vec![Value::Null]),
+            ("extract", vec![text("year"), Value::Null]),
+            ("time_bucket", vec![Value::Null, Value::Integer(300)]),
+            ("array_length", vec![Value::Null]),
+            ("array_contains", vec![Value::Null, text("a")]),
+            ("json_extract", vec![Value::Null, text("$.a")]),
+            ("json_exists", vec![text("{}"), Value::Null]),
+            (
+                "json_merge",
+                vec![Value::Null, Value::Object(Default::default())],
+            ),
+            ("pg_to_tsvector", vec![text("english"), Value::Null]),
+            ("ndb_chunk_text", vec![Value::Null, Value::Integer(2)]),
+            (
+                "st_geohash",
+                vec![Value::Null, Value::Float(1.0), Value::Integer(6)],
+            ),
+            ("st_x", vec![Value::Null]),
+        ] {
+            assert_eq!(eval_fn(name, args), Value::Null, "{name} must keep NULL");
         }
     }
 }

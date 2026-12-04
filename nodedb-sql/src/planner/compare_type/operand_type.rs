@@ -37,6 +37,14 @@ pub enum CompareClass {
     Bytes,
     /// `interval`.
     Interval,
+    /// `ulid`.
+    Ulid,
+    /// `anyarray`.
+    Array,
+    /// `jsonb`.
+    Json,
+    /// `geometry`.
+    Geometry,
 }
 
 /// A typed operand: its family and its PostgreSQL type name.
@@ -58,44 +66,67 @@ pub enum OperandType {
     Typed(PgType),
 }
 
-const fn typed(class: CompareClass, name: &'static str, cast: Option<CastType>) -> OperandType {
-    OperandType::Typed(PgType { class, name, cast })
+const fn pg_type(class: CompareClass, name: &'static str, cast: Option<CastType>) -> PgType {
+    PgType { class, name, cast }
 }
 
-const BOOLEAN: OperandType = typed(CompareClass::Bool, "boolean", Some(CastType::Bool));
-const TEXT: OperandType = typed(CompareClass::Text, "text", Some(CastType::String));
-const NUMERIC: OperandType = typed(
+pub(super) const PG_BOOLEAN: PgType = pg_type(CompareClass::Bool, "boolean", Some(CastType::Bool));
+pub(super) const PG_TEXT: PgType = pg_type(CompareClass::Text, "text", Some(CastType::String));
+pub(super) const PG_NUMERIC: PgType = pg_type(
     CompareClass::Numeric,
     "numeric",
     Some(CastType::Decimal(None)),
 );
-const FLOAT8: OperandType = typed(
+pub(super) const PG_FLOAT8: PgType = pg_type(
     CompareClass::Numeric,
     "double precision",
     Some(CastType::Float),
 );
-const TIMESTAMP: OperandType = typed(
+pub(super) const PG_TIMESTAMP: PgType = pg_type(
     CompareClass::Instant,
     "timestamp without time zone",
     Some(CastType::Timestamp),
 );
-const TIMESTAMPTZ: OperandType = typed(
+pub(super) const PG_TIMESTAMPTZ: PgType = pg_type(
     CompareClass::Instant,
     "timestamp with time zone",
     Some(CastType::Timestamptz),
 );
-const UUID: OperandType = typed(CompareClass::Uuid, "uuid", Some(CastType::Uuid));
-const BYTEA: OperandType = typed(CompareClass::Bytes, "bytea", None);
-const INTERVAL: OperandType = typed(CompareClass::Interval, "interval", None);
+pub(super) const PG_UUID: PgType = pg_type(CompareClass::Uuid, "uuid", Some(CastType::Uuid));
+pub(super) const PG_BYTEA: PgType = pg_type(CompareClass::Bytes, "bytea", None);
+pub(super) const PG_INTERVAL: PgType = pg_type(CompareClass::Interval, "interval", None);
+pub(super) const PG_ULID: PgType = pg_type(CompareClass::Ulid, "ulid", None);
+pub(super) const PG_ARRAY: PgType = pg_type(CompareClass::Array, "anyarray", None);
+pub(super) const PG_JSONB: PgType = pg_type(CompareClass::Json, "jsonb", None);
+pub(super) const PG_GEOMETRY: PgType = pg_type(CompareClass::Geometry, "geometry", None);
 
-/// The integer type of `width`.
-fn integer(width: IntWidth) -> OperandType {
+pub(super) const BOOLEAN: OperandType = OperandType::Typed(PG_BOOLEAN);
+pub(super) const TEXT: OperandType = OperandType::Typed(PG_TEXT);
+pub(super) const NUMERIC: OperandType = OperandType::Typed(PG_NUMERIC);
+pub(super) const FLOAT8: OperandType = OperandType::Typed(PG_FLOAT8);
+pub(super) const TIMESTAMP: OperandType = OperandType::Typed(PG_TIMESTAMP);
+pub(super) const TIMESTAMPTZ: OperandType = OperandType::Typed(PG_TIMESTAMPTZ);
+pub(super) const UUID: OperandType = OperandType::Typed(PG_UUID);
+pub(super) const BYTEA: OperandType = OperandType::Typed(PG_BYTEA);
+pub(super) const INTERVAL: OperandType = OperandType::Typed(PG_INTERVAL);
+pub(super) const ULID: OperandType = OperandType::Typed(PG_ULID);
+pub(super) const ARRAY: OperandType = OperandType::Typed(PG_ARRAY);
+pub(super) const JSONB: OperandType = OperandType::Typed(PG_JSONB);
+pub(super) const GEOMETRY: OperandType = OperandType::Typed(PG_GEOMETRY);
+
+/// The PostgreSQL integer type of `width`.
+pub(super) fn pg_integer(width: IntWidth) -> PgType {
     let cast = match width {
         IntWidth::Int2 => CastType::Int2,
         IntWidth::Int4 => CastType::Int4,
         IntWidth::Int8 => CastType::Int,
     };
-    typed(CompareClass::Numeric, width.type_name(), Some(cast))
+    pg_type(CompareClass::Numeric, width.type_name(), Some(cast))
+}
+
+/// The integer type of `width`.
+pub(super) fn integer(width: IntWidth) -> OperandType {
+    OperandType::Typed(pg_integer(width))
 }
 
 /// The plan-time type of `expr` in `scope`.
@@ -171,12 +202,19 @@ pub fn literal_type(value: &SqlValue) -> OperandType {
 /// A JSON, vector or geometry column, and a column of no known type, carry
 /// none either: the runtime comparison decides them.
 pub fn column_type(column: &ColumnInfo) -> OperandType {
+    if crate::planner::declared_vector_coerce::declared_vector_dim(column).is_some() {
+        return OperandType::Unknown;
+    }
     match column.data_type {
         SqlDataType::String if column.is_primary_key => OperandType::Unknown,
         SqlDataType::String => TEXT,
         SqlDataType::Int64 => integer(column.int_width.map_or(IntWidth::Int8, IntWidth::from)),
         SqlDataType::Float64 => match column.float_width {
-            Some(FloatWidth::F32) => typed(CompareClass::Numeric, "real", Some(CastType::Float)),
+            Some(FloatWidth::F32) => OperandType::Typed(pg_type(
+                CompareClass::Numeric,
+                "real",
+                Some(CastType::Float),
+            )),
             Some(FloatWidth::F64) | None => FLOAT8,
         },
         SqlDataType::Decimal(_) => NUMERIC,

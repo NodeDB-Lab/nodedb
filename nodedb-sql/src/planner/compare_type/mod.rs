@@ -2,8 +2,11 @@
 
 //! Plan-time typing of comparisons, as PostgreSQL types them.
 
+mod function_call;
 pub mod operand_type;
 pub mod resolve;
+
+pub(crate) use function_call::type_function_call;
 
 pub use operand_type::{
     CompareClass, OperandType, PgType, column_type, literal_type, operand_type,

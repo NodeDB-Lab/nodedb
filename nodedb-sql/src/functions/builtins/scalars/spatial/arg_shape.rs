@@ -15,6 +15,7 @@ use crate::functions::registry::ArgTypeSpec;
 
 const FLOAT: &[ColumnType] = &[ColumnType::Float64];
 const INT: &[ColumnType] = &[ColumnType::Int64];
+const SRID: &[ColumnType] = &[ColumnType::Int64, ColumnType::String];
 const TEXT: &[ColumnType] = &[ColumnType::String];
 const BYTES: &[ColumnType] = &[ColumnType::Bytes];
 const GEOMETRY: &[ColumnType] = &[ColumnType::Geometry];
@@ -43,9 +44,12 @@ static GEOMETRY_2_DISTANCE: &[ArgTypeSpec] = &[
     arg("geom2", GEOMETRY),
     arg("distance_m", FLOAT),
 ];
-static GEOMETRY_SRID: &[ArgTypeSpec] = &[arg("geom", GEOMETRY), arg("srid", INT)];
-static GEOMETRY_SRID_EPOCH: &[ArgTypeSpec] =
-    &[arg("geom", GEOMETRY), arg("srid", INT), arg("epoch", FLOAT)];
+static GEOMETRY_SRID: &[ArgTypeSpec] = &[arg("geom", GEOMETRY), arg("srid", SRID)];
+static GEOMETRY_SRID_EPOCH: &[ArgTypeSpec] = &[
+    arg("geom", GEOMETRY),
+    arg("srid", SRID),
+    arg("epoch", FLOAT),
+];
 static GEOMETRY_BUFFER: &[ArgTypeSpec] = &[
     arg("geom", GEOMETRY),
     arg("distance_m", FLOAT),
@@ -93,8 +97,8 @@ static LNG_LAT_PRECISION: &[ArgTypeSpec] =
 static LAT_LNG_RESOLUTION: &[ArgTypeSpec] =
     &[arg("lat", FLOAT), arg("lng", FLOAT), arg("resolution", INT)];
 static TEXT_1: &[ArgTypeSpec] = &[arg("text", TEXT)];
-static TEXT_SRID: &[ArgTypeSpec] = &[arg("text", TEXT), arg("srid", INT)];
-static BYTES_SRID: &[ArgTypeSpec] = &[arg("wkb", BYTES), arg("srid", INT)];
+static TEXT_SRID: &[ArgTypeSpec] = &[arg("text", TEXT), arg("srid", SRID)];
+static BYTES_SRID: &[ArgTypeSpec] = &[arg("wkb", BYTES), arg("srid", SRID)];
 static HAVERSINE_4: &[ArgTypeSpec] = &[
     arg("lng1", FLOAT),
     arg("lat1", FLOAT),
