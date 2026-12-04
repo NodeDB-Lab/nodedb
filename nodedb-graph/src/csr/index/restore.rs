@@ -155,11 +155,12 @@ impl CsrIndex {
         }
     }
 
-    /// Put `node`'s surrogate back to `prior`, `0` for none.
-    pub fn restore_node_surrogate(&mut self, node: &str, prior: u32) {
-        self.apply_restore_node_surrogate(node, prior);
+    /// Put `(collection, node)`'s surrogate back to `prior`, `0` for none.
+    pub fn restore_node_surrogate(&mut self, collection: &str, node: &str, prior: u32) {
+        self.apply_restore_node_surrogate(collection, node, prior);
         self.journal_record(
             || CsrWriteOp::RestoreNodeSurrogate {
+                collection: collection.to_string(),
                 node: node.to_string(),
                 prior,
             },
@@ -168,23 +169,41 @@ impl CsrIndex {
     }
 
     /// The surrogate restore itself, unjournaled.
-    pub(crate) fn apply_restore_node_surrogate(&mut self, node: &str, prior: u32) {
+    pub(crate) fn apply_restore_node_surrogate(
+        &mut self,
+        collection: &str,
+        node: &str,
+        prior: u32,
+    ) {
         let Some(&id) = self.node_to_id.get(node) else {
             return;
         };
-        let Some(slot) = self.node_surrogates.get_mut(id as usize) else {
-            return;
+        let cid = if prior == 0 {
+            let Some(cid) = self.collection_id(collection) else {
+                return;
+            };
+            cid
+        } else {
+            self.ensure_collection(collection)
         };
-        let current = *slot;
+        let current = self
+            .collection_surrogates
+            .get(&(cid, id))
+            .copied()
+            .unwrap_or(0);
         if current == prior {
             return;
         }
-        *slot = prior;
-        if current != 0 && self.surrogate_to_local.get(&current) == Some(&id) {
+        if prior == 0 {
+            self.collection_surrogates.remove(&(cid, id));
+        } else {
+            self.collection_surrogates.insert((cid, id), prior);
+        }
+        if current != 0 && self.surrogate_to_local.get(&current) == Some(&(cid, id)) {
             self.surrogate_to_local.remove(&current);
         }
         if prior != 0 {
-            self.surrogate_to_local.insert(prior, id);
+            self.surrogate_to_local.insert(prior, (cid, id));
         }
     }
 
@@ -254,8 +273,10 @@ impl CsrIndex {
         self.buffer_out_collections.truncate(idx);
         self.buffer_in_collections.truncate(idx);
         self.node_label_bits.truncate(idx);
-        self.node_surrogates.truncate(idx);
-        self.surrogate_to_local.retain(|_, local| *local != id);
+        self.collection_surrogates
+            .retain(|&(_, local), _| local != id);
+        self.surrogate_to_local
+            .retain(|_, &mut (_, local)| local != id);
         // The id goes back to the pool: no deletion mark may name it.
         self.deleted_edges
             .retain(|&(src, _, dst, _)| src != id && dst != id);
@@ -376,14 +397,14 @@ mod tests {
         csr.put_edge_in_collection("b", "L", "z", "c", 1.0)
             .expect("edge to z");
         csr.remove_edge_in_collection("b", "L", "z", "c");
-        csr.set_node_surrogate("z", nodedb_types::Surrogate::new(42));
+        csr.set_node_surrogate("c", "z", nodedb_types::Surrogate::new(42));
 
         csr.withdraw_newest_node("z").expect("withdraw");
 
         assert!(!csr.contains_node("z"));
         assert_eq!(csr.node_count(), 2);
         assert_eq!(
-            csr.node_id_for_surrogate(nodedb_types::Surrogate::new(42)),
+            csr.node_id_for_surrogate("c", nodedb_types::Surrogate::new(42)),
             None
         );
         csr.add_edge("a", "L", "y")
@@ -437,12 +458,13 @@ mod tests {
     #[test]
     fn restoring_a_surrogate_unbinds_the_one_a_write_set() {
         let mut csr = CsrIndex::new(test_memory());
-        csr.add_edge("a", "L", "b").expect("edge");
-        csr.set_node_surrogate("a", nodedb_types::Surrogate::new(5));
-        csr.restore_node_surrogate("a", 0);
-        assert_eq!(csr.node_surrogate("a"), None);
+        csr.add_edge_in_collection("a", "L", "b", "c")
+            .expect("edge");
+        csr.set_node_surrogate("c", "a", nodedb_types::Surrogate::new(5));
+        csr.restore_node_surrogate("c", "a", 0);
+        assert_eq!(csr.node_surrogate("c", "a"), None);
         assert_eq!(
-            csr.node_id_for_surrogate(nodedb_types::Surrogate::new(5)),
+            csr.node_id_for_surrogate("c", nodedb_types::Surrogate::new(5)),
             None
         );
     }

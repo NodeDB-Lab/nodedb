@@ -37,13 +37,12 @@ pub struct CsrIndex {
 
     // ── Collection interning ──
     //
-    // Every edge carries the id of the collection it was inserted under.
-    // Nodes (and their label bitsets / surrogates) are shared across
-    // collections within a `(database, tenant)` partition — only edges are
-    // collection-scoped — so the collection axis lives on edges, not on the
-    // partition key. `""` (the empty string) is the reserved "unscoped"
-    // collection used by throwaway CSRs built for algorithms / tests via the
-    // collection-less `add_edge` / `add_edge_weighted` entry points.
+    // Every edge and every surrogate binding carries the id of the collection
+    // it was inserted under. Nodes (and their label bitsets) are shared across
+    // collections within a `(database, tenant)` partition while edges and
+    // surrogates are collection-scoped. `""` (the empty string) is the reserved
+    // "unscoped" collection used by throwaway CSRs built for algorithms / tests
+    // via the collection-less `add_edge` / `add_edge_weighted` entry points.
     pub(crate) collection_to_id: HashMap<String, u32>,
     pub(crate) id_to_collection: Vec<String>,
 
@@ -115,18 +114,18 @@ pub struct CsrIndex {
     pub(crate) node_label_names: Vec<String>,
 
     // ── Surrogate storage ──
-    /// Per-node surrogate: `node_surrogates[local_id]` = global `Surrogate.as_u32()`.
+    /// Per-collection node surrogate: `(collection_id, local_id)` → global `Surrogate.as_u32()`.
     ///
-    /// `0` (Surrogate::ZERO) is the unset sentinel — populated at `EdgePut` time
-    /// from the surrogates resolved by the Control Plane. A node whose surrogate
-    /// is zero was inserted without a resolved surrogate. It is treated as
-    /// "not in any prefilter bitmap" when a bitmap is active.
-    pub(crate) node_surrogates: Vec<u32>,
-    /// Reverse map: `Surrogate.as_u32()` → CSR-local node id. Maintained
-    /// in step with `node_surrogates` by `set_node_surrogate`. Excludes the
+    /// Populated at `EdgePut` time from the surrogates resolved by the Control
+    /// Plane. Absent entries correspond to `Surrogate::ZERO` (unset) and are
+    /// treated as not present in any prefilter bitmap.
+    pub(crate) collection_surrogates: HashMap<(u32, u32), u32>,
+    /// Reverse map: `Surrogate.as_u32()` → `(collection_id, local_id)`. Maintained
+    /// in step with `collection_surrogates` by `set_node_surrogate`. Excludes the
     /// zero sentinel. Used by cross-engine fusion (graph RAG) to resolve a
-    /// vector-side surrogate to the corresponding graph node name.
-    pub(crate) surrogate_to_local: HashMap<u32, u32>,
+    /// vector-side surrogate to the corresponding graph node name within a
+    /// collection.
+    pub(crate) surrogate_to_local: HashMap<u32, (u32, u32)>,
 
     // ── Hot/cold access tracking ──
     /// Per-node access counter: incremented on each neighbor/BFS/path query.
@@ -189,7 +188,7 @@ impl CsrIndex {
             node_label_bits: Vec::new(),
             node_label_to_id: HashMap::new(),
             node_label_names: Vec::new(),
-            node_surrogates: Vec::new(),
+            collection_surrogates: HashMap::new(),
             surrogate_to_local: HashMap::new(),
             access_counts: Vec::new(),
             query_epoch: 0,
@@ -401,17 +400,52 @@ mod tests {
     fn surrogate_reverse_lookup_resolves_node_name() {
         use nodedb_types::Surrogate;
         let mut csr = CsrIndex::new(test_memory());
-        csr.add_edge("alice", "KNOWS", "bob").unwrap();
-        csr.add_edge("alice", "KNOWS", "carol").unwrap();
-        csr.set_node_surrogate("alice", Surrogate(101));
-        csr.set_node_surrogate("bob", Surrogate(102));
+        csr.add_edge_in_collection("alice", "KNOWS", "bob", "c1")
+            .unwrap();
+        csr.add_edge_in_collection("alice", "KNOWS", "carol", "c1")
+            .unwrap();
+        csr.set_node_surrogate("c1", "alice", Surrogate(101));
+        csr.set_node_surrogate("c1", "bob", Surrogate(102));
 
-        assert_eq!(csr.node_id_for_surrogate(Surrogate(101)), Some("alice"));
-        assert_eq!(csr.node_id_for_surrogate(Surrogate(102)), Some("bob"));
+        assert_eq!(
+            csr.node_id_for_surrogate("c1", Surrogate(101)),
+            Some("alice")
+        );
+        assert_eq!(csr.node_id_for_surrogate("c1", Surrogate(102)), Some("bob"));
         // ZERO sentinel never resolves.
-        assert_eq!(csr.node_id_for_surrogate(Surrogate(0)), None);
+        assert_eq!(csr.node_id_for_surrogate("c1", Surrogate(0)), None);
         // Unbound surrogate (carol was never assigned) does not resolve.
-        assert_eq!(csr.node_id_for_surrogate(Surrogate(999)), None);
+        assert_eq!(csr.node_id_for_surrogate("c1", Surrogate(999)), None);
+        // Another collection does not resolve c1's surrogates.
+        assert_eq!(csr.node_id_for_surrogate("c2", Surrogate(101)), None);
+    }
+
+    #[test]
+    fn per_collection_surrogates_isolate_shared_node_and_clear() {
+        use nodedb_types::Surrogate;
+        let mut csr = CsrIndex::new(test_memory());
+        csr.add_edge_in_collection("a", "KNOWS", "c", "x1").unwrap();
+        csr.add_edge_in_collection("a", "KNOWS", "c", "x2").unwrap();
+        csr.set_node_surrogate("x1", "a", Surrogate(10));
+        csr.set_node_surrogate("x1", "c", Surrogate(20));
+        csr.set_node_surrogate("x2", "a", Surrogate(110));
+        csr.set_node_surrogate("x2", "c", Surrogate(120));
+
+        assert_eq!(csr.node_surrogate("x1", "a"), Some(Surrogate(10)));
+        assert_eq!(csr.node_surrogate("x2", "a"), Some(Surrogate(110)));
+        assert_eq!(csr.node_id_for_surrogate("x1", Surrogate(10)), Some("a"));
+        assert_eq!(csr.node_id_for_surrogate("x2", Surrogate(10)), None);
+        assert_eq!(csr.node_id_for_surrogate("x2", Surrogate(110)), Some("a"));
+        assert_eq!(csr.node_id_for_surrogate("x1", Surrogate(110)), None);
+
+        // Clearing x2 drops x2's bindings and leaves x1 untouched.
+        csr.clear_collection_surrogates("x2");
+        assert_eq!(csr.node_surrogate("x2", "a"), None);
+        assert_eq!(csr.node_surrogate("x2", "c"), None);
+        assert_eq!(csr.node_id_for_surrogate("x2", Surrogate(110)), None);
+        assert_eq!(csr.node_surrogate("x1", "a"), Some(Surrogate(10)));
+        assert_eq!(csr.node_surrogate("x1", "c"), Some(Surrogate(20)));
+        assert_eq!(csr.node_id_for_surrogate("x1", Surrogate(10)), Some("a"));
     }
 
     #[test]

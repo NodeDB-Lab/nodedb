@@ -97,7 +97,7 @@ mod tests {
         csr.add_edge_in_collection("a", "L", "b", "c").unwrap();
         csr.add_edge_in_collection("b", "L", "c", "c").unwrap();
         csr.add_node_label("a", "Person").unwrap();
-        csr.set_node_surrogate("a", Surrogate::new(7));
+        csr.set_node_surrogate("c", "a", Surrogate::new(7));
         csr
     }
 
@@ -122,7 +122,7 @@ mod tests {
         live.put_edge_in_collection("x", "L", "y", "c", 2.5)
             .unwrap();
         live.add_node_label("x", "Person").unwrap();
-        live.set_node_surrogate("x", Surrogate::new(9));
+        live.set_node_surrogate("c", "x", Surrogate::new(9));
 
         let rebuilt = seed.build(test_memory()).unwrap();
         let tag_before = live.partition_tag;
@@ -141,7 +141,10 @@ mod tests {
         assert!(copy.node_has_label(x, "Person"));
         let a = copy.node_id_raw("a").unwrap();
         assert!(copy.node_has_label(a, "Person"), "snapshot labels survive");
-        assert_eq!(copy.node_id_for_surrogate(Surrogate::new(9)), Some("x"));
+        assert_eq!(
+            copy.node_id_for_surrogate("c", Surrogate::new(9)),
+            Some("x")
+        );
         assert_eq!(copy.partition_tag, tag_before);
         assert!(!live.rebuild_in_progress(), "finishing closes the journal");
     }

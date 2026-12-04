@@ -173,10 +173,10 @@ impl CoreLoop {
                             undo.push(UndoEntry::EdgeWrite(Box::new(edge_undo)));
                         }
                         let partition = self.csr_partition_mut(database_id, tid);
-                        // Populate the per-node surrogates so future bitmap-gated
-                        // traversals can check membership without a separate lookup.
-                        partition.set_node_surrogate(src_id, src_surrogate);
-                        partition.set_node_surrogate(dst_id, dst_surrogate);
+                        // Populate the per-collection node surrogates so future
+                        // traversals and fusion reads resolve collection-scoped identities.
+                        partition.set_node_surrogate(collection, src_id, src_surrogate);
+                        partition.set_node_surrogate(collection, dst_id, dst_surrogate);
                         self.checkpoint_coordinator.mark_dirty("sparse", 1);
                         self.count_edge_written(task, src_id);
                         if let Err(e) =

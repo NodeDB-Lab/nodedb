@@ -82,9 +82,7 @@ impl CsrIndex {
         let in_bitmap = |id: u32| {
             id == src_id
                 || id == dst_id
-                || frontier_bitmap.is_none_or(|bm| {
-                    bm.contains(nodedb_types::Surrogate::new(self.node_surrogate_raw(id)))
-                })
+                || frontier_bitmap.is_none_or(|bm| self.node_matches_surrogate_bitmap(None, id, bm))
         };
         let within_depth =
             |path: Vec<String>| (path.len().saturating_sub(1) <= max_depth).then_some(path);
@@ -295,8 +293,8 @@ mod tests {
         use nodedb_types::{Surrogate, SurrogateBitmap};
 
         let mut csr = chain_csr();
-        csr.set_node_surrogate("b", Surrogate::new(10));
-        csr.set_node_surrogate("c", Surrogate::new(20));
+        csr.set_node_surrogate("", "b", Surrogate::new(10));
+        csr.set_node_surrogate("", "c", Surrogate::new(20));
 
         // Bitmap that does NOT contain "b".
         let mut bm = SurrogateBitmap::new();
@@ -316,8 +314,8 @@ mod tests {
 
         let mut csr = CsrIndex::new(test_memory());
         csr.add_edge("a", "L", "c").unwrap();
-        csr.set_node_surrogate("a", Surrogate::new(1));
-        csr.set_node_surrogate("c", Surrogate::new(3));
+        csr.set_node_surrogate("", "a", Surrogate::new(1));
+        csr.set_node_surrogate("", "c", Surrogate::new(3));
         let mut bm = SurrogateBitmap::new();
         bm.insert(Surrogate::new(99));
 

@@ -85,10 +85,10 @@ impl SurrogateHops {
     }
 
     /// Record a newly reached node in the traversal, and in the intersectable
-    /// set when it carries a surrogate.
-    fn record(&mut self, csr: &CsrIndex, local: u32, depth: usize) {
+    /// set when it carries a surrogate in `collection_id`.
+    fn record(&mut self, csr: &CsrIndex, collection_id: u32, local: u32, depth: usize) {
         self.distances.push((local, depth));
-        let raw = csr.node_surrogate_raw(local);
+        let raw = csr.node_surrogate_raw_in(collection_id, local);
         if raw == 0 {
             self.unaddressable += 1;
         } else {
@@ -133,7 +133,7 @@ impl CsrIndex {
         // the caller's labels.
         let labels = self.label_filter(label_filter);
         if labels.keeps_none() {
-            self.seed_only(seeds, &mut hops);
+            self.seed_only(collection_id, seeds, &mut hops);
             return hops;
         }
 
@@ -146,7 +146,7 @@ impl CsrIndex {
         }
         self.sort_by_name(&mut frontier);
         for &local in &frontier {
-            hops.record(self, local, 0);
+            hops.record(self, collection_id, local, 0);
         }
 
         let want_out = matches!(direction, Direction::Out | Direction::Both);
@@ -185,7 +185,7 @@ impl CsrIndex {
                     return hops;
                 }
                 visited.insert(other);
-                hops.record(self, other, depth + 1);
+                hops.record(self, collection_id, other, depth + 1);
                 self.prefetch_node(other);
                 next.push(other);
             }
@@ -203,14 +203,14 @@ impl CsrIndex {
     /// Record the addressable seeds and nothing else. Used when no requested
     /// edge label exists in this partition, so no expansion is possible
     /// but the seeds themselves are still legitimately reachable at depth 0.
-    fn seed_only(&self, seeds: &[u32], hops: &mut SurrogateHops) {
+    fn seed_only(&self, collection_id: u32, seeds: &[u32], hops: &mut SurrogateHops) {
         let mut seen: HashSet<u32> = HashSet::new();
         for &local in seeds {
             if !self.is_local_node(local) {
                 continue;
             }
             if seen.insert(local) {
-                hops.record(self, local, 0);
+                hops.record(self, collection_id, local, 0);
             }
         }
     }
@@ -233,8 +233,13 @@ mod tests {
             csr.add_edge_in_collection(src, "knows", dst, coll)
                 .unwrap_or_else(|e| panic!("seed edge {src}->{dst} in {coll}: {e}"));
         }
-        for (node, sur) in [("a", 10u32), ("b", 20), ("c", 30)] {
-            csr.set_node_surrogate(node, Surrogate::new(sur));
+        for (coll, node, sur) in [
+            ("people", "a", 10u32),
+            ("people", "b", 20),
+            ("people", "c", 30),
+            ("other", "a", 11),
+        ] {
+            csr.set_node_surrogate(coll, node, Surrogate::new(sur));
         }
         csr
     }
@@ -282,7 +287,7 @@ mod tests {
     fn a_surrogate_seed_resolves_to_the_same_walk() {
         let csr = seeded_csr();
         let seeds = [csr
-            .local_id_for_surrogate(Surrogate::new(10))
+            .local_id_for_surrogate("people", Surrogate::new(10))
             .expect("surrogate 10 is bound to `a`")];
         let hops = csr.traverse_surrogates_in_collection(params(&seeds, "people"));
 
@@ -458,5 +463,36 @@ mod tests {
         p.max_visited = 2;
         let hops = csr.traverse_surrogates_in_collection(p);
         assert!(hops.truncated, "a cut-short walk must say so");
+    }
+
+    #[test]
+    fn shared_node_names_emit_only_the_queried_collections_surrogates() {
+        let mut csr = CsrIndex::new(test_memory());
+        csr.add_edge_in_collection("a", "knows", "c", "x1").unwrap();
+        csr.add_edge_in_collection("a", "knows", "c", "x2").unwrap();
+        csr.set_node_surrogate("x1", "a", Surrogate::new(10));
+        csr.set_node_surrogate("x1", "c", Surrogate::new(20));
+        csr.set_node_surrogate("x2", "a", Surrogate::new(110));
+        csr.set_node_surrogate("x2", "c", Surrogate::new(120));
+
+        let x1_seeds = [csr
+            .local_id_for_surrogate("x1", Surrogate::new(10))
+            .expect("x1 seed resolves")];
+        let x1_hops = csr.traverse_surrogates_in_collection(params(&x1_seeds, "x1"));
+        assert!(x1_hops.reached.contains(Surrogate::new(10)));
+        assert!(x1_hops.reached.contains(Surrogate::new(20)));
+        assert!(!x1_hops.reached.contains(Surrogate::new(110)));
+        assert!(!x1_hops.reached.contains(Surrogate::new(120)));
+        assert_eq!(x1_hops.unaddressable, 0);
+
+        let x2_seeds = [csr
+            .local_id_for_surrogate("x2", Surrogate::new(110))
+            .expect("x2 seed resolves")];
+        let x2_hops = csr.traverse_surrogates_in_collection(params(&x2_seeds, "x2"));
+        assert!(x2_hops.reached.contains(Surrogate::new(110)));
+        assert!(x2_hops.reached.contains(Surrogate::new(120)));
+        assert!(!x2_hops.reached.contains(Surrogate::new(10)));
+        assert!(!x2_hops.reached.contains(Surrogate::new(20)));
+        assert_eq!(x2_hops.unaddressable, 0);
     }
 }

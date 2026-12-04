@@ -78,9 +78,9 @@ pub fn rebuild_sharded_from_store_as_of(
     // vivifying an empty partition: `set_node_surrogate` is a no-op for a name
     // the rebuild never interned, so the only effect would be a partition that
     // exists solely to be empty.
-    for (db, tid, node, raw) in store.scan_all_node_surrogates()? {
+    for (db, tid, collection, node, raw) in store.scan_all_node_surrogates()? {
         if let Some(partition) = sharded.partition_mut(db, tid) {
-            partition.set_node_surrogate(&node, nodedb_types::Surrogate::new(raw));
+            partition.set_node_surrogate(&collection, &node, nodedb_types::Surrogate::new(raw));
         }
     }
 
@@ -164,12 +164,14 @@ mod tests {
         let reopened = EdgeStore::open(&path).unwrap();
         let csr = rebuild_from_store(&reopened).unwrap();
 
-        assert_eq!(csr.node_surrogate("a"), Some(Surrogate::new(10)));
-        assert_eq!(csr.node_surrogate("b"), Some(Surrogate::new(20)));
+        assert_eq!(csr.node_surrogate("people", "a"), Some(Surrogate::new(10)));
+        assert_eq!(csr.node_surrogate("people", "b"), Some(Surrogate::new(20)));
 
-        let seeds = [csr.local_id_for_surrogate(Surrogate::new(10)).expect(
-            "a surrogate-seeded read must resolve after a restart, not just after a live write",
-        )];
+        let seeds = [csr
+            .local_id_for_surrogate("people", Surrogate::new(10))
+            .expect(
+                "a surrogate-seeded read must resolve after a restart, not just after a live write",
+            )];
         let hops = csr.traverse_surrogates_in_collection(SurrogateBfsParams {
             seeds: &seeds,
             label_filter: &[],
@@ -203,7 +205,7 @@ mod tests {
 
         let csr = rebuild_from_store(&store).unwrap();
         assert!(csr.contains_node("a") && csr.contains_node("b"));
-        assert_eq!(csr.node_surrogate("a"), None);
+        assert_eq!(csr.node_surrogate("people", "a"), None);
     }
 
     /// A restart keeps every property's type: the reopened store returns the
@@ -257,6 +259,79 @@ mod tests {
         assert_eq!(
             csr.edge_weight_in_collection("a", "knows", "b", "people"),
             Some(12.5)
+        );
+    }
+
+    #[test]
+    fn shared_node_names_stay_isolated_across_reopen_and_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.redb");
+        {
+            let store = EdgeStore::open(&path).unwrap();
+            store
+                .put_edge_versioned(
+                    EdgeRef::new(DB, tenant(), "x1", "a", "knows", "c")
+                        .with_surrogates(Surrogate::new(10), Surrogate::new(20)),
+                    b"{}",
+                    100,
+                    100,
+                    i64::MAX,
+                )
+                .unwrap();
+            store
+                .put_edge_versioned(
+                    EdgeRef::new(DB, tenant(), "x2", "a", "knows", "c")
+                        .with_surrogates(Surrogate::new(110), Surrogate::new(120)),
+                    b"{}",
+                    200,
+                    200,
+                    i64::MAX,
+                )
+                .unwrap();
+        }
+
+        let reopened = EdgeStore::open(&path).unwrap();
+        let csr = rebuild_from_store(&reopened).unwrap();
+        assert_eq!(csr.node_surrogate("x1", "a"), Some(Surrogate::new(10)));
+        assert_eq!(csr.node_surrogate("x1", "c"), Some(Surrogate::new(20)));
+        assert_eq!(csr.node_surrogate("x2", "a"), Some(Surrogate::new(110)));
+        assert_eq!(csr.node_surrogate("x2", "c"), Some(Surrogate::new(120)));
+        assert_eq!(
+            csr.node_id_for_surrogate("x1", Surrogate::new(10)),
+            Some("a")
+        );
+        assert_eq!(csr.node_id_for_surrogate("x2", Surrogate::new(10)), None);
+        assert_eq!(
+            csr.node_id_for_surrogate("x2", Surrogate::new(110)),
+            Some("a")
+        );
+        assert_eq!(csr.node_id_for_surrogate("x1", Surrogate::new(110)), None);
+
+        reopened
+            .purge_collection(DB.as_u64(), tenant(), "x2")
+            .unwrap();
+        let after_purge = rebuild_from_store(&reopened).unwrap();
+        assert_eq!(
+            after_purge.node_surrogate("x1", "a"),
+            Some(Surrogate::new(10))
+        );
+        assert_eq!(
+            after_purge.node_surrogate("x1", "c"),
+            Some(Surrogate::new(20))
+        );
+        assert_eq!(after_purge.node_surrogate("x2", "a"), None);
+        assert_eq!(after_purge.node_surrogate("x2", "c"), None);
+        assert_eq!(
+            after_purge.node_id_for_surrogate("x2", Surrogate::new(110)),
+            None
+        );
+        assert_eq!(
+            reopened.node_surrogate(DB, tenant(), "x1", "a").unwrap(),
+            Some(10)
+        );
+        assert_eq!(
+            reopened.node_surrogate(DB, tenant(), "x2", "a").unwrap(),
+            None
         );
     }
 }
