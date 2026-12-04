@@ -14,7 +14,7 @@ use crate::control::server::shared::write_admission::{
     check_mirror_writable, check_wal_writable, plan_is_write,
 };
 use crate::control::state::SharedState;
-use crate::types::{DatabaseId, ReadConsistency, TenantId, TraceId, VShardId};
+use crate::types::{DatabaseId, ReadConsistency, TenantId, TraceId, TxnId, VShardId};
 
 use super::system_task::SystemTask;
 
@@ -83,6 +83,7 @@ pub(crate) async fn dispatch_system_response_with_source(
             plan: task.plan,
             deadline,
             event_source,
+            txn_id: None,
         },
     )
     .await
@@ -118,6 +119,7 @@ pub(crate) async fn dispatch_authorized(
     let task = authorized.into_physical_task();
     let vshard_id = nodedb_types::CollectionKey::from_bare(task.database_id, collection).vshard();
     let tenant_id = task.tenant_id;
+    let txn_id = task.txn_id;
     // A read, and a refresh wait, run where the collection's owning group
     // serves them: here when this node replicates the group, on its leader
     // otherwise. A linearizable read is confirmed where it runs
@@ -139,7 +141,7 @@ pub(crate) async fn dispatch_authorized(
             database_id: task.database_id,
             vshard_id,
             trace_id: crate::types::TraceId::ZERO,
-            txn_id: None,
+            txn_id,
             linearizable,
         };
         let plan = match route_owned_read(state, scope, task.plan).await? {
@@ -153,6 +155,7 @@ pub(crate) async fn dispatch_authorized(
             tenant_id,
             task.database_id,
             &plan,
+            txn_id,
             linearizable,
         )
         .await
@@ -170,6 +173,7 @@ pub(crate) async fn dispatch_authorized(
             plan,
             deadline,
             event_source: crate::event::EventSource::User,
+            txn_id,
         },
     )
     .await?;
@@ -186,6 +190,7 @@ struct PlanDispatch {
     /// The caller's own bound, never past the running statement's deadline.
     deadline: StatementDeadline,
     event_source: crate::event::EventSource,
+    txn_id: Option<TxnId>,
 }
 
 /// Run `task` on its owning core for a committed log entry, bounded by
@@ -205,6 +210,7 @@ pub(crate) async fn dispatch_committed_apply(
         plan: task.plan,
         deadline: StatementDeadline::after(deadline.saturating_duration_since(Instant::now())),
         event_source,
+        txn_id: None,
     };
     send_plan_until(state, dispatch, deadline).await
 }
@@ -233,6 +239,7 @@ async fn send_plan_until(
         plan,
         deadline: _,
         event_source,
+        txn_id,
     } = dispatch;
     let request_id = state.next_request_id();
 
@@ -252,7 +259,7 @@ async fn send_plan_until(
         user_roles: Vec::new(),
         user_id: None,
         statement_digest: None,
-        txn_id: None,
+        txn_id,
         wal_lsn: None,
         resolved_now_ms: None,
         commit_hlc: None,

@@ -99,6 +99,7 @@ pub(super) async fn scatter_wcc_round(
                     plan,
                     version_set: &version_set,
                     linearizable,
+                    txn_id: None,
                 },
             )
             .await?;

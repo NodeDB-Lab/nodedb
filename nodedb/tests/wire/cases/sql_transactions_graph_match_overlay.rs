@@ -171,3 +171,185 @@ async fn autocommit_match_is_committed_only_unchanged() {
         "an autocommit MATCH must see the committed edge, got: {rows:?}"
     );
 }
+
+/// Run a query returning optional text columns so SQL NULL (`None`) stays
+/// distinguishable from `Some("")`.
+async fn query_opt_rows(server: &TestServer, sql: &str) -> Vec<Vec<Option<String>>> {
+    let msgs = server
+        .client
+        .simple_query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let mut rows = Vec::new();
+    for msg in msgs {
+        if let SimpleQueryMessage::Row(row) = msg {
+            rows.push(
+                (0..row.len())
+                    .map(|i| row.get(i).map(str::to_string))
+                    .collect(),
+            );
+        }
+    }
+    rows
+}
+
+/// Exercise uncommitted node `INSERT`/`UPDATE`/`DELETE` visibility for `MATCH`
+/// node properties inside `BEGIN ...` transactions across both a regular
+/// schemaless collection and a `bitemporal=true` strict collection, plus
+/// `ROLLBACK` and `COMMIT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_tx_match_reads_staged_node_properties_across_regular_and_bitemporal() {
+    let server = TestServer::start_multicores(4).await;
+
+    server.exec("CREATE COLLECTION g_node_ryow").await.unwrap();
+    server
+        .exec(
+            "CREATE COLLECTION g_bi_node_ryow (id TEXT PRIMARY KEY, tag TEXT) \
+             WITH (engine='document_strict', bitemporal=true)",
+        )
+        .await
+        .unwrap();
+
+    for (coll, insert_sql) in [
+        (
+            "g_node_ryow",
+            [
+                "INSERT INTO g_node_ryow { id: 'n1', tag: 'base_1' }",
+                "INSERT INTO g_node_ryow { id: 'n2', tag: 'base_2' }",
+            ],
+        ),
+        (
+            "g_bi_node_ryow",
+            [
+                "INSERT INTO g_bi_node_ryow (id, tag) VALUES ('n1', 'base_1')",
+                "INSERT INTO g_bi_node_ryow (id, tag) VALUES ('n2', 'base_2')",
+            ],
+        ),
+    ] {
+        for sql in insert_sql {
+            server.exec(sql).await.unwrap();
+        }
+        server
+            .exec(&format!(
+                "GRAPH INSERT EDGE IN '{coll}' FROM 'n1' TO 'n2' TYPE 'l'"
+            ))
+            .await
+            .unwrap();
+    }
+
+    for (coll, ins_n3, ins_n4) in [
+        (
+            "g_node_ryow",
+            "INSERT INTO g_node_ryow { id: 'n3', tag: 'ins_3' }",
+            "INSERT INTO g_node_ryow { id: 'n4', tag: 'comm_4' }",
+        ),
+        (
+            "g_bi_node_ryow",
+            "INSERT INTO g_bi_node_ryow (id, tag) VALUES ('n3', 'ins_3')",
+            "INSERT INTO g_bi_node_ryow (id, tag) VALUES ('n4', 'comm_4')",
+        ),
+    ] {
+        server.exec("BEGIN").await.unwrap();
+        server.exec(ins_n3).await.unwrap();
+        server
+            .exec(&format!(
+                "GRAPH INSERT EDGE IN '{coll}' FROM 'n3' TO 'n3' TYPE 'l'"
+            ))
+            .await
+            .unwrap();
+        server
+            .exec(&format!("UPDATE {coll} SET tag = 'upd_1' WHERE id = 'n1'"))
+            .await
+            .unwrap();
+        server
+            .exec(&format!("DELETE FROM {coll} WHERE id = 'n2'"))
+            .await
+            .unwrap();
+
+        let ryow = query_opt_rows(
+            &server,
+            &format!("MATCH (x)-[:l]->(y) IN '{coll}' RETURN x, x.tag, y.tag ORDER BY x"),
+        )
+        .await;
+        assert_eq!(
+            ryow,
+            vec![
+                vec![Some("n1".to_string()), Some("upd_1".to_string()), None,],
+                vec![
+                    Some("n3".to_string()),
+                    Some("ins_3".to_string()),
+                    Some("ins_3".to_string()),
+                ],
+            ],
+            "{coll}: in-tx MATCH must observe uncommitted INSERT/UPDATE/DELETE"
+        );
+        let filtered = query_opt_rows(
+            &server,
+            &format!(
+                "MATCH (x)-[:l]->(y) IN '{coll}' WHERE x.tag = 'upd_1' RETURN x, x.tag, y.tag"
+            ),
+        )
+        .await;
+        assert_eq!(
+            filtered,
+            vec![vec![
+                Some("n1".to_string()),
+                Some("upd_1".to_string()),
+                None
+            ]],
+            "{coll}: WHERE predicate must filter on uncommitted node property"
+        );
+
+        server.client.simple_query("ROLLBACK").await.unwrap();
+        let rolled_back = query_opt_rows(
+            &server,
+            &format!("MATCH (x)-[:l]->(y) IN '{coll}' RETURN x, x.tag, y.tag ORDER BY x"),
+        )
+        .await;
+        assert_eq!(
+            rolled_back,
+            vec![vec![
+                Some("n1".to_string()),
+                Some("base_1".to_string()),
+                Some("base_2".to_string()),
+            ]],
+            "{coll}: ROLLBACK must revert node properties"
+        );
+
+        server.exec("BEGIN").await.unwrap();
+        server.exec(ins_n4).await.unwrap();
+        server
+            .exec(&format!(
+                "GRAPH INSERT EDGE IN '{coll}' FROM 'n4' TO 'n4' TYPE 'l'"
+            ))
+            .await
+            .unwrap();
+        server
+            .exec(&format!("UPDATE {coll} SET tag = 'comm_1' WHERE id = 'n1'"))
+            .await
+            .unwrap();
+        server.exec("COMMIT").await.unwrap();
+
+        let committed = query_opt_rows(
+            &server,
+            &format!("MATCH (x)-[:l]->(y) IN '{coll}' RETURN x, x.tag, y.tag ORDER BY x"),
+        )
+        .await;
+        assert_eq!(
+            committed,
+            vec![
+                vec![
+                    Some("n1".to_string()),
+                    Some("comm_1".to_string()),
+                    Some("base_2".to_string()),
+                ],
+                vec![
+                    Some("n4".to_string()),
+                    Some("comm_4".to_string()),
+                    Some("comm_4".to_string()),
+                ],
+            ],
+            "{coll}: COMMIT must persist node properties for subsequent MATCH"
+        );
+    }
+}
