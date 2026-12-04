@@ -15,7 +15,7 @@ use serde_json::{Map, Value as JsonValue};
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::security::catalog::StoredContinuousAggregate;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 use crate::engine::timeseries::continuous_agg::{AggregateInfo, ContinuousAggregateDef};
@@ -24,6 +24,18 @@ use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::MetaOp;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `show_continuous_aggregates`.
+pub(crate) const SHOW_CONTINUOUS_AGGREGATES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("source", DdlColType::Text),
+    ColumnSpec::new("bucket_interval", DdlColType::Text),
+    ColumnSpec::new("refresh_policy", DdlColType::Text),
+    ColumnSpec::new("watermark_ts", DdlColType::Int8),
+    ColumnSpec::new("rows_aggregated", DdlColType::Int8),
+    ColumnSpec::new("materialized_buckets", DdlColType::Int8),
+    ColumnSpec::new("stale", DdlColType::Text),
+];
 
 /// `SHOW CONTINUOUS AGGREGATES [FOR <source>]`.
 ///
@@ -90,26 +102,8 @@ pub async fn show_continuous_aggregates(
         };
     let runtime_infos = merge_by_name(per_core);
 
-    let columns = vec![
-        "name".to_string(),
-        "source".to_string(),
-        "bucket_interval".to_string(),
-        "refresh_policy".to_string(),
-        "watermark_ts".to_string(),
-        "rows_aggregated".to_string(),
-        "materialized_buckets".to_string(),
-        "stale".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Text,
-    ];
+    let columns = ColumnSpec::names(SHOW_CONTINUOUS_AGGREGATES_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_CONTINUOUS_AGGREGATES_COLUMNS);
 
     // Decode the catalog-stored runtime def for the static columns (bucket
     // interval, refresh policy). Skip the row on a decode failure rather

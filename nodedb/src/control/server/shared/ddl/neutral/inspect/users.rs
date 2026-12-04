@@ -9,10 +9,36 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `SHOW USERS`.
+pub(crate) const USERS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("username", DdlColType::Text),
+    ColumnSpec::new("tenant_id", DdlColType::Int8),
+    ColumnSpec::new("roles", DdlColType::Text),
+    ColumnSpec::new("is_superuser", DdlColType::Text),
+];
+
+/// Columns of `SHOW ROLES`.
+pub(crate) const ROLES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("tenant_id", DdlColType::Int8),
+    ColumnSpec::new("parent", DdlColType::Text),
+    ColumnSpec::new("created_at", DdlColType::Int8),
+];
+
+/// Columns of `SHOW SESSION`.
+pub(crate) const SESSION_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("username", DdlColType::Text),
+    ColumnSpec::new("user_id", DdlColType::Int8),
+    ColumnSpec::new("tenant_id", DdlColType::Int8),
+    ColumnSpec::new("roles", DdlColType::Text),
+    ColumnSpec::new("auth_method", DdlColType::Text),
+    ColumnSpec::new("is_superuser", DdlColType::Text),
+];
 
 /// SHOW USERS — list all active users.
 ///
@@ -21,18 +47,8 @@ pub fn show_users(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let columns = vec![
-        "username".to_string(),
-        "tenant_id".to_string(),
-        "roles".to_string(),
-        "is_superuser".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Text,
-    ];
+    let columns = ColumnSpec::names(USERS_COLUMNS);
+    let column_types = ColumnSpec::types(USERS_COLUMNS);
 
     let users = state.credentials.list_user_details();
     let mut rows = Vec::new();
@@ -83,18 +99,8 @@ pub fn show_roles(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let columns = vec![
-        "name".to_string(),
-        "tenant_id".to_string(),
-        "parent".to_string(),
-        "created_at".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(ROLES_COLUMNS);
+    let column_types = ColumnSpec::types(ROLES_COLUMNS);
 
     let roles = state.roles.list_roles();
     let mut rows = Vec::new();
@@ -128,22 +134,8 @@ pub fn show_roles(
 
 /// SHOW SESSION — display current session identity.
 pub fn show_session(identity: &AuthenticatedIdentity) -> Result<Vec<DdlResult>, DdlError> {
-    let columns = vec![
-        "username".to_string(),
-        "user_id".to_string(),
-        "tenant_id".to_string(),
-        "roles".to_string(),
-        "auth_method".to_string(),
-        "is_superuser".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-    ];
+    let columns = ColumnSpec::names(SESSION_COLUMNS);
+    let column_types = ColumnSpec::types(SESSION_COLUMNS);
 
     let roles_str: String = identity
         .roles

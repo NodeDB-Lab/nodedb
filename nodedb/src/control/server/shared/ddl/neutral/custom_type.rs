@@ -26,6 +26,8 @@
 
 use nodedb_types::DatabaseId;
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::catalog::{
@@ -231,6 +233,14 @@ pub async fn alter_type_add_value(
     Ok(status("ALTER TYPE"))
 }
 
+/// Columns of `show_types`.
+pub(crate) const SHOW_TYPES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("kind", DdlColType::Text),
+    ColumnSpec::new("definition", DdlColType::Text),
+    ColumnSpec::new("oid", DdlColType::Text),
+];
+
 /// Handle `SHOW TYPES`.
 ///
 /// Lists only the types of the session's database. A type of another database
@@ -245,12 +255,7 @@ pub fn show_types(
         .custom_type_registry
         .list_for_tenant(database_id.as_u64(), tenant_id);
 
-    let columns = vec![
-        "name".to_string(),
-        "kind".to_string(),
-        "definition".to_string(),
-        "oid".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_TYPES_COLUMNS);
 
     let mut rows = Vec::with_capacity(types.len());
     for t in &types {

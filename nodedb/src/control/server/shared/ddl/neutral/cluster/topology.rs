@@ -10,11 +10,19 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::{cluster_not_started, ddl_err, node_state_str};
+
+/// Columns of `show_nodes`.
+pub(crate) const SHOW_NODES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("node_id", DdlColType::Int8),
+    ColumnSpec::new("address", DdlColType::Text),
+    ColumnSpec::new("state", DdlColType::Text),
+    ColumnSpec::new("raft_groups", DdlColType::Text),
+];
 
 /// SHOW NODES — list all cluster members with state.
 ///
@@ -30,18 +38,8 @@ pub fn show_nodes(
         ));
     }
 
-    let columns = vec![
-        "node_id".to_string(),
-        "address".to_string(),
-        "state".to_string(),
-        "raft_groups".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-    ];
+    let columns = ColumnSpec::names(SHOW_NODES_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_NODES_COLUMNS);
 
     let mut rows = Vec::new();
 
@@ -83,6 +81,12 @@ pub fn show_nodes(
     ))])
 }
 
+/// Columns of `show_node`.
+pub(crate) const SHOW_NODE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("property", DdlColType::Text),
+    ColumnSpec::new("value", DdlColType::Text),
+];
+
 /// SHOW NODE <node_id> — detailed info for a specific node.
 ///
 /// Superuser only.
@@ -106,7 +110,7 @@ pub fn show_node(
         .parse()
         .map_err(|_| ddl_err("42601", format!("invalid node_id: '{}'", parts[2])))?;
 
-    let columns = vec!["property".to_string(), "value".to_string()];
+    let columns = ColumnSpec::names(SHOW_NODE_COLUMNS);
 
     let props = match &state.cluster_topology {
         Some(t) => {
@@ -193,6 +197,12 @@ pub fn remove_node(
     }])
 }
 
+/// Columns of `show_cluster`.
+pub(crate) const SHOW_CLUSTER_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("property", DdlColType::Text),
+    ColumnSpec::new("value", DdlColType::Text),
+];
+
 /// SHOW CLUSTER — cluster overview.
 ///
 /// Superuser only.
@@ -207,7 +217,7 @@ pub fn show_cluster(
         ));
     }
 
-    let columns = vec!["property".to_string(), "value".to_string()];
+    let columns = ColumnSpec::names(SHOW_CLUSTER_COLUMNS);
 
     let mut props = vec![("node_id", state.node_id.to_string())];
 

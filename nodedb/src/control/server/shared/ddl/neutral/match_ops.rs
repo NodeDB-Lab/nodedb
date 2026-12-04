@@ -37,6 +37,23 @@ const MATCH_WHAT: &str = "a pattern match, which returns bindings over graph top
 pub(crate) const MATCH_INCOMPLETE_MESSAGE: &str = "MATCH result incomplete: the pattern exceeded the expansion budget; \
      narrow the pattern or its variable-length `*min..max` bound";
 
+/// The result column names of a MATCH query: the `RETURN` list under its
+/// aliases, or every bound node variable when the query names none. The
+/// extended-protocol Describe reads the same list, so a prepared MATCH
+/// announces the columns it later returns.
+pub(crate) fn match_column_names(
+    query: &crate::engine::graph::pattern::ast::MatchQuery,
+) -> Vec<String> {
+    if query.return_columns.is_empty() {
+        return query.bound_node_names();
+    }
+    query
+        .return_columns
+        .iter()
+        .map(|c| c.alias.clone().unwrap_or_else(|| c.expr.clone()))
+        .collect()
+}
+
 /// Handle a MATCH query.
 ///
 /// Parses the Cypher-style MATCH syntax, serializes the MatchQuery AST,
@@ -125,17 +142,7 @@ pub async fn match_query(
         }
     }
 
-    // Collect column names for response schema.
-    let column_names: Vec<String> = if query.return_columns.is_empty() {
-        // Return all bound node variables.
-        query.bound_node_names()
-    } else {
-        query
-            .return_columns
-            .iter()
-            .map(|c| c.alias.clone().unwrap_or_else(|| c.expr.clone()))
-            .collect()
-    };
+    let column_names = match_column_names(&query);
 
     // Serialize the MatchQuery for SPSC transport.
     let query_bytes = zerompk::to_msgpack_vec(&query)
@@ -150,6 +157,7 @@ pub async fn match_query(
     let scope = graph_dispatch::graph_read_scope(state, temporal, history)
         .await
         .map_err(|e| DdlError::from_error(&e))?;
+    let txn_id = read.txn_id;
     let read = graph_dispatch::GraphRead { scope, ..read };
 
     // A MATCH returns graph topology — node bindings and edge labels — which
@@ -200,7 +208,17 @@ pub async fn match_query(
                 if outcome.partial {
                     Err(DdlError::new("54001", MATCH_INCOMPLETE_MESSAGE))
                 } else {
-                    match_payload_to_rows(&query, &outcome.rows_payload, &column_names)
+                    match_payload_to_rows(
+                        state,
+                        identity,
+                        database_id,
+                        &query,
+                        &outcome.rows_payload,
+                        &column_names,
+                        graph_dispatch::DocCut::of_temporal(temporal),
+                        txn_id,
+                    )
+                    .await
                 }
             }
             Err(e) => Err(DdlError::from_error(&e)),
@@ -235,7 +253,17 @@ pub async fn match_query(
             if outcome.partial {
                 Err(DdlError::new("54001", MATCH_INCOMPLETE_MESSAGE))
             } else {
-                match_payload_to_rows(&query, &outcome.rows_payload, &column_names)
+                match_payload_to_rows(
+                    state,
+                    identity,
+                    database_id,
+                    &query,
+                    &outcome.rows_payload,
+                    &column_names,
+                    graph_dispatch::DocCut::of_temporal(temporal),
+                    txn_id,
+                )
+                .await
             }
         }
         Err(e) => Err(DdlError::from_error(&e)),
@@ -246,18 +274,36 @@ pub async fn match_query(
 ///
 /// The payload is the native row transport: the rows every core and shard
 /// returned, each a tagged object. The merged rows take the query's DISTINCT,
-/// ORDER BY, OFFSET and LIMIT here (`finish_match_rows`), once. Each cell
-/// keeps its exact type, so a native client reads a Decimal as a Decimal, and
-/// pgwire and HTTP render it at their own boundary. A column a row lacks, and
-/// a variable bound to nothing, is SQL NULL.
-fn match_payload_to_rows(
+/// ORDER BY, OFFSET and LIMIT here, once. A query that reads node properties
+/// first has the documents of its nodes fetched, and its property predicates,
+/// ORDER BY keys and projection run on them (`finish_match_rows_with_docs`).
+/// Each cell keeps its exact type, so a native client reads a Decimal as a
+/// Decimal, and pgwire and HTTP render it at their own boundary. A column a
+/// row lacks, and a variable bound to nothing, is SQL NULL.
+#[allow(clippy::too_many_arguments)]
+async fn match_payload_to_rows(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
     query: &crate::engine::graph::pattern::ast::MatchQuery,
     payload: &crate::bridge::envelope::Payload,
     column_names: &[String],
+    cut: graph_dispatch::DocCut,
+    txn_id: Option<crate::types::TxnId>,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let rows = graph_dispatch::decode_match_rows(payload.as_ref())
-        .and_then(|rows| crate::engine::graph::pattern::executor::finish_match_rows(query, rows))
+    let merged = graph_dispatch::decode_match_rows(payload.as_ref())
         .map_err(|e| DdlError::internal(format!("invalid match result rows: {e}")))?;
+    let rows = graph_dispatch::finish_match_rows_with_docs(
+        state,
+        identity,
+        database_id,
+        query,
+        merged,
+        cut,
+        txn_id,
+    )
+    .await
+    .map_err(|e| DdlError::from_error(&e))?;
     let out_rows: Vec<ShapedRow> = rows
         .into_iter()
         .map(|fields| {

@@ -25,6 +25,8 @@
 //! session termination, and `audit_record` side effects run here. The result
 //! is the protocol-neutral [`DdlResult`] over [`ShapedRows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -260,6 +262,16 @@ fn lift(
     Ok(status("UNBLACKLIST"))
 }
 
+/// Columns of `show_blacklist`.
+pub(crate) const SHOW_BLACKLIST_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("key", DdlColType::Text),
+    ColumnSpec::new("kind", DdlColType::Text),
+    ColumnSpec::new("reason", DdlColType::Text),
+    ColumnSpec::new("created_by", DdlColType::Text),
+    ColumnSpec::new("created_at", DdlColType::Text),
+    ColumnSpec::new("expires_at", DdlColType::Text),
+];
+
 /// SHOW BLACKLIST [IP | USER | ALL]
 pub fn show_blacklist(
     state: &SharedState,
@@ -281,14 +293,7 @@ pub fn show_blacklist(
 
     let entries = state.blacklist.list(kind_filter);
 
-    let columns = vec![
-        "key".to_string(),
-        "kind".to_string(),
-        "reason".to_string(),
-        "created_by".to_string(),
-        "created_at".to_string(),
-        "expires_at".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_BLACKLIST_COLUMNS);
 
     let rows: Vec<_> = entries
         .iter()

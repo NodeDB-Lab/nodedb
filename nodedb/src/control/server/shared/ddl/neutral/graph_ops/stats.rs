@@ -24,7 +24,7 @@ use tracing::info_span;
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 use crate::engine::graph::edge_store::stats::CollectionStats;
 use nodedb_physical::physical_plan::GraphOp;
@@ -258,21 +258,18 @@ fn aggregate_by_collection(entries: Vec<CollectionStats>) -> Vec<CollectionStats
     result
 }
 
+/// Columns of `encode_compact_response`.
+pub(crate) const GRAPH_STATS_COMPACT_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("node_count", DdlColType::Int8),
+    ColumnSpec::new("edge_count", DdlColType::Int8),
+    ColumnSpec::new("distinct_label_count", DdlColType::Int8),
+    ColumnSpec::new("labels", DdlColType::Text),
+];
+
 fn encode_compact_response(rows: Vec<CollectionStats>) -> Vec<DdlResult> {
-    let columns = vec![
-        "collection".to_string(),
-        "node_count".to_string(),
-        "edge_count".to_string(),
-        "distinct_label_count".to_string(),
-        "labels".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Text,
-    ];
+    let columns = ColumnSpec::names(GRAPH_STATS_COMPACT_COLUMNS);
+    let column_types = ColumnSpec::types(GRAPH_STATS_COMPACT_COLUMNS);
 
     let mut data_rows = Vec::with_capacity(rows.len());
     for r in rows {
@@ -314,13 +311,16 @@ fn encode_compact_response(rows: Vec<CollectionStats>) -> Vec<DdlResult> {
     ))]
 }
 
+/// Columns of `encode_verbose_response`.
+pub(crate) const GRAPH_STATS_VERBOSE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("label", DdlColType::Text),
+    ColumnSpec::new("edge_count", DdlColType::Int8),
+];
+
 fn encode_verbose_response(rows: Vec<CollectionStats>) -> Vec<DdlResult> {
-    let columns = vec![
-        "collection".to_string(),
-        "label".to_string(),
-        "edge_count".to_string(),
-    ];
-    let column_types = vec![DdlColType::Text, DdlColType::Text, DdlColType::Int8];
+    let columns = ColumnSpec::names(GRAPH_STATS_VERBOSE_COLUMNS);
+    let column_types = ColumnSpec::types(GRAPH_STATS_VERBOSE_COLUMNS);
 
     let mut data_rows = Vec::new();
     for r in &rows {

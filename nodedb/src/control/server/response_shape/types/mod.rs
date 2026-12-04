@@ -3,10 +3,12 @@
 //! Protocol-neutral plan classification and shaped row-set types.
 
 mod col_type_name;
+pub mod column_spec;
 pub mod dml_outcome;
 pub mod plan_kind;
 pub mod shaped;
 
+pub use column_spec::ColumnSpec;
 pub use dml_outcome::{
     DmlFoldError, DmlOutcome, FoldedTag, StatementTag, TaskTagRole, plan_count_reads_reply,
 };

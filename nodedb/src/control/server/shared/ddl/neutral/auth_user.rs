@@ -13,6 +13,8 @@
 //! `audit_record` side effects run here. The result is the protocol-neutral
 //! [`DdlResult`] over [`ShapedRows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::auth_context::AuthStatus;
@@ -190,6 +192,18 @@ pub fn purge_auth_users(
     Ok(status(format!("PURGE {purged}")))
 }
 
+/// Columns of `show_auth_users`.
+pub(crate) const SHOW_AUTH_USERS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("id", DdlColType::Text),
+    ColumnSpec::new("username", DdlColType::Text),
+    ColumnSpec::new("email", DdlColType::Text),
+    ColumnSpec::new("tenant_id", DdlColType::Text),
+    ColumnSpec::new("provider", DdlColType::Text),
+    ColumnSpec::new("status", DdlColType::Text),
+    ColumnSpec::new("is_active", DdlColType::Text),
+    ColumnSpec::new("last_seen", DdlColType::Text),
+];
+
 /// SHOW AUTH USERS
 pub fn show_auth_users(
     state: &SharedState,
@@ -202,16 +216,7 @@ pub fn show_auth_users(
 
     let users = state.auth_users.list(false);
 
-    let columns = vec![
-        "id".to_string(),
-        "username".to_string(),
-        "email".to_string(),
-        "tenant_id".to_string(),
-        "provider".to_string(),
-        "status".to_string(),
-        "is_active".to_string(),
-        "last_seen".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_AUTH_USERS_COLUMNS);
 
     let rows: Vec<_> = users
         .iter()

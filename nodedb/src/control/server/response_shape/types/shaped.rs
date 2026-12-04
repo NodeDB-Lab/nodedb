@@ -80,7 +80,10 @@ impl ShapedRows {
         column_types: Vec<DdlColType>,
         rows: Vec<serde_json::Map<String, serde_json::Value>>,
     ) -> Self {
-        let rows = rows.into_iter().map(json_row_to_shaped).collect();
+        let rows = rows
+            .into_iter()
+            .map(|row| json_row_to_shaped(row, &columns, &column_types))
+            .collect();
         Self::from_rows(columns, column_types, rows)
     }
 
@@ -134,13 +137,71 @@ impl ShapedRows {
 }
 
 /// Convert one JSON row map to a typed row, cell by cell.
-fn json_row_to_shaped(row: serde_json::Map<String, serde_json::Value>) -> ShapedRow {
-    row.into_iter().map(|(k, v)| (k, Value::from(v))).collect()
+fn json_row_to_shaped(
+    row: serde_json::Map<String, serde_json::Value>,
+    columns: &[String],
+    column_types: &[DdlColType],
+) -> ShapedRow {
+    row.into_iter()
+        .map(|(k, v)| {
+            let declared = columns
+                .iter()
+                .position(|c| *c == k)
+                .and_then(|i| column_types.get(i))
+                .copied();
+            (k, Value::from(coerce_declared(v, declared)))
+        })
+        .collect()
+}
+
+/// A JSON string cell in a column declared integer or float becomes that
+/// number, so the cell agrees with the type the client was told. A binary
+/// result format refuses a text cell in a numeric column. A string that does
+/// not parse stays text, and the encoder refuses it by name.
+fn coerce_declared(value: serde_json::Value, declared: Option<DdlColType>) -> serde_json::Value {
+    let (serde_json::Value::String(text), Some(ty)) = (&value, declared) else {
+        return value;
+    };
+    let text = text.trim();
+    let number = match ty {
+        DdlColType::Int8 | DdlColType::Int4 | DdlColType::Int2 => {
+            text.parse::<i64>().ok().map(serde_json::Value::from)
+        }
+        DdlColType::Float8 | DdlColType::Float4 => text
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number),
+        _ => None,
+    };
+    number.unwrap_or(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_rows_coerce_text_cells_to_the_declared_number_type() {
+        let row = |a: &str, b: &str, c: &str| {
+            serde_json::Map::from_iter([
+                ("n".to_string(), serde_json::Value::String(a.to_string())),
+                ("f".to_string(), serde_json::Value::String(b.to_string())),
+                ("t".to_string(), serde_json::Value::String(c.to_string())),
+            ])
+        };
+        let shaped = ShapedRows::from_json_rows(
+            vec!["n".into(), "f".into(), "t".into()],
+            vec![DdlColType::Int8, DdlColType::Float8, DdlColType::Text],
+            vec![row("42", "1.5", "7"), row("x", "y", "z")],
+        );
+        assert_eq!(shaped.rows[0]["n"], Value::Integer(42));
+        assert_eq!(shaped.rows[0]["f"], Value::Float(1.5));
+        assert_eq!(shaped.rows[0]["t"], Value::String("7".to_string()));
+        // A cell that is no number stays text, and the encoder names it.
+        assert_eq!(shaped.rows[1]["n"], Value::String("x".to_string()));
+        assert_eq!(shaped.rows[1]["f"], Value::String("y".to_string()));
+    }
 
     fn shaped(columns: &[&str], rows: &[&[(&str, &str)]]) -> ShapedRows {
         ShapedRows {

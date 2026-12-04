@@ -12,4 +12,5 @@ pub mod validate;
 pub use handlers::{
     add_check_constraint, add_state_constraint, add_transition_check, drop_constraint,
 };
+pub(crate) use show::SHOW_CONSTRAINTS_COLUMNS;
 pub use show::show_constraints;

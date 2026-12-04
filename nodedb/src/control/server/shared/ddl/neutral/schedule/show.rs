@@ -6,6 +6,8 @@
 //! exact column set / per-column text encoding run here. The result is the
 //! protocol-neutral [`DdlResult::Rows`] over [`ShapedRows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -15,6 +17,20 @@ use crate::event::scheduler::cron::CronExpr;
 
 use super::super::super::result::{DdlError, DdlResult};
 
+/// Columns of `show_schedules`.
+pub(crate) const SHOW_SCHEDULES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("cron", DdlColType::Text),
+    ColumnSpec::new("scope", DdlColType::Text),
+    ColumnSpec::new("target", DdlColType::Text),
+    ColumnSpec::new("overlap", DdlColType::Text),
+    ColumnSpec::new("missed_policy", DdlColType::Text),
+    ColumnSpec::new("enabled", DdlColType::Text),
+    ColumnSpec::new("last_status", DdlColType::Text),
+    ColumnSpec::new("next_run", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+];
+
 /// Handle `SHOW SCHEDULES`
 pub fn show_schedules(
     state: &SharedState,
@@ -23,18 +39,7 @@ pub fn show_schedules(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id.as_u64();
 
-    let columns = vec![
-        "name".to_string(),
-        "cron".to_string(),
-        "scope".to_string(),
-        "target".to_string(),
-        "overlap".to_string(),
-        "missed_policy".to_string(),
-        "enabled".to_string(),
-        "last_status".to_string(),
-        "next_run".to_string(),
-        "owner".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_SCHEDULES_COLUMNS);
 
     let schedules = state
         .schedule_registry
@@ -96,6 +101,15 @@ pub fn show_schedules(
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
 
+/// Columns of `show_schedule_history`.
+pub(crate) const SHOW_SCHEDULE_HISTORY_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("schedule", DdlColType::Text),
+    ColumnSpec::new("started_at", DdlColType::Text),
+    ColumnSpec::new("duration_ms", DdlColType::Text),
+    ColumnSpec::new("success", DdlColType::Text),
+    ColumnSpec::new("error", DdlColType::Text),
+];
+
 /// Handle `SHOW SCHEDULE HISTORY name`
 pub fn show_schedule_history(
     state: &SharedState,
@@ -118,13 +132,7 @@ pub fn show_schedule_history(
         ));
     }
 
-    let columns = vec![
-        "schedule".to_string(),
-        "started_at".to_string(),
-        "duration_ms".to_string(),
-        "success".to_string(),
-        "error".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_SCHEDULE_HISTORY_COLUMNS);
 
     let runs = state
         .job_history

@@ -6,7 +6,7 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::CrdtOp;
@@ -24,6 +24,14 @@ const DIFF_WHAT: &str = "a version diff, which returns the CRDT oplog delta betw
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
 }
+
+/// Columns of `select_diff`.
+pub(crate) const SELECT_DIFF_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("from_version", DdlColType::Text),
+    ColumnSpec::new("to_version", DdlColType::Text),
+    ColumnSpec::new("delta_size_bytes", DdlColType::Int8),
+    ColumnSpec::new("delta_hex", DdlColType::Text),
+];
 
 /// SELECT DIFF(collection, 'doc-id', 'version_a', 'version_b')
 ///
@@ -82,18 +90,8 @@ pub async fn select_diff(
     let delta_bytes =
         dispatch_authorized_read(state, identity, database_id, collection, plan).await?;
 
-    let columns = vec![
-        "from_version".to_string(),
-        "to_version".to_string(),
-        "delta_size_bytes".to_string(),
-        "delta_hex".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Text,
-    ];
+    let columns = ColumnSpec::names(SELECT_DIFF_COLUMNS);
+    let column_types = ColumnSpec::types(SELECT_DIFF_COLUMNS);
 
     // Encode delta as hex for SQL-safe transport.
     let delta_hex = hex::encode(&delta_bytes);

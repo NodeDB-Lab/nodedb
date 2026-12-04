@@ -6,6 +6,8 @@
 //! triple — the same key the store and the catalog use — so DROP names the
 //! collection and the role rather than the policy label.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::CatalogEntry;
@@ -67,6 +69,15 @@ pub async fn drop_redaction_policy(
     Ok(status("DROP REDACTION POLICY"))
 }
 
+/// Columns of `show_redaction_policies`.
+pub(crate) const SHOW_REDACTION_POLICIES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("for_role", DdlColType::Text),
+    ColumnSpec::new("fields", DdlColType::Text),
+    ColumnSpec::new("modes", DdlColType::Text),
+];
+
 /// `SHOW REDACTION POLICIES [ON <collection>] [TENANT <id>]`.
 pub fn show_redaction_policies(
     state: &SharedState,
@@ -84,13 +95,7 @@ pub fn show_redaction_policies(
         None => state.redaction.policies_for_tenant(tenant_id),
     };
 
-    let columns = vec![
-        "name".to_string(),
-        "collection".to_string(),
-        "for_role".to_string(),
-        "fields".to_string(),
-        "modes".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_REDACTION_POLICIES_COLUMNS);
 
     let mut rows = Vec::with_capacity(policies.len());
     for policy in &policies {

@@ -28,5 +28,7 @@ mod show;
 mod support;
 
 pub use self::define::{define_scope, drop_scope};
+pub(crate) use self::grant::SHOW_SCOPE_GRANTS_COLUMNS;
 pub use self::grant::{grant_scope, renew_scope, revoke_scope, show_scope_grants};
 pub use self::show::show_scopes;
+pub(crate) use self::show::{SHOW_SCOPE_COLUMNS, SHOW_SCOPES_COLUMNS, names_one_scope};

@@ -16,7 +16,10 @@ use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::{PhysicalPlan, SortedIndexRead};
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::dispatch::{SortedIndexTarget, dispatch_read, respond_json, respond_rows};
+use super::dispatch::{
+    RANK_COLUMNS, SORTED_COUNT_COLUMNS, SortedIndexTarget, dispatch_read, respond_json,
+    respond_rows,
+};
 use super::gate::gate_read;
 use super::parse::{ddl_err, parse_function_args, parse_score_arg, unquote};
 use super::txn_read::{ReadScope, plan_read};
@@ -110,7 +113,7 @@ pub async fn select_rank(
 
     let read = SortedIndexRead::Rank { primary_key };
     let (_, response) = run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
-    Ok(respond_json(&response, "rank"))
+    Ok(respond_json(&response, RANK_COLUMNS[0].name))
 }
 
 /// Handle `SELECT * FROM TOPK(index_name, k)` or `SELECT TOPK(index_name, k)`
@@ -199,5 +202,5 @@ pub async fn select_sorted_count(
         SortedIndexRead::Count,
     )
     .await?;
-    Ok(respond_json(&response, "sorted_count"))
+    Ok(respond_json(&response, SORTED_COUNT_COLUMNS[0].name))
 }

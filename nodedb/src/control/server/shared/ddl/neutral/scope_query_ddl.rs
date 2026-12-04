@@ -7,6 +7,8 @@
 //! and mutations, and `audit_record` side effects run here. The result is the
 //! protocol-neutral [`DdlResult`] over [`ShapedRows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -121,6 +123,12 @@ pub fn alter_scope(
     }])
 }
 
+/// Columns of `show_my_scopes`.
+pub(crate) const SHOW_MY_SCOPES_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("scope", DdlColType::Text),
+    ColumnSpec::new("source", DdlColType::Text),
+];
+
 /// SHOW MY SCOPES — show effective scopes for the current user.
 pub fn show_my_scopes(
     state: &SharedState,
@@ -131,7 +139,7 @@ pub fn show_my_scopes(
     let org_ids = state.orgs.orgs_for_user(&user_id);
     let effective = state.scope_grants.effective_scopes(&user_id, &org_ids);
 
-    let columns = vec!["scope".to_string(), "source".to_string()];
+    let columns = ColumnSpec::names(SHOW_MY_SCOPES_COLUMNS);
 
     let mut rows = Vec::new();
     for scope_name in &effective {
@@ -152,6 +160,10 @@ pub fn show_my_scopes(
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
 }
+
+/// Columns of `show_scopes_for`.
+pub(crate) const SHOW_SCOPES_FOR_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("scope", DdlColType::Text)];
 
 /// SHOW SCOPES FOR USER '<id>' / SHOW SCOPES FOR ORG '<id>'
 pub fn show_scopes_for(
@@ -186,7 +198,7 @@ pub fn show_scopes_for(
         _ => return Err(err("42601", "expected USER or ORG")),
     };
 
-    let columns = vec!["scope".to_string()];
+    let columns = ColumnSpec::names(SHOW_SCOPES_FOR_COLUMNS);
     let rows: Vec<_> = scopes
         .iter()
         .map(|s| {

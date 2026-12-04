@@ -4,6 +4,8 @@
 //!
 //! BFS traversal from `root_id`, returns all descendant IDs.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -20,6 +22,10 @@ use super::support::{bfs_node_ids, ddl_err};
 /// What the walk delivers instead of row bodies, for the refusal message.
 const CHILDREN_WHAT: &str =
     "TREE_CHILDREN(), which returns node ids reached by the walk rather than rows";
+
+/// Columns of `tree_children`.
+pub(crate) const TREE_CHILDREN_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("child_id", DdlColType::Text)];
 
 pub async fn tree_children(
     state: &SharedState,
@@ -97,7 +103,7 @@ pub async fn tree_children(
     }
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["child_id".to_string()],
+        ColumnSpec::names(TREE_CHILDREN_COLUMNS),
         rows,
     ))])
 }

@@ -7,6 +7,8 @@
 //! lookups scan all tenant collections (O(N×C)) — pass the collection
 //! name for production use.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::bridge::envelope::PhysicalPlan;
@@ -21,6 +23,9 @@ use super::super::super::result::{DdlError, DdlResult};
 use super::super::read_gate::CollectionReadGate;
 use super::parse::{extract_function_args, extract_number_after, value_to_decimal};
 use super::support::{bfs_node_ids, ddl_err};
+
+/// Columns of `tree_sum`.
+pub(crate) const TREE_SUM_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("tree_sum", DdlColType::Text)];
 
 pub async fn tree_sum(
     state: &SharedState,
@@ -208,7 +213,7 @@ pub async fn tree_sum(
     row.insert("tree_sum".to_string(), JsonValue::String(total.to_string()));
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["tree_sum".to_string()],
+        ColumnSpec::names(TREE_SUM_COLUMNS),
         vec![row],
     ))])
 }

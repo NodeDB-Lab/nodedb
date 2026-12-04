@@ -7,6 +7,8 @@
 //! side effects run here. The result is the protocol-neutral
 //! [`DdlResult`] over [`ShapedRows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::audit::AuditEvent;
@@ -19,6 +21,10 @@ use super::super::auth_support::require_tenant_admin;
 use super::parse::{
     build_owner_database_set_for_user, err, parse_key_scopes, parse_with_databases,
 };
+
+/// Columns of `create_api_key`.
+pub(crate) const CREATE_API_KEY_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("api_key", DdlColType::Text)];
 
 /// CREATE API KEY FOR <user> [EXPIRES <seconds>] [WITH SCOPES ...] [WITH DATABASES (db1, db2)]
 ///
@@ -138,7 +144,7 @@ pub async fn create_api_key(
     row.insert("api_key".to_string(), JsonValue::String(token));
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["api_key".to_string()],
+        ColumnSpec::names(CREATE_API_KEY_COLUMNS),
         vec![row],
     ))])
 }

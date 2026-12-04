@@ -461,11 +461,12 @@ impl QueryParser for NodeDbQueryParser {
             )
         };
 
-        // If type inference produced no result fields and the SQL matches a
-        // known DSL prefix, mark the statement as a DSL passthrough. The
-        // Execute handler will route it through the full DSL dispatcher
-        // (same as the simple-query path) instead of `execute_planned_sql_with_params`.
-        let is_dsl = result_columns.is_empty() && is_dsl_statement(sql);
+        let (is_dsl, result_columns) = super::dsl_columns::resolve_dsl(
+            sql,
+            result_columns,
+            is_dsl_statement(sql),
+            &substitute_placeholders_with_null(sql),
+        );
 
         Ok(Some(ParsedStatement {
             sql: sql.to_owned(),

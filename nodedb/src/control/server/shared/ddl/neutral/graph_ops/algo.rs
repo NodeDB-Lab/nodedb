@@ -126,6 +126,19 @@ pub async fn algo(
     }
 }
 
+/// The result column names of `GRAPH ALGO <name>`, or `None` for a name that
+/// resolves to no algorithm. Every column is text.
+pub(crate) fn algo_result_columns(algorithm_name: &str) -> Option<Vec<&'static str>> {
+    let algorithm = resolve_algorithm(algorithm_name).ok()?;
+    Some(
+        algorithm
+            .result_schema()
+            .iter()
+            .map(|&(name, _)| name)
+            .collect(),
+    )
+}
+
 /// Resolve a `GRAPH ALGO <name>` keyword to its [`GraphAlgorithm`] variant.
 ///
 /// `COMMUNITY` and `LABEL_PROPAGATION` are accepted aliases that both map to

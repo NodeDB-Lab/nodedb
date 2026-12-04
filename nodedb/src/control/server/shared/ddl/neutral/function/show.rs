@@ -8,6 +8,8 @@
 //! system functions) run here. The result is a protocol-neutral
 //! [`DdlResult::Rows`] with six text columns.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -16,6 +18,16 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
+
+/// Columns of `show_functions`.
+pub(crate) const SHOW_FUNCTIONS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("type", DdlColType::Text),
+    ColumnSpec::new("parameters", DdlColType::Text),
+    ColumnSpec::new("return_type", DdlColType::Text),
+    ColumnSpec::new("volatility", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+];
 
 /// Handle `SHOW FUNCTIONS`
 ///
@@ -27,14 +39,7 @@ pub fn show_functions(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id.as_u64();
 
-    let columns = vec![
-        "name".to_string(),
-        "type".to_string(),
-        "parameters".to_string(),
-        "return_type".to_string(),
-        "volatility".to_string(),
-        "owner".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_FUNCTIONS_COLUMNS);
 
     let mut rows: Vec<Map<String, JsonValue>> = Vec::new();
 

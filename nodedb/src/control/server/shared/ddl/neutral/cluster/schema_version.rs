@@ -6,6 +6,8 @@
 //! The schema-version / metadata-cache reads run here. The result is the
 //! protocol-neutral `DdlResult` over `ShapedRows`.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -14,6 +16,12 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::ddl_err;
+
+/// Columns of `show_schema_version`.
+pub(crate) const SHOW_SCHEMA_VERSION_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("property", DdlColType::Text),
+    ColumnSpec::new("value", DdlColType::Text),
+];
 
 /// SHOW SCHEMA VERSION — report the current descriptor version
 /// counter and per-collection metadata if available.
@@ -28,7 +36,7 @@ pub fn show_schema_version(
         ));
     }
 
-    let columns = vec!["property".to_string(), "value".to_string()];
+    let columns = ColumnSpec::names(SHOW_SCHEMA_VERSION_COLUMNS);
 
     let mut rows = Vec::new();
 

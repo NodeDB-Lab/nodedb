@@ -11,7 +11,7 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -19,6 +19,20 @@ use super::super::super::result::{DdlError, DdlResult};
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
 }
+
+/// Columns of `show_alerts`.
+pub(crate) const SHOW_ALERTS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("condition", DdlColType::Text),
+    ColumnSpec::new("group_by", DdlColType::Text),
+    ColumnSpec::new("window", DdlColType::Text),
+    ColumnSpec::new("fire_after", DdlColType::Int8),
+    ColumnSpec::new("recover_after", DdlColType::Int8),
+    ColumnSpec::new("severity", DdlColType::Text),
+    ColumnSpec::new("enabled", DdlColType::Text),
+    ColumnSpec::new("notify_count", DdlColType::Int8),
+];
 
 /// SHOW ALERTS — list all alert rules for the tenant.
 pub fn show_alerts(
@@ -31,30 +45,8 @@ pub fn show_alerts(
         .alert_registry
         .list_for_tenant_in_database(database_id.as_u64(), tenant_id);
 
-    let columns = vec![
-        "name".to_string(),
-        "collection".to_string(),
-        "condition".to_string(),
-        "group_by".to_string(),
-        "window".to_string(),
-        "fire_after".to_string(),
-        "recover_after".to_string(),
-        "severity".to_string(),
-        "enabled".to_string(),
-        "notify_count".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(SHOW_ALERTS_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_ALERTS_COLUMNS);
 
     let mut rows = Vec::new();
     for alert in &alerts {
@@ -111,6 +103,17 @@ pub fn show_alerts(
     ))])
 }
 
+/// Columns of `show_alert_status`.
+pub(crate) const SHOW_ALERT_STATUS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("group_key", DdlColType::Text),
+    ColumnSpec::new("status", DdlColType::Text),
+    ColumnSpec::new("consecutive_fire", DdlColType::Int8),
+    ColumnSpec::new("consecutive_recover", DdlColType::Int8),
+    ColumnSpec::new("last_value", DdlColType::Text),
+    ColumnSpec::new("fired_at", DdlColType::Int8),
+    ColumnSpec::new("cleared_at", DdlColType::Int8),
+];
+
 /// SHOW ALERT STATUS ON <name> — per-group active/cleared state.
 pub fn show_alert_status(
     state: &SharedState,
@@ -134,24 +137,8 @@ pub fn show_alert_status(
         .alert_hysteresis
         .list_states(database_id.as_u64(), tenant_id, &name);
 
-    let columns = vec![
-        "group_key".to_string(),
-        "status".to_string(),
-        "consecutive_fire".to_string(),
-        "consecutive_recover".to_string(),
-        "last_value".to_string(),
-        "fired_at".to_string(),
-        "cleared_at".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(SHOW_ALERT_STATUS_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_ALERT_STATUS_COLUMNS);
 
     let mut rows = Vec::new();
     for (group_key, group_state) in &states {

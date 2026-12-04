@@ -13,11 +13,19 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::cluster_not_started;
+
+/// Columns of `show_routing`.
+pub(crate) const SHOW_ROUTING_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("vshard_id", DdlColType::Int8),
+    ColumnSpec::new("group_id", DdlColType::Int8),
+    ColumnSpec::new("leaseholder_node_id", DdlColType::Int8),
+    ColumnSpec::new("leaseholder_addr", DdlColType::Text),
+];
 
 /// SHOW ROUTING — full vshard → leaseholder → address table.
 ///
@@ -31,18 +39,8 @@ pub fn show_routing(
         None => return Err(cluster_not_started("cluster routing table")),
     };
 
-    let columns = vec![
-        "vshard_id".to_string(),
-        "group_id".to_string(),
-        "leaseholder_node_id".to_string(),
-        "leaseholder_addr".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Text,
-    ];
+    let columns = ColumnSpec::names(SHOW_ROUTING_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_ROUTING_COLUMNS);
 
     let mut rows = Vec::new();
 

@@ -32,6 +32,7 @@ pub use alter::dispatch_alter_collection;
 pub use copy_from::{CopyFromOptions, copy_from_file};
 pub use copy_to::{CopyToOptions, copy_to_file};
 pub use create::{CreateCollectionRequest, create_collection, create_table};
+pub(crate) use describe::{COLLECTIONS_COLUMNS, DESCRIBE_COLLECTION_COLUMNS};
 pub use describe::{describe_collection, show_collections};
 pub use dml::{insert_document, upsert_document};
 pub(crate) use doc_config_stored::{declared_columns, doc_config_wire_from_stored};
@@ -40,6 +41,7 @@ pub use index::{CreateIndexRequest, DropIndexRequest, create_index, drop_index};
 pub use register::{
     dispatch_register_for_sum_sources, dispatch_register_from_stored, register_proposed_collection,
 };
+pub(crate) use show_indexes::SHOW_INDEXES_COLUMNS;
 pub use show_indexes::show_indexes;
 pub use undrop::undrop_collection;
 pub use vector_metadata::{

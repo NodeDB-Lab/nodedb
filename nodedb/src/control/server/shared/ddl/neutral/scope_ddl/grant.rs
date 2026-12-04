@@ -3,6 +3,8 @@
 //! Scope grant lifecycle: `GRANT SCOPE`, `REVOKE SCOPE`, `RENEW SCOPE`, and
 //! `SHOW SCOPE GRANTS`.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::catalog::StoredScopeGrant;
@@ -194,6 +196,17 @@ pub async fn renew_scope(
     Ok(status("RENEW SCOPE"))
 }
 
+/// Columns of `show_scope_grants`.
+pub(crate) const SHOW_SCOPE_GRANTS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("scope", DdlColType::Text),
+    ColumnSpec::new("grantee_type", DdlColType::Text),
+    ColumnSpec::new("grantee_id", DdlColType::Text),
+    ColumnSpec::new("status", DdlColType::Text),
+    ColumnSpec::new("expires_at", DdlColType::Text),
+    ColumnSpec::new("conditions", DdlColType::Text),
+    ColumnSpec::new("granted_by", DdlColType::Text),
+];
+
 /// SHOW SCOPE GRANTS [EXPIRING WITHIN <duration>]
 pub fn show_scope_grants(
     state: &SharedState,
@@ -220,15 +233,7 @@ pub fn show_scope_grants(
         )
     });
 
-    let columns = vec![
-        "scope".to_string(),
-        "grantee_type".to_string(),
-        "grantee_id".to_string(),
-        "status".to_string(),
-        "expires_at".to_string(),
-        "conditions".to_string(),
-        "granted_by".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_SCOPE_GRANTS_COLUMNS);
 
     let rows: Vec<_> = grants
         .iter()

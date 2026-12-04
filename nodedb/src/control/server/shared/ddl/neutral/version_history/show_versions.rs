@@ -7,7 +7,7 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::catalog::types::CheckpointDoc;
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
@@ -25,6 +25,14 @@ const SHOW_VERSIONS_WHAT: &str =
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
 }
+
+/// Columns of `show_versions`.
+pub(crate) const SHOW_VERSIONS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("checkpoint_name", DdlColType::Text),
+    ColumnSpec::new("version_vector", DdlColType::Text),
+    ColumnSpec::new("created_by", DdlColType::Text),
+    ColumnSpec::new("created_at", DdlColType::Int8),
+];
 
 /// SHOW VERSIONS OF collection WHERE id = 'doc-id' [LIMIT N]
 pub fn show_versions(
@@ -62,18 +70,8 @@ pub fn show_versions(
         )
         .map_err(|e| DdlError::from_error(&e))?;
 
-    let columns = vec![
-        "checkpoint_name".to_string(),
-        "version_vector".to_string(),
-        "created_by".to_string(),
-        "created_at".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Text,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(SHOW_VERSIONS_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_VERSIONS_COLUMNS);
 
     let mut rows = Vec::with_capacity(records.len());
     for record in &records {

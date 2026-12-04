@@ -22,7 +22,21 @@ use crate::types::{DatabaseId, TraceId, VShardId};
 use nodedb_physical::physical_plan::KvOp;
 
 use super::super::result::{DdlError, DdlResult};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType};
+
 use super::kv_atomic::single_text_col;
+
+/// The column of `SELECT RATE_CHECK(...)`.
+pub(crate) const RATE_CHECK_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("rate_check", DdlColType::Text)];
+
+/// The column of `SELECT RATE_REMAINING(...)`.
+pub(crate) const RATE_REMAINING_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("rate_remaining", DdlColType::Text)];
+
+/// The column of `SELECT RATE_RESET(...)`.
+pub(crate) const RATE_RESET_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("rate_reset", DdlColType::Text)];
 
 /// Internal collection used for rate gate counters.
 const RATE_COLLECTION: &str = "_system_rate_gates";
@@ -146,7 +160,10 @@ pub async fn rate_check(
             "max_count": max_count,
             "remaining": max_count - current,
         });
-        Ok(vec![single_text_col("rate_check", result.to_string())])
+        Ok(vec![single_text_col(
+            RATE_CHECK_COLUMNS[0].name,
+            result.to_string(),
+        )])
     }
 }
 
@@ -213,7 +230,10 @@ pub async fn rate_remaining(
         "max_count": max_count,
         "resets_in_ms": ttl_remaining,
     });
-    Ok(vec![single_text_col("rate_remaining", result.to_string())])
+    Ok(vec![single_text_col(
+        RATE_REMAINING_COLUMNS[0].name,
+        result.to_string(),
+    )])
 }
 
 /// Handle `SELECT RATE_RESET(gate_name, key)`
@@ -264,7 +284,10 @@ pub async fn rate_reset(
         "key": key,
         "reset": true,
     });
-    Ok(vec![single_text_col("rate_reset", result.to_string())])
+    Ok(vec![single_text_col(
+        RATE_RESET_COLUMNS[0].name,
+        result.to_string(),
+    )])
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────

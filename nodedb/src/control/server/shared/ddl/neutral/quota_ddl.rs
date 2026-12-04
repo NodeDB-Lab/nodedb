@@ -13,6 +13,8 @@
 //! `CatalogEntry`, so every node writes the row and installs the definition
 //! in its own `QuotaManager`. A cap defined on one node enforces on all.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::catalog_entry::entry::CatalogEntry;
@@ -183,6 +185,15 @@ pub async fn drop_quota(
     }])
 }
 
+/// Columns of `show_quotas`.
+pub(crate) const SHOW_QUOTAS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("scope", DdlColType::Text),
+    ColumnSpec::new("max_tokens", DdlColType::Text),
+    ColumnSpec::new("period_secs", DdlColType::Text),
+    ColumnSpec::new("enforcement", DdlColType::Text),
+    ColumnSpec::new("warning_threshold", DdlColType::Text),
+];
+
 /// SHOW QUOTAS
 pub fn show_quotas(
     state: &SharedState,
@@ -193,13 +204,7 @@ pub fn show_quotas(
         return Err(err("42501", "permission denied: requires superuser"));
     }
 
-    let columns = vec![
-        "scope".to_string(),
-        "max_tokens".to_string(),
-        "period_secs".to_string(),
-        "enforcement".to_string(),
-        "warning_threshold".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_QUOTAS_COLUMNS);
 
     let rows: Vec<_> = state
         .quota_manager

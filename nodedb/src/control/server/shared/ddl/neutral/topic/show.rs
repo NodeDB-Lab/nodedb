@@ -5,6 +5,8 @@
 //! The tenant scoping, the per-topic buffered-event counting, and the column
 //! layout run here. The result is the protocol-neutral [`DdlResult::Rows`].
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -14,6 +16,14 @@ use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
 
+/// Columns of `show_topics`.
+pub(crate) const SHOW_TOPICS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("retention_secs", DdlColType::Text),
+    ColumnSpec::new("buffered_events", DdlColType::Text),
+    ColumnSpec::new("owner", DdlColType::Text),
+];
+
 pub fn show_topics(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -21,12 +31,7 @@ pub fn show_topics(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id.as_u64();
 
-    let columns = vec![
-        "name".to_string(),
-        "retention_secs".to_string(),
-        "buffered_events".to_string(),
-        "owner".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_TOPICS_COLUMNS);
 
     let topics = state
         .ep_topic_registry

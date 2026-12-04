@@ -20,11 +20,17 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRows};
+use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
 use super::auth_support::require_tenant_admin;
+
+/// Columns of `key_value_result`.
+pub(crate) const KEY_VALUE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("name", DdlColType::Text),
+    ColumnSpec::new("value", DdlColType::Text),
+];
 
 /// Render an `(name, value)` schema and emit one row per `(name, value)`
 /// pair. Both columns are TEXT — the consumer interprets numbers.
@@ -37,7 +43,7 @@ fn key_value_result(rows_in: Vec<(String, String)>) -> Result<Vec<DdlResult>, Dd
         rows.push(row);
     }
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["name".to_string(), "value".to_string()],
+        ColumnSpec::names(KEY_VALUE_COLUMNS),
         rows,
     ))])
 }
@@ -188,6 +194,16 @@ pub fn show_metrics(
     key_value_result(rows)
 }
 
+/// Columns of `show_memory`.
+pub(crate) const SHOW_MEMORY_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("engine", DdlColType::Text),
+    ColumnSpec::new("allocated_bytes", DdlColType::Int8),
+    ColumnSpec::new("limit_bytes", DdlColType::Int8),
+    ColumnSpec::new("peak_bytes", DdlColType::Int8),
+    ColumnSpec::new("rejections", DdlColType::Int8),
+    ColumnSpec::new("utilization_percent", DdlColType::Int8),
+];
+
 /// SHOW MEMORY — per-engine memory budget and utilisation.
 ///
 /// Columns: `engine`, `allocated_bytes`, `limit_bytes`, `peak_bytes`,
@@ -199,22 +215,8 @@ pub fn show_memory(
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_tenant_admin(identity, "show memory")?;
 
-    let columns = vec![
-        "engine".to_string(),
-        "allocated_bytes".to_string(),
-        "limit_bytes".to_string(),
-        "peak_bytes".to_string(),
-        "rejections".to_string(),
-        "utilization_percent".to_string(),
-    ];
-    let column_types = vec![
-        DdlColType::Text,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-        DdlColType::Int8,
-    ];
+    let columns = ColumnSpec::names(SHOW_MEMORY_COLUMNS);
+    let column_types = ColumnSpec::types(SHOW_MEMORY_COLUMNS);
 
     let mut rows = Vec::new();
     for snap in state.governor.snapshot() {

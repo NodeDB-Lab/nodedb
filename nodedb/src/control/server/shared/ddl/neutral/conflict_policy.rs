@@ -17,6 +17,8 @@
 //! The SQLSTATE codes and messages are unchanged from the previous
 //! Data-Plane-round-trip implementation.
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use nodedb_crdt::policy::{CollectionPolicy, ConflictPolicy};
@@ -90,6 +92,10 @@ pub async fn alter_set_on_conflict(
     ))])
 }
 
+/// Columns of `show_conflict_policy`.
+pub(crate) const SHOW_CONFLICT_POLICY_COLUMNS: &[ColumnSpec] =
+    &[ColumnSpec::new("policy", DdlColType::Text)];
+
 /// Handle `SHOW CONFLICT POLICY ON <collection>`.
 ///
 /// Returns one row with a single `policy` column containing the JSON-serialized
@@ -117,7 +123,7 @@ pub async fn show_conflict_policy(
     let mut row = Map::new();
     row.insert("policy".to_string(), JsonValue::String(text));
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        vec!["policy".to_string()],
+        ColumnSpec::names(SHOW_CONFLICT_POLICY_COLUMNS),
         vec![row],
     ))])
 }

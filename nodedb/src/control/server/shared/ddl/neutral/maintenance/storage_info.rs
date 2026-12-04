@@ -8,6 +8,8 @@
 
 use nodedb_types::DatabaseId;
 
+use crate::control::server::response_shape::types::ColumnSpec;
+use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -17,6 +19,14 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::support::ddl_err;
+
+/// Columns of `handle_show_storage`.
+pub(crate) const SHOW_STORAGE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("collection", DdlColType::Text),
+    ColumnSpec::new("columns", DdlColType::Text),
+    ColumnSpec::new("row_count", DdlColType::Text),
+    ColumnSpec::new("last_analyzed", DdlColType::Text),
+];
 
 /// Handle `SHOW STORAGE FOR collection`.
 pub fn handle_show_storage(
@@ -57,12 +67,7 @@ pub fn handle_show_storage(
         .ok()
         .unwrap_or_default();
 
-    let columns = vec![
-        "collection".to_string(),
-        "columns".to_string(),
-        "row_count".to_string(),
-        "last_analyzed".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_STORAGE_COLUMNS);
 
     let row_count = stats.first().map(|s| s.row_count).unwrap_or(0);
     let last_analyzed = stats
@@ -100,16 +105,19 @@ pub fn handle_show_storage(
     ))])
 }
 
+/// Columns of `handle_show_compaction_status`.
+pub(crate) const SHOW_COMPACTION_STATUS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("status", DdlColType::Text),
+    ColumnSpec::new("pending_jobs", DdlColType::Text),
+    ColumnSpec::new("compaction_debt", DdlColType::Text),
+];
+
 /// Handle `SHOW COMPACTION STATUS`.
 pub fn handle_show_compaction_status(
     _state: &SharedState,
     _identity: &AuthenticatedIdentity,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let columns = vec![
-        "status".to_string(),
-        "pending_jobs".to_string(),
-        "compaction_debt".to_string(),
-    ];
+    let columns = ColumnSpec::names(SHOW_COMPACTION_STATUS_COLUMNS);
 
     // Compaction runs automatically in the Data Plane. We report the current
     // state as "idle" — detailed stats require Data Plane query support.
