@@ -204,6 +204,9 @@ impl CoreLoop {
         ) {
             return self.response_error(task, e);
         }
+        if let Err(e) = self.check_kv_constraints(did, tid, collection, &computed.new_value, key) {
+            return self.response_error(task, e);
+        }
 
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);

@@ -180,6 +180,18 @@ impl CoreLoop {
         ) {
             return self.response_error(task, error);
         }
+        if mode == TimeseriesApplyMode::Immediate
+            && let Err(error) = self.check_timeseries_ilp_constraints(
+                task.request.database_id.as_u64(),
+                tid.as_u64(),
+                collection,
+                &lines,
+                time_key.as_deref(),
+                now_ms,
+            )
+        {
+            return self.response_error(task, error);
+        }
 
         // A `RETURNING` ingest must take every row or none, because its
         // row set has no place to report a rejected row. The tag ceiling is

@@ -282,6 +282,11 @@ impl CoreLoop {
         value: &[u8],
         ttl_ms: u64,
     ) -> Response {
+        if let Err(e) =
+            self.check_kv_constraints(ctx.database_id, ctx.tid, ctx.collection, value, key)
+        {
+            return self.response_error(ctx.task, e);
+        }
         // A row over the row limit refuses before its TTL or body stages.
         if let Err(e) = crate::engine::kv::KvRowTooLarge::check(ctx.collection, key, value) {
             return self.response_error(ctx.task, e);
@@ -317,6 +322,11 @@ impl CoreLoop {
             Ok(false) => {}
             Err(e) => return self.response_error(ctx.task, e),
         }
+        if let Err(e) =
+            self.check_kv_constraints(ctx.database_id, ctx.tid, ctx.collection, value, key)
+        {
+            return self.response_error(ctx.task, e);
+        }
         if let Err(e) = crate::engine::kv::KvRowTooLarge::check(ctx.collection, key, value) {
             return self.response_error(ctx.task, e);
         }
@@ -342,6 +352,11 @@ impl CoreLoop {
             Ok(true) => return self.stage_count_response(ctx.task, 0),
             Ok(false) => {}
             Err(e) => return self.response_error(ctx.task, e),
+        }
+        if let Err(e) =
+            self.check_kv_constraints(ctx.database_id, ctx.tid, ctx.collection, value, key)
+        {
+            return self.response_error(ctx.task, e);
         }
         if let Err(e) = crate::engine::kv::KvRowTooLarge::check(ctx.collection, key, value) {
             return self.response_error(ctx.task, e);

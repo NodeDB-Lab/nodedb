@@ -50,6 +50,7 @@ impl CoreLoop {
                 collection,
                 &self.crs_context(),
             )?;
+            self.check_kv_constraints(did, tid, collection, &computed.new_value, &key)?;
             writes.push((key, body, computed.new_value));
         }
 

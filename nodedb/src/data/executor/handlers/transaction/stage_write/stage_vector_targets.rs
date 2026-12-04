@@ -277,6 +277,12 @@ impl CoreLoop {
                 Ok(merged) => merged,
                 Err(e) => return self.response_error(task, e),
             };
+            let row_identity = StorageKey::for_surrogate(surrogate).to_identity();
+            if let Err(e) =
+                self.check_vector_constraints(&scope.coll_key, &merged.fields, Some(&row_identity))
+            {
+                return self.response_error(task, e);
+            }
             let vector = new_vector.map_or(vector, <[f32]>::to_vec);
             let (staged, sidecar) = match encode_staged_vector_row(&vector, &merged.fields) {
                 Ok(encoded) => encoded,

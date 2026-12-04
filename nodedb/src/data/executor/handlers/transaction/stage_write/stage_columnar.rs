@@ -313,6 +313,17 @@ impl CoreLoop {
         ) {
             return response;
         }
+        for (_, row) in &resolved {
+            if let Err(e) = self.check_columnar_constraints(
+                task.request.database_id.as_u64(),
+                tid,
+                collection,
+                &schema,
+                row,
+            ) {
+                return self.response_error(task, e);
+            }
+        }
 
         let mut staged = 0usize;
         for (surrogate, values) in resolved {

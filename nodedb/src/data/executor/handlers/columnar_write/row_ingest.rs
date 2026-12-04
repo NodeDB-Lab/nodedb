@@ -377,6 +377,15 @@ impl CoreLoop {
             ) {
                 return Err(self.response_error(task, error));
             }
+            if let Err(error) = self.check_columnar_constraints(
+                engine_key.0.as_u64(),
+                engine_key.1.as_u64(),
+                engine_key.2.as_str(),
+                schema,
+                &final_values,
+            ) {
+                return Err(self.response_error(task, error));
+            }
             // A row over the row image limit refuses the statement before any
             // row is written.
             if let Err(error) = crate::data::executor::row_image_native::check_columnar_row(

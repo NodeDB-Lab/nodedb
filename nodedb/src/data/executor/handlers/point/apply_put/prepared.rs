@@ -17,6 +17,16 @@ impl PreparedPointPut<'_> {
     pub(in crate::data::executor) fn installed(&self) -> &SharedInstalledDocument {
         &self.materialized.installed
     }
+
+    /// Attach the row's client-visible identity for post-image `CHECK`
+    /// evaluation when a schemaless body omits its identity column.
+    pub(in crate::data::executor) fn with_identity(
+        mut self,
+        identity: &nodedb_types::RowIdentity,
+    ) -> Self {
+        self.materialized.document_identity = Some(identity.clone());
+        self
+    }
 }
 impl CoreLoop {
     /// Select this operation's exact row once, while its caller owns the transaction.
@@ -184,6 +194,7 @@ impl CoreLoop {
                     wal_lsn,
                 },
                 installed,
+                document_identity: None,
                 index_text,
                 user_roles,
                 enforce,

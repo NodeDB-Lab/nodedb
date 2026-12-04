@@ -64,6 +64,7 @@ impl CoreLoop {
             collection,
             &self.crs_context(),
         )?;
+        self.check_kv_constraints(did, tid, collection, &new_bytes, key)?;
 
         let expire_at_ms = if ttl_ms > 0 {
             expiry_from_ttl(ttl_ms, now_ms)
@@ -131,6 +132,7 @@ impl CoreLoop {
             collection,
             &self.crs_context(),
         )?;
+        self.check_kv_constraints(did, tid, collection, &new_bytes, key)?;
 
         let response_payload =
             response_codec::encode_json_as_msgpack(&incr_float_reply(new_value, &new_bytes))?;
@@ -190,6 +192,7 @@ impl CoreLoop {
                 collection,
                 &self.crs_context(),
             )?;
+            self.check_kv_constraints(did, tid, collection, &fitted, key)?;
             fitted
         } else {
             computed
@@ -259,6 +262,7 @@ impl CoreLoop {
             collection,
             &self.crs_context(),
         )?;
+        self.check_kv_constraints(did, tid, collection, &write_bytes, key)?;
 
         let disclosable_old = match &old {
             Some(bytes) => match self.row_passes_rls(bytes, rls_filters) {

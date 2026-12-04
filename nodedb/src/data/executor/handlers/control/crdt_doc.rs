@@ -154,6 +154,13 @@ impl CoreLoop {
             {
                 return self.response_error(task, error);
             }
+            let config_key = (task.request.database_id, tenant_id, collection.to_string());
+            let row_identity = RowIdentity::from_user_key(document_id);
+            if let Err(error) =
+                self.check_canonical_document_constraints(&config_key, &bytes, Some(&row_identity))
+            {
+                return self.response_error(task, error);
+            }
         }
         // The state and transition rules judge the stored row → merged row
         // change, as they judge every other update.

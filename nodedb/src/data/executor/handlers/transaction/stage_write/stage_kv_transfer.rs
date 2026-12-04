@@ -217,6 +217,15 @@ impl CoreLoop {
         if let Err(e) = self.stage_admit_kv_image(ctx, &computed.new_value, rls_write_check) {
             return self.response_error(ctx.task, e);
         }
+        if let Err(e) = self.check_kv_constraints(
+            ctx.database_id,
+            ctx.tid,
+            ctx.collection,
+            &computed.new_value,
+            key,
+        ) {
+            return self.response_error(ctx.task, e);
+        }
         if let Err(e) =
             crate::engine::kv::KvRowTooLarge::check(ctx.collection, key, &computed.new_value)
         {
@@ -307,6 +316,16 @@ impl CoreLoop {
         if let Err(e) = self.stage_admit_kv_image(&dest_ctx, &computed.new_dest, rls_write_check) {
             return self.response_error(task, e);
         }
+        for (k, v) in [
+            (source_key, &computed.new_source),
+            (dest_key, &computed.new_dest),
+        ] {
+            if let Err(e) =
+                self.check_kv_constraints(source_ctx.database_id, cx.tid, collection, v, k)
+            {
+                return self.response_error(task, e);
+            }
+        }
         // Both rows are held to the row limit before either stages.
         for (key, value) in [
             (source_key, computed.new_source.as_slice()),
@@ -388,6 +407,15 @@ impl CoreLoop {
         }
         let dest_bytes = fitted.unwrap_or(item_bytes);
         if let Err(e) = self.stage_admit_kv_image(&dest_ctx, &dest_bytes, dest_rls_write_check) {
+            return self.response_error(task, e);
+        }
+        if let Err(e) = self.check_kv_constraints(
+            dest_ctx.database_id,
+            cx.tid,
+            dest_collection,
+            &dest_bytes,
+            dest_key,
+        ) {
             return self.response_error(task, e);
         }
         // The arriving row is held to the row limit before the source row is

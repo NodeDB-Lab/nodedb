@@ -159,6 +159,15 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
+            if let Err(e) = self.stage_check_doc_constraints(
+                &new_body,
+                &identity,
+                database_id.as_u64(),
+                tid,
+                collection,
+            ) {
+                return self.response_error(task, e);
+            }
             if let Err(e) = self.stage_admit_write(
                 rls_write_check,
                 &new_body,

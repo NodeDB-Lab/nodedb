@@ -73,6 +73,7 @@ impl CoreLoop {
             collection,
             &self.crs_context(),
         )?;
+        self.check_kv_constraints(did, tid, collection, &stored_bytes, key)?;
 
         let response_payload = match returning {
             Some(spec) => self.kv_stored_rows_payload(
@@ -285,6 +286,7 @@ impl CoreLoop {
             collection,
             &self.crs_context(),
         )?;
+        self.check_kv_constraints(did, tid, collection, &computed.new_value, key)?;
 
         let response_payload = match returning {
             Some(spec) => self.kv_stored_rows_payload(

@@ -109,6 +109,7 @@ impl CoreLoop {
 
         // The state and transition rules judge each row's stored image and
         // post-image, before the first row commits, for the same reason.
+        let identity_column = self.identity_column(database_id, tid, target_collection);
         for row in &rows {
             if let Err(e) = self.check_stored_update_transitions(
                 &config_key,
@@ -116,6 +117,17 @@ impl CoreLoop {
                 &row.old_body,
                 &row.body,
                 &task.request.user_roles,
+            ) {
+                return Err(self.response_error(task, e));
+            }
+            let identity =
+                stored_row_identity(&row.body, strict_schema, declared_primary_key, row.key);
+            if let Err(e) = self.check_stored_document_constraints(
+                &config_key,
+                &row.body,
+                strict_schema,
+                Some(&identity),
+                &identity_column,
             ) {
                 return Err(self.response_error(task, e));
             }

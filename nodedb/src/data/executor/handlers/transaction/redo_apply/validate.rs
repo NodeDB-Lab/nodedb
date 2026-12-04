@@ -36,7 +36,7 @@
 use std::collections::BTreeMap;
 
 use nodedb_physical::physical_plan::{RedoOrigin, RedoSumTargets, ResolvedSumTarget};
-use nodedb_types::Surrogate;
+use nodedb_types::{RowIdentity, Surrogate};
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::doc_format;
@@ -89,7 +89,27 @@ impl CoreLoop {
         boundary: &CommitBoundary<'_>,
     ) -> crate::Result<()> {
         self.validate_redo_document_ops(boundary)?;
-        check_redo_kv_row_images(boundary.kv)
+        check_redo_kv_row_images(boundary.kv)?;
+        if boundary.origin == RedoOrigin::Commit {
+            for op in boundary.kv {
+                if let RedoKvOp::Put {
+                    collection,
+                    key,
+                    value,
+                } = op
+                {
+                    self.check_kv_constraints(
+                        boundary.database_id,
+                        boundary.tid,
+                        collection,
+                        value,
+                        key,
+                    )
+                    .map_err(crate::Error::DataPlane)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuse the document writes of `boundary` when applying them would
@@ -180,7 +200,9 @@ impl CoreLoop {
             None
         };
         match op {
-            RedoDocOp::Put { value, .. } => self.check_put_enforcement(scope, value, &prior)?,
+            RedoDocOp::Put {
+                document_id, value, ..
+            } => self.check_put_enforcement(scope, document_id, value, &prior)?,
             RedoDocOp::Delete { .. } => self.check_delete_enforcement(scope, prior.as_deref())?,
         }
         self.balanced_op_entries(scope, op, prior.as_deref())
@@ -192,6 +214,7 @@ impl CoreLoop {
     pub(super) fn check_put_enforcement(
         &self,
         scope: &CollectionScope<'_>,
+        document_id: &str,
         value: &[u8],
         prior: &Option<Vec<u8>>,
     ) -> crate::Result<()> {
@@ -201,6 +224,7 @@ impl CoreLoop {
             let doc = doc_format::decode_document(value)?;
             hash_chain::refuse_supplied_link(scope.collection, &doc)?;
         }
+        let document_identity = RowIdentity::from_user_key(document_id);
         self.check_stateless_put_enforcement(
             true,
             PutEnforcement {
@@ -209,6 +233,7 @@ impl CoreLoop {
                 tid: scope.tid,
                 collection: scope.collection,
                 value,
+                document_identity: Some(&document_identity),
                 old_value: prior,
                 user_roles: scope.user_roles,
                 period: scope.period_check(),

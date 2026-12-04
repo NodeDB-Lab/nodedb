@@ -105,6 +105,11 @@ impl CoreLoop {
                 }
             }
         }
+        for row in &rows {
+            if let Err(e) = self.check_kv_constraints(did, tid, collection, &row.stored, row.key) {
+                return self.response_error(task, e);
+            }
+        }
 
         // The entries the batch writes, with their surrogates: the batch
         // itself when every entry stores verbatim.

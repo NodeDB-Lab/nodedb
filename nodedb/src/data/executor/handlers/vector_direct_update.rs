@@ -214,6 +214,20 @@ impl CoreLoop {
             }
         }
 
+        let check_key = (
+            crate::types::DatabaseId::new(database_id),
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        for row in &planned {
+            let row_identity = StorageKey::for_surrogate(row.surrogate).to_identity();
+            if let Err(e) =
+                self.check_vector_constraints(&check_key, &row.fields, Some(&row_identity))
+            {
+                return self.response_error(task, e);
+            }
+        }
+
         // Every post-image is held to the row image limit before the first
         // row is written.
         if let Err(e) =

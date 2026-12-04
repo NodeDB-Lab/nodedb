@@ -80,6 +80,15 @@ impl CoreLoop {
                     planned.push(row);
                 }
             }
+            let check_key = (
+                crate::types::DatabaseId::new(database_id),
+                crate::types::TenantId::new(tid),
+                collection.to_string(),
+            );
+            for row in &planned {
+                let row_identity = StorageKey::for_surrogate(row.surrogate).to_identity();
+                self.check_vector_constraints(&check_key, &row.fields, Some(&row_identity))?;
+            }
             self.check_vector_update_rows(&index_key, collection, field, new_vector, &planned)
                 .map_err(ErrorCode::from)?;
         }

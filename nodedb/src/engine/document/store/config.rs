@@ -63,6 +63,11 @@ pub struct CollectionConfig {
     /// The typeguards of `enforcement.type_guards`, parsed once at
     /// registration. Every write applies them to the body it stores.
     pub type_guards: Vec<crate::data::executor::enforcement::typeguard::CompiledTypeGuard>,
+    /// Table-level simple `CHECK` constraints of `enforcement.check_constraints`,
+    /// parsed once at registration. Every write validates them against the
+    /// post-image.
+    pub check_constraints:
+        Vec<crate::data::executor::enforcement::check_constraint::CompiledCheckConstraint>,
     /// The collection's catalog incarnation. Its CRDT document derives its
     /// Loro peer id from it. `Hlc::ZERO` when the catalog holds none.
     pub incarnation: nodedb_types::Hlc,
@@ -99,6 +104,7 @@ impl CollectionConfig {
             declared_key: None,
             text_fields: nodedb_physical::physical_plan::TextFieldSet::default(),
             type_guards: Vec::new(),
+            check_constraints: Vec::new(),
             incarnation: nodedb_types::Hlc::ZERO,
             digest: 0,
             added_columns: Vec::new(),

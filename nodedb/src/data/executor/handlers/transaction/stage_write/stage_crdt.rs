@@ -177,6 +177,15 @@ impl CoreLoop {
             Ok(b) => b,
             Err(e) => return self.response_error(ctx.task, e),
         };
+        if let Err(e) = self.stage_check_doc_constraints(
+            &body,
+            &ctx.document_id,
+            ctx.database_id,
+            ctx.tid,
+            ctx.collection,
+        ) {
+            return self.response_error(ctx.task, e);
+        }
         if let Err(e) = self.stage_put_valid(ctx, body, valid) {
             return self.response_error(ctx.task, e);
         }

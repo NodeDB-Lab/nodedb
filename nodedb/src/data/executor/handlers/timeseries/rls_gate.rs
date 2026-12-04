@@ -62,6 +62,23 @@ pub(in crate::data::executor) struct MsgpackBatch<'a> {
 /// policy, normalized into line protocol first — same as the ingest handler
 /// — so the policy sees STORED values, not submitted ones. A payload that
 /// fails to decode or normalize is refused rather than admitted.
+pub(in crate::data::executor) fn normalize_msgpack_to_ilp(
+    batch: &MsgpackBatch<'_>,
+) -> Result<String, crate::Error> {
+    let rows = msgpack_decode::decode_msgpack_rows(batch.payload).map_err(|e| {
+        crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::DataException {
+            detail: format!("timeseries msgpack rows decode failed: {e}"),
+        })
+    })?;
+    normalize::msgpack_rows_to_ilp(&rows, batch.measurement, batch.time_key, batch.exact).map_err(
+        |e| {
+            crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::DataException {
+                detail: format!("timeseries msgpack rows normalize failed: {e}"),
+            })
+        },
+    )
+}
+
 pub(in crate::data::executor) fn admit_msgpack_rows(
     rls_write_check: &RlsWriteCheck,
     batch: MsgpackBatch<'_>,

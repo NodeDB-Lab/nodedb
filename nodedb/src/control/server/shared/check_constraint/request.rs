@@ -195,7 +195,7 @@ fn checked_by_route(
     else {
         return Ok(false);
     };
-    if stored.check_constraints.is_empty()
+    if !stored.check_constraints.iter().any(|c| c.has_subquery)
         || stored.crdt
         || stored.has_implicit_edges
         || (stored.primary == PrimaryEngine::Vector && stored.vector_primary.is_some())

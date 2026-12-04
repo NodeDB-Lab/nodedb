@@ -283,6 +283,10 @@ pub(crate) fn build_doc_config_from_stored<S: CollectionSource + ?Sized>(
         &coll.name,
         &wire.enforcement.type_guards,
     );
+    let check_constraints =
+        crate::data::executor::enforcement::check_constraint::CompiledCheckConstraint::compile_all(
+            &wire.enforcement.check_constraints,
+        );
     let digest = wire.digest()?;
     let nodedb_physical::physical_plan::DocConfigWire {
         crdt_enabled,
@@ -297,6 +301,7 @@ pub(crate) fn build_doc_config_from_stored<S: CollectionSource + ?Sized>(
     Ok(crate::engine::document::store::CollectionConfig {
         name,
         type_guards,
+        check_constraints,
         index_paths: indexes
             .iter()
             .map(crate::engine::document::store::IndexPath::from_registered)

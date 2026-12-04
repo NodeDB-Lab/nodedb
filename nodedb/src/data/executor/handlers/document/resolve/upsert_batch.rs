@@ -222,6 +222,14 @@ impl CoreLoop {
                 })
                 .map_err(ErrorCode::from)?
                 .stored;
+            let doc_id = RowIdentity::from_user_key(key.document_id);
+            self.check_stored_document_constraints(
+                &config_key,
+                &stored,
+                ctx.strict_schema.as_ref(),
+                Some(&doc_id),
+                &ctx.identity_column,
+            )?;
             stored_images.push(stored);
         }
 

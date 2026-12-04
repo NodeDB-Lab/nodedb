@@ -225,12 +225,24 @@ impl CoreLoop {
                     return self.response_error(task, e);
                 }
 
+                // Table-level CHECK constraints judge the actual merged + coerced
+                // post-image (after generated columns and before any write).
+                let identity_column = self.identity_column(database_id, tid, collection);
+                if let Err(e) = self.check_stored_document_constraints(
+                    &config_key,
+                    &updated_bytes,
+                    strict_schema.as_ref(),
+                    Some(&document_identity),
+                    &identity_column,
+                ) {
+                    return self.response_error(task, e);
+                }
+
                 // Gate the persist on the collection's write policy, decided
                 // against the post-update image the row will actually hold.
                 // Placed after the generated columns are recomputed — a policy
                 // may reference one — and before any store or index is touched,
                 // so a rejected row leaves nothing behind.
-                let identity_column = self.identity_column(database_id, tid, collection);
                 if let Err(e) = rls_write_gate::admit_stored_row(
                     rls_write_check,
                     rls_write_gate::GatedRow {

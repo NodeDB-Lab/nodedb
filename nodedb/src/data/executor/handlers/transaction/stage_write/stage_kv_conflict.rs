@@ -66,6 +66,11 @@ impl CoreLoop {
         ) {
             return self.response_error(ctx.task, e);
         }
+        if let Err(e) =
+            self.check_kv_constraints(ctx.database_id, ctx.tid, ctx.collection, &stored_bytes, key)
+        {
+            return self.response_error(ctx.task, e);
+        }
 
         if let Err(e) = crate::engine::kv::KvRowTooLarge::check(ctx.collection, key, &stored_bytes)
         {

@@ -269,6 +269,11 @@ fn decoded_config_bytes(config: &CollectionConfig, wire_len: usize) -> usize {
         .iter()
         .map(|guard| guard.collection.len() + guard.field.len() + guard.type_text.len())
         .sum();
+    let checks: usize = config
+        .check_constraints
+        .iter()
+        .map(|check| check.name.len() + check.check_sql.len())
+        .sum();
     let index_names: usize = config
         .index_paths
         .iter()
@@ -279,6 +284,11 @@ fn decoded_config_bytes(config: &CollectionConfig, wire_len: usize) -> usize {
         + config.name.len()
         + slots(&config.type_guards, config.type_guards.capacity())
         + guards
+        + slots(
+            &config.check_constraints,
+            config.check_constraints.capacity(),
+        )
+        + checks
         + slots(&config.index_paths, config.index_paths.capacity())
         + index_names
         + slots(&config.declared_columns, config.declared_columns.capacity())
@@ -300,6 +310,10 @@ fn decoded_config_bytes(config: &CollectionConfig, wire_len: usize) -> usize {
             enforcement.generated_columns.capacity(),
         )
         + slots(&enforcement.type_guards, enforcement.type_guards.capacity())
+        + slots(
+            &enforcement.check_constraints,
+            enforcement.check_constraints.capacity(),
+        )
 }
 
 /// The config `pin` fixes over `current`, reading stored rows in the

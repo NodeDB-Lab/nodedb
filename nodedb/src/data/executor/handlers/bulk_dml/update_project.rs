@@ -354,6 +354,11 @@ impl CoreLoop {
             (None, _) => doc_format::encode_typed_resolved_body(&post)?,
         };
 
+        // Evaluate table CHECK constraints against the fully coerced/generated
+        // post-image BEFORE any row in the bulk update is persisted.
+        self.check_row_constraints(&config_key, &post)
+            .map_err(crate::Error::DataPlane)?;
+
         Ok(ProjectedUpdateRow {
             key,
             current_bytes,

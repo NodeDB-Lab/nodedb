@@ -10,6 +10,7 @@ use nodedb_physical::physical_plan::{
     DeclaredColumn, DocConfigWire, EnforcementOptions, StorageMode,
 };
 
+use crate::data::executor::enforcement::check_constraint::CompiledCheckConstraint;
 use crate::data::executor::enforcement::typeguard::CompiledTypeGuard;
 use crate::engine::document::store::{CollectionConfig, IndexPath};
 
@@ -25,6 +26,7 @@ pub(in crate::data::executor) struct WireConfigFields {
     pub declared_columns: Vec<DeclaredColumn>,
     pub declared_key: Option<String>,
     pub type_guards: Vec<CompiledTypeGuard>,
+    pub check_constraints: Vec<CompiledCheckConstraint>,
 }
 
 impl WireConfigFields {
@@ -45,6 +47,8 @@ impl WireConfigFields {
             vector_fields,
         } = wire;
         let type_guards = CompiledTypeGuard::compile_all(user_collection, &enforcement.type_guards);
+        let check_constraints =
+            CompiledCheckConstraint::compile_all(&enforcement.check_constraints);
         Self {
             index_paths: index_paths.iter().map(IndexPath::from_registered).collect(),
             crdt_enabled,
@@ -56,6 +60,7 @@ impl WireConfigFields {
             declared_columns,
             declared_key,
             type_guards,
+            check_constraints,
         }
     }
 
@@ -73,6 +78,7 @@ impl WireConfigFields {
             declared_columns,
             declared_key,
             type_guards,
+            check_constraints,
         } = self;
         config.index_paths = index_paths;
         config.crdt_enabled = crdt_enabled;
@@ -84,5 +90,6 @@ impl WireConfigFields {
         config.declared_columns = declared_columns;
         config.declared_key = declared_key;
         config.type_guards = type_guards;
+        config.check_constraints = check_constraints;
     }
 }

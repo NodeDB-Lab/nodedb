@@ -131,6 +131,15 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
+            if let Err(e) = self.check_kv_constraints(
+                did.as_u64(),
+                tid,
+                collection,
+                &computed.new_value,
+                &row.key,
+            ) {
+                return self.response_error(task, e);
+            }
             if let Err(e) = self.stage_bulk_put(
                 txn_id,
                 &coll_key,

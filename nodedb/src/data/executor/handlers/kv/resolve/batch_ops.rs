@@ -150,6 +150,9 @@ impl CoreLoop {
                 )?;
             }
         }
+        for row in &rows {
+            self.check_kv_constraints(did, tid, collection, &row.stored, row.key)?;
+        }
 
         let response_payload = match returning {
             Some(spec) => self.kv_stored_rows_payload(

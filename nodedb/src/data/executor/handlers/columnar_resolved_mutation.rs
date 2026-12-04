@@ -117,6 +117,15 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, error);
             }
+            if let Err(error) = self.check_columnar_constraints(
+                key.0.as_u64(),
+                key.1.as_u64(),
+                collection,
+                &schema,
+                new_row,
+            ) {
+                return self.response_error(task, error);
+            }
         }
 
         let row_count_before = engine.memtable().row_count();

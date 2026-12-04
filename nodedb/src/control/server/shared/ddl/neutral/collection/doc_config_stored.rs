@@ -6,8 +6,8 @@
 //! form here, so a pin's digest equals the digest the core stores.
 
 use nodedb_physical::physical_plan::{
-    BalancedDef, DeclaredColumn, DocConfigWire, DocConfigWireError, EnforcementOptions,
-    PeriodLockConfig, RegisteredIndex, StorageMode,
+    BalancedDef, CheckConstraintWire, DeclaredColumn, DocConfigWire, DocConfigWireError,
+    EnforcementOptions, PeriodLockConfig, RegisteredIndex, StorageMode,
 };
 
 use crate::bootstrap::constraint_reconcile::CollectionSource;
@@ -85,6 +85,15 @@ fn enforcement<S: CollectionSource + ?Sized>(
         } else {
             Vec::new()
         },
+        check_constraints: coll
+            .check_constraints
+            .iter()
+            .filter(|c| !c.has_subquery)
+            .map(|c| CheckConstraintWire {
+                name: c.name.clone(),
+                check_sql: c.check_sql.clone(),
+            })
+            .collect(),
         storage_conversion: coll.storage_conversion.clone(),
     }
 }

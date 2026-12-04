@@ -169,6 +169,7 @@ impl CoreLoop {
                     }));
                 }
             };
+            let prepared = prepared.with_identity(&row_identity);
             let image = prepared.installed();
             let schema = match image.schema.as_ref() {
                 nodedb_physical::physical_plan::StorageMode::Schemaless => None,

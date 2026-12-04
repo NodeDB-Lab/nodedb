@@ -98,6 +98,7 @@ impl CoreLoop {
                     ),
                 },
             )?;
+            let prepared = prepared.with_identity(&identity);
             rls_write_gate::admit_installed_row(
                 put.rls_write_check,
                 prepared.installed(),

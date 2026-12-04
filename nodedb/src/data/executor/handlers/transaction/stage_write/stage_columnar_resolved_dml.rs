@@ -213,6 +213,17 @@ impl CoreLoop {
         ) {
             return response;
         }
+        for (_, _, row) in &resolved {
+            if let Err(e) = self.check_columnar_constraints(
+                task.request.database_id.as_u64(),
+                tid,
+                collection,
+                &schema,
+                row,
+            ) {
+                return self.response_error(task, e);
+            }
+        }
 
         let affected = resolved.len();
         for ((surrogate, _, _), (pk, _)) in resolved.iter().zip(rows) {
