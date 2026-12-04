@@ -20,7 +20,7 @@ use crate::harness::TestServer;
 /// The sum's target collection.
 const ACCOUNTS: &str = "ptv_acct";
 /// The sum's source collection.
-const POSTINGS: &str = "ptv_post";
+pub(super) const POSTINGS: &str = "ptv_post";
 /// Rows the statements copy or join from. Its home does not matter.
 const FEED: &str = "ptv_feed";
 /// Data Plane cores the server runs.

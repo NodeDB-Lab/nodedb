@@ -2,7 +2,7 @@
 
 //! Dispatch for ColumnarOp variants (scan, insert, update, delete).
 
-use crate::bridge::envelope::Response;
+use crate::bridge::envelope::{Admission, Response};
 use nodedb_physical::physical_plan::ColumnarOp;
 
 use crate::data::executor::core_loop::CoreLoop;
@@ -59,7 +59,10 @@ impl CoreLoop {
                 returning,
                 rls_filters,
             } => {
-                if let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Columnar) {
+                if matches!(task.request.admission, Admission::Admitted)
+                    && let Some(r) =
+                        self.check_engine_pressure(task, nodedb_mem::EngineId::Columnar)
+                {
                     return r;
                 }
                 self.execute_columnar_insert(
@@ -94,7 +97,10 @@ impl CoreLoop {
                 if let Err(e) = autocommit_match_cut(system_time, "a columnar predicate UPDATE") {
                     return self.response_error(task, e);
                 }
-                if let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Columnar) {
+                if matches!(task.request.admission, Admission::Admitted)
+                    && let Some(r) =
+                        self.check_engine_pressure(task, nodedb_mem::EngineId::Columnar)
+                {
                     return r;
                 }
                 self.execute_columnar_update(
@@ -119,9 +125,6 @@ impl CoreLoop {
             } => {
                 if let Err(e) = autocommit_match_cut(system_time, "a columnar predicate DELETE") {
                     return self.response_error(task, e);
-                }
-                if let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Columnar) {
-                    return r;
                 }
                 self.execute_columnar_delete(
                     task,
@@ -154,7 +157,10 @@ impl CoreLoop {
                 system_from,
                 rls_write_check,
             } => {
-                if let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Columnar) {
+                if matches!(task.request.admission, Admission::Admitted)
+                    && let Some(r) =
+                        self.check_engine_pressure(task, nodedb_mem::EngineId::Columnar)
+                {
                     return r;
                 }
                 self.execute_columnar_resolved_update(
@@ -173,28 +179,23 @@ impl CoreLoop {
                 system_from,
                 rls_write_check,
                 provenance,
-            } => {
-                if let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Columnar) {
-                    return r;
-                }
-                match provenance {
-                    Some(prov) => self.execute_columnar_sync_delete(
-                        task,
-                        collection.as_str(),
-                        pks,
-                        *system_from,
-                        prov,
-                    ),
-                    None => self.execute_columnar_resolved_delete(
-                        task,
-                        collection.as_str(),
-                        pks,
-                        *system_from,
-                        rls_write_check,
-                        None,
-                    ),
-                }
-            }
+            } => match provenance {
+                Some(prov) => self.execute_columnar_sync_delete(
+                    task,
+                    collection.as_str(),
+                    pks,
+                    *system_from,
+                    prov,
+                ),
+                None => self.execute_columnar_resolved_delete(
+                    task,
+                    collection.as_str(),
+                    pks,
+                    *system_from,
+                    rls_write_check,
+                    None,
+                ),
+            },
 
             ColumnarOp::ResolveDml {
                 collection,

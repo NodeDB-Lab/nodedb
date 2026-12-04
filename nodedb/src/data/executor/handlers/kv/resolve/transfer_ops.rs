@@ -149,6 +149,12 @@ impl CoreLoop {
         if self.kv_engine.is_over_budget() {
             return Err(ErrorCode::ResourcesExhausted);
         }
+        if let Err(e) = self
+            .kv_engine
+            .check_collection_identity(did, tid, dest_collection)
+        {
+            return Err(ErrorCode::from(e));
+        }
 
         let now_ms = current_ms();
         let Some(item_data) = self.kv_resolve_read(did, tid, source_collection, item_key, now_ms)

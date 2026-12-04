@@ -196,6 +196,8 @@ fn plan_cache_key_construction_and_lookup() {
 
     let vs = GatewayVersionSet::from_pairs(vec![("gw_kv_smoke".into(), 1)]);
     let key = PlanCacheKey {
+        tenant_id: 0,
+        database_id: 0,
         sql_text_hash: hash_sql("GET gw_kv_smoke smoke-key"),
         placeholder_types_hash: hash_placeholder_types(&[]),
         version_set: vs.clone(),

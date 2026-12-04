@@ -273,6 +273,11 @@ pub enum DataPlaneErrorCode {
     CardinalityViolation {
         detail: String,
     },
+    /// Engine memory budget reached Emergency pressure before apply; the write
+    /// was refused without applying anything (SQLSTATE `53200`).
+    Backpressure {
+        engine: String,
+    },
 }
 
 /// Wire mirror of `nodedb_types::text_search::TextColumnFault`.

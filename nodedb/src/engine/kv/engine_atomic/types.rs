@@ -82,6 +82,15 @@ pub enum AtomicError {
     /// The key and the computed value are over the row limit, so nothing was
     /// written.
     RowTooLarge(KvRowTooLarge),
+    /// The table key already names another tenant's, database's, or
+    /// collection's table, so nothing was written.
+    Identity(super::super::engine::KvIdentityConflict),
+}
+
+impl From<super::super::engine::KvIdentityConflict> for AtomicError {
+    fn from(error: super::super::engine::KvIdentityConflict) -> Self {
+        Self::Identity(error)
+    }
 }
 
 impl From<UnboundKvWrite> for AtomicError {

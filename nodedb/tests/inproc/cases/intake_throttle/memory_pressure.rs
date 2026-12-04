@@ -134,7 +134,7 @@ fn critical_check_engine_pressure_increments_metric() {
 // ── Emergency (96% — crosses 95% threshold) ─────────────────────────────────
 
 #[test]
-fn emergency_pressure_suspends_reads_and_increments_metric() {
+fn emergency_pressure_throttles_reads_and_increments_metric() {
     use nodedb::bridge::envelope::ErrorCode;
     use nodedb::data::executor::task::ExecutionTask;
     use nodedb_physical::physical_plan::{PhysicalPlan, VectorOp};
@@ -145,14 +145,17 @@ fn emergency_pressure_suspends_reads_and_increments_metric() {
     core.set_metrics(metrics.clone());
     core.set_governor_for_testing(make_governor_at(EngineId::Vector, 96));
 
-    // SPSC path: suspends reads.
+    // SPSC path: Emergency memory pressure throttles intake without suspending it so
+    // reads, deletes, truncates, drops, and purges continue to drain cleanly.
     core.apply_spsc_pressure();
     assert!(
-        core.pressure_suspend_reads(),
-        "Emergency pressure must set pressure_suspend_reads"
+        !core.pressure_suspend_reads(),
+        "Emergency memory pressure must not set pressure_suspend_reads"
     );
+    assert_eq!(core.throttle_level(), ThrottleLevel::Throttled);
+    assert_eq!(core.spsc_read_depth(), normal_depth() / 2);
 
-    // Per-handler path: rejects write and increments emergency metric.
+    // Per-handler path: rejects growing write with Backpressure and increments emergency metric.
     let task = ExecutionTask::new(crate::cases::core_loop::helpers::make_request_with_id(
         2,
         PhysicalPlan::Vector(VectorOp::Insert {
@@ -173,8 +176,10 @@ fn emergency_pressure_suspends_reads_and_increments_metric() {
     );
     assert_eq!(
         result.unwrap().error_code.as_deref(),
-        Some(&ErrorCode::ResourcesExhausted),
-        "Emergency rejection must carry ResourcesExhausted"
+        Some(&ErrorCode::Backpressure {
+            engine: EngineId::Vector.to_string(),
+        }),
+        "Emergency rejection must carry Backpressure"
     );
 
     let m = metrics
@@ -191,37 +196,33 @@ fn emergency_pressure_suspends_reads_and_increments_metric() {
 // ── Hysteresis: pressure drops back to 60% (Normal) ─────────────────────────
 
 #[test]
-fn hysteresis_clears_suspension_and_restores_read_depth_after_n_ticks() {
+fn hysteresis_restores_read_depth_after_n_ticks() {
     let (mut core, _tx, _rx, _dir) = crate::cases::core_loop::helpers::make_core();
 
-    // Drive the core into Emergency to establish the suspended state.
+    // Drive the core into Emergency memory pressure (throttled, not suspended).
     core.set_governor_for_testing(make_governor_at(EngineId::Vector, 96));
     core.apply_spsc_pressure();
-    assert!(
-        core.pressure_suspend_reads(),
-        "pre-condition: Emergency must have set suspend flag"
-    );
+    assert!(!core.pressure_suspend_reads());
+    assert_eq!(core.throttle_level(), ThrottleLevel::Throttled);
+    assert_eq!(core.spsc_read_depth(), normal_depth() / 2);
 
     // Drop pressure to 60% (Normal — below all thresholds).
     core.set_governor_for_testing(make_governor_at(EngineId::Vector, 60));
 
     // Ticks 1-7: the release window (THROTTLE_RELEASE_TICKS = 8 consecutive
-    // Full-level observations) has not closed, so the core holds one level
-    // above Full until the 8th calm tick.
+    // Full-level observations) has not closed, so the core remains throttled.
     for _ in 0..7 {
         core.apply_spsc_pressure();
     }
-    assert!(
-        core.pressure_suspend_reads() || core.spsc_read_depth() < normal_depth(),
-        "hysteresis pre-condition: either suspension or throttled depth must still hold after 7 ticks"
+    assert_eq!(
+        core.spsc_read_depth(),
+        normal_depth() / 2,
+        "hysteresis pre-condition: throttled depth must still hold after 7 ticks"
     );
 
-    // Tick 8 (== THROTTLE_RELEASE_TICKS): both suspension and depth restored.
+    // Tick 8 (== THROTTLE_RELEASE_TICKS): full depth restored.
     core.apply_spsc_pressure();
-    assert!(
-        !core.pressure_suspend_reads(),
-        "suspension must be cleared after PRESSURE_NORMAL_HYSTERESIS consecutive Normal ticks"
-    );
+    assert!(!core.pressure_suspend_reads());
     assert_eq!(
         core.spsc_read_depth(),
         normal_depth(),
@@ -263,29 +264,27 @@ fn sustained_critical_pressure_holds_throttled_read_depth() {
     }
 }
 
-/// Leaving Emergency for Critical restores the Critical throttle level.
+/// Leaving Emergency for Critical holds the Critical throttle level without suspending.
 #[test]
-fn critical_after_emergency_restores_throttled_read_depth() {
+fn critical_after_emergency_holds_throttled_read_depth() {
     let (mut core, _tx, _rx, _dir) = crate::cases::core_loop::helpers::make_core();
 
     core.set_governor_for_testing(make_governor_at(EngineId::Vector, 96));
     core.apply_spsc_pressure();
-    assert!(
-        core.pressure_suspend_reads(),
-        "pre-condition: Emergency must have suspended reads"
-    );
+    assert!(!core.pressure_suspend_reads());
+    assert_eq!(core.throttle_level(), ThrottleLevel::Throttled);
 
     core.set_governor_for_testing(make_governor_at(EngineId::Vector, 88));
     core.apply_spsc_pressure();
 
     assert!(
         !core.pressure_suspend_reads(),
-        "Critical must lift the Emergency suspension"
+        "Critical must keep reads unsuspended"
     );
     assert_eq!(
         core.spsc_read_depth(),
         normal_depth() / 2,
-        "Critical after Emergency must restore the throttled depth"
+        "Critical after Emergency must hold the throttled depth"
     );
 }
 

@@ -96,7 +96,7 @@ impl KvEngine {
         } = step;
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
-        let table = self.ensure_table(tkey, &ctx);
+        let table = self.ensure_table(tkey, &ctx)?;
 
         let current = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
         let (value, computed) = compute::incr(current.as_deref(), delta, shape)?;
@@ -141,7 +141,7 @@ impl KvEngine {
     ) -> Result<Incremented<f64>, AtomicError> {
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
-        let table = self.ensure_table(tkey, &ctx);
+        let table = self.ensure_table(tkey, &ctx)?;
 
         let current = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
         let (value, computed) = compute::incr_float(current.as_deref(), delta, shape)?;
@@ -172,7 +172,7 @@ impl KvEngine {
     ) -> Result<CasResult, AtomicError> {
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
-        let table = self.ensure_table(tkey, &ctx);
+        let table = self.ensure_table(tkey, &ctx)?;
 
         let current = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
 
@@ -206,7 +206,7 @@ impl KvEngine {
     ) -> Result<GetSetResult, AtomicError> {
         require_bound(ctx.collection, ctx.surrogate)?;
         let tkey = table_key(ctx.database_id, ctx.tenant_id, ctx.collection);
-        let table = self.ensure_table(tkey, &ctx);
+        let table = self.ensure_table(tkey, &ctx)?;
         let old = table.get(ctx.key, ctx.now_ms).map(|v| v.to_vec());
         let write_bytes = compute::getset(old.as_deref(), new_value)?;
         // Decided before the value is installed — see `incr_resolved`.
@@ -222,20 +222,24 @@ impl KvEngine {
 
     /// Ensure a hash table exists for (database, tenant, collection),
     /// creating if needed. Returns a mutable reference to the table.
-    fn ensure_table(&mut self, tkey: u64, ctx: &AtomicKeyCtx<'_>) -> &mut KvHashTable {
-        self.register_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection);
+    fn ensure_table(
+        &mut self,
+        tkey: u64,
+        ctx: &AtomicKeyCtx<'_>,
+    ) -> Result<&mut KvHashTable, AtomicError> {
+        self.register_table_identity(tkey, ctx.database_id, ctx.tenant_id, ctx.collection)?;
         let default_capacity = self.default_capacity;
         let load_factor_threshold = self.load_factor_threshold;
         let rehash_batch_size = self.rehash_batch_size;
         let inline_threshold = self.inline_threshold;
-        self.tables.entry(tkey).or_insert_with(|| {
+        Ok(self.tables.entry(tkey).or_insert_with(|| {
             KvHashTable::new(
                 default_capacity,
                 load_factor_threshold,
                 rehash_batch_size,
                 inline_threshold,
             )
-        })
+        }))
     }
 
     /// Internal helper: put a value into the hash table, handling TTL and expiry.
@@ -249,8 +253,8 @@ impl KvEngine {
     /// exact instant the original write resolved), otherwise derives
     /// `now_ms + ttl_ms` the way a live write does.
     ///
-    /// A key and value over the row limit are refused before anything
-    /// changes.
+    /// A key and value over the row limit, or a conflicting table identity,
+    /// is refused before anything changes.
     fn atomic_put(
         &mut self,
         ctx: AtomicKeyCtx<'_>,
@@ -259,7 +263,7 @@ impl KvEngine {
         ttl_ms: u64,
         is_new_key: bool,
         expire_override: Option<u64>,
-    ) -> Result<(), KvRowTooLarge> {
+    ) -> Result<(), AtomicError> {
         let AtomicKeyCtx {
             database_id,
             tenant_id,
@@ -269,6 +273,7 @@ impl KvEngine {
             surrogate,
         } = ctx;
         KvRowTooLarge::check(collection, key, value)?;
+        self.check_table_identity(tkey, database_id, tenant_id, collection)?;
         // Cache metadata lookup to avoid double HashMap access.
         let old_meta = if is_new_key {
             None
@@ -323,7 +328,7 @@ impl KvEngine {
         // Write the value, bumping this table's write epoch — the single
         // chokepoint the aggregate result cache reads to detect this write.
         let ordinal = self.write_ordinal();
-        let table = self.table_for_write_or_create(tkey, database_id, tenant_id, collection);
+        let table = self.table_for_write_or_create(tkey, database_id, tenant_id, collection)?;
         table.put(key, value, expire_at, surrogate, ordinal);
         self.recharge_table(tkey);
 

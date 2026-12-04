@@ -94,6 +94,14 @@ impl StorageDelta {
         self.entries.iter().all(|(_, _, _, sum)| *sum == 0)
     }
 
+    /// The change per `(database_id, tenant_id, collection)`.
+    pub fn collection_changes(&self) -> impl Iterator<Item = (u64, u64, &str, i64)> {
+        self.entries
+            .iter()
+            .filter(|(_, _, _, sum)| *sum != 0)
+            .map(|(d, t, c, sum)| (*d, *t, c.as_str(), *sum))
+    }
+
     /// The change summed per `(database_id, tenant_id)`.
     pub fn tenant_sums(&self) -> Vec<(u64, u64, i64)> {
         let mut sums: Vec<(u64, u64, i64)> = Vec::new();

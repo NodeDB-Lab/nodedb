@@ -71,6 +71,9 @@ impl KvEngine {
         let ordinal = reap_ordinal(expire_at_ms);
         let (did, tid, collection, key) = parse_expiry_key(composite_key)?;
         let tkey = table_key(did, tid, &collection);
+        if !self.table_identity_matches(tkey, did, tid, &collection) {
+            return None;
+        }
 
         // Zero-index fast path: the common index-less TTL collection pays
         // nothing beyond the reap itself.
@@ -140,6 +143,9 @@ impl KvEngine {
     /// earlier ordinal until a purge passes the truncate.
     pub fn truncate(&mut self, database_id: u64, tenant_id: u64, collection: &str) -> usize {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return 0;
+        }
         let ordinal = self.write_ordinal();
 
         // Bump the write epoch so a cached aggregate result computed before
@@ -183,6 +189,9 @@ impl KvEngine {
     /// Entry count for a specific collection.
     pub fn collection_len(&self, database_id: u64, tenant_id: u64, collection: &str) -> usize {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return 0;
+        }
         self.tables.get(&tkey).map(|t| t.len()).unwrap_or(0)
     }
 
@@ -191,6 +200,9 @@ impl KvEngine {
     /// exists for `(tenant_id, collection)`.
     pub fn collection_mem_usage(&self, database_id: u64, tenant_id: u64, collection: &str) -> u64 {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return 0;
+        }
         self.tables
             .get(&tkey)
             .map(|t| t.mem_usage() as u64)
@@ -367,7 +379,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
         e.put(KvPutParams {
             database_id: 0,
             tenant_id: 1,
@@ -467,7 +480,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
 
         // make_engine's table starts at capacity 16 with a 0.75 rehash threshold,
         // so the 13th insert starts a rehash and parks all 13 rows in the source.

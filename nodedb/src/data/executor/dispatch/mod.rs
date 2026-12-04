@@ -8,7 +8,7 @@ pub mod bitmap;
 pub mod columnar;
 pub mod crdt;
 pub mod document;
-mod document_admit;
+pub(in crate::data::executor) mod document_admit;
 mod document_dml;
 mod document_register;
 mod execute;
@@ -23,3 +23,7 @@ pub mod text;
 pub mod timeseries;
 pub mod vector;
 pub mod visitor;
+
+pub(in crate::data::executor) use document_admit::{
+    document_collection_engines, document_write_engines, is_document_write,
+};

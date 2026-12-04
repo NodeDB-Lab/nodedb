@@ -5,10 +5,10 @@
 
 use nodedb_physical::physical_plan::DocumentOp;
 
-use crate::bridge::envelope::{ErrorCode, Response};
+use crate::bridge::envelope::{Admission, ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::dispatch::document_admit::{
-    DOCUMENT_WRITE_ENGINES, changes_document_history, is_document_write,
+    changes_document_history, document_write_engines, is_document_write,
 };
 use crate::data::executor::handlers::bulk_dml::{
     BulkDeleteParams, BulkUpdateParams, OllpPrediction,
@@ -54,9 +54,11 @@ impl CoreLoop {
 
     fn dispatch_document_op(&mut self, task: &ExecutionTask, op: &DocumentOp) -> Response {
         let tid = task.request.tenant_id.as_u64();
-        // Pressure guard for write operations.
-        if is_document_write(op) {
-            for engine in DOCUMENT_WRITE_ENGINES {
+        let db = task.request.database_id.as_u64();
+        // Pressure guard only for admitted memory-growing writes (skips deletes and
+        // already-ordered Raft/Calvin/recovery applies so replicas never split).
+        if matches!(task.request.admission, Admission::Admitted) && is_document_write(op) {
+            for engine in document_write_engines(self, db, tid, op) {
                 if let Some(r) = self.check_engine_pressure(task, engine) {
                     return r;
                 }

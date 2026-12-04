@@ -207,6 +207,7 @@ fn compensation_hint_for_code(code: &ErrorCode) -> CompensationHint {
         ErrorCode::DeadlineExceeded
         | ErrorCode::ExpiredBeforeExecution
         | ErrorCode::ResourcesExhausted
+        | ErrorCode::Backpressure { .. }
         | ErrorCode::DispatchCapacity { .. }
         | ErrorCode::ConflictRetry
         | ErrorCode::SerializationConflict { .. }

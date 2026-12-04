@@ -38,7 +38,7 @@ impl KvEngine {
         tenant_id: u64,
         collection: &str,
         def: SortedIndexDef,
-    ) -> u32 {
+    ) -> Result<u32, super::engine::KvIdentityConflict> {
         let tkey = table_key(database_id, tenant_id, collection);
         let now_ms = super::current_ms();
 
@@ -47,11 +47,12 @@ impl KvEngine {
         // an unnamed collection gets no checkpoint file — which would drop this
         // registration from the checkpoint while WAL truncation deleted the
         // record that carries it.
-        self.register_table_identity(tkey, database_id, tenant_id, collection);
+        self.register_table_identity(tkey, database_id, tenant_id, collection)?;
 
         let entries = self.collection_rows(database_id, tenant_id, collection, now_ms);
-        self.sorted_indexes
-            .register(database_id, tenant_id, def, entries.into_iter())
+        Ok(self
+            .sorted_indexes
+            .register(database_id, tenant_id, def, entries.into_iter()))
     }
 
     /// Every live `(key, value)` row of one collection, the rows a sorted
@@ -64,6 +65,9 @@ impl KvEngine {
         now_ms: u64,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return Vec::new();
+        }
         self.tables
             .get(&tkey)
             .map(|t| {
@@ -89,7 +93,8 @@ impl KvEngine {
     /// Check if any sorted indexes exist for this tenant/collection.
     pub fn has_sorted_indexes(&self, database_id: u64, tenant_id: u64, collection: &str) -> bool {
         let tkey = table_key(database_id, tenant_id, collection);
-        self.sorted_indexes.has_indexes(tkey)
+        self.table_identity_matches(tkey, database_id, tenant_id, collection)
+            && self.sorted_indexes.has_indexes(tkey)
     }
 
     // ── Query methods ──────────────────────────────────────────────────
@@ -281,7 +286,9 @@ mod tests {
         put_scored(&mut e, "players", "p2", 30);
         put_scored(&mut e, "players", "p3", 20);
 
-        let backfilled = e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"));
+        let backfilled = e
+            .register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"))
+            .expect("register sorted index");
 
         assert_eq!(backfilled, 3, "every pre-existing row must be indexed");
         assert_eq!(e.sorted_index_count(0, 1, "lb", n), Some(3));
@@ -300,7 +307,8 @@ mod tests {
         let n = now();
 
         put_scored(&mut e, "players", "p1", 10);
-        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"));
+        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"))
+            .expect("register sorted index");
         put_scored(&mut e, "players", "p2", 30);
         put_scored(&mut e, "players", "p3", 20);
 
@@ -339,7 +347,8 @@ mod tests {
 
         put_scored(&mut e, "players", "p1", 10);
         put_scored(&mut e, "players", "p2", 30);
-        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"));
+        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"))
+            .expect("register sorted index");
         assert_eq!(e.sorted_index_rank(0, 1, "lb", b"p1", n), Some(2));
 
         let updated = e.incr(
@@ -386,7 +395,8 @@ mod tests {
 
         put_scored(&mut e, "players", "p1", 10);
         put_scored(&mut e, "players", "p2", 30);
-        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"));
+        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"))
+            .expect("register sorted index");
 
         assert_eq!(e.delete(0, 1, "players", &[b"p2".to_vec()], n), 1);
 
@@ -411,7 +421,8 @@ mod tests {
         put_scored(&mut e, "players", "p1", 10);
         put_scored(&mut e, "players", "p2", 30);
         put_scored(&mut e, "players", "p3", 20);
-        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"));
+        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"))
+            .expect("register sorted index");
 
         let bound = |v: i64| crate::engine::kv::sorted_index::value::encode_int(v);
 
@@ -468,7 +479,8 @@ mod tests {
 
         // Register before the PUTs: `register_sorted_index` backfills against
         // wall-clock now, which is far past this test's synthetic `now()`.
-        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"));
+        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"))
+            .expect("register sorted index");
 
         e.put(KvPutParams {
             database_id: 0,
@@ -527,7 +539,8 @@ mod tests {
         let mut e = make_engine();
         let n = now();
 
-        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"));
+        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"))
+            .expect("register sorted index");
         e.put(KvPutParams {
             database_id: 0,
             tenant_id: 1,
@@ -592,7 +605,8 @@ mod tests {
     fn written_integer_and_float_scores_rank_numerically() {
         let mut e = make_engine();
         let n = now();
-        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"));
+        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"))
+            .expect("register sorted index");
 
         put_doc(&mut e, "ten_half", serde_json::json!({ "score": 10.5 }));
         put_doc(&mut e, "eleven", serde_json::json!({ "score": 11 }));
@@ -609,7 +623,8 @@ mod tests {
     fn a_write_without_the_sort_column_leaves_the_index() {
         let mut e = make_engine();
         let n = now();
-        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"));
+        e.register_sorted_index(0, 1, "players", leaderboard_def("players", "lb"))
+            .expect("register sorted index");
 
         put_doc(&mut e, "p1", serde_json::json!({ "score": 10 }));
         assert_eq!(e.sorted_index_rank(0, 1, "lb", b"p1", n), Some(1));
@@ -636,7 +651,8 @@ mod tests {
             },
         ]);
         def.window = WindowConfig::custom("ts", n - 1_000, n + 1_000);
-        e.register_sorted_index(0, 1, "players", def);
+        e.register_sorted_index(0, 1, "players", def)
+            .expect("register sorted index");
 
         put_doc(
             &mut e,

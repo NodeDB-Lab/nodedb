@@ -218,7 +218,7 @@ impl CoreLoop {
             tenant_id,
             collection,
             &state.indexes,
-        );
+        )?;
 
         Ok(RestoredCounts {
             rows: restored,

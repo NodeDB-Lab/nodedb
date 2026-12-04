@@ -22,9 +22,13 @@
 //! document gate.
 
 use nodedb_mem::EngineId;
-use nodedb_physical::physical_plan::PhysicalPlan;
+use nodedb_physical::physical_plan::{
+    ArrayOp, ClusterArrayOp, ColumnarOp, CrdtOp, GraphOp, KvOp, KvResolvedMutation, PhysicalPlan,
+    SpatialOp, TextOp, TimeseriesOp, VectorOp, VectorResolvedMutation,
+};
 
 use crate::bridge::envelope::{Admission, Response};
+use crate::data::executor::dispatch::is_document_write;
 use crate::data::executor::spatial_key::SpatialIndexKey;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{DatabaseId, TenantId};
@@ -165,7 +169,8 @@ impl super::CoreLoop {
         &self,
         task: &ExecutionTask,
     ) -> Option<Response> {
-        if !matches!(task.request.admission, Admission::Admitted) {
+        if !matches!(task.request.admission, Admission::Admitted) || !plan_grows_index(task.plan())
+        {
             return None;
         }
         let (vector, spatial) = match task.plan() {
@@ -206,7 +211,78 @@ impl super::CoreLoop {
             .any(|(d, t, c, _)| *d == db && *t == tenant && c == collection);
         (vector, spatial)
     }
+}
 
+/// Whether `plan` can grow a vector or R-tree index. Deletes, truncates, drops,
+/// purges, schema registers, reads, and maintenance ops are always exempt so
+/// storage reclamation succeeds under Emergency pressure.
+fn plan_grows_index(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Document(op) => is_document_write(op),
+        PhysicalPlan::Vector(op) => match op {
+            VectorOp::Insert { .. }
+            | VectorOp::BatchInsert { .. }
+            | VectorOp::SparseInsert { .. }
+            | VectorOp::MultiVectorInsert { .. }
+            | VectorOp::DirectUpsert { .. }
+            | VectorOp::DirectInsert { .. }
+            | VectorOp::DirectInsertIfAbsent { .. }
+            | VectorOp::DirectBatchWrite { .. }
+            | VectorOp::DirectUpdate { .. } => true,
+            VectorOp::ResolvedDirectWrite { mutations, .. } => mutations
+                .iter()
+                .any(|m| !matches!(m, VectorResolvedMutation::Delete { .. })),
+            _ => false,
+        },
+        PhysicalPlan::Spatial(op) => matches!(op, SpatialOp::Insert { .. }),
+        PhysicalPlan::Columnar(op) => matches!(
+            op,
+            ColumnarOp::Insert { .. }
+                | ColumnarOp::Update { .. }
+                | ColumnarOp::ResolvedUpdate { .. }
+        ),
+        PhysicalPlan::Timeseries(op) => matches!(op, TimeseriesOp::Ingest { .. }),
+        PhysicalPlan::Kv(op) => match op {
+            KvOp::Put { .. }
+            | KvOp::Insert { .. }
+            | KvOp::InsertIfAbsent { .. }
+            | KvOp::InsertOnConflictUpdate { .. }
+            | KvOp::BatchPut { .. }
+            | KvOp::FieldSet { .. }
+            | KvOp::Incr { .. }
+            | KvOp::IncrFloat { .. }
+            | KvOp::Cas { .. }
+            | KvOp::GetSet { .. }
+            | KvOp::Transfer { .. }
+            | KvOp::TransferItem { .. }
+            | KvOp::PredicateUpdate { .. } => true,
+            KvOp::ResolvedWrite { mutations, .. } => mutations.iter().any(|m| {
+                matches!(
+                    m,
+                    KvResolvedMutation::Put { .. } | KvResolvedMutation::Rewrite { .. }
+                )
+            }),
+            _ => false,
+        },
+        PhysicalPlan::Text(op) => matches!(op, TextOp::FtsIndexDoc { .. }),
+        PhysicalPlan::Crdt(op) => matches!(
+            op,
+            CrdtOp::Apply { .. }
+                | CrdtOp::ApplyAuthenticated { .. }
+                | CrdtOp::ImportSnapshot { .. }
+                | CrdtOp::ListInsert { .. }
+                | CrdtOp::DocUpsert { .. }
+        ),
+        PhysicalPlan::Graph(op) => {
+            matches!(op, GraphOp::EdgePut { .. } | GraphOp::EdgePutBatch { .. })
+        }
+        PhysicalPlan::Array(op) => matches!(op, ArrayOp::Put { .. }),
+        PhysicalPlan::ClusterArray(op) => matches!(op, ClusterArrayOp::Put { .. }),
+        PhysicalPlan::Meta(_) | PhysicalPlan::Query(_) | PhysicalPlan::ClusterEvent(_) => false,
+    }
+}
+
+impl super::CoreLoop {
     /// Recharge every standing history charge of this core: columnar
     /// history and every index. A settle point that can move many stores
     /// runs it.

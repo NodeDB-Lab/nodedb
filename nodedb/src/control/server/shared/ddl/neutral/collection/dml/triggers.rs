@@ -40,6 +40,20 @@ pub(super) async fn fire_sync_after_triggers(
     .map_err(|e| DdlError::from_error_in_context("trigger error", &e))
 }
 
+/// Fire the SYNC AFTER INSERT STATEMENT triggers once for the statement.
+pub(super) async fn fire_sync_after_statement_triggers(
+    fire: SyncFire<'_>,
+    coll_name: &str,
+) -> Result<(), DdlError> {
+    crate::control::trigger::dml_hook_fire::fire_after_statement_triggers(
+        fire,
+        coll_name,
+        crate::control::trigger::DmlEvent::Insert,
+    )
+    .await
+    .map_err(|e| DdlError::from_error_in_context("trigger error", &e))
+}
+
 /// Fire the INSTEAD OF INSERT triggers of one row. `true` when a trigger
 /// replaced the row's write: the row counts as processed and is not written.
 pub(super) async fn fire_instead_triggers(

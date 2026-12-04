@@ -97,6 +97,8 @@ async fn pgwire_gateway_smoke_cache_hit() {
         system_time: nodedb_types::SystemTimeScope::Current,
     }));
     let cache_key = PlanCacheKey {
+        tenant_id: 0,
+        database_id: 0,
         sql_text_hash: hash_sql("GET gw_smoke_pgwire pgwire-smoke-key"),
         placeholder_types_hash: hash_placeholder_types(&[]),
         version_set: GatewayVersionSet::from_pairs(vec![("gw_smoke_pgwire".into(), 1)]),
@@ -169,6 +171,8 @@ async fn http_gateway_smoke_cache_hit() {
         system_time: nodedb_types::SystemTimeScope::Current,
     }));
     let cache_key = PlanCacheKey {
+        tenant_id: 0,
+        database_id: 0,
         sql_text_hash: hash_sql("GET gw_smoke_http http-smoke-key"),
         placeholder_types_hash: hash_placeholder_types(&[]),
         version_set: GatewayVersionSet::from_pairs(vec![("gw_smoke_http".into(), 1)]),
@@ -236,6 +240,8 @@ async fn resp_gateway_smoke_cache_hit() {
         system_time: nodedb_types::SystemTimeScope::Current,
     }));
     let cache_key = PlanCacheKey {
+        tenant_id: 0,
+        database_id: 0,
         sql_text_hash: hash_sql("GET gw_smoke_resp resp-smoke-key"),
         placeholder_types_hash: hash_placeholder_types(&[]),
         version_set: GatewayVersionSet::from_pairs(vec![("gw_smoke_resp".into(), 1)]),
@@ -306,6 +312,8 @@ async fn ilp_gateway_smoke_cache_hit() {
         system_time: nodedb_types::SystemTimeScope::Current,
     }));
     let cache_key = PlanCacheKey {
+        tenant_id: 0,
+        database_id: 0,
         sql_text_hash: hash_sql("GET gw_smoke_ilp ilp-smoke-key"),
         placeholder_types_hash: hash_placeholder_types(&[]),
         version_set: GatewayVersionSet::from_pairs(vec![("gw_smoke_ilp".into(), 1)]),
@@ -373,6 +381,8 @@ async fn native_gateway_smoke_cache_hit() {
         system_time: nodedb_types::SystemTimeScope::Current,
     }));
     let cache_key = PlanCacheKey {
+        tenant_id: 0,
+        database_id: 0,
         sql_text_hash: hash_sql("GET gw_smoke_native native-smoke-key"),
         placeholder_types_hash: hash_placeholder_types(&[]),
         version_set: GatewayVersionSet::from_pairs(vec![("gw_smoke_native".into(), 1)]),

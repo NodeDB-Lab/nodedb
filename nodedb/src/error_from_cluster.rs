@@ -170,6 +170,11 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
                         detail,
                     },
             },
+            Error::Backpressure { engine } => TypedClusterError::DataPlane {
+                code: nodedb_cluster::rpc_codec::DataPlaneErrorCode::Backpressure {
+                    engine: engine.to_string(),
+                },
+            },
             // Every other error crosses as its public numeric code, so a
             // multi-hop forward keeps its class.
             other @ (Error::RejectedAuthz { .. }
@@ -254,7 +259,6 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::Codec { .. }
             | Error::SegmentCorrupted { .. }
             | Error::MemoryExhausted { .. }
-            | Error::Backpressure { .. }
             | Error::Io(_)
             | Error::Config { .. }
             | Error::Encryption { .. }

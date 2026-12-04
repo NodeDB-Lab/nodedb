@@ -160,7 +160,7 @@ pub fn rotate_auth_key(
 /// LIST AUTH KEYS [FOR AUTH USER '<id>']
 pub fn list_auth_keys(
     state: &SharedState,
-    _identity: &AuthenticatedIdentity,
+    identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     let user_filter = parts
@@ -169,11 +169,15 @@ pub fn list_auth_keys(
         .and_then(|i| parts.get(i + 1))
         .map(|s| s.trim_matches('\''));
 
-    let keys = if let Some(uid) = user_filter {
+    let mut keys = if let Some(uid) = user_filter {
         state.auth_api_keys.list_for_user(uid)
     } else {
         state.auth_api_keys.list_all()
     };
+    // A caller without the superuser flag lists keys of its own tenant only.
+    if !identity.is_superuser {
+        keys.retain(|k| k.tenant_id == identity.tenant_id.as_u64());
+    }
 
     let columns = vec![
         "key_id".to_string(),
@@ -224,4 +228,103 @@ pub fn list_auth_keys(
         .collect();
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(columns, rows))])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::types::TenantId;
+    use crate::wal::WalManager;
+
+    fn test_state() -> (Arc<SharedState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("create test directory");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("test.wal")).expect("open test WAL"),
+        );
+        let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("construct shared state");
+        (state, dir)
+    }
+
+    fn regular(tenant_id: u64) -> AuthenticatedIdentity {
+        AuthenticatedIdentity::new_regular(
+            100,
+            "viewer",
+            TenantId::new(tenant_id),
+            AuthMethod::Trust,
+            vec![Role::ReadWrite],
+            None,
+            DatabaseSet::All,
+        )
+    }
+
+    fn superuser() -> AuthenticatedIdentity {
+        AuthenticatedIdentity::new_internal_service(
+            1,
+            "nodedb",
+            TenantId::new(1),
+            vec![Role::Superuser],
+            true,
+            None,
+            DatabaseSet::All,
+        )
+    }
+
+    fn row_users(res: Vec<DdlResult>) -> Vec<String> {
+        match &res[0] {
+            DdlResult::Rows(rows) => rows
+                .rows
+                .iter()
+                .map(|r| {
+                    r["auth_user_id"]
+                        .as_str()
+                        .expect("auth_user_id")
+                        .to_string()
+                })
+                .collect(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn list_auth_keys_scopes_rows_to_caller_tenant_for_non_superusers() {
+        let (state, _dir) = test_state();
+        state
+            .auth_api_keys
+            .create_key("u_t1", 1, vec!["read".into()], 0, 0, 0)
+            .expect("t1 key");
+        state
+            .auth_api_keys
+            .create_key("u_t2", 2, vec!["read".into()], 0, 0, 0)
+            .expect("t2 key");
+
+        let t1 = regular(1);
+        let t2 = regular(2);
+        let su = superuser();
+
+        let all_t1 = row_users(list_auth_keys(&state, &t1, &["LIST", "AUTH", "KEYS"]).expect("t1"));
+        assert_eq!(all_t1, vec!["u_t1".to_string()]);
+
+        let filtered_foreign = row_users(
+            list_auth_keys(
+                &state,
+                &t1,
+                &["LIST", "AUTH", "KEYS", "FOR", "AUTH", "USER", "'u_t2'"],
+            )
+            .expect("foreign filter"),
+        );
+        assert!(filtered_foreign.is_empty());
+
+        let all_t2 = row_users(list_auth_keys(&state, &t2, &["LIST", "AUTH", "KEYS"]).expect("t2"));
+        assert_eq!(all_t2, vec!["u_t2".to_string()]);
+
+        let all_su = row_users(list_auth_keys(&state, &su, &["LIST", "AUTH", "KEYS"]).expect("su"));
+        assert_eq!(all_su.len(), 2);
+        assert!(all_su.contains(&"u_t1".to_string()));
+        assert!(all_su.contains(&"u_t2".to_string()));
+    }
 }

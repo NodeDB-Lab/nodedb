@@ -17,8 +17,8 @@ impl CoreLoop {
     ///   (handler proceeds; engine-specific flush is the handler's own
     ///   responsibility — see timeseries ingest for the pattern).
     /// - `Emergency`: increments the emergency metric counter, returns
-    ///   `Some(Response)` with `ErrorCode::ResourcesExhausted`. The caller
-    ///   must return this response immediately without executing the write.
+    ///   `Some(Response)` with `ErrorCode::Backpressure`. The caller must
+    ///   return this response immediately without executing the write.
     pub fn check_engine_pressure(
         &self,
         task: &ExecutionTask,
@@ -46,7 +46,12 @@ impl CoreLoop {
                     engine = %engine,
                     "Emergency memory pressure — rejecting write with backpressure"
                 );
-                Some(self.response_error(task, ErrorCode::ResourcesExhausted))
+                Some(self.response_error(
+                    task,
+                    ErrorCode::Backpressure {
+                        engine: engine.to_string(),
+                    },
+                ))
             }
         }
     }
@@ -111,7 +116,9 @@ mod tests {
         let result = core.check_engine_pressure(&make_task(), EngineId::Vector);
         assert_eq!(
             result.expect("Emergency must reject").error_code.as_deref(),
-            Some(&ErrorCode::ResourcesExhausted)
+            Some(&ErrorCode::Backpressure {
+                engine: "vector".into(),
+            })
         );
         let m = metrics
             .backpressure_emergency_by_engine

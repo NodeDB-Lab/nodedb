@@ -361,15 +361,17 @@ mod tests {
     /// An engine with collection `c` indexed on field `n`.
     fn engine_indexed_on_n() -> KvEngine {
         let mut engine = KvEngine::new(NOW, 16, 0.75, 4, 64, 1000, 1024);
-        engine.register_index(RegisterIndexParams {
-            database_id: 0,
-            tenant_id: 1,
-            collection: "c",
-            field: "n",
-            field_position: 0,
-            backfill: false,
-            now_ms: NOW,
-        });
+        engine
+            .register_index(RegisterIndexParams {
+                database_id: 0,
+                tenant_id: 1,
+                collection: "c",
+                field: "n",
+                field_position: 0,
+                backfill: false,
+                now_ms: NOW,
+            })
+            .expect("register index");
         engine
     }
 
@@ -551,15 +553,17 @@ mod tests {
         let mut engine = KvEngine::new(NOW, 16, 0.75, 4, 64, 1000, 1024);
         put(&mut engine, b"old", Value::Integer(5));
         put(&mut engine, b"old_other", Value::Integer(6));
-        engine.register_index(RegisterIndexParams {
-            database_id: 0,
-            tenant_id: 1,
-            collection: "c",
-            field: "n",
-            field_position: 0,
-            backfill: false,
-            now_ms: NOW,
-        });
+        engine
+            .register_index(RegisterIndexParams {
+                database_id: 0,
+                tenant_id: 1,
+                collection: "c",
+                field: "n",
+                field_position: 0,
+                backfill: false,
+                now_ms: NOW,
+            })
+            .expect("register index");
         put(&mut engine, b"new", Value::String("5".into()));
         put(&mut engine, b"new_other", Value::Integer(7));
 

@@ -20,7 +20,7 @@ impl PermissionStore {
     /// in the identity's inheritance chain?
     ///
     /// Acquires the grants read lock for the duration of the lookup.
-    fn target_grants_permission(
+    pub(crate) fn target_grants_permission(
         &self,
         target: &str,
         permission: Permission,

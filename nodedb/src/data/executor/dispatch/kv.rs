@@ -4,8 +4,8 @@
 //! row write, declared-column re-typing of incoming row bodies, then
 //! delegation to execute_kv inside one KV apply scope.
 
-use crate::bridge::envelope::{ErrorCode, Response};
-use nodedb_physical::physical_plan::KvOp;
+use crate::bridge::envelope::{Admission, ErrorCode, Response};
+use nodedb_physical::physical_plan::{KvOp, KvResolvedMutation};
 use nodedb_types::sync::wire::SyncProvenance;
 
 use crate::data::executor::core_loop::CoreLoop;
@@ -35,26 +35,53 @@ impl CoreLoop {
         tid: u64,
         op: &KvOp,
     ) -> Response {
-        let is_kv_write = matches!(
-            op,
+        let is_kv_write = match op {
             KvOp::Put { .. }
-                | KvOp::Insert { .. }
-                | KvOp::InsertIfAbsent { .. }
-                | KvOp::InsertOnConflictUpdate { .. }
-                | KvOp::Delete { .. }
-                | KvOp::BatchPut { .. }
-                | KvOp::Expire { .. }
-                | KvOp::FieldSet { .. }
-                | KvOp::Incr { .. }
-                | KvOp::IncrFloat { .. }
-                | KvOp::Cas { .. }
-                | KvOp::GetSet { .. }
-                | KvOp::Transfer { .. }
-                | KvOp::TransferItem { .. }
-                | KvOp::PredicateUpdate { .. }
-                | KvOp::PredicateDelete { .. }
-        );
-        if is_kv_write && let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Kv) {
+            | KvOp::Insert { .. }
+            | KvOp::InsertIfAbsent { .. }
+            | KvOp::InsertOnConflictUpdate { .. }
+            | KvOp::BatchPut { .. }
+            | KvOp::FieldSet { .. }
+            | KvOp::Incr { .. }
+            | KvOp::IncrFloat { .. }
+            | KvOp::Cas { .. }
+            | KvOp::GetSet { .. }
+            | KvOp::Transfer { .. }
+            | KvOp::TransferItem { .. }
+            | KvOp::PredicateUpdate { .. } => true,
+            KvOp::ResolvedWrite { mutations, .. } => mutations.iter().any(|m| {
+                matches!(
+                    m,
+                    KvResolvedMutation::Put { .. } | KvResolvedMutation::Rewrite { .. }
+                )
+            }),
+            KvOp::Delete { .. }
+            | KvOp::PredicateDelete { .. }
+            | KvOp::Truncate { .. }
+            | KvOp::Expire { .. }
+            | KvOp::Persist { .. }
+            | KvOp::DropIndex { .. }
+            | KvOp::DropSortedIndex { .. }
+            | KvOp::RegisterIndex { .. }
+            | KvOp::RegisterSortedIndex { .. }
+            | KvOp::Get { .. }
+            | KvOp::Scan { .. }
+            | KvOp::GetTtl { .. }
+            | KvOp::BatchGet { .. }
+            | KvOp::FieldGet { .. }
+            | KvOp::SortedIndexRank { .. }
+            | KvOp::SortedIndexTopK { .. }
+            | KvOp::SortedIndexRange { .. }
+            | KvOp::SortedIndexCount { .. }
+            | KvOp::SortedIndexScore { .. }
+            | KvOp::SortedIndexTxnRead { .. }
+            | KvOp::MaterializeScan { .. }
+            | KvOp::ResolveWrite(_) => false,
+        };
+        if matches!(task.request.admission, Admission::Admitted)
+            && is_kv_write
+            && let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Kv)
+        {
             return r;
         }
         let sync_target = kv_sync_target(op).filter(|(_, prov)| prov.producer_id != 0);

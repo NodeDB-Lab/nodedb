@@ -13,12 +13,13 @@
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::doc::DOCUMENTS_VERSIONED;
-use super::history_bytes::{apply_versioned_delta, remove_counted};
+use super::history_bytes::{
+    VersionedDelta, apply_versioned_delta, remove_all_in_range_counted, remove_reclaimable_counted,
+};
 use super::index::INDEXES_VERSIONED;
 use super::key::{coll_prefix, coll_prefix_end};
 use super::value::TAG_TOMBSTONE;
 use crate::engine::sparse::btree::{KeyedTable, SparseEngine, invalid_storage_key_err, redb_err};
-use crate::engine::storage_bytes::StorageDelta;
 
 impl SparseEngine {
     /// Hard-drop **every** version of every document + secondary-index entry
@@ -80,39 +81,17 @@ impl SparseEngine {
     ) -> crate::Result<(usize, usize)> {
         let docs_removed;
         let idx_removed;
-        let mut delta = StorageDelta::default();
+        let mut delta = VersionedDelta::default();
         {
             let mut docs = txn
                 .open_table(DOCUMENTS_VERSIONED)
                 .map_err(|e| redb_err("open docs versioned drop", e))?;
-            let mut doc_keys: Vec<String> = Vec::new();
-            for r in docs
-                .range(lo..hi)
-                .map_err(|e| redb_err("range docs versioned drop", e))?
-            {
-                let (k, _) = r.map_err(|e| redb_err("entry docs versioned drop", e))?;
-                doc_keys.push(k.value().to_string());
-            }
-            docs_removed = doc_keys.len();
-            for k in &doc_keys {
-                remove_counted(&mut docs, k, &mut delta)?;
-            }
+            docs_removed = remove_all_in_range_counted(&mut docs, lo, hi, &mut delta)?;
 
             let mut idx = txn
                 .open_table(INDEXES_VERSIONED)
                 .map_err(|e| redb_err("open idx versioned drop", e))?;
-            let mut idx_keys: Vec<String> = Vec::new();
-            for r in idx
-                .range(lo..hi)
-                .map_err(|e| redb_err("range idx versioned drop", e))?
-            {
-                let (k, _) = r.map_err(|e| redb_err("entry idx versioned drop", e))?;
-                idx_keys.push(k.value().to_string());
-            }
-            idx_removed = idx_keys.len();
-            for k in &idx_keys {
-                remove_counted(&mut idx, k, &mut delta)?;
-            }
+            idx_removed = remove_all_in_range_counted(&mut idx, lo, hi, &mut delta)?;
         }
         apply_versioned_delta(&txn, delta)?;
         txn.commit()
@@ -164,19 +143,19 @@ impl SparseEngine {
             .db
             .begin_write()
             .map_err(|e| redb_err("write txn purge", e))?;
-        let mut delta = StorageDelta::default();
+        let mut delta = VersionedDelta::default();
         {
             let mut docs = txn
                 .open_table(DOCUMENTS_VERSIONED)
                 .map_err(|e| redb_err("open docs purge", e))?;
             for k in &doc_victims {
-                remove_counted(&mut docs, k, &mut delta)?;
+                remove_reclaimable_counted(&mut docs, k, &mut delta)?;
             }
             let mut idx = txn
                 .open_table(INDEXES_VERSIONED)
                 .map_err(|e| redb_err("open idx purge", e))?;
             for k in &idx_victims {
-                remove_counted(&mut idx, k, &mut delta)?;
+                remove_reclaimable_counted(&mut idx, k, &mut delta)?;
             }
         }
         apply_versioned_delta(&txn, delta)?;

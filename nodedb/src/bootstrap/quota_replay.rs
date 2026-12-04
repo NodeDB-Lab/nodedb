@@ -11,12 +11,22 @@
 
 use std::sync::Arc;
 
-use nodedb_types::QuotaRecord;
+use nodedb_mem::EngineId;
+use nodedb_types::{CollectionType, DocumentMode, QuotaRecord};
 use tracing::{error, info, warn};
 
 use crate::control::catalog_entry::post_apply::quota;
+use crate::control::security::catalog::StoredCollection;
 use crate::control::state::SharedState;
 use crate::diag::{DATABASE_SCOPE, TENANT_SCOPE};
+
+/// Resolve the document memory engine attributed to a catalog collection.
+pub fn document_engine_for_collection(coll: &StoredCollection) -> EngineId {
+    match &coll.collection_type {
+        CollectionType::Document(DocumentMode::Strict(_)) => EngineId::DocumentStrict,
+        _ => EngineId::DocumentSchemaless,
+    }
+}
 
 /// Install every persisted quota record into live enforcement.
 ///
@@ -152,16 +162,17 @@ mod tests {
         }
     }
 
-    /// Reserve `bytes` for the scope, returning whether the governor allows it.
+    /// Reserve `bytes` for the scope and document engine, returning whether the governor allows it.
     fn reserve_allowed(
         shared: &Arc<SharedState>,
         db: DatabaseId,
         tenant: TenantId,
+        engine: EngineId,
         bytes: u64,
     ) -> bool {
         shared
             .governor
-            .try_reserve(db, tenant, EngineId::DocumentSchemaless, bytes as usize)
+            .try_reserve(db, tenant, engine, bytes as usize)
             .is_ok()
     }
 
@@ -184,8 +195,12 @@ mod tests {
             "the persisted connection cap must be live after replay"
         );
         assert!(
-            !reserve_allowed(&shared, db, tenant, 2 * MIB),
-            "2 MiB must exceed the replayed 1 MiB database budget"
+            !reserve_allowed(&shared, db, tenant, EngineId::DocumentSchemaless, 2 * MIB),
+            "2 MiB must exceed the replayed 1 MiB database budget (DocumentSchemaless)"
+        );
+        assert!(
+            !reserve_allowed(&shared, db, tenant, EngineId::DocumentStrict, 2 * MIB),
+            "2 MiB must exceed the replayed 1 MiB database budget (DocumentStrict)"
         );
     }
 
@@ -216,8 +231,12 @@ mod tests {
             "a tenant with no row must stay uncapped"
         );
         assert!(
-            !reserve_allowed(&shared, db, tenant, 2 * MIB),
-            "2 MiB must exceed the replayed 1 MiB tenant budget"
+            !reserve_allowed(&shared, db, tenant, EngineId::DocumentSchemaless, 2 * MIB),
+            "2 MiB must exceed the replayed 1 MiB tenant budget (DocumentSchemaless)"
+        );
+        assert!(
+            !reserve_allowed(&shared, db, tenant, EngineId::DocumentStrict, 2 * MIB),
+            "2 MiB must exceed the replayed 1 MiB tenant budget (DocumentStrict)"
         );
     }
 
@@ -259,7 +278,20 @@ mod tests {
                 .tenant_live_connections(db, tenant),
             None
         );
-        assert!(reserve_allowed(&shared, db, tenant, 2 * MIB));
+        assert!(reserve_allowed(
+            &shared,
+            db,
+            tenant,
+            EngineId::DocumentSchemaless,
+            2 * MIB
+        ));
+        assert!(reserve_allowed(
+            &shared,
+            db,
+            tenant,
+            EngineId::DocumentStrict,
+            2 * MIB
+        ));
     }
 
     #[test]
@@ -281,8 +313,26 @@ mod tests {
             "the connection cap applies even with no memory ceiling"
         );
         assert!(
-            reserve_allowed(&shared, db, tenant, 8 * MIB),
+            reserve_allowed(&shared, db, tenant, EngineId::DocumentSchemaless, 8 * MIB),
             "max_memory_bytes = 0 means unlimited, so no budget is installed"
+        );
+    }
+
+    #[test]
+    fn document_engine_for_collection_distinguishes_strict_from_schemaless() {
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+        let loose = StoredCollection::stamped_for_test(1, "loose", "owner");
+        assert_eq!(
+            document_engine_for_collection(&loose),
+            EngineId::DocumentSchemaless
+        );
+        let mut strict = StoredCollection::stamped_for_test(1, "strict", "owner");
+        strict.collection_type = CollectionType::Document(DocumentMode::Strict(
+            StrictSchema::new(vec![ColumnDef::required("id", ColumnType::String)]).unwrap(),
+        ));
+        assert_eq!(
+            document_engine_for_collection(&strict),
+            EngineId::DocumentStrict
         );
     }
 

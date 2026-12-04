@@ -79,6 +79,9 @@ impl KvEngine {
             None => self.get_with_surrogate(database_id, tenant_id, collection, key, now_ms),
             Some(at) => {
                 let tkey = table_key(database_id, tenant_id, collection);
+                if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+                    return None;
+                }
                 self.tables
                     .get(&tkey)?
                     .get_at(key, at, wall_ms_at(at))
@@ -103,8 +106,12 @@ impl KvEngine {
             Some(at) => (at, wall_ms_at(at)),
             None => (i64::MAX, now_ms),
         };
+        let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
         self.tables
-            .get(&table_key(database_id, tenant_id, collection))?
+            .get(&tkey)?
             .get_at(key, at, wall_ms)
             .map(KvVersionRow::from)
     }
@@ -148,6 +155,9 @@ impl KvEngine {
             system_time,
         } = params;
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return Ok(Vec::new());
+        }
         let Some(table) = self.tables.get(&tkey) else {
             return Ok(Vec::new());
         };

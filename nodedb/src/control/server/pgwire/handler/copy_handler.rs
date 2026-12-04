@@ -102,6 +102,13 @@ impl NodeDbPgHandler {
             CopyIntent::RestoreTenant { tenant_id, .. } => *tenant_id,
         };
         if !identity.is_superuser {
+            // A tenant is backed up or restored by its own tenant only.
+            if TenantId::new(tenant_id) != identity.tenant_id {
+                return Err(sqlstate(
+                    ss::INSUFFICIENT_PRIVILEGE,
+                    "permission denied: backup and restore of another tenant require superuser",
+                ));
+            }
             let emitter = ArcAuditEmitter(Arc::clone(&self.state.audit));
             let allowed = self.state.permissions.check_tenant(
                 identity,
@@ -515,5 +522,42 @@ mod tests {
         assert_eq!(events[0].collection, "tenant:7");
         assert_eq!(events[0].engine, "meta");
         assert_eq!(events[0].tokens, 42);
+    }
+
+    #[tokio::test]
+    async fn intent_to_response_rejects_cross_tenant_backup_and_restore_even_with_grant() {
+        let (handler, _dir) = test_handler();
+        let user = identity(103);
+        // Even an explicit Backup grant on tenant 2 must not let a non-superuser
+        // in tenant 1 back up or restore tenant 2.
+        handler
+            .state
+            .permissions
+            .grant(
+                &crate::control::security::permission::tenant_target(TenantId::new(2)),
+                &format!("user:{}", user.username),
+                Permission::Backup,
+                "nodedb",
+                None,
+            )
+            .expect("grant tenant backup");
+
+        for intent in [
+            CopyIntent::BackupTenant { tenant_id: 2 },
+            CopyIntent::RestoreTenant {
+                tenant_id: 2,
+                dry_run: false,
+                force: false,
+            },
+        ] {
+            let err = handler
+                .intent_to_response(&user, handler.session_id, intent)
+                .await
+                .expect_err("cross-tenant backup/restore must require superuser");
+            assert!(
+                err.to_string().contains("another tenant require superuser"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }

@@ -139,6 +139,8 @@ async fn pgwire_gateway_migration_plan_cache_hits() {
         };
 
         let key = PlanCacheKey {
+            tenant_id: 0,
+            database_id: 0,
             sql_text_hash: hash_sql("SELECT * FROM pgwire_gw_cache"),
             placeholder_types_hash: hash_placeholder_types(&[]),
             version_set: GatewayVersionSet::from_pairs(vec![("pgwire_gw_cache".into(), 1)]),

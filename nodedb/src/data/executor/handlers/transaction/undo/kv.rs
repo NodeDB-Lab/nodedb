@@ -71,11 +71,10 @@ impl CoreLoop {
                 collection,
                 key,
                 prior,
-            } => {
-                self.kv_engine
-                    .replace_key_history(did, tid, &collection, &key, prior);
-                Ok(())
-            }
+            } => self
+                .kv_engine
+                .replace_key_history(did, tid, &collection, &key, prior)
+                .map_err(|e| UndoError::failed(entry_index, "restoring prior KV history", e)),
             _ => Err(UndoError::mismatch(
                 entry_index,
                 "apply_undo_kv called with non-kv entry",
@@ -391,22 +390,25 @@ mod tests {
                 field_position: 0,
                 backfill: true,
                 now_ms,
-            });
-        core.kv_engine.register_sorted_index(
-            DB,
-            TID,
-            "leaders",
-            SortedIndexDef {
-                name: "lb".into(),
-                collection: "leaders".into(),
-                key_column: "player_id".into(),
-                encoder: SortKeyEncoder::new(vec![SortColumn {
-                    name: "score".into(),
-                    direction: SortDirection::Desc,
-                }]),
-                window: WindowConfig::none(),
-            },
-        );
+            })
+            .expect("register index");
+        core.kv_engine
+            .register_sorted_index(
+                DB,
+                TID,
+                "leaders",
+                SortedIndexDef {
+                    name: "lb".into(),
+                    collection: "leaders".into(),
+                    key_column: "player_id".into(),
+                    encoder: SortKeyEncoder::new(vec![SortColumn {
+                        name: "score".into(),
+                        direction: SortDirection::Desc,
+                    }]),
+                    window: WindowConfig::none(),
+                },
+            )
+            .expect("register sorted index");
         for (key, score) in [("p1", 10), ("p2", 30)] {
             let value = nodedb_types::json_to_msgpack(&serde_json::json!({
                 "player_id": key,

@@ -73,10 +73,13 @@ pub async fn grant_role(
     if roles.is_empty() {
         return Err(DdlError::new("42601", "GRANT: missing role name"));
     }
+    for name in roles {
+        super::super::auth_support::require_superuser_for_role(identity, &parse_role(name))?;
+    }
 
-    if super::super::role_checks::visible_user(state, grantee).is_some() {
+    if super::super::role_checks::visible_user_in(state, identity, grantee).is_some() {
         grant_roles_to_user(state, identity, roles, grantee).await
-    } else if super::super::role_checks::visible_roles(state).contains_key(grantee) {
+    } else if super::super::role_checks::role_in_caller_tenant(state, identity, grantee) {
         grant_role_to_role(state, identity, roles, grantee).await
     } else {
         Err(DdlError::new(
@@ -98,12 +101,7 @@ async fn grant_roles_to_user(
     // grant nothing: refuse it by name.
     super::super::role_checks::check_user_roles(state, &granted, tenant_id)?;
     for role in granted {
-        if matches!(role, Role::Superuser) && !identity.is_superuser {
-            return Err(DdlError::new(
-                "42501",
-                "only superuser can grant superuser role",
-            ));
-        }
+        super::super::auth_support::require_superuser_for_role(identity, &role)?;
         if !roles.contains(&role) {
             roles.push(role);
         }
@@ -136,6 +134,7 @@ async fn grant_role_to_role(
         ));
     }
     let parent = &role_names[0];
+    super::super::auth_support::require_superuser_for_role(identity, &parse_role(parent))?;
     super::super::role::set_role_parent(state, child, Some(parent)).await?;
 
     state.audit_record(
@@ -164,19 +163,24 @@ pub async fn revoke_role(
     // admin must not be able to strip their own superuser role even if the
     // grantee name does not resolve to a stored user record.
     if grantee == identity.username
-        && roles
-            .iter()
-            .any(|r| matches!(parse_role(r), Role::Superuser))
+        && roles.iter().any(|r| {
+            let parsed = parse_role(r);
+            matches!(parsed, Role::Superuser)
+                || matches!(parsed, Role::Custom(name) if name.eq_ignore_ascii_case("superuser"))
+        })
     {
         return Err(DdlError::new(
             "42501",
             "cannot revoke your own superuser role",
         ));
     }
+    for name in roles {
+        super::super::auth_support::require_superuser_for_role(identity, &parse_role(name))?;
+    }
 
-    if super::super::role_checks::visible_user(state, grantee).is_some() {
+    if super::super::role_checks::visible_user_in(state, identity, grantee).is_some() {
         revoke_roles_from_user(state, identity, roles, grantee).await
-    } else if super::super::role_checks::visible_roles(state).contains_key(grantee) {
+    } else if super::super::role_checks::role_in_caller_tenant(state, identity, grantee) {
         revoke_role_from_role(state, identity, roles, grantee).await
     } else {
         Err(DdlError::new(

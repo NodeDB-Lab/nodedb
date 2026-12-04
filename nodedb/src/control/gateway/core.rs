@@ -456,6 +456,8 @@ mod tests {
         let plan = kv_get("users");
         let vs = GatewayVersionSet::from_pairs(vec![("users".into(), 1)]);
         let key = PlanCacheKey {
+            tenant_id: 1,
+            database_id: 0,
             sql_text_hash: hash_sql("SELECT * FROM users"),
             placeholder_types_hash: 0,
             version_set: vs.clone(),
@@ -489,6 +491,8 @@ mod tests {
     fn two_phase_lookup_stores_and_retrieves_version_set() {
         let cache = PlanCache::new(16);
         let sql_key = SqlKey {
+            tenant_id: 1,
+            database_id: 0,
             sql_text_hash: hash_sql("SELECT * FROM widgets"),
             placeholder_types_hash: 0,
         };
@@ -511,6 +515,8 @@ mod tests {
 
         let cache = PlanCache::new(16);
         let sql_key = SqlKey {
+            tenant_id: 1,
+            database_id: 0,
             sql_text_hash: hash_sql("GET widgets k"),
             placeholder_types_hash: 0,
         };
@@ -518,6 +524,8 @@ mod tests {
 
         // Populate both caches.
         let full_key = PlanCacheKey {
+            tenant_id: 1,
+            database_id: 0,
             sql_text_hash: sql_key.sql_text_hash,
             placeholder_types_hash: sql_key.placeholder_types_hash,
             version_set: vs.clone(),
@@ -570,6 +578,8 @@ mod tests {
             let sql_hash = hash_sql(sql);
             let ph_hash = 0u64;
             let sql_key = SqlKey {
+                tenant_id: 1,
+                database_id: 0,
                 sql_text_hash: sql_hash,
                 placeholder_types_hash: ph_hash,
             };
@@ -581,6 +591,8 @@ mod tests {
                 let is_current = stored_vs.matches("widgets", current_version);
                 if is_current {
                     let full_key = PlanCacheKey {
+                        tenant_id: 1,
+                        database_id: 0,
                         sql_text_hash: sql_hash,
                         placeholder_types_hash: ph_hash,
                         version_set: stored_vs.clone(),
@@ -595,6 +607,8 @@ mod tests {
             plan_fn_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let vs = GatewayVersionSet::from_pairs(vec![("widgets".into(), version_of_widgets)]);
             let full_key = PlanCacheKey {
+                tenant_id: 1,
+                database_id: 0,
                 sql_text_hash: sql_hash,
                 placeholder_types_hash: ph_hash,
                 version_set: vs.clone(),

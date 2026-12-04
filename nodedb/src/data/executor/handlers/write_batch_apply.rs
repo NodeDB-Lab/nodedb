@@ -51,6 +51,30 @@ impl CoreLoop {
         applied
     }
 
+    fn point_put_pressure_refusal(
+        &self,
+        task: &ExecutionTask,
+        db_id: u64,
+        tid: u64,
+    ) -> Option<Response> {
+        if !matches!(
+            task.request.admission,
+            crate::bridge::envelope::Admission::Admitted
+        ) {
+            return None;
+        }
+        let PhysicalPlan::Document(op) = task.plan() else {
+            return None;
+        };
+        for engine in crate::data::executor::dispatch::document_write_engines(self, db_id, tid, op)
+        {
+            if let Some(refusal) = self.check_engine_pressure(task, engine) {
+                return Some(refusal);
+            }
+        }
+        self.index_pressure_refusal(task)
+    }
+
     /// [`Self::apply_batched_puts`] under the open view of `pins`. A task
     /// that leaves a collection it writes unpinned is refused alone and
     /// stores nothing.
@@ -95,6 +119,11 @@ impl CoreLoop {
             };
             let tid = task.request.tenant_id.as_u64();
             let db_id = task.request.database_id.as_u64();
+            if let Some(refusal) = self.point_put_pressure_refusal(task, db_id, tid) {
+                accepted_documents.push(None);
+                results.push(Err(refusal));
+                continue;
+            }
             let storage_key = crate::engine::document::store::StorageKey::for_surrogate(*surrogate);
             let carried = task.request.system_ordinal;
             if let Some(ordinal) = carried {

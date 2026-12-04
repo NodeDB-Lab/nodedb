@@ -235,11 +235,11 @@ pub(super) async fn try_string(
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(metering_ddl::export_usage(state, identity, &parts));
     }
-    if upper.starts_with("SHOW USAGE ") {
+    if upper == "SHOW USAGE" || upper == "SHOW USAGE;" || upper.starts_with("SHOW USAGE ") {
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(metering_ddl::show_usage(state, identity, &parts));
     }
-    if upper.starts_with("SHOW QUOTA ") {
+    if upper == "SHOW QUOTA" || upper == "SHOW QUOTA;" || upper.starts_with("SHOW QUOTA ") {
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(metering_ddl::show_quota(state, identity, &parts));
     }

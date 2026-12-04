@@ -134,6 +134,8 @@ async fn pgwire_not_leader_retry_uses_shared_gateway() {
     use nodedb::control::gateway::plan_cache::{PlanCacheKey, hash_sql};
     use nodedb::control::gateway::version_set::GatewayVersionSet;
     let sentinel_key = PlanCacheKey {
+        tenant_id: 0,
+        database_id: 0,
         sql_text_hash: hash_sql("sentinel pgwire"),
         placeholder_types_hash: 0,
         version_set: GatewayVersionSet::from_pairs(vec![("nl_pgwire_shared_gw".into(), 1)]),

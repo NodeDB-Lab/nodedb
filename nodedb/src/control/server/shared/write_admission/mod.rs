@@ -12,6 +12,7 @@ pub mod gate;
 pub mod holds;
 pub mod leader_gate;
 pub mod lock_keys;
+pub mod memory_pressure;
 pub mod mirror_gate;
 pub mod predicate;
 pub mod returning_route;
@@ -27,6 +28,7 @@ pub use entry_storage::{entry_adds_storage, entry_writes_database};
 pub use gate::{WriteAdmission, WriteAdmissionGuard, WriteTarget, admit, cp_routed_to_calvin};
 pub use holds::AdmissionHolds;
 pub use leader_gate::LeaderWriteGate;
+pub(crate) use memory_pressure::{check_entry_memory_pressure, check_plan_memory_pressure};
 pub(crate) use mirror_gate::{check_mirror_ddl, check_mirror_read, check_mirror_writable};
 pub use predicate::{
     all_writes_bufferable, plan_adds_storage, plan_is_write, plan_requires_txn_buffering,

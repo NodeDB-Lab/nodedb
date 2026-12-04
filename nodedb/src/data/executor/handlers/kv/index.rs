@@ -36,17 +36,21 @@ impl CoreLoop {
         } = params;
         debug!(core = self.core_id, %collection, %field, "kv register index");
         let now_ms = current_ms();
-        let backfilled = self
-            .kv_engine
-            .register_index(crate::engine::kv::RegisterIndexParams {
-                database_id: did,
-                tenant_id: tid,
-                collection,
-                field,
-                field_position,
-                backfill,
-                now_ms,
-            });
+        let backfilled =
+            match self
+                .kv_engine
+                .register_index(crate::engine::kv::RegisterIndexParams {
+                    database_id: did,
+                    tenant_id: tid,
+                    collection,
+                    field,
+                    field_position,
+                    backfill,
+                    now_ms,
+                }) {
+                Ok(backfilled) => backfilled,
+                Err(e) => return self.response_error(task, e),
+            };
         match response_codec::encode_json_as_msgpack(&serde_json::json!({
             "index": field,
             "backfilled": backfilled,

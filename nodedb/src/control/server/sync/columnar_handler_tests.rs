@@ -210,6 +210,9 @@ async fn unauthenticated_returns_fence() {
 async fn authenticated_dispatches_and_acks() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mock, calls) = MockDispatcher::ok(2);
     let msg = make_insert_msg(
         "metrics",
@@ -235,6 +238,9 @@ async fn authenticated_dispatches_and_acks() {
 async fn unknown_dispatch_outcome_closes_without_ack() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let mock = MockDispatcher::err();
     let msg = make_insert_msg("metrics", vec![vec![Value::Integer(1), Value::Float(1.0)]]);
 
@@ -245,6 +251,9 @@ async fn unknown_dispatch_outcome_closes_without_ack() {
 async fn malformed_rows_and_payloads_close_without_ack() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mut mock, calls) = MockDispatcher::ok(1);
     let mut msg = make_insert_msg("metrics", vec![vec![Value::Integer(1)]]);
     msg.rows[0] = vec![0xc1];
@@ -260,6 +269,9 @@ async fn typed_refusal_and_hold_preserve_actual_frontiers() {
     use crate::bridge::envelope::{ErrorCode, SyncHold};
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mut mock, _) = MockDispatcher::ok(1);
     let mut msg = make_insert_msg("metrics", vec![vec![Value::Integer(1)]]);
     msg.seq = 5;
@@ -302,6 +314,9 @@ async fn typed_refusal_and_hold_preserve_actual_frontiers() {
 async fn an_authorization_refusal_rejects_at_the_frame_sequence() {
     let mut session = make_session();
     session.authenticated = true;
+    session
+        .tenant_id
+        .get_or_insert(crate::types::TenantId::new(1));
     let (mut mock, _) = MockDispatcher::ok(1);
     mock.result = Err(crate::Error::RejectedAuthz {
         tenant_id: TenantId::new(0),
@@ -325,4 +340,24 @@ async fn an_authorization_refusal_rejects_at_the_frame_sequence() {
         ack.reject_reason.as_deref(),
         Some(ViolationType::PermissionDenied.to_string().as_str())
     );
+}
+
+#[tokio::test]
+async fn authenticated_without_tenant_is_fenced_without_dispatch() {
+    let mut session = make_session();
+    session.authenticated = true;
+    session.tenant_id = None;
+    let (mock, calls) = MockDispatcher::ok(1);
+    let msg = make_insert_msg("metrics", vec![vec![Value::Integer(1)]]);
+
+    let ack: ColumnarInsertAckMsg = session
+        .handle_columnar_insert(&msg, &mock)
+        .await
+        .expect("fenced frame")
+        .decode_body()
+        .expect("ack body");
+    assert_eq!(ack.status, AckStatus::Fenced);
+    assert_eq!(ack.accepted, 0);
+    assert_eq!(ack.rejected, 1);
+    assert!(calls.lock().unwrap().is_empty());
 }

@@ -17,6 +17,7 @@ use crate::control::server::shared::plan_admission::{
     PlanAdmissionRequest, plan_authorize_and_admit,
 };
 use crate::control::server::shared::quota_admission::admit_quota_for_dispatch;
+use crate::control::server::shared::session::commit::restart_identity::restart_collection_identity;
 use crate::control::server::shared::statement_exec::{
     AtomicStatement, StatementExec, authorize_one_task,
 };
@@ -318,6 +319,10 @@ pub async fn execute_sql(
 
             // WebSocket RPC has no session transaction (no BEGIN / COMMIT), so
             // every task is autocommit and forwards with no transaction id.
+            let restart_collection = checked
+                .plan()
+                .truncate_target()
+                .and_then(|(collection, restart)| restart.then(|| collection.as_str().to_owned()));
             let gw_ctx = QueryContext {
                 tenant_id: checked.tenant_id(),
                 trace_id,
@@ -332,6 +337,14 @@ pub async fn execute_sql(
 
             match payloads {
                 Ok(vecs) => {
+                    if let Some(collection) = &restart_collection {
+                        restart_collection_identity(
+                            shared,
+                            gw_ctx.database_id,
+                            gw_ctx.tenant_id,
+                            collection,
+                        )?;
+                    }
                     for payload in vecs {
                         if !payload.is_empty() {
                             let json =

@@ -320,7 +320,7 @@ fn authorize_tenant_permission(
     )
 }
 
-fn identity_for_database(
+pub(crate) fn identity_for_database(
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
 ) -> AuthenticatedIdentity {

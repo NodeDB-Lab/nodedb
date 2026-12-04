@@ -75,11 +75,20 @@ impl From<crate::engine::kv::KvRowTooLarge> for ErrorCode {
     }
 }
 
+impl From<crate::engine::kv::KvIdentityConflict> for ErrorCode {
+    fn from(e: crate::engine::kv::KvIdentityConflict) -> Self {
+        Self::Internal {
+            detail: e.to_string(),
+        }
+    }
+}
+
 impl From<crate::engine::kv::KvWriteRefusal> for ErrorCode {
     fn from(e: crate::engine::kv::KvWriteRefusal) -> Self {
         match e {
             crate::engine::kv::KvWriteRefusal::Unbound(e) => e.into(),
             crate::engine::kv::KvWriteRefusal::RowTooLarge(e) => e.into(),
+            crate::engine::kv::KvWriteRefusal::IdentityConflict(e) => e.into(),
         }
     }
 }
@@ -104,7 +113,9 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::CalvinSerializationConflict
             | crate::Error::TxnSnapshotTooOld { .. } => Self::ConflictRetry,
             crate::Error::MemoryExhausted { .. } => Self::ResourcesExhausted,
-            crate::Error::Backpressure { .. } => Self::ResourcesExhausted,
+            crate::Error::Backpressure { engine } => Self::Backpressure {
+                engine: engine.to_string(),
+            },
             crate::Error::AppendOnlyViolation { collection, .. } => {
                 Self::AppendOnlyViolation { collection }
             }

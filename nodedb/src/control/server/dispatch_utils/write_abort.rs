@@ -47,6 +47,7 @@ pub(crate) fn refusal_is_final(code: &ErrorCode) -> bool {
 fn is_transient_verdict(code: &ErrorCode) -> bool {
     match code {
         ErrorCode::RetryableRefusal { .. }
+        | ErrorCode::Backpressure { .. }
         | ErrorCode::CoreFailStopped { .. }
         | ErrorCode::SyncNotApplied { .. }
         | ErrorCode::RateExceeded { .. }
@@ -147,6 +148,7 @@ pub(crate) fn write_definitely_not_applied(code: &ErrorCode) -> bool {
         | ErrorCode::InsufficientBalance { .. }
         // Admission verdicts: the request never reached the mutation at all.
         | ErrorCode::RateExceeded { .. }
+        | ErrorCode::Backpressure { .. }
         | ErrorCode::CollectionDraining { .. }
         | ErrorCode::DispatchCapacity { .. }
         | ErrorCode::Unsupported { .. }
@@ -265,6 +267,15 @@ mod tests {
         assert!(write_definitely_not_applied(&ErrorCode::DispatchCapacity {
             reason: "core 0 queue is full at 64 requests".into(),
         }));
+    }
+
+    #[test]
+    fn pre_apply_backpressure_aborts_the_record_and_is_not_final() {
+        let code = ErrorCode::Backpressure {
+            engine: "document_strict".into(),
+        };
+        assert!(write_definitely_not_applied(&code));
+        assert!(!refusal_is_final(&code));
     }
 
     /// A task that expired before its core started it ran nothing, so the

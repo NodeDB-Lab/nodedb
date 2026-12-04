@@ -348,6 +348,40 @@ impl TestServer {
         Self::connect_and_build(spawned, dir, AuthMode::Trust).await
     }
 
+    /// Spawn a single-core server with explicit `memory_limit` and `document_strict_budget_fraction`.
+    pub async fn start_with_document_strict_budget(
+        memory_limit: usize,
+        fraction: f64,
+        fast_version_cleanup: bool,
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spawned = process::spawn(
+            dir.path(),
+            AuthMode::Trust,
+            TuningOverrides::document_strict_budget(memory_limit, fraction, fast_version_cleanup),
+            1,
+        );
+        Self::connect_and_build(spawned, dir, AuthMode::Trust).await
+    }
+
+    /// Reopen `dir` with explicit `memory_limit` and `document_strict_budget_fraction`.
+    pub async fn open_on_path_with_document_strict_budget(
+        dir: TestDataDir,
+        memory_limit: usize,
+        fraction: f64,
+        fast_version_cleanup: bool,
+    ) -> (Self, TestDataDir) {
+        let spawned = process::spawn(
+            dir.path(),
+            AuthMode::Trust,
+            TuningOverrides::document_strict_budget(memory_limit, fraction, fast_version_cleanup),
+            1,
+        );
+        let placeholder = tempfile::tempdir().expect("placeholder tempdir");
+        let server = Self::connect_and_build(spawned, placeholder, AuthMode::Trust).await;
+        (server, dir)
+    }
+
     /// Reopen `dir` with the Vault key source a server started by
     /// [`Self::start_with_vault`] used.
     pub async fn open_on_path_with_vault(dir: TestDataDir, port: u16) -> (Self, TestDataDir) {
@@ -415,7 +449,7 @@ impl TestServer {
 
     /// Connect the harness client to a just-spawned server and assemble the
     /// `TestServer`. `dir` becomes the new `_dir` field.
-    async fn connect_and_build(
+    pub(super) async fn connect_and_build(
         spawned: SpawnedServer,
         dir: tempfile::TempDir,
         auth_mode: AuthMode,

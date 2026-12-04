@@ -281,6 +281,16 @@ impl CoreLoop {
                 self.replay_kv_row_too_large("incr_float", record_lsn, error);
                 Some(0)
             }
+            // Table-key hash collision across tenants/databases/collections.
+            Err(AtomicError::Identity(error)) => {
+                self.replay_record_unapplied(
+                    "kv",
+                    "incr_float_identity",
+                    record_lsn,
+                    &error.to_string(),
+                );
+                Some(0)
+            }
         }
     }
 
@@ -376,6 +386,10 @@ impl CoreLoop {
                 return;
             }
             AtomicError::Unbound(error) => {
+                self.replay_record_unapplied("kv", "swap_identity", record_lsn, &error.to_string());
+                return;
+            }
+            AtomicError::Identity(error) => {
                 self.replay_record_unapplied("kv", "swap_identity", record_lsn, &error.to_string());
                 return;
             }

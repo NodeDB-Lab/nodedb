@@ -104,8 +104,21 @@ impl CoreLoop {
         };
 
         let backfilled =
-            self.kv_engine
-                .register_sorted_index(database_id, tenant_id, &collection, def);
+            match self
+                .kv_engine
+                .register_sorted_index(database_id, tenant_id, &collection, def)
+            {
+                Ok(count) => count,
+                Err(error) => {
+                    self.replay_record_unapplied(
+                        "kv",
+                        "register_sorted_index_identity",
+                        record_lsn,
+                        &error.to_string(),
+                    );
+                    return Some(0);
+                }
+            };
         Some(backfilled as usize)
     }
 

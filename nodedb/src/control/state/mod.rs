@@ -22,6 +22,7 @@ mod methods_audit;
 mod methods_audit_store;
 mod methods_lease;
 mod proposer_pair;
+mod session_auth;
 pub mod tenant_marks;
 mod tenant_request;
 mod tenant_write;

@@ -160,14 +160,14 @@ mod tests {
         let mut t = throttle();
         assert_eq!(
             t.observe(PressureLevel::Emergency, CALM),
-            Some(ThrottleLevel::Suspended)
+            Some(ThrottleLevel::Throttled)
         );
     }
 
     #[test]
     fn partial_release_applies_on_the_first_tick() {
         let mut t = throttle();
-        t.observe(PressureLevel::Emergency, CALM);
+        t.observe(PressureLevel::Normal, RING_SUSPENDED);
         assert_eq!(
             t.observe(PressureLevel::Critical, CALM),
             Some(ThrottleLevel::Throttled),
@@ -240,7 +240,7 @@ mod tests {
             CALM,
             THROTTLE_RELEASE_TICKS * 2,
         );
-        assert_eq!(t.level(), ThrottleLevel::Suspended);
+        assert_eq!(t.level(), ThrottleLevel::Throttled);
     }
 
     #[test]
@@ -296,14 +296,18 @@ mod tests {
     }
 
     #[test]
-    fn queue_state_maps_onto_the_same_levels_as_memory() {
+    fn queue_state_maps_correctly_against_memory_levels() {
         assert_eq!(
             ThrottleLevel::from(PressureState::Throttled),
             ThrottleLevel::from(PressureLevel::Critical)
         );
         assert_eq!(
+            ThrottleLevel::from(PressureLevel::Emergency),
+            ThrottleLevel::Throttled
+        );
+        assert_eq!(
             ThrottleLevel::from(PressureState::Suspended),
-            ThrottleLevel::from(PressureLevel::Emergency)
+            ThrottleLevel::Suspended
         );
     }
 }

@@ -2,9 +2,9 @@
 
 //! Vector operation dispatch.
 
-use crate::bridge::envelope::Response;
+use crate::bridge::envelope::{Admission, Response};
 use nodedb_mem;
-use nodedb_physical::physical_plan::{VectorDirectWriteIntent, VectorOp};
+use nodedb_physical::physical_plan::{VectorDirectWriteIntent, VectorOp, VectorResolvedMutation};
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::task::ExecutionTask;
@@ -12,21 +12,25 @@ use crate::data::executor::task::ExecutionTask;
 impl CoreLoop {
     pub(super) fn dispatch_vector(&mut self, task: &ExecutionTask, op: &VectorOp) -> Response {
         let tid = task.request.tenant_id.as_u64();
-        // Pressure guard for all write operations.
-        let is_write = matches!(
-            op,
+        // Pressure guard for admitted growing writes; deletes and truncates stay exempt.
+        let is_write = match op {
             VectorOp::Insert { .. }
-                | VectorOp::BatchInsert { .. }
-                | VectorOp::SparseInsert { .. }
-                | VectorOp::MultiVectorInsert { .. }
-                | VectorOp::DirectUpsert { .. }
-                | VectorOp::DirectInsert { .. }
-                | VectorOp::DirectInsertIfAbsent { .. }
-                | VectorOp::DirectBatchWrite { .. }
-                | VectorOp::DirectUpdate { .. }
-                | VectorOp::ResolvedDirectWrite { .. }
-        );
-        if is_write && let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Vector)
+            | VectorOp::BatchInsert { .. }
+            | VectorOp::SparseInsert { .. }
+            | VectorOp::MultiVectorInsert { .. }
+            | VectorOp::DirectUpsert { .. }
+            | VectorOp::DirectInsert { .. }
+            | VectorOp::DirectInsertIfAbsent { .. }
+            | VectorOp::DirectBatchWrite { .. }
+            | VectorOp::DirectUpdate { .. } => true,
+            VectorOp::ResolvedDirectWrite { mutations, .. } => mutations
+                .iter()
+                .any(|m| !matches!(m, VectorResolvedMutation::Delete { .. })),
+            _ => false,
+        };
+        if matches!(task.request.admission, Admission::Admitted)
+            && is_write
+            && let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Vector)
         {
             return r;
         }

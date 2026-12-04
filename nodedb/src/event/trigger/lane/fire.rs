@@ -42,11 +42,13 @@ use crate::control::state::SharedState;
 use crate::event::action::{ActionRetryQueue, FailedAction};
 use crate::event::cdc::CdcOffset;
 use crate::event::topic::committed::key::delivery_lease;
+use crate::event::trigger::dispatcher::dispatch_event_triggers;
 use crate::event::types::WriteEvent;
 
 use super::cursor::{commit_fired, fired_through};
 use super::held::HeldAction;
 use super::hold::lane;
+use super::statement_claim::StatementClaims;
 
 /// Events one firing pass fires from one partition.
 const FIRING_BATCH: usize = 256;
@@ -96,6 +98,8 @@ pub struct FiringState {
     failing: HashMap<u32, Failing>,
     /// When each partition's cursor was last committed.
     committed_at: HashMap<u32, Instant>,
+    /// Statement-trigger scopes fired in the current write per partition.
+    statements: StatementClaims,
 }
 
 impl FiringState {
@@ -343,8 +347,9 @@ async fn fire_partition(
         };
         if has_actions(state, &event) {
             acted = true;
+            let fire_statement = firing.statements.claim(partition, lease, position, &event);
             let mut scratch = ActionRetryQueue::in_memory();
-            crate::event::trigger::dispatcher::dispatch_triggers(&event, state, &mut scratch).await;
+            dispatch_event_triggers(&event, state, &mut scratch, fire_statement).await;
             crate::control::event_trigger::process_write_event(
                 Arc::clone(state),
                 &event,

@@ -11,3 +11,6 @@ pub mod single;
 pub use batch::dispatch_trigger_batch;
 pub use retry_action::retry_action;
 pub use single::dispatch_triggers;
+pub(in crate::event::trigger) use single::{
+    StatementScope, dispatch_event_triggers, statement_scope,
+};

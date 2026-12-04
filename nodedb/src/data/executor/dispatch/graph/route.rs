@@ -2,7 +2,7 @@
 
 //! Graph operation routing: one match arm per `GraphOp`.
 
-use crate::bridge::envelope::Response;
+use crate::bridge::envelope::{Admission, Response};
 use nodedb_mem;
 use nodedb_physical::physical_plan::GraphOp;
 
@@ -17,16 +17,12 @@ impl CoreLoop {
     ) -> Response {
         let tid = task.request.tenant_id.as_u64();
         let database_id = task.request.database_id.as_u64();
-        // Pressure guard for write operations.
-        let is_write = matches!(
-            op,
-            GraphOp::EdgePut { .. }
-                | GraphOp::EdgePutBatch { .. }
-                | GraphOp::EdgeDelete { .. }
-                | GraphOp::EdgeDeleteBatch { .. }
-                | GraphOp::TruncateEdges { .. }
-        );
-        if is_write && let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Graph) {
+        // Pressure guard for admitted growing writes; deletes and truncates stay exempt.
+        let is_write = matches!(op, GraphOp::EdgePut { .. } | GraphOp::EdgePutBatch { .. });
+        if matches!(task.request.admission, Admission::Admitted)
+            && is_write
+            && let Some(r) = self.check_engine_pressure(task, nodedb_mem::EngineId::Graph)
+        {
             return r;
         }
         match op {

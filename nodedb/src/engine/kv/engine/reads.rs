@@ -42,6 +42,9 @@ impl KvEngine {
         surrogate: Surrogate,
     ) -> Option<Vec<u8>> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
         self.tables
             .get(&tkey)?
             .key_for_surrogate(surrogate)
@@ -58,6 +61,9 @@ impl KvEngine {
         now_ms: u64,
     ) -> Option<Vec<u8>> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
         self.tables.get(&tkey)?.get(key, now_ms).map(|v| v.to_vec())
     }
 
@@ -74,6 +80,9 @@ impl KvEngine {
         now_ms: u64,
     ) -> Option<(Vec<u8>, nodedb_types::Surrogate)> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
         self.tables
             .get(&tkey)?
             .get_with_surrogate(key, now_ms)
@@ -94,6 +103,9 @@ impl KvEngine {
         now_ms: u64,
     ) -> Option<i64> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
         let table = self.tables.get(&tkey)?;
 
         // First check the key exists and isn't expired.
@@ -126,6 +138,9 @@ impl KvEngine {
         key: &[u8],
     ) -> Option<EntryMeta> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
         self.tables.get(&tkey)?.get_entry_meta(key)
     }
 
@@ -154,6 +169,9 @@ impl KvEngine {
         key: &[u8],
     ) -> Option<KvEntryImage> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return None;
+        }
         let table = self.tables.get(&tkey)?;
         let entry = table.find_entry(key)?;
         Some(KvEntryImage {
@@ -172,6 +190,9 @@ impl KvEngine {
         collection: &str,
     ) -> Vec<KvExportEntry> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return Vec::new();
+        }
         self.tables
             .get(&tkey)
             .map(|table| table.export_entries_with_surrogates())

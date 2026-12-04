@@ -16,7 +16,7 @@ use super::engine::SparseEngine;
 use super::tables::redb_err;
 use crate::engine::sparse::btree_versioned::doc::DOCUMENTS_VERSIONED;
 use crate::engine::sparse::btree_versioned::history_bytes::{
-    apply_versioned_delta, insert_counted,
+    VersionedDelta, apply_versioned_delta, insert_versioned_counted,
 };
 use crate::engine::sparse::btree_versioned::key::{
     coll_prefix, coll_prefix_end, versioned_doc_key,
@@ -25,7 +25,6 @@ use crate::engine::sparse::btree_versioned::value::{
     TAG_LIVE, TAG_TOMBSTONE, decode_value, encode_value,
 };
 use crate::engine::sparse::btree_versioned::visible::{RowRef, visible_body, visible_version};
-use crate::engine::storage_bytes::StorageDelta;
 
 impl SparseEngine {
     /// Append a live version of `document_id` at `sys_from`, in its own
@@ -47,7 +46,7 @@ impl SparseEngine {
             .db
             .begin_write()
             .map_err(|e| redb_err("write txn", e))?;
-        let mut delta = StorageDelta::default();
+        let mut delta = VersionedDelta::default();
         let prior = {
             let mut table = txn
                 .open_table(DOCUMENTS_VERSIONED)
@@ -61,7 +60,7 @@ impl SparseEngine {
             let prior = visible_body(&table, row, None)?.map(|(_, body)| body);
             let key = versioned_doc_key(database_id, tenant_id, collection, document_id, sys_from);
             let val = encode_value(TAG_LIVE, i64::MIN, i64::MAX, value);
-            insert_counted(&mut table, &key, &val, &mut delta)?;
+            insert_versioned_counted(&mut table, &key, &val, &mut delta)?;
             prior
         };
         apply_versioned_delta(&txn, delta)?;
@@ -207,8 +206,8 @@ impl SparseEngine {
         if prior.is_some() {
             let key = versioned_doc_key(database_id, tenant_id, collection, document_id, sys_from);
             let val = encode_value(TAG_TOMBSTONE, 0, 0, &[]);
-            let mut delta = StorageDelta::default();
-            insert_counted(&mut table, &key, &val, &mut delta)?;
+            let mut delta = VersionedDelta::default();
+            insert_versioned_counted(&mut table, &key, &val, &mut delta)?;
             apply_versioned_delta(txn, delta)?;
         }
         Ok(prior)

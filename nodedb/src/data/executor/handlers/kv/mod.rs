@@ -15,7 +15,7 @@ mod dispatch_scan;
 mod dispatch_transfer;
 mod due_expiries;
 pub(in crate::data::executor) mod field;
-mod index;
+pub(in crate::data::executor) mod index;
 mod materialize_scan;
 pub(in crate::data::executor) mod predicate;
 pub(in crate::data::executor) mod resolve;

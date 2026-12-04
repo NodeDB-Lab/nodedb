@@ -33,7 +33,10 @@ impl KvEngine {
     /// answers every equality, a miss included.
     ///
     /// **Note**: backfill scans all entries synchronously.
-    pub fn register_index(&mut self, params: RegisterIndexParams<'_>) -> usize {
+    pub fn register_index(
+        &mut self,
+        params: RegisterIndexParams<'_>,
+    ) -> Result<usize, super::engine::KvIdentityConflict> {
         let RegisterIndexParams {
             database_id,
             tenant_id,
@@ -51,7 +54,7 @@ impl KvEngine {
         // identity from its hashed table key — an unnamed collection cannot be
         // given a checkpoint file, so its registration would be dropped from the
         // checkpoint while the WAL record carrying it was truncated away.
-        self.register_table_identity(tkey, database_id, tenant_id, collection);
+        self.register_table_identity(tkey, database_id, tenant_id, collection)?;
 
         // Every stored row counts, an expired one awaiting its reap included:
         // a `PERSIST` can still bring it back.
@@ -60,11 +63,11 @@ impl KvEngine {
         let idx_set = self.indexes.entry(tkey).or_default();
 
         if !idx_set.add_index(field, field_position, coverage) {
-            return 0; // Already indexed.
+            return Ok(0); // Already indexed.
         }
 
         if !backfill {
-            return 0;
+            return Ok(0);
         }
 
         // Backfill: collect entries first, then update indexes.
@@ -86,7 +89,7 @@ impl KvEngine {
                 }
                 all
             }
-            None => return 0,
+            None => return Ok(0),
         };
 
         let mut backfilled = 0;
@@ -99,7 +102,7 @@ impl KvEngine {
             }
         }
 
-        backfilled
+        Ok(backfilled)
     }
 
     /// Remove a secondary index on a field.
@@ -113,6 +116,9 @@ impl KvEngine {
         field: &str,
     ) -> usize {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return 0;
+        }
         let idx_set = match self.indexes.get_mut(&tkey) {
             Some(s) => s,
             None => return 0,
@@ -140,6 +146,9 @@ impl KvEngine {
         value: &nodedb_types::Value,
     ) -> Vec<Vec<u8>> {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return Vec::new();
+        }
         let Some(probe) = super::index::kv_probe_key(value) else {
             return Vec::new();
         };
@@ -157,12 +166,16 @@ impl KvEngine {
     /// Check if a collection has any secondary indexes.
     pub fn has_indexes(&self, database_id: u64, tenant_id: u64, collection: &str) -> bool {
         let tkey = table_key(database_id, tenant_id, collection);
-        self.indexes.get(&tkey).is_some_and(|s| !s.is_empty())
+        self.table_identity_matches(tkey, database_id, tenant_id, collection)
+            && self.indexes.get(&tkey).is_some_and(|s| !s.is_empty())
     }
 
     /// Get the write amplification ratio for a collection.
     pub fn write_amp_ratio(&self, database_id: u64, tenant_id: u64, collection: &str) -> f64 {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return 0.0;
+        }
         self.indexes
             .get(&tkey)
             .map(|s| s.write_amp_ratio())
@@ -172,6 +185,9 @@ impl KvEngine {
     /// Get the number of secondary indexes for a collection.
     pub fn index_count(&self, database_id: u64, tenant_id: u64, collection: &str) -> usize {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return 0;
+        }
         self.indexes
             .get(&tkey)
             .map(|s| s.index_count())
@@ -248,15 +264,17 @@ mod tests {
         .expect("a bound row writes");
 
         // Create index with backfill.
-        let backfilled = e.register_index(RegisterIndexParams {
-            database_id: 0,
-            tenant_id: 1,
-            collection: "sessions",
-            field: "region",
-            field_position: 0,
-            backfill: true,
-            now_ms: n,
-        });
+        let backfilled = e
+            .register_index(RegisterIndexParams {
+                database_id: 0,
+                tenant_id: 1,
+                collection: "sessions",
+                field: "region",
+                field_position: 0,
+                backfill: true,
+                now_ms: n,
+            })
+            .expect("register index");
         assert_eq!(backfilled, 3);
 
         // Lookup by indexed field.
@@ -283,7 +301,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
 
         // Insert.
         e.put(KvPutParams {
@@ -339,7 +358,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
         e.put(KvPutParams {
             database_id: 0,
             tenant_id: 1,
@@ -404,7 +424,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
         e.put(KvPutParams {
             database_id: 0,
             tenant_id: 1,
@@ -440,7 +461,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
         e.register_index(RegisterIndexParams {
             database_id: 0,
             tenant_id: 1,
@@ -449,7 +471,8 @@ mod tests {
             field_position: 1,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
 
         for i in 0..10u32 {
             let k = format!("k{i}");

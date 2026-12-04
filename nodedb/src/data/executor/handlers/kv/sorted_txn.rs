@@ -337,21 +337,23 @@ mod tests {
     fn a_txn_sorted_read_ranks_the_snapshot_and_its_staged_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
-        core.kv_engine.register_sorted_index(
-            0,
-            1,
-            "players",
-            SortedIndexDef {
-                name: "lb".into(),
-                collection: "players".into(),
-                key_column: "player_id".into(),
-                encoder: SortKeyEncoder::new(vec![SortColumn {
-                    name: "score".into(),
-                    direction: SortDirection::Desc,
-                }]),
-                window: WindowConfig::none(),
-            },
-        );
+        core.kv_engine
+            .register_sorted_index(
+                0,
+                1,
+                "players",
+                SortedIndexDef {
+                    name: "lb".into(),
+                    collection: "players".into(),
+                    key_column: "player_id".into(),
+                    encoder: SortKeyEncoder::new(vec![SortColumn {
+                        name: "score".into(),
+                        direction: SortDirection::Desc,
+                    }]),
+                    window: WindowConfig::none(),
+                },
+            )
+            .expect("register sorted index");
         put_at(&mut core, "p1", 10, 100);
         put_at(&mut core, "p2", 20, 100);
         // A concurrent commit after the snapshot at 150.

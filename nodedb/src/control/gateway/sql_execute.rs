@@ -42,7 +42,11 @@ impl Gateway {
     {
         let sql_hash = hash_sql(sql);
         let ph_hash = hash_placeholder_types(placeholder_types);
+        let tenant_id = ctx.tenant_id.as_u64();
+        let database_id = ctx.database_id.as_u64();
         let sql_key = SqlKey {
+            tenant_id,
+            database_id,
             sql_text_hash: sql_hash,
             placeholder_types_hash: ph_hash,
         };
@@ -92,6 +96,8 @@ impl Gateway {
             })?;
             if current_vs == stored_vs {
                 let full_key = PlanCacheKey {
+                    tenant_id,
+                    database_id,
                     sql_text_hash: sql_hash,
                     placeholder_types_hash: ph_hash,
                     version_set: stored_vs.clone(),
@@ -123,6 +129,8 @@ impl Gateway {
         // that survives every DDL invalidation and buys no hit.
         if cacheable {
             let actual_key = PlanCacheKey {
+                tenant_id,
+                database_id,
                 sql_text_hash: sql_hash,
                 placeholder_types_hash: ph_hash,
                 version_set: actual_vs.clone(),

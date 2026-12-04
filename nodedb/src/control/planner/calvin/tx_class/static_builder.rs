@@ -76,6 +76,13 @@ fn build_static_tx_class_impl(
             detail: "Calvin transaction spans multiple databases".to_owned(),
         });
     }
+    if tasks.iter().any(|task| task.tenant_id != tenant_id)
+        || reads.iter().any(|read| read.tenant_id != tenant_id)
+    {
+        return Err(Error::BadRequest {
+            detail: "Calvin transaction spans multiple tenants".to_owned(),
+        });
+    }
     // Every replica resolves a sequenced transaction on its own, and each
     // will accept other lines than its peers. A timeseries ingest resolves
     // to its rows on the submitting node, before it is sequenced.
@@ -225,6 +232,33 @@ mod tests {
         let error = build_static_tx_class(&[first, second], TenantId::new(1), &[])
             .expect_err("cross-database Calvin batch must fail");
         assert!(error.to_string().contains("multiple databases"));
+    }
+
+    #[test]
+    fn builder_rejects_cross_tenant_task_batches() {
+        let (col_a, col_b) = two_distinct_collections();
+        let first = point_insert_task(&col_a, 1);
+        let mut second = point_insert_task(&col_b, 2);
+        second.tenant_id = TenantId::new(2);
+        let error = build_static_tx_class(&[first, second], TenantId::new(1), &[])
+            .expect_err("cross-tenant Calvin task batch must fail");
+        assert!(error.to_string().contains("multiple tenants"));
+    }
+
+    #[test]
+    fn builder_rejects_cross_tenant_read_entries() {
+        let (col_a, col_b) = two_distinct_collections();
+        let tasks = vec![point_insert_task(&col_a, 1), point_insert_task(&col_b, 2)];
+        let mut foreign_read = read_entry(
+            "read_col",
+            ReadKey::Point {
+                repr: ReadPoint::Surrogate(42),
+            },
+        );
+        foreign_read.tenant_id = TenantId::new(2);
+        let error = build_static_tx_class(&tasks, TenantId::new(1), &[foreign_read])
+            .expect_err("cross-tenant Calvin read entry must fail");
+        assert!(error.to_string().contains("multiple tenants"));
     }
 
     #[test]

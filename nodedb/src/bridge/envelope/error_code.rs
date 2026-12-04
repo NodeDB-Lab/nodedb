@@ -63,6 +63,9 @@ pub enum ErrorCode {
     },
     /// Memory budget exhausted — DataFusion should spill.
     ResourcesExhausted,
+    /// Pre-apply write backpressure: the target engine reached Emergency
+    /// memory pressure, so nothing of the write applied (SQLSTATE `53200`).
+    Backpressure { engine: String },
     /// Edge creation rejected: source or destination node does not exist.
     RejectedDanglingEdge { missing_node: String },
     /// Duplicate write detected via idempotency key.

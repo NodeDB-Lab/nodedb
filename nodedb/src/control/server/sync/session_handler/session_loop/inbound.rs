@@ -240,15 +240,17 @@ async fn handle_shape_subscribe(
 
         // Announce the collection descriptor before the shape snapshot so
         // schema strictly precedes data on the subscription path. Idempotent
-        // per session; skips shape variants that carry no single collection.
-        let tenant_id = session.tenant_id.map_or(0, |t| t.as_u64());
-        if let Some(schema_frame) = super::super::announce::build_collection_schema_frame(
-            shared,
-            session,
-            tenant_id,
-            database_id,
-            &coll,
-        ) {
+        // per session; skips shape variants that carry no single collection or
+        // sessions without a tenant.
+        if let Some(tenant) = session.tenant_id
+            && let Some(schema_frame) = super::super::announce::build_collection_schema_frame(
+                shared,
+                session,
+                tenant.as_u64(),
+                database_id,
+                &coll,
+            )
+        {
             if !send(ws, session, &schema_frame).await {
                 return Flow::Break;
             }

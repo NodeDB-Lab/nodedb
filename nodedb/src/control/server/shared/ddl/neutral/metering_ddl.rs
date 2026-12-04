@@ -15,7 +15,7 @@
 
 use serde_json::{Map, Value as JsonValue};
 
-use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
@@ -59,19 +59,34 @@ pub fn define_dimension(
     }])
 }
 
-/// SHOW USAGE FOR AUTH USER '<id>' / SHOW USAGE FOR ORG '<id>'
+/// SHOW USAGE [FOR AUTH USER '<id>' | FOR ORG '<id>']
 pub fn show_usage(
     state: &SharedState,
-    _identity: &AuthenticatedIdentity,
+    identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let (user_filter, org_filter) = parse_for_clause(parts);
+    let (user_filter, org_filter) =
+        parse_for_clause(parts, "SHOW USAGE [FOR AUTH USER '<id>' | FOR ORG '<id>']")?;
+    check_usage_or_quota_access(
+        state,
+        identity,
+        user_filter.as_deref(),
+        org_filter.as_deref(),
+    )?;
 
-    let events = state.usage_store.query(
+    let mut events = state.usage_store.query(
         user_filter.as_deref(),
         org_filter.as_deref(),
         0, // All time.
     );
+    if !identity.is_superuser {
+        let tenant_id = identity.tenant_id.as_u64();
+        events.retain(|e| e.tenant_id == tenant_id);
+        if user_filter.is_none() && org_filter.is_none() && !identity.has_role(&Role::TenantAdmin) {
+            let caller_id = caller_user_key(identity);
+            events.retain(|e| e.auth_user_id == caller_id);
+        }
+    }
 
     let columns = vec![
         "auth_user_id".to_string(),
@@ -117,11 +132,21 @@ pub fn show_usage(
 /// SHOW QUOTA FOR AUTH USER '<id>' / SHOW QUOTA FOR ORG '<id>'
 pub fn show_quota(
     state: &SharedState,
-    _identity: &AuthenticatedIdentity,
+    identity: &AuthenticatedIdentity,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
-    let (user_filter, _org_filter) = parse_for_clause(parts);
-    let grantee_id = user_filter.as_deref().unwrap_or("");
+    let syntax = "SHOW QUOTA FOR AUTH USER '<id>' | SHOW QUOTA FOR ORG '<id>'";
+    let (user_filter, org_filter) = parse_for_clause(parts, syntax)?;
+    let grantee_id = user_filter
+        .as_deref()
+        .or(org_filter.as_deref())
+        .ok_or_else(|| ddl_err("42601", format!("syntax: {syntax}")))?;
+    check_usage_or_quota_access(
+        state,
+        identity,
+        user_filter.as_deref(),
+        org_filter.as_deref(),
+    )?;
 
     let quotas = state.quota_manager.list_quotas();
     let now_secs = crate::control::security::time::now_secs();
@@ -280,31 +305,136 @@ pub fn export_usage(
     ))])
 }
 
+/// Return the auth-user identifier string used in usage events and org
+/// membership for `identity`.
+fn caller_user_key(identity: &AuthenticatedIdentity) -> String {
+    if identity.user_id != 0 {
+        identity.user_id.to_string()
+    } else {
+        identity.username.clone()
+    }
+}
+
+/// True when `uid` refers to the caller itself.
+fn is_self_user(identity: &AuthenticatedIdentity, uid: &str) -> bool {
+    (identity.user_id != 0 && uid == identity.user_id.to_string())
+        || (identity.user_id == 0 && !identity.username.is_empty() && uid == identity.username)
+}
+
+/// Enforce tenant, user, and org boundary rules on `SHOW USAGE` and `SHOW QUOTA`.
+///
+/// - Superuser can inspect any user, org, or tenant.
+/// - Cross-tenant or nonexistent targets return SQLSTATE 42704 so existence is not leaked.
+/// - Same-tenant targets require `tenant_admin` or self (for a user) / org membership (for an org);
+///   otherwise returns SQLSTATE 42501.
+fn check_usage_or_quota_access(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    user_filter: Option<&str>,
+    org_filter: Option<&str>,
+) -> Result<(), DdlError> {
+    if identity.is_superuser {
+        return Ok(());
+    }
+    let caller_id = caller_user_key(identity);
+    let is_admin = identity.has_role(&Role::TenantAdmin);
+
+    if let Some(uid) = user_filter {
+        let is_self = is_self_user(identity, uid);
+        let target_tenant = super::tenant_visibility::auth_user_tenant(state, uid);
+        let foreign_self =
+            is_self && target_tenant.is_some_and(|tid| tid != identity.tenant_id.as_u64());
+        if foreign_self
+            || (!is_self && !super::tenant_visibility::auth_user_visible(state, identity, uid))
+        {
+            return Err(ddl_err("42704", format!("auth user '{uid}' not found")));
+        }
+        if !is_admin && !is_self {
+            return Err(ddl_err(
+                "42501",
+                "permission denied: can only view your own usage or quota, or be superuser/tenant_admin",
+            ));
+        }
+    }
+
+    if let Some(oid) = org_filter {
+        if !super::tenant_visibility::org_visible(state, identity, oid) {
+            return Err(ddl_err("42704", format!("org '{oid}' not found")));
+        }
+        let is_member = state
+            .orgs
+            .orgs_for_user(&caller_id)
+            .iter()
+            .any(|o| o == oid);
+        if !is_admin && !is_member {
+            return Err(ddl_err(
+                "42501",
+                "permission denied: can only view usage or quota for your own org, or be superuser/tenant_admin",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Parse FOR AUTH USER '<id>' or FOR ORG '<id>' from parts.
-fn parse_for_clause(parts: &[&str]) -> (Option<String>, Option<String>) {
-    let for_idx = parts.iter().position(|p| p.to_uppercase() == "FOR");
+fn parse_for_clause(
+    parts: &[&str],
+    syntax: &str,
+) -> Result<(Option<String>, Option<String>), DdlError> {
+    let for_idx = parts.iter().position(|p| p.eq_ignore_ascii_case("FOR"));
     let Some(idx) = for_idx else {
-        return (None, None);
+        if parts.len() > 2 && !(parts.len() == 3 && parts[2] == ";") {
+            return Err(ddl_err("42601", format!("syntax: {syntax}")));
+        }
+        return Ok((None, None));
     };
 
     let grantee_type = parts
         .get(idx + 1)
-        .map(|s| s.to_uppercase())
+        .map(|s| s.to_ascii_uppercase())
         .unwrap_or_default();
     match grantee_type.as_str() {
         "AUTH" => {
-            // FOR AUTH USER '<id>'
-            let id = parts.get(idx + 3).map(|s| s.trim_matches('\'').to_string());
-            (id, None)
+            if !parts
+                .get(idx + 2)
+                .is_some_and(|s| s.eq_ignore_ascii_case("USER"))
+            {
+                return Err(ddl_err("42601", format!("syntax: {syntax}")));
+            }
+            let raw = parts
+                .get(idx + 3)
+                .ok_or_else(|| ddl_err("42601", format!("syntax: {syntax}")))?;
+            let id = raw.trim_end_matches(';').trim_matches('\'');
+            if id.is_empty() || parts.len() > idx + 4 {
+                return Err(ddl_err("42601", format!("syntax: {syntax}")));
+            }
+            Ok((Some(id.to_string()), None))
         }
         "ORG" => {
-            let id = parts.get(idx + 2).map(|s| s.trim_matches('\'').to_string());
-            (None, id)
+            let raw = parts
+                .get(idx + 2)
+                .ok_or_else(|| ddl_err("42601", format!("syntax: {syntax}")))?;
+            let id = raw.trim_end_matches(';').trim_matches('\'');
+            if id.is_empty() || parts.len() > idx + 3 {
+                return Err(ddl_err("42601", format!("syntax: {syntax}")));
+            }
+            Ok((None, Some(id.to_string())))
         }
         "USER" => {
-            let id = parts.get(idx + 2).map(|s| s.trim_matches('\'').to_string());
-            (id, None)
+            let raw = parts
+                .get(idx + 2)
+                .ok_or_else(|| ddl_err("42601", format!("syntax: {syntax}")))?;
+            let id = raw.trim_end_matches(';').trim_matches('\'');
+            if id.is_empty() || parts.len() > idx + 3 {
+                return Err(ddl_err("42601", format!("syntax: {syntax}")));
+            }
+            Ok((Some(id.to_string()), None))
         }
-        _ => (None, None),
+        _ => Err(ddl_err("42601", format!("syntax: {syntax}"))),
     }
 }
+
+#[cfg(test)]
+#[path = "metering_ddl_tests.rs"]
+mod tests;

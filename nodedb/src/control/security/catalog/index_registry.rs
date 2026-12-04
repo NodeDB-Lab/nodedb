@@ -58,7 +58,9 @@ impl SystemCatalog {
                 .transpose()?;
             put_collection_key(&write_txn, prior.as_ref(), record)?;
         }
-        write_txn.commit().map_err(|e| catalog_err("commit", e))
+        write_txn.commit().map_err(|e| catalog_err("commit", e))?;
+        self.note_relations_written();
+        Ok(())
     }
 
     /// Read one index record by name, with the calling connection's buffered
@@ -154,6 +156,9 @@ impl SystemCatalog {
             prior.is_some()
         };
         write_txn.commit().map_err(|e| catalog_err("commit", e))?;
+        if removed {
+            self.note_relations_written();
+        }
         Ok(removed)
     }
 

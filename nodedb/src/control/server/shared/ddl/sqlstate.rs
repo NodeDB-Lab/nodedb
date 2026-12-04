@@ -114,6 +114,14 @@ pub fn error_code_to_sqlstate(code: &ErrorCode) -> (&'static str, &'static str, 
              [tuning.query] max_scan_result_bytes"
                 .into(),
         ),
+        ErrorCode::Backpressure { engine } => (
+            "ERROR",
+            sqlstate::OUT_OF_MEMORY,
+            format!(
+                "backpressure: engine {engine} is at Emergency pressure; \
+                 delete or purge history and retry"
+            ),
+        ),
         ErrorCode::RejectedDanglingEdge { missing_node } => (
             "ERROR",
             sqlstate::FOREIGN_KEY_VIOLATION,

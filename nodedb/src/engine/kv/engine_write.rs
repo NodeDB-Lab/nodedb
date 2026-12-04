@@ -186,11 +186,15 @@ impl KvEngine {
         KvRowTooLarge::check(collection, key, value)?;
 
         let tkey = table_key(database_id, tenant_id, collection);
+        // Check identity before inspecting any existing row metadata or
+        // mutating the expiry wheel / ordinal clock.
+        self.check_table_identity(tkey, database_id, tenant_id, collection)?;
         // One probe serves both the rewrite's presence check and the old expiry.
         let old_meta = self.tables.get(&tkey).and_then(|t| t.get_entry_meta(key));
         if matches!(identity, RowIdentity::KeepExisting) && old_meta.is_none() {
             return Ok(None);
         }
+        self.register_table_identity(tkey, database_id, tenant_id, collection)?;
 
         let has_indexes = self.indexes.get(&tkey).is_some_and(|idx| !idx.is_empty());
         let old_expire = old_meta.and_then(|m| m.has_ttl.then_some(m.expire_at_ms));
@@ -204,7 +208,7 @@ impl KvEngine {
 
         // Fetch-or-create the table, bumping its write epoch — the single
         // chokepoint the aggregate result cache reads to detect this write.
-        let table = self.table_for_write_or_create(tkey, database_id, tenant_id, collection);
+        let table = self.table_for_write_or_create(tkey, database_id, tenant_id, collection)?;
         let old = match identity {
             RowIdentity::Bind(surrogate) => table.put(key, value, expire_at, surrogate, ordinal),
             RowIdentity::KeepExisting => table.rewrite(key, value, expire_at, ordinal),
@@ -267,6 +271,9 @@ impl KvEngine {
         _now_ms: u64,
     ) -> usize {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return 0;
+        }
         let ordinal = self.write_ordinal();
         // Bump first (only touches `write_epochs`) so the subsequent `tables`
         // borrow stays disjoint from the `indexes` / `expiry` / `sorted_indexes`
@@ -373,6 +380,9 @@ impl KvEngine {
         expire_at: u64,
     ) -> bool {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return false;
+        }
         let ordinal = self.write_ordinal();
         self.bump_write_epoch(tkey);
         let table = match self.tables.get_mut(&tkey) {
@@ -406,6 +416,9 @@ impl KvEngine {
         key: &[u8],
     ) -> bool {
         let tkey = table_key(database_id, tenant_id, collection);
+        if !self.table_identity_matches(tkey, database_id, tenant_id, collection) {
+            return false;
+        }
         let ordinal = self.write_ordinal();
         self.bump_write_epoch(tkey);
         let table = match self.tables.get_mut(&tkey) {
@@ -758,7 +771,8 @@ mod tests {
             field_position: 0,
             backfill: false,
             now_ms: n,
-        });
+        })
+        .expect("register index");
         e.put(KvPutParams {
             database_id: 0,
             tenant_id: 1,
