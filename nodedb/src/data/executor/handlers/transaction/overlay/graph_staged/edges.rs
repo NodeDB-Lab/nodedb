@@ -8,6 +8,8 @@
 
 use std::borrow::Cow;
 
+use nodedb_types::Surrogate;
+
 use super::txn_overlay::GraphTxnOverlay;
 use super::types::{
     CollectionEdgePut, EdgeKey, EdgeRef, EdgeSlot, EdgeValidTime, GraphCollKey, StagedEdge,
@@ -50,6 +52,41 @@ impl GraphTxnOverlay {
             properties,
             EdgeValidTime::default(),
         )
+    }
+
+    /// Stage an edge put with its valid time and endpoint surrogate bindings.
+    pub fn stage_edge_put_bound(
+        &mut self,
+        coll_key: GraphCollKey,
+        edge: (&str, &str, &str),
+        surrogates: (Surrogate, Surrogate),
+        properties: Vec<u8>,
+        valid: EdgeValidTime,
+    ) -> crate::Result<()> {
+        self.stage_node_binding(&coll_key, edge.0, surrogates.0)?;
+        self.stage_node_binding(&coll_key, edge.2, surrogates.1)?;
+        self.stage_edge_put_valid(coll_key, edge, properties, valid)
+    }
+
+    /// True when `coll_key` holds at least one staged live edge put.
+    pub fn has_live_edges(&self, coll_key: &GraphCollKey) -> bool {
+        if self.poisoned.is_some() {
+            return false;
+        }
+        let Some(overlay) = self.collections.get(coll_key) else {
+            return false;
+        };
+        overlay
+            .edges
+            .iter()
+            .any(|item| matches!(item, Ok((_, slot)) if matches!(*slot, EdgeSlot::Put { .. })))
+    }
+
+    /// True when `coll_key` holds any staged edge put or tombstone.
+    pub fn has_staged_edges(&self, coll_key: &GraphCollKey) -> bool {
+        self.collections
+            .get(coll_key)
+            .is_some_and(|overlay| !overlay.edges.is_empty())
     }
 
     /// Stage an edge put with the valid time its statement named. Clears

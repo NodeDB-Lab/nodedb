@@ -11,6 +11,7 @@
 use nodedb_sql::ddl_ast::FusionParams;
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -24,8 +25,15 @@ pub async fn search_fusion(
     database_id: DatabaseId,
     collection: String,
     params: FusionParams,
-    linearizable: bool,
+    txn_ctx: &DmlTxnCtx<'_>,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    let temporal = crate::control::server::graph_dispatch::block_graph_temporal(
+        state,
+        txn_ctx,
+        nodedb_sql::temporal::TemporalScope::default(),
+    )
+    .await
+    .map_err(|e| DdlError::from_error(&e))?;
     rag_fusion(
         state,
         identity,
@@ -33,9 +41,9 @@ pub async fn search_fusion(
         RagFusionRequest {
             collection,
             params,
-            linearizable,
-            // `SEARCH ... USING FUSION` reads the current graph.
-            temporal: nodedb_sql::temporal::TemporalScope::default(),
+            linearizable: txn_ctx.linearizable_reads(),
+            temporal,
+            txn_ctx,
         },
     )
     .await

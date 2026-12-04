@@ -104,9 +104,10 @@ impl CoreLoop {
                 label,
                 dst_id,
                 properties,
+                src_surrogate,
+                dst_surrogate,
                 valid_from_ms,
                 valid_until_ms,
-                ..
             } => {
                 if let Err(e) = crate::data::executor::row_image_limit::check_edge(
                     collection.as_str(),
@@ -121,9 +122,10 @@ impl CoreLoop {
                 let staged = self
                     .tag_staged_edge(txn_id, &coll_key, src_id, label, dst_id)
                     .and_then(|()| {
-                        self.graph_txn_overlay_mut(txn_id).stage_edge_put_valid(
+                        self.graph_txn_overlay_mut(txn_id).stage_edge_put_bound(
                             coll_key,
                             (src_id, label, dst_id),
+                            (*src_surrogate, *dst_surrogate),
                             properties.clone(),
                             crate::data::executor::handlers::transaction::overlay::EdgeValidTime {
                                 valid_from_ms: *valid_from_ms,
@@ -282,9 +284,10 @@ impl CoreLoop {
                 .tag_staged_edge(txn_id, &coll_key, &edge.src_id, &edge.label, &edge.dst_id)
                 .and_then(|()| {
                     let overlay: &mut GraphTxnOverlay = self.graph_txn_overlay_mut(txn_id);
-                    overlay.stage_edge_put_valid(
+                    overlay.stage_edge_put_bound(
                         coll_key,
                         (&edge.src_id, &edge.label, &edge.dst_id),
+                        (edge.src_surrogate, edge.dst_surrogate),
                         edge.properties.clone(),
                         crate::data::executor::handlers::transaction::overlay::EdgeValidTime {
                             valid_from_ms: edge.valid_from_ms,

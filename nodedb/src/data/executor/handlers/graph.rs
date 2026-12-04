@@ -127,7 +127,7 @@ impl CoreLoop {
     /// transaction snapshot read. A historical read sees committed versions
     /// only. Read-your-own-writes refreshes the overlay lease (see the
     /// overlay reaper).
-    fn live_overlay(
+    pub(in crate::data::executor) fn live_overlay(
         &self,
         task: &ExecutionTask,
         scope: &GraphReadScope,

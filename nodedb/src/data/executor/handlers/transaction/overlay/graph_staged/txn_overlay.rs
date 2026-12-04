@@ -45,6 +45,13 @@ pub(super) enum GraphOverlayUndo {
         node_id: String,
         prev: Option<(NodeLabelDelta, u64)>,
     },
+    NodeBinding {
+        coll_key: GraphCollKey,
+        node_id: String,
+        surrogate: u32,
+        prev_surrogate: Option<u32>,
+        prev_node: Option<String>,
+    },
 }
 
 impl SpillWeight for GraphOverlayUndo {
@@ -69,6 +76,12 @@ impl SpillWeight for GraphOverlayUndo {
                         + node_id.len()
                         + prev.as_ref().map_or(0, |(delta, _)| delta.spill_weight())
                 }
+                GraphOverlayUndo::NodeBinding {
+                    coll_key,
+                    node_id,
+                    prev_node,
+                    ..
+                } => coll_key.2.len() + node_id.len() + prev_node.as_ref().map_or(0, String::len),
             }
     }
 }
@@ -141,6 +154,11 @@ impl GraphTxnOverlay {
 
     pub fn resolved_system_from(&self) -> Option<i64> {
         self.resolved_system_from.resolved()
+    }
+
+    /// Fail when an earlier spill or rollback left the overlay unusable.
+    pub fn check_healthy(&self) -> crate::Result<()> {
+        self.guard()
     }
 
     /// Fail when an earlier spill or rollback left the overlay unusable.
@@ -244,6 +262,26 @@ impl GraphTxnOverlay {
                 } => {
                     if let Some(overlay) = collections.get_mut(&coll_key) {
                         overlay.node_labels.restore(node_id, prev);
+                    }
+                }
+                GraphOverlayUndo::NodeBinding {
+                    coll_key,
+                    node_id,
+                    surrogate,
+                    prev_surrogate,
+                    prev_node,
+                } => {
+                    if let Some(overlay) = collections.get_mut(&coll_key) {
+                        overlay.node_to_surrogate.remove(&node_id);
+                        overlay.surrogate_to_node.remove(&surrogate);
+                        if let Some(old_s) = prev_surrogate {
+                            overlay.node_to_surrogate.insert(node_id.clone(), old_s);
+                            overlay.surrogate_to_node.insert(old_s, node_id);
+                        }
+                        if let Some(old_n) = prev_node {
+                            overlay.node_to_surrogate.insert(old_n.clone(), surrogate);
+                            overlay.surrogate_to_node.insert(surrogate, old_n);
+                        }
                     }
                 }
             })
