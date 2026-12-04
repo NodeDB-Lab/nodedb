@@ -46,6 +46,8 @@ fn effect_collection(effect: &DeferredDdlEffect) -> &str {
         | DeferredDdlEffect::KvIndexDrop { collection, .. }
         | DeferredDdlEffect::TextIndexBuild { collection, .. }
         | DeferredDdlEffect::TextIndexDrop { collection, .. } => collection,
+        DeferredDdlEffect::RetentionPolicyCreated(def)
+        | DeferredDdlEffect::RetentionPolicyDropped(def) => &def.collection,
     }
 }
 
@@ -121,6 +123,13 @@ async fn run_one(state: &SharedState, effect: DeferredDdlEffect) -> Result<(), D
             collection,
             index_name,
         } => finish_text_index_drop(state, tenant_id, database_id, &collection, &index_name).await,
+        DeferredDdlEffect::RetentionPolicyCreated(def) => {
+            super::retention_policy::replicate::apply_created_effects(state, &def).await
+        }
+        DeferredDdlEffect::RetentionPolicyDropped(def) => {
+            super::retention_policy::replicate::apply_dropped_effects(state, &def).await;
+            Ok(())
+        }
     }
 }
 

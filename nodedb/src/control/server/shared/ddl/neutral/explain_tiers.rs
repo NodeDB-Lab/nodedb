@@ -38,15 +38,18 @@ pub fn explain_tiers(
     let collection = parse_ident_token(parts[3])?;
     let tenant_id = identity.tenant_id.as_u64();
 
-    let policy = state
-        .retention_policy_registry
-        .get_for_collection(database_id.as_u64(), tenant_id, &collection)
-        .ok_or_else(|| {
-            err(
-                "42704",
-                &format!("no retention policy found for '{collection}'"),
-            )
-        })?;
+    let policy = crate::control::catalog_overlay::resolve_retention_policy_for_collection(
+        database_id.as_u64(),
+        tenant_id,
+        &collection,
+        &state.retention_policy_registry,
+    )
+    .ok_or_else(|| {
+        err(
+            "42704",
+            &format!("no retention policy found for '{collection}'"),
+        )
+    })?;
 
     if !policy.auto_tier {
         return Err(err(

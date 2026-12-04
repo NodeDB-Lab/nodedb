@@ -166,6 +166,13 @@ pub async fn drop_collection(
         ));
     }
 
+    // Hard purge irreversibly reclaims Data Plane storage across replicas.
+    if purge && crate::control::server::shared::session::ddl_buffer::is_active() {
+        return Err(DdlError::from_error(&crate::Error::NotInTransactionBlock {
+            statement: "DROP COLLECTION ... PURGE".into(),
+        }));
+    }
+
     // Existence + idempotency check. The matrix:
     //
     // | catalog state       | DROP (soft)                 | DROP PURGE             |
@@ -261,11 +268,18 @@ pub async fn drop_collection(
 
     // Cascade: drop implicit sequences (SERIAL/BIGSERIAL fields create
     // {coll}_{field}_seq). Each delete replicates, so every node's catalog
-    // and sequence registry lose it.
+    // and sequence registry lose it. Merge uncommitted buffered sequences so a
+    // table created and dropped in the same transaction drops its implicit
+    // sequence too.
     let catalog = state.credentials.catalog();
-    let seqs = catalog
+    let committed_seqs = catalog
         .load_sequences_for_tenant(database_id.as_u64(), tenant_id.as_u64())
         .map_err(|e| DdlError::from_error_in_context("failed to list sequences", &e))?;
+    let seqs = crate::control::catalog_overlay::resolve_tenant_sequences(
+        database_id.as_u64(),
+        tenant_id.as_u64(),
+        committed_seqs,
+    );
     let prefix = format!("{name}_");
     for seq in seqs
         .iter()

@@ -282,6 +282,35 @@ impl SystemCatalog {
         write_txn.commit().map_err(|e| catalog_err("commit", e))
     }
 
+    /// Read a single owner row by `(object_type, database_id, tenant_id, object_name)`.
+    pub fn get_owner(
+        &self,
+        object_type: &str,
+        database_id: u64,
+        tenant_id: u64,
+        object_name: &str,
+    ) -> crate::Result<Option<StoredOwner>> {
+        let key = owner_key(object_type, database_id, tenant_id, object_name);
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| catalog_err("read txn", e))?;
+        let table = read_txn
+            .open_table(OWNERS)
+            .map_err(|e| catalog_err("open owners", e))?;
+        match table
+            .get(key.as_str())
+            .map_err(|e| catalog_err("get owner", e))?
+        {
+            Some(value) => {
+                let stored = zerompk::from_msgpack(value.value())
+                    .map_err(|e| catalog_err("deser owner", e))?;
+                Ok(Some(stored))
+            }
+            None => Ok(None),
+        }
+    }
+
     pub fn delete_owner(
         &self,
         object_type: &str,

@@ -168,7 +168,10 @@ async fn drop_text_index(
     database_id: DatabaseId,
     tenant_id: crate::types::TenantId,
 ) -> Result<(), DdlError> {
-    if record.state != IndexRecordState::Dropping {
+    // Inside a transaction, always buffer the Dropping mark so defer_effect
+    // attaches TextIndexDrop to this statement instead of an earlier entry or
+    // executing immediately on an empty buffer.
+    if record.state != IndexRecordState::Dropping || ddl_buffer::is_active() {
         super::super::super::super::index_registry::propose_index_dropping(state, record).await?;
     }
     let deferred = ddl_buffer::defer_effect(DeferredDdlEffect::TextIndexDrop {

@@ -203,11 +203,17 @@ pub(super) async fn try_typed(
             // the in-memory registry for the identity tenant scoped to the
             // selected database.
             let tid = identity.tenant_id.as_u64();
+            let committed = state
+                .retention_policy_registry
+                .get(database_id.as_u64(), tid, name);
             if *if_exists
-                && state
-                    .retention_policy_registry
-                    .get(database_id.as_u64(), tid, name)
-                    .is_none()
+                && crate::control::catalog_overlay::resolve_retention_policy(
+                    database_id.as_u64(),
+                    tid,
+                    name,
+                    committed,
+                )
+                .is_none()
             {
                 return Some(Ok(vec![DdlResult::Status {
                     command: "DROP RETENTION POLICY".to_string(),

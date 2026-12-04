@@ -19,11 +19,13 @@ use crate::control::catalog_entry::{self, CatalogEntry};
 use crate::control::data_log_targets::DataLogTargets;
 use crate::control::lease::DrainHolds;
 use crate::control::metadata_proposer::{DdlPrepareLease, MetadataRaftHandle};
-use crate::control::security::catalog::SystemCatalog;
 use crate::control::state::SharedState;
 
 use super::connection::SessionId;
 use super::ddl_buffer::{DdlBuffer, take};
+use super::ddl_reversal::committed_before_image;
+#[cfg(test)]
+use super::ddl_reversal::reverse_create;
 use super::store::SessionStore;
 
 /// What COMMIT must do with this connection's buffered DDL before any
@@ -139,46 +141,6 @@ pub(super) async fn propose_and_await(
     })?;
     let log_index = handle.propose_async(raw).await?;
     crate::control::metadata_proposer::wait::await_metadata_apply(state, log_index).await
-}
-
-/// The committed prior value for `entry`, encoded the same shape its
-/// `CatalogDdl` payload carries — `None` for entry kinds `descriptor_stamp`
-/// does not version, which always propose as a fresh create.
-fn committed_before_image(
-    entry: &CatalogEntry,
-    catalog: &SystemCatalog,
-) -> crate::Result<Option<Vec<u8>>> {
-    let prior = match entry {
-        CatalogEntry::PutCollection(stored) | CatalogEntry::PutCollectionIfAbsent(stored) => {
-            catalog
-                .get_committed_collection(stored.database_id, stored.tenant_id, &stored.name)?
-                .map(|prior| CatalogEntry::PutCollection(Box::new(prior)))
-        }
-        CatalogEntry::PutMaterializedView(stored) => catalog
-            .get_committed_materialized_view(stored.database_id, stored.tenant_id, &stored.name)?
-            .map(|prior| CatalogEntry::PutMaterializedView(Box::new(prior))),
-        CatalogEntry::PutFunction(stored) => catalog
-            .get_committed_function_in_database(stored.database_id, stored.tenant_id, &stored.name)?
-            .map(|prior| CatalogEntry::PutFunction(Box::new(prior))),
-        CatalogEntry::PutProcedure(stored) => catalog
-            .get_committed_procedure_in_database(
-                stored.database_id,
-                stored.tenant_id,
-                &stored.name,
-            )?
-            .map(|prior| CatalogEntry::PutProcedure(Box::new(prior))),
-        CatalogEntry::PutTrigger(stored) => catalog
-            .get_committed_trigger_in_database(stored.database_id, stored.tenant_id, &stored.name)?
-            .map(|prior| CatalogEntry::PutTrigger(Box::new(prior))),
-        CatalogEntry::PutSequence(stored) => catalog
-            .get_sequence(stored.database_id, stored.tenant_id, &stored.name)?
-            .map(|prior| CatalogEntry::PutSequence(Box::new(prior))),
-        CatalogEntry::PutContinuousAggregate(stored) => catalog
-            .get_continuous_aggregate(stored.database_id, stored.tenant_id, &stored.name)?
-            .map(|prior| CatalogEntry::PutContinuousAggregate(Box::new(prior))),
-        _ => None,
-    };
-    prior.as_ref().map(catalog_entry::encode).transpose()
 }
 
 /// Reserve `buffered` under a fresh fencing token via `DdlPendingPropose`,
@@ -423,75 +385,6 @@ async fn finalize_reserved(
         return Err(crate::Error::MetadataDdlSuperseded { log_index });
     }
     Ok((log_index, bears_authorization))
-}
-
-/// The catalog entry that undoes `entry` after `finalize_pending` has
-/// already applied it as a fresh `PendingDdlObject::Create`. Covers the
-/// object kinds transactional DDL can buffer as a create; anything else
-/// reports a typed error instead of silently doing nothing.
-///
-/// The reversal is proposed without a stamp, so each delete targets the exact
-/// incarnation the create wrote.
-pub(super) fn reverse_create(entry: &CatalogEntry) -> crate::Result<CatalogEntry> {
-    match entry {
-        CatalogEntry::PutCollection(stored) | CatalogEntry::PutCollectionIfAbsent(stored) => {
-            Ok(CatalogEntry::PurgeCollection {
-                database_id: stored.database_id.as_u64(),
-                tenant_id: stored.tenant_id,
-                name: stored.name.clone(),
-                target_descriptor_version: stored.descriptor_version,
-                target_hlc: stored.modification_hlc,
-            })
-        }
-        CatalogEntry::PutSequence(stored) => Ok(CatalogEntry::DeleteSequence {
-            database_id: stored.database_id,
-            tenant_id: stored.tenant_id,
-            name: stored.name.clone(),
-            target_descriptor_version: stored.descriptor_version,
-            target_hlc: stored.modification_hlc,
-        }),
-        CatalogEntry::PutFunction(stored) => Ok(CatalogEntry::DeleteFunction {
-            database_id: stored.database_id,
-            tenant_id: stored.tenant_id,
-            name: stored.name.clone(),
-            target_descriptor_version: stored.descriptor_version,
-            target_hlc: stored.modification_hlc,
-        }),
-        CatalogEntry::PutTrigger(stored) => Ok(CatalogEntry::DeleteTrigger {
-            database_id: stored.database_id,
-            tenant_id: stored.tenant_id,
-            name: stored.name.clone(),
-            target_descriptor_version: stored.descriptor_version,
-            target_hlc: stored.modification_hlc,
-        }),
-        CatalogEntry::PutProcedure(stored) => Ok(CatalogEntry::DeleteProcedure {
-            database_id: stored.database_id,
-            tenant_id: stored.tenant_id,
-            name: stored.name.clone(),
-            target_descriptor_version: stored.descriptor_version,
-            target_hlc: stored.modification_hlc,
-        }),
-        CatalogEntry::PutIndexRecord(stored) => Ok(CatalogEntry::DeleteIndexRecord {
-            database_id: stored.database_id,
-            tenant_id: stored.tenant_id,
-            name: stored.name.clone(),
-            collection: stored.collection.clone(),
-            kind: stored.kind,
-        }),
-        CatalogEntry::PutMaterializedView(stored) => Ok(CatalogEntry::DeleteMaterializedView {
-            database_id: stored.database_id,
-            tenant_id: stored.tenant_id,
-            name: stored.name.clone(),
-            target_descriptor_version: stored.descriptor_version,
-            target_hlc: stored.modification_hlc,
-        }),
-        other => Err(crate::Error::Internal {
-            detail: format!(
-                "commit compensation: no reversal defined for catalog entry kind {}",
-                other.kind()
-            ),
-        }),
-    }
 }
 
 #[cfg(test)]

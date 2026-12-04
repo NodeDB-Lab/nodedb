@@ -36,7 +36,8 @@ impl PermissionStore {
         Ok(())
     }
 
-    /// Get the owner of an object in `database_id`.
+    /// Get the owner of an object in `database_id`, merging this connection's
+    /// uncommitted transactional DDL overlay when inside a transaction.
     pub fn get_owner(
         &self,
         object_type: &str,
@@ -45,6 +46,13 @@ impl PermissionStore {
         object_name: &str,
     ) -> Option<String> {
         let key = owner_key(object_type, database_id, tenant_id.as_u64(), object_name);
-        self.owners.read().get(&key).cloned()
+        let committed = self.owners.read().get(&key).cloned();
+        crate::control::catalog_overlay::resolve_owner(
+            object_type,
+            database_id,
+            tenant_id.as_u64(),
+            object_name,
+            committed,
+        )
     }
 }

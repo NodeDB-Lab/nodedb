@@ -22,14 +22,15 @@
 use nodedb_types::{DatabaseId, quote_ident, quote_literal};
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::ddl_buffer;
+use crate::control::server::shared::session::ddl_effect::DeferredDdlEffect;
 use crate::control::state::SharedState;
 use crate::engine::timeseries::retention_policy::RetentionPolicyDef;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::require_tenant_admin;
-use super::RETENTION_POLICIES_CRDT_COLLECTION;
 use super::parse::parse_create_retention_policy;
-use super::replicate::{propose_delete, propose_put};
+use super::replicate::{apply_created_effects, propose_delete, propose_put};
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -106,11 +107,18 @@ pub async fn create_retention_policy(
         }
     }
 
-    // Check for duplicate policy name.
-    if state
-        .retention_policy_registry
-        .get(database_id.as_u64(), tenant_id, &parsed.name)
-        .is_some()
+    // Check for duplicate policy name, including buffered uncommitted DDL.
+    let committed_named =
+        state
+            .retention_policy_registry
+            .get(database_id.as_u64(), tenant_id, &parsed.name);
+    if crate::control::catalog_overlay::resolve_retention_policy(
+        database_id.as_u64(),
+        tenant_id,
+        &parsed.name,
+        committed_named,
+    )
+    .is_some()
     {
         return Err(err(
             "42710",
@@ -119,10 +127,13 @@ pub async fn create_retention_policy(
     }
 
     // Check no other policy already targets this collection.
-    if state
-        .retention_policy_registry
-        .get_for_collection(database_id.as_u64(), tenant_id, &parsed.collection)
-        .is_some()
+    if crate::control::catalog_overlay::resolve_retention_policy_for_collection(
+        database_id.as_u64(),
+        tenant_id,
+        &parsed.collection,
+        &state.retention_policy_registry,
+    )
+    .is_some()
     {
         return Err(err(
             "42710",
@@ -155,40 +166,22 @@ pub async fn create_retention_policy(
     // before anything is proposed.
     check_tier_names(&def)?;
 
-    // Replicated: every node writes the row and installs the definition in
-    // its own `RetentionPolicyRegistry` via post-apply.
+    // Inside an explicit transaction, the entry buffers and the sync notice +
+    // tier auto-wiring run at COMMIT so ROLLBACK leaves nothing registered.
     propose_put(state, &def).await?;
 
-    // Definition notice for the tenant admins' Lite sessions.
-    super::super::system_notice::SystemNotice {
-        state,
-        database_id,
-        tenant_id,
-        collection: RETENTION_POLICIES_CRDT_COLLECTION,
-        document_id: def.name.clone(),
-    }
-    .upsert(&def);
-
-    // Auto-wire continuous aggregates for each downsample tier.
-    if !def.downsample_tiers().is_empty()
-        && let Err(e) =
-            crate::engine::timeseries::retention_policy::autowire::register_tiers(state, &def).await
+    if !ddl_buffer::defer_effect(DeferredDdlEffect::RetentionPolicyCreated(def.clone()))
+        && let Err(e) = apply_created_effects(state, &def).await
     {
         // Roll back through the same replicated path that created it, so the
         // policy disappears on every node, not only on this one.
         if let Err(rollback) = propose_delete(state, &def).await {
-            return Err(DdlError::from_error_in_context(
-                &format!(
-                    "rollback left the policy in place: {}; failed to auto-wire aggregates",
-                    rollback.message
-                ),
-                &e,
-            ));
+            return Err(rollback.in_context(&format!(
+                "rollback left the policy in place after failure to auto-wire aggregates: {}",
+                e.message
+            )));
         }
-        return Err(DdlError::from_error_in_context(
-            "failed to auto-wire aggregates",
-            &e,
-        ));
+        return Err(e);
     }
 
     state.audit_record(

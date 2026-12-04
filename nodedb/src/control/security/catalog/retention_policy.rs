@@ -29,6 +29,34 @@ impl SystemCatalog {
         write_txn.commit().map_err(|e| catalog_err("commit", e))
     }
 
+    /// Read a single retention policy by database, tenant, and name.
+    pub fn get_retention_policy(
+        &self,
+        database_id: u64,
+        tenant_id: u64,
+        name: &str,
+    ) -> crate::Result<Option<RetentionPolicyDef>> {
+        let inner_key = retention_policy_key(tenant_id, name);
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| catalog_err("read txn", e))?;
+        let table = read_txn
+            .open_table(RETENTION_POLICIES)
+            .map_err(|e| catalog_err("open retention_policies", e))?;
+        match table
+            .get((database_id, inner_key.as_str()))
+            .map_err(|e| catalog_err("get retention policy", e))?
+        {
+            Some(value) => {
+                let def = zerompk::from_msgpack(value.value())
+                    .map_err(|e| catalog_err("deser retention policy", e))?;
+                Ok(Some(def))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Delete a retention policy. Returns true if it existed.
     pub fn delete_retention_policy(
         &self,

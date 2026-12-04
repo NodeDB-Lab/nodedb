@@ -46,6 +46,12 @@ pub async fn refresh_materialized_view(
     database_id: DatabaseId,
     sql: &str,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    // Re-materializing truncates and inserts outside rollback control.
+    if crate::control::server::shared::session::ddl_buffer::is_active() {
+        return Err(DdlError::from_error(&crate::Error::NotInTransactionBlock {
+            statement: "REFRESH MATERIALIZED VIEW".into(),
+        }));
+    }
     let name = parse_refresh_target(sql)?;
     let tenant_id = identity.tenant_id;
 

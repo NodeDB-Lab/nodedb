@@ -53,11 +53,17 @@ pub async fn alter_retention_policy(
 
     let tenant_id = identity.tenant_id.as_u64();
 
-    // Load existing policy.
-    let mut def = state
+    // Load existing policy, including uncommitted transactional DDL.
+    let committed = state
         .retention_policy_registry
-        .get(database_id.as_u64(), tenant_id, name)
-        .ok_or_else(|| err("42704", format!("retention policy '{name}' does not exist")))?;
+        .get(database_id.as_u64(), tenant_id, name);
+    let mut def = crate::control::catalog_overlay::resolve_retention_policy(
+        database_id.as_u64(),
+        tenant_id,
+        name,
+        committed,
+    )
+    .ok_or_else(|| err("42704", format!("retention policy '{name}' does not exist")))?;
 
     match action {
         "ENABLE" => def.enabled = true,

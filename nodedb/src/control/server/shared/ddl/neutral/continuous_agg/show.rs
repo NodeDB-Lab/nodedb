@@ -124,10 +124,11 @@ pub async fn show_continuous_aggregates(
     // The downsample tiers of every retention policy in this database are
     // continuous aggregates too. Their stored policy defines them, as boot
     // and policy apply register them.
-    for policy in state
-        .retention_policy_registry
-        .list_for_tenant_in_database(database_id.as_u64(), tenant_id.as_u64())
-    {
+    for policy in crate::control::catalog_overlay::resolve_retention_policies(
+        database_id.as_u64(),
+        tenant_id.as_u64(),
+        &state.retention_policy_registry,
+    ) {
         for def in tier_definitions(&policy) {
             listed.push((def.name.clone(), def.source.clone(), def));
         }

@@ -21,7 +21,8 @@ use crate::control::metadata_proposer::MetadataRaftHandle;
 use crate::control::security::catalog::SystemCatalog;
 use crate::control::state::SharedState;
 
-use super::ddl_flush::{propose_and_await, reverse_create};
+use super::ddl_flush::propose_and_await;
+use super::ddl_reversal::{UnversionedKey, is_terminal_delete, reverse_create, unversioned_key};
 
 /// Undo every object `finalize_pending` already applied to the catalog, as one
 /// fenced batch. A fresh create is deleted, an alter is restored from the
@@ -41,7 +42,9 @@ pub(super) async fn compensate_finalized(
             .await?;
     let reversed = propose_reversals(state, handle.as_ref(), lease.token(), objects).await;
     lease.release().await;
-    let (log_index, data_log_targets) = reversed?;
+    let Some((log_index, data_log_targets)) = reversed? else {
+        return Ok(());
+    };
     // A restored constraint set is live on the collection's data log before
     // the compensation returns. The restored descriptor's document index
     // steps run too. The reversal is committed, so a failed constraint
@@ -56,16 +59,19 @@ pub(super) async fn compensate_finalized(
 }
 
 /// Plan, stamp, and propose the reversal batch under the preparation lease
-/// `token`, then check that every reversal applied. Returns the batch's log
-/// index and the data-log steps it owes its collections.
+/// `token`, then check that every reversal applied. Returns `None` when every
+/// entry created and deleted its own descriptor with no net catalog change.
 async fn propose_reversals(
     state: &SharedState,
     handle: &dyn MetadataRaftHandle,
     token: u64,
     objects: &[PendingDdlObject],
-) -> crate::Result<(u64, DataLogTargets)> {
+) -> crate::Result<Option<(u64, DataLogTargets)>> {
     let catalog = state.credentials.catalog();
     let reversals = plan_reversals(objects, catalog)?;
+    if reversals.is_empty() {
+        return Ok(None);
+    }
     let stamped =
         catalog_entry::descriptor_stamp::stamp_batch(reversals, &state.hlc_clock, catalog)?;
     let targets = DataLogTargets::of(catalog, &stamped)?;
@@ -86,7 +92,7 @@ async fn propose_reversals(
     for entry in &stamped {
         verify_applied(entry, catalog)?;
     }
-    Ok((log_index, targets))
+    Ok(Some((log_index, targets)))
 }
 
 /// One finalized object, decoded, with the image it replaced.
@@ -96,13 +102,32 @@ struct Applied<'a> {
     before_image: Option<&'a [u8]>,
 }
 
+/// Identity used to collapse multiple mutations to the same descriptor within
+/// one transaction batch.
+#[derive(PartialEq, Eq)]
+enum CompensationKey<'a> {
+    Versioned(RowKey<'a>),
+    Unversioned(UnversionedKey),
+}
+
+fn compensation_key(entry: &CatalogEntry) -> Option<CompensationKey<'_>> {
+    if let Some((key, _)) = written_row(entry) {
+        return Some(CompensationKey::Versioned(key));
+    }
+    if let Some(key) = delete_key(entry) {
+        return Some(CompensationKey::Versioned(key));
+    }
+    unversioned_key(entry).map(CompensationKey::Unversioned)
+}
+
 /// One reversal per descriptor, in first-mention order.
 ///
 /// Within one transaction every object of a descriptor is a create, or every
 /// one is an alter, because each was classified against the same committed
 /// state. A created descriptor is deleted at the incarnation the transaction
-/// left. An altered one is restored from that shared `before_image`. Objects
-/// of an unversioned kind reverse one by one.
+/// left; if this transaction also deleted it, finalize already removed it and
+/// no reversal is emitted. An altered or dropped committed descriptor is
+/// restored from that shared `before_image`.
 fn plan_reversals(
     objects: &[PendingDdlObject],
     catalog: &SystemCatalog,
@@ -124,14 +149,14 @@ fn plan_reversals(
         });
     }
 
-    // `(row key, first index, last index)` per descriptor.
-    let mut groups: Vec<(Option<RowKey<'_>>, usize, usize)> = Vec::new();
+    // `(compensation key, first index, last index)` per descriptor.
+    let mut groups: Vec<(Option<CompensationKey<'_>>, usize, usize)> = Vec::new();
     for (index, object) in applied.iter().enumerate() {
-        let key = written_row(&object.entry).map(|(key, _)| key);
-        let existing = key.and_then(|key| {
+        let key = compensation_key(&object.entry);
+        let existing = key.as_ref().and_then(|key| {
             groups
                 .iter_mut()
-                .find(|(grouped, _, _)| *grouped == Some(key))
+                .find(|(grouped, _, _)| grouped.as_ref() == Some(key))
         });
         match existing {
             Some(group) => group.2 = index,
@@ -141,13 +166,14 @@ fn plan_reversals(
 
     let mut reversals = Vec::with_capacity(groups.len());
     for (key, first, last) in groups {
-        if let Some(key) = key {
-            refuse_if_changed(&key, &applied[last].entry, catalog)?;
+        if let Some(CompensationKey::Versioned(ref row_key)) = key {
+            refuse_if_changed(row_key, &applied[last].entry, catalog)?;
         }
-        reversals.push(match applied[first].before_image {
-            Some(before_image) => catalog_entry::decode(before_image)?,
-            None => reverse_create(&applied[last].entry)?,
-        });
+        match applied[first].before_image {
+            Some(before_image) => reversals.push(catalog_entry::decode(before_image)?),
+            None if is_terminal_delete(&applied[last].entry) => {}
+            None => reversals.push(reverse_create(&applied[last].entry)?),
+        }
     }
     Ok(reversals)
 }
