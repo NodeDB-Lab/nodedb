@@ -7,64 +7,98 @@ use nodedb_physical::physical_plan::{TextOp, VectorDirectWriteIntent, VectorOp};
 use super::kind::PlanKind;
 
 pub(super) fn describe_vector(op: &VectorOp) -> PlanKind {
+    classify_vector(op).0
+}
+
+pub(super) fn returning_verb_vector(op: &VectorOp) -> Option<&'static str> {
+    classify_vector(op).1
+}
+
+fn classify_vector(op: &VectorOp) -> (PlanKind, Option<&'static str>) {
     match op {
-        VectorOp::DirectUpsert {
-            returning: Some(_), ..
-        }
-        | VectorOp::DirectInsert {
+        VectorOp::DirectInsert {
             returning: Some(_), ..
         }
         | VectorOp::DirectInsertIfAbsent {
             returning: Some(_), ..
+        } => (PlanKind::ReturningRows, Some("INSERT")),
+        VectorOp::DirectUpsert {
+            returning: Some(_),
+            on_conflict_updates,
+            ..
+        } => {
+            let verb = if on_conflict_updates.is_empty() {
+                "UPSERT"
+            } else {
+                "INSERT"
+            };
+            (PlanKind::ReturningRows, Some(verb))
         }
-        | VectorOp::DirectBatchWrite {
-            returning: Some(_), ..
+        VectorOp::DirectBatchWrite {
+            returning: Some(_),
+            intent,
+            on_conflict_updates,
+            ..
+        } => {
+            let verb = match intent {
+                VectorDirectWriteIntent::Insert | VectorDirectWriteIntent::InsertIfAbsent => {
+                    "INSERT"
+                }
+                VectorDirectWriteIntent::Upsert => {
+                    if on_conflict_updates.is_empty() {
+                        "UPSERT"
+                    } else {
+                        "INSERT"
+                    }
+                }
+            };
+            (PlanKind::ReturningRows, Some(verb))
         }
-        | VectorOp::DirectDelete {
+        VectorOp::DirectUpdate {
             returning: Some(_), ..
-        }
-        | VectorOp::DirectUpdate {
+        } => (PlanKind::ReturningRows, Some("UPDATE")),
+        VectorOp::DirectDelete {
             returning: Some(_), ..
-        } => PlanKind::ReturningRows,
+        } => (PlanKind::ReturningRows, Some("DELETE")),
         // The vector-primary write family: each handler reports its affected
         // row count. An `ON CONFLICT DO UPDATE` upsert reports the verb it
         // applied, exactly as `KvOp::InsertOnConflictUpdate` does.
         VectorOp::DirectInsert { .. } | VectorOp::DirectInsertIfAbsent { .. } => {
-            PlanKind::DmlResult("INSERT")
+            (PlanKind::DmlResult("INSERT"), None)
         }
         VectorOp::DirectUpsert {
             on_conflict_updates,
             ..
-        } if !on_conflict_updates.is_empty() => PlanKind::DmlResultByOp,
-        VectorOp::DirectUpsert { .. } => PlanKind::DmlResult("UPSERT"),
+        } if !on_conflict_updates.is_empty() => (PlanKind::DmlResultByOp, None),
+        VectorOp::DirectUpsert { .. } => (PlanKind::DmlResult("UPSERT"), None),
         // A page tags as its point write of the same intent.
         VectorOp::DirectBatchWrite {
             intent: VectorDirectWriteIntent::Insert | VectorDirectWriteIntent::InsertIfAbsent,
             ..
-        } => PlanKind::DmlResult("INSERT"),
+        } => (PlanKind::DmlResult("INSERT"), None),
         VectorOp::DirectBatchWrite {
             intent: VectorDirectWriteIntent::Upsert,
             on_conflict_updates,
             ..
-        } if !on_conflict_updates.is_empty() => PlanKind::DmlResultByOp,
+        } if !on_conflict_updates.is_empty() => (PlanKind::DmlResultByOp, None),
         VectorOp::DirectBatchWrite {
             intent: VectorDirectWriteIntent::Upsert,
             ..
-        } => PlanKind::DmlResult("UPSERT"),
-        VectorOp::DirectDelete { .. } => PlanKind::DmlResult("DELETE"),
-        VectorOp::DirectTruncate { .. } => PlanKind::DmlResult("TRUNCATE"),
-        VectorOp::DirectUpdate { .. } => PlanKind::DmlResult("UPDATE"),
+        } => (PlanKind::DmlResult("UPSERT"), None),
+        VectorOp::DirectDelete { .. } => (PlanKind::DmlResult("DELETE"), None),
+        VectorOp::DirectTruncate { .. } => (PlanKind::DmlResult("TRUNCATE"), None),
+        VectorOp::DirectUpdate { .. } => (PlanKind::DmlResult("UPDATE"), None),
 
         // Read-only resolve: payload is the internal mutation list, never a client row.
         VectorOp::ResolveDirectWrite(_)
         // Never reaches this classifier: write-resolve returns the response itself,
         // shaped from the intercepted plan whose `returning` slot decides.
-        | VectorOp::ResolvedDirectWrite { .. } => PlanKind::Execution,
+        | VectorOp::ResolvedDirectWrite { .. } => (PlanKind::Execution, None),
 
         VectorOp::Search { .. }
         | VectorOp::MultiSearch { .. }
         | VectorOp::MultiVectorScoreSearch { .. }
-        | VectorOp::SparseSearch { .. } => PlanKind::MultiRow,
+        | VectorOp::SparseSearch { .. } => (PlanKind::MultiRow, None),
 
         // Index-maintenance and config ops: none is a client DML statement,
         // and none carries a row payload. Enumerated explicitly so a future
@@ -82,7 +116,7 @@ pub(super) fn describe_vector(op: &VectorOp) -> PlanKind {
         | VectorOp::SparseInsert { .. }
         | VectorOp::SparseDelete { .. }
         | VectorOp::MultiVectorInsert { .. }
-        | VectorOp::MultiVectorDelete { .. } => PlanKind::Execution,
+        | VectorOp::MultiVectorDelete { .. } => (PlanKind::Execution, None),
     }
 }
 

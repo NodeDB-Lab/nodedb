@@ -21,7 +21,7 @@ use crate::control::server::shared::ddl::abort_block_on_error;
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::server::shared::session::DmlTxnCtx;
 
-use super::command_tag::dml_tag;
+use super::command_tag::{dml_tag, returning_query_tag};
 use super::handler::shape_encode::encode_cell;
 use super::types::wire_type::result_fields;
 
@@ -100,7 +100,8 @@ fn ddl_result_to_response(ddl: DdlResult, requested: &Format) -> PgWireResult<Re
             Ok(Response::Execution(tag))
         }
         DdlResult::Empty => Ok(Response::EmptyQuery),
-        DdlResult::Rows(shaped) => rows_to_response(shaped, requested),
+        DdlResult::Rows(shaped) => rows_to_response(shaped, None, requested),
+        DdlResult::Returning { rows, command } => rows_to_response(rows, Some(command), requested),
     }
 }
 
@@ -109,7 +110,9 @@ pub fn take_notices(results: &mut [DdlResult]) -> Vec<String> {
     results
         .iter_mut()
         .filter_map(|ddl| match ddl {
-            DdlResult::Rows(shaped) => shaped.notice.take(),
+            DdlResult::Rows(shaped) | DdlResult::Returning { rows: shaped, .. } => {
+                shaped.notice.take()
+            }
             _ => None,
         })
         .collect()
@@ -119,7 +122,11 @@ pub fn take_notices(results: &mut [DdlResult]) -> Vec<String> {
 /// client's `requested` result formats.
 ///
 /// A notice is a separate protocol message, so [`take_notices`] handles it.
-fn rows_to_response(shaped: ShapedRows, requested: &Format) -> PgWireResult<Response> {
+fn rows_to_response(
+    shaped: ShapedRows,
+    command: Option<&'static str>,
+    requested: &Format,
+) -> PgWireResult<Response> {
     let ShapedRows {
         columns,
         column_types,
@@ -152,10 +159,11 @@ fn rows_to_response(shaped: ShapedRows, requested: &Format) -> PgWireResult<Resp
         encoded_rows.push(Ok(encoder.take_row()));
     }
 
-    Ok(Response::Query(QueryResponse::new(
-        schema,
-        futures::stream::iter(encoded_rows),
-    )))
+    let mut query = QueryResponse::new(schema, futures::stream::iter(encoded_rows));
+    if let Some(verb) = command {
+        query.set_command_tag(returning_query_tag(verb));
+    }
+    Ok(Response::Query(query))
 }
 
 #[cfg(test)]
@@ -279,5 +287,21 @@ mod tests {
         let (formats, bytes) = first_cell(responses.remove(0)).await;
         assert_eq!(formats[0], pgwire::api::results::FieldFormat::Text);
         assert_eq!(bytes, b"42".to_vec());
+    }
+
+    #[test]
+    fn ddl_returning_sets_dml_command_tag() {
+        let mut responses = ddl_results_to_pgwire(
+            Ok(vec![DdlResult::Returning {
+                rows: ShapedRows::from_rows(vec!["id".into()], vec![DdlColType::Text], vec![]),
+                command: "UPSERT",
+            }]),
+            &Format::UnifiedText,
+        )
+        .expect("encodes");
+        let Response::Query(query) = responses.remove(0) else {
+            panic!("expected Query response");
+        };
+        assert_eq!(query.command_tag, "UPSERT");
     }
 }

@@ -7,14 +7,17 @@
 use crate::bridge::envelope::PhysicalPlan;
 
 use super::array::{describe_array, describe_cluster_array};
-use super::columnar_family::{describe_columnar, describe_spatial, describe_timeseries};
-use super::crdt::describe_crdt;
-use super::document::describe_document;
+use super::columnar_family::{
+    describe_columnar, describe_spatial, describe_timeseries, returning_verb_columnar,
+    returning_verb_timeseries,
+};
+use super::crdt::{describe_crdt, returning_verb_crdt};
+use super::document::{describe_document, returning_verb_document};
 use super::graph::describe_graph;
 use super::kind::PlanKind;
-use super::kv::describe_kv;
-use super::query::describe_query;
-use super::search::{describe_text, describe_vector};
+use super::kv::{describe_kv, returning_verb_kv};
+use super::query::{describe_query, returning_verb_query};
+use super::search::{describe_text, describe_vector, returning_verb_vector};
 
 pub fn describe_plan(plan: &PhysicalPlan) -> PlanKind {
     match plan {
@@ -37,6 +40,35 @@ pub fn describe_plan(plan: &PhysicalPlan) -> PlanKind {
         // Event-plane forwarding, answered by its own dispatcher.
         | PhysicalPlan::ClusterEvent(_) => PlanKind::Execution,
     }
+}
+
+/// Return the DML command verb for a `RETURNING` plan (`"INSERT"`, `"UPDATE"`,
+/// `"DELETE"`, `"MERGE"`, or `"UPSERT"`), or `None` for non-returning plans.
+pub fn returning_command_verb(plan: &PhysicalPlan) -> Option<&'static str> {
+    match plan {
+        PhysicalPlan::Document(op) => returning_verb_document(op),
+        PhysicalPlan::Kv(op) => returning_verb_kv(op),
+        PhysicalPlan::Crdt(op) => returning_verb_crdt(op),
+        PhysicalPlan::Columnar(op) => returning_verb_columnar(op),
+        PhysicalPlan::Timeseries(op) => returning_verb_timeseries(op),
+        PhysicalPlan::Vector(op) => returning_verb_vector(op),
+        PhysicalPlan::Query(op) => returning_verb_query(op),
+        PhysicalPlan::Graph(_)
+        | PhysicalPlan::Text(_)
+        | PhysicalPlan::Spatial(_)
+        | PhysicalPlan::Array(_)
+        | PhysicalPlan::ClusterArray(_)
+        | PhysicalPlan::Meta(_)
+        | PhysicalPlan::ClusterEvent(_) => None,
+    }
+}
+
+/// Return the DML command verb across a statement's plans if any plan carries
+/// `RETURNING`.
+pub fn returning_command_verb_for_plans<'a>(
+    plans: impl IntoIterator<Item = &'a PhysicalPlan>,
+) -> Option<&'static str> {
+    plans.into_iter().find_map(returning_command_verb)
 }
 
 #[cfg(test)]
@@ -376,5 +408,43 @@ mod tests {
             describe_plan(&plan),
             PlanKind::DmlResult("INSERT")
         ));
+    }
+
+    #[test]
+    fn returning_command_verb_matches_dml_family() {
+        use nodedb_physical::physical_plan::{ReturningColumns, ReturningSpec};
+
+        let ret = Some(ReturningSpec {
+            columns: ReturningColumns::Star,
+            precommit: None,
+        });
+        assert_eq!(returning_command_verb(&merge_plan(ret)), Some("MERGE"));
+        assert_eq!(returning_command_verb(&merge_plan(None)), None);
+
+        let crdt_ret = PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "notes"),
+            document_id: "d1".into(),
+            fields: Vec::new(),
+            surrogate: nodedb_types::Surrogate::new(1),
+            partial: true,
+            verb: CrdtWriteVerb::Update,
+            valid_time: Default::default(),
+            returning: Some(ReturningSpec {
+                columns: ReturningColumns::Star,
+                precommit: None,
+            }),
+            rls_filters: Vec::new(),
+        });
+        let kv_plain = PhysicalPlan::Kv(KvOp::Get {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "items"),
+            key: Vec::new(),
+            rls_filters: Vec::new(),
+            surrogate_ceiling: None,
+            system_time: nodedb_types::SystemTimeScope::Current,
+        });
+        assert_eq!(
+            returning_command_verb_for_plans([&kv_plain, &crdt_ret]),
+            Some("UPDATE")
+        );
     }
 }

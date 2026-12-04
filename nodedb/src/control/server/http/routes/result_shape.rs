@@ -163,7 +163,7 @@ pub(super) fn ddl_results_to_json(
             }
             // Keyed by `ShapedRows::cell_keys`, same JSON contract as
             // `shape_http_payload` above (duplicate names take a `_<n>` key).
-            DdlResult::Rows(shaped) => {
+            DdlResult::Rows(shaped) | DdlResult::Returning { rows: shaped, .. } => {
                 for row in &shaped.rows {
                     rows.push(serde_json::Value::Object(row_to_wire_json(row)));
                 }

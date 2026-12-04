@@ -44,6 +44,22 @@ pub(in crate::control::server::pgwire) fn render(outcome: DmlOutcome) -> Tag {
     dml_tag(outcome.verb, outcome.affected as usize)
 }
 
+/// Return the `QueryResponse` command-tag string for a `RETURNING` statement's
+/// DML verb (`"INSERT"` -> `"INSERT 0"`, `"UPDATE"` -> `"UPDATE"`, ...).
+///
+/// `pgwire` formats `CommandComplete` for `Response::Query` via
+/// `Tag::new(command_tag).with_rows(rows)`, producing `"{command_tag} {rows}"`.
+pub(in crate::control::server::pgwire) fn returning_query_tag(verb: &str) -> &'static str {
+    match verb {
+        "INSERT" => "INSERT 0",
+        "UPDATE" => "UPDATE",
+        "DELETE" => "DELETE",
+        "MERGE" => "MERGE",
+        "UPSERT" => "UPSERT",
+        _ => "SELECT",
+    }
+}
+
 /// Push the statement's one folded tag onto `responses`, after its rows: its
 /// DML tag when it folded a count-bearing task, `OK` when only opaque tasks
 /// folded, nothing when it folded no task at all.
@@ -94,5 +110,20 @@ mod tests {
     fn nodedb_specific_command_keeps_its_count() {
         let tag: pgwire::messages::response::CommandComplete = dml_tag("UPSERT", 1).into();
         assert_eq!(tag.tag, "UPSERT 1");
+    }
+
+    #[test]
+    fn returning_query_tag_formats_dml_complete_tags() {
+        assert_eq!(returning_query_tag("INSERT"), "INSERT 0");
+        assert_eq!(returning_query_tag("UPDATE"), "UPDATE");
+        assert_eq!(returning_query_tag("DELETE"), "DELETE");
+        assert_eq!(returning_query_tag("MERGE"), "MERGE");
+        assert_eq!(returning_query_tag("UPSERT"), "UPSERT");
+        let insert_tag: pgwire::messages::response::CommandComplete =
+            Tag::new(returning_query_tag("INSERT")).with_rows(2).into();
+        assert_eq!(insert_tag.tag, "INSERT 0 2");
+        let update_tag: pgwire::messages::response::CommandComplete =
+            Tag::new(returning_query_tag("UPDATE")).with_rows(1).into();
+        assert_eq!(update_tag.tag, "UPDATE 1");
     }
 }
