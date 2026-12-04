@@ -32,6 +32,7 @@ use super::super::timeseries;
 use super::super::transfer;
 use super::super::weighted_pick;
 use super::helpers::{extract_last_value_args, extract_last_values_arg};
+use super::read_only::{engine_ops_prefix_write, read_only_ddl_error};
 use super::route_tokens::{RouteTokens, mentions};
 use super::sync_wait::{confirmed, confirmed_unless_staged};
 
@@ -42,7 +43,11 @@ pub(super) async fn try_string(
     upper: &str,
     database_id: DatabaseId,
     txn_ctx: &DmlTxnCtx<'_>,
+    read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
+    if read_only && let Some(cmd) = engine_ops_prefix_write(upper) {
+        return Some(Err(read_only_ddl_error(cmd)));
+    }
     // Engine-ops SQL functions and DDL. None of these are dispatched from a
     // typed AST arm — the router recognizes all of them by string prefix from
     // the raw SQL, before the parse gate (these keywords do not appear in the
@@ -225,6 +230,9 @@ pub(super) async fn try_string(
     // TO <target>` parses into no typed AST variant — the router dispatches it
     // by its leading words from the raw SQL, before the parse gate.
     if is_convert_collection(sql) {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CONVERT COLLECTION")));
+        }
         return Some(convert::convert_collection(state, identity, database_id, sql).await);
     }
 
@@ -285,6 +293,9 @@ pub(super) async fn try_string(
         if crdt_apply_forbidden_in_transaction(txn_ctx) {
             return Some(Err(crdt_transaction_error()));
         }
+        if read_only {
+            return Some(Err(read_only_ddl_error("CRDT MERGE")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         let result = dsl::crdt_merge(state, identity, database_id, &parts).await;
         return Some(confirmed(state, database_id, result).await);
@@ -298,6 +309,9 @@ pub(super) async fn try_string(
     if upper.starts_with("SELECT CRDT_APPLY(") || upper.starts_with("SELECT CRDT_APPLY (") {
         if crdt_apply_forbidden_in_transaction(txn_ctx) {
             return Some(Err(crdt_transaction_error()));
+        }
+        if read_only {
+            return Some(Err(read_only_ddl_error("crdt_apply()")));
         }
         let result = crdt_ops::crdt_apply(state, identity, database_id, sql).await;
         return Some(confirmed(state, database_id, result).await);

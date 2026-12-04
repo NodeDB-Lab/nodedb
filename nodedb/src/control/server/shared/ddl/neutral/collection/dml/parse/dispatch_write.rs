@@ -276,6 +276,11 @@ impl ReturningShape<'_> {
             self.database_id,
             self.tenant_id,
         )
+        .with_read_only(
+            self.txn_ctx
+                .sessions
+                .is_read_only_transaction(self.txn_ctx.session_id),
+        )
     }
 }
 

@@ -150,6 +150,11 @@ pub(super) async fn execute_statements_in_attempt(
             txn_ctx.sessions.sequence_values(txn_ctx.session_id),
             req.database_id,
             tenant_id,
+        )
+        .with_read_only(
+            txn_ctx
+                .sessions
+                .is_read_only_transaction(txn_ctx.session_id),
         );
         let exec = StatementExec {
             state,
@@ -216,6 +221,11 @@ fn configure_query_ctx(query_ctx: &QueryContext, req: &RunnerRequest<'_>, txn_ct
             .quota(req.identity.tenant_id)
             .max_vector_dim;
         query_ctx.set_max_vector_dim(max_dim);
+        query_ctx.set_read_only_transaction(
+            txn_ctx
+                .sessions
+                .is_read_only_transaction(txn_ctx.session_id),
+        );
     }
     query_ctx.set_session_sequences(txn_ctx.sessions.sequence_values(txn_ctx.session_id));
 }
@@ -290,6 +300,7 @@ fn classify_statement_failure(
         StatementError::Error(
             crate::Error::FeatureNotSupported { .. }
             | crate::Error::NotInTransactionBlock { .. }
+            | crate::Error::ReadOnlyTransaction { .. }
             | crate::Error::CrdtApplyForbiddenInTransaction
             | crate::Error::BadRequest { .. }
             | crate::Error::RejectedAuthz { .. },

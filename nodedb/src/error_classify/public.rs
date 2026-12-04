@@ -152,6 +152,7 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         | Error::CrossShardInExplicitTransaction => {
             NodeDbError::active_sql_transaction(e.to_string())
         }
+        Error::ReadOnlyTransaction { statement } => NodeDbError::read_only_transaction(statement),
         Error::CrdtAdmissionTimeout { .. } => NodeDbError::deadline_exceeded(),
         Error::NoLeader { vshard_id } => {
             NodeDbError::no_leader(format!("vshard {vshard_id} has no serving leader"))

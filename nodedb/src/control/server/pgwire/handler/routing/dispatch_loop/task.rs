@@ -76,7 +76,8 @@ impl NodeDbPgHandler {
             session_sequences,
             database_id,
             tenant_id,
-        );
+        )
+        .with_read_only(self.sessions.is_read_only_transaction(session_id));
         let shaper = StatementShaper {
             state: &self.state,
             auth: auth_ctx,

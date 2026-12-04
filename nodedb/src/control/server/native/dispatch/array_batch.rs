@@ -23,7 +23,7 @@ use crate::control::server::shared::session::DmlTxnCtx;
 
 use super::batch_admission::{batch_size_refusal, decode_batch};
 use super::sql_planned::{autocommit_sync_database, mirror_confirmed};
-use super::{DispatchCtx, ddl_result_to_native};
+use super::{DispatchCtx, ddl_result_to_native, error_to_native};
 
 /// The cells of `batch`: the length of its longest column. A batch whose
 /// columns differ in length counts its longest, and the load refuses it.
@@ -51,6 +51,14 @@ pub(crate) async fn handle_array_put_batch(
     if let Some(refusal) = batch_size_refusal(ctx, seq, "max_batch_size(cells)", cell_count(&batch))
     {
         return refusal;
+    }
+    if ctx.sessions.is_read_only_transaction(ctx.peer_addr) {
+        return error_to_native(
+            seq,
+            &crate::Error::ReadOnlyTransaction {
+                statement: "INSERT INTO ARRAY".to_owned(),
+            },
+        );
     }
     let txn_ctx = DmlTxnCtx {
         sessions: ctx.sessions,

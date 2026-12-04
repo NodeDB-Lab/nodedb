@@ -122,6 +122,7 @@ mod tests {
             ErrorCode::ARRAY,
             ErrorCode::MOVE_TENANT_DRAIN_TIMEOUT,
             ErrorCode::MIRROR_READ_ONLY,
+            ErrorCode::READ_ONLY_SQL_TRANSACTION,
             ErrorCode::BACKUP_KEY_MISMATCH,
             ErrorCode::HANDSHAKE_FAILED,
             ErrorCode::ENCRYPTION,

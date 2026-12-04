@@ -34,6 +34,7 @@ impl NodeDbPgHandler {
         if let Some(mode) = self.sessions.get_parameter(session_id, "rounding_mode") {
             query_ctx.set_rounding_mode(&mode);
         }
+        query_ctx.set_read_only_transaction(self.sessions.is_read_only_transaction(session_id));
         // A cursor declared inside a transaction block reads the block's
         // snapshot.
         let txn_snapshot = crate::control::server::shared::session::ensure_txn_snapshot(
@@ -119,7 +120,8 @@ impl NodeDbPgHandler {
             self.sessions.sequence_values(session_id),
             database_id,
             tenant_id,
-        );
+        )
+        .with_read_only(self.sessions.is_read_only_transaction(session_id));
         let read = ReadStatement {
             state: &self.state,
             identity,

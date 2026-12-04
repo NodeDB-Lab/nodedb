@@ -364,4 +364,79 @@ impl ConnSession {
             admission_permit: None,
         }
     }
+
+    pub(crate) fn default_read_only_enabled(&self) -> bool {
+        self.parameters
+            .get("default_transaction_read_only")
+            .and_then(|v| {
+                crate::control::server::shared::planning_overrides::parse_bool_session_value(v)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn is_read_only_transaction(&self) -> bool {
+        match self
+            .parameters
+            .get("transaction_access_mode")
+            .map(String::as_str)
+        {
+            Some("read_only") => return true,
+            Some("read_write") => return false,
+            _ => {}
+        }
+        if let Some(v) = self.parameters.get("transaction_read_only")
+            && let Some(b) =
+                crate::control::server::shared::planning_overrides::parse_bool_session_value(v)
+        {
+            return b;
+        }
+        self.default_read_only_enabled()
+    }
+
+    pub(crate) fn apply_begin_access_mode(
+        &mut self,
+        access: Option<nodedb_sql::txn_control::AccessMode>,
+    ) {
+        match access {
+            Some(nodedb_sql::txn_control::AccessMode::ReadOnly) => {
+                self.set_current_txn_read_only(true);
+            }
+            Some(nodedb_sql::txn_control::AccessMode::ReadWrite) => {
+                self.set_current_txn_read_only(false);
+            }
+            None => self.clear_txn_access_mode(),
+        }
+    }
+
+    pub(crate) fn set_current_txn_read_only(&mut self, read_only: bool) {
+        self.parameters.insert(
+            "transaction_access_mode".into(),
+            if read_only { "read_only" } else { "read_write" }.into(),
+        );
+        self.parameters.insert(
+            "transaction_read_only".into(),
+            if read_only { "on" } else { "off" }.into(),
+        );
+    }
+
+    pub(crate) fn set_session_read_only_default(&mut self, read_only: bool) {
+        let flag = if read_only { "on" } else { "off" };
+        self.parameters
+            .insert("default_transaction_read_only".into(), flag.into());
+        if self.tx_state == TransactionState::Idle {
+            self.parameters
+                .insert("transaction_read_only".into(), flag.into());
+        }
+    }
+
+    pub(crate) fn clear_txn_access_mode(&mut self) {
+        self.parameters.remove("transaction_access_mode");
+        let flag = if self.default_read_only_enabled() {
+            "on"
+        } else {
+            "off"
+        };
+        self.parameters
+            .insert("transaction_read_only".into(), flag.into());
+    }
 }

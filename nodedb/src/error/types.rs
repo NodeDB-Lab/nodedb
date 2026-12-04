@@ -232,6 +232,10 @@ pub enum Error {
     #[error("{statement} cannot run inside a transaction block")]
     NotInTransactionBlock { statement: String },
 
+    /// A write ran inside a read-only transaction. SQLSTATE 25006.
+    #[error("cannot execute {statement} in a read-only transaction")]
+    ReadOnlyTransaction { statement: String },
+
     #[error("CRDT admission timed out on {vshard_id} after {timeout_ms}ms")]
     CrdtAdmissionTimeout {
         vshard_id: VShardId,

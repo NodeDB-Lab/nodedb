@@ -25,6 +25,7 @@ pub async fn call_procedure(
     identity: &AuthenticatedIdentity,
     database_id: crate::types::DatabaseId,
     sql: &str,
+    read_only: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     let (name, args) = parse_call(sql)?;
     let tenant_id = identity.tenant_id;
@@ -75,12 +76,16 @@ pub async fn call_procedure(
         database_id,
         0,
         crate::event::EventSource::User,
-    );
+    )
+    .with_read_only(read_only);
 
     executor
         .execute_block_with_budget(&block, &bindings, &mut budget)
         .await
-        .map_err(|e| DdlError::new("P0001", e.to_string()))?;
+        .map_err(|e| match &e {
+            crate::Error::ReadOnlyTransaction { .. } => DdlError::from_error(&e),
+            _ => DdlError::new("P0001", e.to_string()),
+        })?;
     // A procedure runs with no cross-shard origin, so it holds no cross-node
     // write, and its `PUBLISH TO` messages committed in its redo record.
 

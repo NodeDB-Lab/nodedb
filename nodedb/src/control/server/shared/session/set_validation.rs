@@ -152,7 +152,10 @@ fn validate_value(name: &str, value: &str) -> Result<(), SessionParameterError> 
                 ));
             }
         }
-        "nodedb.force_shuffle_join" | "nodedb.force_shuffle_agg" => {
+        "nodedb.force_shuffle_join"
+        | "nodedb.force_shuffle_agg"
+        | "default_transaction_read_only"
+        | "transaction_read_only" => {
             if parse_bool_session_value(value).is_none() {
                 return Err(invalid(
                     &lowered,

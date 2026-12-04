@@ -399,7 +399,7 @@ pub(super) fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, St
         crate::Error::StorageQuotaExceeded { .. } | crate::Error::WalReadOnly { .. } => {
             ("ERROR", sqlstate::DISK_FULL, err.to_string())
         }
-        crate::Error::MirrorReadOnly { .. } => (
+        crate::Error::MirrorReadOnly { .. } | crate::Error::ReadOnlyTransaction { .. } => (
             "ERROR",
             sqlstate::READ_ONLY_SQL_TRANSACTION,
             err.to_string(),

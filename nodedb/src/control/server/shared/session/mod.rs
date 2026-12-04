@@ -56,6 +56,7 @@ pub mod temp_tables;
 mod transaction;
 mod txn_ctx;
 pub mod txn_expand;
+pub mod txn_mode_cmd;
 pub mod txn_snapshot;
 
 pub mod plan_cache;
@@ -94,4 +95,5 @@ pub use self::statement_timeout::{InvalidStatementTimeout, parse_statement_timeo
 pub use self::store::SessionStore;
 pub use self::temp_tables::TempTableEntry;
 pub use self::transaction::CommitDrain;
+pub use self::txn_mode_cmd::{TransactionCmd, classify_transaction_cmd, parse_transaction_cmd_sql};
 pub use self::txn_snapshot::{TxnSnapshotCut, ensure_txn_snapshot};

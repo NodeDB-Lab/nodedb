@@ -62,6 +62,8 @@ error_codes! {
     INVALID_SAVEPOINT_SPECIFICATION = 1034;
     /// A transaction-control statement ran where the block state refuses it.
     INVALID_TRANSACTION_STATE = 1035;
+    /// A write statement ran inside a read-only transaction.
+    READ_ONLY_SQL_TRANSACTION = 1036;
 
     // Read path (1100–1199)
     COLLECTION_NOT_FOUND = 1100;

@@ -15,6 +15,7 @@ use super::super::collection;
 use super::super::maintenance;
 use super::super::tree_ops;
 use super::super::version_history;
+use super::read_only::read_only_ddl_error;
 use super::route_tokens::{RouteTokens, mentions};
 use super::sync_wait;
 
@@ -25,19 +26,20 @@ pub(super) async fn try_string(
     upper: &str,
     database_id: DatabaseId,
     txn_ctx: &DmlTxnCtx<'_>,
+    read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
-    // Version history. None of `CREATE CHECKPOINT`, `DROP CHECKPOINT`, `SHOW
-    // VERSIONS OF`, `SELECT … AT VERSION`, `SELECT DIFF(…)`, `RESTORE … SET
-    // VERSION`, or `COMPACT HISTORY ON` parse into any typed AST variant — the
-    // router dispatches all of them by string prefix from the raw SQL,
-    // before the parse gate. The `RESTORE … SET VERSION` guard keeps
-    // `RESTORE TENANT` / `RESTORE DATABASE` on the typed path.
     if upper.starts_with("CREATE CHECKPOINT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE CHECKPOINT")));
+        }
         return Some(
             version_history::checkpoint::create_checkpoint(state, identity, database_id, sql).await,
         );
     }
     if upper.starts_with("DROP CHECKPOINT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP CHECKPOINT")));
+        }
         return Some(
             version_history::checkpoint::drop_checkpoint(state, identity, database_id, sql).await,
         );
@@ -64,28 +66,32 @@ pub(super) async fn try_string(
                 &crate::Error::CrdtApplyForbiddenInTransaction,
             )));
         }
+        if read_only {
+            return Some(Err(read_only_ddl_error("RESTORE")));
+        }
         let result =
             version_history::restore::restore_version(state, identity, database_id, sql).await;
         return Some(sync_wait::confirmed(state, database_id, result).await);
     }
     if upper.starts_with("COMPACT HISTORY ON ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("COMPACT HISTORY")));
+        }
         return Some(
             version_history::compact::compact_history(state, identity, database_id, sql).await,
         );
     }
 
-    // Maintenance: ANALYZE / COMPACT / SHOW STORAGE / SHOW COMPACTION STATUS.
-    // These parse into typed `ClusterStmt` variants, but the router
-    // dispatches all four by string prefix from the raw SQL / token slice,
-    // before the parse gate (trailing space on `ANALYZE ` / `COMPACT `, and the
-    // `SHOW COMPACTION STATUS` exact / prefix forms; names come from `parts`).
-    // The `COMPACT ` prefix is placed after the version-history
-    // `COMPACT HISTORY ON` guard above, so `COMPACT HISTORY ON …` routes to
-    // version_history.
     if upper.starts_with("ANALYZE ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ANALYZE")));
+        }
         return Some(maintenance::handle_analyze(state, identity, sql, database_id).await);
     }
     if upper.starts_with("COMPACT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("COMPACT")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(maintenance::handle_compact(
             state,
@@ -107,14 +113,6 @@ pub(super) async fn try_string(
         return Some(maintenance::handle_show_compaction_status(state, identity));
     }
 
-    // Cluster management & observability: SHOW CLUSTER, SHOW RAFT GROUPS,
-    // SHOW RAFT GROUP <id>, SHOW MIGRATIONS, REBALANCE, SHOW PEER HEALTH,
-    // SHOW NODES, SHOW NODE <id>, REMOVE NODE <id>, SHOW RANGES, SHOW
-    // ROUTING, SHOW SCHEMA VERSION. All of these parse into typed
-    // `ClusterStmt` variants, but the router dispatches them by
-    // string prefix from the raw SQL / token slice, before the parse gate.
-    // Order matters: `SHOW RAFT GROUPS` comes before `SHOW RAFT GROUP `.
-    // `ALTER RAFT GROUP` is dispatched via the typed match below.
     if upper.starts_with("SHOW CLUSTER") {
         return Some(cluster::show_cluster(state, identity));
     }
@@ -129,6 +127,9 @@ pub(super) async fn try_string(
         return Some(cluster::show_migrations(state, identity));
     }
     if upper.starts_with("REBALANCE") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("REBALANCE")));
+        }
         return Some(cluster::rebalance(state, identity));
     }
     if upper.starts_with("SHOW PEER HEALTH") {
@@ -142,6 +143,9 @@ pub(super) async fn try_string(
         return Some(cluster::show_node(state, identity, &parts));
     }
     if upper.starts_with("REMOVE NODE ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("REMOVE NODE")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(cluster::remove_node(state, identity, &parts));
     }
@@ -155,22 +159,24 @@ pub(super) async fn try_string(
         return Some(cluster::show_schema_version(state, identity));
     }
     if upper == "CREATE RESTORE POINT" || upper.starts_with("CREATE RESTORE POINT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE RESTORE POINT")));
+        }
         return Some(cluster::create_restore_point(state, identity).await);
     }
     if upper.starts_with("SHOW RESTORE POINTS") {
         return Some(cluster::show_restore_points(state, identity));
     }
 
-    // Vector index lifecycle: SHOW VECTOR INDEX / ALTER VECTOR INDEX. None of
-    // these are dispatched from a typed AST arm — the router recognizes all
-    // four from the raw SQL, before the parse gate. An `ALTER VECTOR INDEX
-    // ON <collection>.<column>` form is chosen by the clause after the target.
     if upper.starts_with("SHOW VECTOR INDEX ") {
         return Some(
             maintenance::handle_show_vector_index(state, identity, database_id, sql).await,
         );
     }
     if let Some(clause) = alter_vector_index_clause(sql) {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ALTER VECTOR INDEX")));
+        }
         return Some(match clause {
             VectorIndexClause::Seal => {
                 maintenance::handle_alter_vector_index_seal(state, identity, database_id, sql).await
@@ -185,14 +191,10 @@ pub(super) async fn try_string(
         });
     }
 
-    // Vector model metadata. None of these are dispatched from a typed AST arm —
-    // `ALTER COLLECTION ... SET VECTOR METADATA ON` parses into no
-    // `AlterCollectionOp` variant, and `SHOW VECTOR MODELS` / `SELECT
-    // VECTOR_METADATA(...)` parse into no typed DDL AST at all. The router
-    // recognizes all three by string prefix from the raw SQL, before the parse
-    // gate. The `SET VECTOR METADATA ON` guard precedes the typed parse gate
-    // below, so the typed `AlterCollection` dispatch never shadows it.
     if is_set_vector_metadata(sql) {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ALTER COLLECTION")));
+        }
         return Some(
             collection::handle_set_vector_metadata(state, identity, sql, database_id).await,
         );
@@ -237,6 +239,9 @@ pub(super) async fn try_string(
     // TREE_CHILDREN` / bare `TREE_CHILDREN` forms never parse into a typed DDL
     // AST).
     if upper.starts_with("CREATE GRAPH INDEX ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE GRAPH INDEX")));
+        }
         return Some(tree_ops::create_graph_index(state, identity, database_id, sql).await);
     }
     if upper.starts_with("SELECT TREE_SUM") || upper.starts_with("TREE_SUM") {

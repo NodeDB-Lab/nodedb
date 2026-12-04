@@ -12,7 +12,25 @@ impl SessionStore {
     /// Set a session parameter.
     pub fn set_parameter(&self, addr: impl Into<SessionId>, key: String, value: String) {
         self.write_session(addr, |session| {
-            session.parameters.insert(key, value);
+            if key.eq_ignore_ascii_case("default_transaction_read_only")
+                && let Some(b) =
+                    crate::control::server::shared::planning_overrides::parse_bool_session_value(
+                        &value,
+                    )
+            {
+                session.set_session_read_only_default(b);
+            } else if key.eq_ignore_ascii_case("transaction_read_only")
+                && let Some(b) =
+                    crate::control::server::shared::planning_overrides::parse_bool_session_value(
+                        &value,
+                    )
+            {
+                if session.tx_state == super::state::TransactionState::InBlock {
+                    session.set_current_txn_read_only(b);
+                }
+            } else {
+                session.parameters.insert(key, value);
+            }
         });
     }
 
@@ -23,6 +41,14 @@ impl SessionStore {
             .into_iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(key));
         self.write_session(addr, |session| {
+            if key.eq_ignore_ascii_case("default_transaction_read_only") {
+                session.set_session_read_only_default(false);
+                return;
+            }
+            if key.eq_ignore_ascii_case("transaction_read_only") {
+                session.clear_txn_access_mode();
+                return;
+            }
             session
                 .parameters
                 .retain(|name, _| !name.eq_ignore_ascii_case(key));
@@ -37,6 +63,7 @@ impl SessionStore {
         self.write_session(addr, |session| {
             session.parameters = super::state::default_parameters();
             session.effective_tenant_id = None;
+            session.set_session_read_only_default(false);
         });
     }
 

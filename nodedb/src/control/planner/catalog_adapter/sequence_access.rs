@@ -25,6 +25,11 @@ impl OriginCatalog {
         if self.describing {
             return self.describe_placeholder(registry, name);
         }
+        if self.read_only_transaction {
+            return Err(SqlError::ReadOnlyTransaction {
+                statement: "nextval()".to_owned(),
+            });
+        }
         let database_id = self.database_id.as_u64();
         let value = registry
             .nextval(database_id, self.tenant_id, name)
@@ -64,6 +69,11 @@ impl OriginCatalog {
         let registry = self.require_sequence_registry()?;
         if self.describing {
             return self.describe_placeholder(registry, name).map(|_| value);
+        }
+        if self.read_only_transaction {
+            return Err(SqlError::ReadOnlyTransaction {
+                statement: "setval()".to_owned(),
+            });
         }
         let database_id = self.database_id.as_u64();
         let value = registry

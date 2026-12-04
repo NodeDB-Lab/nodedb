@@ -61,4 +61,16 @@ impl NodeDbError {
             cause: None,
         }
     }
+
+    /// A write ran inside a read-only transaction. SQLSTATE `25006`
+    /// (`read_only_sql_transaction`).
+    pub fn read_only_transaction(statement: &str) -> Self {
+        let detail = format!("cannot execute {statement} in a read-only transaction");
+        Self {
+            code: ErrorCode::READ_ONLY_SQL_TRANSACTION,
+            message: detail.clone(),
+            details: ErrorDetails::ReadOnlySqlTransaction { detail },
+            cause: None,
+        }
+    }
 }

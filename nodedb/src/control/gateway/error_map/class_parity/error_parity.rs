@@ -117,6 +117,7 @@ fn classified_sqlstates() -> Vec<(usize, &'static str)> {
         (103, sqlstate::SYNTAX_ERROR),
         (104, sqlstate::SYNTAX_ERROR),
         (106, sqlstate::READ_ONLY_SQL_TRANSACTION),
+        (138, sqlstate::READ_ONLY_SQL_TRANSACTION),
         (128, sqlstate::MIRROR_SYNC_TIMEOUT),
         (107, sqlstate::STALE_READ_NOT_LEADER),
         (108, sqlstate::DEPENDENT_OBJECTS_STILL_EXIST),
@@ -177,6 +178,10 @@ fn dedicated_codes_render_the_class_of_their_variant() {
     );
     assert_eq!(
         numeric_code_to_sqlstate(Ec::MIRROR_READ_ONLY),
+        sqlstate::READ_ONLY_SQL_TRANSACTION
+    );
+    assert_eq!(
+        numeric_code_to_sqlstate(Ec::READ_ONLY_SQL_TRANSACTION),
         sqlstate::READ_ONLY_SQL_TRANSACTION
     );
     assert_eq!(

@@ -78,6 +78,11 @@ pub(super) async fn try_typed(
                 txn_ctx.sessions.sequence_values(txn_ctx.session_id),
                 database_id,
                 identity.tenant_id,
+            )
+            .with_read_only(
+                txn_ctx
+                    .sessions
+                    .is_read_only_transaction(txn_ctx.session_id),
             );
             Some(
                 collection::copy_to_file(

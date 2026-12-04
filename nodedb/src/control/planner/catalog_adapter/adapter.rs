@@ -66,6 +66,9 @@ pub struct OriginCatalog {
     /// their sequence exists and resolve to a typed placeholder, without
     /// advancing a counter or recording a session value.
     pub(super) describing: bool,
+    /// Executing inside a `READ ONLY` transaction: mutating sequence functions
+    /// (`nextval`, `setval`) refuse with SQLSTATE `25006`.
+    pub(super) read_only_transaction: bool,
 }
 
 impl OriginCatalog {
@@ -99,6 +102,7 @@ impl OriginCatalog {
             sequence_registry: None,
             session_sequences: None,
             describing: false,
+            read_only_transaction: false,
         }
     }
 
@@ -126,6 +130,7 @@ impl OriginCatalog {
             sequence_registry: Some(Arc::clone(&shared.sequence_registry)),
             session_sequences: None,
             describing: false,
+            read_only_transaction: false,
         }
     }
 
@@ -154,6 +159,12 @@ impl OriginCatalog {
         values: Option<Arc<crate::control::sequence::SessionSequenceValues>>,
     ) -> Self {
         self.session_sequences = values;
+        self
+    }
+
+    /// Mark whether the active transaction is `READ ONLY`.
+    pub fn with_read_only_transaction(mut self, read_only: bool) -> Self {
+        self.read_only_transaction = read_only;
         self
     }
 

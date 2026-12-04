@@ -45,6 +45,8 @@ pub struct PlanningOverrideFlags {
     /// `nodedb.shuffle_agg_threshold` was set to a value differing from
     /// [`DEFAULT_SHUFFLE_AGG_THRESHOLD`].
     pub agg_threshold_overridden: bool,
+    /// Transaction is `READ ONLY` (bypasses cached plans built in RW mode).
+    pub read_only_transaction: bool,
 }
 
 impl PlanningOverrideFlags {
@@ -55,6 +57,7 @@ impl PlanningOverrideFlags {
             || self.force_shuffle_agg
             || self.threshold_overridden
             || self.agg_threshold_overridden
+            || self.read_only_transaction
     }
 }
 
@@ -84,6 +87,9 @@ pub fn apply_planning_session_overrides(
     // Sequence accessors resolve at plan time, so the planner needs this
     // connection's `currval` map before it plans.
     query_ctx.set_session_sequences(sessions.sequence_values(session_id));
+
+    let read_only_transaction = sessions.is_read_only_transaction(session_id);
+    query_ctx.set_read_only_transaction(read_only_transaction);
 
     // Distributed shuffle-join override (`SET nodedb.force_shuffle_join = on`
     // and, optionally, `SET nodedb.shuffle_num_parts = N`).
@@ -139,5 +145,6 @@ pub fn apply_planning_session_overrides(
         threshold_overridden: session_threshold.is_some_and(|t| t != tuning_threshold),
         agg_threshold_overridden: session_agg_threshold
             .is_some_and(|t| t != DEFAULT_SHUFFLE_AGG_THRESHOLD),
+        read_only_transaction,
     }
 }

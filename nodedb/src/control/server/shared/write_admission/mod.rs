@@ -32,7 +32,7 @@ pub(crate) use memory_pressure::{check_entry_memory_pressure, check_plan_memory_
 pub(crate) use mirror_gate::{check_mirror_ddl, check_mirror_read, check_mirror_writable};
 pub use predicate::{
     all_writes_bufferable, plan_adds_storage, plan_is_write, plan_requires_txn_buffering,
-    plan_writes_user_data,
+    plan_write_command, plan_writes_user_data,
 };
 pub use route::{bare_ok_response, calvin_route_keeps, route_write_to_calvin};
 pub(crate) use storage_quota::check_storage_quota;

@@ -13,6 +13,30 @@ use crate::control::server::native::sqlstate_code::sqlstate_error;
 // ─── SET / SHOW / RESET (SQL form) ─────────────────────────────────
 
 pub(super) fn handle_set_sql(ctx: &DispatchCtx<'_>, seq: u64, sql: &str) -> NativeResponse {
+    if let Some((is_session, cmd)) =
+        crate::control::server::shared::session::parse_transaction_cmd_sql(sql)
+    {
+        use crate::control::server::shared::session::TransactionCmd;
+        return match cmd {
+            TransactionCmd::SetReadOnly => {
+                ctx.sessions
+                    .apply_transaction_read_only(ctx.peer_addr, is_session, true);
+                NativeResponse::status_row(seq, "SET")
+            }
+            TransactionCmd::SetReadWrite => {
+                ctx.sessions
+                    .apply_transaction_read_only(ctx.peer_addr, is_session, false);
+                NativeResponse::status_row(seq, "SET")
+            }
+            TransactionCmd::AcceptIsolation => NativeResponse::status_row(seq, "SET"),
+            TransactionCmd::RejectIsolation(msg) => sqlstate_error(
+                seq,
+                nodedb_types::error::sqlstate::FEATURE_NOT_SUPPORTED,
+                msg,
+            ),
+        };
+    }
+
     let after_set = sql[4..].trim();
     let after_set = after_set
         .strip_prefix("SESSION ")

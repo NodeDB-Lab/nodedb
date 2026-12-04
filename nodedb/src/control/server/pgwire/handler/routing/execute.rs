@@ -18,7 +18,9 @@ use crate::control::server::shared::session::announced_returning::with_announced
 use crate::control::server::shared::session::{SessionId, TransactionState};
 use crate::control::server::shared::statement_exec::fallible_returning::returning_commits_through_calvin;
 use crate::control::server::shared::statement_exec::{SeveralWrites, several_writes_route};
-use crate::control::server::shared::write_admission::{all_writes_bufferable, plan_is_write};
+use crate::control::server::shared::write_admission::{
+    all_writes_bufferable, plan_is_write, plan_write_command,
+};
 use crate::types::TenantId;
 
 use super::super::core::NodeDbPgHandler;
@@ -61,6 +63,17 @@ impl NodeDbPgHandler {
                 let _preauthorized_tasks = self
                     .authorize_tasks(identity, &tasks)
                     .map_err(StatementSetupError::from)?;
+
+                if self.sessions.is_read_only_transaction(session_id)
+                    && let Some(statement) =
+                        tasks.iter().find_map(|task| plan_write_command(&task.plan))
+                {
+                    return Err(StatementSetupError::from(
+                        crate::Error::ReadOnlyTransaction {
+                            statement: statement.to_owned(),
+                        },
+                    ));
+                }
 
                 // Implicit graph-edge extraction: a schemaless document carrying
                 // `_from`/`_to` is mirrored as a `GraphOp::EdgePut` task, homed

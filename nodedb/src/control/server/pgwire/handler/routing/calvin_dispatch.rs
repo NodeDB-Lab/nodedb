@@ -300,7 +300,8 @@ impl NodeDbPgHandler {
             self.sessions.sequence_values(session_id),
             write_database,
             tenant_id,
-        );
+        )
+        .with_read_only(self.sessions.is_read_only_transaction(session_id));
         let plans: Vec<&crate::bridge::envelope::PhysicalPlan> =
             tasks.iter().map(|task| &task.plan).collect();
         let fold = fold_calvin_batch(&plans, apply_resp, &CalvinFoldCtx { session: &session })

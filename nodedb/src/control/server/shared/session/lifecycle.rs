@@ -21,8 +21,18 @@ use super::store::SessionStore;
 /// (`txn_snapshot::ensure_txn_snapshot`). Returns the typed session error,
 /// `25P02` for an aborted block, if the connection cannot begin a transaction.
 pub fn run_begin(sessions: &SessionStore, session_id: SessionId) -> Result<(), crate::Error> {
+    run_begin_with_access(sessions, session_id, None)
+}
+
+/// Run the neutral BEGIN sequence with an optional explicit transaction
+/// access mode (`READ ONLY` or `READ WRITE`).
+pub fn run_begin_with_access(
+    sessions: &SessionStore,
+    session_id: SessionId,
+    access: Option<nodedb_sql::txn_control::AccessMode>,
+) -> Result<(), crate::Error> {
     ddl_buffer::activate();
-    sessions.begin(session_id)
+    sessions.begin_with_access(session_id, access)
 }
 
 /// Run the neutral ROLLBACK sequence.

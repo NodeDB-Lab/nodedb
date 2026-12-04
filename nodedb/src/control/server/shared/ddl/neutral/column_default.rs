@@ -195,6 +195,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         SqlError::UndefinedObject { .. } => sqlstate::UNDEFINED_OBJECT,
         SqlError::ObjectNotInPrerequisiteState { .. } => sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
         SqlError::WrongObjectType { .. } => sqlstate::WRONG_OBJECT_TYPE,
+        SqlError::ReadOnlyTransaction { .. } => sqlstate::READ_ONLY_SQL_TRANSACTION,
         SqlError::SequencePerRowUnsupported { .. }
         | SqlError::SearchFunctionOutsideSearch { .. }
         | SqlError::UnsupportedConstraint { .. }

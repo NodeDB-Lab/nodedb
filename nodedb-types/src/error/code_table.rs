@@ -77,6 +77,7 @@ error_code_table! {
     NO_ACTIVE_SQL_TRANSACTION => NoActiveSqlTransaction,
     INVALID_SAVEPOINT_SPECIFICATION => InvalidSavepointSpecification { savepoint: String::new() },
     INVALID_TRANSACTION_STATE => InvalidTransactionState { detail: message.to_owned() },
+    READ_ONLY_SQL_TRANSACTION => ReadOnlySqlTransaction { detail: message.to_owned() },
 
     // Read path.
     COLLECTION_NOT_FOUND => CollectionNotFound { collection: String::new() },

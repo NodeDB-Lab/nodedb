@@ -246,6 +246,7 @@ impl RetryableSchemaChange for Error {
             | Error::RoleInheritanceDepthExceeded { .. }
             | Error::OllpExhausted { .. }
             | Error::MirrorReadOnly { .. }
+            | Error::ReadOnlyTransaction { .. }
             | Error::MirrorSyncTimeout { .. }
             | Error::StaleReadNotLeader { .. }
             | Error::WalReadOnly { .. } => None,

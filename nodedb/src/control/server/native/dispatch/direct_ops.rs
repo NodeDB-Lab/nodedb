@@ -15,7 +15,7 @@ use crate::control::server::shared::quota_admission::admit_quota_for_dispatch;
 use crate::control::server::shared::session::TransactionState;
 use crate::control::server::shared::statement_exec::{SeveralWrites, several_writes_route};
 use crate::control::server::shared::txn_route::statement_needs_implicit_txn;
-use crate::control::server::shared::write_admission::plan_is_write;
+use crate::control::server::shared::write_admission::{plan_is_write, plan_write_command};
 use crate::types::TraceId;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
@@ -70,6 +70,21 @@ pub(crate) async fn handle_direct_op(
         return error_to_native(seq, &e);
     }
 
+    if matches!(op, OpCode::CrdtApply | OpCode::KvIncr | OpCode::KvIncrFloat)
+        && ctx.sessions.is_read_only_transaction(ctx.peer_addr)
+    {
+        let stmt = match op {
+            OpCode::CrdtApply => "crdt_apply()",
+            _ => "UPDATE",
+        };
+        return error_to_native(
+            seq,
+            &crate::Error::ReadOnlyTransaction {
+                statement: stmt.to_owned(),
+            },
+        );
+    }
+
     // A point delete's plan depends on whether the collection is edge-bearing.
     // The collection's lease is held from before that read until the op's
     // outcome, so the flag cannot change between the plan and the write: the
@@ -99,6 +114,16 @@ pub(crate) async fn handle_direct_op(
         }
         Err(e) => return error_to_native(seq, &e),
     };
+    if ctx.sessions.is_read_only_transaction(ctx.peer_addr)
+        && let Some(statement) = plan_write_command(&plan)
+    {
+        return error_to_native(
+            seq,
+            &crate::Error::ReadOnlyTransaction {
+                statement: statement.to_owned(),
+            },
+        );
+    }
     let vshard_id = ctx.task_vshard(&plan, fields.document_id.as_deref(), &collection);
 
     // Refuse a read of a redacted column outside the projection, before RLS

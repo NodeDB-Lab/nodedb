@@ -100,8 +100,8 @@ pub(crate) fn numeric_code_to_sqlstate(code: nodedb_types::error::ErrorCode) -> 
         }
         // Mirrors the `StorageQuotaExceeded` arm.
         Ec::STORAGE_QUOTA_EXCEEDED => sqlstate::DISK_FULL,
-        // Mirrors the `MirrorReadOnly` arm.
-        Ec::MIRROR_READ_ONLY => sqlstate::READ_ONLY_SQL_TRANSACTION,
+        // Mirrors the `MirrorReadOnly` and `ReadOnlyTransaction` arms.
+        Ec::MIRROR_READ_ONLY | Ec::READ_ONLY_SQL_TRANSACTION => sqlstate::READ_ONLY_SQL_TRANSACTION,
         // Mirrors the `MirrorSyncTimeout` arm.
         Ec::MIRROR_SYNC_TIMEOUT => sqlstate::MIRROR_SYNC_TIMEOUT,
         // Mirrors the `StaleReadNotLeader` arm.
@@ -219,6 +219,7 @@ const SHARED_SQLSTATE: &[(
         (Ec::AUTH_EXPIRED, Ec::AUTHENTICATION_FAILED),
         (Ec::STALE_READ_NOT_LEADER, Ec::NO_LEADER),
         (Ec::SYNC_CONNECTION_FAILED, Ec::NODE_UNREACHABLE),
+        (Ec::READ_ONLY_SQL_TRANSACTION, Ec::MIRROR_READ_ONLY),
     ]
 };
 

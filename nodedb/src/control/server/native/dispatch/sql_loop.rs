@@ -45,6 +45,7 @@ pub(super) fn session_sequences<'a>(
         database_id,
         ctx.tenant_id(),
     )
+    .with_read_only(ctx.sessions.is_read_only_transaction(ctx.peer_addr))
 }
 
 /// Run the per-task loop for a planned, non-streamed task set, rendered as

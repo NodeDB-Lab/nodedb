@@ -155,6 +155,14 @@ impl NodeDbPgHandler {
         } = open;
         self.admit_statement(identity, session_id, database_id)
             .await?;
+        if self.sessions.is_read_only_transaction(session_id) {
+            self.sessions.fail_transaction(session_id);
+            return Err(super::super::types::error_to_pg(
+                &crate::Error::ReadOnlyTransaction {
+                    statement: "COPY".to_owned(),
+                },
+            ));
+        }
         self.state
             .check_tenant_quota(identity.tenant_id)
             .map_err(|e| super::super::types::error_to_pg(&e))?;
