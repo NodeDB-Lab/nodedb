@@ -116,6 +116,7 @@ impl CoreLoop {
         let boundary = &judged.boundary;
         // The instant the funnel fixed when it appended the record.
         let judged_at_ms = boundary.judged_at_ms;
+        let read_period_row = redo.calvin_stamp.is_none();
         match reference {
             Some(reference) => {
                 let input = StreamValidateInput {
@@ -126,6 +127,7 @@ impl CoreLoop {
                     origin: boundary.origin,
                     snapshot: boundary.snapshot_ordinal,
                     judged_at_ms,
+                    read_period_row,
                     lsn,
                     limits: StreamLimits {
                         batch_bytes: self.redo_apply.stream_batch_bytes,
@@ -149,6 +151,7 @@ impl CoreLoop {
                         ordinal,
                     }),
                     judged_at_ms,
+                    read_period_row,
                 })
                 .map(drop),
         }

@@ -12,6 +12,7 @@ use redb::WriteTransaction;
 use tracing::warn;
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::enforcement::period_lock::{PeriodCheck, PeriodDocEncoding};
 use crate::data::executor::enforcement::{append_only, retention};
 use nodedb_physical::physical_plan::ResolvedSumTarget;
 use nodedb_types::Surrogate;
@@ -165,7 +166,7 @@ impl CoreLoop {
                         collection,
                         config,
                         old_value: slot.predecessor.as_deref(),
-                        resolved_targets,
+                        period: PeriodCheck::live(resolved_targets),
                         judged_at_ms: self.enforcement_instant_ms(),
                     },
                 )?;
@@ -204,7 +205,7 @@ impl CoreLoop {
                     collection,
                     config,
                     old_value: prior.as_deref(),
-                    resolved_targets,
+                    period: PeriodCheck::live(resolved_targets),
                     judged_at_ms: self.enforcement_instant_ms(),
                 },
             )?;
@@ -388,8 +389,8 @@ pub(in crate::data::executor) struct DeleteEnforcement<'a> {
     pub config: &'a crate::engine::document::store::CollectionConfig,
     /// The row as currently stored, when one exists.
     pub old_value: Option<&'a [u8]>,
-    /// Read by period-lock enforcement to find its reference row.
-    pub resolved_targets: &'a [ResolvedSumTarget],
+    /// How period-lock enforcement judges this delete.
+    pub period: PeriodCheck<'a>,
     /// The instant retention is judged at, in ms since the Unix epoch.
     pub judged_at_ms: i64,
 }
@@ -408,7 +409,7 @@ pub(in crate::data::executor) fn run_delete_enforcement(
         collection,
         config,
         old_value,
-        resolved_targets,
+        period,
         judged_at_ms,
     } = p;
     append_only::check_point_delete(collection, &config.enforcement)
@@ -416,13 +417,14 @@ pub(in crate::data::executor) fn run_delete_enforcement(
     if let Some(ref pl) = config.enforcement.period_lock
         && let Some(old_bytes) = old_value
     {
-        core.check_period_lock_at(
+        core.check_period_lock_as(
             database_id,
             tid,
             collection,
             old_bytes,
+            PeriodDocEncoding::Stored,
             pl,
-            resolved_targets,
+            period,
         )
         .map_err(map_enforcement_error)?;
     }

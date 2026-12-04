@@ -57,6 +57,7 @@ impl CoreLoop {
             origin: RedoOrigin::of_plans(plans),
             user_roles: &task.request.user_roles,
             judged_at_ms: self.enforcement_instant_ms(),
+            read_period_row: false,
         })
         .map_err(ErrorCode::from)
     }
@@ -96,6 +97,7 @@ impl CoreLoop {
             origin,
             user_roles: &task.request.user_roles,
             judged_at_ms: self.enforcement_instant_ms(),
+            read_period_row: false,
         })
         .map_err(ErrorCode::from)
     }

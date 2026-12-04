@@ -37,7 +37,6 @@ pub mod config_pins;
 pub mod edge_slices;
 pub mod local;
 pub mod parts;
-mod period_lock_reads;
 pub mod prepare;
 pub mod reported_results;
 mod returning_answer;

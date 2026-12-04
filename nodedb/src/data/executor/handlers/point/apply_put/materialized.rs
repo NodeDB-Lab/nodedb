@@ -10,7 +10,10 @@ use super::{
 use crate::{
     data::executor::{
         core_loop::CoreLoop,
-        enforcement::unique::{PostImage, UniqueJudge, UniqueScope, check_unique_post_state},
+        enforcement::{
+            period_lock::PeriodCheck,
+            unique::{PostImage, UniqueJudge, UniqueScope, check_unique_post_state},
+        },
         handlers::transaction::undo::{UndoEntry, memory::abort_error},
     },
     types::SharedInstalledDocument,
@@ -87,7 +90,7 @@ impl CoreLoop {
                     value,
                     old_value: &slot.predecessor,
                     user_roles,
-                    resolved_targets,
+                    period: PeriodCheck::live(resolved_targets),
                 },
             )?;
             return self.apply_history_put(
@@ -145,7 +148,7 @@ impl CoreLoop {
                 value,
                 old_value: &old_value,
                 user_roles,
-                resolved_targets,
+                period: PeriodCheck::live(resolved_targets),
             },
         )?;
 

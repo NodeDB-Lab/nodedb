@@ -45,6 +45,8 @@ pub(in crate::data::executor::handlers::transaction::redo_apply) struct StreamVa
     pub snapshot: Option<i64>,
     /// The instant retention is judged at, in ms since the Unix epoch.
     pub judged_at_ms: i64,
+    /// Whether period-lock checks read the reference row locally.
+    pub read_period_row: bool,
     /// The marker's LSN: every batch the arms check takes it.
     pub lsn: Lsn,
     pub limits: StreamLimits,

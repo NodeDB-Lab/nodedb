@@ -99,6 +99,7 @@ impl CoreLoop {
             resolved: &track.resolved,
             user_roles: &header.user_roles,
             judged_at_ms: input.judged_at_ms,
+            read_period_row: input.read_period_row,
         };
         let commit = input.origin == RedoOrigin::Commit;
         let verdict = &mut walk.verdict;
