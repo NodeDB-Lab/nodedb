@@ -402,6 +402,7 @@ mod tests {
 
         // Victim tenant's table and metadata remain completely intact.
         assert!(e.get(0, 1, "victim", b"k", NOW).is_some());
+        assert!(e.has_collection(0, 1, "victim"));
         assert_eq!(e.index_count(0, 1, "victim"), 1);
     }
 
@@ -430,6 +431,11 @@ mod tests {
             .is_empty()
         );
         assert!(!e.has_sorted_indexes(0, 2, "colliding"));
+        assert!(!e.has_collection(0, 2, "colliding"));
+        assert!(
+            e.collection_rows_at(0, 2, "colliding", NOW as i64)
+                .is_empty()
+        );
         assert!(e.collection_rows(0, 2, "colliding", NOW).is_empty());
 
         // Non-returning mutation ops return 0/false and leave victim intact.
@@ -442,6 +448,7 @@ mod tests {
         assert_eq!(e.purge_collection(0, 2, "colliding"), 0);
 
         assert!(e.get(0, 1, "victim", b"k", NOW).is_some());
+        assert!(e.has_collection(0, 1, "victim"));
         assert_eq!(e.index_count(0, 1, "victim"), 1);
     }
 }
