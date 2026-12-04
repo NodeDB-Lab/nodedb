@@ -19,9 +19,25 @@
 //! the bound values.
 
 use nodedb_types::error::sqlstate;
+use pgwire::error::PgWireResult;
+
+use crate::control::server::pgwire::types::sqlstate_error;
+use crate::control::server::shared::sql_split::split_sql_statements;
 
 /// SQLSTATE class `42`: syntax error or access rule violation.
 const SYNTAX_OR_ACCESS_CLASS: &str = "42";
+
+/// Reject a multi-command extended-query `Parse` with `42601`, matching
+/// PostgreSQL before planning or dispatch runs.
+pub(super) fn reject_multi_statement(sql: &str) -> PgWireResult<()> {
+    if split_sql_statements(sql).len() > 1 {
+        return Err(sqlstate_error(
+            sqlstate::SYNTAX_ERROR,
+            "cannot insert multiple commands into a prepared statement",
+        ));
+    }
+    Ok(())
+}
 
 /// Whether a Parse reports the planning error with SQLSTATE `state`.
 ///
@@ -96,5 +112,18 @@ mod tests {
         ] {
             assert!(!reported_at_parse(state, false), "{state}");
         }
+    }
+
+    #[test]
+    fn multi_statement_parse_is_rejected_with_42601() {
+        assert!(reject_multi_statement("SELECT 1").is_ok());
+        assert!(reject_multi_statement("SELECT 1;").is_ok());
+        let err = reject_multi_statement("SELECT 1; UPDATE t SET v = 2")
+            .expect_err("multi-statement Parse must fail");
+        let pgwire::error::PgWireError::UserError(info) = err else {
+            panic!("expected UserError");
+        };
+        assert_eq!(info.code, sqlstate::SYNTAX_ERROR);
+        assert!(info.message.contains("cannot insert multiple commands"));
     }
 }
