@@ -28,6 +28,7 @@
 //! locally resolvable.
 
 use super::super::ast::{NodeBinding, PatternTriple};
+use super::core::bind_unnamed_parts;
 use super::edge_props::CrossedEdge;
 use super::row::{Bound, bind_text, lookup};
 use super::types::{BindingRow, ExecutionState, UnresolvedExpansion};
@@ -125,6 +126,14 @@ pub(super) fn expand_triple_overlay(
             let mut row = input_row.clone();
             bind_name(&mut row, &triple.src, src_name);
             bind_name(&mut row, &triple.dst, dst_name);
+            bind_unnamed_parts(
+                &mut row,
+                triple,
+                triple_idx,
+                src_name,
+                dst_name,
+                Some(label),
+            );
             if let Some(ref edge_name) = triple.edge.name {
                 row.insert(
                     edge_name.clone(),
@@ -192,8 +201,8 @@ fn resolve_sources(
             .label
             .as_ref()
             .is_none_or(|l| csr.node_has_label(id, l));
-        let bitmap_ok = frontier_bitmap
-            .is_none_or(|bm| bm.contains(nodedb_types::Surrogate::new(csr.node_surrogate_raw(id))));
+        let bitmap_ok =
+            frontier_bitmap.is_none_or(|bm| csr.node_matches_surrogate_bitmap(None, id, bm));
         if label_ok && bitmap_ok {
             let name = csr.node_name_raw(id).to_string();
             seen.insert(name.clone());

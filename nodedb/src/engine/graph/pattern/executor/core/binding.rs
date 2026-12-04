@@ -4,8 +4,10 @@
 //! evaluation and continuation resumption.
 
 use crate::engine::graph::csr::CsrIndex;
-use crate::engine::graph::pattern::ast::NodeBinding;
-use crate::engine::graph::pattern::executor::row::{Bound, bind_text, lookup};
+use crate::engine::graph::pattern::ast::{NodeBinding, PatternTriple};
+use crate::engine::graph::pattern::executor::row::{
+    Bound, Unnamed, bind_text, bind_unnamed, lookup,
+};
 use crate::engine::graph::pattern::executor::types::BindingRow;
 
 /// Resolve a node binding to the set of candidate node ids.
@@ -37,8 +39,8 @@ pub(super) fn resolve_binding(
             .label
             .as_ref()
             .is_none_or(|l| csr.node_has_label(id, l));
-        let bitmap_ok = frontier_bitmap
-            .is_none_or(|bm| bm.contains(nodedb_types::Surrogate::new(csr.node_surrogate_raw(id))));
+        let bitmap_ok =
+            frontier_bitmap.is_none_or(|bm| csr.node_matches_surrogate_bitmap(None, id, bm));
         label_ok && bitmap_ok
     })
     .collect()
@@ -89,5 +91,51 @@ pub(in crate::engine::graph::pattern::executor) fn bind_node(
 ) {
     if let Some(ref name) = binding.name {
         bind_text(row, name, csr.node_name_raw(node_id));
+    }
+}
+
+/// Record the unnamed source of `triple` that a match crossed.
+pub(in crate::engine::graph::pattern::executor) fn bind_unnamed_source(
+    row: &mut BindingRow,
+    triple: &PatternTriple,
+    triple_idx: usize,
+    src: &str,
+) {
+    if triple.src.name.is_none() {
+        bind_unnamed(row, triple_idx, Unnamed::Source, src);
+    }
+}
+
+/// Record the unnamed destination of `triple` that a match crossed.
+pub(in crate::engine::graph::pattern::executor) fn bind_unnamed_destination(
+    row: &mut BindingRow,
+    triple: &PatternTriple,
+    triple_idx: usize,
+    dst: &str,
+) {
+    if triple.dst.name.is_none() {
+        bind_unnamed(row, triple_idx, Unnamed::Destination, dst);
+    }
+}
+
+/// Record every unnamed part of `triple` that a match crossed: an unnamed
+/// source or destination, and the label of an edge that has neither a
+/// variable nor a type. `label` is `None` for a variable-length edge, which
+/// crosses no single label.
+pub(in crate::engine::graph::pattern::executor) fn bind_unnamed_parts(
+    row: &mut BindingRow,
+    triple: &PatternTriple,
+    triple_idx: usize,
+    src: &str,
+    dst: &str,
+    label: Option<&str>,
+) {
+    bind_unnamed_source(row, triple, triple_idx, src);
+    bind_unnamed_destination(row, triple, triple_idx, dst);
+    if let Some(label) = label
+        && triple.edge.name.is_none()
+        && triple.edge.edge_type.is_none()
+    {
+        bind_unnamed(row, triple_idx, Unnamed::Edge, label);
     }
 }
