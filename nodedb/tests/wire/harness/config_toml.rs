@@ -89,6 +89,8 @@ pub(super) struct TuningOverrides {
     /// Writes `[auth.metering] enabled = true`, so usage and scope quotas
     /// account the work a test runs.
     pub(super) metering: bool,
+    /// Overrides `[server.sql] txn_wrapper_stateless`.
+    pub(super) txn_wrapper_stateless: Option<bool>,
 }
 
 impl TuningOverrides {
@@ -241,6 +243,11 @@ pub(super) fn write_config(dir: &Path, auth_mode: AuthMode, tuning: TuningOverri
     let mut toml = String::new();
     if let Some(memory_limit) = tuning.memory_limit {
         toml.push_str(&format!("[server]\nmemory_limit = {memory_limit}\n\n"));
+    }
+    if let Some(enabled) = tuning.txn_wrapper_stateless {
+        toml.push_str(&format!(
+            "[server.sql]\ntxn_wrapper_stateless = {enabled}\n\n"
+        ));
     }
     if let Some(fraction) = tuning.document_strict_budget_fraction {
         toml.push_str(&format!(

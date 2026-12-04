@@ -610,6 +610,7 @@ mod txn_serializable_conflicts;
 mod txn_snapshot_join_spatial_kv;
 mod txn_snapshot_reads;
 mod unbounded_reads;
+mod unified_request_runner;
 mod user_transaction;
 mod vector_dimension_errors;
 mod vector_hnsw_build;
