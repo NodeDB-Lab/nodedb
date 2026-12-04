@@ -54,9 +54,11 @@ pub fn show_retention_policy(
         None
     };
 
-    let policies = state
-        .retention_policy_registry
-        .list_for_tenant_in_database(database_id.as_u64(), tenant_id);
+    let policies = crate::control::catalog_overlay::resolve_retention_policies(
+        database_id.as_u64(),
+        tenant_id,
+        &state.retention_policy_registry,
+    );
 
     let columns = ColumnSpec::names(SHOW_RETENTION_POLICY_COLUMNS);
     let column_types = ColumnSpec::types(SHOW_RETENTION_POLICY_COLUMNS);

@@ -19,6 +19,7 @@ use crate::control::sequence::SessionSequenceAccess;
 use crate::control::server::response_shape::calvin_fold::{
     CalvinBatchFold, CalvinFoldCtx, CalvinFoldError, fold_calvin_batch,
 };
+use crate::control::server::response_shape::types::{FoldedTag, returning_command_verb_for_plans};
 use crate::control::server::shared::calvin_metered_rows::calvin_metered_rows;
 use crate::control::server::shared::metering::{PlanMeteringInfo, meter_dispatch};
 use crate::control::server::shared::quota_admission::admit_quota_for_tasks;
@@ -311,18 +312,27 @@ impl NodeDbPgHandler {
         for (task, rows) in tasks.iter().zip(metered) {
             meter_calvin_task(&self.state, metering_scope.as_ref(), task, rows);
         }
+        let returning_verb = returning_command_verb_for_plans(plans.iter().copied());
         let mut responses: Vec<Response> = Vec::with_capacity(2);
         // The statement answers one result set, as the per-task loop folds
         // its tasks' rows.
+        let mut has_rows = false;
         if let Some(shaped) = CalvinBatchFold::one_result_set(fold.rows) {
-            let (response, notice) =
-                super::super::shape_encode::shaped_query_response(shaped, result_formats);
+            has_rows = true;
+            let (response, notice) = super::super::shape_encode::shaped_returning_query_response(
+                shaped,
+                result_formats,
+                returning_verb,
+            );
             if let Some(notice) = notice {
                 self.sessions.push_notice(session_id, notice);
             }
             responses.push(response);
         }
-        push_folded_tag(&mut responses, fold.tag);
+        if !((has_rows || returning_verb.is_some()) && matches!(fold.tag, Some(FoldedTag::Opaque)))
+        {
+            push_folded_tag(&mut responses, fold.tag);
+        }
         Ok(responses)
     }
 }

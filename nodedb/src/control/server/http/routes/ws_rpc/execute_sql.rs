@@ -27,6 +27,33 @@ use crate::types::{DatabaseId, TraceId};
 use super::super::atomic_statement::{RoutedStatement, route_http_statement};
 use super::super::graph_statement::try_graph_rows;
 
+use crate::control::server::shared::request_runner::{
+    RunnerError, RunnerRequest, render_request_rows_json, run_stateless,
+};
+use crate::control::server::shared::sql_split::split_statements;
+
+/// Error returned by [`execute_sql_rpc`], preserving [`RunnerError`] statement
+/// location context for WebSocket JSON-RPC error formatting.
+pub(super) enum WsSqlError {
+    Engine(crate::Error),
+    Runner(RunnerError),
+}
+
+impl From<crate::Error> for WsSqlError {
+    fn from(error: crate::Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
+impl WsSqlError {
+    pub(super) fn into_crate_error(self, tenant_id: crate::types::TenantId) -> crate::Error {
+        match self {
+            Self::Engine(error) => error,
+            Self::Runner(error) => error.into_crate_error(tenant_id),
+        }
+    }
+}
+
 /// Execute SQL and return result as JSON.
 ///
 /// A statement whose tasks commit together takes the shared atomic routes.
@@ -43,8 +70,31 @@ pub async fn execute_sql(
     peer_addr: &str,
 ) -> crate::Result<serde_json::Value> {
     let tenant_id = identity.tenant_id;
+    execute_sql_rpc(
+        shared,
+        query_ctx,
+        identity,
+        database_id,
+        sql,
+        trace_id,
+        peer_addr,
+    )
+    .await
+    .map_err(|error| error.into_crate_error(tenant_id))
+}
+
+pub(super) async fn execute_sql_rpc(
+    shared: &Arc<SharedState>,
+    query_ctx: &crate::control::planner::context::QueryContext,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    sql: &str,
+    trace_id: TraceId,
+    peer_addr: &str,
+) -> Result<serde_json::Value, WsSqlError> {
+    let tenant_id = identity.tenant_id;
     let emitter = ArcAuditEmitter(Arc::clone(&shared.audit));
-    authorize_database(identity, database_id, &emitter)?;
+    authorize_database(identity, database_id, &emitter).map_err(crate::Error::from)?;
     // The statement's DDL proposals carry its text. Array DDL is the DDL this route runs.
     let _audit = crate::control::server::shared::session::audit_context::AuditScope::statement(
         identity,
@@ -63,8 +113,28 @@ pub async fn execute_sql(
     // Admission gate runs before planning/dispatch. WebSocket has no headers for
     // `X-RateLimit-*`, so the outcome is discarded on success; a denial still fails closed.
     crate::control::server::session_auth::check_request_admission(shared, &request, "sql")?;
+
+    let statements = split_statements(sql);
+    if statements.len() > 1 {
+        let scope = request.into_resolved_scope();
+        let output = run_stateless(RunnerRequest {
+            state: shared,
+            identity,
+            scope: &scope,
+            database_id,
+            trace_id,
+            sql,
+            statements: &statements,
+            allow_wrapper: shared.sql_policy.txn_wrapper_stateless,
+            session_overrides: None,
+        })
+        .await
+        .map_err(WsSqlError::Runner)?;
+        return Ok(rows_result(render_request_rows_json(&output)));
+    }
+
     if let Some(done) = try_graph_rows(shared, identity, sql, database_id).await {
-        return done.map(rows_result);
+        return done.map(rows_result).map_err(WsSqlError::Engine);
     }
 
     let (clean_sql, scope) = crate::control::server::session_auth::apply_per_query_on_deny(
@@ -375,11 +445,17 @@ pub async fn execute_sql(
         Ok(rows_result(results))
     };
     if read_only {
-        lease_scope.guard(body).await?
+        lease_scope
+            .guard(body)
+            .await
+            .map_err(WsSqlError::Engine)?
+            .map_err(WsSqlError::Engine)
     } else {
-        let answer = body.await?;
+        let answer = body.await.map_err(WsSqlError::Engine)?;
         if let Some(database) = sync_database {
-            crate::control::mirror::source::sync::await_mirror_sync(shared, database).await?;
+            crate::control::mirror::source::sync::await_mirror_sync(shared, database)
+                .await
+                .map_err(WsSqlError::Engine)?;
         }
         Ok(answer)
     }

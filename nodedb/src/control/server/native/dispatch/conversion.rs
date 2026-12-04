@@ -299,7 +299,7 @@ pub(crate) fn ddl_result_to_native(
                 // `rows_affected` sentinel means "one command ran".
                 None => NativeResponse::status_row(seq, command),
             },
-            Some(DdlResult::Rows(shaped)) => {
+            Some(DdlResult::Rows(shaped)) | Some(DdlResult::Returning { rows: shaped, .. }) => {
                 let (columns, rows) = to_native_columns_rows(&shaped);
                 NativeResponse {
                     seq,

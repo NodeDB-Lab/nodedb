@@ -403,6 +403,8 @@ impl QueryParser for NodeDbQueryParser {
         let emitter = ArcAuditEmitter(Arc::clone(&self.state.audit));
         authorize_database(&identity, database_id, &emitter).map_err(pgwire_authorization_error)?;
 
+        super::parse_refusal::reject_multi_statement(sql)?;
+
         // Transaction control has no plan and no parameters. Execute routes
         // it to the session handlers in `execute_sql`.
         if is_transaction_control_sql(sql) {

@@ -32,6 +32,18 @@ pub(crate) struct StatementAnswer {
     pub(crate) last_lsn: u64,
 }
 
+impl StatementAnswer {
+    /// An empty answer for a planned statement that emitted no tasks.
+    pub(crate) fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            warnings: Vec::new(),
+            tag: None,
+            last_lsn: 0,
+        }
+    }
+}
+
 /// One statement's answer, accumulated across its tasks.
 pub(crate) struct StatementFold {
     rows: Vec<ShapedRows>,
@@ -108,18 +120,25 @@ impl StatementFold {
     /// Fold a write its transaction staged. A write that answers `RETURNING`
     /// folds its rows in place of a count, as an autocommit one does. A
     /// computed-value payload (`RawPayload`) is shaped instead of counted.
+    ///
+    /// When `shared_budget` is `Some`, staged `RETURNING` rows spend from the
+    /// caller's cumulative request budget instead of a per-statement budget.
     pub(crate) async fn fold_staged(
         &mut self,
         exec: &StatementExec<'_>,
         plan: &PhysicalPlan,
         outcome: StagedWriteOutcome,
+        shared_budget: Option<&mut StagedReturningBudget>,
     ) -> Result<(), StatementError> {
         if !outcome.returning_rows.is_empty() {
             // The statement's staged replies are held to the response
             // limits. Past one, it fails and its transaction rolls back.
-            let budget = self
-                .staged_budget
-                .get_or_insert_with(|| StagedReturningBudget::new(&exec.state.tuning.network));
+            let budget = match shared_budget {
+                Some(budget) => budget,
+                None => self
+                    .staged_budget
+                    .get_or_insert_with(|| StagedReturningBudget::new(&exec.state.tuning.network)),
+            };
             for rows in &outcome.returning_rows {
                 budget.admit(rows).map_err(StatementError::Error)?;
             }

@@ -101,6 +101,7 @@ pub(super) fn install_batched_at(
         origin: RedoOrigin::Commit,
         snapshot: None,
         judged_at_ms: judged_instant_ms(None, task.request.system_ordinal),
+        read_period_row: true,
         lsn,
         limits,
     });
@@ -773,6 +774,7 @@ fn install_journalled(
         origin: RedoOrigin::Commit,
         snapshot: None,
         judged_at_ms: judged_instant_ms(None, task.request.system_ordinal),
+        read_period_row: true,
         lsn,
         limits,
     });

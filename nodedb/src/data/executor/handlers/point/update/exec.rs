@@ -15,6 +15,7 @@ use tracing::debug;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::valid_time::ValidTimeRow;
+use crate::data::executor::enforcement::period_lock::PeriodDocEncoding;
 use crate::data::executor::handlers::rls_write_gate;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::document::store::{RowIdentity, StorageKey};
@@ -156,6 +157,7 @@ impl CoreLoop {
                         tid,
                         collection,
                         &current_bytes,
+                        PeriodDocEncoding::Stored,
                         pl,
                         resolved_sum_targets,
                     )
@@ -203,6 +205,7 @@ impl CoreLoop {
                         tid,
                         collection,
                         &updated_bytes,
+                        PeriodDocEncoding::Installed,
                         pl,
                         resolved_sum_targets,
                     )

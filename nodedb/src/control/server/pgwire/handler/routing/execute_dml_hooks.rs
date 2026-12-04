@@ -211,11 +211,14 @@ impl NodeDbPgHandler {
         {
             ShapeOutcome::Rows(shaped) => {
                 // Clone write-path RETURNING rows (PointUpdate/PointDelete),
-                // in the client's requested result formats.
+                // in the client's requested result formats and DML tag.
+                let verb =
+                    crate::control::server::response_shape::types::returning_command_verb(plan);
                 let (response, notice) =
-                    crate::control::server::pgwire::handler::shape_encode::shaped_query_response(
+                    crate::control::server::pgwire::handler::shape_encode::shaped_returning_query_response(
                         shaped,
                         result_formats,
+                        verb,
                     );
                 if let Some(n) = notice {
                     self.sessions.push_notice(session_id, n);

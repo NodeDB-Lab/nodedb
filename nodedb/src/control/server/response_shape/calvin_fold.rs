@@ -143,9 +143,13 @@ pub fn fold_calvin_batch(
             CalvinTaskOutcome::Opaque => tag.fold_opaque(),
         }
     }
+    let tag = match tag.finish() {
+        Some(FoldedTag::Opaque) if rows_answer => None,
+        other => other,
+    };
     Ok(CalvinBatchFold {
         rows: rows.unwrap_or_default(),
-        tag: tag.finish(),
+        tag,
     })
 }
 
@@ -472,5 +476,35 @@ mod tests {
             Err(CalvinFoldError::Shape(crate::Error::Internal { .. }))
         ));
         assert_eq!(access.nextvals.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_returning_calvin_batch_with_derived_write_emits_no_opaque_ok_tag() {
+        use crate::control::wal_replication::types::CalvinFrozenReply;
+
+        let union = CalvinFrozenReply {
+            epoch: 3,
+            position: 1,
+            vshard: 0,
+            plans: vec![frozen_plan(0, "a", 7, Vec::new())],
+        };
+        let resp = response(union.to_bytes().expect("encode union"));
+        let access = CountingAccess::default();
+        let ctx = CalvinFoldCtx { session: &access };
+        let insert = returning_insert("a", true);
+        let delta = PhysicalPlan::Document(DocumentOp::ApplyBalanceDelta {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "accts"),
+            document_id: "acc-0".into(),
+            surrogate: nodedb_types::Surrogate::new(7),
+            column: "balance".into(),
+            delta: "7".into(),
+            join_column: "account_id".into(),
+            join_value: "acc-0".into(),
+            declared_primary_key: None,
+        });
+
+        let fold = fold_calvin_batch(&[&insert, &delta], Some(&resp), &ctx).expect("fold");
+        assert_eq!(fold.rows.len(), 1);
+        assert_eq!(fold.tag, None);
     }
 }

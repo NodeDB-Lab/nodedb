@@ -20,4 +20,20 @@ impl TestServer {
         );
         Self::connect_and_build(spawned, dir, AuthMode::Trust).await
     }
+
+    /// Spawn a single-core server with `[server.sql] txn_wrapper_stateless`
+    /// explicitly set to `enabled`.
+    pub async fn start_with_txn_wrapper_stateless(enabled: bool) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spawned = process::spawn(
+            dir.path(),
+            AuthMode::Trust,
+            TuningOverrides {
+                txn_wrapper_stateless: Some(enabled),
+                ..TuningOverrides::default()
+            },
+            1,
+        );
+        Self::connect_and_build(spawned, dir, AuthMode::Trust).await
+    }
 }

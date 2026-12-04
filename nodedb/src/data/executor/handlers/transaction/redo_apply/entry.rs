@@ -71,7 +71,6 @@ pub(in crate::data::executor) struct RedoSnapshot<'a> {
     pub ordinal: i64,
 }
 
-#[derive(Default)]
 struct RedoInstallBoundary<'a> {
     snapshot: Option<RedoSnapshot<'a>>,
     permit: Option<RootJournalPermit>,
@@ -82,6 +81,9 @@ struct RedoInstallBoundary<'a> {
     /// A stream marker's install may park between its batches: the task
     /// runs through `run_task`. Every other install runs to its end.
     yielding: bool,
+    /// Whether period-lock checks read the reference row locally. `false`
+    /// for Calvin slices, whose coordinator judged the reference row.
+    read_period_row: bool,
 }
 
 /// What a committed Calvin slice's install carries to its commit boundary.
@@ -172,8 +174,9 @@ impl CoreLoop {
         ts_installs: &mut Vec<TsInstalled>,
         calvin: CalvinBoundary,
     ) -> Response {
-        // A Calvin slice's stage vote validated its snapshot, and its stage
-        // judged its commit boundary at the epoch instant.
+        // A Calvin slice's stage vote validated its snapshot, its stage
+        // judged its commit boundary at the epoch instant, and its
+        // coordinator judged its period-lock reference rows.
         let yielding = self.take_yield_grant();
         self.install_redo_into(
             task,
@@ -186,6 +189,7 @@ impl CoreLoop {
                 permit: calvin.permit,
                 judged_at_ms: Some(calvin.epoch_system_ms),
                 yielding,
+                read_period_row: false,
             },
         )
     }
@@ -243,6 +247,7 @@ impl CoreLoop {
                 permit,
                 judged_at_ms: None,
                 yielding,
+                read_period_row: true,
             },
         )
     }
@@ -285,6 +290,7 @@ impl CoreLoop {
             permit,
             judged_at_ms,
             yielding,
+            read_period_row,
         } = boundary;
         let Some(lsn) = task.wal_lsn() else {
             return self.response_error(
@@ -336,6 +342,7 @@ impl CoreLoop {
                 origin,
                 snapshot: snapshot.map(|snapshot| snapshot.ordinal),
                 judged_at_ms,
+                read_period_row,
                 lsn,
                 limits,
             };
@@ -387,6 +394,7 @@ impl CoreLoop {
             origin,
             snapshot,
             judged_at_ms,
+            read_period_row,
         });
         let WholeValidated { doc_ops, record } = match validated {
             Ok(validated) => validated,

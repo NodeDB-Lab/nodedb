@@ -14,6 +14,7 @@ use nodedb_types::columnar::StrictSchema;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use crate::data::executor::doc_format;
+use crate::data::executor::enforcement::period_lock::PeriodDocEncoding;
 use crate::data::executor::handlers::identity_guard::IdentitySnapshot;
 use crate::data::executor::handlers::transaction::redo_apply::{assigns, rewrite_keeps_field};
 use crate::data::executor::handlers::typed_post_image::{
@@ -409,12 +410,16 @@ impl CoreLoop {
             // A closed period refuses an edit to a row it holds, and an edit
             // that assigns the period column into it.
             if let Some(lock) = period_lock {
-                for image in [&row.current_bytes, &row.updated_bytes] {
+                for (image, encoding) in [
+                    (&row.current_bytes, PeriodDocEncoding::Stored),
+                    (&row.updated_bytes, PeriodDocEncoding::Installed),
+                ] {
                     self.check_period_lock_at(
                         database_id,
                         tid,
                         collection,
                         image,
+                        encoding,
                         lock,
                         resolved_sum_targets,
                     )?;

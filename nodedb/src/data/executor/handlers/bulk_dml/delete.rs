@@ -4,6 +4,7 @@ use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response, WriteSetEntry};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::enforcement::period_lock::PeriodDocEncoding;
 use crate::data::executor::enforcement::{append_only, retention, write_hook};
 use crate::data::executor::handlers::partial_refusal::refusal_after_rows;
 use crate::data::executor::handlers::returning_doc;
@@ -207,6 +208,7 @@ impl CoreLoop {
                         tid,
                         collection,
                         &stored,
+                        PeriodDocEncoding::Stored,
                         lock,
                         resolved_sum_targets,
                     )

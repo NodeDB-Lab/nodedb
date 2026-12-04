@@ -139,6 +139,7 @@ fn whole_with(
         origin: RedoOrigin::Commit,
         snapshot: None,
         judged_at_ms: judged_instant_ms(None, task.request.system_ordinal),
+        read_period_row: true,
     })
     .map(drop)
 }
@@ -165,6 +166,7 @@ fn streamed(
             origin: RedoOrigin::Commit,
             snapshot: None,
             judged_at_ms: judged_instant_ms(None, task.request.system_ordinal),
+            read_period_row: true,
             lsn: Lsn::new(LSN),
             limits: StreamLimits {
                 batch_bytes: SMALL_BATCH_BYTES,

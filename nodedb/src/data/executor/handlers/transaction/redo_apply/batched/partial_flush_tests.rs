@@ -140,6 +140,7 @@ fn install_streamed(
             origin: RedoOrigin::Commit,
             snapshot: None,
             judged_at_ms: judged_instant_ms(None, task.request.system_ordinal),
+            read_period_row: true,
             lsn,
             limits,
         })

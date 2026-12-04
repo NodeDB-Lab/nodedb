@@ -15,7 +15,8 @@ use crate::control::server::response_shape::redaction::QueryRedaction;
 use crate::control::server::response_shape::request::MaterializedShapeRequest;
 use crate::control::server::response_shape::schema::OutputSchema;
 use crate::control::server::response_shape::types::{
-    ShapedRows, StatementTag, TaskTagRole, payload_to_dml_outcome,
+    FoldedTag, ShapedRows, StatementTag, TaskTagRole, payload_to_dml_outcome,
+    returning_command_verb_for_plans,
 };
 use crate::control::server::shared::session::SessionId;
 use nodedb_physical::physical_task::PhysicalTask;
@@ -43,6 +44,8 @@ pub(super) struct GatewayFold {
     responses: Vec<Response>,
     /// The statement's `RETURNING` rows, folded across every task.
     returning_rows: Option<ShapedRows>,
+    /// The DML command verb (`"INSERT"`, `"UPDATE"`, ...) when the statement carries `RETURNING`.
+    returning_verb: Option<&'static str>,
     /// The statement's command tag, folded across every write task.
     statement_tag: StatementTag,
 }
@@ -53,6 +56,7 @@ impl GatewayFold {
         Self {
             responses: Vec::with_capacity(tasks.len()),
             returning_rows: None,
+            returning_verb: returning_command_verb_for_plans(tasks.iter().map(|t| &t.plan)),
             statement_tag: StatementTag::for_plans(tasks.iter().map(|t| &t.plan)),
         }
     }
@@ -73,20 +77,26 @@ impl NodeDbPgHandler {
         let GatewayFold {
             mut responses,
             returning_rows,
+            returning_verb,
             statement_tag,
         } = fold;
         if let Some(shaped) = returning_rows {
-            let (response, notice) =
-                shape_encode::shaped_query_response(shaped, shaping.result_formats);
+            let (response, notice) = shape_encode::shaped_returning_query_response(
+                shaped,
+                shaping.result_formats,
+                returning_verb,
+            );
             if let Some(n) = notice {
                 self.sessions.push_notice(shaping.session_id, n);
             }
             responses.push(response);
         }
-        // A statement never carries both RETURNING rows and a count-bearing
-        // tag: `RETURNING` classifies as `ReturningRows`, which folds rows
-        // and no count.
-        push_folded_tag(&mut responses, statement_tag.finish());
+        // A statement never carries both RETURNING rows and a trailing `OK`
+        // from opaque/derived tasks.
+        let tag = statement_tag.finish();
+        if !(returning_verb.is_some() && matches!(tag, Some(FoldedTag::Opaque))) {
+            push_folded_tag(&mut responses, tag);
+        }
         responses
     }
 

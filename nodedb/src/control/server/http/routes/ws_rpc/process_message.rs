@@ -17,10 +17,10 @@ use crate::control::server::shared::session::read_scope::with_request_consistenc
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, ReadConsistency, TraceId};
 
-use super::execute_sql::execute_sql;
+use super::execute_sql::{WsSqlError, execute_sql_rpc};
 use super::format::{
     error_response, extract_collection_from_sql, format_resume_notification,
-    format_sequenced_live_notification, ws_error_from_gateway,
+    format_sequenced_live_notification, ws_error_from_gateway, ws_runner_error,
 };
 
 pub fn extract_session_id(req: &serde_json::Value) -> Option<String> {
@@ -133,7 +133,7 @@ pub(super) async fn process_message(
             };
             let response = match with_request_consistency(
                 consistency,
-                execute_sql(
+                execute_sql_rpc(
                     &shared,
                     query_ctx,
                     identity,
@@ -146,9 +146,13 @@ pub(super) async fn process_message(
             .await
             {
                 Ok(result) => serde_json::json!({"id": id, "result": result}).to_string(),
-                Err(error) => {
+                Err(WsSqlError::Engine(error)) => {
                     shared.database_metrics.record_error(database_id);
                     ws_error_from_gateway(&id, &error)
+                }
+                Err(WsSqlError::Runner(error)) => {
+                    shared.database_metrics.record_error(database_id);
+                    ws_runner_error(&id, &error, identity.tenant_id)
                 }
             };
             (response, false)

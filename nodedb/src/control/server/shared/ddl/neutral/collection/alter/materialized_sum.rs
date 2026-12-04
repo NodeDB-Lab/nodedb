@@ -53,6 +53,13 @@ pub(super) async fn add_materialized_sum(
     database_id: DatabaseId,
     req: &MaterializedSumRequest<'_>,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    // Materialized-sum wiring re-registers both target and source collections
+    // directly on the Data Plane without transaction rollback compensation.
+    if crate::control::server::shared::session::ddl_buffer::is_active() {
+        return Err(DdlError::from_error(&crate::Error::NotInTransactionBlock {
+            statement: "ALTER COLLECTION ... ADD MATERIALIZED_SUM".into(),
+        }));
+    }
     let tenant_id = identity.tenant_id.as_u64();
     let MaterializedSumRequest {
         target_collection,

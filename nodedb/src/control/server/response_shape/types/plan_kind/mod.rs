@@ -16,5 +16,5 @@ mod kv;
 mod query;
 mod search;
 
-pub use describe::describe_plan;
+pub use describe::{describe_plan, returning_command_verb, returning_command_verb_for_plans};
 pub use kind::PlanKind;

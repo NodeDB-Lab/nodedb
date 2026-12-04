@@ -10,51 +10,121 @@
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::catalog::index_record::StoredIndexRecord;
 
-/// True when `entry` mutates the index `(database_id, tenant_id, name)`.
-fn targets(entry: &CatalogEntry, database_id: u64, tenant_id: u64, name: &str) -> bool {
-    match entry {
-        CatalogEntry::PutIndexRecord(stored) => {
-            stored.database_id == database_id
-                && stored.tenant_id == tenant_id
-                && stored.name == name
-        }
-        CatalogEntry::DeleteIndexRecord {
-            database_id: entry_db,
-            tenant_id: entry_tenant,
-            name: entry_name,
-            ..
-        } => *entry_db == database_id && *entry_tenant == tenant_id && entry_name == name,
-        _ => false,
-    }
-}
-
-/// Replay one buffered entry over the state resolved so far.
-fn step(current: Option<StoredIndexRecord>, entry: &CatalogEntry) -> Option<StoredIndexRecord> {
-    match entry {
-        CatalogEntry::PutIndexRecord(stored) => Some((**stored).clone()),
-        CatalogEntry::DeleteIndexRecord { .. } => None,
-        _ => current,
-    }
-}
-
 /// Resolve one index record through this connection's uncommitted DDL.
+///
+/// Mirrors `apply::collection::{put, deactivate, purge}` visibility syncing: a
+/// buffered `DeactivateCollection` hides every index of that collection until
+/// `UNDROP` or `ROLLBACK`.
 pub fn resolve_index_record(
     database_id: u64,
     tenant_id: u64,
     name: &str,
     committed: Option<StoredIndexRecord>,
 ) -> Option<StoredIndexRecord> {
-    super::core::resolve(
-        committed,
-        |entry| targets(entry, database_id, tenant_id, name),
-        step,
-    )
+    let overlaid = crate::control::server::shared::session::ddl_buffer::with_buffered(|buffered| {
+        let mut touched = false;
+        let mut current = None;
+        let init = |touched: &mut bool, current: &mut Option<StoredIndexRecord>| {
+            if !*touched {
+                *current = committed.clone();
+                *touched = true;
+            }
+        };
+        for item in buffered {
+            match &item.entry {
+                CatalogEntry::PutIndexRecord(stored)
+                    if stored.database_id == database_id
+                        && stored.tenant_id == tenant_id
+                        && stored.name == name =>
+                {
+                    *current_mut_init(&mut touched, &mut current, &committed) =
+                        Some((**stored).clone());
+                }
+                CatalogEntry::DeleteIndexRecord {
+                    database_id: entry_db,
+                    tenant_id: entry_tenant,
+                    name: entry_name,
+                    ..
+                } if *entry_db == database_id
+                    && *entry_tenant == tenant_id
+                    && entry_name == name =>
+                {
+                    init(&mut touched, &mut current);
+                    current = None;
+                }
+                CatalogEntry::DeactivateCollection {
+                    database_id: entry_db,
+                    tenant_id: entry_tenant,
+                    name: coll_name,
+                    ..
+                } if *entry_db == database_id && *entry_tenant == tenant_id => {
+                    let matches = current
+                        .as_ref()
+                        .or(if !touched { committed.as_ref() } else { None })
+                        .is_some_and(|r| r.collection == *coll_name);
+                    if matches {
+                        init(&mut touched, &mut current);
+                        if let Some(record) = current.as_mut() {
+                            record.is_active = false;
+                        }
+                    }
+                }
+                CatalogEntry::PutCollection(coll)
+                    if coll.database_id.as_u64() == database_id && coll.tenant_id == tenant_id =>
+                {
+                    let matches = current
+                        .as_ref()
+                        .or(if !touched { committed.as_ref() } else { None })
+                        .is_some_and(|r| r.collection == coll.name);
+                    if matches {
+                        init(&mut touched, &mut current);
+                        if let Some(record) = current.as_mut() {
+                            record.is_active = coll.is_active;
+                        }
+                    }
+                }
+                CatalogEntry::PurgeCollection {
+                    database_id: entry_db,
+                    tenant_id: entry_tenant,
+                    name: coll_name,
+                    ..
+                } if *entry_db == database_id && *entry_tenant == tenant_id => {
+                    let matches = current
+                        .as_ref()
+                        .or(if !touched { committed.as_ref() } else { None })
+                        .is_some_and(|r| r.collection == *coll_name);
+                    if matches {
+                        init(&mut touched, &mut current);
+                        current = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        touched.then_some(current)
+    });
+    match overlaid {
+        Some(Some(resolved)) => resolved,
+        Some(None) | None => committed,
+    }
+}
+
+fn current_mut_init<'a>(
+    touched: &mut bool,
+    current: &'a mut Option<StoredIndexRecord>,
+    committed: &Option<StoredIndexRecord>,
+) -> &'a mut Option<StoredIndexRecord> {
+    if !*touched {
+        *current = committed.clone();
+        *touched = true;
+    }
+    current
 }
 
 /// Every index record of one `(database, tenant)`, with this connection's
 /// uncommitted DDL replayed over the committed list in statement order. A
-/// buffered create is listed, a buffered drop is not, and the result stays
-/// in name order.
+/// buffered create is listed, a buffered drop or deactivated collection hides
+/// its indexes, and the result stays in name order.
 pub fn resolve_index_records(
     database_id: u64,
     tenant_id: u64,
@@ -82,6 +152,41 @@ pub fn resolve_index_records(
                 } if *entry_db == database_id && *entry_tenant == tenant_id => {
                     by_name.remove(name);
                     touched = true;
+                }
+                CatalogEntry::DeactivateCollection {
+                    database_id: entry_db,
+                    tenant_id: entry_tenant,
+                    name: coll_name,
+                    ..
+                } if *entry_db == database_id && *entry_tenant == tenant_id => {
+                    for record in by_name.values_mut() {
+                        if record.collection == *coll_name {
+                            record.is_active = false;
+                            touched = true;
+                        }
+                    }
+                }
+                CatalogEntry::PutCollection(coll)
+                    if coll.database_id.as_u64() == database_id && coll.tenant_id == tenant_id =>
+                {
+                    for record in by_name.values_mut() {
+                        if record.collection == coll.name {
+                            record.is_active = coll.is_active;
+                            touched = true;
+                        }
+                    }
+                }
+                CatalogEntry::PurgeCollection {
+                    database_id: entry_db,
+                    tenant_id: entry_tenant,
+                    name: coll_name,
+                    ..
+                } if *entry_db == database_id && *entry_tenant == tenant_id => {
+                    let before_len = by_name.len();
+                    by_name.retain(|_, record| record.collection != *coll_name);
+                    if by_name.len() != before_len {
+                        touched = true;
+                    }
                 }
                 _ => {}
             }

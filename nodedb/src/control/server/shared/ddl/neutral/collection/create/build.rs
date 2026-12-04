@@ -178,13 +178,29 @@ pub async fn build_and_persist(
         // the entry writes the purge-log row that tells sync clients holding
         // the old incarnation to drop it, online and at their next connect.
         //
-        // The purge precedes the CREATE's catalog entry, so it needs its own record.
-        super::super::super::audit_intent::record_action_intent(
-            state,
-            identity,
-            Some(tenant_id),
-            &format!("CREATE COLLECTION {name} purges its soft-deleted incarnation"),
-        )?;
+        // Overwriting a committed soft-deleted collection reclaims storage
+        // irreversibly via PurgeCollection, so refuse inside an open transaction.
+        let in_txn = crate::control::server::shared::session::ddl_buffer::is_active();
+        if in_txn
+            && catalog
+                .get_committed_collection(database_id, tenant_id.as_u64(), name)
+                .map_err(|error| DdlError::from_error(&error))?
+                .is_some_and(|c| !c.is_active)
+        {
+            return Err(DdlError::from_error(&crate::Error::NotInTransactionBlock {
+                statement: "CREATE COLLECTION over soft-deleted collection".into(),
+            }));
+        }
+        // The purge precedes the CREATE's catalog entry, so it needs its own
+        // audit intent when proposed immediately.
+        if !in_txn {
+            super::super::super::audit_intent::record_action_intent(
+                state,
+                identity,
+                Some(tenant_id),
+                &format!("CREATE COLLECTION {name} purges its soft-deleted incarnation"),
+            )?;
+        }
         let purge = crate::control::catalog_entry::CatalogEntry::PurgeCollection {
             database_id: database_id.as_u64(),
             tenant_id: tenant_id.as_u64(),

@@ -48,7 +48,10 @@ use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan, ResolvedSumTarget
 use nodedb_physical::physical_task::PhysicalTask;
 
 use super::gate::{period_lock_gated_collection, push_resolved};
-use super::lookup::{PeriodLockScope, lookup_period_surrogate};
+use super::lookup::{
+    PeriodLockScope, lookup_period_surrogate, refuse_a_row_an_earlier_statement_locked,
+    refuse_closed_targets,
+};
 use super::point_update::resolve_update_period_values;
 use super::predicate::{PeriodLockEffect, resolve_predicate_period_values};
 use super::singular::{resolve_batch_period_values, singular_period_value};
@@ -116,9 +119,7 @@ pub async fn resolve_period_lock_targets(
         } = op
         {
             let bodies: Vec<&[u8]> = documents.iter().map(|(_, v)| v.as_slice()).collect();
-            let resolved =
-                resolve_batch_period_values(state, &bodies, &def, tenant_id, database_id, trace_id)
-                    .await?;
+            let resolved = resolve_batch_period_values(&scope, &collection, &bodies, &def).await?;
             resolved_sum_targets.extend(resolved);
             continue;
         }
@@ -147,6 +148,7 @@ pub async fn resolve_period_lock_targets(
                 &def,
             )
             .await?;
+            refuse_closed_targets(&scope, &collection, &def, &resolved).await?;
             resolved_sum_targets.extend(resolved);
             continue;
         }
@@ -170,6 +172,7 @@ pub async fn resolve_period_lock_targets(
                 &def,
             )
             .await?;
+            refuse_closed_targets(&scope, &collection, &def, &resolved).await?;
             resolved_sum_targets.extend(resolved);
             continue;
         }
@@ -188,6 +191,7 @@ pub async fn resolve_period_lock_targets(
                 &def,
             )
             .await?;
+            refuse_closed_targets(&scope, &collection, &def, &resolved).await?;
             resolved_sum_targets.extend(resolved);
             continue;
         }
@@ -210,6 +214,14 @@ pub async fn resolve_period_lock_targets(
             // so `check_period_lock` reports the unknown-period refusal.
             continue;
         };
+
+        // The Data-Plane check reads the reference row from the committed
+        // store, on the participant that homes the gated write. A close that
+        // an earlier statement of the same transaction staged lives on the
+        // reference row's own participant, so that check cannot see it.
+        // This read runs through the open transaction and sees the staged row.
+        refuse_a_row_an_earlier_statement_locked(&scope, &collection, &def, &period_key, surrogate)
+            .await?;
 
         push_resolved(
             op,
@@ -249,7 +261,14 @@ pub async fn resolve_period_lock_targets_for_bodies(
     else {
         return Ok(Vec::new());
     };
-    resolve_batch_period_values(state, bodies, &def, tenant_id, database_id, trace_id).await
+    let scope = PeriodLockScope {
+        state,
+        tenant_id,
+        database_id,
+        read_txn: None,
+        trace_id,
+    };
+    resolve_batch_period_values(&scope, target_collection, bodies, &def).await
 }
 
 /// Whether `target_collection` declares a period lock.

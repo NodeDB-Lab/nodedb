@@ -4,7 +4,7 @@
 
 use nodedb_physical::physical_plan::QueryOp;
 
-use super::describe::describe_plan;
+use super::describe::{describe_plan, returning_command_verb};
 use super::kind::PlanKind;
 
 pub(super) fn describe_query(op: &QueryOp) -> PlanKind {
@@ -37,5 +37,28 @@ pub(super) fn describe_query(op: &QueryOp) -> PlanKind {
         | QueryOp::PartialAggregateState { .. }
         | QueryOp::ShuffleJoinConsume { .. }
         | QueryOp::ShuffleAggregateConsume { .. } => PlanKind::Execution,
+    }
+}
+
+pub(super) fn returning_verb_query(op: &QueryOp) -> Option<&'static str> {
+    match op {
+        QueryOp::Exchange(exchange) => returning_command_verb(&exchange.child),
+        QueryOp::UnbudgetedScan(inner) => returning_command_verb(inner),
+        QueryOp::PostProcess { input, .. } => returning_command_verb(input),
+        QueryOp::ProviderScan { .. }
+        | QueryOp::SetOp { .. }
+        | QueryOp::Aggregate { .. }
+        | QueryOp::FacetCounts { .. }
+        | QueryOp::HashJoin { .. }
+        | QueryOp::NestedLoopJoin { .. }
+        | QueryOp::SortMergeJoin { .. }
+        | QueryOp::RecursiveScan { .. }
+        | QueryOp::RecursiveValue { .. }
+        | QueryOp::LateralTopK { .. }
+        | QueryOp::LateralLoop { .. }
+        | QueryOp::PartialAggregate { .. }
+        | QueryOp::PartialAggregateState { .. }
+        | QueryOp::ShuffleJoinConsume { .. }
+        | QueryOp::ShuffleAggregateConsume { .. } => None,
     }
 }

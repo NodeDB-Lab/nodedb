@@ -10,7 +10,7 @@
 use nodedb_physical::physical_plan::PhysicalPlan;
 
 use crate::control::planner::calvin::write_class::{
-    plan_counts_toward_statement_tag, plans_have_user_write,
+    is_derived_side_effect, is_write_plan, plan_counts_toward_statement_tag,
 };
 use crate::control::server::shared::sql::staging_predicates::{
     StagedTagKind, extract_ingest_rejections, extract_kv_conflict_op, rejected_lines_notice,
@@ -83,6 +83,9 @@ pub struct StatementTag {
     /// Whether the statement carries the user's own write. When it does, a
     /// derived write folds as opaque.
     has_user_write: bool,
+    /// Whether any plan in the statement returns rows via `RETURNING`.
+    /// When true, derived/opaque tasks never surface a trailing `OK` tag.
+    has_returning: bool,
     /// Whether the tasks can come from several statements, whose verbs differ.
     several_statements: bool,
 }
@@ -110,10 +113,21 @@ impl StatementTag {
     /// An empty tag for the statement that planned `plans`: every task the
     /// statement dispatches, stages or buffers.
     pub fn for_plans<'a>(plans: impl IntoIterator<Item = &'a PhysicalPlan>) -> Self {
+        let mut has_user_write = false;
+        let mut has_returning = false;
+        for plan in plans {
+            if is_write_plan(plan) && !is_derived_side_effect(plan) {
+                has_user_write = true;
+            }
+            if matches!(super::describe_plan(plan), PlanKind::ReturningRows) {
+                has_returning = true;
+            }
+        }
         Self {
             dml: None,
             opaque: false,
-            has_user_write: plans_have_user_write(plans),
+            has_user_write,
+            has_returning,
             several_statements: false,
         }
     }
@@ -173,10 +187,12 @@ impl StatementTag {
         self.opaque = true;
     }
 
-    /// The statement's tag. `None` when nothing was folded.
+    /// The statement's tag. `None` when nothing was folded or when a
+    /// `RETURNING` statement produced only opaque/derived side effects.
     pub fn finish(self) -> Option<FoldedTag> {
         match (self.dml, self.opaque) {
             (Some(outcome), _) => Some(FoldedTag::Dml(outcome)),
+            (None, true) if self.has_returning => None,
             (None, true) => Some(FoldedTag::Opaque),
             (None, false) => None,
         }
@@ -690,6 +706,26 @@ mod tests {
 
     /// A TRUNCATE payload with no count, as a Calvin TRUNCATE stages it,
     /// answers the bare tag. A count-bearing verb still requires one.
+    #[test]
+    fn a_returning_statement_never_finishes_with_opaque_ok() {
+        let mut returning_insert = source_insert();
+        if let PhysicalPlan::Document(DocumentOp::PointInsert { returning, .. }) =
+            &mut returning_insert
+        {
+            *returning = Some(nodedb_physical::physical_plan::ReturningSpec {
+                columns: nodedb_physical::physical_plan::ReturningColumns::Star,
+                precommit: None,
+            });
+        }
+        let delta = balance_delta("4");
+        let plans = [&returning_insert, &delta];
+        let mut tag = StatementTag::for_plans(plans);
+        assert_eq!(tag.role_of(&delta), TaskTagRole::Opaque);
+        tag.fold(TaskTagRole::Opaque, outcome("UPDATE", 1))
+            .expect("opaque role folds without error");
+        assert_eq!(tag.finish(), None);
+    }
+
     #[test]
     fn a_count_less_truncate_payload_answers_the_bare_tag() {
         assert_eq!(

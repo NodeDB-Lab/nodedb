@@ -97,6 +97,22 @@ pub(in crate::control::server::pgwire) fn shaped_query_response(
     (response, notice)
 }
 
+/// Build a `Response::Query` for a `RETURNING` statement, setting its pgwire
+/// `CommandComplete` prefix from the DML verb when present.
+pub(in crate::control::server::pgwire) fn shaped_returning_query_response(
+    shaped: ShapedRows,
+    requested: &Format,
+    verb: Option<&str>,
+) -> (Response, Option<String>) {
+    let (mut response, notice) = shaped_query_response(shaped, requested);
+    if let (Some(verb), Response::Query(query)) = (verb, &mut response) {
+        query.set_command_tag(
+            crate::control::server::pgwire::command_tag::returning_query_tag(verb),
+        );
+    }
+    (response, notice)
+}
+
 #[cfg(test)]
 mod tests {
     use futures::StreamExt;

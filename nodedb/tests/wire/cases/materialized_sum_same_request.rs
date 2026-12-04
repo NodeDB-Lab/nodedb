@@ -2,13 +2,13 @@
 
 //! Several writes of one materialized-sum source in one request.
 //!
-//! The request plans as one task set, and each write settles its balance delta
-//! before any write stages, so a later write cannot see an earlier one. A
-//! request whose writes settle one balance from the same rows is refused whole.
+//! Multi-statement requests run sequentially inside one transaction: each
+//! statement stages into the transaction overlay before the next plans and
+//! settles its balance delta, so the final balance stays equal to the source
+//! sum. A single `BatchUpsert` naming the same row twice still settles every
+//! entry from the same stored image and is refused whole with `0A000`.
 
-use nodedb::control::planner::calvin::settling_writes::{
-    SAME_ROW_WRITES_REFUSAL, SEVERAL_WRITES_REFUSAL,
-};
+use nodedb::control::planner::calvin::settling_writes::SAME_ROW_WRITES_REFUSAL;
 use nodedb_test_support::native_harness::{open_trust_session, send_sql};
 use nodedb_types::protocol::opcodes::ResponseStatus;
 
@@ -42,50 +42,52 @@ async fn refused_whole(server: &TestServer, sql: &str, refusal: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_settling_updates_in_one_request_are_refused_and_change_nothing() {
+async fn two_settling_updates_in_one_request_keep_balance_exact() {
     let server = sum_fixture().await;
-    refused_whole(
-        &server,
-        "UPDATE ptv_post SET amount = '1' WHERE account_id = 'acc'; \
-         UPDATE ptv_post SET amount = '50' WHERE id = 'e0'",
-        SEVERAL_WRITES_REFUSAL,
-    )
-    .await;
+    server
+        .http_exec(
+            "UPDATE ptv_post SET amount = '1' WHERE account_id = 'acc'; \
+             UPDATE ptv_post SET amount = '50' WHERE id = 'e0'",
+        )
+        .await;
+    assert_eq!(posted_sum(&server).await, 51);
+    assert_eq!(balance(&server, "acc").await, "51");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_predicate_updates_of_one_balance_are_refused_and_change_nothing() {
+async fn two_predicate_updates_of_one_balance_keep_balance_exact() {
     let server = sum_fixture().await;
-    refused_whole(
-        &server,
-        "UPDATE ptv_post SET amount = '1' WHERE account_id = 'acc'; \
-         UPDATE ptv_post SET amount = '50' WHERE account_id = 'acc'",
-        SEVERAL_WRITES_REFUSAL,
-    )
-    .await;
+    server
+        .http_exec(
+            "UPDATE ptv_post SET amount = '1' WHERE account_id = 'acc'; \
+             UPDATE ptv_post SET amount = '50' WHERE account_id = 'acc'",
+        )
+        .await;
+    assert_eq!(posted_sum(&server).await, 100);
+    assert_eq!(balance(&server, "acc").await, "100");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_truncate_beside_a_write_of_one_balance_is_refused_and_changes_nothing() {
+async fn a_truncate_beside_a_write_of_one_balance_keeps_balance_exact() {
     let server = sum_fixture().await;
-    refused_whole(
-        &server,
-        "TRUNCATE ptv_post; UPDATE ptv_post SET amount = '50' WHERE id = 'e0'",
-        SEVERAL_WRITES_REFUSAL,
-    )
-    .await;
+    server
+        .http_exec("TRUNCATE ptv_post; UPDATE ptv_post SET amount = '50' WHERE id = 'e0'")
+        .await;
+    assert_eq!(posted_sum(&server).await, 0);
+    assert_eq!(balance(&server, "acc").await, "0");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_point_writes_of_one_row_are_refused_and_change_nothing() {
+async fn two_point_writes_of_one_row_keep_balance_exact() {
     let server = sum_fixture().await;
-    refused_whole(
-        &server,
-        "UPDATE ptv_post SET amount = '1' WHERE id = 'e0'; \
-         UPDATE ptv_post SET amount = '2' WHERE id = 'e0'",
-        SAME_ROW_WRITES_REFUSAL,
-    )
-    .await;
+    server
+        .http_exec(
+            "UPDATE ptv_post SET amount = '1' WHERE id = 'e0'; \
+             UPDATE ptv_post SET amount = '2' WHERE id = 'e0'",
+        )
+        .await;
+    assert_eq!(posted_sum(&server).await, 7);
+    assert_eq!(balance(&server, "acc").await, "7");
 }
 
 /// One `INSERT ... ON CONFLICT DO UPDATE` that names row `e0` twice. It lowers to
@@ -171,10 +173,11 @@ async fn two_point_writes_of_different_rows_both_apply() {
     assert_eq!(balance(&server, "acc").await, "3");
 }
 
-/// A native SQL request plans as one task set inside a block too, so its writes
-/// settle before either stages.
+/// A multi-statement native SQL request inside a transaction block runs each
+/// statement sequentially against the transaction overlay, so both updates
+/// settle cleanly and commit or roll back atomically.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_predicate_updates_in_one_native_request_inside_a_block_are_refused() {
+async fn two_predicate_updates_in_one_native_request_inside_a_block_keep_balance_exact() {
     let server = sum_fixture().await;
     let mut stream = open_trust_session(server.native_port, "nodedb").await;
 
@@ -188,17 +191,15 @@ async fn two_predicate_updates_in_one_native_request_inside_a_block_are_refused(
          UPDATE ptv_post SET amount = '50' WHERE account_id = 'acc'",
     )
     .await;
-    assert_eq!(response.status, ResponseStatus::Error);
-    let error = response.error.expect("the refusal");
-    assert_eq!(error.code, "0A000", "feature not supported");
-    assert!(
-        error.message.contains(SEVERAL_WRITES_REFUSAL),
-        "refusal text: {}",
-        error.message
+    assert_ne!(
+        response.status,
+        ResponseStatus::Error,
+        "sequential multi-statement update inside block: {:?}",
+        response.error
     );
 
-    let rollback = send_sql(&mut stream, 4, "ROLLBACK").await;
-    assert_ne!(rollback.status, ResponseStatus::Error, "ROLLBACK");
-    assert_eq!(posted_sum(&server).await, 15);
-    assert_eq!(balance(&server, "acc").await, "15");
+    let commit = send_sql(&mut stream, 4, "COMMIT").await;
+    assert_ne!(commit.status, ResponseStatus::Error, "COMMIT");
+    assert_eq!(posted_sum(&server).await, 100);
+    assert_eq!(balance(&server, "acc").await, "100");
 }

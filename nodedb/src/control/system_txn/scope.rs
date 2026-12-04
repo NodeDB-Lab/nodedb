@@ -2,6 +2,8 @@
 
 //! An owned transaction block for work the database initiates itself.
 
+use std::sync::Arc;
+
 use crate::control::server::shared::session::{DmlTxnCtx, SessionId, SessionStore};
 
 /// A private session sitting inside a transaction block, owned by the caller.
@@ -13,7 +15,7 @@ use crate::control::server::shared::session::{DmlTxnCtx, SessionId, SessionStore
 /// Open it inside `conn_scope::scoped_system_txn`. Its COMMIT and ROLLBACK
 /// drain the DDL buffer of the connection scope they run in.
 pub struct SystemTxnScope {
-    sessions: SessionStore,
+    sessions: Arc<SessionStore>,
     session_id: SessionId,
 }
 
@@ -32,7 +34,7 @@ impl SystemTxnScope {
     }
 
     fn open(activate_ddl: bool) -> Result<Self, crate::Error> {
-        let sessions = SessionStore::new();
+        let sessions = Arc::new(SessionStore::new());
         let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
         // `begin` reports success without entering the block when the session
         // does not exist yet, so the session must be created first.
@@ -61,6 +63,11 @@ impl SystemTxnScope {
     }
 
     pub fn sessions(&self) -> &SessionStore {
+        &self.sessions
+    }
+
+    /// Shared handle to this scope's private session store.
+    pub fn sessions_arc(&self) -> &Arc<SessionStore> {
         &self.sessions
     }
 

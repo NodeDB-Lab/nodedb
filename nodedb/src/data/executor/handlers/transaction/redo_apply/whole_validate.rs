@@ -40,6 +40,8 @@ pub(super) struct WholeValidateInput<'a> {
     pub snapshot: Option<RedoSnapshot<'a>>,
     /// The instant retention is judged at, in ms since the Unix epoch.
     pub judged_at_ms: i64,
+    /// Whether period-lock checks read the reference row locally.
+    pub read_period_row: bool,
 }
 
 /// What a passed validate hands the install.
@@ -107,6 +109,7 @@ impl CoreLoop {
             origin,
             snapshot,
             judged_at_ms,
+            read_period_row,
         } = *input;
         let database_id = task.request.database_id.as_u64();
         // A clone copy over a row the target holds writes nothing, so no
@@ -126,6 +129,7 @@ impl CoreLoop {
             origin,
             user_roles: &redo.user_roles,
             judged_at_ms,
+            read_period_row,
         })
         .map_err(ErrorCode::from)?;
         let record = redo_wal_record(task, lsn, redo_bytes.to_vec())?;

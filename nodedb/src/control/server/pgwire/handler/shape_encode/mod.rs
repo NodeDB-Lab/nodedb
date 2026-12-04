@@ -8,4 +8,6 @@ pub mod cell;
 pub mod response;
 
 pub(in crate::control::server::pgwire) use cell::encode_cell;
-pub(in crate::control::server::pgwire) use response::{encode_shaped_row, shaped_query_response};
+pub(in crate::control::server::pgwire) use response::{
+    encode_shaped_row, shaped_query_response, shaped_returning_query_response,
+};

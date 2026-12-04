@@ -81,6 +81,7 @@ pub(super) async fn run_dispatch_loop(
         },
         txn,
         false,
+        None,
     )
     .await;
     SqlOutcome::Response(Box::new(statement_result_to_native(seq, result)))

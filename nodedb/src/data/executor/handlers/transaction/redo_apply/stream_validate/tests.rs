@@ -301,6 +301,7 @@ fn whole_verdict(
         origin: run.origin,
         user_roles: &redo.user_roles,
         judged_at_ms,
+        read_period_row: redo.calvin_stamp.is_none(),
     })
     .map_err(ErrorCode::from)?;
     let record = redo_wal_record(task, Lsn::new(LSN), bytes)?;
@@ -335,6 +336,7 @@ fn streamed_verdict(
         origin: run.origin,
         snapshot: run.snapshot,
         judged_at_ms,
+        read_period_row: marker.calvin_stamp.is_none(),
         lsn: Lsn::new(LSN),
         limits,
     })

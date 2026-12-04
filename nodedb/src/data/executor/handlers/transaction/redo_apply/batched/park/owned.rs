@@ -23,6 +23,7 @@ pub(super) struct OwnedStream {
     origin: RedoOrigin,
     snapshot: Option<i64>,
     judged_at_ms: i64,
+    read_period_row: bool,
     lsn: Lsn,
     limits: StreamLimits,
     /// The root journal permit. `None` once the install took it, or when
@@ -41,6 +42,7 @@ impl OwnedStream {
             origin: validate.origin,
             snapshot: validate.snapshot,
             judged_at_ms: validate.judged_at_ms,
+            read_period_row: validate.read_period_row,
             lsn: validate.lsn,
             limits: validate.limits,
             permit: install.permit,
@@ -104,6 +106,7 @@ impl OwnedStream {
             origin: self.origin,
             snapshot: self.snapshot,
             judged_at_ms: self.judged_at_ms,
+            read_period_row: self.read_period_row,
             lsn: self.lsn,
             limits: self.limits,
         }

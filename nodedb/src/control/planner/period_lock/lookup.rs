@@ -2,6 +2,10 @@
 
 //! Shared lookups every period-lock resolution path in this module uses.
 
+use nodedb_physical::physical_plan::ResolvedSumTarget;
+use nodedb_types::Surrogate;
+
+use crate::control::security::catalog::PeriodLockDef;
 use crate::control::server::surrogate_exchange::lookup_surrogate_routed;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, TraceId, TxnId};
@@ -35,7 +39,7 @@ pub(super) async fn lookup_period_surrogate(
     tenant_id: TenantId,
     database_id: DatabaseId,
     trace_id: TraceId,
-) -> crate::Result<Option<nodedb_types::Surrogate>> {
+) -> crate::Result<Option<Surrogate>> {
     lookup_surrogate_routed(
         state,
         nodedb_types::CollectionKey::from_bare(database_id, ref_table),
@@ -44,4 +48,81 @@ pub(super) async fn lookup_period_surrogate(
         trace_id,
     )
     .await
+}
+
+/// Refuse the gated write when the reference row, read through the open
+/// transaction's staging overlay, is not in an allowed status.
+///
+/// Silent when the row is absent (`check_period_lock` owns the unknown-period
+/// refusal) or lacks `status_column` (`check_period_lock` reports that
+/// misconfiguration by name).
+pub(super) async fn refuse_a_row_an_earlier_statement_locked(
+    scope: &PeriodLockScope<'_>,
+    collection: &str,
+    def: &PeriodLockDef,
+    period_key: &str,
+    surrogate: Surrogate,
+) -> crate::Result<()> {
+    let ref_collection = nodedb_types::QualifiedCollection::new(scope.database_id, &def.ref_table);
+    let Some(row) = crate::control::planner::materialized_sum::recon::recon_point_row(
+        scope.state,
+        scope.tenant_id,
+        scope.database_id,
+        scope.read_txn,
+        ref_collection.as_str(),
+        period_key,
+        surrogate,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let Some(status) = row
+        .get(def.status_column.as_str())
+        .and_then(|value| value.as_str())
+    else {
+        return Ok(());
+    };
+    if def
+        .allowed_statuses
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(status))
+    {
+        return Ok(());
+    }
+    Err(crate::Error::PeriodLocked {
+        collection: collection.to_string(),
+        detail: format!(
+            "reference row '{period_key}' of '{}' is '{status}', and a write is allowed only \
+             while it is one of [{}]. The row reads that way through this request's own \
+             transaction",
+            def.ref_table,
+            def.allowed_statuses.join(", ")
+        ),
+    })
+}
+
+/// Check every resolved period-lock target through the open transaction so
+/// batch inserts, point updates, bulk updates, and bulk deletes refuse periods
+/// closed by an earlier statement of the same transaction.
+pub(super) async fn refuse_closed_targets(
+    scope: &PeriodLockScope<'_>,
+    collection: &str,
+    def: &PeriodLockDef,
+    targets: &[ResolvedSumTarget],
+) -> crate::Result<()> {
+    for target in targets {
+        if target.target_collection != def.ref_table {
+            continue;
+        }
+        refuse_a_row_an_earlier_statement_locked(
+            scope,
+            collection,
+            def,
+            &target.join_value,
+            target.surrogate,
+        )
+        .await?;
+    }
+    Ok(())
 }

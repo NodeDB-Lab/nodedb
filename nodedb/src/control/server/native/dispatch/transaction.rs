@@ -147,7 +147,7 @@ pub(crate) async fn handle_rollback(ctx: &DispatchCtx<'_>, seq: u64) -> NativeRe
 /// Map a neutral commit abort reason to the native error frame. A batch
 /// rejection carries the Data-Plane SQLSTATE. A dispatch or DDL-propose error
 /// keeps the SQLSTATE and code of its typed error, as on pgwire.
-fn commit_abort_to_native(seq: u64, reason: &AbortReason) -> NativeResponse {
+pub(super) fn commit_abort_to_native(seq: u64, reason: &AbortReason) -> NativeResponse {
     // The numeric NodeDB code rides alongside the SQLSTATE wherever the abort
     // was classified: a UNIQUE violation that only surfaces at COMMIT is the
     // same condition as one caught at the statement, and must reach the client

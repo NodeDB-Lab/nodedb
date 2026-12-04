@@ -35,7 +35,8 @@ use super::super::query_stream::{NdjsonBody, bound_ndjson_body, stream_binding, 
 use super::super::result_shape::append_ndjson_payload;
 use super::graph_response::graph_response;
 use super::ndjson_response::{
-    ndjson_response, quota_rejection, rows_to_ndjson, stream_meter_guard, sync_timeout_line,
+    ndjson_response, quota_rejection, rows_to_ndjson, run_ndjson_multi, stream_meter_guard,
+    sync_timeout_line,
 };
 use super::{DatabaseQueryParam, resolve_database_id};
 
@@ -132,6 +133,20 @@ async fn ndjson_at_consistency(
     let scope = request.into_resolved_scope();
     let rate_limit_headers =
         super::super::super::rate_limit_headers::rate_limit_headers(&rate_limit_result);
+
+    let statements = crate::control::server::shared::sql_split::split_statements(body.sql.as_str());
+    if statements.len() > 1 {
+        return run_ndjson_multi(
+            &state.shared,
+            &identity,
+            &scope,
+            database_id,
+            body.sql.as_str(),
+            &statements,
+            rate_limit_headers,
+        )
+        .await;
+    }
 
     if let Some(response) =
         graph_response(&state, &identity, sql, database_id, &rate_limit_headers).await

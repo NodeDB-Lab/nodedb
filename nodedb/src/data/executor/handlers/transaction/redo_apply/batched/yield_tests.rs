@@ -1238,6 +1238,7 @@ fn one_call_refusal(redo: &RedoRecord) -> ErrorCode {
             None,
             task.request.system_ordinal,
         ),
+        read_period_row: true,
         lsn: Lsn::new(LSN),
         limits: StreamLimits {
             batch_bytes: YIELD_BATCH_BYTES,

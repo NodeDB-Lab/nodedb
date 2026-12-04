@@ -43,6 +43,7 @@ use crate::data::executor::doc_format;
 use crate::data::executor::enforcement::balanced::{self, BalancedEntry};
 use crate::data::executor::enforcement::hash_chain;
 use crate::data::executor::enforcement::images::RowImages;
+use crate::data::executor::enforcement::period_lock::PeriodCheck;
 use crate::data::executor::enforcement::unique::{PostImage, UniqueScope, check_unique_post_state};
 use crate::data::executor::handlers::point::apply_delete::{
     DeleteEnforcement, run_delete_enforcement,
@@ -74,6 +75,9 @@ pub(in crate::data::executor) struct CommitBoundary<'a> {
     pub user_roles: &'a [String],
     /// The instant retention is judged at, in ms since the Unix epoch.
     pub judged_at_ms: i64,
+    /// Whether period-lock checks read the reference row locally. `false`
+    /// for Calvin slices, whose coordinator judged the reference row.
+    pub read_period_row: bool,
 }
 
 impl CoreLoop {
@@ -99,6 +103,7 @@ impl CoreLoop {
             origin,
             user_roles,
             judged_at_ms,
+            read_period_row,
             ..
         } = *boundary;
         self.check_redo_row_images(database_id, tid, ops)?;
@@ -128,6 +133,7 @@ impl CoreLoop {
                 resolved: &resolved,
                 user_roles,
                 judged_at_ms,
+                read_period_row,
             };
             if origin == RedoOrigin::Commit {
                 self.check_collection_ops(&scope, &collection_ops)?;
@@ -205,7 +211,7 @@ impl CoreLoop {
                 value,
                 old_value: prior,
                 user_roles: scope.user_roles,
-                resolved_targets: scope.resolved,
+                period: scope.period_check(),
             },
         )
     }
@@ -229,7 +235,7 @@ impl CoreLoop {
                 collection: scope.collection,
                 config: scope.config,
                 old_value: prior,
-                resolved_targets: scope.resolved,
+                period: scope.period_check(),
                 judged_at_ms: scope.judged_at_ms,
             },
         )
@@ -409,6 +415,17 @@ pub(super) struct CollectionScope<'a> {
     pub(super) user_roles: &'a [String],
     /// The instant retention is judged at, in ms since the Unix epoch.
     pub(super) judged_at_ms: i64,
+    /// Whether period-lock checks read the reference row locally.
+    pub(super) read_period_row: bool,
+}
+
+impl<'a> CollectionScope<'a> {
+    fn period_check(&self) -> PeriodCheck<'a> {
+        PeriodCheck {
+            resolved: self.resolved,
+            read_row: self.read_period_row,
+        }
+    }
 }
 
 /// The sum targets writes to `collection` fold on this core.

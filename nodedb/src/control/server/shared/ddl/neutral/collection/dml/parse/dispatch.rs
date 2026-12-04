@@ -8,6 +8,7 @@ use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::server::pgwire::types::error_to_sqlstate;
+use crate::control::server::response_shape::types::returning_command_verb_for_plans;
 use crate::control::server::shared::authorization::{AuthorizedTaskSet, authorize_task_set};
 use crate::control::server::shared::ddl::result::{DdlError, DdlResult};
 use crate::control::server::shared::quota_admission::admit_quota_for_tasks;
@@ -226,6 +227,9 @@ async fn dispatch_planned(
         sum_target_reads,
     };
 
+    let returning_verb =
+        returning_command_verb_for_plans(statement.tasks.iter().map(|task| &task.plan));
+
     // An autocommit statement of several writes that Calvin cannot carry, an
     // autocommit `INSERT ... SELECT` / `MERGE` / `UPDATE ... FROM`, or a write
     // to a clone still reading its source stages in an implicit transaction and
@@ -243,7 +247,8 @@ async fn dispatch_planned(
         });
     if several_writes == Some(SeveralWrites::ImplicitTxn) || has_orchestrated_write {
         drop(authorized_tasks);
-        return run_implicit_task_loop(&statement).await;
+        let results = run_implicit_task_loop(&statement).await?;
+        return Ok(tag_returning_results(results, returning_verb));
     }
 
     let returning_shape = ReturningShape {
@@ -274,13 +279,29 @@ async fn dispatch_planned(
         )
         .await?
         {
-            AutocommitRoute::Calvin(results) => return Ok(results),
+            AutocommitRoute::Calvin(results) => {
+                return Ok(tag_returning_results(results, returning_verb));
+            }
             AutocommitRoute::Direct(authorized) => authorized,
         }
     };
 
     drop(authorized_tasks);
-    run_task_loop(&statement, txn_ctx, in_txn_block, false).await
+    let results = run_task_loop(&statement, txn_ctx, in_txn_block, false).await?;
+    Ok(tag_returning_results(results, returning_verb))
+}
+
+fn tag_returning_results(results: Vec<DdlResult>, verb: Option<&'static str>) -> Vec<DdlResult> {
+    let Some(command) = verb else {
+        return results;
+    };
+    results
+        .into_iter()
+        .map(|result| match result {
+            DdlResult::Rows(rows) => DdlResult::Returning { rows, command },
+            other => other,
+        })
+        .collect()
 }
 
 fn authorize_final_task_set(

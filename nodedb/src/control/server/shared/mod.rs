@@ -14,12 +14,13 @@ pub mod plan_util;
 pub mod planning_overrides;
 pub mod quota_admission;
 pub(crate) mod request_collection;
+pub mod request_runner;
 pub mod response_payload;
 pub mod retry;
 pub mod returning;
 pub mod session;
 pub mod sql;
-pub(crate) mod sql_split;
+pub mod sql_split;
 #[cfg(test)]
 mod sql_split_syntax_tests;
 pub mod statement_exec;

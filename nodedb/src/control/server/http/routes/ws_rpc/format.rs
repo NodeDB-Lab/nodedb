@@ -52,6 +52,15 @@ pub fn ws_error_from_gateway(id: &serde_json::Value, err: &crate::Error) -> Stri
     error_response(id.clone(), &msg)
 }
 
+/// Format a WS error frame from a [`RunnerError`], preserving statement context.
+pub(super) fn ws_runner_error(
+    id: &serde_json::Value,
+    err: &crate::control::server::shared::request_runner::RunnerError,
+    tenant_id: crate::types::TenantId,
+) -> String {
+    error_response(id.clone(), &err.format_gateway_message(tenant_id))
+}
+
 /// Extract collection name from SQL (first word after FROM, case-insensitive).
 pub fn extract_collection_from_sql(sql: &str) -> String {
     find_ascii_case_insensitive(sql, " FROM ")

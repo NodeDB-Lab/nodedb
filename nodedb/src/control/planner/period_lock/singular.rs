@@ -5,12 +5,10 @@
 
 use nodedb_physical::physical_plan::{DocumentOp, ResolvedSumTarget};
 
-use super::lookup::{PeriodLockScope, lookup_period_surrogate};
+use super::lookup::{PeriodLockScope, lookup_period_surrogate, refuse_closed_targets};
 use crate::control::planner::materialized_sum::recon::recon_point_row;
 use crate::control::planner::materialized_sum::{ResolvedTargets, join_value_from_body};
 use crate::control::security::catalog::PeriodLockDef;
-use crate::control::state::SharedState;
-use crate::types::{DatabaseId, TenantId, TraceId};
 
 /// The period value a single-row gated write carries, or `None` when the
 /// period column is absent — the same "not gated" outcome `check_period_lock`
@@ -87,14 +85,13 @@ pub(super) async fn singular_period_value(
 /// Resolve every DISTINCT period value across a page of row bodies to its
 /// reference row's surrogate, one entry per value — mirroring how the
 /// materialized-sum resolution dedupes a page onto one entry per distinct
-/// join value.
+/// join value — and refuse any period that an earlier statement of this
+/// transaction closed.
 pub(super) async fn resolve_batch_period_values(
-    state: &SharedState,
+    scope: &PeriodLockScope<'_>,
+    collection: &str,
     bodies: &[&[u8]],
     def: &PeriodLockDef,
-    tenant_id: TenantId,
-    database_id: DatabaseId,
-    trace_id: TraceId,
 ) -> crate::Result<Vec<ResolvedSumTarget>> {
     let mut resolved = ResolvedTargets::new();
     for body in bodies {
@@ -104,16 +101,18 @@ pub(super) async fn resolve_batch_period_values(
         resolved
             .resolve(&def.ref_table, period_key, async |key| {
                 lookup_period_surrogate(
-                    state,
+                    scope.state,
                     &def.ref_table,
                     key,
-                    tenant_id,
-                    database_id,
-                    trace_id,
+                    scope.tenant_id,
+                    scope.database_id,
+                    scope.trace_id,
                 )
                 .await
             })
             .await?;
     }
-    Ok(resolved.into_vec())
+    let targets = resolved.into_vec();
+    refuse_closed_targets(scope, collection, def, &targets).await?;
+    Ok(targets)
 }

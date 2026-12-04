@@ -8,6 +8,7 @@ use nodedb_types::columnar::StrictSchema;
 
 use crate::bridge::envelope::{Response, WriteSetEntry};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::enforcement::period_lock::PeriodDocEncoding;
 use crate::data::executor::enforcement::write_hook;
 use crate::data::executor::handlers::point::apply_put::InstalledDocumentRow;
 use crate::data::executor::handlers::point::update::prepared::{
@@ -87,12 +88,16 @@ impl CoreLoop {
             .and_then(|config| config.enforcement.period_lock.as_ref())
         {
             for row in &rows {
-                for image in [&row.old_body, &row.body] {
+                for (image, encoding) in [
+                    (&row.old_body, PeriodDocEncoding::Stored),
+                    (&row.body, PeriodDocEncoding::Installed),
+                ] {
                     if let Err(e) = self.check_period_lock_at(
                         database_id,
                         tid,
                         target_collection,
                         image,
+                        encoding,
                         lock,
                         resolved_sum_targets,
                     ) {

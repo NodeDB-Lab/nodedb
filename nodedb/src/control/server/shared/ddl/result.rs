@@ -20,6 +20,11 @@ pub enum DdlResult {
     },
     /// A row-returning result (SHOW / EXPLAIN / introspection).
     Rows(ShapedRows),
+    /// A DML write with `RETURNING` rows and its command verb (`"INSERT"`, `"UPSERT"`, ...).
+    Returning {
+        rows: ShapedRows,
+        command: &'static str,
+    },
     /// An empty query.
     Empty,
 }

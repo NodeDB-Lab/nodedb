@@ -13,10 +13,11 @@
 //! landed, and never after a ROLLBACK. Each effect rides on the buffered entry
 //! its statement wrote last, so a savepoint rollback drops it with the entry.
 
+use crate::engine::timeseries::retention_policy::RetentionPolicyDef;
 use crate::types::{DatabaseId, TenantId};
 use nodedb_physical::physical_plan::PhysicalPlan;
 
-/// One engine side effect a buffered index statement owes at COMMIT.
+/// One engine side effect a buffered DDL statement owes at COMMIT.
 #[derive(Debug, Clone)]
 pub enum DeferredDdlEffect {
     /// Backfill a secondary index the transaction created, then mark it
@@ -79,6 +80,12 @@ pub enum DeferredDdlEffect {
         collection: String,
         index_name: String,
     },
+    /// Publish the sync notice and register auto-wired continuous aggregates
+    /// for a retention policy created inside a transaction.
+    RetentionPolicyCreated(RetentionPolicyDef),
+    /// Publish the removal sync notice and unregister auto-wired continuous
+    /// aggregates for a retention policy dropped inside a transaction.
+    RetentionPolicyDropped(RetentionPolicyDef),
 }
 
 /// A secondary index a transaction created in the `Building` state.

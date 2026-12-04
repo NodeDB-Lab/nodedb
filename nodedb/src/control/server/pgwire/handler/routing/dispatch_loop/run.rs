@@ -17,7 +17,9 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::RequestAuthScope;
-use crate::control::server::response_shape::types::{ShapedRows, StatementTag, TaskTagRole};
+use crate::control::server::response_shape::types::{
+    ShapedRows, StatementTag, TaskTagRole, returning_command_verb_for_plans,
+};
 use crate::control::server::shared::ddl::neutral::maintenance::auto_analyze;
 use crate::control::server::shared::metering::{PlanMeteringInfo, meter_dispatch};
 use crate::control::server::shared::quota_admission::admit_quota_for_dispatch;
@@ -92,6 +94,7 @@ impl NodeDbPgHandler {
         // loop rather than as a RowDescription/DataRow sequence per task, which
         // an extended-query client reads as several results for one statement.
         let mut returning_rows: Option<ShapedRows> = None;
+        let returning_verb = returning_command_verb_for_plans(tasks.iter().map(|t| &t.plan));
         // The statement's ONE command tag, folded over its write tasks the
         // same way. `execute_sql` calls this loop once per `;`-separated
         // statement, so the fold never crosses a statement boundary. Built
@@ -463,6 +466,7 @@ impl NodeDbPgHandler {
             &mut responses,
             StatementTail {
                 returning_rows,
+                returning_verb,
                 statement_tag,
                 result_formats,
                 session_id,

@@ -14,8 +14,8 @@
 //!
 //! A target on another vShard travels on its own `ApplyBalanceDelta` task,
 //! which locks its row as a document write. A period-lock reference row
-//! shares the resolution slot. The write reads it and never writes it, so it
-//! is no write key here (`period_lock_reads`).
+//! shares the resolution slot; the coordinator judges and joins its read at
+//! admission (`period_lock::judge_period_references`), so it is no write key here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -79,7 +79,7 @@ pub(crate) fn catalog_sum_target_sets(
 
 /// The reference table of `collection`'s period lock, read from this node's
 /// catalog. `None` for a collection with none.
-pub(super) fn period_lock_ref_table(
+fn period_lock_ref_table(
     state: &SharedState,
     database_id: nodedb_types::DatabaseId,
     tenant_id: u64,

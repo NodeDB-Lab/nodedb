@@ -15,10 +15,62 @@ use axum::http::StatusCode;
 use crate::control::server::response_shape::cell::row_to_wire_json;
 use crate::control::server::response_shape::compose::{ShapeOutcome, shape_response_materialized};
 use crate::control::server::response_shape::request::MaterializedShapeRequest;
-use nodedb_types::NodeDbError;
+use crate::control::server::shared::request_runner::{
+    RunnerCause, RunnerError, format_statement_at,
+};
+use crate::control::server::shared::statement_exec::{StatementAt, StatementError};
+use nodedb_types::{NodeDbError, TenantId};
 
 use super::super::auth::ApiError;
 use super::ndjson_error::shape_error_line;
+
+/// Map a DDL error to the HTTP error the client reads.
+pub(super) fn ddl_error_to_api(error: crate::control::server::shared::ddl::DdlError) -> ApiError {
+    let status = crate::control::gateway::GatewayErrorMap::sqlstate_to_http(&error.sqlstate);
+    ApiError::Coded {
+        status: axum::http::StatusCode::from_u16(status)
+            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+        message: error.message,
+        code: error.code,
+        cause: error.cause,
+    }
+}
+
+/// Map a [`RunnerError`] onto [`ApiError`], preserving status, code, cause,
+/// detail line, and statement position context.
+pub(super) fn runner_error_to_api(error: RunnerError, tenant_id: TenantId) -> ApiError {
+    let inner = error.into_parts();
+    let at = inner.at;
+    let sql = inner.sql;
+    let mut api = match inner.cause {
+        RunnerCause::Ddl(ddl) => ddl_error_to_api(ddl),
+        RunnerCause::Engine(e) => ApiError::from(e),
+        RunnerCause::Statement(stmt) => match stmt {
+            StatementError::Shape(node) => shape_error_to_api(node),
+            other => ApiError::from(other.into_error(tenant_id)),
+        },
+    };
+    prefix_api_error(&mut api, at, &sql);
+    api
+}
+
+fn prefix_api_error(api: &mut ApiError, at: Option<StatementAt>, sql: &str) {
+    if at.is_none() {
+        return;
+    }
+    let message = match api {
+        ApiError::Unauthorized(m)
+        | ApiError::Forbidden(m)
+        | ApiError::BadRequest(m)
+        | ApiError::Internal(m)
+        | ApiError::HttpStatus(_, m)
+        | ApiError::RateLimited { message: m, .. }
+        | ApiError::Overloaded { message: m, .. }
+        | ApiError::Detailed { message: m, .. }
+        | ApiError::Coded { message: m, .. } => m,
+    };
+    *message = format_statement_at(at, sql, message);
+}
 
 /// Map a shaping error to the HTTP error the client reads, keeping its
 /// numeric code. The status follows the SQLSTATE the code renders on
@@ -144,34 +196,5 @@ pub(super) async fn append_ndjson_payload(
 pub(super) fn ddl_results_to_json(
     results: Vec<crate::control::server::shared::ddl::DdlResult>,
 ) -> Vec<serde_json::Value> {
-    use crate::control::server::shared::ddl::DdlResult;
-
-    let mut rows = Vec::new();
-    for result in results {
-        match result {
-            DdlResult::Status {
-                command,
-                rows_affected,
-            } => {
-                let mut obj = serde_json::Map::new();
-                obj.insert("type".into(), serde_json::json!("execution"));
-                obj.insert("tag".into(), serde_json::json!(command));
-                if let Some(n) = rows_affected {
-                    obj.insert("rows_affected".into(), serde_json::json!(n));
-                }
-                rows.push(serde_json::Value::Object(obj));
-            }
-            // Keyed by `ShapedRows::cell_keys`, same JSON contract as
-            // `shape_http_payload` above (duplicate names take a `_<n>` key).
-            DdlResult::Rows(shaped) => {
-                for row in &shaped.rows {
-                    rows.push(serde_json::Value::Object(row_to_wire_json(row)));
-                }
-            }
-            DdlResult::Empty => {
-                rows.push(serde_json::json!({ "type": "empty" }));
-            }
-        }
-    }
-    rows
+    crate::control::server::shared::request_runner::render_ddl_results_json(results)
 }

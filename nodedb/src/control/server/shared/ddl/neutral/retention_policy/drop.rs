@@ -14,11 +14,13 @@
 use nodedb_types::DatabaseId;
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::ddl_buffer;
+use crate::control::server::shared::session::ddl_effect::DeferredDdlEffect;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::require_tenant_admin;
-use super::replicate::propose_delete;
+use super::replicate::{apply_dropped_effects, propose_delete};
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -35,45 +37,27 @@ pub async fn drop_retention_policy(
     let name = name.to_string();
     let tenant_id = identity.tenant_id.as_u64();
 
-    // Verify policy exists and capture definition for cleanup.
-    let policy_def = state
+    // Verify policy exists (including uncommitted DDL) and capture definition.
+    let committed = state
         .retention_policy_registry
-        .get(database_id.as_u64(), tenant_id, &name)
-        .ok_or_else(|| err("42704", format!("retention policy '{name}' does not exist")))?;
+        .get(database_id.as_u64(), tenant_id, &name);
+    let policy_def = crate::control::catalog_overlay::resolve_retention_policy(
+        database_id.as_u64(),
+        tenant_id,
+        &name,
+        committed,
+    )
+    .ok_or_else(|| err("42704", format!("retention policy '{name}' does not exist")))?;
 
-    // Replicated: every node deletes the row and drops its registry entry.
+    // Buffered inside an explicit transaction; replicated immediately otherwise.
     propose_delete(state, &policy_def).await?;
 
-    // Removal notice for the tenant admins' Lite sessions.
-    super::super::system_notice::SystemNotice {
-        state,
-        database_id,
-        tenant_id,
-        collection: super::RETENTION_POLICIES_CRDT_COLLECTION,
-        document_id: name.clone(),
-    }
-    .delete();
-
-    // Unregister auto-created continuous aggregates.
-    if !policy_def.downsample_tiers().is_empty()
-        && let Err(e) = crate::engine::timeseries::retention_policy::autowire::unregister_tiers(
-            state,
-            &policy_def,
-        )
-        .await
-    {
-        crate::diag::retention_autowire_orphaned(
-            &e,
-            database_id.as_u64(),
-            tenant_id,
-            &name,
-            &policy_def.collection,
-        );
-        tracing::warn!(
-            policy = name,
-            error = %e,
-            "failed to unregister some auto-wired aggregates (continuing drop)"
-        );
+    // Removal notice + unregister auto-created continuous aggregates wait for
+    // COMMIT when inside an explicit transaction so ROLLBACK keeps them live.
+    if !ddl_buffer::defer_effect(DeferredDdlEffect::RetentionPolicyDropped(
+        policy_def.clone(),
+    )) {
+        apply_dropped_effects(state, &policy_def).await;
     }
 
     let collection = policy_def.collection.clone();

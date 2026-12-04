@@ -44,7 +44,7 @@ pub(super) fn handle_set_sql(ctx: &DispatchCtx<'_>, seq: u64, sql: &str) -> Nati
     super::handle_set(ctx, seq, &key, &value)
 }
 
-pub(super) fn is_session_show(upper: &str) -> bool {
+pub(crate) fn is_session_show(upper: &str) -> bool {
     !upper.starts_with("SHOW USERS")
         && !upper.starts_with("SHOW TENANTS")
         && !upper.starts_with("SHOW TENANT ")
