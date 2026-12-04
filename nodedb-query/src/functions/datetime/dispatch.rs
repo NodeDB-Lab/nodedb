@@ -15,6 +15,21 @@ pub(in crate::functions) fn try_eval(
 ) -> Option<Result<Value, EvalError>> {
     match name {
         "now" | "current_timestamp" => Some(Ok(Value::DateTime(NdbDateTime::now()))),
+        "localtimestamp" => Some(Ok(Value::NaiveDateTime(NdbDateTime::now()))),
+        "current_date" => {
+            let c = NdbDateTime::now().components();
+            Some(Ok(Value::String(format!(
+                "{:04}-{:02}-{:02}",
+                c.year, c.month, c.day
+            ))))
+        }
+        "current_time" | "localtime" => {
+            let c = NdbDateTime::now().components();
+            Some(Ok(Value::String(format!(
+                "{:02}:{:02}:{:02}.{:06}",
+                c.hour, c.minute, c.second, c.microsecond
+            ))))
+        }
         "datetime" => Some(eval_datetime("datetime", args)),
         "to_datetime" => Some(eval_datetime("to_datetime", args)),
         "unix_secs" => Some(
@@ -288,5 +303,29 @@ mod tests {
             try_eval("decimal", &[Value::Bool(true)]),
             Some(Err(EvalError::ArgumentType { .. }))
         ));
+    }
+
+    #[test]
+    fn niladic_datetime_keywords_evaluate() {
+        assert!(matches!(
+            try_eval("localtimestamp", &[]),
+            Some(Ok(Value::NaiveDateTime(_)))
+        ));
+        let Some(Ok(Value::String(date))) = try_eval("current_date", &[]) else {
+            panic!("expected string from current_date");
+        };
+        assert_eq!(date.len(), 10);
+        assert_eq!(&date[4..5], "-");
+        assert_eq!(&date[7..8], "-");
+
+        for fn_name in ["current_time", "localtime"] {
+            let Some(Ok(Value::String(time))) = try_eval(fn_name, &[]) else {
+                panic!("expected string from {fn_name}");
+            };
+            assert_eq!(time.len(), 15);
+            assert_eq!(&time[2..3], ":");
+            assert_eq!(&time[5..6], ":");
+            assert_eq!(&time[8..9], ".");
+        }
     }
 }

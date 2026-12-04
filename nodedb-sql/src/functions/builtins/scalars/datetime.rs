@@ -57,6 +57,46 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
         )
         .volatile(),
         m(
+            "localtimestamp",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::Timestamp),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
+            "current_date",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
+            "current_time",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
+            "localtime",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
             "datetime",
             Scalar,
             1,

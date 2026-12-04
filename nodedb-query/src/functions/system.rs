@@ -10,6 +10,11 @@ use nodedb_types::Value;
 pub(crate) fn try_eval(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
     match name {
         "version" => Some(Ok(Value::String(nodedb_types::pg_compat::version_string()))),
+        "current_user" | "session_user" | "current_role" | "user" => {
+            Some(Ok(Value::String("nodedb".into())))
+        }
+        "current_catalog" => Some(Ok(Value::String("default".into()))),
+        "current_schema" => Some(Ok(Value::String("public".into()))),
         "format_type" => Some(format_type(args)),
         "pg_get_expr" => Some(pg_get_expr(args)),
         // NodeDB does not persist per-column comments yet.
@@ -97,6 +102,20 @@ mod tests {
         assert_eq!(
             try_eval("col_description", &[Value::Integer(42), Value::Integer(1)]),
             Some(Ok(Value::Null))
+        );
+        for name in ["current_user", "session_user", "current_role", "user"] {
+            assert_eq!(
+                try_eval(name, &[]),
+                Some(Ok(Value::String("nodedb".into())))
+            );
+        }
+        assert_eq!(
+            try_eval("current_catalog", &[]),
+            Some(Ok(Value::String("default".into())))
+        );
+        assert_eq!(
+            try_eval("current_schema", &[]),
+            Some(Ok(Value::String("public".into())))
         );
     }
 }

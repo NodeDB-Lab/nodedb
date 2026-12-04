@@ -10,6 +10,7 @@ use crate::error::{Result, SqlError};
 use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
 use crate::planner::select::convert_where_to_filters;
 use crate::resolver::columns::ResolvedTable;
+use crate::resolver::expr::convert::identifier::is_zero_arg_keyword_function;
 use crate::types::Filter;
 
 /// Return `(table, column)` for a `table.col` compound identifier, or `None`.
@@ -77,7 +78,17 @@ impl VisitorMut for QualifierStripper<'_> {
             && parts.len() == 2
             && normalize_ident(&parts[0]) == self.qualifier
         {
-            *expr = ast::Expr::Identifier(parts[1].clone());
+            let stripped = if parts[1].quote_style.is_none()
+                && is_zero_arg_keyword_function(&normalize_ident(&parts[1]))
+            {
+                // Preserve column identity after dropping the table qualifier
+                // so a qualified keyword column like `t.current_date` never
+                // collapses into a bare zero-arg keyword function.
+                ast::Ident::with_quote('"', normalize_ident(&parts[1]))
+            } else {
+                parts[1].clone()
+            };
+            *expr = ast::Expr::Identifier(stripped);
         }
         ControlFlow::Continue(())
     }
@@ -375,5 +386,23 @@ mod tests {
     fn a_valid_qualifier_and_a_subquery_qualifier_are_not_foreign() {
         let expr = where_of("SELECT 1 FROM t WHERE t.id IN (SELECT w.id FROM u AS w)");
         assert_eq!(find_foreign_qualifier(&expr, &["t"]), None);
+    }
+
+    #[test]
+    fn stripping_qualifier_from_keyword_column_preserves_column_identity() {
+        for sql in [
+            "SELECT 1 FROM t WHERE t.current_date = 'd'",
+            "SELECT 1 FROM t WHERE t.current_schema = 's'",
+            "SELECT 1 FROM t WHERE t.user = 'u'",
+        ] {
+            let stripped = strip_table_qualifier(&where_of(sql), "t");
+            let ast::Expr::BinaryOp { left, .. } = stripped else {
+                panic!("expected binary op: {stripped:?}");
+            };
+            let ast::Expr::Identifier(ident) = *left else {
+                panic!("expected identifier: {left:?}");
+            };
+            assert_eq!(ident.quote_style, Some('"'), "{sql}");
+        }
     }
 }

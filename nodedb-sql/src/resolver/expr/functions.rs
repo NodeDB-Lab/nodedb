@@ -174,6 +174,11 @@ fn intercept_fts_function(
     }
 }
 
+/// Literal returned by `current_schema()` / bare `current_schema`.
+pub(in crate::resolver::expr) fn current_schema_literal() -> SqlExpr {
+    SqlExpr::Literal(SqlValue::String("public".into()))
+}
+
 /// Intercept PostgreSQL catalog functions and fold them to literal arrays.
 ///
 /// `current_schemas(true)` → `ARRAY['pg_catalog', 'public']`
@@ -203,7 +208,7 @@ fn intercept_catalog_function(
             schemas.push(SqlExpr::Literal(SqlValue::String("public".into())));
             Ok(Some(SqlExpr::ArrayLiteral(schemas)))
         }
-        "current_schema" => Ok(Some(SqlExpr::Literal(SqlValue::String("public".into())))),
+        "current_schema" => Ok(Some(current_schema_literal())),
         _ => Ok(None),
     }
 }

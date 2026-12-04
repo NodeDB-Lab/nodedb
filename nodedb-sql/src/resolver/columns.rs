@@ -301,6 +301,26 @@ impl TableScope {
         }
     }
 
+    /// Whether `column` names an output alias or an explicitly declared column
+    /// on any bare-accessible relation in this scope (or an enclosing query),
+    /// rather than matching solely via `open_schema`.
+    pub fn has_declared_or_output_column(&self, column: &str) -> bool {
+        let col = column.to_lowercase();
+        if self.output_names.iter().any(|n| n == &col) {
+            return true;
+        }
+        let in_bare_relation = self
+            .order
+            .iter()
+            .filter(|key| !self.qualified_only.contains(*key))
+            .any(|key| self.tables[key].info.columns.iter().any(|c| c.name == col));
+        in_bare_relation
+            || self
+                .outer
+                .as_ref()
+                .is_some_and(|outer| outer.has_declared_or_output_column(&col))
+    }
+
     /// This scope with column references named for `naming`'s rows.
     pub fn with_column_naming(mut self, naming: ColumnNaming) -> Self {
         self.column_naming = naming;
