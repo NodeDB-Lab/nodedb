@@ -211,19 +211,33 @@ pub struct OrderByColumn {
     pub ascending: bool,
 }
 
+/// The first character of a binding name the compiler chose, not the query.
+///
+/// No variable a query names holds a NUL byte. The executor strips every row
+/// key that opens with one before a row reaches a client.
+pub const COMPILER_NAME_PREFIX: char = '\u{0}';
+
+/// Whether the compiler chose `name`.
+pub fn is_compiler_name(name: &str) -> bool {
+    name.starts_with(COMPILER_NAME_PREFIX)
+}
+
 impl MatchQuery {
-    /// Get all unique node variable names bound in the query.
+    /// Get all unique node variable names the query binds. A node the
+    /// compiler named for the query is not one of them.
     pub fn bound_node_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for clause in &self.clauses {
             for chain in &clause.patterns {
                 for triple in &chain.triples {
                     if let Some(ref n) = triple.src.name
+                        && !is_compiler_name(n)
                         && !names.contains(n)
                     {
                         names.push(n.clone());
                     }
                     if let Some(ref n) = triple.dst.name
+                        && !is_compiler_name(n)
                         && !names.contains(n)
                     {
                         names.push(n.clone());
@@ -258,6 +272,19 @@ impl MatchQuery {
             }
         }
         out
+    }
+
+    /// Whether the query reads a property of a node variable: `a.field` in
+    /// RETURN, ORDER BY or WHERE, where `a` is not a relationship.
+    ///
+    /// A node's document lives on one data plane core and a match can be found
+    /// on another, so such a query finishes on the control plane, after the
+    /// documents of its nodes are fetched.
+    pub fn reads_node_properties(&self) -> bool {
+        let edges = self.bound_edge_names();
+        self.property_accesses()
+            .into_iter()
+            .any(|(binding, _)| !edges.iter().any(|e| e == binding))
     }
 
     /// The edge variables whose properties the query reads. A row carries
