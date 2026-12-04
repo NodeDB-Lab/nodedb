@@ -92,6 +92,9 @@ pub(crate) async fn run_statement_loop(
     statement: PlannedStatement,
     txn: Option<&DmlTxnCtx<'_>>,
     single_statement_implicit: bool,
+    mut returning_budget: Option<
+        &mut crate::control::server::shared::returning::StagedReturningBudget,
+    >,
 ) -> Result<StatementAnswer, StatementError> {
     let PlannedStatement {
         tasks,
@@ -163,7 +166,8 @@ pub(crate) async fn run_statement_loop(
                         continue;
                     }
                     Ok(TxnTaskOutcome::Staged(outcome)) => {
-                        fold.fold_staged(exec, &plan, outcome).await?;
+                        fold.fold_staged(exec, &plan, outcome, returning_budget.as_deref_mut())
+                            .await?;
                         continue;
                     }
                     Ok(TxnTaskOutcome::CloneHandled(clone_response)) => {
@@ -302,8 +306,14 @@ pub(crate) async fn run_implicit_statement(
                         plan_lease_scope: Arc::clone(&statement.plan_lease_scope),
                         sum_target_reads: statement.sum_target_reads.clone(),
                     };
-                    run_statement_loop(exec, planned, Some(&txn_ctx), single_statement_implicit)
-                        .await
+                    run_statement_loop(
+                        exec,
+                        planned,
+                        Some(&txn_ctx),
+                        single_statement_implicit,
+                        None,
+                    )
+                    .await
                 }
                 Err(error) => Err(StatementError::Error(error)),
             };

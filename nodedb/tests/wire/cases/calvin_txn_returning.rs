@@ -114,9 +114,9 @@ async fn two_returning_writes_on_two_vshards_commit_in_one_block() {
     );
 }
 
-/// Two writes of one request share a limit of one `RETURNING` row: each
-/// participant's share is none, so each refuses its row before it votes.
-/// The request fails with `54000` and stores nothing.
+/// Two writes of one request share a cumulative limit of one `RETURNING` row:
+/// the first statement spends the one-row budget, and the second exceeds it
+/// (`2 > 1`). The request fails with `54000`, rolls back, and stores nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn returning_rows_past_the_request_limit_store_nothing() {
     let server = TestServer::start_multicores_with_max_returning_rows(2, 1).await;
@@ -135,7 +135,7 @@ async fn returning_rows_past_the_request_limit_store_nothing() {
         .unwrap_or_else(|| panic!("the request passes the limit: {sql}"));
     assert_eq!(error.code, "54000", "{}", error.message);
     assert!(
-        error.message.contains("RETURNING rows 1 exceeds limit 0"),
+        error.message.contains("RETURNING rows 2 exceeds limit 1"),
         "{}",
         error.message
     );

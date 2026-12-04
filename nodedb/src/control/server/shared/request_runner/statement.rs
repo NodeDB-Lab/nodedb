@@ -18,6 +18,7 @@ use crate::control::server::shared::plan_admission::{
     PlanAdmissionRequest, plan_authorize_and_admit_in_txn,
 };
 use crate::control::server::shared::planning_overrides::apply_planning_session_overrides;
+use crate::control::server::shared::returning::StagedReturningBudget;
 use crate::control::server::shared::session::audit_context::AuditScope;
 use crate::control::server::shared::session::staging_gate::non_transactional_write;
 use crate::control::server::shared::session::{DmlTxnCtx, ensure_txn_snapshot};
@@ -55,6 +56,7 @@ pub(super) async fn execute_statements_in_attempt(
     let mut outputs = Vec::with_capacity(statements.len());
     let mut sync_write_seen = false;
     let mut edge_truncate_enabled = false;
+    let mut returning_budget = StagedReturningBudget::new(&state.tuning.network);
 
     for (pos, indexed) in statements.iter().enumerate() {
         let trimmed = indexed.statement.text.trim();
@@ -169,7 +171,13 @@ pub(super) async fn execute_statements_in_attempt(
             sum_target_reads: admission.sum_target_reads,
         };
 
-        let loop_fut = run_statement_loop(&exec, planned, Some(txn_ctx), false);
+        let loop_fut = run_statement_loop(
+            &exec,
+            planned,
+            Some(txn_ctx),
+            false,
+            Some(&mut returning_budget),
+        );
         let answer_res = match guard_scope {
             Some(lease) => match lease.guard(loop_fut).await {
                 Ok(inner) => inner,
