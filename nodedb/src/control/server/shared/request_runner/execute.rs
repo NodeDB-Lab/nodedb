@@ -73,17 +73,20 @@ pub(crate) async fn run_multi_statement_txn(
     let mut pacing = ImplicitRetry::new(req.state, !rollback_only);
     loop {
         let mut retry_safe = !rollback_only;
+        let mut attempt_seq = None;
         let attempt = scoped_system_txn(run_attempt(
             &req,
             &wrapper.statements,
             wrapper.access_mode,
             wrapper.wrapper_end,
             &mut retry_safe,
+            &mut attempt_seq,
         ))
         .await;
 
         match attempt {
             ImplicitAttempt::Committed((outputs, sync_database)) => {
+                propagate_sequence_values(&req, attempt_seq.as_deref());
                 if !rollback_only && let Some(database) = sync_database {
                     await_mirror_sync(req.state, database).await.map_err(|e| {
                         RunnerError::execution(None, req.sql, RunnerCause::Engine(e))
@@ -94,9 +97,13 @@ pub(crate) async fn run_multi_statement_txn(
                     rolled_back: rollback_only,
                 });
             }
-            ImplicitAttempt::Failed(err) => return Err(err),
+            ImplicitAttempt::Failed(err) => {
+                propagate_sequence_values(&req, attempt_seq.as_deref());
+                return Err(err);
+            }
             ImplicitAttempt::Conflict(conflict) => {
                 if !retry_safe || !pacing.pause().await {
+                    propagate_sequence_values(&req, attempt_seq.as_deref());
                     return Err(RunnerError::execution(
                         None,
                         req.sql,
@@ -108,12 +115,26 @@ pub(crate) async fn run_multi_statement_txn(
     }
 }
 
+/// Propagate non-transactional sequence draws (`nextval` / `setval`) from the
+/// ephemeral implicit-transaction session back to the caller's session.
+fn propagate_sequence_values(
+    req: &RunnerRequest<'_>,
+    attempt_seq: Option<&crate::control::sequence::SessionSequenceValues>,
+) {
+    if let (Some((src_sessions, src_id)), Some(drawn)) = (req.session_overrides, attempt_seq)
+        && let Some(src_vals) = src_sessions.sequence_values(src_id)
+    {
+        src_vals.copy_from(drawn);
+    }
+}
+
 async fn run_attempt(
     req: &RunnerRequest<'_>,
     statements: &[IndexedStatement<'_>],
     access_mode: Option<nodedb_sql::txn_control::AccessMode>,
     wrapper_end: Option<WrapperEnd>,
     retry_safe: &mut bool,
+    attempt_seq: &mut Option<Arc<crate::control::sequence::SessionSequenceValues>>,
 ) -> ImplicitAttempt<(RequestOutput, Option<DatabaseId>), RunnerError> {
     let txn = match begin_implicit(req.state, req.identity) {
         Ok(txn) => txn,
@@ -150,12 +171,13 @@ async fn run_attempt(
     }
 
     // Seed prior `currval` state from the caller's session when provided,
-    // without mutating that session unless this attempt commits.
+    // and retain a handle to the attempt's `SessionSequenceValues` so any
+    // non-transactional draws (`nextval` / `setval`) propagate back even if a
+    // statement fails or rolls back.
+    *attempt_seq = txn_ctx.sessions.sequence_values(txn_ctx.session_id);
     if let Some((src_sessions, src_id)) = req.session_overrides
-        && let (Some(dst_vals), Some(src_vals)) = (
-            txn_ctx.sessions.sequence_values(txn_ctx.session_id),
-            src_sessions.sequence_values(src_id),
-        )
+        && let (Some(dst_vals), Some(src_vals)) =
+            (attempt_seq.as_ref(), src_sessions.sequence_values(src_id))
     {
         dst_vals.copy_from(&src_vals);
     }
@@ -201,43 +223,18 @@ async fn run_attempt(
         Err(_) => None,
     };
 
-    let finish_input = exec_result.map(|(outputs, _, seq_snapshot)| {
-        if let Some((src_sessions, src_id)) = req.session_overrides
-            && let (Some(src_vals), Some(seq_snapshot)) =
-                (src_sessions.sequence_values(src_id), seq_snapshot)
-        {
-            return (
-                RequestOutput {
-                    statements: outputs,
-                    rolled_back: false,
-                },
-                sync_database,
-                Some((src_vals, seq_snapshot)),
-            );
-        }
+    let finish_input = exec_result.map(|(outputs, _, _)| {
         (
             RequestOutput {
                 statements: outputs,
                 rolled_back: false,
             },
             sync_database,
-            None,
         )
     });
 
-    let lifted = finish_implicit(txn, finish_input, |err| {
+    finish_implicit(txn, finish_input, |err| {
         RunnerError::execution(None, req.sql, RunnerCause::Engine(err))
     })
-    .await;
-
-    match lifted {
-        ImplicitAttempt::Committed((output, sync_db, maybe_seq)) => {
-            if let Some((src_vals, committed_vals)) = maybe_seq {
-                src_vals.copy_from(&committed_vals);
-            }
-            ImplicitAttempt::Committed((output, sync_db))
-        }
-        ImplicitAttempt::Failed(e) => ImplicitAttempt::Failed(e),
-        ImplicitAttempt::Conflict(c) => ImplicitAttempt::Conflict(c),
-    }
+    .await
 }
