@@ -12,6 +12,7 @@ use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::server::native::sqlstate_code::sqlstate_error;
 use crate::control::server::shared::authorization::authorize_database;
 use crate::control::server::shared::session::TransactionState;
+use crate::control::server::shared::sql_split::split_statements;
 use nodedb_sql::txn_control::{TxnControl, classify as classify_txn_control};
 
 use super::sql_admin::{handle_explain, handle_set_sql, handle_show_sql, is_session_show};
@@ -90,13 +91,22 @@ async fn handle_sql_inner(
     };
     let sql = substituted.as_deref().unwrap_or(sql);
     let sql_trimmed = sql.trim();
-    let upper = sql_trimmed.to_uppercase();
 
     ctx.sessions.ensure_session(*ctx.peer_addr);
 
     if sql_trimmed.is_empty() || sql_trimmed == ";" {
         return resp(NativeResponse::ok(seq));
     }
+
+    let statements = split_statements(sql);
+    if statements.is_empty() {
+        return resp(NativeResponse::ok(seq));
+    }
+    if statements.len() > 1 {
+        return resp(super::sql_batch::handle_multi_statement(ctx, seq, sql, &statements).await);
+    }
+
+    let upper = sql_trimmed.to_uppercase();
 
     // Each statement's DDL proposals carry its own text, with the parameters
     // inlined above. A credential statement installs its redacted text.
@@ -198,7 +208,7 @@ async fn handle_sql_inner(
 }
 
 /// Run one classified transaction-control statement.
-async fn handle_txn_control(
+pub(super) async fn handle_txn_control(
     ctx: &DispatchCtx<'_>,
     seq: u64,
     control: TxnControl,
