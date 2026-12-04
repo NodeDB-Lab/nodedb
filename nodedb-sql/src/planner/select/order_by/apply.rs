@@ -62,7 +62,27 @@ pub(in crate::planner::select) fn apply_order_by(
         score_alias.as_deref(),
         scope.single_table(),
     )? {
-        Some(SortSearch::Ranked(search_plan)) => return Ok(search_plan),
+        Some(SortSearch::Ranked(search_plan)) => {
+            if matches!(
+                search_plan,
+                SqlPlan::HybridSearch(_) | SqlPlan::HybridSearchTriple(_)
+            ) {
+                let ascending = sort_ascending(&first.options)?;
+                let _ = sort_nulls_first(&first.options)?;
+                if !ascending && exprs.len() == 1 {
+                    return Ok(search_plan);
+                }
+                let score_col = score_alias.unwrap_or_else(|| "rrf_score".to_string());
+                return post_process_score_order(
+                    search_plan,
+                    score_col,
+                    exprs,
+                    select_items,
+                    scope,
+                );
+            }
+            return Ok(search_plan);
+        }
         // The leading key sorts by the score column the plan carries. The
         // rest convert as plain sort keys.
         //
@@ -73,23 +93,7 @@ pub(in crate::planner::select) fn apply_order_by(
             plan: scored,
             alias,
         }) => {
-            let sort_scope = scope.with_output_names(select_output_aliases(select_items));
-            let mut keys = vec![SortKey {
-                expr: SqlExpr::Column {
-                    table: None,
-                    name: alias,
-                },
-                ascending: sort_ascending(&first.options)?,
-                nulls_first: sort_nulls_first(&first.options)?,
-            }];
-            for o in &exprs[1..] {
-                keys.push(SortKey {
-                    expr: convert_expr(&o.expr, &ColumnScope::Relations(&sort_scope))?,
-                    ascending: sort_ascending(&o.options)?,
-                    nulls_first: sort_nulls_first(&o.options)?,
-                });
-            }
-            return post_process(scored, keys, None, 0);
+            return post_process_score_order(scored, alias, exprs, select_items, scope);
         }
         None => {}
     }
@@ -337,6 +341,35 @@ pub(in crate::planner::select) fn apply_order_by(
             post_process(other.clone(), sort_keys, None, 0)
         }
     }
+}
+
+/// Wrap a scored search plan in a post-processing sort keyed on `score_col`
+/// followed by any secondary `ORDER BY` expressions.
+fn post_process_score_order(
+    plan: SqlPlan,
+    score_col: String,
+    exprs: &[ast::OrderByExpr],
+    select_items: &[ast::SelectItem],
+    scope: &TableScope,
+) -> Result<SqlPlan> {
+    let first = &exprs[0];
+    let sort_scope = scope.with_output_names(select_output_aliases(select_items));
+    let mut keys = vec![SortKey {
+        expr: SqlExpr::Column {
+            table: None,
+            name: score_col,
+        },
+        ascending: sort_ascending(&first.options)?,
+        nulls_first: sort_nulls_first(&first.options)?,
+    }];
+    for o in &exprs[1..] {
+        keys.push(SortKey {
+            expr: convert_expr(&o.expr, &ColumnScope::Relations(&sort_scope))?,
+            ascending: sort_ascending(&o.options)?,
+            nulls_first: sort_nulls_first(&o.options)?,
+        });
+    }
+    post_process(plan, keys, None, 0)
 }
 
 /// `keys` over the rows of the one relation of `scope`, each qualifier that

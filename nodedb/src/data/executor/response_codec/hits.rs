@@ -184,22 +184,23 @@ pub(crate) struct ArrayAggregateResponse {
 ///
 /// `score_field` is the map key under which `rrf_score` is serialized.
 /// Defaults to `"rrf_score"` when no SELECT alias was provided. The custom
-/// `ToMessagePack` impl exists because the derive macro fixes field names
-/// to struct field identifiers, which would prevent the caller's chosen
-/// alias from reaching the response — the precise bug this struct exists
-/// to fix.
+/// `ToMessagePack` impl writes the score under that dynamic key and optionally
+/// attaches the normalized document `body` as MessagePack binary.
 pub(in crate::data::executor) struct HybridSearchHit<'a> {
     pub doc_id: &'a str,
     pub score_field: &'a str,
     pub rrf_score: f64,
     pub vector_rank: Option<usize>,
     pub text_rank: Option<usize>,
+    pub body: Option<Vec<u8>>,
 }
 
 impl<'a> zerompk::ToMessagePack for HybridSearchHit<'a> {
     fn write<W: zerompk::Write>(&self, writer: &mut W) -> zerompk::Result<()> {
-        let count =
-            2usize + self.vector_rank.is_some() as usize + self.text_rank.is_some() as usize;
+        let count = 2usize
+            + self.vector_rank.is_some() as usize
+            + self.text_rank.is_some() as usize
+            + self.body.is_some() as usize;
         writer.write_map_len(count)?;
         writer.write_string("doc_id")?;
         writer.write_string(self.doc_id)?;
@@ -212,6 +213,10 @@ impl<'a> zerompk::ToMessagePack for HybridSearchHit<'a> {
         if let Some(tr) = self.text_rank {
             writer.write_string("text_rank")?;
             writer.write_u64(tr as u64)?;
+        }
+        if let Some(ref body) = self.body {
+            writer.write_string("body")?;
+            writer.write_binary(body)?;
         }
         Ok(())
     }
@@ -273,5 +278,49 @@ mod tests {
         let back: RowsPayload = zerompk::from_msgpack(&bytes).unwrap();
         assert_eq!(back.columns, payload.columns);
         assert_eq!(back.rows, payload.rows);
+    }
+
+    #[test]
+    fn encode_hybrid_hit_with_optional_body() {
+        use nodedb_types::Value;
+
+        let body = nodedb_types::value_to_msgpack(&Value::Object(
+            [("title".to_string(), Value::String("alpha".into()))]
+                .into_iter()
+                .collect(),
+        ))
+        .unwrap();
+        let hits = vec![
+            HybridSearchHit {
+                doc_id: "00000001",
+                score_field: "score",
+                rrf_score: 0.5,
+                vector_rank: Some(0),
+                text_rank: Some(1),
+                body: Some(body.clone()),
+            },
+            HybridSearchHit {
+                doc_id: "__local_2",
+                score_field: "score",
+                rrf_score: 0.25,
+                vector_rank: Some(1),
+                text_rank: None,
+                body: None,
+            },
+        ];
+        let encoded = encode(&hits).unwrap();
+        let Value::Array(rows) = nodedb_types::value_from_msgpack(&encoded).unwrap() else {
+            panic!("expected msgpack array");
+        };
+        assert_eq!(rows.len(), 2);
+        let Value::Object(first) = &rows[0] else {
+            panic!("expected object");
+        };
+        assert_eq!(first.get("body"), Some(&Value::Bytes(body)));
+        assert_eq!(first.get("score"), Some(&Value::Float(0.5)));
+        let Value::Object(second) = &rows[1] else {
+            panic!("expected object");
+        };
+        assert!(!second.contains_key("body"));
     }
 }

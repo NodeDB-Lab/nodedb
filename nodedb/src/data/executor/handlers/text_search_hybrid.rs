@@ -261,25 +261,27 @@ impl CoreLoop {
             .iter()
             .map(|f| (f.document_id.to_string(), f))
             .collect();
-        let results: Vec<_> = rendered
-            .iter()
-            .map(|(doc_id, f)| {
-                let vector_rank = vector_results.iter().position(|r| {
-                    super::vector_search::vector_leg_key(vector_collection, r.id) == f.document_id
-                });
-                let text_rank = text_results
-                    .iter()
-                    .position(|r| HybridFusionKey::for_surrogate(r.doc_id) == f.document_id);
-
-                super::super::response_codec::HybridSearchHit {
-                    doc_id,
-                    score_field: score_alias.unwrap_or("rrf_score"),
-                    rrf_score: f.rrf_score,
-                    vector_rank,
-                    text_rank,
-                }
-            })
-            .collect();
+        let mut results = Vec::with_capacity(rendered.len());
+        for (doc_id, f) in &rendered {
+            let vector_rank = vector_results.iter().position(|r| {
+                super::vector_search::vector_leg_key(vector_collection, r.id) == f.document_id
+            });
+            let text_rank = text_results
+                .iter()
+                .position(|r| HybridFusionKey::for_surrogate(r.doc_id) == f.document_id);
+            let body = match self.hybrid_hit_body(task, tid, collection, cut, &f.document_id) {
+                Ok(b) => b,
+                Err(e) => return self.response_error(task, e),
+            };
+            results.push(super::super::response_codec::HybridSearchHit {
+                doc_id,
+                score_field: score_alias.unwrap_or("rrf_score"),
+                rrf_score: f.rrf_score,
+                vector_rank,
+                text_rank,
+                body,
+            });
+        }
 
         if let Some(ref m) = self.metrics {
             m.record_fts_search(0);

@@ -267,9 +267,9 @@ async fn flatten_child_payload(
                 wanted,
             )
             .await?;
-            Ok(flatten_hybrid_hits_to_relational_rows(&merged, |key| {
+            flatten_hybrid_hits_to_relational_rows(&merged, |key| {
                 keys.get(parse_surrogate_hex(key)?).map(str::to_owned)
-            }))
+            })
         }
         HitShape::ArrayRows => Ok(merged),
         HitShape::None => flatten_rows_in_context(&merged, meta.row_context),
