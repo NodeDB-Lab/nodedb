@@ -21,6 +21,17 @@ pub(super) fn error_line(e: &crate::Error) -> String {
     line(error_value(e))
 }
 
+/// The NDJSON error line for a [`RunnerError`], preserving statement context
+/// and public error code.
+pub(super) fn runner_error_line(
+    e: &crate::control::server::shared::request_runner::RunnerError,
+    tenant_id: crate::types::TenantId,
+) -> String {
+    let msg = e.format_gateway_message(tenant_id);
+    let code = e.public_code(tenant_id);
+    line(serde_json::json!({ "error": msg, "code": code.to_string() }))
+}
+
 /// The NDJSON error line for `e`, with `context` before its message. The
 /// code stays the error's own.
 pub(super) fn error_line_in_context(context: &str, e: &crate::Error) -> String {

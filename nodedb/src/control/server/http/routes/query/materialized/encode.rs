@@ -4,19 +4,14 @@
 
 use super::super::super::super::auth::ApiError;
 
-/// Map a DDL error to the HTTP error the client reads. The status follows the
-/// SQLSTATE through the gateway status table. The code and the typed cause
-/// travel in the body, as they do on native and pgwire.
+/// Map a DDL error to the HTTP error the client reads.
+#[cfg(test)]
 pub(super) fn ddl_error_to_api(error: crate::control::server::shared::ddl::DdlError) -> ApiError {
-    let status = crate::control::gateway::GatewayErrorMap::sqlstate_to_http(&error.sqlstate);
-    ApiError::Coded {
-        status: axum::http::StatusCode::from_u16(status)
-            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
-        message: error.message,
-        code: error.code,
-        cause: error.cause,
-    }
+    super::super::super::result_shape::ddl_error_to_api(error)
 }
+
+#[cfg(not(test))]
+pub(super) use super::super::super::result_shape::ddl_error_to_api;
 
 /// Map a gateway error to the HTTP error the client reads, through the one
 /// `crate::Error` to `ApiError` conversion.

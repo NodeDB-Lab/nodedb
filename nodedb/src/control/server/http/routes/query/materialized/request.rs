@@ -94,6 +94,33 @@ async fn query_at_consistency(
     let rate_limit_headers =
         super::super::super::super::rate_limit_headers::rate_limit_headers(&rate_limit_result);
 
+    let statements = crate::control::server::shared::sql_split::split_statements(sql);
+    if statements.len() > 1 {
+        let output = crate::control::server::shared::request_runner::run_stateless(
+            crate::control::server::shared::request_runner::RunnerRequest {
+                state: &state.shared,
+                identity: &identity,
+                scope: &scope,
+                database_id,
+                trace_id,
+                sql,
+                statements: &statements,
+                allow_wrapper: state.shared.sql_policy.txn_wrapper_stateless,
+                session_overrides: None,
+            },
+        )
+        .await
+        .map_err(|err| {
+            super::super::super::result_shape::runner_error_to_api(err, identity.tenant_id)
+        })?;
+        let json_rows =
+            crate::control::server::shared::request_runner::render_request_rows_json(&output);
+        return Ok((
+            rate_limit_headers,
+            axum::Json(HttpQueryResponse::ok(json_rows)),
+        ));
+    }
+
     // HTTP is stateless — no BEGIN/COMMIT session concept — so a session-less scope
     // satisfies the DDL dispatch signature and always takes the autocommit branch.
     let http_scope = crate::control::server::shared::session::DetachedTxnScope::new();
