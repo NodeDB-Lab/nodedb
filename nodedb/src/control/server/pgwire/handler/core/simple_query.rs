@@ -34,7 +34,7 @@ impl SimpleQueryHandler for NodeDbPgHandler {
         let _in_flight = InFlightGuard::new(&self.sessions, session_id, "simple_query");
 
         // Pin a deadline for the message's own work before any statement
-        // runs. `execute_sql` pins a fresh one for each statement the message
+        // runs. `execute_statements` pins a fresh one for each statement the message
         // splits into, so one statement's time never counts against the
         // next. The guard restores the previous value on every exit path.
         let _statement_scope = self.enter_statement_deadline(session_id);
@@ -90,10 +90,11 @@ impl SimpleQueryHandler for NodeDbPgHandler {
                 .await;
         }
 
-        // `execute_sql` installs the DDL audit context of each statement the
-        // message splits into.
+        // `execute_simple_query` installs the DDL audit context of each
+        // statement the message splits into. An error after earlier
+        // statements answers their responses, then the ErrorResponse.
         let result = self
-            .execute_sql(&identity, session_id, query, &TEXT_RESULTS)
+            .execute_simple_query(&identity, session_id, query, &TEXT_RESULTS)
             .await;
 
         // Drain queued NOTICE messages emitted by response shapers (e.g.
