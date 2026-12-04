@@ -9,8 +9,8 @@ use crate::bridge::envelope::PhysicalPlan;
 
 use super::super::DispatchCtx;
 use super::{
-    columnar, crdt, document, document_bulk, graph, kv, kv_counter, query, spatial, text,
-    timeseries, vector,
+    columnar, crdt, document, document_bulk, graph, kv, kv_counter, query, rag_fusion, spatial,
+    text, timeseries, vector,
 };
 
 /// Build a PhysicalPlan from an opcode and request fields.
@@ -43,7 +43,7 @@ pub(crate) async fn build_plan(
         OpCode::VectorMultiSearch => vector::build_multi_search(ctx, fields, collection).await,
         OpCode::VectorDelete => vector::build_delete(ctx, fields, collection).await,
         // Graph.
-        OpCode::GraphRagFusion => graph::build_rag_fusion(ctx, fields, collection).await,
+        OpCode::GraphRagFusion => rag_fusion::build_rag_fusion(ctx, fields, collection).await,
         OpCode::GraphHop => graph::build_hop(ctx, fields).await,
         OpCode::GraphNeighbors => graph::build_neighbors(ctx, fields).await,
         OpCode::GraphPath => graph::build_path(ctx, fields).await,

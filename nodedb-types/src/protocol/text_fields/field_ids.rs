@@ -100,3 +100,6 @@ pub(super) const FID_TEXT_MODE: u16 = 91;
 pub(super) const FID_ALLOWED_IDS: u16 = 92;
 pub(super) const FID_VALID_FROM_MS: u16 = 93;
 pub(super) const FID_VALID_UNTIL_MS: u16 = 94;
+pub(super) const FID_BM25_QUERY: u16 = 95;
+pub(super) const FID_BM25_FIELD: u16 = 96;
+pub(super) const FID_TEXT_K: u16 = 97;

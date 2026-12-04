@@ -29,58 +29,6 @@ fn clamped_depth(value: Option<u32>, default: usize, field: &str) -> crate::Resu
     Ok(v)
 }
 
-pub(crate) async fn build_rag_fusion(
-    ctx: &DispatchCtx<'_>,
-    fields: &TextFields,
-    collection: &str,
-) -> crate::Result<PhysicalPlan> {
-    let query_vector = fields
-        .query_vector
-        .as_ref()
-        .ok_or_else(|| crate::Error::BadRequest {
-            detail: "missing 'query_vector'".to_string(),
-        })?;
-    Ok(PhysicalPlan::Graph(GraphOp::RagFusion {
-        collection: QualifiedCollection::new(ctx.database_id(), collection),
-        query_vector: query_vector.clone(),
-        vector_top_k: fields.vector_top_k.unwrap_or(20) as usize,
-        edge_label: rag_fusion_edge_label(fields)?,
-        direction: parse_direction(fields.direction.as_deref())?,
-        expansion_depth: clamped_depth(fields.expansion_depth, 2, "expansion_depth")?,
-        final_top_k: fields.final_top_k.unwrap_or(10) as usize,
-        rrf_k: (
-            fields.vector_k.unwrap_or(60.0),
-            fields.graph_k.unwrap_or(10.0),
-        ),
-        rrf_k_triple: None,
-        vector_field: fields.vector_field.clone().unwrap_or_default(),
-        options: Default::default(),
-        bm25_query: None,
-        bm25_field: None,
-        stage: nodedb_physical::physical_plan::RagStage::Local,
-        // The native graph ops carry no temporal field: they read the
-        // current graph. `AS OF` reads go through the SQL surface.
-        scope: nodedb_physical::physical_plan::GraphReadScope::default(),
-    }))
-}
-
-/// The one edge label RAG fusion expands along.
-///
-/// RAG fusion follows one label or every label. A request with more than one
-/// label is refused, never cut down to its first.
-fn rag_fusion_edge_label(fields: &TextFields) -> crate::Result<Option<String>> {
-    match fields.edge_labels.as_deref() {
-        None | Some([]) => Ok(None),
-        Some([label]) => Ok(Some(label.clone())),
-        Some(labels) => Err(crate::Error::BadRequest {
-            detail: format!(
-                "RAG fusion takes one edge label, got {}: {labels:?}; send one label or none",
-                labels.len()
-            ),
-        }),
-    }
-}
-
 pub(crate) async fn build_hop(
     ctx: &DispatchCtx<'_>,
     fields: &TextFields,
@@ -528,33 +476,6 @@ mod tests {
             json!({ "personalization_vector": { "alice": "high" } }),
         ));
         assert!(build_algo(&fields, "social").await.is_err());
-    }
-
-    fn label_fields(labels: Option<Vec<&str>>) -> TextFields {
-        TextFields {
-            edge_labels: labels.map(|l| l.into_iter().map(str::to_string).collect()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn rag_fusion_edge_label_takes_none_or_one() {
-        assert_eq!(rag_fusion_edge_label(&label_fields(None)).unwrap(), None);
-        assert_eq!(
-            rag_fusion_edge_label(&label_fields(Some(vec![]))).unwrap(),
-            None
-        );
-        assert_eq!(
-            rag_fusion_edge_label(&label_fields(Some(vec!["hop"]))).unwrap(),
-            Some("hop".to_string())
-        );
-    }
-
-    #[test]
-    fn rag_fusion_edge_label_refuses_more_than_one() {
-        let error = rag_fusion_edge_label(&label_fields(Some(vec!["a", "b"])))
-            .expect_err("two labels must be refused");
-        assert!(error.to_string().contains("one edge label"), "{error}");
     }
 
     #[test]

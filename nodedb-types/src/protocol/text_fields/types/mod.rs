@@ -105,6 +105,9 @@
 //! 92  allowed_ids
 //! 93  valid_from_ms
 //! 94  valid_until_ms
+//! 95  bm25_query
+//! 96  bm25_field
+//! 97  text_k
 //! ```
 
 mod field_count;

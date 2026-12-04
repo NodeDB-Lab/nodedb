@@ -74,6 +74,12 @@ pub struct TextFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph_k: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_k: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bm25_query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bm25_field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub vector_field: Option<String>,
 
     // ── Graph ops ────────────────────────────────────────────

@@ -19,6 +19,7 @@ mod helpers;
 pub(crate) mod kv;
 pub(crate) mod kv_counter;
 pub(crate) mod query;
+pub(crate) mod rag_fusion;
 pub(crate) mod spatial;
 pub(crate) mod text;
 pub(crate) mod timeseries;
