@@ -138,10 +138,19 @@ fn convert(expr: &Expr) -> Result<MetadataFilter, SqlError> {
             op: BinaryOperator::Or,
             right,
         } => Ok(MetadataFilter::Or(vec![convert(left)?, convert(right)?])),
+        // `NOT UNKNOWN` is `UNKNOWN`, and the stored filter is two-valued.
+        // A predicate that holds a NULL comparison takes its `NOT` down to
+        // the leaves, where the unknown leaf stays never-admitting.
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
-        } => Ok(MetadataFilter::Not(Box::new(convert(expr)?))),
+        } => {
+            if compares_with_null(expr) {
+                negate(expr)
+            } else {
+                Ok(MetadataFilter::Not(Box::new(convert(expr)?)))
+            }
+        }
         Expr::BinaryOp { left, op, right } => comparison(left, op, right),
         Expr::InList {
             expr,
@@ -150,7 +159,9 @@ fn convert(expr: &Expr) -> Result<MetadataFilter, SqlError> {
         } => {
             let field = field(expr)?;
             let values = list.iter().map(literal).collect::<Result<Vec<_>, _>>()?;
-            Ok(if *negated {
+            Ok(if *negated && values.iter().any(Value::is_null) {
+                never_admits()
+            } else if *negated {
                 MetadataFilter::NotIn { field, values }
             } else {
                 MetadataFilter::In { field, values }
@@ -175,6 +186,105 @@ fn convert(expr: &Expr) -> Result<MetadataFilter, SqlError> {
     }
 }
 
+/// The filter for `NOT expr`, with the negation pushed through `AND`, `OR`
+/// and `NOT` by De Morgan's laws, which hold in three-valued logic.
+fn negate(expr: &Expr) -> Result<MetadataFilter, SqlError> {
+    match expr {
+        Expr::Nested(inner) => negate(inner),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => Ok(MetadataFilter::Or(vec![negate(left)?, negate(right)?])),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Or,
+            right,
+        } => {
+            let mut children = Vec::new();
+            for side in [negate(left)?, negate(right)?] {
+                match side {
+                    MetadataFilter::And(inner) => children.extend(inner),
+                    other => children.push(other),
+                }
+            }
+            Ok(MetadataFilter::And(children))
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => convert(expr),
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let field = field(expr)?;
+            let values = list.iter().map(literal).collect::<Result<Vec<_>, _>>()?;
+            let has_null = values.iter().any(Value::is_null);
+            if *negated {
+                if has_null {
+                    // `NOT (w NOT IN (..., NULL))` is equivalent to `w IN (non_nulls)`.
+                    let non_null: Vec<Value> =
+                        values.into_iter().filter(|v| !v.is_null()).collect();
+                    Ok(if non_null.is_empty() {
+                        never_admits()
+                    } else {
+                        MetadataFilter::In {
+                            field,
+                            values: non_null,
+                        }
+                    })
+                } else {
+                    Ok(MetadataFilter::Not(Box::new(MetadataFilter::NotIn {
+                        field,
+                        values,
+                    })))
+                }
+            } else if has_null {
+                // `NOT (w IN (..., NULL))` evaluates to `FALSE` or `UNKNOWN`, never `TRUE`.
+                Ok(never_admits())
+            } else {
+                Ok(MetadataFilter::Not(Box::new(MetadataFilter::In {
+                    field,
+                    values,
+                })))
+            }
+        }
+        leaf => {
+            let filter = convert(leaf)?;
+            if filter == never_admits() {
+                Ok(filter)
+            } else {
+                Ok(MetadataFilter::Not(Box::new(filter)))
+            }
+        }
+    }
+}
+
+/// Whether `expr` holds a comparison against the NULL literal.
+fn compares_with_null(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => compares_with_null(inner),
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => compares_with_null(expr),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And | BinaryOperator::Or,
+            right,
+        } => compares_with_null(left) || compares_with_null(right),
+        Expr::BinaryOp { left, right, .. } => [left, right]
+            .into_iter()
+            .any(|side| literal(side).is_ok_and(|value| value.is_null())),
+        Expr::InList { list, .. } => list
+            .iter()
+            .any(|side| literal(side).is_ok_and(|value| value.is_null())),
+        _ => false,
+    }
+}
+
 fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<MetadataFilter, SqlError> {
     let (field, value, op) = match (field(left), field(right)) {
         (Ok(_), Ok(_)) => {
@@ -187,6 +297,19 @@ fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<Metadata
         (Err(e), Err(_)) => return Err(e),
     };
     Ok(match op {
+        // A comparison against the NULL literal is unknown, so it never
+        // admits, whether the property is missing, holds NULL, or holds a
+        // value. `IS NULL` / `IS NOT NULL` convert through their own branch.
+        BinaryOperator::Eq
+        | BinaryOperator::NotEq
+        | BinaryOperator::Gt
+        | BinaryOperator::GtEq
+        | BinaryOperator::Lt
+        | BinaryOperator::LtEq
+            if value.is_null() =>
+        {
+            never_admits()
+        }
         BinaryOperator::Eq => MetadataFilter::Eq { field, value },
         BinaryOperator::NotEq => MetadataFilter::Ne { field, value },
         BinaryOperator::Gt => MetadataFilter::Gt { field, value },
@@ -199,6 +322,16 @@ fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<Metadata
             )));
         }
     })
+}
+
+/// A filter for a comparison that is always unknown: it never admits. Its
+/// shape differs from the `Or` of no children a literal `FALSE` converts to,
+/// so [`negate`] keeps it never-admitting instead of wrapping it in `Not`.
+///
+/// Nested `Or`, not `And`: [`parse_edge_predicate`] flattens a top-level
+/// `And` into its own clause list, which would strip an `And`-shaped marker.
+fn never_admits() -> MetadataFilter {
+    MetadataFilter::Or(vec![MetadataFilter::Or(Vec::new())])
 }
 
 /// The operator that keeps `literal OP field` true as `field OP' literal`.
@@ -360,6 +493,105 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn eq_and_ne_against_a_null_literal_never_admit() {
+        let never_admits = vec![MetadataFilter::Or(vec![MetadataFilter::Or(Vec::new())])];
+        assert_eq!(traverse("w = NULL"), never_admits);
+        assert_eq!(traverse("NULL = w"), never_admits);
+        assert_eq!(traverse("w <> NULL"), never_admits);
+        assert_eq!(traverse("NULL <> w"), never_admits);
+        // `IS NULL` / `IS NOT NULL` convert through their own branch and
+        // keep the missing-or-null-matches / present-and-not-null rules.
+        assert_eq!(
+            traverse("w IS NULL"),
+            vec![MetadataFilter::Eq {
+                field: "w".into(),
+                value: Value::Null,
+            }]
+        );
+        assert_eq!(
+            traverse("w IS NOT NULL"),
+            vec![MetadataFilter::Ne {
+                field: "w".into(),
+                value: Value::Null,
+            }]
+        );
+    }
+
+    #[test]
+    fn not_around_in_list_with_null_preserves_three_valued_logic() {
+        let never = vec![MetadataFilter::Or(vec![MetadataFilter::Or(Vec::new())])];
+        assert_eq!(traverse("w NOT IN (1, NULL)"), never);
+        assert_eq!(traverse("NOT (w IN (1, NULL))"), never);
+        assert_eq!(traverse("NOT (w IN (NULL))"), never);
+        assert_eq!(traverse("NOT (w NOT IN (NULL))"), never);
+        assert_eq!(
+            traverse("NOT (w NOT IN (1, NULL))"),
+            vec![MetadataFilter::In {
+                field: "w".into(),
+                values: vec![Value::Integer(1)],
+            }]
+        );
+        assert_eq!(
+            traverse("NOT (NOT (w IN (1, NULL)))"),
+            vec![MetadataFilter::In {
+                field: "w".into(),
+                values: vec![Value::Integer(1), Value::Null],
+            }]
+        );
+        assert_eq!(traverse("NOT (NOT (w NOT IN (1, NULL)))"), never);
+        assert_eq!(
+            traverse("NOT (w NOT IN (1, NULL) AND x = 1)"),
+            vec![MetadataFilter::Or(vec![
+                MetadataFilter::In {
+                    field: "w".into(),
+                    values: vec![Value::Integer(1)],
+                },
+                MetadataFilter::Not(Box::new(MetadataFilter::Eq {
+                    field: "x".into(),
+                    value: Value::Integer(1),
+                })),
+            ])]
+        );
+    }
+
+    #[test]
+    fn not_around_a_null_comparison_still_never_admits() {
+        // `NOT UNKNOWN` is `UNKNOWN`: a NOT directly around `= NULL` /
+        // `<> NULL` stays never-admitting, never flips to admitting every
+        // row.
+        let never_admits = vec![MetadataFilter::Or(vec![MetadataFilter::Or(Vec::new())])];
+        assert_eq!(traverse("NOT (w = NULL)"), never_admits);
+        assert_eq!(traverse("NOT (w <> NULL)"), never_admits);
+        assert_eq!(traverse("NOT (NOT (w = NULL))"), never_admits);
+        // An ordinary `NOT FALSE` is unaffected: still wraps as `Not`, not
+        // the `never_admits` shape, and still evaluates true.
+        assert_eq!(
+            traverse("NOT FALSE"),
+            vec![MetadataFilter::Not(Box::new(
+                MetadataFilter::Or(Vec::new())
+            ))]
+        );
+    }
+
+    #[test]
+    fn not_over_a_compound_keeps_the_unknown_leaf_never_admitting() {
+        let never = MetadataFilter::Or(vec![MetadataFilter::Or(Vec::new())]);
+        let not_x = MetadataFilter::Not(Box::new(MetadataFilter::Eq {
+            field: "x".into(),
+            value: Value::Integer(1),
+        }));
+        assert_eq!(
+            traverse("NOT (w = NULL AND x = 1)"),
+            vec![MetadataFilter::Or(vec![never.clone(), not_x.clone()])]
+        );
+        assert_eq!(
+            traverse("NOT (w = NULL OR x = 1)"),
+            vec![never.clone(), not_x]
+        );
+        assert_eq!(traverse("NOT (w > NULL)"), vec![never]);
     }
 
     #[test]
