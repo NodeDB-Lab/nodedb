@@ -143,6 +143,7 @@ pub fn operand_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
         }
         | SqlExpr::IsNull { .. }
         | SqlExpr::InList { .. }
+        | SqlExpr::QuantifiedCompare { .. }
         | SqlExpr::Between { .. }
         | SqlExpr::Like { .. } => BOOLEAN,
         SqlExpr::UnaryOp {
@@ -247,6 +248,9 @@ fn cast_target_type(to_type: &str) -> OperandType {
     }
     if base == "BPCHAR" {
         return TEXT;
+    }
+    if base.ends_with("[]") || base == "ARRAY" {
+        return ARRAY;
     }
     match CastType::from_type_name(to_type) {
         Some(CastType::Int) => integer(IntWidth::Int8),

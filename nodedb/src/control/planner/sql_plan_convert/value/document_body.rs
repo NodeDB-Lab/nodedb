@@ -33,7 +33,7 @@ pub(crate) fn document_row_body(
         .map(|(name, value)| {
             let value = match value {
                 SqlValue::Null => nodedb_types::Value::Null,
-                _ if name.eq_ignore_ascii_case(identity) => {
+                _ if name.eq_ignore_ascii_case(identity) && needs_native(value) => {
                     nodedb_types::Value::String(sql_value_to_string(value))
                 }
                 _ => sql_value_to_nodedb_value(value),
@@ -126,5 +126,16 @@ mod tests {
             document_row_body(&row, "id").expect("encodes"),
             row_to_msgpack(&row).expect("encodes")
         );
+    }
+
+    #[test]
+    fn typed_row_keeps_integer_identity_native() {
+        let row = vec![
+            ("id".to_string(), SqlValue::Int(1)),
+            ("uid".to_string(), SqlValue::Uuid(UUID.into())),
+        ];
+        let fields = decoded(&document_row_body(&row, "id").expect("encodes"));
+        assert_eq!(fields["id"], nodedb_types::Value::Integer(1));
+        assert_eq!(fields["uid"], nodedb_types::Value::Uuid(UUID.into()));
     }
 }

@@ -9,6 +9,7 @@ use pgwire::error::{PgWireError, PgWireResult};
 use postgres_types::FromSql;
 
 use super::param_array::binary_array;
+use super::param_array_text::text_array;
 use super::param_composite::{
     array_member, binary_interval, binary_json, binary_tagged, is_tagged_type, text_interval,
     text_json, text_tagged,
@@ -284,6 +285,9 @@ pub(super) fn pgwire_text_to_param(
 ) -> PgWireResult<nodedb_sql::ParamValue> {
     if is_tagged_type(pg_type) {
         return Err(text_tagged(index));
+    }
+    if let Some(member) = array_member(pg_type) {
+        return text_array(text, member, index, &pgwire_text_to_param);
     }
     Ok(match *pg_type {
         Type::BOOL => {

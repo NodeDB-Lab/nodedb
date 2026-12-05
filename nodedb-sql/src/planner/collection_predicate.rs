@@ -48,7 +48,7 @@ fn check_columns(expr: &SqlExpr, scope: &TableScope) -> Result<()> {
     match expr {
         SqlExpr::Column { table, name } => scope.check_name(table.as_deref(), name),
         SqlExpr::Literal(_) | SqlExpr::Wildcard | SqlExpr::Subquery(_) => Ok(()),
-        SqlExpr::BinaryOp { left, right, .. } => {
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
             check_columns(left, scope)?;
             check_columns(right, scope)
         }

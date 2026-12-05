@@ -107,6 +107,7 @@ pub(super) fn projection_to_column(
                 | SqlExpr::Wildcard
                 | SqlExpr::IsNull { .. }
                 | SqlExpr::InList { .. }
+                | SqlExpr::QuantifiedCompare { .. }
                 | SqlExpr::Between { .. }
                 | SqlExpr::Like { .. }
                 | SqlExpr::ArrayLiteral(_) => infer_computed_expr_type(expr, types),

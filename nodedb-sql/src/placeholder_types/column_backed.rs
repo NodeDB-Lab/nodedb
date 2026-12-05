@@ -9,13 +9,13 @@
 //! way to carry a scope down (or pop it back off) as it descends.
 //!
 //! Forms deliberately left unresolved: `ON CONFLICT DO UPDATE SET`,
-//! `RETURNING`, function arguments, `CASE` branches, arithmetic operands,
-//! `ANY` / `ALL`, array elements and window clauses. Each would need a type
-//! rule of its own; guessing one is worse than the text-format fallback.
+//! `RETURNING`, function arguments, `CASE` branches, arithmetic operands, and
+//! window clauses. Each would need a type rule of its own; guessing one is
+//! worse than the text-format fallback.
 
 use sqlparser::ast::{
     AssignmentTarget, BinaryOperator, Delete, Expr, FromTable, Insert, ObjectName, ObjectNamePart,
-    Query, SetExpr, Statement, TableObject, Update, UpdateTableFromKind,
+    Query, SelectItem, SetExpr, Statement, TableObject, Update, UpdateTableFromKind,
 };
 
 use super::scope::{Scope, column_of, lookup_relation};
@@ -57,6 +57,14 @@ fn walk_set_expr(ctx: &mut InferenceContext, catalog: &dyn SqlCatalog, body: &Se
     match body {
         SetExpr::Select(select) => {
             let scope = Scope::from_tables(catalog, &select.from);
+            for item in &select.projection {
+                if let SelectItem::UnnamedExpr(expr)
+                | SelectItem::ExprWithAlias { expr, .. }
+                | SelectItem::ExprWithAliases { expr, .. } = item
+                {
+                    infer_predicate(ctx, catalog, &scope, expr);
+                }
+            }
             if let Some(selection) = &select.selection {
                 infer_predicate(ctx, catalog, &scope, selection);
             }
@@ -119,6 +127,10 @@ fn infer_predicate(
                     ctx.record_if_placeholder(item, ty.clone());
                 }
             }
+            infer_predicate(ctx, catalog, scope, target);
+            for item in list {
+                infer_predicate(ctx, catalog, scope, item);
+            }
         }
         Expr::Between {
             expr: target,
@@ -131,14 +143,60 @@ fn infer_predicate(
                 ctx.record_if_placeholder(low, ty.clone());
                 ctx.record_if_placeholder(high, ty);
             }
+            infer_predicate(ctx, catalog, scope, target);
+            infer_predicate(ctx, catalog, scope, low);
+            infer_predicate(ctx, catalog, scope, high);
         }
+        Expr::AnyOp {
+            left,
+            compare_op,
+            right,
+            ..
+        }
+        | Expr::AllOp {
+            left,
+            compare_op,
+            right,
+        } => {
+            if is_comparison(compare_op)
+                && let Some(column) = column_ref(scope, left)
+            {
+                record_quantified_rhs(ctx, column, right);
+            }
+            infer_predicate(ctx, catalog, scope, left);
+            infer_predicate(ctx, catalog, scope, right);
+        }
+        Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotUnknown(inner) => infer_predicate(ctx, catalog, scope, inner),
         Expr::InSubquery { subquery, .. } | Expr::Exists { subquery, .. } => {
             walk_query(ctx, catalog, subquery)
         }
         Expr::Subquery(query) => walk_query(ctx, catalog, query),
-        // Every other predicate shape — `IS NULL`, `LIKE`, `ANY`/`ALL`,
-        // function calls, `CASE` — is not a form this pass types. Intentional.
+        // Every other predicate shape — `LIKE`, function calls, `CASE` — is
+        // not a form this pass types. Intentional.
         _ => {}
+    }
+}
+
+/// Type placeholders on the right-hand side of `column <cmp> ANY|ALL(right)`:
+/// - `$N` takes `column`'s array type;
+/// - `ARRAY[$1, $2, ...]` takes `column`'s scalar element type for each item.
+fn record_quantified_rhs(ctx: &mut InferenceContext, column: &ColumnInfo, rhs: &Expr) {
+    match rhs {
+        Expr::Nested(inner) => record_quantified_rhs(ctx, column, inner),
+        Expr::Array(array) => {
+            let elem_ty = InferredParamType::from_column(column);
+            for item in &array.elem {
+                ctx.record_if_placeholder(item, elem_ty.clone());
+            }
+        }
+        other => ctx.record_if_placeholder(other, InferredParamType::from_column_array(column)),
     }
 }
 

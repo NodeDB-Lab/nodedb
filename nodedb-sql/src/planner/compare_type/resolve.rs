@@ -68,6 +68,9 @@ pub fn type_comparisons(expr: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<(
             }
             Ok(())
         }
+        SqlExpr::QuantifiedCompare {
+            left, op, right, ..
+        } => resolve_quantified(comparison_symbol(*op).unwrap_or("="), left, right, scope),
         SqlExpr::Case {
             operand,
             when_then,
@@ -108,6 +111,79 @@ pub fn type_comparisons(expr: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<(
             Ok(())
         }
     }
+}
+
+/// Resolve and type-check `left <op> ANY|ALL(right)`.
+///
+/// If `right` is an untyped string literal, parse it using PostgreSQL `{...}`
+/// array text syntax into `SqlExpr::ArrayLiteral` (failing with SQLSTATE 22P02
+/// if malformed), then type-check every array element against `left`.
+fn resolve_quantified(
+    symbol: &'static str,
+    left: &mut SqlExpr,
+    right: &mut SqlExpr,
+    scope: &ColumnScope<'_>,
+) -> Result<()> {
+    type_comparisons(left, scope)?;
+    type_comparisons(right, scope)?;
+
+    if let SqlExpr::Literal(SqlValue::String(text)) = right {
+        let items = nodedb_types::pg_array_text::parse_pg_array(text).map_err(|_| {
+            SqlError::InvalidTextRepresentation {
+                type_name: "anyarray",
+                text: text.clone(),
+            }
+        })?;
+        *right = pg_array_items_to_sql_expr(items);
+    } else if let SqlExpr::Literal(SqlValue::Array(vals)) = right {
+        let taken = std::mem::take(vals);
+        *right = SqlExpr::ArrayLiteral(taken.into_iter().map(SqlExpr::Literal).collect());
+    }
+
+    match right {
+        SqlExpr::ArrayLiteral(elems) => resolve_quantified_elements(symbol, left, elems, scope),
+        SqlExpr::Literal(SqlValue::Null) => Ok(()),
+        other => {
+            if let OperandType::Typed(pg_ty) = operand_type(other, scope)
+                && pg_ty.class != CompareClass::Array
+            {
+                return Err(SqlError::DatatypeMismatch {
+                    detail: "op ANY/ALL (array) requires array on right side".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn pg_array_items_to_sql_expr(items: Vec<nodedb_types::pg_array_text::PgArrayItem>) -> SqlExpr {
+    use nodedb_types::pg_array_text::PgArrayItem;
+    let elems = items
+        .into_iter()
+        .map(|item| match item {
+            PgArrayItem::Null => SqlExpr::Literal(SqlValue::Null),
+            PgArrayItem::Text(s) => SqlExpr::Literal(SqlValue::String(s)),
+            PgArrayItem::Array(sub) => pg_array_items_to_sql_expr(sub),
+        })
+        .collect();
+    SqlExpr::ArrayLiteral(elems)
+}
+
+fn resolve_quantified_elements(
+    symbol: &'static str,
+    left: &mut SqlExpr,
+    elems: &mut [SqlExpr],
+    scope: &ColumnScope<'_>,
+) -> Result<()> {
+    for elem in elems.iter_mut() {
+        match elem {
+            SqlExpr::ArrayLiteral(sub) => {
+                resolve_quantified_elements(symbol, left, sub, scope)?;
+            }
+            other => resolve_pair(symbol, left, other, scope)?,
+        }
+    }
+    Ok(())
 }
 
 /// The PostgreSQL operator a comparison runs as, for an error message.
@@ -683,5 +759,50 @@ mod tests {
             type_comparisons(&mut text_expr, &scope).expect("text instant coerces");
             assert_eq!(right_literal(&text_expr), &SqlValue::Timestamp(early_dt));
         }
+    }
+
+    #[test]
+    fn quantified_compare_parses_text_arrays_and_coerces_elements() {
+        let expr = SqlExpr::QuantifiedCompare {
+            left: col("n"),
+            op: BinaryOp::Eq,
+            all: false,
+            right: lit(SqlValue::String("{10,NULL,30}".into())),
+        };
+        let resolved = typed(expr).expect("text array resolves");
+        let SqlExpr::QuantifiedCompare { right, .. } = resolved else {
+            panic!("expected QuantifiedCompare");
+        };
+        assert!(matches!(
+            *right,
+            SqlExpr::ArrayLiteral(ref elems)
+                if matches!(elems.as_slice(), [
+                    SqlExpr::Literal(SqlValue::Int(10)),
+                    SqlExpr::Literal(SqlValue::Null),
+                    SqlExpr::Literal(SqlValue::Int(30))
+                ])
+        ));
+
+        let bad_syntax = SqlExpr::QuantifiedCompare {
+            left: col("n"),
+            op: BinaryOp::Eq,
+            all: false,
+            right: lit(SqlValue::String("not-an-array".into())),
+        };
+        assert!(matches!(
+            typed(bad_syntax),
+            Err(SqlError::InvalidTextRepresentation { .. })
+        ));
+
+        let non_array = SqlExpr::QuantifiedCompare {
+            left: col("n"),
+            op: BinaryOp::Eq,
+            all: false,
+            right: lit(SqlValue::Int(5)),
+        };
+        assert!(matches!(
+            typed(non_array),
+            Err(SqlError::DatatypeMismatch { .. })
+        ));
     }
 }

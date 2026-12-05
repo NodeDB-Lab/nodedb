@@ -29,6 +29,9 @@ pub struct InferredParamType {
     /// Declared width for a floating-point position, or `None` when the form
     /// that resolved it had no catalog column behind it.
     pub float_width: Option<FloatWidth>,
+    /// True when the parameter is a 1-D+ PostgreSQL array whose element type is
+    /// described by `data_type` / `int_width` / `float_width`.
+    pub is_array: bool,
 }
 
 impl InferredParamType {
@@ -39,6 +42,7 @@ impl InferredParamType {
             data_type,
             int_width: None,
             float_width: None,
+            is_array: false,
         }
     }
 
@@ -51,6 +55,15 @@ impl InferredParamType {
             data_type,
             int_width: IntWidth::from_declared_type(type_name),
             float_width: FloatWidth::from_declared_type(type_name),
+            is_array: false,
+        }
+    }
+
+    /// The array type a cast to `<elem_type_name>[]` names.
+    pub(super) fn from_cast_array(data_type: SqlDataType, elem_type_name: &str) -> Self {
+        Self {
+            is_array: true,
+            ..Self::from_cast(data_type, elem_type_name)
         }
     }
 
@@ -61,6 +74,16 @@ impl InferredParamType {
             data_type: column.data_type.clone(),
             int_width: column.int_width,
             float_width: column.float_width,
+            is_array: false,
+        }
+    }
+
+    /// The array type whose elements match `column`'s type and declared width,
+    /// inferred from `col <cmp> ANY($N)` or `col <cmp> ALL($N)`.
+    pub(super) fn from_column_array(column: &ColumnInfo) -> Self {
+        Self {
+            is_array: true,
+            ..Self::from_column(column)
         }
     }
 }

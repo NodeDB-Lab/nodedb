@@ -67,7 +67,8 @@ impl Renamer<'_> {
                     *name = key.to_string();
                 }
             }
-            SqlExpr::BinaryOp { left, right, .. } => {
+            SqlExpr::BinaryOp { left, right, .. }
+            | SqlExpr::QuantifiedCompare { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
             }

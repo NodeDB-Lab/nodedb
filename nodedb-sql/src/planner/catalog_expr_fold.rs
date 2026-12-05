@@ -108,7 +108,7 @@ pub(super) fn validate_expr(
         SqlExpr::Cast { expr, .. }
         | SqlExpr::IsNull { expr, .. }
         | SqlExpr::UnaryOp { expr, .. } => validate_expr(expr, catalog, database_id, tenant_id),
-        SqlExpr::BinaryOp { left, right, .. } => {
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
             validate_expr(left, catalog, database_id, tenant_id)?;
             validate_expr(right, catalog, database_id, tenant_id)
         }
@@ -190,6 +190,17 @@ pub(super) fn fold_expr(
         SqlExpr::BinaryOp { left, op, right } => SqlExpr::BinaryOp {
             left: Box::new(fold_expr(*left, catalog, database_id, tenant_id)),
             op,
+            right: Box::new(fold_expr(*right, catalog, database_id, tenant_id)),
+        },
+        SqlExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => SqlExpr::QuantifiedCompare {
+            left: Box::new(fold_expr(*left, catalog, database_id, tenant_id)),
+            op,
+            all,
             right: Box::new(fold_expr(*right, catalog, database_id, tenant_id)),
         },
         SqlExpr::InList {

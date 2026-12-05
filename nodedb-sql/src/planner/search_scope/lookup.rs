@@ -50,7 +50,9 @@ pub(super) fn first_search_function<'e>(
             }
             args.iter().find_map(find)
         }
-        SqlExpr::BinaryOp { left, right, .. } => find(left).or_else(|| find(right)),
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
+            find(left).or_else(|| find(right))
+        }
         SqlExpr::UnaryOp { expr, .. }
         | SqlExpr::Cast { expr, .. }
         | SqlExpr::IsNull { expr, .. } => find(expr),

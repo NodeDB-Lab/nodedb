@@ -167,36 +167,38 @@ fn numeric_type_name(expr: &SqlExpr, scope: &ColumnScope<'_>) -> Option<&'static
     }
 }
 
-/// `left = ANY(right)` — desugar into InList over array elements.
-/// When `right` resolves to an ArrayLiteral (or a function call that
-/// the bridge/evaluator will fold to an array), emit InList so the
-/// downstream scan filter path handles it natively.
-pub(super) fn convert_any_op(
+/// `left <op> ANY(right)` or `left <op> ALL(right)` → `SqlExpr::QuantifiedCompare`.
+///
+/// Accepts comparison operators (`=`, `<>`, `<`, `<=`, `>`, `>=`) and keeps the
+/// quantifier (`ANY` / `ALL`) intact so downstream typing and 3VL evaluation can
+/// inspect both array literals and bound/cast/text array operands cleanly.
+pub(super) fn convert_quantified_op(
     left: &Expr,
     compare_op: &BinaryOperator,
+    all: bool,
     right: &Expr,
     depth: &mut usize,
     scope: &ColumnScope<'_>,
 ) -> Result<SqlExpr> {
-    // Only support `=` comparison for now; reject other operators
-    // with a clear, non-AST-leaking message.
-    if !matches!(compare_op, BinaryOperator::Eq) {
+    let op = convert_binary_op(compare_op)?;
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+    ) {
         return Err(SqlError::Unsupported {
-            detail: "ANY operator with non-equality comparison is not supported".into(),
+            detail: format!(
+                "{} operator requires a comparison operator",
+                if all { "ALL" } else { "ANY" }
+            ),
         });
     }
     let left_expr = convert_expr_depth(left, depth, scope)?;
     let right_expr = convert_expr_depth(right, depth, scope)?;
-    // Expand the right-hand side into a list if it is an array literal;
-    // otherwise wrap as a single-element list so InList still evaluates.
-    let list = match right_expr {
-        SqlExpr::ArrayLiteral(elems) => elems,
-        other => vec![other],
-    };
-    Ok(SqlExpr::InList {
-        expr: Box::new(left_expr),
-        list,
-        negated: false,
+    Ok(SqlExpr::QuantifiedCompare {
+        left: Box::new(left_expr),
+        op,
+        all,
+        right: Box::new(right_expr),
     })
 }
 
@@ -436,5 +438,36 @@ mod tests {
             }
             other => panic!("expected pg_fts_match, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn quantified_any_and_all_preserve_operator_and_quantifier() {
+        let eq_any = where_sql_expr("SELECT * FROM t WHERE id = ANY(ARRAY[1, 3])");
+        assert!(matches!(
+            eq_any,
+            SqlExpr::QuantifiedCompare {
+                op: BinaryOp::Eq,
+                all: false,
+                ..
+            }
+        ));
+        let ne_all = where_sql_expr("SELECT * FROM t WHERE id <> ALL(ARRAY[1, 3])");
+        assert!(matches!(
+            ne_all,
+            SqlExpr::QuantifiedCompare {
+                op: BinaryOp::Ne,
+                all: true,
+                ..
+            }
+        ));
+        let lt_any = where_sql_expr("SELECT * FROM t WHERE age < ANY('{10,20}')");
+        assert!(matches!(
+            lt_any,
+            SqlExpr::QuantifiedCompare {
+                op: BinaryOp::Lt,
+                all: false,
+                ..
+            }
+        ));
     }
 }

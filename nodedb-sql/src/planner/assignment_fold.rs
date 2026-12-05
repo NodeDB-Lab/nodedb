@@ -54,6 +54,7 @@ fn is_call_free(expr: &SqlExpr) -> bool {
         | SqlExpr::Wildcard
         | SqlExpr::IsNull { .. }
         | SqlExpr::InList { .. }
+        | SqlExpr::QuantifiedCompare { .. }
         | SqlExpr::Between { .. }
         | SqlExpr::Like { .. } => false,
     }

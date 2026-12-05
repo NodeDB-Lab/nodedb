@@ -9,7 +9,7 @@
 //!
 //! Tags: Column=0, Literal=1, BinaryOp=2, Negate=3, Function=4, Cast=5,
 //!       Case=6, Coalesce=7, NullIf=8, IsNull=9, OldColumn=10,
-//!       ExcludedColumn=11.
+//!       ExcludedColumn=11, QuantifiedCompare=12.
 
 use nodedb_types::Value;
 
@@ -94,6 +94,19 @@ impl zerompk::ToMessagePack for SqlExpr {
                 writer.write_array_len(2)?;
                 writer.write_u8(11)?;
                 writer.write_string(s)
+            }
+            SqlExpr::QuantifiedCompare {
+                left,
+                op,
+                all,
+                right,
+            } => {
+                writer.write_array_len(5)?;
+                writer.write_u8(12)?;
+                left.write(writer)?;
+                op.write(writer)?;
+                writer.write_boolean(*all)?;
+                right.write(writer)
             }
         }
     }
@@ -184,6 +197,18 @@ impl<'a> zerompk::FromMessagePack<'a> for SqlExpr {
             }
             10 => Ok(SqlExpr::OldColumn(reader.read_string()?.into_owned())),
             11 => Ok(SqlExpr::ExcludedColumn(reader.read_string()?.into_owned())),
+            12 => {
+                let left = SqlExpr::read(reader)?;
+                let op = BinaryOp::read(reader)?;
+                let all = reader.read_boolean()?;
+                let right = SqlExpr::read(reader)?;
+                Ok(SqlExpr::QuantifiedCompare {
+                    left: Box::new(left),
+                    op,
+                    all,
+                    right: Box::new(right),
+                })
+            }
             _ => Err(zerompk::Error::InvalidMarker(tag)),
         }
     }

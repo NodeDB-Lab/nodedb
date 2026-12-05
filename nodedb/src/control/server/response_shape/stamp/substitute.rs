@@ -31,6 +31,17 @@ pub(crate) fn resolve_accessors(
             op: *op,
             right: Box::new(resolve_accessors(right, row, access, crs)?),
         }),
+        SqlExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => Ok(SqlExpr::QuantifiedCompare {
+            left: Box::new(resolve_accessors(left, row, access, crs)?),
+            op: *op,
+            all: *all,
+            right: Box::new(resolve_accessors(right, row, access, crs)?),
+        }),
         SqlExpr::Negate(inner) => Ok(SqlExpr::Negate(Box::new(resolve_accessors(
             inner, row, access, crs,
         )?))),

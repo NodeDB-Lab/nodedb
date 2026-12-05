@@ -234,6 +234,38 @@ pub(super) fn sql_expr_to_scan_filters(
                 expr: None,
             }]
         }
+        SqlExpr::QuantifiedCompare {
+            left,
+            op: nodedb_sql::types::BinaryOp::Eq,
+            all: false,
+            right,
+        } => {
+            let SqlExpr::Column { table, name } = left.as_ref() else {
+                return vec![expr_filter(root)];
+            };
+            let SqlExpr::ArrayLiteral(list) = right.as_ref() else {
+                return vec![expr_filter(root)];
+            };
+            let Some(values) = list
+                .iter()
+                .map(|elem| match elem {
+                    SqlExpr::Literal(v) if !matches!(v, SqlValue::Array(_)) => {
+                        Some(sql_value_to_nodedb_value(v))
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return vec![expr_filter(root)];
+            };
+            vec![ScanFilter {
+                field: qualified_name(table.as_deref(), name),
+                op: FilterOp::In,
+                value: nodedb_types::Value::Array(values),
+                clauses: Vec::new(),
+                expr: None,
+            }]
+        }
         SqlExpr::Like {
             expr,
             pattern,
@@ -382,5 +414,40 @@ mod tests {
         let filters = sql_expr_to_scan_filters(&like_expr(true, true));
         assert_eq!(filters.len(), 1);
         assert_eq!(filters[0].op, FilterOp::NotIlike);
+    }
+
+    #[test]
+    fn quantified_eq_any_literal_array_lowers_to_in_while_all_stays_expr() {
+        let any_eq = SqlExpr::QuantifiedCompare {
+            left: Box::new(SqlExpr::Column {
+                table: None,
+                name: "id".into(),
+            }),
+            op: nodedb_sql::types::BinaryOp::Eq,
+            all: false,
+            right: Box::new(SqlExpr::ArrayLiteral(vec![
+                SqlExpr::Literal(SqlValue::Int(1)),
+                SqlExpr::Literal(SqlValue::Int(3)),
+            ])),
+        };
+        let lowered = sql_expr_to_scan_filters(&any_eq);
+        assert_eq!(lowered.len(), 1);
+        assert_eq!(lowered[0].op, FilterOp::In);
+        assert_eq!(lowered[0].field, "id");
+
+        let all_ne = SqlExpr::QuantifiedCompare {
+            left: Box::new(SqlExpr::Column {
+                table: None,
+                name: "id".into(),
+            }),
+            op: nodedb_sql::types::BinaryOp::Ne,
+            all: true,
+            right: Box::new(SqlExpr::ArrayLiteral(vec![SqlExpr::Literal(
+                SqlValue::Int(1),
+            )])),
+        };
+        let all_lowered = sql_expr_to_scan_filters(&all_ne);
+        assert_eq!(all_lowered.len(), 1);
+        assert_eq!(all_lowered[0].op, FilterOp::Expr);
     }
 }

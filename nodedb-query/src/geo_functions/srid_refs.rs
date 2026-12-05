@@ -65,6 +65,7 @@ pub fn expr_names_srid(expr: &SqlExpr, code: u32) -> bool {
         SqlExpr::BinaryOp { left, right, .. } => names(left) || names(right),
         SqlExpr::Negate(inner) | SqlExpr::Cast { expr: inner, .. } => names(inner),
         SqlExpr::IsNull { expr: inner, .. } => names(inner),
+        SqlExpr::QuantifiedCompare { left, right, .. } => names(left) || names(right),
         SqlExpr::Case {
             operand,
             when_thens,

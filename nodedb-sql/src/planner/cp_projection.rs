@@ -114,6 +114,7 @@ pub fn to_cp_computed(projection: Projection) -> Projection {
             | SqlExpr::Wildcard
             | SqlExpr::IsNull { .. }
             | SqlExpr::InList { .. }
+            | SqlExpr::QuantifiedCompare { .. }
             | SqlExpr::Between { .. }
             | SqlExpr::Like { .. }
             | SqlExpr::ArrayLiteral(_) => Projection::CpComputed { expr, alias },
@@ -214,7 +215,7 @@ fn name_merged_fields(expr: &mut SqlExpr) {
             }
         }
         SqlExpr::Literal(_) | SqlExpr::Wildcard | SqlExpr::Subquery(_) => {}
-        SqlExpr::BinaryOp { left, right, .. } => {
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
             name_merged_fields(left);
             name_merged_fields(right);
         }

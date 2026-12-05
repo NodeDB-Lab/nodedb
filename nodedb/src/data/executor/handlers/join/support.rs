@@ -201,7 +201,9 @@ fn expr_reads_bare_name(expr: &crate::bridge::expr_eval::SqlExpr) -> bool {
     match expr {
         SqlExpr::Column(name) => is_bare(name),
         SqlExpr::Literal(_) | SqlExpr::OldColumn(_) | SqlExpr::ExcludedColumn(_) => false,
-        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::NullIf(left, right) => {
+        SqlExpr::BinaryOp { left, right, .. }
+        | SqlExpr::NullIf(left, right)
+        | SqlExpr::QuantifiedCompare { left, right, .. } => {
             expr_reads_bare_name(left) || expr_reads_bare_name(right)
         }
         SqlExpr::Negate(inner)

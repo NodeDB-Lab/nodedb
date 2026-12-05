@@ -18,13 +18,14 @@ use crate::config::auth::AuthMode;
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::server::pgwire::types::error_map::error_to_pg;
 use crate::control::server::pgwire::types::error_to_sqlstate;
-use crate::control::server::pgwire::types::wire_type::{TEXT_RESULTS, pg_type};
+use crate::control::server::pgwire::types::wire_type::TEXT_RESULTS;
 use crate::control::server::shared::authorization::{authorize_database, authorize_task_set};
 use crate::control::server::shared::returning;
 use crate::control::server::shared::session::{SessionId, SessionStore, TransactionState};
 use crate::control::state::SharedState;
 
 use super::super::auth::{pgwire_authorization_error, resolve_session_identity};
+use super::param_infer_wire::{describe_params, inferred_param_type};
 use super::statement::{ParsedStatement, ResultColumn};
 use parser_schema::{
     count_placeholders, is_dsl_statement, is_transaction_control_sql,
@@ -33,67 +34,6 @@ use parser_schema::{
 
 #[path = "parser_schema.rs"]
 mod parser_schema;
-
-/// Maps a server-inferred parameter type to the pgwire `Type` to advertise
-/// in `ParameterDescription`, or `None` when no faithful wire type exists.
-///
-/// Reuses the two established hops — `sql_data_type_to_ddl_col_type_with_width`
-/// then [`pg_type`] — rather than introducing a third mapping. The
-/// declared numeric widths travel with the inferred type so a column declared
-/// `INT` is advertised as int4 (oid 23), not int8, and one declared `REAL` as
-/// float4 (oid 700), not float8: the client encodes its bind value at exactly
-/// the width described, and a 4-byte column behind an 8-byte promise is a
-/// decode failure.
-///
-/// # Why some variants are refused
-///
-/// Advertising a concrete OID makes the client commit to that type's binary
-/// encoding. An unknown parameter type is sent as text, which the bind layer
-/// reads for every type. `numeric`, `uuid` and `float4[]` parameters stay
-/// unknown: advertising them makes a client that holds a string, a float or
-/// a list fail with `WrongType`, and the bind layer has no binary decoder
-/// for them. A `json` parameter stays unknown for the same reason: the bind
-/// layer has no binary decoder for it. `Geometry` has no PostgreSQL wire
-/// type.
-fn inferred_param_type(inferred: &nodedb_sql::InferredParamType) -> Option<Type> {
-    use crate::control::server::response_shape::schema::sql_data_type_to_ddl_col_type_with_width;
-    use nodedb_sql::types_expr::SqlDataType;
-
-    match &inferred.data_type {
-        SqlDataType::Int64
-        | SqlDataType::Float64
-        | SqlDataType::String
-        | SqlDataType::Bool
-        | SqlDataType::Bytes
-        | SqlDataType::Timestamp
-        | SqlDataType::Timestamptz => Some(pg_type(sql_data_type_to_ddl_col_type_with_width(
-            &inferred.data_type,
-            inferred.int_width,
-            inferred.float_width,
-        ))),
-        SqlDataType::Decimal(_)
-        | SqlDataType::Uuid
-        | SqlDataType::Vector(_)
-        | SqlDataType::Geometry
-        | SqlDataType::Json
-        | SqlDataType::Unknown => None,
-    }
-}
-
-/// The parameters a Describe plans with: the NULL of each integer
-/// parameter's type, and NULL for every other parameter.
-fn describe_params(param_types: &[Option<Type>]) -> Vec<nodedb_sql::ParamValue> {
-    use nodedb_query::cast::IntWidth;
-    param_types
-        .iter()
-        .map(|ty| match ty {
-            Some(ty) if *ty == Type::INT8 => nodedb_sql::ParamValue::IntNull(IntWidth::Int8),
-            Some(ty) if *ty == Type::INT4 => nodedb_sql::ParamValue::IntNull(IntWidth::Int4),
-            Some(ty) if *ty == Type::INT2 => nodedb_sql::ParamValue::IntNull(IntWidth::Int2),
-            _ => nodedb_sql::ParamValue::Null,
-        })
-        .collect()
-}
 
 /// Implements pgwire's `QueryParser` trait for NodeDB.
 ///
