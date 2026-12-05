@@ -103,7 +103,7 @@ fn not_null_violation(collection: &str, column: &str) -> crate::Error {
     crate::Error::RejectedConstraint {
         collection: collection.to_string(),
         constraint: "not_null".to_string(),
-        detail: format!("null value in column \"{column}\" violates not-null constraint"),
+        detail: format!("null value in column '{column}' violates not-null constraint"),
     }
 }
 
