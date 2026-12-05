@@ -151,6 +151,13 @@ fn decode_edge(index: usize, edge: Value) -> NodeDbResult<SubGraphEdge> {
     let from = node_id(take_string(&mut fields, "from", &what)?, &what)?;
     let to = node_id(take_string(&mut fields, "to", &what)?, &what)?;
     let label = take_string(&mut fields, "label", &what)?;
+    let edge_id = match fields.remove("id") {
+        None => String::new(),
+        Some(Value::String(s)) => s,
+        Some(other) => {
+            return Err(malformed(format!("{what} `id` is not a string: {other:?}")));
+        }
+    };
     let properties = match fields.remove("properties") {
         None => HashMap::new(),
         Some(Value::Object(properties)) => properties,
@@ -160,11 +167,8 @@ fn decode_edge(index: usize, edge: Value) -> NodeDbResult<SubGraphEdge> {
             )));
         }
     };
-    let id = EdgeId::try_first(from.clone(), to.clone(), label.clone()).map_err(|e| {
-        malformed(format!(
-            "{what} label '{label}' is not a valid edge label: {e}"
-        ))
-    })?;
+    let id = EdgeId::try_with_id(from.clone(), to.clone(), label.clone(), edge_id)
+        .map_err(|e| malformed(format!("{what} label/id for '{label}' is not valid: {e}")))?;
     Ok(SubGraphEdge {
         id,
         from,

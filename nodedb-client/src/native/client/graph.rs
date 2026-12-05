@@ -107,6 +107,7 @@ impl NativeClient {
                     from_node: Some(edge_id.src.as_str().to_string()),
                     to_node: Some(edge_id.dst.as_str().to_string()),
                     edge_type: Some(edge_id.label.clone()),
+                    edge_id: (!edge_id.edge_id.is_empty()).then(|| edge_id.edge_id.clone()),
                     ..Default::default()
                 },
             )
@@ -158,6 +159,7 @@ impl NativeClient {
                     src: id.src.clone(),
                     dst: id.dst.clone(),
                     label: id.label.clone(),
+                    edge_id: id.edge_id.clone(),
                 })
             })
             .collect::<NodeDbResult<_>>()?;

@@ -147,9 +147,12 @@ pub(crate) fn build_graph_delete_edge_sql(
     let src = quote_string_literal(edge_id.src.as_str());
     let dst = quote_string_literal(edge_id.dst.as_str());
     let label = quote_string_literal(&edge_id.label);
-    Ok(format!(
-        "GRAPH DELETE EDGE IN {coll} FROM {src} TO {dst} TYPE {label}"
-    ))
+    let mut sql = format!("GRAPH DELETE EDGE IN {coll} FROM {src} TO {dst} TYPE {label}");
+    if !edge_id.edge_id.is_empty() {
+        sql.push_str(" ID ");
+        sql.push_str(&quote_string_literal(&edge_id.edge_id));
+    }
+    Ok(sql)
 }
 
 /// Build the SQL for `SHOW GRAPH STATS`. Collection and `as_of` are both
