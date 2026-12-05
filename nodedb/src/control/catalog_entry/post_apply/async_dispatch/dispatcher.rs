@@ -54,7 +54,8 @@
 //! the boot drain, so it never stops the batch.
 //!
 //! Variants without a read-after-apply dependency remain fire-and-forget,
-//! and only where boot rebuilds their effect from redb.
+//! and only where boot rebuilds their effect from redb. The node's shutdown
+//! drops a fire-and-forget dispatch that is still waiting.
 
 use std::sync::Arc;
 
@@ -66,6 +67,7 @@ use crate::control::state::SharedState;
 
 use super::apply_outcome::{reclaim_outcome, register_outcome};
 use super::collection;
+use super::detached::spawn_until_shutdown;
 
 /// Dispatch post-apply side effects of `entry`. Runs on every node (leader
 /// and followers) so each node's local Data Plane observes catalog mutations
@@ -162,7 +164,7 @@ pub async fn run_post_apply_async_side_effects(
             let tenant_id = stored.tenant_id;
             let name = stored.name.clone();
             let def_bytes = stored.def_bytes.clone();
-            tokio::spawn(async move {
+            spawn_until_shutdown(shared.shutdown.subscribe(), async move {
                 super::continuous_aggregate::put_async(tenant_id, name, def_bytes, shared).await;
             });
         }
@@ -170,7 +172,7 @@ pub async fn run_post_apply_async_side_effects(
         // applied-index watcher bumps, or a write racing ahead of them
         // materializes the index with defaults and pins it there.
         CatalogEntry::PutVectorIndexParams(stored) => {
-            super::vector::put_async(*stored, shared).await;
+            super::vector::put_async(*stored, shared).await?;
         }
         // AWAITED: a same-name re-CREATE can follow immediately, and
         // `SetParams` is refused while the dropped index is still materialized.
@@ -182,7 +184,7 @@ pub async fn run_post_apply_async_side_effects(
             ..
         } => {
             super::vector::delete_async(database_id, tenant_id, collection, field_name, shared)
-                .await;
+                .await?;
         }
         // AWAITED: the owed-compaction row apply wrote is removed once every
         // core compacted durably. A failed fan-out leaves the row to the
@@ -220,7 +222,7 @@ pub async fn run_post_apply_async_side_effects(
             name,
             ..
         } => {
-            tokio::spawn(async move {
+            spawn_until_shutdown(shared.shutdown.subscribe(), async move {
                 super::continuous_aggregate::delete_async(database_id, tenant_id, name, shared)
                     .await;
             });
@@ -298,7 +300,7 @@ pub async fn run_post_apply_async_side_effects(
                 .catalog()
                 .list_vector_index_params_in_database(target_descriptor.id.as_u64())?;
             for entry in params {
-                super::vector::put_async(entry, Arc::clone(&shared)).await;
+                super::vector::put_async(entry, Arc::clone(&shared)).await?;
             }
         }
         // AWAITED: every core opens the array before the applied-index

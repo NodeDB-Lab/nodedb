@@ -240,6 +240,13 @@ async fn create_streaming_mv(
         &parsed.aggregates,
     )
     .map_err(|error| err("42501", error.to_string()))?;
+    crate::control::planner::redaction_refusal::refuse_redacted_streaming_mv_filters(
+        &state.redaction,
+        tenant_id,
+        source_collection,
+        &parsed.filter_columns,
+    )
+    .map_err(|error| err("42501", error.to_string()))?;
 
     // Reject a duplicate streaming MV.
     if state

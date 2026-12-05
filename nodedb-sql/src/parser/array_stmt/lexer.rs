@@ -120,17 +120,19 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
             let start = i + 1;
             let mut j = start;
             let mut s = String::new();
+            // `'` is ASCII, so each cut around it is a char boundary.
+            let mut copied = start;
             while j < bytes.len() {
                 if bytes[j] == b'\'' {
                     // Doubled `''` → literal single quote.
                     if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
-                        s.push('\'');
+                        s.push_str(&src[copied..=j]);
                         j += 2;
+                        copied = j;
                         continue;
                     }
                     break;
                 }
-                s.push(bytes[j] as char);
                 j += 1;
             }
             if j >= bytes.len() {
@@ -138,6 +140,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                     detail: format!("unterminated string literal at offset {i}"),
                 });
             }
+            s.push_str(&src[copied..j]);
             out.push(Token {
                 tok: Tok::Str(s),
                 pos: i,
@@ -257,6 +260,13 @@ mod tests {
         assert!(matches!(toks[4].tok, Tok::Int(1)));
         assert!(matches!(toks[6].tok, Tok::Float(f) if (f - 2.5).abs() < 1e-9));
         assert!(matches!(toks[8].tok, Tok::Str(ref s) if s == "x"));
+    }
+
+    #[test]
+    fn tokenize_non_ascii_string_keeps_its_characters() {
+        let toks = tokenize("'café' 'İ ''ﬀ'' 水'").unwrap();
+        assert_eq!(toks[0].tok, Tok::Str("café".into()));
+        assert_eq!(toks[1].tok, Tok::Str("İ 'ﬀ' 水".into()));
     }
 
     #[test]

@@ -134,7 +134,8 @@ async fn insert_parsed(
     // before any write runs.
     let rows: Vec<HashMap<String, nodedb_types::Value>> =
         prepared.iter().map(|row| row.fields.clone()).collect();
-    let mut statements = rows_to_insert_sqls(coll_name, &rows);
+    let mut statements = rows_to_insert_sqls(coll_name, &rows)
+        .map_err(|error| DdlError::from_sql_error(error, tenant_id))?;
     if statements.len() > 1 && parsed.returning_clause.is_some() {
         return Err(DdlError::new(
             "0A000",
@@ -438,7 +439,7 @@ mod tests {
         .expect("parses");
         let rows: Vec<HashMap<String, nodedb_types::Value>> =
             parsed.rows.into_iter().map(|r| r.fields).collect();
-        let sqls = super::rows_to_insert_sqls("t", &rows);
+        let sqls = super::rows_to_insert_sqls("t", &rows).expect("renders");
         assert_eq!(sqls.len(), 2);
 
         let second_plans = nodedb_sql::plan_sql(&sqls[1], &DefaultCatalog).expect("plans");

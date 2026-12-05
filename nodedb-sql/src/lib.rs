@@ -50,6 +50,11 @@ pub use visitor::plan_visitor::args::*;
 pub use catalog::{SqlCatalog, SqlCatalogError};
 pub use error::{Result, SqlError};
 pub use params::ParamValue;
+pub use parser::streaming_mv::{
+    StreamingMvAggKind, StreamingMvAggSpec, StreamingMvQuerySpec, is_count_literal,
+    parse_streaming_mv_query,
+};
+pub use parser::streaming_mv_filter::compile_streaming_mv_filter;
 pub use placeholder_types::{InferredParamType, infer_placeholder_types};
 pub use planner::returning::resolve_returning_items;
 pub use txn_control::{TxnControl, TxnModes, classify};

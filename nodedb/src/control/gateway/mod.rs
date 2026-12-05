@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
+mod admit;
 pub mod cache_miss;
 pub mod cluster_error;
 pub mod colocation_guard;

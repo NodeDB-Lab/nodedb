@@ -83,12 +83,12 @@ async fn kv_incr_replays_to_the_typed_and_the_raw_value() {
     )
     .await;
 
-    json(&server, "SELECT KV_INCR('wal_incr', 'k', 5)").await;
-    let typed = json(&server, "SELECT KV_INCR('wal_incr', 'k', 2)").await;
-    assert_eq!(typed["value"], 7, "{typed}");
-    json(&server, "SELECT KV_INCR('wal_incr_raw', 'k', 4)").await;
-    let raw = json(&server, "SELECT KV_INCR('wal_incr_raw', 'k', 3)").await;
-    assert_eq!(raw["value"], 7, "{raw}");
+    column(&server, "SELECT KV_INCR('wal_incr', 'k', 5)").await;
+    let typed = column(&server, "SELECT KV_INCR('wal_incr', 'k', 2)").await;
+    assert_eq!(typed, vec!["7".to_string()], "{typed:?}");
+    column(&server, "SELECT KV_INCR('wal_incr_raw', 'k', 4)").await;
+    let raw = column(&server, "SELECT KV_INCR('wal_incr_raw', 'k', 3)").await;
+    assert_eq!(raw, vec!["7".to_string()], "{raw:?}");
     assert!(wal_holds(&server, "kv_incr", "wal_incr"));
     assert!(wal_holds(&server, "kv_incr", "wal_incr_raw"));
     let typed_live = column(&server, "SELECT n FROM wal_incr WHERE key = 'k'").await;
@@ -100,8 +100,8 @@ async fn kv_incr_replays_to_the_typed_and_the_raw_value() {
         "replay must rebuild the typed counter row the live increments wrote"
     );
     assert_eq!(
-        json(&server, "SELECT KV_INCR('wal_incr_raw', 'k', 0)").await["value"],
-        raw["value"],
+        column(&server, "SELECT KV_INCR('wal_incr_raw', 'k', 0)").await,
+        raw,
         "replay must rebuild the raw counter the live increments wrote"
     );
 }

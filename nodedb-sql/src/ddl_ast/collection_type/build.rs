@@ -47,6 +47,15 @@ pub fn build_collection_type(
 
     match engine {
         Some("kv") => {
+            // A KV collection keeps system-time versions without the flag and
+            // has no valid-time columns for it to add.
+            if bitemporal {
+                return Err(SqlError::Unsupported {
+                    detail: "a key-value collection keeps no valid time; use a \
+                             document_strict collection for bitemporal data"
+                        .into(),
+                });
+            }
             let ct = build_kv_collection_type(columns, options)?;
             Ok((ct, Vec::new()))
         }
@@ -289,6 +298,14 @@ mod tests {
             ct,
             nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
         ));
+    }
+
+    #[test]
+    fn bitemporal_kv_is_refused() {
+        let columns = cols(&[("k", "TEXT PRIMARY KEY"), ("v", "TEXT")]);
+        assert!(build_collection_type(Some("kv"), &columns, &[], false, false).is_ok());
+        let err = build_collection_type(Some("kv"), &columns, &[], true, false).unwrap_err();
+        assert!(err.to_string().contains("keeps no valid time"), "{err}");
     }
 
     // ── bitemporal flag ───────────────────────────────────────────────────

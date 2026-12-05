@@ -67,7 +67,13 @@ pub(super) async fn import_ndjson(
     for (line_no, line) in ndjson_lines(content) {
         let _row = reserve_row(ctx.memory, path, line_no, line, None)?;
         let fields = json_object_to_fields(line, line_no)?;
-        let sql = fields_to_insert_sql(collection, &fields);
+        let sql = fields_to_insert_sql(collection, &fields).map_err(|e| {
+            wrap_row_error(
+                DdlError::from_sql_error(e, ctx.tenant_id),
+                line_no,
+                "NDJSON",
+            )
+        })?;
         plan_and_dispatch(
             ctx.state,
             ctx.identity,
@@ -211,7 +217,13 @@ pub(super) async fn import_json_array(
         let line_no = idx + 1;
         let _row = reserve_row(ctx.memory, path, line_no, raw, None)?;
         let fields = array_element_fields(raw, line_no, path)?;
-        let sql = fields_to_insert_sql(collection, &fields);
+        let sql = fields_to_insert_sql(collection, &fields).map_err(|e| {
+            wrap_row_error(
+                DdlError::from_sql_error(e, ctx.tenant_id),
+                line_no,
+                "JSON array",
+            )
+        })?;
         plan_and_dispatch(
             ctx.state,
             ctx.identity,

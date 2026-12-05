@@ -337,3 +337,95 @@ async fn streaming_mv_over_a_redacted_column_is_refused() {
         "a refused view must never be proposed to the catalog"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streaming_mv_enforces_where_count_col_and_disjoint_group_keys() {
+    let server = TestServer::start().await;
+
+    server.exec("CREATE COLLECTION smv_curated").await.unwrap();
+    server
+        .exec("CREATE CHANGE STREAM smv_curated_changes ON smv_curated")
+        .await
+        .unwrap();
+
+    // Unknown/ungrouped/DISTINCT SELECT items must be refused on CREATE.
+    assert!(
+        server
+            .exec(
+                "CREATE MATERIALIZED VIEW smv_bad_expr ON smv_curated STREAMING AS \
+                 SELECT amount + 1, COUNT(*) AS cnt FROM smv_curated_changes GROUP BY status"
+            )
+            .await
+            .is_err(),
+        "arithmetic expression without aggregate must be refused"
+    );
+    assert!(
+        server
+            .exec(
+                "CREATE MATERIALIZED VIEW smv_bad_col ON smv_curated STREAMING AS \
+                 SELECT other, COUNT(*) AS cnt FROM smv_curated_changes GROUP BY status"
+            )
+            .await
+            .is_err(),
+        "ungrouped column must be refused"
+    );
+    assert!(
+        server
+            .exec(
+                "CREATE MATERIALIZED VIEW smv_bad_distinct ON smv_curated STREAMING AS \
+                 SELECT status, COUNT(DISTINCT note) AS cnt FROM smv_curated_changes GROUP BY status"
+            )
+            .await
+            .is_err(),
+        "DISTINCT aggregate must be refused"
+    );
+
+    server
+        .exec(
+            "CREATE MATERIALIZED VIEW smv_curated_stats ON smv_curated STREAMING AS \
+             SELECT status, COUNT(*) AS cnt_all, COUNT(note) AS cnt_note \
+             FROM smv_curated_changes \
+             WHERE event_type = 'INSERT' AND amount >= 10 \
+             GROUP BY status",
+        )
+        .await
+        .unwrap();
+
+    // Filtered out by `amount >= 10`.
+    server
+        .exec("INSERT INTO smv_curated { id: 'c0', status: 'ignored', amount: 5, note: 'x' }")
+        .await
+        .unwrap();
+    // Missing `status` and `note`.
+    server
+        .exec("INSERT INTO smv_curated { id: 'c1', amount: 20 }")
+        .await
+        .unwrap();
+    // Explicit null `status` and null `note`.
+    server
+        .exec("INSERT INTO smv_curated { id: 'c2', status: null, amount: 30, note: null }")
+        .await
+        .unwrap();
+    // Literal string `"NULL"` with a non-null note.
+    server
+        .exec("INSERT INTO smv_curated { id: 'c3', status: 'NULL', amount: 40, note: 'present' }")
+        .await
+        .unwrap();
+
+    let results = await_groups(&server, "smv_curated_stats", 2).await;
+    assert_eq!(results.len(), 2, "expected NULL + \"NULL\": {results:?}");
+
+    let literal_null = results
+        .iter()
+        .find(|(k, _)| k == "NULL")
+        .expect("literal 'NULL' string group must stay separate");
+    assert_eq!(literal_null.1[0].1, Value::Integer(1));
+    assert_eq!(literal_null.1[1].1, Value::Integer(1));
+
+    let sql_null = results
+        .iter()
+        .find(|(k, _)| k != "NULL")
+        .expect("missing/null group must be present");
+    assert_eq!(sql_null.1[0].1, Value::Integer(2)); // COUNT(*) = 2
+    assert_eq!(sql_null.1[1].1, Value::Integer(0)); // COUNT(note) = 0
+}

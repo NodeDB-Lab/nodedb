@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 
+use nodedb_sql::SqlError;
+use nodedb_sql::parser::preprocess::value_to_sql_literal;
+
 /// Quote a user-supplied map key for safe inclusion as a SQL column
 /// identifier. Object-literal keys come from untrusted client payloads;
 /// concatenating them raw into generated SQL allows a crafted key to
@@ -20,7 +23,7 @@ fn quote_column_identifier(key: &str) -> String {
 pub(in crate::control::server::shared::ddl::neutral::collection) fn fields_to_insert_sql(
     collection: &str,
     fields: &std::collections::HashMap<String, nodedb_types::Value>,
-) -> String {
+) -> Result<String, SqlError> {
     fields_to_write_sql("INSERT INTO", collection, std::slice::from_ref(fields))
 }
 
@@ -30,7 +33,7 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn fields_to_in
 pub(in crate::control::server::shared::ddl::neutral::collection) fn rows_to_insert_sqls(
     collection: &str,
     rows: &[std::collections::HashMap<String, nodedb_types::Value>],
-) -> Vec<String> {
+) -> Result<Vec<String>, SqlError> {
     write_statements("INSERT INTO", collection, rows)
 }
 
@@ -40,7 +43,7 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn rows_to_inse
 pub(in crate::control::server::shared::ddl::neutral::collection) fn fields_to_upsert_sqls(
     collection: &str,
     rows: &[std::collections::HashMap<String, nodedb_types::Value>],
-) -> Vec<String> {
+) -> Result<Vec<String>, SqlError> {
     write_statements("UPSERT INTO", collection, rows)
 }
 
@@ -52,7 +55,7 @@ fn write_statements(
     keyword: &str,
     collection: &str,
     rows: &[std::collections::HashMap<String, nodedb_types::Value>],
-) -> Vec<String> {
+) -> Result<Vec<String>, SqlError> {
     let mut statements = Vec::new();
     let mut start = 0;
     for end in 1..=rows.len() {
@@ -60,20 +63,21 @@ fn write_statements(
             || rows[end].len() != rows[start].len()
             || rows[end].keys().any(|k| !rows[start].contains_key(k));
         if run_ends {
-            statements.push(fields_to_write_sql(keyword, collection, &rows[start..end]));
+            statements.push(fields_to_write_sql(keyword, collection, &rows[start..end])?);
             start = end;
         }
     }
-    statements
+    Ok(statements)
 }
 
 /// The column list is the sorted union of every row's keys. The caller passes
-/// rows that name the same keys, so no cell is filled.
+/// rows that name the same keys, so no cell is filled. A value with no SQL
+/// literal is an error.
 fn fields_to_write_sql(
     keyword: &str,
     collection: &str,
     rows: &[std::collections::HashMap<String, nodedb_types::Value>],
-) -> String {
+) -> Result<String, SqlError> {
     let columns: std::collections::BTreeSet<&str> = rows
         .iter()
         .flat_map(|row| row.keys().map(String::as_str))
@@ -82,31 +86,26 @@ fn fields_to_write_sql(
         .iter()
         .map(|key| quote_column_identifier(key))
         .collect();
-    let tuples: Vec<String> = rows
+    let tuples = rows
         .iter()
-        .map(|row| {
-            let vals: Vec<String> = columns
+        .map(|row| -> Result<String, SqlError> {
+            let vals = columns
                 .iter()
                 .map(|key| match row.get(*key) {
                     Some(value) => value_to_sql_literal(value),
-                    None => "NULL".to_owned(),
+                    None => Ok("NULL".to_owned()),
                 })
-                .collect();
-            format!("({})", vals.join(", "))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(format!("({})", vals.join(", ")))
         })
-        .collect();
+        .collect::<Result<Vec<_>, SqlError>>()?;
 
-    format!(
+    Ok(format!(
         "{keyword} {} ({}) VALUES {}",
         collection,
         cols.join(", "),
         tuples.join(", ")
-    )
-}
-
-/// Delegate to the shared implementation in nodedb-sql.
-fn value_to_sql_literal(value: &nodedb_types::Value) -> String {
-    nodedb_sql::parser::preprocess::value_to_sql_literal(value)
+    ))
 }
 
 #[cfg(test)]
@@ -128,7 +127,9 @@ mod tests {
             "a); DROP COLLECTION other; --",
             nodedb_types::Value::Integer(1),
         );
-        let sql = fields_to_upsert_sqls("t", std::slice::from_ref(&fields)).remove(0);
+        let sql = fields_to_upsert_sqls("t", std::slice::from_ref(&fields))
+            .expect("renders")
+            .remove(0);
         let quoted = "\"a); DROP COLLECTION other; --\"";
         assert!(sql.contains(quoted));
         for part in sql.split(quoted) {
@@ -142,7 +143,7 @@ mod tests {
             "b); DROP COLLECTION other; --",
             nodedb_types::Value::Integer(2),
         );
-        let sql = fields_to_insert_sql("t", &fields);
+        let sql = fields_to_insert_sql("t", &fields).expect("renders");
         let quoted = "\"b); DROP COLLECTION other; --\"";
         assert!(sql.contains(quoted));
         for part in sql.split(quoted) {
@@ -156,7 +157,9 @@ mod tests {
             "a\"); DROP COLLECTION other; --",
             nodedb_types::Value::Integer(1),
         );
-        let sql = fields_to_upsert_sqls("t", std::slice::from_ref(&fields)).remove(0);
+        let sql = fields_to_upsert_sqls("t", std::slice::from_ref(&fields))
+            .expect("renders")
+            .remove(0);
         assert!(sql.contains("\"a\"\"); DROP COLLECTION other; --\""));
     }
 
@@ -165,14 +168,18 @@ mod tests {
     #[test]
     fn upsert_sql_writes_a_nan_float_as_a_float8_cast() {
         let fields = one_field("score", nodedb_types::Value::Float(f64::NAN));
-        let sql = fields_to_upsert_sqls("t", std::slice::from_ref(&fields)).remove(0);
+        let sql = fields_to_upsert_sqls("t", std::slice::from_ref(&fields))
+            .expect("renders")
+            .remove(0);
         assert!(sql.ends_with(", 'NaN'::FLOAT8)"), "{sql}");
     }
 
     #[test]
     fn upsert_sql_writes_an_infinite_float_as_a_float8_cast() {
         let fields = one_field("score", nodedb_types::Value::Float(f64::INFINITY));
-        let sql = fields_to_upsert_sqls("t", std::slice::from_ref(&fields)).remove(0);
+        let sql = fields_to_upsert_sqls("t", std::slice::from_ref(&fields))
+            .expect("renders")
+            .remove(0);
         assert!(sql.ends_with(", 'Infinity'::FLOAT8)"), "{sql}");
     }
 
@@ -183,7 +190,7 @@ mod tests {
         first.insert("n".into(), nodedb_types::Value::Integer(1));
         let mut second = first.clone();
         second.insert("n".into(), nodedb_types::Value::Integer(2));
-        let sqls = fields_to_upsert_sqls("t", &[first, second]);
+        let sqls = fields_to_upsert_sqls("t", &[first, second]).expect("renders");
         assert_eq!(sqls.len(), 1);
         assert!(
             sqls[0].starts_with("UPSERT INTO t (\"id\", \"n\") VALUES ("),
@@ -205,6 +212,7 @@ mod tests {
             rows_to_insert_sqls("t", &[first.clone(), second.clone(), third.clone()]),
             fields_to_upsert_sqls("t", &[first, second, third]),
         ] {
+            let sqls = sqls.expect("renders");
             assert_eq!(sqls.len(), 3, "{sqls:?}");
             assert!(!sqls[1].contains("NULL"), "{}", sqls[1]);
             assert!(!sqls[1].contains("\"n\""), "{}", sqls[1]);

@@ -62,7 +62,8 @@ pub fn refuse_redacted_streaming_mv(
 
     // `AggDef::source_field` is the same resolution the processor extracts the
     // aggregate input with, so the column refused here is the column that would
-    // have been read. `COUNT` reads none and is never refused.
+    // have been read. `COUNT(*)` reads none and is never refused. `COUNT(col)`
+    // reads the column to skip NULL, so it is refused as the query path does.
     for aggregate in aggregates {
         let Some(column) = aggregate.source_field() else {
             continue;
@@ -72,6 +73,27 @@ pub fn refuse_redacted_streaming_mv(
         }
     }
 
+    Ok(())
+}
+
+/// Refuse a streaming MV `WHERE` clause whose predicate evaluates a redacted
+/// column on every incoming event.
+pub fn refuse_redacted_streaming_mv_filters(
+    store: &RedactionStore,
+    tenant_id: u64,
+    source_collection: Option<&str>,
+    filter_columns: &[String],
+) -> crate::Result<()> {
+    for column in filter_columns {
+        if store.has_rule_for_field_any_role(tenant_id, source_collection, column) {
+            return Err(refusal(
+                tenant_id,
+                source_collection,
+                column,
+                "filtering on",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -211,20 +233,33 @@ mod tests {
         );
     }
 
-    /// `COUNT` reads no column, so it is never refused — a per-group event
+    /// `COUNT(*)` reads no column, so it is never refused — a per-group event
     /// count discloses nothing about a protected value.
     #[test]
-    fn count_is_never_refused() {
+    fn count_star_is_never_refused() {
         let store = store_with_rule("users", "support", "email");
         assert!(
             check(
                 &store,
                 Some("users"),
                 &["status"],
-                &[agg(AggFunction::Count, "email")],
+                &[agg(AggFunction::Count, "")],
             )
             .is_ok()
         );
+    }
+
+    /// `COUNT(col)` counts the events where the column is not NULL, so its
+    /// state discloses the protected column.
+    #[test]
+    fn count_of_a_redacted_column_is_refused() {
+        let store = store_with_rule("users", "support", "email");
+        assert_refused(check(
+            &store,
+            Some("users"),
+            &["status"],
+            &[agg(AggFunction::Count, "email")],
+        ));
     }
 
     /// A wildcard stream carries rows from every collection, so the column

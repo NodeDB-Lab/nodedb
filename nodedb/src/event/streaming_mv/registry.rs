@@ -36,11 +36,7 @@ impl MvRegistry {
     /// Register a streaming MV and create its state.
     pub fn register(&self, def: StreamingMvDef) {
         let key = (def.database_id, def.tenant_id, def.name.clone());
-        let state = std::sync::Arc::new(MvState::new(
-            def.name.clone(),
-            def.group_by_columns.clone(),
-            def.aggregates.clone(),
-        ));
+        let state = std::sync::Arc::new(build_mv_state(&def));
 
         let mut defs = self.defs.write().unwrap_or_else(|p| p.into_inner());
         defs.insert(key.clone(), def);
@@ -116,11 +112,7 @@ impl MvRegistry {
         states.clear();
         for mv in fresh {
             let key = (mv.database_id, mv.tenant_id, mv.name.clone());
-            let state = std::sync::Arc::new(crate::event::streaming_mv::state::MvState::new(
-                mv.name.clone(),
-                mv.group_by_columns.clone(),
-                mv.aggregates.clone(),
-            ));
+            let state = std::sync::Arc::new(build_mv_state(&mv));
             defs.insert(key.clone(), mv);
             states.insert(key, state);
         }
@@ -164,6 +156,32 @@ impl Default for MvRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The empty live state of `def`.
+///
+/// A stored `WHERE` that does not compile admits no event: aggregating without
+/// it would answer a different query.
+fn build_mv_state(def: &StreamingMvDef) -> MvState {
+    let unfiltered = || {
+        MvState::new(
+            def.name.clone(),
+            def.group_by_columns.clone(),
+            def.aggregates.clone(),
+        )
+    };
+    unfiltered()
+        .with_filter(def.filter_expr.as_deref())
+        .unwrap_or_else(|error| {
+            tracing::error!(
+                mv = %def.name,
+                tenant = def.tenant_id,
+                %error,
+                "streaming MV WHERE does not compile; the view takes no event until it is \
+                 dropped and created again"
+            );
+            unfiltered().admitting_no_event()
+        })
 }
 
 #[cfg(test)]

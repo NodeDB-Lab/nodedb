@@ -133,19 +133,19 @@ fn fields_to_values_sql(coll_name: &str, rows: &[ObjectTemplate]) -> Result<Stri
 
     let col_list = all_keys.join(", ");
 
-    let row_strs: Vec<String> = rows
+    let row_strs = rows
         .iter()
-        .map(|row| {
-            let vals: Vec<String> = all_keys
+        .map(|row| -> Result<String, SqlError> {
+            let vals = all_keys
                 .iter()
                 .map(|k| match row.get(k) {
                     Some(v) => literal_sql(v),
-                    None => "NULL".to_string(),
+                    None => Ok("NULL".to_string()),
                 })
-                .collect();
-            format!("({})", vals.join(", "))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(format!("({})", vals.join(", ")))
         })
-        .collect();
+        .collect::<Result<Vec<_>, SqlError>>()?;
 
     Ok(format!(
         "INSERT INTO {} ({}) VALUES {}",
@@ -157,54 +157,37 @@ fn fields_to_values_sql(coll_name: &str, rows: &[ObjectTemplate]) -> Result<Stri
 
 /// The `VALUES` text of a literal. A parameter is `$N`, an array
 /// `ARRAY[...]` of its elements, a nested object the typed object
-/// `jsonb_build_object('k', v, ...)` of its fields in key order. Every value
-/// at any depth, a parameter included, then resolves through the one
-/// `VALUES` cell rule and keeps its exact type.
-fn literal_sql(literal: &Literal) -> String {
-    match literal {
-        Literal::Value(nodedb_types::Value::Object(fields)) => {
-            let mut fields: Vec<_> = fields.iter().collect();
-            fields.sort_by(|a, b| a.0.cmp(b.0));
-            object_sql(
-                fields
-                    .into_iter()
-                    .map(|(key, value)| (key, value_sql(value))),
-            )
-        }
-        Literal::Value(value) => value_sql(value),
+/// `jsonb_build_object('k', v, ...)` of its fields in key order, and a plain
+/// value its canonical literal. Every value at any depth, a parameter
+/// included, then resolves through the one `VALUES` cell rule and keeps its
+/// exact type.
+fn literal_sql(literal: &Literal) -> Result<String, SqlError> {
+    Ok(match literal {
+        Literal::Value(value) => value_to_sql_literal(value)?,
         Literal::Param(n) => format!("${n}"),
         Literal::Array(items) => {
-            let items: Vec<String> = items.iter().map(literal_sql).collect();
+            let items = items
+                .iter()
+                .map(literal_sql)
+                .collect::<Result<Vec<_>, _>>()?;
             format!("ARRAY[{}]", items.join(", "))
         }
         Literal::Object(fields) => {
             let mut fields: Vec<_> = fields.iter().collect();
             fields.sort_by(|a, b| a.0.cmp(b.0));
-            object_sql(
-                fields
-                    .into_iter()
-                    .map(|(key, value)| (key, literal_sql(value))),
-            )
+            let fields = fields
+                .into_iter()
+                .map(|(key, value)| literal_sql(value).map(|literal| (key, literal)))
+                .collect::<Result<Vec<_>, _>>()?;
+            object_sql(fields)
         }
-    }
-}
-
-/// The `VALUES` text of a plain value: a nested object is the typed object
-/// call, every other value its canonical literal.
-fn value_sql(value: &nodedb_types::Value) -> String {
-    match value {
-        nodedb_types::Value::Object(_) => literal_sql(&Literal::Value(value.clone())),
-        nodedb_types::Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(value_sql).collect();
-            format!("ARRAY[{}]", items.join(", "))
-        }
-        other => value_to_sql_literal(other),
-    }
+    })
 }
 
 /// `jsonb_build_object('k1', v1, ...)` of rendered fields.
-fn object_sql<'a>(fields: impl Iterator<Item = (&'a String, String)>) -> String {
+fn object_sql(fields: Vec<(&String, String)>) -> String {
     let args: Vec<String> = fields
+        .into_iter()
         .map(|(key, value)| format!("{}, {value}", nodedb_types::sql_quote::quote_literal(key)))
         .collect();
     format!(

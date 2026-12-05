@@ -6,7 +6,8 @@
 //! These are side-effecting operations that dispatch to the Data Plane via the
 //! SPSC bridge, so they cannot be pure DataFusion UDFs. Instead they're
 //! intercepted in the DDL router before DataFusion parsing. Each builds a
-//! single-text-column `DdlResult` carrying the Data Plane's JSON payload.
+//! single-column `DdlResult`: `INT8` for `KV_INCR` and `KV_DECR`, and the Data
+//! Plane's JSON payload as text for the others.
 //!
 //! [`handlers`] holds the four public `SELECT KV_*(...)` entry points.
 //! [`dispatch`] holds the shared in-transaction dispatch path

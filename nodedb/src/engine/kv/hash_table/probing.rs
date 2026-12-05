@@ -150,9 +150,12 @@ impl KvHashTable {
         while migrated < batch && self.rehash_cursor < old_len {
             if let Some(entry) = old[self.rehash_cursor].take() {
                 Self::robin_hood_insert(&mut self.slots, entry);
+                Self::repair_after_delete_static(old, self.rehash_cursor);
                 migrated += 1;
             }
-            self.rehash_cursor += 1;
+            if old[self.rehash_cursor].is_none() {
+                self.rehash_cursor += 1;
+            }
         }
 
         // If we've scanned the entire old table, rehash is complete.

@@ -22,7 +22,7 @@ use super::dispatch::{
 
 /// Handle `SELECT KV_INCR(collection, key, delta [, TTL => seconds])`
 ///
-/// Returns `{"value": <new_value>}` as a single text column.
+/// Returns the new counter integer as a single `INT8` column.
 pub async fn kv_incr(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
