@@ -226,13 +226,10 @@ fn single_table_non_id_columnar_pk_and_schemaless_pk() {
         "extra_note added, zero-arg current_timestamp not added"
     );
 
-    let SqlPlan::Subquery { input, .. } =
+    let SqlPlan::Aggregate { group_by, .. } =
         plan(r#"SELECT id, "current_timestamp", COUNT(*) FROM docs_pk GROUP BY id"#)
     else {
-        panic!("expected Subquery wrapping Aggregate");
-    };
-    let SqlPlan::Aggregate { group_by, .. } = input.as_ref() else {
-        panic!("expected inner Aggregate");
+        panic!("expected Aggregate");
     };
     assert_eq!(
         group_by.len(),
