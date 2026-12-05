@@ -485,7 +485,16 @@ fn quantified_compare_any_all_three_valued_logic() {
         Value::Bool(false)
     );
     assert_eq!(
-        eval(qc(Value::Integer(1), BinaryOp::NotEq, true, with_null)),
+        eval(qc(
+            Value::Integer(1),
+            BinaryOp::NotEq,
+            true,
+            with_null.clone()
+        )),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        eval(qc(Value::Integer(2), BinaryOp::NotEq, true, with_null)),
         Value::Null
     );
     assert_eq!(
