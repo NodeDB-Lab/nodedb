@@ -25,11 +25,19 @@ fn single_node_multi_raft() {
     }
 
     // The first tick elects every group's leader. Each leader's no-op
-    // commits once its disk holds it, and the next tick delivers it.
-    mr.tick().unwrap();
+    // commits once its disk holds it. A disk that holds it before the
+    // electing tick ends delivers it there, any other in the next tick.
+    let electing = mr.tick().unwrap();
     mr.wait_all_durable_blocking().unwrap();
-    let ready = mr.tick().unwrap();
-    assert_eq!(ready.groups.len(), 5);
+    let following = mr.tick().unwrap();
+    let committed: std::collections::BTreeSet<u64> = electing
+        .groups
+        .iter()
+        .chain(&following.groups)
+        .filter(|(_, ready)| !ready.committed_entries.is_empty())
+        .map(|(group_id, _)| *group_id)
+        .collect();
+    assert_eq!(committed.len(), 5, "{committed:?}");
 }
 
 /// A staged write whose disk fail-stops fails the wait, with the group
