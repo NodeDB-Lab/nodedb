@@ -20,6 +20,9 @@ pub struct AlgoEdge {
     pub src: String,
     pub label: String,
     pub dst: String,
+    /// Parallel edge identifier (`""` for the default simple edge).
+    #[serde(default)]
+    pub edge_id: String,
     /// The edge's `weight` property, `1.0` when it carries none.
     pub weight: f64,
 }

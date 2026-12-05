@@ -23,6 +23,7 @@ pub struct BatchEdge {
     pub src_id: String,
     pub label: String,
     pub dst_id: String,
+    pub edge_id: String,
     pub src_surrogate: Surrogate,
     pub dst_surrogate: Surrogate,
     /// Start of the edge's valid time, ms since epoch. `None` makes the
