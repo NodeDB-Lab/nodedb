@@ -726,4 +726,27 @@ mod tests {
             Ok(false)
         );
     }
+
+    /// Pinning invariant: MetadataFilter keeps its own two-valued NULL rules
+    /// (`Eq NULL` matches a missing field, `Ne` and `Not` negate two-valued
+    /// booleans), independent of SQL three-valued logic in `crate::truth`.
+    #[test]
+    fn pinning_metadata_filter_keeps_two_valued_null_rules() {
+        let missing_doc = HashMap::from([("other".to_owned(), Value::Integer(1))]);
+        let null_doc = HashMap::from([("k".to_owned(), Value::Null)]);
+        let eq_null = MetadataFilter::eq("k", Value::Null);
+        let ne_null = ne("k", Value::Null);
+        let not_gt = MetadataFilter::Not(Box::new(gt("k", Value::Integer(5))));
+
+        assert!(matches_metadata_fields(&missing_doc, &eq_null));
+        assert!(matches_metadata_fields(&null_doc, &eq_null));
+        assert!(!matches_metadata_fields(&missing_doc, &ne_null));
+        assert!(!matches_metadata_fields(&null_doc, &ne_null));
+        assert!(matches_metadata_fields(&missing_doc, &not_gt));
+        assert!(matches_metadata_fields(&null_doc, &not_gt));
+        assert!(matches_metadata_fields(
+            &missing_doc,
+            &ne("k", Value::Integer(5))
+        ));
+    }
 }

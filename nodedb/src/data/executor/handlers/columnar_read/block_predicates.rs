@@ -76,6 +76,7 @@ fn lower(schema: &ColumnarSchema, filter: &ScanFilter) -> Option<ScanPredicate> 
         | FilterOp::Exists
         | FilterOp::NotExists
         | FilterOp::Or
+        | FilterOp::Not
         | FilterOp::Expr
         | FilterOp::GtColumn
         | FilterOp::GteColumn

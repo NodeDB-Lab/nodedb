@@ -8,7 +8,8 @@ use rust_decimal::Decimal;
 
 use nodedb_types::Value;
 
-use crate::value_ops::{is_truthy, value_to_display_string, value_to_f64};
+use crate::truth::{Truth, sql_cmp};
+use crate::value_ops::{value_to_display_string, value_to_f64};
 
 use super::eval::EvalError;
 use super::out_of_range::OutOfRange;
@@ -103,13 +104,13 @@ fn float_arith(a: f64, op: BinaryOp, b: f64) -> Result<Value, EvalError> {
 
 /// `left op right` for a comparison operator, in SQL three-valued logic.
 ///
-/// Every operator derives from [`Value::sql_order`]. A NULL operand or an
-/// incomparable pair has no order, and the comparison is NULL.
+/// Every operator derives from [`sql_cmp`]. A NULL operand or an incomparable
+/// pair has no order, and the comparison is `Unknown` (`Value::Null`).
 fn sql_compare(left: &Value, op: BinaryOp, right: &Value) -> Value {
-    let Some(order) = left.sql_order(right) else {
-        return Value::Null;
+    let Some(order) = sql_cmp(left, right) else {
+        return Truth::Unknown.to_value();
     };
-    Value::Bool(match op {
+    let truth = Truth::from_bool(match op {
         BinaryOp::Eq => order == Ordering::Equal,
         BinaryOp::NotEq => order != Ordering::Equal,
         BinaryOp::Gt => order == Ordering::Greater,
@@ -125,51 +126,36 @@ fn sql_compare(left: &Value, op: BinaryOp, right: &Value) -> Value {
         | BinaryOp::Or
         | BinaryOp::Concat
         | BinaryOp::IsDistinctFrom
-        | BinaryOp::IsNotDistinctFrom => return Value::Null,
-    })
+        | BinaryOp::IsNotDistinctFrom => return Truth::Unknown.to_value(),
+    });
+    truth.to_value()
 }
 
 /// `left IS DISTINCT FROM right`. It is never NULL.
 ///
 /// Two NULLs are not distinct. A NULL and a value are distinct. Two values
-/// are not distinct only when [`Value::sql_order`] orders them `Equal`, so
-/// an incomparable pair is distinct.
+/// are not distinct only when [`sql_cmp`] orders them `Equal`, so an
+/// incomparable pair is distinct.
 fn sql_is_distinct(left: &Value, right: &Value) -> bool {
     match (left.is_null(), right.is_null()) {
         (true, true) => false,
         (true, false) | (false, true) => true,
-        (false, false) => left.sql_order(right) != Some(Ordering::Equal),
+        (false, false) => sql_cmp(left, right) != Some(Ordering::Equal),
     }
 }
 
-/// The truth value of a logical operand: `None` for NULL, else its
-/// truthiness.
-fn truth(v: &Value) -> Option<bool> {
-    if v.is_null() {
-        None
-    } else {
-        Some(is_truthy(v))
-    }
-}
-
-/// SQL `AND`: `false` when either side is false, else NULL when either side
-/// is NULL, else `true`.
+/// SQL `AND`: Kleene strong three-valued conjunction.
 fn sql_and(left: &Value, right: &Value) -> Value {
-    match (truth(left), truth(right)) {
-        (Some(false), _) | (_, Some(false)) => Value::Bool(false),
-        (Some(true), Some(true)) => Value::Bool(true),
-        (None, _) | (_, None) => Value::Null,
-    }
+    Truth::from_truthy(left)
+        .and(Truth::from_truthy(right))
+        .to_value()
 }
 
-/// SQL `OR`: `true` when either side is true, else NULL when either side is
-/// NULL, else `false`.
+/// SQL `OR`: Kleene strong three-valued disjunction.
 fn sql_or(left: &Value, right: &Value) -> Value {
-    match (truth(left), truth(right)) {
-        (Some(true), _) | (_, Some(true)) => Value::Bool(true),
-        (Some(false), Some(false)) => Value::Bool(false),
-        (None, _) | (_, None) => Value::Null,
-    }
+    Truth::from_truthy(left)
+        .or(Truth::from_truthy(right))
+        .to_value()
 }
 
 /// `left op right` as the row-scope evaluator computes it. The plan-time

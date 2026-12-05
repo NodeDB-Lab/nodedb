@@ -248,6 +248,7 @@ fn row_group_might_match(rg: &RowGroupMetaData, filter: &ScanFilter) -> bool {
         | FilterOp::Exists
         | FilterOp::NotExists
         | FilterOp::Or
+        | FilterOp::Not
         | FilterOp::Expr
         | FilterOp::GtColumn
         | FilterOp::GteColumn

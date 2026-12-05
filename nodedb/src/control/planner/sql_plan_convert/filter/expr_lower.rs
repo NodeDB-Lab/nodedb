@@ -79,6 +79,16 @@ pub(super) fn sql_expr_to_join_scan_filters(
             ],
             expr: None,
         }],
+        SqlExpr::UnaryOp {
+            op: nodedb_sql::types::UnaryOp::Not,
+            expr,
+        } => vec![ScanFilter {
+            field: String::new(),
+            op: FilterOp::Not,
+            value: nodedb_types::Value::Null,
+            clauses: vec![sql_expr_to_join_scan_filters(expr)],
+            expr: None,
+        }],
         _ => {
             let filters = sql_expr_to_scan_filters(root);
             if filters.len() == 1 && filters[0].op == FilterOp::Expr {
@@ -120,6 +130,16 @@ pub(super) fn sql_expr_to_scan_filters(
                 expr: None,
             }]
         }
+        SqlExpr::UnaryOp {
+            op: nodedb_sql::types::UnaryOp::Not,
+            expr,
+        } => vec![ScanFilter {
+            field: String::new(),
+            op: FilterOp::Not,
+            value: nodedb_types::Value::Null,
+            clauses: vec![sql_expr_to_scan_filters(expr)],
+            expr: None,
+        }],
         SqlExpr::BinaryOp { left, op, right } => {
             let field = match left.as_ref() {
                 SqlExpr::Column { table, name } => qualified_name(table.as_deref(), name),
@@ -449,5 +469,28 @@ mod tests {
         let all_lowered = sql_expr_to_scan_filters(&all_ne);
         assert_eq!(all_lowered.len(), 1);
         assert_eq!(all_lowered[0].op, FilterOp::Expr);
+    }
+
+    #[test]
+    fn logical_not_lowers_to_filter_op_not() {
+        let not_in = SqlExpr::UnaryOp {
+            op: nodedb_sql::types::UnaryOp::Not,
+            expr: Box::new(SqlExpr::InList {
+                expr: Box::new(SqlExpr::Column {
+                    table: None,
+                    name: "w".into(),
+                }),
+                list: vec![
+                    SqlExpr::Literal(SqlValue::Int(1)),
+                    SqlExpr::Literal(SqlValue::Null),
+                ],
+                negated: false,
+            }),
+        };
+        let lowered = sql_expr_to_scan_filters(&not_in);
+        assert_eq!(lowered.len(), 1);
+        assert_eq!(lowered[0].op, FilterOp::Not);
+        assert_eq!(lowered[0].clauses.len(), 1);
+        assert_eq!(lowered[0].clauses[0][0].op, FilterOp::In);
     }
 }
