@@ -203,9 +203,21 @@ async fn ndjson_at_consistency(
             return ndjson_response(rows_to_ndjson(rows), rate_limit_headers);
         }
         // A statement that stopped answers one error line, as a task that
-        // stopped in the loop below does.
+        // stopped in the loop below does; constraint violations surface as
+        // HTTP 409 before any NDJSON line is emitted.
         Err(error) => {
             state.shared.database_metrics.record_error(database_id);
+            if matches!(
+                error,
+                crate::Error::RejectedConstraint { .. }
+                    | crate::Error::DataPlane(
+                        crate::bridge::envelope::ErrorCode::RejectedConstraint { .. }
+                    )
+            ) {
+                let mut resp = ApiError::from(error).into_response();
+                resp.headers_mut().extend(rate_limit_headers);
+                return resp;
+            }
             return ndjson_response(error_line(&error), rate_limit_headers);
         }
     };
@@ -474,6 +486,20 @@ async fn ndjson_at_consistency(
                 }
             }
             Err(e) => {
+                if ndjson.is_empty()
+                    && matches!(
+                        e,
+                        crate::Error::RejectedConstraint { .. }
+                            | crate::Error::DataPlane(
+                                crate::bridge::envelope::ErrorCode::RejectedConstraint { .. }
+                            )
+                    )
+                {
+                    state.shared.database_metrics.record_error(database_id);
+                    let mut resp = ApiError::from(e).into_response();
+                    resp.headers_mut().extend(rate_limit_headers);
+                    return resp;
+                }
                 ndjson.push_str(&error_line(&e));
                 failed = true;
             }

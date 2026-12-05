@@ -303,9 +303,24 @@ fn classify_statement_failure(
             | crate::Error::ReadOnlyTransaction { .. }
             | crate::Error::CrdtApplyForbiddenInTransaction
             | crate::Error::BadRequest { .. }
-            | crate::Error::RejectedAuthz { .. },
+            | crate::Error::RejectedAuthz { .. }
+            | crate::Error::RejectedConstraint { .. }
+            | crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::RejectedConstraint {
+                ..
+            }),
         )
+        | StatementError::Rejected(Some(
+            crate::bridge::envelope::ErrorCode::RejectedConstraint { .. },
+        ))
         | StatementError::TenantIsolation => {
+            RunnerError::admission(at, full_sql, RunnerCause::Statement(stmt_err))
+        }
+        StatementError::Response(resp)
+            if matches!(
+                resp.error_code.as_deref(),
+                Some(crate::bridge::envelope::ErrorCode::RejectedConstraint { .. })
+            ) =>
+        {
             RunnerError::admission(at, full_sql, RunnerCause::Statement(stmt_err))
         }
         _ => RunnerError::execution(at, full_sql, RunnerCause::Statement(stmt_err)),
