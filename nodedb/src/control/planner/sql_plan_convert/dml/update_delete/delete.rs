@@ -34,6 +34,8 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
     let collection = coll_qualified.as_str();
     let vshard = collection_key.vshard();
+    let filtered_keys = super::shared::filter_non_null_keys(target_keys);
+    let target_keys = filtered_keys.as_ref();
 
     if matches!(engine, EngineType::KeyValue) {
         // A KV collection has no document store; a WHERE with no primary key
@@ -122,6 +124,27 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
     // rejected — no silent fallthrough that will bypass CRDT convergence.
     let is_crdt = super::super::crdt_gate::document_collection_is_crdt(ctx, collection_key)?;
     if is_crdt && target_keys.is_empty() {
+        if !filters.is_empty() {
+            let declared_pk = super::super::declared_primary_key_name(ctx, collection_key)?;
+            let identity_column = declared_pk
+                .as_deref()
+                .unwrap_or(nodedb_types::DEFAULT_IDENTITY_COLUMN);
+            if super::shared::filters_match_only_null_pk(filters, identity_column) {
+                return Ok(vec![PhysicalTask {
+                    tenant_id,
+                    vshard_id: vshard,
+                    database_id: ctx.database_id,
+                    plan: PhysicalPlan::Crdt(CrdtOp::DocDeleteMany {
+                        collection: qualified_collection,
+                        targets: Vec::new(),
+                        returning: None,
+                        rls_filters: Vec::new(),
+                    }),
+                    post_set_op: PostSetOp::None,
+                    txn_id: None,
+                }]);
+            }
+        }
         return Err(crate::Error::BadRequest {
             detail: format!(
                 "predicate (non-primary-key) DELETE on CRDT collection '{collection}' is not \

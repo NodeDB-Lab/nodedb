@@ -44,11 +44,25 @@ pub(super) fn apply_vector_pk_prefilter(
                 ref field,
                 op: CompareOp::Eq,
                 ref value,
-            } if field == pk => restrict(&mut keys, vec![value.clone()]),
+            } if field == pk => {
+                let found = if matches!(value, SqlValue::Null) {
+                    Vec::new()
+                } else {
+                    vec![value.clone()]
+                };
+                restrict(&mut keys, found);
+            }
             FilterExpr::InList {
                 ref field,
                 ref values,
-            } if field == pk => restrict(&mut keys, values.clone()),
+            } if field == pk => {
+                let found: Vec<SqlValue> = values
+                    .iter()
+                    .filter(|v| !matches!(v, SqlValue::Null))
+                    .cloned()
+                    .collect();
+                restrict(&mut keys, found);
+            }
             FilterExpr::Expr(expr) => {
                 let mut residual: Vec<SqlExpr> = Vec::new();
                 for conjunct in split_conjuncts(expr) {
@@ -120,7 +134,11 @@ fn pk_keys(expr: &SqlExpr, pk: &str) -> Option<Vec<SqlValue>> {
             (column, SqlExpr::Literal(value)) | (SqlExpr::Literal(value), column)
                 if is_pk(column) =>
             {
-                Some(vec![value.clone()])
+                if matches!(value, SqlValue::Null) {
+                    Some(Vec::new())
+                } else {
+                    Some(vec![value.clone()])
+                }
             }
             _ => None,
         },
@@ -128,13 +146,17 @@ fn pk_keys(expr: &SqlExpr, pk: &str) -> Option<Vec<SqlValue>> {
             expr,
             list,
             negated: false,
-        } if is_pk(expr) => list
-            .iter()
-            .map(|item| match item {
-                SqlExpr::Literal(value) => Some(value.clone()),
-                _ => None,
-            })
-            .collect(),
+        } if is_pk(expr) => {
+            let mut keys = Vec::new();
+            for item in list {
+                match item {
+                    SqlExpr::Literal(SqlValue::Null) => {}
+                    SqlExpr::Literal(value) => keys.push(value.clone()),
+                    _ => return None,
+                }
+            }
+            Some(keys)
+        }
         SqlExpr::QuantifiedCompare {
             left,
             op: BinaryOp::Eq,
@@ -268,5 +290,22 @@ mod tests {
             "SELECT id FROM embeddings ORDER BY vector_distance(embedding, [1.0, 0.0]) LIMIT 2",
         );
         assert_eq!(keys, None);
+    }
+
+    #[test]
+    fn pk_null_literal_never_enters_prefilter() {
+        let (eq_null, eq_residual) = vector_parts(
+            "SELECT id FROM embeddings WHERE id = NULL \
+             ORDER BY vector_distance(embedding, [1.0, 0.0]) LIMIT 2",
+        );
+        assert_eq!(eq_null, Some(Vec::new()));
+        assert_eq!(eq_residual, 0);
+
+        let (in_with_null, in_residual) = vector_parts(
+            "SELECT id FROM embeddings WHERE id IN ('a', NULL) \
+             ORDER BY vector_distance(embedding, [1.0, 0.0]) LIMIT 2",
+        );
+        assert_eq!(in_with_null, Some(vec![SqlValue::String("a".into())]));
+        assert_eq!(in_residual, 0);
     }
 }

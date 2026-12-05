@@ -134,7 +134,7 @@ fn analyze_scan_filters(
             field,
             op: CompareOp::Eq,
             value,
-        } => Some(BitmapHint {
+        } if !matches!(value, SqlValue::Null) => Some(BitmapHint {
             collection: collection.to_string(),
             field: field.clone(),
             primary_value: value.clone(),
@@ -144,7 +144,10 @@ fn analyze_scan_filters(
         FilterExpr::InList { field, values }
             if !values.is_empty() && values.len() <= MAX_IN_LIST =>
         {
-            let mut iter = values.iter().cloned();
+            let mut iter = values
+                .iter()
+                .filter(|v| !matches!(v, SqlValue::Null))
+                .cloned();
             let primary = iter.next()?;
             Some(BitmapHint {
                 collection: collection.to_string(),

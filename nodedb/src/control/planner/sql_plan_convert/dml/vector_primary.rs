@@ -288,6 +288,7 @@ fn write_targets(
     }
     let pk_all: Vec<Vec<u8>> = target_keys
         .iter()
+        .filter(|key| !matches!(key, SqlValue::Null))
         .map(|key| sql_value_to_string(key).into_bytes())
         .collect();
     // A key unbound in this database names no row, so it targets nothing.
