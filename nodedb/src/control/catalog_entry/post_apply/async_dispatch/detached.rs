@@ -4,9 +4,9 @@
 //! down.
 //!
 //! The work holds the node state, and a core dispatch waits for its answer up
-//! to the dispatch deadline. A node that shuts down routes no more answers, so
-//! a task left waiting keeps the node state, and the catalog file lock with
-//! it, for that whole deadline.
+//! to the dispatch deadline. A node that shuts down can stop routing answers
+//! before a core replies. A task left waiting then keeps the node state, and
+//! the catalog file lock with it, for that whole deadline.
 //!
 //! Only work that boot restores runs here, from the catalog or from a WAL
 //! record the dropped work holds: shutdown drops it where it stands. One case

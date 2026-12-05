@@ -117,11 +117,8 @@ async fn a_pending_aggregate_unregister_releases_the_node_at_shutdown() {
     assert_released_at_shutdown(&shared).await;
 }
 
-#[tokio::test]
-async fn a_pending_tier_register_releases_the_node_at_shutdown() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (shared, _data_sides) = node_with_a_silent_core(&dir);
-
+/// A policy with one downsample tier, which registers one aggregate.
+fn tiered_policy() -> RetentionPolicyDef {
     let tier = |tier_index, resolution_ms| TierDef {
         tier_index,
         resolution_ms,
@@ -129,7 +126,7 @@ async fn a_pending_tier_register_releases_the_node_at_shutdown() {
         retain_ms: 0,
         archive: None,
     };
-    let policy = RetentionPolicyDef {
+    RetentionPolicyDef {
         database_id: 0,
         tenant_id: 1,
         name: "keep".into(),
@@ -140,8 +137,26 @@ async fn a_pending_tier_register_releases_the_node_at_shutdown() {
         eval_interval_ms: RetentionPolicyDef::DEFAULT_EVAL_INTERVAL_MS,
         owner: "owner".into(),
         created_at: 0,
-    };
-    super::super::retention_policy::put(&policy, &shared);
+    }
+}
+
+#[tokio::test]
+async fn a_pending_tier_register_releases_the_node_at_shutdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (shared, _data_sides) = node_with_a_silent_core(&dir);
+
+    super::super::retention_policy::put(&tiered_policy(), &shared);
+
+    assert_released_at_shutdown(&shared).await;
+}
+
+#[tokio::test]
+async fn a_pending_tier_unregister_releases_the_node_at_shutdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (shared, _data_sides) = node_with_a_silent_core(&dir);
+    shared.retention_policy_registry.register(tiered_policy());
+
+    super::super::retention_policy::delete(0, 1, "keep", &shared);
 
     assert_released_at_shutdown(&shared).await;
 }
