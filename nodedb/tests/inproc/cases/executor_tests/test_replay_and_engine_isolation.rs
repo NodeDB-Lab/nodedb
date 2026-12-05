@@ -184,6 +184,7 @@ fn mixed_engine_isolation_no_cross_eviction() {
                 src_id: format!("doc_{i}"),
                 label: "NEXT".into(),
                 dst_id: format!("doc_{}", i + 1),
+                edge_id: String::new(),
                 properties: vec![],
                 src_surrogate: doc_surrogate(&format!("doc_{i}")),
                 dst_surrogate: doc_surrogate(&format!("doc_{}", i + 1)),

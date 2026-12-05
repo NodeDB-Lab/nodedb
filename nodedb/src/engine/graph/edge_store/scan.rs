@@ -12,11 +12,12 @@ use super::storage_bytes::{EDGE_COUNTER, insert_applied_row, insert_edge_row};
 use super::store::{
     BaseKey, EDGES, Edge, EdgeRecord, EdgeStore, REVERSE_EDGES, TenantBaseKey, redb_err,
 };
+use super::temporal::keys::{is_legacy_versioned_edge_key, legacy_versioned_edge_key};
 use super::temporal::visibility::{
     EDGE_APPLIED, EDGE_CUTS, cut_key, parse_cut_key, read_visibility,
 };
 use super::temporal::{
-    EdgeRef, EdgeValuePayload, is_sentinel, parse_versioned_edge_key, versioned_edge_key,
+    EdgeRef, EdgeValuePayload, is_sentinel, parse_versioned_edge_key, versioned_edge_key_with_id,
 };
 
 /// A tenant's edge records in one database, as a snapshot captures them.
@@ -58,7 +59,7 @@ impl EdgeStore {
             let composite = key.value().2;
             let record = (composite.to_string(), value.value().to_vec());
             let hidden = match parse_versioned_edge_key(composite) {
-                Some((coll, _, _, _, sys)) => {
+                Some((coll, _, _, _, _, sys)) => {
                     visibility.hidden(db, t, coll, composite, sys, i64::MAX)?
                 }
                 None => false,
@@ -92,7 +93,7 @@ impl EdgeStore {
     }
 
     /// Scan every forward edge across all tenants in current-state,
-    /// yielding `(TenantId, collection, src, label, dst, properties)`.
+    /// yielding `(DatabaseId, TenantId, collection, src, label, dst, edge_id, properties)`.
     /// Tombstoned and erased versions are skipped; only the Ceiling resolution
     /// at `system_as_of` is returned per base. `None` means "current state"
     /// (ordinal = `i64::MAX`).
@@ -110,13 +111,12 @@ impl EdgeStore {
             .map_err(|e| redb_err("open edges", e))?;
         let mut visibility = read_visibility(&read_txn)?;
 
-        // Keys sort by base, then by system time ascending, so the last
-        // visible version seen for a base is its newest.
-        let mut latest: HashMap<TenantBaseKey, Vec<u8>> = HashMap::new();
+        let mut latest: HashMap<TenantBaseKey, (i64, Vec<u8>)> = HashMap::new();
         for entry in table.iter().map_err(|e| redb_err("iter", e))? {
             let (k, v) = entry.map_err(|e| redb_err("iter entry", e))?;
             let (db, t, composite) = k.value();
-            let Some((coll, src, label, dst, sys)) = parse_versioned_edge_key(composite) else {
+            let Some((coll, src, label, dst, edge_id, sys)) = parse_versioned_edge_key(composite)
+            else {
                 continue;
             };
             if !visibility.visible_at(db, t, coll, composite, sys, cutoff)? {
@@ -129,12 +129,22 @@ impl EdgeStore {
                 src.to_string(),
                 label.to_string(),
                 dst.to_string(),
+                edge_id.to_string(),
             );
-            latest.insert(base, v.value().to_vec());
+            let bytes = v.value().to_vec();
+            latest
+                .entry(base)
+                .and_modify(|(cur_sys, cur_val)| {
+                    if sys > *cur_sys {
+                        *cur_sys = sys;
+                        *cur_val = bytes.clone();
+                    }
+                })
+                .or_insert((sys, bytes));
         }
 
         let mut out = Vec::with_capacity(latest.len());
-        for ((db, t, coll, src, label, dst), bytes) in latest {
+        for ((db, t, coll, src, label, dst, edge_id), (_sys, bytes)) in latest {
             if is_sentinel(&bytes) {
                 continue;
             }
@@ -145,6 +155,7 @@ impl EdgeStore {
                 src,
                 label,
                 dst,
+                edge_id,
                 EdgeValuePayload::decode(&bytes)?.properties,
             ));
         }
@@ -155,7 +166,7 @@ impl EdgeStore {
     /// versioned composite key + raw value bytes (payload or sentinel).
     ///
     /// The composite key must already include the `{system_from:020}` suffix.
-    /// Reverse-index mirror is maintained with the same suffix.
+    /// Reverse-index mirror is maintained with matching 5-vs-6 part shape.
     pub fn put_edge_raw(
         &self,
         db: u64,
@@ -164,11 +175,15 @@ impl EdgeStore {
         value: &[u8],
     ) -> crate::Result<()> {
         let t = tid.as_u64();
-        let (collection, src, label, dst, sys) = parse_versioned_edge_key(composite_key)
-            .ok_or_else(|| crate::Error::BadRequest {
+        let (collection, src, label, dst, edge_id, sys) =
+            parse_versioned_edge_key(composite_key).ok_or_else(|| crate::Error::BadRequest {
                 detail: format!("put_edge_raw: malformed versioned key {composite_key:?}"),
             })?;
-        let rev_key = versioned_edge_key(collection, dst, label, src, sys)?;
+        let rev_key = if is_legacy_versioned_edge_key(composite_key) {
+            legacy_versioned_edge_key(collection, dst, label, src, sys)?
+        } else {
+            versioned_edge_key_with_id(collection, dst, label, src, edge_id, sys)?
+        };
         let rev_value: &[u8] = if is_sentinel(value) { value } else { &[] };
 
         let write_txn = self
@@ -268,7 +283,7 @@ impl EdgeStore {
             .map_err(|e| redb_err("commit edge applied ordinal", e))
     }
 
-    /// Get an edge's current-state properties. `None` if no live version.
+    /// Get a simple edge's (`edge_id = ""`) current-state properties. `None` if no live version.
     pub fn get_edge(
         &self,
         db: u64,
@@ -278,8 +293,23 @@ impl EdgeStore {
         label: &str,
         dst: &str,
     ) -> crate::Result<Option<Vec<u8>>> {
+        self.get_edge_with_id(db, tid, collection, src, label, dst, "")
+    }
+
+    /// Get a specific edge's (`(src, label, dst, edge_id)`) current-state properties.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_edge_with_id(
+        &self,
+        db: u64,
+        tid: TenantId,
+        collection: &str,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+    ) -> crate::Result<Option<Vec<u8>>> {
         self.ceiling_resolve_edge(
-            EdgeRef::new(DatabaseId::new(db), tid, collection, src, label, dst),
+            EdgeRef::new(DatabaseId::new(db), tid, collection, src, label, dst).with_id(edge_id),
             i64::MAX,
             None,
         )
@@ -296,7 +326,7 @@ impl EdgeStore {
         mut make_edge: F,
     ) -> crate::Result<Vec<Edge>>
     where
-        F: FnMut(&str, &str, &str, &str) -> Edge,
+        F: FnMut(&str, &str, &str, &str, &str) -> Edge,
     {
         let t = tid.as_u64();
         let read_txn = self
@@ -320,7 +350,8 @@ impl EdgeStore {
             if kd != db || kt != t || !composite.starts_with(prefix) {
                 break;
             }
-            let Some((coll, src, label, dst, sys)) = parse_versioned_edge_key(composite) else {
+            let Some((coll, src, label, dst, edge_id, sys)) = parse_versioned_edge_key(composite)
+            else {
                 continue;
             };
             if !visibility.visible_at(db, t, coll, composite, sys, i64::MAX)? {
@@ -331,6 +362,7 @@ impl EdgeStore {
                 src.to_string(),
                 label.to_string(),
                 dst.to_string(),
+                edge_id.to_string(),
             );
             let bytes = val.value().to_vec();
             latest
@@ -345,11 +377,11 @@ impl EdgeStore {
         }
 
         let mut edges = Vec::with_capacity(latest.len());
-        for ((coll, src, label, dst), (_sys, bytes)) in latest {
+        for ((coll, src, label, dst, edge_id), (_sys, bytes)) in latest {
             if is_sentinel(&bytes) {
                 continue;
             }
-            let mut edge = make_edge(&coll, &src, &label, &dst);
+            let mut edge = make_edge(&coll, &src, &label, &dst, &edge_id);
             edge.properties = EdgeValuePayload::decode(&bytes)?.properties;
             edges.push(edge);
         }
@@ -360,7 +392,7 @@ impl EdgeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::graph::edge_store::temporal::TOMBSTONE_SENTINEL;
+    use crate::engine::graph::edge_store::temporal::{TOMBSTONE_SENTINEL, versioned_edge_key};
     use nodedb_types::OrdinalClock;
 
     const T: TenantId = TenantId::new(1);
@@ -444,12 +476,15 @@ mod tests {
         soft_delete(&store, &clock, "a", "L", "c");
 
         let edges = store
-            .scan_edges_with_prefix(D, T, &format!("{COLL}\x00a\x00L\x00"), |c, s, l, d| Edge {
-                collection: c.to_string(),
-                src_id: s.to_string(),
-                label: l.to_string(),
-                dst_id: d.to_string(),
-                properties: Vec::new(),
+            .scan_edges_with_prefix(D, T, &format!("{COLL}\x00a\x00L\x00"), |c, s, l, d, eid| {
+                Edge {
+                    collection: c.to_string(),
+                    src_id: s.to_string(),
+                    label: l.to_string(),
+                    dst_id: d.to_string(),
+                    edge_id: eid.to_string(),
+                    properties: Vec::new(),
+                }
             })
             .unwrap();
         assert_eq!(edges.len(), 1);
@@ -468,7 +503,7 @@ mod tests {
 
         let out = store.scan_all_edges_decoded(None).unwrap();
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].6, b"v2".to_vec());
+        assert_eq!(out[0].7, b"v2".to_vec());
     }
 
     #[test]
@@ -484,10 +519,10 @@ mod tests {
 
         let at_150 = store.scan_all_edges_decoded(Some(150)).unwrap();
         assert_eq!(at_150.len(), 1);
-        assert_eq!(at_150[0].6, b"v1".to_vec());
+        assert_eq!(at_150[0].7, b"v1".to_vec());
 
         let at_250 = store.scan_all_edges_decoded(Some(250)).unwrap();
-        assert_eq!(at_250[0].6, b"v2".to_vec());
+        assert_eq!(at_250[0].7, b"v2".to_vec());
 
         let at_350 = store.scan_all_edges_decoded(Some(350)).unwrap();
         assert!(

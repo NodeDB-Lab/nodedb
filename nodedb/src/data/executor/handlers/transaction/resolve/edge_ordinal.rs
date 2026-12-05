@@ -50,13 +50,14 @@ impl<'a> EdgeOrdinals<'a> {
         }
     }
 
-    /// The stamp of the version of `(collection, src, label, dst)`.
+    /// The stamp of the version of `(collection, src, label, dst, edge_id)`.
     pub(super) fn for_edge(
         &self,
         collection: &str,
         src: &str,
         label: &str,
         dst: &str,
+        edge_id: &str,
     ) -> crate::Result<VersionStamp> {
         let Some(stored) = &self.stored else {
             return Ok(VersionStamp::at(self.txn));
@@ -69,7 +70,8 @@ impl<'a> EdgeOrdinals<'a> {
                 src,
                 label,
                 dst,
-            ),
+            )
+            .with_id(edge_id),
             self.txn,
         )?;
         let system_from = match newest {
@@ -130,11 +132,11 @@ mod tests {
         );
         let ordinals = ordinals(&store);
         assert_eq!(
-            ordinals.for_edge("g", "a", "L", "b").expect("older"),
+            ordinals.for_edge("g", "a", "L", "b", "").expect("older"),
             VersionStamp::at(TXN)
         );
         assert_eq!(
-            ordinals.for_edge("g", "a", "L", "c").expect("ahead"),
+            ordinals.for_edge("g", "a", "L", "c", "").expect("ahead"),
             VersionStamp {
                 system_from: 9_001,
                 applied: TXN,
@@ -142,12 +144,12 @@ mod tests {
             "raised to sort after the earlier write, applied at the txn ordinal"
         );
         assert_eq!(
-            ordinals.for_edge("g", "x", "L", "y").expect("absent"),
+            ordinals.for_edge("g", "x", "L", "y", "").expect("absent"),
             VersionStamp::at(TXN)
         );
         assert_eq!(
             EdgeOrdinals::fixed(7)
-                .for_edge("g", "a", "L", "c")
+                .for_edge("g", "a", "L", "c", "")
                 .expect("fixed"),
             VersionStamp::at(7)
         );
@@ -169,10 +171,10 @@ mod tests {
         put(&shared, "b", VersionStamp::at(TXN));
 
         let on_shared = ordinals(&shared)
-            .for_edge("g", "a", "L", "b")
+            .for_edge("g", "a", "L", "b", "")
             .expect("shared");
         let on_apart = ordinals(&apart)
-            .for_edge("g", "a", "L", "b")
+            .for_edge("g", "a", "L", "b", "")
             .expect("apart");
         assert_eq!(on_shared, VersionStamp::at(TXN));
         assert_eq!(on_shared, on_apart, "every layout stamps one version key");
@@ -208,7 +210,7 @@ mod tests {
             VersionStamp::applied_at(9_000, Some(900)).expect("stamp"),
         );
         let stamp = ordinals(&store)
-            .for_edge("g", "a", "L", "c")
+            .for_edge("g", "a", "L", "c", "")
             .expect("stamp");
         put(&store, "c", stamp);
         assert_eq!(

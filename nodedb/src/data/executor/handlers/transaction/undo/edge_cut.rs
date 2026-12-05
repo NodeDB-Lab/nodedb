@@ -65,7 +65,7 @@ impl CoreLoop {
             self.mirror_edge_csr(
                 database_id,
                 tid,
-                (&flip.src, &flip.label, &flip.dst),
+                (&flip.src, &flip.label, &flip.dst, &flip.edge_id),
                 &install.collection,
                 flip.before.as_deref(),
             )

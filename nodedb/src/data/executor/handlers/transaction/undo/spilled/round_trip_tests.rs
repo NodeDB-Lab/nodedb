@@ -171,6 +171,7 @@ fn plain_entries(frames: crate::engine::sparse::inverted::SyncedTextMark) -> Vec
             src_id: "a".into(),
             label: "l".into(),
             dst_id: "b".into(),
+            edge_id: String::new(),
             version: EdgeVersionWrite {
                 system_from: 5,
                 prior_forward: Some(b"f".to_vec()),
@@ -200,6 +201,7 @@ fn plain_entries(frames: crate::engine::sparse::inverted::SyncedTextMark) -> Vec
                     src: "a".into(),
                     label: "l".into(),
                     dst: "b".into(),
+                    edge_id: String::new(),
                     before: Some(b"x".to_vec()),
                     after: None,
                 }],

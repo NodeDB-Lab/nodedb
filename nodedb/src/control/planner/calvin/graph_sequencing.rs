@@ -212,6 +212,7 @@ mod tests {
             src_id: "a".into(),
             label: "L".into(),
             dst_id: "b".into(),
+            edge_id: String::new(),
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),
             valid_from_ms: None,

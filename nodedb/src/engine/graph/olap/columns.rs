@@ -274,10 +274,10 @@ pub fn extract_edge_properties(
     let tenant_edges: Vec<_> = edge_store
         .scan_all_edges_decoded(None)?
         .into_iter()
-        .filter(|(rec_db, rec_tid, _, _, _, _, _)| *rec_db == db && *rec_tid == tid)
+        .filter(|(rec_db, rec_tid, _, _, _, _, _, _)| *rec_db == db && *rec_tid == tid)
         .collect();
 
-    for (_db, _tid, _coll, src_name, label, dst, properties) in &tenant_edges {
+    for (_db, _tid, _coll, src_name, label, dst, _edge_id, properties) in &tenant_edges {
         if properties.is_empty() {
             continue;
         }

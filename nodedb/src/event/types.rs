@@ -51,6 +51,7 @@ pub struct EdgeRowId {
     src: String,
     label: String,
     dst: String,
+    edge_id: String,
     src_surrogate: Surrogate,
     dst_surrogate: Surrogate,
     rendered: String,
@@ -78,6 +79,11 @@ impl EdgeRowId {
         &self.dst
     }
 
+    /// Parallel edge identifier (`""` for default simple edges).
+    pub fn edge_id(&self) -> &str {
+        &self.edge_id
+    }
+
     /// The source endpoint's bound surrogate.
     pub fn src_surrogate(&self) -> Surrogate {
         self.src_surrogate
@@ -88,7 +94,7 @@ impl EdgeRowId {
         self.dst_surrogate
     }
 
-    /// The composite `src\u{1}label\u{1}dst` text.
+    /// The composite `src\u{1}label\u{1}dst` text (or with `\u{1}edge_id` when non-empty).
     pub fn as_str(&self) -> &str {
         &self.rendered
     }
@@ -100,9 +106,18 @@ impl RowId {
         Self::Row(identity)
     }
 
-    /// Name a graph edge by its `(src, label, dst)` triple and its endpoints'
-    /// bound surrogates.
+    /// Name a graph edge by its `(src, label, dst)` triple (`edge_id = ""`) and
+    /// its endpoints' bound surrogates.
     pub fn edge<S: Into<String>>(endpoints: EdgeEndpoints<S>, label: impl Into<String>) -> Self {
+        Self::edge_with_id(endpoints, label, "")
+    }
+
+    /// Name a graph edge including an explicit `edge_id`.
+    pub fn edge_with_id<S: Into<String>>(
+        endpoints: EdgeEndpoints<S>,
+        label: impl Into<String>,
+        edge_id: impl Into<String>,
+    ) -> Self {
         let EdgeEndpoints {
             src,
             src_surrogate,
@@ -112,11 +127,13 @@ impl RowId {
         let src = src.into();
         let label = label.into();
         let dst = dst.into();
-        let rendered = crate::event::graph_cdc::edge_row_id(&src, &label, &dst);
+        let edge_id = edge_id.into();
+        let rendered = crate::event::graph_cdc::edge_row_id_with_id(&src, &label, &dst, &edge_id);
         Self::Edge(Box::new(EdgeRowId {
             src,
             label,
             dst,
+            edge_id,
             src_surrogate,
             dst_surrogate,
             rendered,

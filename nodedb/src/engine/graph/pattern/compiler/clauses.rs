@@ -83,31 +83,29 @@ fn parse_comparison_predicate(text: &str) -> crate::Result<WherePredicate> {
     let lhs = text[..pos].trim();
     let rhs = text[pos + op_str.len()..].trim();
 
+    if let Some(binding) = parse_id_call(lhs) {
+        let (value, rhs_is_id) = parse_id_rhs(rhs)?;
+        return Ok(WherePredicate::Id {
+            binding: binding.to_string(),
+            op,
+            value,
+            rhs_is_id,
+        });
+    }
+
     let is_name = |s: &str| !s.is_empty() && s.bytes().all(is_word_byte);
     let (binding, field) = match lhs.split_once('.') {
         Some((b, f)) if is_name(b) && is_name(f) => (b.to_string(), f.to_string()),
         None if is_name(lhs) => (lhs.to_string(), String::new()),
         _ => {
             return Err(bad(format!(
-                "MATCH: WHERE left side must be <binding> or <binding>.<field>, found '{lhs}'"
+                "MATCH: WHERE left side must be <binding>, <binding>.<field>, or id(<binding>), \
+                 found '{lhs}'"
             )));
         }
     };
 
-    let literal = if rhs.starts_with('\'') {
-        single_quoted(rhs)
-    } else if let Some(rest) = rhs.strip_prefix('"') {
-        rest.strip_suffix('"')
-            .filter(|inner| !inner.contains('"'))
-            .map(str::to_string)
-    } else {
-        (!rhs.is_empty() && !rhs.contains(char::is_whitespace)).then(|| rhs.to_string())
-    };
-    let value = literal.ok_or_else(|| {
-        bad(format!(
-            "MATCH: WHERE value must be one literal or word, found '{rhs}'"
-        ))
-    })?;
+    let value = parse_rhs_literal(rhs)?;
 
     Ok(if op == ComparisonOp::Eq {
         WherePredicate::Equals {
@@ -123,6 +121,33 @@ fn parse_comparison_predicate(text: &str) -> crate::Result<WherePredicate> {
             value,
         }
     })
+}
+
+fn parse_rhs_literal(rhs: &str) -> crate::Result<String> {
+    let literal = if rhs.starts_with('\'') {
+        single_quoted(rhs)
+    } else if let Some(rest) = rhs.strip_prefix('"') {
+        rest.strip_suffix('"')
+            .filter(|inner| !inner.contains('"'))
+            .map(str::to_string)
+    } else {
+        (!rhs.is_empty() && !rhs.contains(char::is_whitespace)).then(|| rhs.to_string())
+    };
+    literal.ok_or_else(|| {
+        bad(format!(
+            "MATCH: WHERE value must be one literal or word, found '{rhs}'"
+        ))
+    })
+}
+
+fn parse_id_rhs(rhs: &str) -> crate::Result<(String, bool)> {
+    if !rhs.starts_with('\'')
+        && !rhs.starts_with('"')
+        && let Some(other) = parse_id_call(rhs)
+    {
+        return Ok((other.to_string(), true));
+    }
+    Ok((parse_rhs_literal(rhs)?, false))
 }
 
 /// Parse the RETURN section into columns and the DISTINCT flag. `*` means

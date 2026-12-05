@@ -22,10 +22,10 @@ use crate::wal::{NodeLabelRedo, RedoSubRecord};
 use super::edge_ordinal::EdgeOrdinals;
 use super::sink::OpSink;
 
-/// Edge identity key: `(collection, src_id, label, dst_id)`. Scoped by
+/// Edge identity key: `(collection, src_id, label, dst_id, edge_id)`. Scoped by
 /// collection because `entry.rs` collects surrogates for every touched
 /// collection into one map before calling this serializer per collection.
-pub(super) type EdgeIdentityKey = (String, String, String, String);
+pub(super) type EdgeIdentityKey = (String, String, String, String, String);
 
 /// Append the redo sub-records for every graph edge post-image staged in
 /// `overlay` for `coll_key` to `ops`: every put, then every delete, each in
@@ -47,6 +47,7 @@ pub(super) fn serialize_graph_collection(
             src,
             label,
             dst,
+            edge_id,
             properties,
             valid,
         } = edge?
@@ -55,7 +56,7 @@ pub(super) fn serialize_graph_collection(
         };
         ops.push(edge_put_record(
             collection,
-            (src, label, dst),
+            (src, label, dst, edge_id),
             properties,
             valid,
             edge_surrogates,
@@ -63,12 +64,18 @@ pub(super) fn serialize_graph_collection(
         )?);
     }
     for edge in overlay.iter_staged_edges(coll_key) {
-        let StagedEdge::Tombstone { src, label, dst } = edge? else {
+        let StagedEdge::Tombstone {
+            src,
+            label,
+            dst,
+            edge_id,
+        } = edge?
+        else {
             continue;
         };
         ops.push(edge_delete_record(
             collection,
-            (src, label, dst),
+            (src, label, dst, edge_id),
             edge_surrogates,
             ordinals,
         )?);
@@ -79,7 +86,7 @@ pub(super) fn serialize_graph_collection(
 /// The redo `Put` of one staged edge.
 fn edge_put_record(
     collection: &str,
-    (src, label, dst): (String, String, String),
+    (src, label, dst, edge_id): (String, String, String, String),
     properties: Vec<u8>,
     valid: EdgeValidTime,
     edge_surrogates: &BTreeMap<EdgeIdentityKey, (u32, u32)>,
@@ -90,14 +97,16 @@ fn edge_put_record(
         src.clone(),
         label.clone(),
         dst.clone(),
+        edge_id.clone(),
     );
     let (src_surrogate, dst_surrogate) = bound_endpoints(edge_surrogates, &identity_key, "put")?;
-    let stamp = ordinals.for_edge(collection, &src, &label, &dst)?;
+    let stamp = ordinals.for_edge(collection, &src, &label, &dst, &edge_id)?;
     let payload = zerompk::to_msgpack_vec(&crate::wal::EdgePutRedo {
         collection: collection.to_string(),
         src_id: src,
         label,
         dst_id: dst,
+        edge_id,
         properties,
         src_surrogate,
         dst_surrogate,
@@ -119,7 +128,7 @@ fn edge_put_record(
 /// The redo `Delete` of one staged edge tombstone.
 fn edge_delete_record(
     collection: &str,
-    (src, label, dst): (String, String, String),
+    (src, label, dst, edge_id): (String, String, String, String),
     edge_surrogates: &BTreeMap<EdgeIdentityKey, (u32, u32)>,
     ordinals: &EdgeOrdinals<'_>,
 ) -> crate::Result<RedoSubRecord> {
@@ -128,14 +137,16 @@ fn edge_delete_record(
         src.clone(),
         label.clone(),
         dst.clone(),
+        edge_id.clone(),
     );
     let (src_surrogate, dst_surrogate) = bound_endpoints(edge_surrogates, &identity_key, "delete")?;
-    let stamp = ordinals.for_edge(collection, &src, &label, &dst)?;
+    let stamp = ordinals.for_edge(collection, &src, &label, &dst, &edge_id)?;
     let payload = zerompk::to_msgpack_vec(&crate::wal::EdgeDeleteRedo {
         collection: collection.to_string(),
         src_id: src,
         label,
         dst_id: dst,
+        edge_id,
         src_surrogate,
         dst_surrogate,
         system_from: Some(stamp.system_from),
@@ -159,11 +170,11 @@ fn bound_endpoints(
     verb: &str,
 ) -> crate::Result<(u32, u32)> {
     let unbound = || {
-        let (collection, src, label, dst) = identity_key;
+        let (collection, src, label, dst, edge_id) = identity_key;
         crate::Error::Internal {
             detail: format!(
                 "graph resolve: staged edge {verb} '{collection}'/'{src}'-'{label}'->'{dst}' \
-                 has no bound endpoint surrogates"
+                 (id='{edge_id}') has no bound endpoint surrogates"
             ),
         }
     };
@@ -263,6 +274,7 @@ pub(super) fn classify_graph_op(
             src_id,
             label,
             dst_id,
+            edge_id,
             src_surrogate,
             dst_surrogate,
             ..
@@ -274,6 +286,7 @@ pub(super) fn classify_graph_op(
                     src_id.clone(),
                     label.clone(),
                     dst_id.clone(),
+                    edge_id.clone(),
                 ),
                 (src_surrogate.as_u32(), dst_surrogate.as_u32()),
             );
@@ -288,6 +301,7 @@ pub(super) fn classify_graph_op(
                         edge.src_id.clone(),
                         edge.label.clone(),
                         edge.dst_id.clone(),
+                        edge.edge_id.clone(),
                     ),
                     (edge.src_surrogate.as_u32(), edge.dst_surrogate.as_u32()),
                 );
@@ -302,6 +316,7 @@ pub(super) fn classify_graph_op(
             src_id,
             label,
             dst_id,
+            edge_id,
             src_surrogate,
             dst_surrogate,
             ..
@@ -313,6 +328,7 @@ pub(super) fn classify_graph_op(
                     src_id.clone(),
                     label.clone(),
                     dst_id.clone(),
+                    edge_id.clone(),
                 ),
                 (src_surrogate.as_u32(), dst_surrogate.as_u32()),
             );
@@ -327,6 +343,7 @@ pub(super) fn classify_graph_op(
                         edge.src_id.clone(),
                         edge.label.clone(),
                         edge.dst_id.clone(),
+                        edge.edge_id.clone(),
                     ),
                     (edge.src_surrogate.as_u32(), edge.dst_surrogate.as_u32()),
                 );
@@ -454,6 +471,7 @@ mod tests {
                 "a".to_string(),
                 "knows".to_string(),
                 "b".to_string(),
+                String::new(),
             ),
             (10u32, 20u32),
         );
@@ -520,6 +538,7 @@ mod tests {
                 "a".to_string(),
                 "knows".to_string(),
                 "b".to_string(),
+                String::new(),
             ),
             (10u32, 20u32),
         );
@@ -563,6 +582,7 @@ mod tests {
             "a".to_string(),
             "knows".to_string(),
             "b".to_string(),
+            String::new(),
         );
         for surrogates in [
             BTreeMap::new(),
@@ -602,6 +622,7 @@ mod tests {
                     s.to_string(),
                     "l".to_string(),
                     d.to_string(),
+                    String::new(),
                 ),
                 (1u32, 2u32),
             );

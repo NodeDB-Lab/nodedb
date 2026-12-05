@@ -13,9 +13,9 @@ use std::collections::HashSet;
 
 use nodedb_types::Value;
 
-use super::super::ast::ComparisonOp;
+use super::super::ast::{ComparisonOp, parse_id_call};
 use super::predicates::{DocumentCut, PropertyLookup};
-use super::row::{Bound, edge_properties, lookup};
+use super::row::{Bound, edge_id, edge_properties, lookup};
 use super::types::BindingRow;
 
 /// Where a query's tail finds the stored document of a node.
@@ -112,6 +112,35 @@ impl QueryTail<'_> {
                      captured properties"
                 ),
             }),
+        }
+    }
+
+    /// Resolve `id(<binding>)` on `row`. For an edge variable returns the
+    /// edge's explicit `edge_id` (`""` for default simple edges); for a node
+    /// variable returns the node identity string. Returns `None` when unbound
+    /// or `Null`.
+    pub(super) fn id_value(&self, row: &BindingRow, binding: &str) -> Option<Value> {
+        match lookup(row, binding) {
+            Bound::Unbound | Bound::Null => None,
+            Bound::Text(text) => {
+                if !self.edge_vars.contains(binding) {
+                    return Some(Value::String(text.to_string()));
+                }
+                Some(Value::String(
+                    edge_id(row, binding).unwrap_or("").to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Evaluate a RETURN or ORDER BY expression: `id(var)`, `<var>.<field>`, or `<var>`.
+    pub(super) fn eval_expr(&self, row: &BindingRow, expr: &str) -> crate::Result<Option<Value>> {
+        if let Some(binding) = parse_id_call(expr) {
+            return Ok(self.id_value(row, binding));
+        }
+        match expr.split_once('.') {
+            Some((binding, field)) => self.property(row, binding, field),
+            None => Ok(row.get(expr).cloned()),
         }
     }
 }

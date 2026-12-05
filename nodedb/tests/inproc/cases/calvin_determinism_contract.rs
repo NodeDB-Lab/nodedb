@@ -407,6 +407,7 @@ fn graph_edge_put_byte_identical() {
                 src_id: format!("node-{i}"),
                 label: "REL".into(),
                 dst_id: format!("node-{}", i + 1),
+                edge_id: String::new(),
                 properties: Vec::new(),
                 src_surrogate: nodedb_types::Surrogate::new(i + 1),
                 dst_surrogate: nodedb_types::Surrogate::new(i + 2),

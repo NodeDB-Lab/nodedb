@@ -116,6 +116,7 @@ fn keys(n: usize) -> Vec<EdgeKey> {
             src: node(&format!("src{i}")),
             dst: node(&format!("dst{i}")),
             label: "L".to_string(),
+            edge_id: String::new(),
         })
         .collect()
 }
@@ -162,6 +163,7 @@ async fn put_batch_lands_every_edge_and_delete_batch_removes_them() {
         src: node("nobody"),
         dst: node("nowhere"),
         label: "L".to_string(),
+        edge_id: String::new(),
     });
     let delete = client.delete("nb_edges", doomed).await;
     assert_ok_count(&delete, 30, "a delete batch over 30 live edges");
@@ -279,4 +281,55 @@ async fn a_malformed_request_names_its_fault() {
         .await;
     let error = garbage.error.expect("an undecodable payload is refused");
     assert_eq!(error.code, "22P02", "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_edge_batches_coexist_and_delete_by_edge_id() {
+    let server = NativeTestServer::start().await;
+    let mut client = Client::connect(&server).await;
+    client.sql("CREATE COLLECTION nb_parallel").await;
+
+    let mut e1 = EdgeWrite::new(node("alice"), node("laptop"), "L").with_id("p1");
+    e1.properties = HashMap::from([("price".to_string(), Value::Integer(100))]);
+    let mut e2 = EdgeWrite::new(node("alice"), node("laptop"), "L").with_id("p2");
+    e2.properties = HashMap::from([("price".to_string(), Value::Integer(200))]);
+
+    let put = client.put("nb_parallel", vec![e1, e2]).await;
+    assert_ok_count(&put, 2, "put two parallel edges in one batch");
+
+    let stats_before = client
+        .sql("SHOW GRAPH STATS 'nb_parallel'")
+        .await
+        .rows
+        .expect("stats rows");
+    assert_eq!(stats_before[0][2], Value::String("2".into()));
+
+    // Targeted EdgeDeleteBatch removes only p1, leaving p2 intact.
+    let del = client
+        .delete(
+            "nb_parallel",
+            vec![EdgeKey::new(node("alice"), node("laptop"), "L").with_id("p1")],
+        )
+        .await;
+    assert_ok_count(&del, 1, "delete only p1");
+
+    let stats_after = client
+        .sql("SHOW GRAPH STATS 'nb_parallel'")
+        .await
+        .rows
+        .expect("stats rows");
+    assert_eq!(stats_after[0][2], Value::String("1".into()));
+
+    let remaining = client
+        .sql("MATCH (a)-[r:L]->(b) IN 'nb_parallel' RETURN id(r), r.price")
+        .await
+        .rows
+        .expect("match rows");
+    assert_eq!(
+        remaining,
+        vec![vec![
+            Value::String("p2".into()),
+            Value::String("200".into())
+        ]]
+    );
 }

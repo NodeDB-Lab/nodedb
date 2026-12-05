@@ -60,6 +60,7 @@ fn large_edge(len: usize) -> PhysicalPlan {
         src_id: "a".into(),
         label: "knows".into(),
         dst_id: "b".into(),
+        edge_id: String::new(),
         properties: vec![0x80; len],
         src_surrogate: Surrogate::new(1),
         dst_surrogate: Surrogate::new(2),

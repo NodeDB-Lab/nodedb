@@ -379,6 +379,7 @@ mod lockstep_tests {
             src_id: src.to_owned(),
             label: "L".to_owned(),
             dst_id: dst.clone(),
+            edge_id: String::new(),
             properties: Vec::new(),
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),

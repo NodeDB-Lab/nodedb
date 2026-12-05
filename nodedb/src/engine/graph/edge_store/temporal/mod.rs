@@ -36,7 +36,8 @@ pub use collection_scan::CutEdge;
 pub use cut::{EdgeCutInstall, EdgeFlip};
 pub use keys::{
     EdgeRef, GDPR_ERASURE_SENTINEL, SYSTEM_TIME_WIDTH, TOMBSTONE_SENTINEL, edge_version_prefix,
-    is_gdpr_erasure, is_sentinel, is_tombstone, parse_versioned_edge_key, versioned_edge_key,
+    edge_version_prefix_with_id, is_gdpr_erasure, is_sentinel, is_tombstone,
+    parse_versioned_edge_key, versioned_edge_key, versioned_edge_key_with_id,
 };
 pub use newest::EdgeHomeNewest;
 pub use payload::EdgeValuePayload;

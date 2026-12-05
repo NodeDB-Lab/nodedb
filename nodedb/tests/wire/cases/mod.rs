@@ -183,6 +183,7 @@ mod graph_match_multicore_properties;
 mod graph_match_property_projection;
 mod graph_match_return_duplicates;
 mod graph_match_unnamed_chain;
+mod graph_parallel_edges_517;
 mod graph_rag_fusion;
 mod graph_rag_fusion_isolation;
 mod graph_rag_fusion_naming;

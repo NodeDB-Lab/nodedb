@@ -9,6 +9,14 @@ mod entry;
 mod join;
 mod msgpack;
 pub(super) mod triple;
+#[cfg(test)]
+mod triple_frontier_tests;
+#[cfg(test)]
+mod triple_parallel_tests;
+#[cfg(test)]
+mod triple_prop_tests;
+#[cfg(test)]
+pub(super) mod triple_tests;
 
 pub use ctx::MatchExecCtx;
 pub use entry::execute;

@@ -147,7 +147,7 @@ impl CoreLoop {
         };
         let labels: Vec<&str> = edge_labels.iter().map(String::as_str).collect();
         // A tenant with no CSR partition still walks its staged edges.
-        let edges: Vec<(String, String, String)> = CsrIndex::subgraph_on(
+        let edges: Vec<(String, String, String, String)> = CsrIndex::subgraph_with_ids_on(
             csr,
             &refs,
             &labels,
@@ -159,10 +159,11 @@ impl CoreLoop {
         let result: Vec<_> = edges
             .iter()
             .map(
-                |(s, l, d)| crate::data::executor::response_codec::SubgraphEdge {
+                |(s, l, d, eid)| crate::data::executor::response_codec::SubgraphEdge {
                     src: s.as_str(),
                     label: l.as_str(),
                     dst: d.as_str(),
+                    id: (!eid.is_empty()).then_some(eid.as_str()),
                 },
             )
             .collect();

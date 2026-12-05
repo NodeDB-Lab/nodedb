@@ -102,7 +102,7 @@ impl CoreLoop {
 
         let entries: Vec<super::super::response_codec::NeighborEntry<'_>> = edges
             .iter()
-            .map(|(src, label, dst)| {
+            .map(|(src, label, dst, edge_id)| {
                 let opposite = if src == node_id {
                     dst.as_str()
                 } else {
@@ -111,6 +111,7 @@ impl CoreLoop {
                 super::super::response_codec::NeighborEntry {
                     label: label.as_str(),
                     node: opposite,
+                    id: (!edge_id.is_empty()).then_some(edge_id.as_str()),
                 }
             })
             .collect();

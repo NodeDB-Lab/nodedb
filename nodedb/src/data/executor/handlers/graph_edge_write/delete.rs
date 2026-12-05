@@ -51,12 +51,16 @@ impl CoreLoop {
             src_id,
             label,
             dst_id,
+            edge_id,
             src_surrogate,
             dst_surrogate,
             rls_write_check,
         } = params;
-        debug!(core = self.core_id, tid, %collection, %src_id, %label, %dst_id, "edge delete");
+        debug!(core = self.core_id, tid, %collection, %src_id, %label, %dst_id, %edge_id, "edge delete");
         let database_id = task.request.database_id.as_u64();
+        if let Err(refusal) = crate::data::executor::row_image_limit::check_edge_id(edge_id) {
+            return self.response_error(task, refusal);
+        }
         // Both endpoints carry the surrogate their coordinator bound.
         for surrogate in [src_surrogate, dst_surrogate] {
             if let Some(refusal) =
@@ -71,13 +75,14 @@ impl CoreLoop {
         // The pre-image is always read: the RLS write gate needs it for any
         // non-admit-all policy. A pre-image read error refuses the delete:
         // read as absent, it would admit the delete without the policy.
-        let old_properties = match self.edge_store.get_edge(
+        let old_properties = match self.edge_store.get_edge_with_id(
             database_id,
             TenantId::new(tid),
             collection,
             src_id,
             label,
             dst_id,
+            edge_id,
         ) {
             Ok(properties) => properties,
             Err(e) => return self.response_error(task, ErrorCode::from(e)),
@@ -105,6 +110,7 @@ impl CoreLoop {
             src_id,
             label,
             dst_id,
+            edge_id,
         };
         // The CSR state a reversal puts back: a transaction rollback, or the
         // reversal of a tombstone the CSR refuses below.
@@ -118,7 +124,8 @@ impl CoreLoop {
                 src_id,
                 label,
                 dst_id,
-            ),
+            )
+            .with_id(edge_id),
             stamp,
             owns_logical_edge_stats(task, src_id),
         ) {
@@ -139,7 +146,7 @@ impl CoreLoop {
                 if let Err(e) = self.mirror_edge_csr(
                     database_id,
                     tid,
-                    (src_id, label, dst_id),
+                    (src_id, label, dst_id, edge_id),
                     collection,
                     current.as_deref(),
                 ) {
@@ -155,7 +162,9 @@ impl CoreLoop {
                 if removed_live {
                     self.count_edge_removed(task, src_id);
                 }
-                if let Err(e) = self.note_edge_write(task, tid, collection, src_id, label, dst_id) {
+                if let Err(e) =
+                    self.note_edge_write(task, tid, collection, src_id, label, dst_id, edge_id)
+                {
                     return self.response_error(task, e);
                 }
                 // CDC: emit after `note_edge_write` so the event LSN matches
@@ -167,6 +176,7 @@ impl CoreLoop {
                         src_id,
                         label,
                         dst_id,
+                        edge_id,
                         src_surrogate,
                         dst_surrogate,
                         op: crate::event::WriteOp::Delete,
@@ -182,6 +192,7 @@ impl CoreLoop {
                         src_id: src_id.to_string(),
                         label: label.to_string(),
                         dst_id: dst_id.to_string(),
+                        edge_id: edge_id.to_string(),
                         src_surrogate: src_surrogate.as_u32(),
                         dst_surrogate: dst_surrogate.as_u32(),
                         system_from: Some(ord),
@@ -240,6 +251,7 @@ mod tests {
                         src_id: "a",
                         label: "KNOWS",
                         dst_id: "b",
+                        edge_id: "",
                         properties: &owner_properties("alice"),
                         src_surrogate: Surrogate::new(1),
                         dst_surrogate: Surrogate::new(2),
@@ -261,6 +273,7 @@ mod tests {
                 src_id: "a",
                 label: "KNOWS",
                 dst_id: "b",
+                edge_id: "",
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),
                 rls_write_check: &check,
@@ -300,6 +313,7 @@ mod tests {
                         src_id: "a",
                         label: "KNOWS",
                         dst_id: "b",
+                        edge_id: "",
                         properties: &owner_properties("alice"),
                         src_surrogate: Surrogate::new(1),
                         dst_surrogate: Surrogate::new(2),
@@ -321,6 +335,7 @@ mod tests {
                 src_id: "a",
                 label: "KNOWS",
                 dst_id: "b",
+                edge_id: "",
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),
                 rls_write_check: &check,
@@ -344,6 +359,7 @@ mod tests {
                 src_id: "ghost-a",
                 label: "KNOWS",
                 dst_id: "ghost-b",
+                edge_id: "",
                 src_surrogate: Surrogate::new(3),
                 dst_surrogate: Surrogate::new(4),
                 rls_write_check: &no_policy,
@@ -376,6 +392,7 @@ mod tests {
                         src_id: "a",
                         label: "KNOWS",
                         dst_id: "b",
+                        edge_id: "",
                         properties: b"",
                         src_surrogate: Surrogate::new(1),
                         dst_surrogate: Surrogate::new(2),
@@ -401,6 +418,7 @@ mod tests {
                 src_id: "a",
                 label: "KNOWS",
                 dst_id: "b",
+                edge_id: "",
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),
                 rls_write_check: &no_policy,

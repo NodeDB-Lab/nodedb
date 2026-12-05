@@ -318,13 +318,15 @@ impl CoreLoop {
         edges: &[RestoredEdgeVersion],
         ops: &mut dyn OpSink,
     ) -> crate::Result<()> {
-        let mut newest: BTreeMap<(&str, &str, &str, &str), &RestoredEdgeVersion> = BTreeMap::new();
+        let mut newest: BTreeMap<(&str, &str, &str, &str, &str), &RestoredEdgeVersion> =
+            BTreeMap::new();
         for edge in edges {
             let key = (
                 edge.collection.as_str(),
                 edge.src_id.as_str(),
                 edge.label.as_str(),
                 edge.dst_id.as_str(),
+                edge.edge_id.as_str(),
             );
             let newer = newest
                 .get(&key)
@@ -333,7 +335,7 @@ impl CoreLoop {
                 newest.insert(key, edge);
             }
         }
-        for ((collection, src, label, dst), edge) in newest {
+        for ((collection, src, label, dst, edge_id), edge) in newest {
             let dest_newest = self.edge_store.latest_version_ordinal_of_other_writes(
                 EdgeRef::new(
                     scope.database_id,
@@ -342,7 +344,8 @@ impl CoreLoop {
                     src,
                     label,
                     dst,
-                ),
+                )
+                .with_id(edge_id),
                 scope.edge_apply(),
             )?;
             // Every version of the edge travels in this batch, so a version

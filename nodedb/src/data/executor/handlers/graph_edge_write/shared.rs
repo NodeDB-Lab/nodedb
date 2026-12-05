@@ -40,6 +40,7 @@ pub(in crate::data::executor) struct EdgePutParams<'a> {
     pub src_id: &'a str,
     pub label: &'a str,
     pub dst_id: &'a str,
+    pub edge_id: &'a str,
     pub properties: &'a [u8],
     pub src_surrogate: nodedb_types::Surrogate,
     pub dst_surrogate: nodedb_types::Surrogate,
@@ -57,6 +58,7 @@ pub(in crate::data::executor) struct EdgeDeleteParams<'a> {
     pub src_id: &'a str,
     pub label: &'a str,
     pub dst_id: &'a str,
+    pub edge_id: &'a str,
     /// The endpoints' bound identities, carried onto the delete's CDC event.
     pub src_surrogate: nodedb_types::Surrogate,
     pub dst_surrogate: nodedb_types::Surrogate,
@@ -92,21 +94,21 @@ impl CoreLoop {
         )
     }
 
-    /// Bring the CSR edge `(src, label, dst)` of `collection` to what the
-    /// edge store resolves it to after a write: live with the weight in
+    /// Bring the CSR edge `(src, label, dst, edge_id)` of `collection` to what
+    /// the edge store resolves it to after a write: live with the weight in
     /// `current`, or absent.
     pub(in crate::data::executor) fn mirror_edge_csr(
         &mut self,
         database_id: u64,
         tid: u64,
-        edge: (&str, &str, &str),
+        edge: (&str, &str, &str, &str),
         collection: &str,
         current: Option<&[u8]>,
     ) -> Result<(), nodedb_graph::GraphError> {
-        let (src_id, label, dst_id) = edge;
+        let (src_id, label, dst_id, edge_id) = edge;
         let weight = current.map(crate::engine::graph::csr::extract_weight_from_properties);
         self.csr_partition_mut(database_id, tid)
-            .restore_edge_in_collection(src_id, label, dst_id, collection, weight)
+            .restore_edge_with_id_in_collection(src_id, label, dst_id, edge_id, collection, weight)
     }
 
     /// Take back an edge write the CSR refused. The edge store already holds
@@ -157,7 +159,9 @@ impl CoreLoop {
     }
 
     /// Record a committed edge write's version, keyed by the edge's
-    /// `(src, label, dst)` identity, if a WAL LSN was threaded onto the task.
+    /// `(src, label, dst, edge_id)` identity, if a WAL LSN was threaded onto
+    /// the task.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::data::executor) fn note_edge_write(
         &mut self,
         task: &ExecutionTask,
@@ -166,6 +170,7 @@ impl CoreLoop {
         src_id: &str,
         label: &str,
         dst_id: &str,
+        edge_id: &str,
     ) -> crate::Result<()> {
         let Some(stamp) = self.task_write_stamp(task) else {
             return Ok(());
@@ -179,6 +184,7 @@ impl CoreLoop {
                     src: Box::from(src_id),
                     label: Box::from(label),
                     dst: Box::from(dst_id),
+                    edge_id: Box::from(edge_id),
                 },
             ),
             stamp,

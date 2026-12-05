@@ -389,6 +389,7 @@ mod tests {
                 src_id: "a".into(),
                 label: "L".into(),
                 dst_id: "b".into(),
+                edge_id: String::new(),
                 properties: Vec::new(),
                 src_surrogate: 1,
                 dst_surrogate: 2,

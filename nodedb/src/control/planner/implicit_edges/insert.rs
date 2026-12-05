@@ -165,6 +165,7 @@ pub async fn append_implicit_edge_tasks(
                 src_id: edge.src,
                 label: edge.label,
                 dst_id: edge.dst,
+                edge_id: String::new(),
                 properties,
                 src_surrogate,
                 dst_surrogate,

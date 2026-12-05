@@ -20,12 +20,16 @@
 //! answer is the same whatever order a core applied the transactions in.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use redb::{
     ReadOnlyTable, ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction,
 };
 
-use super::keys::{EdgeRef, SYSTEM_TIME_WIDTH, edge_version_prefix, versioned_edge_key};
+use super::keys::{
+    EdgeRef, SYSTEM_TIME_WIDTH, edge_version_prefix_with_id, is_legacy_versioned_edge_key,
+    legacy_edge_version_prefix, legacy_versioned_edge_key, versioned_edge_key_with_id,
+};
 use crate::engine::graph::edge_store::store::redb_err;
 
 /// Key shape every edge-store table shares: `(database, tenant, composite)`.
@@ -237,6 +241,122 @@ where
     }
 }
 
+type RevVersionIter<'a> =
+    std::iter::Peekable<std::iter::Rev<redb::Range<'a, StoreKey, &'static [u8]>>>;
+
+fn peek_version_sys<'a>(
+    iter: &mut RevVersionIter<'a>,
+    parse_sys: impl Fn(&str) -> Option<i64>,
+) -> crate::Result<Option<i64>> {
+    loop {
+        let parsed = match iter.peek() {
+            None => return Ok(None),
+            Some(Ok((k, _))) => parse_sys(k.value().2),
+            Some(Err(_)) => None,
+        };
+        if let Some(sys) = parsed {
+            return Ok(Some(sys));
+        }
+        if let Some(Err(e)) = iter.next() {
+            return Err(redb_err("edge version iter", e));
+        }
+    }
+}
+
+/// Walk stored versions of `edge` with `system_from <= upper_sys` in descending
+/// `system_from` order. Reads both the current 6-part key range and, when
+/// `edge.edge_id` is empty, legacy 5-part keys.
+pub(in crate::engine::graph::edge_store) fn for_each_edge_version_rev<E, T>(
+    edges: &E,
+    edge: &EdgeRef<'_>,
+    upper_sys: i64,
+    mut visit: impl FnMut(&str, i64, &[u8]) -> crate::Result<ControlFlow<T>>,
+) -> crate::Result<Option<T>>
+where
+    E: ReadableTable<StoreKey, &'static [u8]>,
+{
+    let d = edge.db.as_u64();
+    let t = edge.tid.as_u64();
+    let p6 = edge_version_prefix_with_id(
+        edge.collection,
+        edge.src,
+        edge.label,
+        edge.dst,
+        edge.edge_id,
+    );
+    let u6 = versioned_edge_key_with_id(
+        edge.collection,
+        edge.src,
+        edge.label,
+        edge.dst,
+        edge.edge_id,
+        upper_sys,
+    )?;
+    let mut r6 = edges
+        .range((d, t, p6.as_str())..=(d, t, u6.as_str()))
+        .map_err(|e| redb_err("edge version range", e))?
+        .rev()
+        .peekable();
+
+    let (p5, u5);
+    let mut r5 = if edge.edge_id.is_empty() {
+        p5 = legacy_edge_version_prefix(edge.collection, edge.src, edge.label, edge.dst);
+        u5 = legacy_versioned_edge_key(edge.collection, edge.src, edge.label, edge.dst, upper_sys)?;
+        Some(
+            edges
+                .range((d, t, p5.as_str())..=(d, t, u5.as_str()))
+                .map_err(|e| redb_err("legacy edge version range", e))?
+                .rev()
+                .peekable(),
+        )
+    } else {
+        None
+    };
+
+    let parse6 = |composite: &str| {
+        composite
+            .strip_prefix(p6.as_str())
+            .and_then(|suffix| suffix.parse::<i64>().ok())
+    };
+    let parse5 = |composite: &str| {
+        if !is_legacy_versioned_edge_key(composite) {
+            return None;
+        }
+        composite
+            .rsplit_once('\x00')
+            .and_then(|(_, suffix)| suffix.parse::<i64>().ok())
+    };
+
+    loop {
+        let s6 = peek_version_sys(&mut r6, parse6)?;
+        let s5 = match r5.as_mut() {
+            Some(iter5) => peek_version_sys(iter5, parse5)?,
+            None => None,
+        };
+        let entry = match (s6, s5) {
+            (None, None) => return Ok(None),
+            (Some(a), Some(b)) if b > a => r5.as_mut().and_then(|i| i.next()),
+            (Some(_), _) => r6.next(),
+            (None, Some(_)) => r5.as_mut().and_then(|i| i.next()),
+        };
+        let Some(entry) = entry else {
+            continue;
+        };
+        let (key, value) = entry.map_err(|e| redb_err("edge version iter", e))?;
+        let composite = key.value().2;
+        let sys = match composite
+            .rsplit_once('\x00')
+            .and_then(|(_, s)| s.parse::<i64>().ok())
+        {
+            Some(sys) => sys,
+            None => continue,
+        };
+        if let ControlFlow::Break(result) = visit(composite, sys, value.value())? {
+            return Ok(Some(result));
+        }
+    }
+}
+
 /// The version of `edge` a read at `as_of` resolves to: the newest at or
 /// below `as_of` that the cuts leave visible, as `(system_from, bytes)`.
 /// The bytes are a payload or a sentinel. `None` when no version qualifies.
@@ -251,28 +371,14 @@ where
     C: ReadableTable<StoreKey, ()>,
     A: ReadableTable<StoreKey, i64>,
 {
-    let prefix = edge_version_prefix(edge.collection, edge.src, edge.label, edge.dst);
-    let upper = versioned_edge_key(edge.collection, edge.src, edge.label, edge.dst, as_of)?;
     let d = edge.db.as_u64();
     let t = edge.tid.as_u64();
-    let range = edges
-        .range((d, t, prefix.as_str())..=(d, t, upper.as_str()))
-        .map_err(|e| redb_err("visible version range", e))?;
-    for entry in range.rev() {
-        let (key, value) = entry.map_err(|e| redb_err("visible version iter", e))?;
-        let composite = key.value().2;
-        let Some(system_from) = composite
-            .strip_prefix(prefix.as_str())
-            .and_then(|suffix| suffix.parse::<i64>().ok())
-        else {
-            continue;
-        };
+    for_each_edge_version_rev(edges, edge, as_of, |composite, system_from, bytes| {
         if visibility.hidden(d, t, edge.collection, composite, system_from, as_of)? {
-            continue;
+            return Ok(ControlFlow::Continue(()));
         }
-        return Ok(Some((system_from, value.value().to_vec())));
-    }
-    Ok(None)
+        Ok(ControlFlow::Break((system_from, bytes.to_vec())))
+    })
 }
 
 #[cfg(test)]

@@ -741,6 +741,7 @@ mod tests {
             src_id: "a".into(),
             label: "knows".into(),
             dst_id: "b".into(),
+            edge_id: String::new(),
             properties: b"{}".to_vec(),
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),

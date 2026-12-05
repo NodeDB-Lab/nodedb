@@ -95,6 +95,7 @@ impl EdgeUnit {
                     + version.src_id.len()
                     + version.label.len()
                     + version.dst_id.len()
+                    + version.edge_id.len()
                     + version.properties.as_ref().map_or(0, Vec::len)
             })
             .sum::<usize>()
@@ -108,6 +109,7 @@ impl EdgeUnit {
                 && first.src_id == version.src_id
                 && first.label == version.label
                 && first.dst_id == version.dst_id
+                && first.edge_id == version.edge_id
         })
     }
 }

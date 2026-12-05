@@ -119,9 +119,9 @@ pub(in crate::engine::graph::pattern::executor) fn bind_unnamed_destination(
 }
 
 /// Record every unnamed part of `triple` that a match crossed: an unnamed
-/// source or destination, and the label of an edge that has neither a
-/// variable nor a type. `label` is `None` for a variable-length edge, which
-/// crosses no single label.
+/// source or destination, the label of an edge that has neither a variable nor
+/// a type, and any non-empty `edge_id` of an unnamed edge. `label` is `None`
+/// for a variable-length edge, which crosses no single edge.
 pub(in crate::engine::graph::pattern::executor) fn bind_unnamed_parts(
     row: &mut BindingRow,
     triple: &PatternTriple,
@@ -129,6 +129,7 @@ pub(in crate::engine::graph::pattern::executor) fn bind_unnamed_parts(
     src: &str,
     dst: &str,
     label: Option<&str>,
+    edge_id: Option<&str>,
 ) {
     bind_unnamed_source(row, triple, triple_idx, src);
     bind_unnamed_destination(row, triple, triple_idx, dst);
@@ -137,5 +138,11 @@ pub(in crate::engine::graph::pattern::executor) fn bind_unnamed_parts(
         && triple.edge.edge_type.is_none()
     {
         bind_unnamed(row, triple_idx, Unnamed::Edge, label);
+    }
+    if let Some(eid) = edge_id
+        && !eid.is_empty()
+        && triple.edge.name.is_none()
+    {
+        bind_unnamed(row, triple_idx, Unnamed::EdgeId, eid);
     }
 }

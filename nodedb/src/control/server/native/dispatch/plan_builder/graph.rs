@@ -170,6 +170,10 @@ pub(crate) async fn build_edge_put(
         .ok_or_else(|| crate::Error::BadRequest {
             detail: "missing 'edge_type'".to_string(),
         })?;
+    let edge_id = fields.edge_id.clone().unwrap_or_default();
+    nodedb_types::id::validate_edge_id(&edge_id).map_err(|e| crate::Error::BadRequest {
+        detail: format!("invalid 'edge_id': {e}"),
+    })?;
     let properties = edge_properties_msgpack(fields.properties.as_ref())?;
     // The endpoint surrogates come from the collection home, the one place a
     // key's surrogate is minted (`surrogate_exchange::authority`).
@@ -179,6 +183,7 @@ pub(crate) async fn build_edge_put(
         src_id: src.clone(),
         label: label.clone(),
         dst_id: dst.clone(),
+        edge_id,
         properties,
         src_surrogate,
         dst_surrogate,
@@ -240,6 +245,10 @@ pub(crate) async fn build_edge_delete(
         .ok_or_else(|| crate::Error::BadRequest {
             detail: "missing 'edge_type'".to_string(),
         })?;
+    let edge_id = fields.edge_id.clone().unwrap_or_default();
+    nodedb_types::id::validate_edge_id(&edge_id).map_err(|e| crate::Error::BadRequest {
+        detail: format!("invalid 'edge_id': {e}"),
+    })?;
     // The endpoint surrogates come from the collection home, as for
     // `build_edge_put`, so a cross-shard delete dual-homes and locks against a
     // concurrent insert of the same edge.
@@ -249,6 +258,7 @@ pub(crate) async fn build_edge_delete(
         src_id: src.clone(),
         label: label.clone(),
         dst_id: dst.clone(),
+        edge_id,
         src_surrogate,
         dst_surrogate,
         // Filled by the RLS injection pass that runs over this plan before

@@ -6,17 +6,28 @@
 //! assignments. Each assignment is a row mapping variable names to node/edge IDs.
 
 pub(super) mod continuation;
+#[cfg(test)]
+mod continuation_tests;
 pub(super) mod core;
 pub(super) mod edge_props;
+#[cfg(test)]
+mod edge_props_tests;
 pub(super) mod expansion;
+#[cfg(test)]
+mod expansion_tests;
+pub(super) mod expansion_types;
 pub(super) mod late_tail;
 pub(super) mod order;
 pub(super) mod overlay_expand;
 pub(super) mod predicates;
+#[cfg(test)]
+mod predicates_tests;
 pub(super) mod properties;
 pub(super) mod row;
 pub(super) mod types;
 pub(super) mod varlen_named;
+#[cfg(test)]
+mod varlen_named_tests;
 
 #[cfg(test)]
 mod unnamed_chain_tests;

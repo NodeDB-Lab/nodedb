@@ -112,6 +112,7 @@ pub(super) fn parse_put_record(
             src_id,
             label,
             dst_id,
+            edge_id,
             properties,
             ..
         } = edge;
@@ -122,7 +123,7 @@ pub(super) fn parse_put_record(
             sequence: *sequence,
             collection: Arc::from(collection.as_str()),
             op: WriteOp::Insert,
-            row_id: RowId::edge(
+            row_id: RowId::edge_with_id(
                 EdgeEndpoints {
                     src: src_id,
                     src_surrogate,
@@ -130,6 +131,7 @@ pub(super) fn parse_put_record(
                     dst_surrogate,
                 },
                 label,
+                edge_id,
             ),
             lsn,
             record: Some(RecordPosition::first(lsn)),
@@ -309,6 +311,7 @@ pub(super) fn parse_delete_record(
             src_id,
             label,
             dst_id,
+            edge_id,
             ..
         } = edge;
         *sequence += 1;
@@ -316,7 +319,7 @@ pub(super) fn parse_delete_record(
             sequence: *sequence,
             collection: Arc::from(collection.as_str()),
             op: WriteOp::Delete,
-            row_id: RowId::edge(
+            row_id: RowId::edge_with_id(
                 EdgeEndpoints {
                     src: src_id,
                     src_surrogate,
@@ -324,6 +327,7 @@ pub(super) fn parse_delete_record(
                     dst_surrogate,
                 },
                 label,
+                edge_id,
             ),
             lsn,
             record: Some(RecordPosition::first(lsn)),

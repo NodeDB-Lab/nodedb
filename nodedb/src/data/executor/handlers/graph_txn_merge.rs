@@ -43,19 +43,26 @@ pub(in crate::data::executor) fn build_graph_overlay_delta(
     tenant: TenantId,
 ) -> crate::Result<GraphOverlayDelta> {
     let mut delta = GraphOverlayDelta::new();
-    for (src, label, dst) in overlay.all_staged_edges(database_id, tenant)? {
-        delta.stage_edge(&src, &label, &dst);
+    for (_coll, (src, label, dst, edge_id), props) in
+        overlay.staged_edge_puts(database_id, tenant)?
+    {
+        // Suppress any durable version of the same 5-tuple identity so updated
+        // properties/weights replace rather than duplicate it.
+        delta.stage_tombstone_with_id(&src, &label, &dst, &edge_id);
+        let weight = nodedb_graph::csr::weights::extract_weight_from_properties(&props);
+        delta.stage_edge_with_id(&src, &label, &dst, &edge_id, weight);
     }
-    for (src, label, dst) in overlay.all_tombstones(database_id, tenant)? {
-        delta.stage_tombstone(&src, &label, &dst);
+    for (src, label, dst, edge_id) in overlay.all_tombstones(database_id, tenant)? {
+        delta.stage_tombstone_with_id(&src, &label, &dst, &edge_id);
     }
     Ok(delta)
 }
 
 /// The property images of a transaction's staged edge puts, keyed by
-/// `(collection, src, label, dst)`, for a MATCH's relationship properties: a
-/// staged put's map replaces the stored one. `collection` limits the map to
-/// the MATCH's `IN '<collection>'`. `None` spans every collection.
+/// `(collection, src, label, dst, edge_id)`, for a MATCH's relationship
+/// properties: a staged put's map replaces the stored one. `collection`
+/// limits the map to the MATCH's `IN '<collection>'`. `None` spans every
+/// collection.
 pub(in crate::data::executor) fn staged_edge_property_map(
     overlay: &GraphTxnOverlay,
     database_id: DatabaseId,
@@ -66,12 +73,12 @@ pub(in crate::data::executor) fn staged_edge_property_map(
         .staged_edge_puts(database_id, tenant)?
         .into_iter()
         .filter(|(coll, _, _)| collection.is_none_or(|c| c == coll))
-        .map(|(coll, (src, label, dst), image)| ((coll, src, label, dst), image))
+        .map(|(coll, (src, label, dst, edge_id), image)| ((coll, src, label, dst, edge_id), image))
         .collect())
 }
 
 /// Merge a transaction's staged GRAPH edge writes into the durable `(label,
-/// node)` neighbours of `node_id` in `direction`.
+/// node, edge_id)` neighbours of `node_id` in `direction`.
 ///
 /// `durable_of` reads the durable neighbours of one orientation. Each pass
 /// merges through [`merge_staged_hop_pass`], so `scope.collection` limits
@@ -86,27 +93,30 @@ pub(in crate::data::executor) fn merge_graph_txn_overlay_neighbors(
     scope: &StagedHopScope<'_>,
     node_id: &str,
     direction: Direction,
-    durable_of: impl Fn(Direction) -> Vec<(String, String)>,
-) -> crate::Result<Vec<(String, String)>> {
-    let mut merged: Vec<(String, String)> = Vec::new();
+    durable_of: impl Fn(Direction) -> Vec<(String, String, String)>,
+) -> crate::Result<Vec<(String, String, String)>> {
+    let mut merged: Vec<(String, String, String)> = Vec::new();
     for &pass in Orientation::passes(direction) {
-        let durable = durable_of(pass.direction());
+        let durable: Vec<(String, String, String, f64)> = durable_of(pass.direction())
+            .into_iter()
+            .map(|(l, n, eid)| (l, n, eid, 1.0))
+            .collect();
         merged.extend(
             merge_staged_hop_pass(overlay, scope, node_id, pass, durable)?
                 .into_iter()
-                .filter(|(_, node, _)| pass.keeps_row(direction, node_id, node))
-                .map(|(label, node, _)| (label, node)),
+                .filter(|(_, node, _, _, _)| pass.keeps_row(direction, node_id, node))
+                .map(|(label, node, eid, _, _)| (label, node, eid)),
         );
     }
     Ok(merged)
 }
 
 /// Merge a transaction's staged edge writes in one collection into the
-/// durable `(src, label, dst)` edges of `node_id`, respecting `direction`
-/// and `edge_labels`. An empty `edge_labels` keeps every staged edge.
-/// Otherwise a staged edge whose label is any listed label passes. A staged
-/// tombstone removes a durable edge. A staged put adds an edge the durable
-/// list lacks. The result is sorted and holds no duplicates. Returns
+/// durable `(src, label, dst, edge_id)` edges of `node_id`, respecting
+/// `direction` and `edge_labels`. An empty `edge_labels` keeps every staged
+/// edge. Otherwise a staged edge whose label is any listed label passes. A
+/// staged tombstone removes a durable edge. A staged put adds an edge the
+/// durable list lacks. The result is sorted and holds no duplicates. Returns
 /// `durable` sorted when `overlay` is `None`.
 pub(in crate::data::executor) fn merge_graph_txn_overlay_collection_edges(
     overlay: Option<&GraphTxnOverlay>,
@@ -114,32 +124,32 @@ pub(in crate::data::executor) fn merge_graph_txn_overlay_collection_edges(
     node_id: &str,
     edge_labels: &[&str],
     direction: Direction,
-    durable: Vec<(String, String, String)>,
-) -> crate::Result<Vec<(String, String, String)>> {
-    let mut merged: std::collections::BTreeSet<(String, String, String)> =
+    durable: Vec<(String, String, String, String)>,
+) -> crate::Result<Vec<(String, String, String, String)>> {
+    let mut merged: std::collections::BTreeSet<(String, String, String, String)> =
         durable.into_iter().collect();
     let Some(overlay) = overlay else {
         return Ok(merged.into_iter().collect());
     };
     let mut kept = std::collections::BTreeSet::new();
-    for (src, label, dst) in merged {
-        if !overlay.is_edge_tombstoned(coll_key, &src, &label, &dst)? {
-            kept.insert((src, label, dst));
+    for (src, label, dst, edge_id) in merged {
+        if !overlay.is_edge_tombstoned_with_id(coll_key, &src, &label, &dst, &edge_id)? {
+            kept.insert((src, label, dst, edge_id));
         }
     }
     merged = kept;
     let label_matches = |label: &str| LabelFilter::keeps_name(edge_labels, label);
     if matches!(direction, Direction::Out | Direction::Both) {
-        for (label, dst, _) in overlay.edges_for_src(coll_key, node_id)? {
+        for (label, dst, edge_id, _) in overlay.edges_for_src_with_id(coll_key, node_id)? {
             if label_matches(&label) {
-                merged.insert((node_id.to_string(), label, dst));
+                merged.insert((node_id.to_string(), label, dst, edge_id));
             }
         }
     }
     if matches!(direction, Direction::In | Direction::Both) {
-        for (label, src, _) in overlay.edges_for_dst(coll_key, node_id)? {
+        for (label, src, edge_id, _) in overlay.edges_for_dst_with_id(coll_key, node_id)? {
             if label_matches(&label) {
-                merged.insert((src, label, node_id.to_string()));
+                merged.insert((src, label, node_id.to_string(), edge_id));
             }
         }
     }
@@ -159,16 +169,16 @@ pub(in crate::data::executor) struct StagedHopScope<'a> {
 }
 
 /// One neighbour row of an oriented pass after the staged merge:
-/// `(label, neighbour, staged properties)`. The staged properties are the
-/// map of a put this transaction staged for the crossed edge in the hop's
-/// collection, and `None` for a label-only hop.
-pub(in crate::data::executor) type StagedNeighbor = (String, String, Option<Vec<u8>>);
+/// `(label, neighbour, edge_id, weight, staged properties)`. The staged
+/// properties are the map of a put this transaction staged for the crossed
+/// edge in the hop's collection, and `None` for a label-only hop.
+pub(in crate::data::executor) type StagedNeighbor = (String, String, String, f64, Option<Vec<u8>>);
 
 /// Merge a transaction's staged edge writes into one oriented pass of a
 /// `NeighborsMulti` hop from `node`.
 ///
 /// - A durable edge the transaction tombstoned drops out.
-/// - A durable edge the transaction re-put carries the staged map.
+/// - A durable edge the transaction re-put carries the staged map (and its weight).
 /// - A staged put the durable list lacks joins, with its staged map, when
 ///   its label passes `scope.edge_labels`.
 pub(in crate::data::executor) fn merge_staged_hop_pass(
@@ -176,7 +186,7 @@ pub(in crate::data::executor) fn merge_staged_hop_pass(
     scope: &StagedHopScope<'_>,
     node: &str,
     pass: Orientation,
-    durable: Vec<(String, String)>,
+    durable: Vec<(String, String, String, f64)>,
 ) -> crate::Result<Vec<StagedNeighbor>> {
     let StagedHopScope {
         database_id,
@@ -186,58 +196,82 @@ pub(in crate::data::executor) fn merge_staged_hop_pass(
     } = *scope;
     let coll_key: Option<GraphCollKey> = collection.map(|c| (database_id, tenant, c.to_owned()));
     let mut merged: Vec<StagedNeighbor> = Vec::with_capacity(durable.len());
-    for (label, other) in durable {
+    for (label, other, edge_id, durable_weight) in durable {
         let (src, dst) = pass.endpoints(node, &other);
         let (tombstoned, staged) = match &coll_key {
             Some(key) => (
-                overlay.is_edge_tombstoned(key, src, &label, dst)?,
-                overlay.staged_edge_properties(key, src, &label, dst)?,
+                overlay.is_edge_tombstoned_with_id(key, src, &label, dst, &edge_id)?,
+                overlay.staged_edge_properties_with_id(key, src, &label, dst, &edge_id)?,
             ),
             None => (
-                overlay.is_edge_tombstoned_any_collection(database_id, tenant, src, &label, dst)?,
+                overlay.is_edge_tombstoned_any_collection_with_id(
+                    database_id,
+                    tenant,
+                    src,
+                    &label,
+                    dst,
+                    &edge_id,
+                )?,
                 None,
             ),
         };
         if !tombstoned {
-            merged.push((label, other, staged));
+            let weight = staged.as_deref().map_or(
+                durable_weight,
+                nodedb_graph::csr::weights::extract_weight_from_properties,
+            );
+            merged.push((label, other, edge_id, weight, staged));
         }
     }
 
+    let extract_w = nodedb_graph::csr::weights::extract_weight_from_properties;
     let staged_rows: Vec<StagedNeighbor> = match (&coll_key, pass) {
         (Some(key), Orientation::Out) => overlay
-            .edges_for_src(key, node)?
+            .edges_for_src_with_id(key, node)?
             .into_iter()
-            .map(|(label, dst, props)| (label, dst, Some(props)))
+            .map(|(label, dst, eid, props)| {
+                let w = extract_w(&props);
+                (label, dst, eid, w, Some(props))
+            })
             .collect(),
         (Some(key), Orientation::In) => overlay
-            .edges_for_dst(key, node)?
+            .edges_for_dst_with_id(key, node)?
             .into_iter()
-            .map(|(label, src, props)| (label, src, Some(props)))
+            .map(|(label, src, eid, props)| {
+                let w = extract_w(&props);
+                (label, src, eid, w, Some(props))
+            })
             .collect(),
         (None, Orientation::Out) => overlay
-            .edges_for_src_any_collection(database_id, tenant, node)?
+            .edges_for_src_any_collection_with_id(database_id, tenant, node)?
             .into_iter()
-            .map(|(label, dst, _)| (label, dst, None))
+            .map(|(label, dst, eid, props)| {
+                let w = extract_w(&props);
+                (label, dst, eid, w, None)
+            })
             .collect(),
         (None, Orientation::In) => overlay
-            .edges_for_dst_any_collection(database_id, tenant, node)?
+            .edges_for_dst_any_collection_with_id(database_id, tenant, node)?
             .into_iter()
-            .map(|(label, src, _)| (label, src, None))
+            .map(|(label, src, eid, props)| {
+                let w = extract_w(&props);
+                (label, src, eid, w, None)
+            })
             .collect(),
     };
     if staged_rows.is_empty() {
         return Ok(merged);
     }
-    let mut present: HashSet<(String, String)> = merged
+    let mut present: HashSet<(String, String, String)> = merged
         .iter()
-        .map(|(label, other, _)| (label.clone(), other.clone()))
+        .map(|(label, other, eid, _, _)| (label.clone(), other.clone(), eid.clone()))
         .collect();
-    for (label, other, staged) in staged_rows {
+    for (label, other, eid, weight, staged) in staged_rows {
         if !LabelFilter::keeps_name(edge_labels, &label) {
             continue;
         }
-        if present.insert((label.clone(), other.clone())) {
-            merged.push((label, other, staged));
+        if present.insert((label.clone(), other.clone(), eid.clone())) {
+            merged.push((label, other, eid, weight, staged));
         }
     }
     Ok(merged)
@@ -275,19 +309,26 @@ mod tests {
             let mut rows = Vec::new();
             for &(src, label, dst) in durable_edges {
                 if matches!(pass, Direction::Out | Direction::Both) && src == node {
-                    rows.push((label.to_string(), dst.to_string()));
+                    rows.push((label.to_string(), dst.to_string(), String::new()));
                 }
                 if matches!(pass, Direction::In | Direction::Both) && dst == node {
-                    rows.push((label.to_string(), src.to_string()));
+                    rows.push((label.to_string(), src.to_string(), String::new()));
                 }
             }
             rows
         };
-        let mut out =
+        let mut out: Vec<(String, String)> =
             merge_graph_txn_overlay_neighbors(overlay, &scope, node, direction, durable_of)
-                .expect("merge");
+                .expect("merge")
+                .into_iter()
+                .map(|(l, n, _)| (l, n))
+                .collect();
         out.sort();
         out
+    }
+
+    fn pair(l: &str, n: &str) -> (String, String) {
+        (l.to_string(), n.to_string())
     }
 
     #[test]
@@ -503,8 +544,13 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    fn triple(src: &str, dst: &str) -> (String, String, String) {
-        (src.to_string(), "knows".to_string(), dst.to_string())
+    fn quad(src: &str, dst: &str) -> (String, String, String, String) {
+        (
+            src.to_string(),
+            "knows".to_string(),
+            dst.to_string(),
+            String::new(),
+        )
     }
 
     /// The collection merge folds only the named collection's staged writes:
@@ -529,10 +575,10 @@ mod tests {
             "a",
             &[],
             Direction::Both,
-            vec![triple("a", "b"), triple("a", "e")],
+            vec![quad("a", "b"), quad("a", "e")],
         )
         .expect("merge");
-        assert_eq!(out, vec![triple("a", "e"), triple("c", "a")]);
+        assert_eq!(out, vec![quad("a", "e"), quad("c", "a")]);
     }
 
     fn hop_scope<'a>(collection: Option<&'a str>, labels: &'a [&'a str]) -> StagedHopScope<'a> {
@@ -544,8 +590,8 @@ mod tests {
         }
     }
 
-    fn pair(label: &str, node: &str) -> (String, String) {
-        (label.to_string(), node.to_string())
+    fn durable_hop(label: &str, node: &str) -> (String, String, String, f64) {
+        (label.to_string(), node.to_string(), String::new(), 1.0)
     }
 
     /// In one collection: a tombstone drops a durable edge, a re-put carries
@@ -575,16 +621,38 @@ mod tests {
             &hop_scope(Some("g"), &["knows"]),
             "a",
             Orientation::Out,
-            vec![pair("knows", "b"), pair("knows", "c"), pair("knows", "z")],
+            vec![
+                durable_hop("knows", "b"),
+                durable_hop("knows", "c"),
+                durable_hop("knows", "z"),
+            ],
         )
         .expect("merge");
-        out.sort();
+        out.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
         assert_eq!(
             out,
             vec![
-                ("knows".to_string(), "c".to_string(), Some(vec![0x80u8])),
-                ("knows".to_string(), "d".to_string(), Some(vec![0x81u8])),
-                ("knows".to_string(), "z".to_string(), None),
+                (
+                    "knows".to_string(),
+                    "c".to_string(),
+                    String::new(),
+                    1.0,
+                    Some(vec![0x80u8])
+                ),
+                (
+                    "knows".to_string(),
+                    "d".to_string(),
+                    String::new(),
+                    1.0,
+                    Some(vec![0x81u8])
+                ),
+                (
+                    "knows".to_string(),
+                    "z".to_string(),
+                    String::new(),
+                    1.0,
+                    None
+                ),
             ]
         );
     }
@@ -608,15 +676,27 @@ mod tests {
             &hop_scope(Some("g"), &[]),
             "a",
             Orientation::In,
-            vec![pair("knows", "x"), pair("knows", "v")],
+            vec![durable_hop("knows", "x"), durable_hop("knows", "v")],
         )
         .expect("merge");
-        out.sort();
+        out.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
         assert_eq!(
             out,
             vec![
-                ("knows".to_string(), "v".to_string(), None),
-                ("knows".to_string(), "y".to_string(), Some(vec![0x80u8])),
+                (
+                    "knows".to_string(),
+                    "v".to_string(),
+                    String::new(),
+                    1.0,
+                    None
+                ),
+                (
+                    "knows".to_string(),
+                    "y".to_string(),
+                    String::new(),
+                    1.0,
+                    Some(vec![0x80u8])
+                ),
             ]
         );
     }
@@ -637,11 +717,20 @@ mod tests {
             &hop_scope(None, &[]),
             "a",
             Orientation::Out,
-            vec![pair("knows", "b")],
+            vec![durable_hop("knows", "b")],
         )
         .expect("merge");
-        out.sort();
-        assert_eq!(out, vec![("knows".to_string(), "f".to_string(), None)]);
+        out.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        assert_eq!(
+            out,
+            vec![(
+                "knows".to_string(),
+                "f".to_string(),
+                String::new(),
+                1.0,
+                None
+            )]
+        );
     }
 
     #[test]
@@ -652,9 +741,52 @@ mod tests {
             "a",
             &[],
             Direction::Both,
-            vec![triple("a", "z"), triple("a", "b"), triple("a", "z")],
+            vec![quad("a", "z"), quad("a", "b"), quad("a", "z")],
         )
         .expect("merge");
-        assert_eq!(out, vec![triple("a", "b"), triple("a", "z")]);
+        assert_eq!(out, vec![quad("a", "b"), quad("a", "z")]);
+    }
+
+    #[test]
+    fn staged_hop_pass_preserves_distinct_parallel_edge_ids() {
+        let mut overlay = GraphTxnOverlay::new();
+        overlay
+            .stage_edge_delete_with_id(coll_key("g"), "a", "knows", "b", "e1")
+            .unwrap();
+        overlay
+            .stage_edge_put_with_id(coll_key("g"), "a", "knows", "b", "e3", vec![0x82])
+            .unwrap();
+
+        let mut out = merge_staged_hop_pass(
+            &overlay,
+            &hop_scope(Some("g"), &["knows"]),
+            "a",
+            Orientation::Out,
+            vec![
+                ("knows".to_string(), "b".to_string(), "e1".to_string(), 1.0),
+                ("knows".to_string(), "b".to_string(), "e2".to_string(), 2.5),
+            ],
+        )
+        .expect("merge");
+        out.sort_by(|a, b| a.2.cmp(&b.2));
+        assert_eq!(
+            out,
+            vec![
+                (
+                    "knows".to_string(),
+                    "b".to_string(),
+                    "e2".to_string(),
+                    2.5,
+                    None
+                ),
+                (
+                    "knows".to_string(),
+                    "b".to_string(),
+                    "e3".to_string(),
+                    1.0,
+                    Some(vec![0x82u8])
+                ),
+            ]
+        );
     }
 }

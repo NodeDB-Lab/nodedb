@@ -539,6 +539,7 @@ mod tests {
                 src_id: "a".to_owned(),
                 label: "L".to_owned(),
                 dst_id: "b".to_owned(),
+                edge_id: String::new(),
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),
                 valid_from_ms: None,

@@ -166,6 +166,13 @@ pub enum WherePredicate {
     },
     /// `WHERE NOT EXISTS { MATCH (a)-[:BLOCKED]->(b) }`
     NotExists { sub_pattern: MatchClause },
+    /// `WHERE id(r) = 'purchase-001'` or `WHERE id(r1) <> id(r2)`.
+    Id {
+        binding: String,
+        op: ComparisonOp,
+        value: String,
+        rhs_is_id: bool,
+    },
 }
 
 /// Comparison operator for WHERE predicates.
@@ -222,6 +229,26 @@ pub fn is_compiler_name(name: &str) -> bool {
     name.starts_with(COMPILER_NAME_PREFIX)
 }
 
+/// Parse an `id(<var>)` expression (case-insensitive `id`, single identifier
+/// inside parentheses). Returns `None` for any other expression.
+pub fn parse_id_call(expr: &str) -> Option<&str> {
+    let trimmed = expr.trim();
+    let prefix = trimmed.get(..2)?;
+    if !prefix.eq_ignore_ascii_case("id") {
+        return None;
+    }
+    let after_name = trimmed[2..].trim_start();
+    let inner = after_name.strip_prefix('(')?.strip_suffix(')')?.trim();
+    if inner.is_empty()
+        || !inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80)
+    {
+        return None;
+    }
+    Some(inner)
+}
+
 impl MatchQuery {
     /// Get all unique node variable names the query binds. A node the
     /// compiler named for the query is not one of them.
@@ -268,7 +295,44 @@ impl MatchQuery {
                 }
                 WherePredicate::Equals { .. }
                 | WherePredicate::Comparison { .. }
-                | WherePredicate::NotExists { .. } => {}
+                | WherePredicate::NotExists { .. }
+                | WherePredicate::Id { .. } => {}
+            }
+        }
+        out
+    }
+
+    /// The edge variables referenced by `id(<var>)` in RETURN, ORDER BY, or WHERE.
+    pub fn id_call_edge_vars(&self) -> std::collections::HashSet<String> {
+        let edges = self.bound_edge_names();
+        let mut out = std::collections::HashSet::new();
+        let mut maybe_push = |var: &str| {
+            if edges.iter().any(|e| e == var) {
+                out.insert(var.to_string());
+            }
+        };
+        for col in &self.return_columns {
+            if let Some(var) = parse_id_call(&col.expr) {
+                maybe_push(var);
+            }
+        }
+        for col in &self.order_by {
+            if let Some(var) = parse_id_call(&col.expr) {
+                maybe_push(var);
+            }
+        }
+        for predicate in &self.where_predicates {
+            if let WherePredicate::Id {
+                binding,
+                value,
+                rhs_is_id,
+                ..
+            } = predicate
+            {
+                maybe_push(binding);
+                if *rhs_is_id {
+                    maybe_push(value);
+                }
             }
         }
         out
@@ -322,129 +386,5 @@ impl MatchQuery {
             }
         }
         names
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sonic_rs;
-
-    #[test]
-    fn edge_binding_fixed_length() {
-        let e = EdgeBinding {
-            name: None,
-            edge_type: Some("KNOWS".into()),
-            direction: EdgeDirection::Right,
-            min_hops: 1,
-            max_hops: 1,
-        };
-        assert!(!e.is_variable_length());
-    }
-
-    #[test]
-    fn edge_binding_variable_length() {
-        let e = EdgeBinding {
-            name: None,
-            edge_type: Some("KNOWS".into()),
-            direction: EdgeDirection::Right,
-            min_hops: 1,
-            max_hops: 3,
-        };
-        assert!(e.is_variable_length());
-    }
-
-    #[test]
-    fn bound_names_extraction() {
-        let query = MatchQuery {
-            clauses: vec![MatchClause {
-                patterns: vec![PatternChain {
-                    triples: vec![PatternTriple {
-                        src: NodeBinding {
-                            name: Some("a".into()),
-                            label: Some("Person".into()),
-                        },
-                        edge: EdgeBinding {
-                            name: Some("r".into()),
-                            edge_type: Some("KNOWS".into()),
-                            direction: EdgeDirection::Right,
-                            min_hops: 1,
-                            max_hops: 1,
-                        },
-                        dst: NodeBinding {
-                            name: Some("b".into()),
-                            label: Some("Person".into()),
-                        },
-                    }],
-                }],
-                optional: false,
-            }],
-            where_predicates: vec![],
-            return_columns: vec![],
-            distinct: false,
-            limit: None,
-            offset: None,
-            order_by: vec![],
-            collection: None,
-        };
-
-        assert_eq!(query.bound_node_names(), vec!["a", "b"]);
-        assert_eq!(query.bound_edge_names(), vec!["r"]);
-    }
-
-    #[test]
-    fn edge_direction_to_csr() {
-        assert_eq!(
-            EdgeDirection::Right.to_csr_direction(),
-            crate::engine::graph::edge_store::Direction::Out
-        );
-        assert_eq!(
-            EdgeDirection::Left.to_csr_direction(),
-            crate::engine::graph::edge_store::Direction::In
-        );
-    }
-
-    #[test]
-    fn serde_roundtrip() {
-        let query = MatchQuery {
-            clauses: vec![MatchClause {
-                patterns: vec![PatternChain {
-                    triples: vec![PatternTriple {
-                        src: NodeBinding {
-                            name: Some("a".into()),
-                            label: None,
-                        },
-                        edge: EdgeBinding {
-                            name: None,
-                            edge_type: Some("LIKES".into()),
-                            direction: EdgeDirection::Both,
-                            min_hops: 1,
-                            max_hops: 3,
-                        },
-                        dst: NodeBinding {
-                            name: Some("b".into()),
-                            label: None,
-                        },
-                    }],
-                }],
-                optional: true,
-            }],
-            where_predicates: vec![],
-            return_columns: vec![ReturnColumn {
-                expr: "a".into(),
-                alias: None,
-            }],
-            distinct: false,
-            limit: Some(10),
-            offset: None,
-            order_by: vec![],
-            collection: None,
-        };
-
-        let json = sonic_rs::to_string(&query).unwrap();
-        let parsed: MatchQuery = sonic_rs::from_str(&json).unwrap();
-        assert_eq!(parsed.clauses.len(), 1);
-        assert!(parsed.clauses[0].optional);
-        assert_eq!(parsed.limit, Some(10));
     }
 }

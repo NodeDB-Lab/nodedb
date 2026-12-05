@@ -64,6 +64,7 @@ pub(super) fn collection_edges(
             src: edge.src,
             label: edge.label,
             dst: edge.dst,
+            edge_id: edge.edge_id,
         })
         .collect())
 }
@@ -82,8 +83,14 @@ pub(super) fn csr_from_edges(
         csr.add_node(&edge.dst)?;
     }
     for edge in edges {
-        if edge.weight != 1.0 {
-            csr.add_edge_weighted(&edge.src, &edge.label, &edge.dst, edge.weight)?;
+        if !edge.edge_id.is_empty() || edge.weight != 1.0 {
+            csr.add_edge_weighted_with_id(
+                &edge.src,
+                &edge.label,
+                &edge.dst,
+                &edge.edge_id,
+                edge.weight,
+            )?;
         } else {
             csr.add_edge(&edge.src, &edge.label, &edge.dst)?;
         }

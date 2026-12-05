@@ -172,7 +172,7 @@ impl CoreLoop {
         task: &super::super::task::ExecutionTask,
         edge: GraphEdgeEvent<'_>,
     ) {
-        let row_id = crate::event::types::RowId::edge(
+        let row_id = crate::event::types::RowId::edge_with_id(
             crate::event::types::EdgeEndpoints {
                 src: edge.src_id,
                 src_surrogate: edge.src_surrogate,
@@ -180,6 +180,7 @@ impl CoreLoop {
                 dst_surrogate: edge.dst_surrogate,
             },
             edge.label,
+            edge.edge_id,
         );
         let (new_value, old_value): (Option<&[u8]>, Option<&[u8]>) =
             if matches!(edge.op, crate::event::WriteOp::Delete) {

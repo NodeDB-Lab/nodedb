@@ -11,6 +11,7 @@
 //! holds it within [`part_budget`] at [`MAX_RECORD_PAYLOAD`], the limit every
 //! node uses. A row the Data Plane accepts therefore never fails to journal.
 
+use nodedb_types::id::ID_MAX_LEN;
 use nodedb_types::{
     MAX_COLLECTION_NAME_BYTES, MAX_OLD_EVENT_IMAGE_BYTES, MAX_ROW_IMAGE_BYTES,
     MAX_SCHEMA_WITNESS_BYTES,
@@ -51,8 +52,10 @@ const MAX_INSTALLED_ROW_PART_COST: usize = 4 * (MAX_ROW_IMAGE_BYTES + HEADER_32)
     + SUB_RECORD_OVERHEAD;
 
 /// The largest part cost of one edge version: its source, label and
-/// destination as `str` and its properties as `bin`, each at the limit.
+/// destination as `str`, its properties as `bin`, each at the limit, plus its
+/// optional parallel edge identifier.
 const MAX_EDGE_PART_COST: usize = 4 * (MAX_ROW_IMAGE_BYTES + HEADER_32)
+    + (ID_MAX_LEN + HEADER_32)
     + COLLECTION_NAME_RESERVE
     + ENTRY_FRAMING_RESERVE
     + SUB_RECORD_OVERHEAD;

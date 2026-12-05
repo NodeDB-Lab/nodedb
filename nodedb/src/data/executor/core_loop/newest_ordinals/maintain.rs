@@ -50,9 +50,16 @@ impl CoreLoop {
                 .kv_engine
                 .key_newest_ordinal(db.as_u64(), tenant.as_u64(), collection, kv_key)
                 .map(|newest| vec![(home, newest)]),
-            Some(KeyRepr::Edge { src, label, dst }) => self
+            Some(KeyRepr::Edge {
+                src,
+                label,
+                dst,
+                edge_id,
+            }) => self
                 .edge_store
-                .latest_version_ordinal(EdgeRef::new(db, tenant, collection, src, label, dst))
+                .latest_version_ordinal(
+                    EdgeRef::new(db, tenant, collection, src, label, dst).with_id(edge_id),
+                )
                 .ok()
                 .flatten()
                 .map(|newest| {

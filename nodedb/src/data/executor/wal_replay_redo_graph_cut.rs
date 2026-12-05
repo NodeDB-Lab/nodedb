@@ -94,7 +94,7 @@ impl CoreLoop {
             if let Err(e) = self.mirror_edge_csr(
                 database_id,
                 tid,
-                (&flip.src, &flip.label, &flip.dst),
+                (&flip.src, &flip.label, &flip.dst, &flip.edge_id),
                 &cut.collection,
                 flip.after.as_deref(),
             ) {
@@ -185,6 +185,7 @@ mod tests {
                 src_id: src,
                 label: "L",
                 dst_id: dst,
+                edge_id: "",
                 properties: b"",
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),
@@ -243,6 +244,7 @@ mod tests {
                 src_id: src.to_string(),
                 label: "L".to_string(),
                 dst_id: dst.to_string(),
+                edge_id: String::new(),
                 properties: Vec::new(),
                 src_surrogate: 1,
                 dst_surrogate: 2,
@@ -271,7 +273,7 @@ mod tests {
             .scan_all_edges_decoded(None)
             .expect("scan edges")
             .into_iter()
-            .map(|(_, _, _, src, _, dst, _)| (src, dst))
+            .map(|(_, _, _, src, _, dst, _, _)| (src, dst))
             .collect();
         store.sort();
         let partition = core.csr_partition_mut(DatabaseId::DEFAULT.as_u64(), TID);
@@ -454,7 +456,7 @@ mod tests {
             core.mirror_edge_csr(
                 DatabaseId::DEFAULT.as_u64(),
                 TID,
-                (&flip.src, &flip.label, &flip.dst),
+                (&flip.src, &flip.label, &flip.dst, &flip.edge_id),
                 &install.collection,
                 flip.after.as_deref(),
             )

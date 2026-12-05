@@ -274,8 +274,13 @@ fn union_by_node(a: &[NodeIncidentEdges], b: &[NodeIncidentEdges]) -> Vec<NodeIn
 mod tests {
     use super::*;
 
-    fn edge(src: &str, dst: &str) -> (String, String, String) {
-        (src.to_string(), "L".to_string(), dst.to_string())
+    fn edge(src: &str, dst: &str) -> (String, String, String, String) {
+        (
+            src.to_string(),
+            "L".to_string(),
+            dst.to_string(),
+            String::new(),
+        )
     }
 
     #[test]

@@ -30,10 +30,11 @@ pub struct EdgeFlip {
     pub src: String,
     pub label: String,
     pub dst: String,
+    pub edge_id: String,
     /// The properties the edge resolved to before the cut, `None` when it
     /// was not live.
     pub before: Option<Vec<u8>>,
-    /// The properties the edge resolves to after the cut, `None` when it is
+    /// The properties the edge resolved to after the cut, `None` when it is
     /// not live.
     pub after: Option<Vec<u8>>,
 }
@@ -180,19 +181,25 @@ fn cut_flips(
     let range = edges
         .range((d, t, prefix.as_str())..)
         .map_err(|e| redb_err("edge cut range", e))?;
-    let mut bases: BTreeMap<(String, String, String), Versions> = BTreeMap::new();
+    let mut bases: BTreeMap<(String, String, String, String), Versions> = BTreeMap::new();
     for entry in range {
         let (key, value) = entry.map_err(|e| redb_err("edge cut iter", e))?;
         let (kd, kt, composite) = key.value();
         if kd != d || kt != t || !composite.starts_with(&prefix) {
             break;
         }
-        let Some((_, src, label, dst, system_from)) = parse_versioned_edge_key(composite) else {
+        let Some((_, src, label, dst, edge_id, system_from)) = parse_versioned_edge_key(composite)
+        else {
             continue;
         };
         let applied = visibility.applied_at(d, t, composite, system_from)?;
         bases
-            .entry((src.to_string(), label.to_string(), dst.to_string()))
+            .entry((
+                src.to_string(),
+                label.to_string(),
+                dst.to_string(),
+                edge_id.to_string(),
+            ))
             .or_default()
             .push((system_from, applied, value.value().to_vec()));
     }
@@ -205,7 +212,8 @@ fn cut_flips(
             .map(|(system_from, _, bytes)| (*system_from, bytes.clone()))
     };
     let mut flips = Vec::new();
-    for ((src, label, dst), versions) in bases {
+    for ((src, label, dst, edge_id), mut versions) in bases {
+        versions.sort_by_key(|(sys, _, _)| *sys);
         let before = live_properties(visible_under(&versions, newest))?;
         let after = live_properties(visible_under(&versions, Some(cut)))?;
         if before != after {
@@ -213,6 +221,7 @@ fn cut_flips(
                 src,
                 label,
                 dst,
+                edge_id,
                 before,
                 after,
             });
@@ -289,7 +298,7 @@ mod tests {
             .scan_all_edges_decoded(None)
             .expect("scan edges")
             .into_iter()
-            .map(|(_, _, _, src, _, dst, props)| (src, dst, props))
+            .map(|(_, _, _, src, _, dst, _, props)| (src, dst, props))
             .collect();
         live.sort();
         live
@@ -310,6 +319,7 @@ mod tests {
                 src: "a".into(),
                 label: "L".into(),
                 dst: "b".into(),
+                edge_id: String::new(),
                 before: Some(b"old".to_vec()),
                 after: None,
             }]

@@ -394,6 +394,7 @@ mod tests {
                     src_id: "n0".into(),
                     label: "L".into(),
                     dst_id: dst.into(),
+                    edge_id: String::new(),
                     src_surrogate: 1,
                     dst_surrogate: 2,
                     system_from,

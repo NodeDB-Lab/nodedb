@@ -94,20 +94,21 @@ impl<'a> HopEdgeProperties<'a> {
         }))
     }
 
-    /// Decide the physical edge `(src, label, dst)`. `staged` is the property
-    /// map of a put the hop's transaction staged for this edge, and is used
-    /// in place of the stored map. An edge with no live version or no
+    /// Decide the physical edge `(src, label, dst, edge_id)`. `staged` is the
+    /// property map of a put the hop's transaction staged for this edge, and is
+    /// used in place of the stored map. An edge with no live version or no
     /// properties evaluates as an empty object.
     pub(in crate::data::executor) fn cross(
         &mut self,
         src: &str,
         label: &str,
         dst: &str,
+        edge_id: &str,
         staged: Option<&[u8]>,
     ) -> crate::Result<EdgeCrossing> {
         let properties: Cow<'_, [u8]> = match staged {
             Some(bytes) => Cow::Borrowed(bytes),
-            None => Cow::Owned(self.stored(src, label, dst)?),
+            None => Cow::Owned(self.stored(src, label, dst, edge_id)?),
         };
         let admitted = nodedb_query::metadata_filter::matches_all_msgpack(
             &properties,
@@ -127,11 +128,18 @@ impl<'a> HopEdgeProperties<'a> {
         )?)))
     }
 
-    /// The stored property map of `(src, label, dst)` at the hop's cut,
-    /// empty when the edge has no version there. A live hop opens its read
+    /// The stored property map of `(src, label, dst, edge_id)` at the hop's
+    /// cut, empty when the edge has no version there. A live hop opens its read
     /// transaction on first use.
-    fn stored(&mut self, src: &str, label: &str, dst: &str) -> crate::Result<Vec<u8>> {
-        let edge = EdgeRef::new(self.database, self.tenant, self.collection, src, label, dst);
+    fn stored(
+        &mut self,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+    ) -> crate::Result<Vec<u8>> {
+        let edge = EdgeRef::new(self.database, self.tenant, self.collection, src, label, dst)
+            .with_id(edge_id);
         if !self.read_scope.is_live() {
             let cutoff =
                 self.read_scope
@@ -365,7 +373,7 @@ mod tests {
         let mut hop = HopEdgeProperties::open(&store, scope(Some("g"), &filters, true))
             .unwrap()
             .expect("a predicate opens a reader");
-        match hop.cross("a", "L", "b", None).unwrap() {
+        match hop.cross("a", "L", "b", "", None).unwrap() {
             EdgeCrossing::Admitted(Some(image)) => {
                 let fields = object(&image);
                 assert_eq!(fields.get("score"), Some(&Value::Integer(9)));
@@ -378,7 +386,7 @@ mod tests {
         }
         // An edge with no live version evaluates as `{}`: `score > 5` fails.
         assert!(matches!(
-            hop.cross("a", "L", "zz", None).unwrap(),
+            hop.cross("a", "L", "zz", "", None).unwrap(),
             EdgeCrossing::Rejected
         ));
     }
@@ -401,7 +409,7 @@ mod tests {
             .unwrap()
             .expect("a predicate opens a reader");
         assert!(matches!(
-            hop.cross("a", "L", "b", Some(&staged)).unwrap(),
+            hop.cross("a", "L", "b", "", Some(&staged)).unwrap(),
             EdgeCrossing::Rejected
         ));
         assert!(
@@ -409,7 +417,7 @@ mod tests {
             "a staged map reads nothing from the store"
         );
         let fresh = stored(vec![("score", Value::Integer(7))]);
-        match hop.cross("a", "L", "new", Some(&fresh)).unwrap() {
+        match hop.cross("a", "L", "new", "", Some(&fresh)).unwrap() {
             EdgeCrossing::Admitted(Some(image)) => {
                 assert_eq!(object(&image).get("score"), Some(&Value::Integer(7)));
             }
@@ -437,7 +445,7 @@ mod tests {
                     .unwrap()
                     .expect("a predicate opens a reader");
             assert!(matches!(
-                hop.cross("a", "L", "b", Some(&corrupt)),
+                hop.cross("a", "L", "b", "", Some(&corrupt)),
                 Err(crate::Error::Codec { .. })
             ));
         }
