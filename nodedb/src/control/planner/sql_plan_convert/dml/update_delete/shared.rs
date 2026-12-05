@@ -4,7 +4,9 @@
 //! [`super::delete::convert_delete`]: edge-bearing detection and
 //! PK-effective-filter synthesis.
 
-use nodedb_sql::types::{Filter, SqlValue};
+use std::borrow::Cow;
+
+use nodedb_sql::types::{BinaryOp, CompareOp, Filter, FilterExpr, SqlExpr, SqlValue};
 
 use crate::control::planner::sql_plan_convert::convert::ConvertContext;
 use crate::control::planner::sql_plan_convert::filter::serialize_filters;
@@ -58,6 +60,80 @@ pub(super) fn document_collection_is_shadowed_clone(
         }))
 }
 
+pub(super) fn filter_non_null_keys(target_keys: &[SqlValue]) -> Cow<'_, [SqlValue]> {
+    if target_keys.iter().any(|k| matches!(k, SqlValue::Null)) {
+        Cow::Owned(
+            target_keys
+                .iter()
+                .filter(|k| !matches!(k, SqlValue::Null))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(target_keys)
+    }
+}
+
+/// Whether `filters` is non-empty and reduces solely to `pk = NULL` or
+/// `pk IN (NULL, ...)` disjunctions (zero matched rows without falling back to a
+/// non-PK predicate).
+pub(super) fn filters_match_only_null_pk(filters: &[Filter], pk_col: &str) -> bool {
+    !filters.is_empty() && filters.iter().all(|f| filter_is_null_pk(f, pk_col))
+}
+
+fn filter_is_null_pk(filter: &Filter, pk_col: &str) -> bool {
+    match &filter.expr {
+        FilterExpr::Comparison {
+            field,
+            op: CompareOp::Eq,
+            value,
+        } => field.eq_ignore_ascii_case(pk_col) && matches!(value, SqlValue::Null),
+        FilterExpr::InList { field, values } => {
+            field.eq_ignore_ascii_case(pk_col) && values.iter().all(|v| matches!(v, SqlValue::Null))
+        }
+        FilterExpr::And(parts) | FilterExpr::Or(parts) => {
+            !parts.is_empty() && parts.iter().all(|p| filter_is_null_pk(p, pk_col))
+        }
+        FilterExpr::Expr(expr) => sql_expr_is_null_pk(expr, pk_col),
+        _ => false,
+    }
+}
+
+fn is_pk_col_expr(expr: &SqlExpr, pk_col: &str) -> bool {
+    matches!(expr, SqlExpr::Column { name, .. } if name.eq_ignore_ascii_case(pk_col))
+}
+
+fn sql_expr_is_null_pk(expr: &SqlExpr, pk_col: &str) -> bool {
+    match expr {
+        SqlExpr::BinaryOp {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => {
+            (is_pk_col_expr(left, pk_col)
+                && matches!(right.as_ref(), SqlExpr::Literal(SqlValue::Null)))
+                || (is_pk_col_expr(right, pk_col)
+                    && matches!(left.as_ref(), SqlExpr::Literal(SqlValue::Null)))
+        }
+        SqlExpr::BinaryOp {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => sql_expr_is_null_pk(left, pk_col) && sql_expr_is_null_pk(right, pk_col),
+        SqlExpr::InList {
+            expr: inner,
+            list,
+            negated: false,
+        } => {
+            is_pk_col_expr(inner, pk_col)
+                && list
+                    .iter()
+                    .all(|item| matches!(item, SqlExpr::Literal(SqlValue::Null)))
+        }
+        _ => false,
+    }
+}
+
 /// Effective filter for a PK-pre-resolved write (shared by the columnar UPDATE
 /// path and the edge-bearing PK-equality DELETE path).
 ///
@@ -72,11 +148,12 @@ pub(super) fn pk_effective_filter(
     filter_bytes: Vec<u8>,
     target_keys: &[SqlValue],
 ) -> crate::Result<Vec<u8>> {
+    let target_keys = filter_non_null_keys(target_keys);
     if !filter_bytes.is_empty() || target_keys.is_empty() {
         return Ok(filter_bytes);
     }
     use crate::bridge::scan_filter::{FilterOp, ScanFilter};
-    let pk_filters = match target_keys {
+    let pk_filters = match target_keys.as_ref() {
         [single] => vec![ScanFilter {
             field: "id".to_string(),
             op: FilterOp::Eq,
@@ -130,5 +207,33 @@ mod tests {
             zerompk::from_msgpack(&bytes).expect("decode filters");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].op, crate::bridge::scan_filter::FilterOp::In);
+    }
+
+    #[test]
+    fn filters_match_only_null_pk_distinguishes_pk_null_from_other_predicates() {
+        let eq_null = vec![Filter {
+            expr: FilterExpr::Expr(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column {
+                    table: None,
+                    name: "id".into(),
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(SqlExpr::Literal(SqlValue::Null)),
+            }),
+        }];
+        assert!(filters_match_only_null_pk(&eq_null, "id"));
+        assert!(!filters_match_only_null_pk(&[], "id"));
+
+        let non_pk = vec![Filter {
+            expr: FilterExpr::Expr(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column {
+                    table: None,
+                    name: "title".into(),
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(SqlExpr::Literal(SqlValue::String("t1".into()))),
+            }),
+        }];
+        assert!(!filters_match_only_null_pk(&non_pk, "id"));
     }
 }

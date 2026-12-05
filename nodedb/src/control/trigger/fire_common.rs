@@ -166,9 +166,20 @@ pub async fn fire_triggers(params: FireTriggersParams<'_>) -> FireReport {
     let mut report = FireReport::default();
     for trigger in triggers {
         if let Some(ref when_cond) = trigger.when_condition {
-            let bound_cond = bindings.substitute(when_cond);
-            if !evaluate_simple_condition(&bound_cond) {
-                continue;
+            let crs = crate::control::crs_context::crs_context_for(state);
+            match super::evaluate_when_condition(when_cond, bindings, &crs) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    report.outcomes.push(TriggerOutcome {
+                        trigger_name: trigger.name.clone(),
+                        error: Some(crate::Error::from(e)),
+                    });
+                    if on_error == FireErrorPolicy::Abort {
+                        break;
+                    }
+                    continue;
+                }
             }
         }
 
@@ -330,8 +341,8 @@ pub async fn fire_before_triggers_with_mutation(
             } else {
                 bindings.clone()
             };
-            let bound_cond = current_bindings.substitute(when_cond);
-            if !evaluate_simple_condition(&bound_cond) {
+            let crs = crate::control::crs_context::crs_context_for(state);
+            if !super::evaluate_when_condition(when_cond, &current_bindings, &crs)? {
                 continue;
             }
         }
@@ -412,16 +423,18 @@ fn rebuild_bindings_with_new(
     original.with_new_row(new_fields.clone())
 }
 
-/// Simple condition evaluation for WHEN clauses.
+/// Constant/standalone condition evaluation for trigger WHEN helpers.
 ///
-/// Handles common patterns without needing DataFusion:
-/// - Constants: TRUE, FALSE, 1, 0, NULL
-///
-/// Falls back to `true` (fire the trigger) for complex conditions
-/// that require DataFusion evaluation. The trigger body itself will
-/// handle the condition via IF blocks.
+/// Routes constants and standalone expressions through
+/// [`Edge::TriggerWhen`](nodedb_query::Edge::TriggerWhen); unparseable or
+/// unbound conditions fail closed (`false`).
 pub fn evaluate_simple_condition(condition: &str) -> bool {
-    super::try_eval_simple_condition(condition).unwrap_or(true)
+    super::evaluate_when_condition(
+        condition,
+        &RowBindings::empty(),
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -442,7 +455,18 @@ mod tests {
     }
 
     #[test]
-    fn complex_condition_defaults_true() {
+    fn expr_and_unbound_when_follow_3vl() {
         assert!(evaluate_simple_condition("'ord-1' IS NOT NULL"));
+        assert!(!evaluate_simple_condition("NEW.total > 100"));
+        let row = HashMap::from([("total".into(), nodedb_types::Value::Integer(150))]);
+        let bindings = RowBindings::after_insert("orders", row);
+        assert!(
+            super::super::evaluate_when_condition(
+                "NEW.total > 100",
+                &bindings,
+                &nodedb_crs::CrsContext::builtin_only()
+            )
+            .unwrap()
+        );
     }
 }

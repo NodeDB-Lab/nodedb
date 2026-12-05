@@ -22,9 +22,24 @@ pub(super) fn name_joining_nodes(query: &mut MatchQuery) {
         name_clause(clause, &mut next);
     }
     for predicate in &mut query.where_predicates {
-        if let WherePredicate::NotExists { sub_pattern } = predicate {
-            name_clause(sub_pattern, &mut next);
+        name_predicate(predicate, &mut next);
+    }
+}
+
+fn name_predicate(predicate: &mut WherePredicate, next: &mut usize) {
+    match predicate {
+        WherePredicate::NotExists { sub_pattern } => name_clause(sub_pattern, next),
+        WherePredicate::And(parts) | WherePredicate::Or(parts) => {
+            for part in parts {
+                name_predicate(part, next);
+            }
         }
+        WherePredicate::Not(inner) => name_predicate(inner, next),
+        WherePredicate::Equals { .. }
+        | WherePredicate::Comparison { .. }
+        | WherePredicate::NullComparison { .. }
+        | WherePredicate::IsNull { .. }
+        | WherePredicate::InList { .. } => {}
     }
 }
 

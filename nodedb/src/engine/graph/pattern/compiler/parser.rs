@@ -477,10 +477,15 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_or_joined_predicates_are_errors() {
-        // The old parser dropped both and matched every row.
+    fn unknown_and_malformed_predicates_are_errors() {
         err("MATCH (a)-[:K]->(b) WHERE a.name LIKE 'x%' RETURN a");
-        err("MATCH (a)-[:K]->(b) WHERE a.x = 1 OR a.x = 2 RETURN a");
+        err("MATCH (a)-[:K]->(b) WHERE a.x = 1 OR RETURN a");
+        err("MATCH (a)-[:K]->(b) WHERE (a.x = 1 RETURN a");
+        let q = parse("MATCH (a)-[:K]->(b) WHERE a.x = 1 OR a.x = 2 RETURN a").unwrap();
+        assert!(matches!(
+            q.where_predicates.as_slice(),
+            [WherePredicate::Or(_)]
+        ));
     }
 
     #[test]

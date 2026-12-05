@@ -32,6 +32,7 @@ pub mod simd_agg;
 pub mod simd_agg_i64;
 pub mod simd_filter;
 pub mod text_search;
+pub mod truth;
 pub mod ts_functions;
 pub mod value_ops;
 pub mod window;
@@ -48,6 +49,7 @@ pub use nodedb_types::numeric_cmp;
 pub use numeric_sum::ExactSum;
 pub use partition_hash::{partition_hash, partition_hash_seeded};
 pub use scan_filter::ScanFilter;
+pub use truth::{Edge, Truth};
 pub use window::{
     FrameBound, WINDOW_FUNCTION_NAMES, WindowError, WindowFrame, WindowFuncSpec, WindowOrderKey,
     evaluate_window_functions, evaluate_window_functions_value,

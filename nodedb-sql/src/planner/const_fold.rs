@@ -173,6 +173,38 @@ pub fn fold_constant_scoped(
                 Err(e) => eval_failure(e),
             }
         }
+        SqlExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            use nodedb_query::truth::{Edge, Truth, sql_eq};
+
+            let op_val = match operand {
+                Some(op) => match fold_constant_scoped(op, registry, scope, crs)? {
+                    Some(v) => Some(sql_to_ndb_value(v)),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
+            for (when_expr, then_expr) in when_then {
+                let Some(when_sql) = fold_constant_scoped(when_expr, registry, scope, crs)? else {
+                    return Ok(None);
+                };
+                let when_ndb = sql_to_ndb_value(when_sql);
+                let truth = match &op_val {
+                    Some(ov) => sql_eq(ov, &when_ndb),
+                    None => Truth::from_truthy(&when_ndb),
+                };
+                if Edge::CaseWhen.admits(truth) {
+                    return fold_constant_scoped(then_expr, registry, scope, crs);
+                }
+            }
+            match else_expr {
+                Some(e) => fold_constant_scoped(e, registry, scope, crs),
+                None => Ok(Some(SqlValue::Null)),
+            }
+        }
         _ => Ok(None),
     }
 }

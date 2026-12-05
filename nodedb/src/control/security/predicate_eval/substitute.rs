@@ -2,6 +2,8 @@
 
 //! `$auth.*` substitution over a predicate tree and policy combination.
 
+use nodedb_query::Edge;
+
 use super::filters::{compare_filter, deny_filter, match_all_filter, verdict_filter};
 use super::sets::{substitute_contains, substitute_intersects};
 use super::verdict::compare_values;
@@ -41,9 +43,8 @@ pub fn substitute_to_scan_filters(
 
         RlsPredicate::Intersects { left, right } => substitute_intersects(left, right, auth),
 
-        RlsPredicate::CompareValues { left, op, right } => {
-            compare_values(left, *op, right, auth).map(|passes| vec![verdict_filter(passes)])
-        }
+        RlsPredicate::CompareValues { left, op, right } => compare_values(left, *op, right, auth)
+            .map(|truth| vec![verdict_filter(Edge::Policy.admits(truth))]),
 
         RlsPredicate::And(children) => {
             let mut combined = Vec::new();
@@ -152,7 +153,16 @@ fn substitute_not(inner: &RlsPredicate, auth: &AuthContext) -> Option<Vec<ScanFi
                 CompareOp::NotIn => CompareOp::In,
                 CompareOp::IsNull => CompareOp::IsNotNull,
                 CompareOp::IsNotNull => CompareOp::IsNull,
-                CompareOp::Like | CompareOp::ILike => return None,
+                CompareOp::Like | CompareOp::ILike => {
+                    let inner_filters = substitute_to_scan_filters(inner, auth)?;
+                    return Some(vec![ScanFilter {
+                        field: String::new(),
+                        op: FilterOp::Not,
+                        value: nodedb_types::Value::Null,
+                        clauses: vec![inner_filters],
+                        expr: None,
+                    }]);
+                }
             };
             substitute_to_scan_filters(
                 &RlsPredicate::Compare {
@@ -163,15 +173,23 @@ fn substitute_not(inner: &RlsPredicate, auth: &AuthContext) -> Option<Vec<ScanFi
                 auth,
             )
         }
-        // A verdict negates whole, so `NOT LIKE` holds here too.
-        RlsPredicate::CompareValues { left, op, right } => {
-            compare_values(left, *op, right, auth).map(|passes| vec![verdict_filter(!passes)])
-        }
+        // A verdict negates under Kleene three-valued logic before Policy collapse.
+        RlsPredicate::CompareValues { left, op, right } => compare_values(left, *op, right, auth)
+            .map(|truth| vec![verdict_filter(Edge::Policy.admits(truth.not()))]),
         RlsPredicate::Contains { .. }
         | RlsPredicate::Intersects { .. }
         | RlsPredicate::And(_)
         | RlsPredicate::Or(_)
-        | RlsPredicate::Not(_) => None,
+        | RlsPredicate::Not(_) => {
+            let inner_filters = substitute_to_scan_filters(inner, auth)?;
+            Some(vec![ScanFilter {
+                field: String::new(),
+                op: FilterOp::Not,
+                value: nodedb_types::Value::Null,
+                clauses: vec![inner_filters],
+                expr: None,
+            }])
+        }
     }
 }
 

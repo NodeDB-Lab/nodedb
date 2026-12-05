@@ -6,6 +6,8 @@
 //! If any predicate returns FALSE, the UPDATE is rejected.
 //! Not evaluated on INSERT — only CHECK constraints apply to inserts.
 
+use nodedb_query::{Edge, Truth};
+
 use crate::bridge::envelope::ErrorCode;
 use crate::control::security::catalog::TransitionCheckDef;
 
@@ -35,12 +37,8 @@ pub fn check_transition_predicates(
             .predicate
             .eval_with_old(&new_val, &old_val, crs)
             .map_err(ErrorCode::from)?;
-        let passed = match result {
-            nodedb_types::Value::Bool(b) => b,
-            nodedb_types::Value::Null => false, // NULL treated as FALSE for constraint purposes.
-            _ => true,                          // Non-boolean non-null values are truthy.
-        };
-        if !passed {
+        let truth = Truth::from_value(&result).unwrap_or(Truth::True);
+        if !Edge::TransitionCheck.admits(truth) {
             return Err(ErrorCode::TransitionCheckViolation {
                 collection: collection.to_string(),
                 detail: format!("transition check '{}' predicate failed", check.name),
@@ -219,8 +217,8 @@ mod tests {
     }
 
     #[test]
-    fn null_result_treated_as_false() {
-        // Predicate references a missing column → evaluates to NULL → treated as FALSE
+    fn null_result_passes_transition_check() {
+        // Missing column evaluates to NULL (UNKNOWN); Edge::TransitionCheck admits UNKNOWN.
         let check = make_check("null_check", SqlExpr::OldColumn("nonexistent".into()));
         let old = serde_json::json!({"x": 1});
         let new = serde_json::json!({"x": 2});
@@ -232,7 +230,7 @@ mod tests {
                 &new,
                 &nodedb_crs::CrsContext::builtin_only()
             )
-            .is_err()
+            .is_ok()
         );
     }
 

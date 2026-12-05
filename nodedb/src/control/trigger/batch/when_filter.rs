@@ -11,7 +11,7 @@
 
 use super::collector::TriggerBatchRow;
 use crate::control::planner::procedural::executor::bindings::RowBindings;
-use crate::control::trigger::fire_common::evaluate_simple_condition;
+use crate::control::trigger::evaluate_when_condition;
 use crate::control::trigger::when_parse::WhenTarget;
 
 /// Filter a batch of rows by a WHEN clause predicate.
@@ -67,26 +67,23 @@ pub fn filter_batch_by_when(
                         &filters, bytes, crs,
                     ),
                     // No raw bytes (test rows from from_decoded) — fall back to
-                    // the decode + substitute path for this row.
+                    // the decoded WHEN evaluator for this row.
                     None => {
                         let bindings = build_row_bindings(row, collection, operation);
-                        let bound_cond = bindings.substitute(when_cond);
-                        Ok(evaluate_simple_condition(&bound_cond))
+                        evaluate_when_condition(when_cond, &bindings, crs)
                     }
                 }
             })
             .collect();
     }
 
-    // General path: substitute bindings and evaluate.
-    Ok(rows
-        .iter()
+    // General path: evaluate parsed WHEN expression against row bindings.
+    rows.iter()
         .map(|row| {
             let bindings = build_row_bindings(row, collection, operation);
-            let bound_cond = bindings.substitute(when_cond);
-            evaluate_simple_condition(&bound_cond)
+            evaluate_when_condition(when_cond, &bindings, crs)
         })
-        .collect())
+        .collect()
 }
 
 /// Build [`RowBindings`] for a single batch row.

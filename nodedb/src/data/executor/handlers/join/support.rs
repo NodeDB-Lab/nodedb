@@ -162,7 +162,7 @@ fn filter_reads_bare_name(f: &crate::bridge::scan_filter::ScanFilter) -> bool {
 
     match f.op {
         FilterOp::MatchAll | FilterOp::Exists | FilterOp::NotExists => false,
-        FilterOp::Or => f.clauses.iter().flatten().any(filter_reads_bare_name),
+        FilterOp::Or | FilterOp::Not => f.clauses.iter().flatten().any(filter_reads_bare_name),
         FilterOp::Expr => f.expr.as_ref().is_some_and(expr_reads_bare_name),
         FilterOp::GtColumn
         | FilterOp::GteColumn

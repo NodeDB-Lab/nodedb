@@ -8,9 +8,9 @@
 //! was bound ([`super::edge_props`]). Both answer the exact stored
 //! [`Value`], and both compare through [`Value::sql_order`].
 
-use std::cmp::Ordering;
 use std::collections::HashSet;
 
+use nodedb_query::truth::{Truth, sql_eq, sql_gt, sql_gte, sql_lt, sql_lte, sql_ne};
 use nodedb_types::Value;
 
 use super::super::ast::ComparisonOp;
@@ -142,20 +142,17 @@ pub(super) fn node_property(
     })
 }
 
-/// `stored <op> expected` through [`Value::sql_order`]: numbers of any kind
-/// compare by value, instants by time, two strings as text. A NULL or an
-/// incomparable pair is unknown, so the comparison does not hold.
-pub(super) fn compare(op: ComparisonOp, stored: &Value, expected: &Value) -> bool {
-    let Some(order) = stored.sql_order(expected) else {
-        return false;
-    };
+/// `stored <op> expected` in Kleene three-valued logic through
+/// [`Value::sql_order`]. A `NULL` operand or incomparable pair evaluates to
+/// [`Truth::Unknown`].
+pub(super) fn compare_truth(op: ComparisonOp, stored: &Value, expected: &Value) -> Truth {
     match op {
-        ComparisonOp::Eq => order == Ordering::Equal,
-        ComparisonOp::Neq => order != Ordering::Equal,
-        ComparisonOp::Lt => order == Ordering::Less,
-        ComparisonOp::Lte => order != Ordering::Greater,
-        ComparisonOp::Gt => order == Ordering::Greater,
-        ComparisonOp::Gte => order != Ordering::Less,
+        ComparisonOp::Eq => sql_eq(stored, expected),
+        ComparisonOp::Neq => sql_ne(stored, expected),
+        ComparisonOp::Lt => sql_lt(stored, expected),
+        ComparisonOp::Lte => sql_lte(stored, expected),
+        ComparisonOp::Gt => sql_gt(stored, expected),
+        ComparisonOp::Gte => sql_gte(stored, expected),
     }
 }
 
@@ -218,19 +215,44 @@ fn fetch_node_doc(
 
 #[cfg(test)]
 mod tests {
+    use nodedb_query::truth::Edge;
+
     use super::*;
 
     #[test]
     fn compare_orders_typed_values() {
         let price = Value::Decimal("12.50".parse().expect("decimal"));
-        assert!(compare(ComparisonOp::Gt, &price, &Value::Integer(12)));
-        assert!(compare(ComparisonOp::Lt, &price, &Value::Float(13.0)));
-        assert!(compare(ComparisonOp::Eq, &price, &Value::Float(12.5)));
-        assert!(!compare(ComparisonOp::Gt, &price, &Value::Integer(13)));
-        assert!(compare(ComparisonOp::Neq, &price, &Value::Integer(12)));
+        assert_eq!(
+            compare_truth(ComparisonOp::Gt, &price, &Value::Integer(12)),
+            Truth::True
+        );
+        assert_eq!(
+            compare_truth(ComparisonOp::Lt, &price, &Value::Float(13.0)),
+            Truth::True
+        );
+        assert_eq!(
+            compare_truth(ComparisonOp::Eq, &price, &Value::Float(12.5)),
+            Truth::True
+        );
+        assert_eq!(
+            compare_truth(ComparisonOp::Gt, &price, &Value::Integer(13)),
+            Truth::False
+        );
+        assert_eq!(
+            compare_truth(ComparisonOp::Neq, &price, &Value::Integer(12)),
+            Truth::True
+        );
+        assert_eq!(
+            compare_truth(ComparisonOp::Eq, &Value::Null, &Value::Integer(12)),
+            Truth::Unknown
+        );
+        assert_eq!(
+            compare_truth(ComparisonOp::Neq, &Value::Null, &Value::Integer(12)),
+            Truth::Unknown
+        );
     }
 
-    /// An incomparable pair holds under no operator, its negation included.
+    /// An incomparable pair is Unknown under every operator, its negation included.
     #[test]
     fn an_incomparable_pair_holds_under_no_operator() {
         let pairs = [
@@ -246,10 +268,9 @@ mod tests {
                 ComparisonOp::Gt,
                 ComparisonOp::Gte,
             ] {
-                assert!(
-                    !compare(op, &stored, &expected),
-                    "{stored:?} {op:?} {expected:?}"
-                );
+                let t = compare_truth(op, &stored, &expected);
+                assert_eq!(t, Truth::Unknown, "{stored:?} {op:?} {expected:?}");
+                assert!(!Edge::Filter.admits(t), "{stored:?} {op:?} {expected:?}");
             }
         }
     }

@@ -75,6 +75,11 @@ pub async fn create_trigger(
     crate::control::planner::procedural::parse_block(body_sql)
         .map_err(|e| DdlError::new("42601", format!("trigger body parse error: {e}")))?;
 
+    if let Some(cond) = when_condition {
+        crate::control::trigger::parse_when_condition(cond)
+            .map_err(|e| DdlError::new("42601", format!("trigger WHEN clause parse error: {e}")))?;
+    }
+
     let execution_mode_enum = parse_execution_mode(execution_mode);
     let timing_enum = parse_timing(timing);
     let granularity_enum = parse_granularity(granularity);

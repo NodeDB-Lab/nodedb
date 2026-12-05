@@ -6,6 +6,7 @@
 //!
 //! Shared between Origin (Control Plane + Data Plane) and Lite.
 
+pub mod eval;
 pub mod like;
 pub mod op;
 pub mod parse;

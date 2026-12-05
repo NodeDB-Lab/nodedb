@@ -18,8 +18,8 @@
 //! the predicate is explicitly true, unlike CHECK which also accepts
 //! NULL).
 
-use nodedb_query::SqlExpr;
 use nodedb_query::expr_parse;
+use nodedb_query::{Edge, SqlExpr, Truth};
 use nodedb_types::Value;
 
 /// A parsed partial-index predicate, ready for per-row evaluation.
@@ -51,7 +51,13 @@ impl IndexPredicate {
     /// an eval error gets the same fail-closed treatment as an ordinary
     /// `false`/`NULL` result, not a distinct outcome.
     pub fn evaluate(&self, doc: &Value, crs: &nodedb_crs::CrsContext<'_>) -> bool {
-        matches!(self.expr.eval(doc, crs), Ok(Value::Bool(true)))
+        let truth = self
+            .expr
+            .eval(doc, crs)
+            .ok()
+            .and_then(|v| Truth::from_value(&v))
+            .unwrap_or(Truth::False);
+        Edge::PartialIndex.admits(truth)
     }
 
     /// Convenience overload for the document write path, which holds

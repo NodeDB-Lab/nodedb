@@ -69,6 +69,8 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         [single] => Some(single.clone()),
         _ => None,
     };
+    let filtered_keys = super::shared::filter_non_null_keys(target_keys);
+    let target_keys = filtered_keys.as_ref();
 
     if matches!(engine, EngineType::KeyValue) {
         // No document store: a WHERE with no PK still routes to KV, not `DocumentOp::BulkUpdate`.
@@ -165,7 +167,13 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     // A document version keeps the replaced version's interval except for
     // the bounds this change names. A CRDT row carries the change on its op.
     let valid_change = super::super::valid_time::document_change(&valid_time);
+    let identity_column = declared_primary_key
+        .as_deref()
+        .unwrap_or(nodedb_types::DEFAULT_IDENTITY_COLUMN);
     if is_crdt && target_keys.is_empty() {
+        if super::shared::filters_match_only_null_pk(filters, identity_column) {
+            return Ok(Vec::new());
+        }
         return Err(crate::Error::BadRequest {
             detail: format!(
                 "predicate (non-primary-key) UPDATE on CRDT collection '{collection}' is not \
@@ -177,9 +185,6 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     let crdt_fields = if is_crdt {
         // The partial upsert merges these fields into the row stored under
         // each target key, so an identity assignment must name that key.
-        let identity_column = declared_primary_key
-            .as_deref()
-            .unwrap_or(nodedb_types::DEFAULT_IDENTITY_COLUMN);
         for key in target_keys {
             super::super::key_assignment::check_assignments_keep_key(
                 collection,
