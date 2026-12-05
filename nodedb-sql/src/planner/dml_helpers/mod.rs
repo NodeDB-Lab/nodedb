@@ -43,7 +43,9 @@ pub(super) use range_check::{
 };
 pub(crate) use value_convert::ValuesCell;
 pub use value_convert::parse_values_cell;
-pub(super) use value_convert::{convert_value_cells, is_default_keyword};
+pub(super) use value_convert::{
+    convert_assignment_value_expr, convert_value_cells, is_default_keyword,
+};
 pub(super) use vector_primary_dml::{
     VectorPrimaryUpdateParams, build_vector_primary_delete_plan,
     build_vector_primary_truncate_plan, build_vector_primary_update_plan, is_vector_primary,

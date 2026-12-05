@@ -23,14 +23,14 @@ use super::super::ast_helpers::strip_and_convert_filters;
 use super::super::declared_type_coerce::coerce_assignments_to_declared_types;
 use super::super::dml_helpers::{
     check_declared_float_ranges_in_assignments, check_declared_int_ranges_in_assignments,
-    coerce_and_check_rows, is_default_keyword, resolve_assignment_default,
+    coerce_and_check_rows, convert_assignment_value_expr, is_default_keyword,
+    resolve_assignment_default,
 };
 use crate::catalog::SqlCatalog;
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::normalize_object_name_checked;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
-use crate::resolver::expr::convert_expr;
 use crate::types::*;
 
 /// Convert every `WHEN` clause of a MERGE statement.
@@ -121,7 +121,11 @@ pub(super) fn convert_merge_action(
                     let val = if is_default_keyword(&a.value) {
                         resolve_assignment_default(&col, &target.columns, catalog)?.0
                     } else {
-                        convert_expr(&a.value, &ColumnScope::Relations(scope))?
+                        convert_assignment_value_expr(
+                            &a.value,
+                            &ColumnScope::Relations(scope),
+                            &crs,
+                        )?
                     };
                     Ok((col, val))
                 })
@@ -194,7 +198,7 @@ pub(super) fn convert_merge_action(
                         let col = columns.get(i).map(String::as_str).unwrap_or("");
                         Ok(resolve_assignment_default(col, &target.columns, catalog)?.0)
                     } else {
-                        convert_expr(e, &ColumnScope::Relations(scope))
+                        convert_assignment_value_expr(e, &ColumnScope::Relations(scope), &crs)
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;

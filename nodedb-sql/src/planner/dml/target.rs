@@ -8,8 +8,8 @@ use nodedb_types::DatabaseId;
 use sqlparser::ast;
 
 use super::super::dml_helpers::{
-    coerce_and_check_rows, convert_value_cells, is_default_keyword, materialize_defaults_in_rows,
-    resolve_assignment_default,
+    coerce_and_check_rows, convert_assignment_value_expr, convert_value_cells, is_default_keyword,
+    materialize_defaults_in_rows, resolve_assignment_default,
 };
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::{
@@ -17,7 +17,6 @@ use crate::parser::normalize::{
 };
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
-use crate::resolver::expr::convert_expr;
 use crate::types::*;
 
 /// The pseudo-relation `ON CONFLICT DO UPDATE` uses for the proposed row.
@@ -175,7 +174,11 @@ pub(super) fn classify_on_conflict(
                     resolve_assignment_default(&name, columns, catalog)?
                 } else {
                     (
-                        convert_expr(&a.value, &ColumnScope::Relations(scope))?,
+                        convert_assignment_value_expr(
+                            &a.value,
+                            &ColumnScope::Relations(scope),
+                            &catalog.crs_context(),
+                        )?,
                         false,
                     )
                 };

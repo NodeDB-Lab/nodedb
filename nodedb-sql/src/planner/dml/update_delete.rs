@@ -9,8 +9,8 @@ use super::super::dml_helpers::{
     VectorPrimaryUpdateParams, build_vector_primary_delete_plan,
     build_vector_primary_truncate_plan, build_vector_primary_update_plan,
     check_declared_float_ranges_in_assignments, check_declared_int_ranges_in_assignments,
-    extract_point_keys, extract_table_name_from_table_with_joins, is_default_keyword,
-    is_vector_primary, refuse_implicit_key_column, resolve_assignment_default,
+    convert_assignment_value_expr, extract_point_keys, extract_table_name_from_table_with_joins,
+    is_default_keyword, is_vector_primary, refuse_implicit_key_column, resolve_assignment_default,
 };
 use crate::engine_rules::{self, DeleteParams, TruncateParams, UpdateParams};
 use crate::error::{Result, SqlError};
@@ -19,7 +19,6 @@ use crate::planner::ast_helpers::strip_and_convert_filters;
 use crate::planner::declared_type_coerce::coerce_assignments_to_declared_types;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
-use crate::resolver::expr::convert_expr;
 use crate::types::*;
 
 /// Plan an UPDATE statement.
@@ -196,7 +195,11 @@ pub(super) fn convert_assignments(
             resolve_assignment_default(&col, declared_columns, catalog)?
         } else {
             (
-                convert_expr(&a.value, &ColumnScope::Relations(value_scope))?,
+                convert_assignment_value_expr(
+                    &a.value,
+                    &ColumnScope::Relations(value_scope),
+                    &catalog.crs_context(),
+                )?,
                 false,
             )
         };

@@ -91,10 +91,14 @@ pub(crate) fn expr_to_sql_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Resul
         ast::Expr::Value(v) => convert_value(&v.value),
         // Array literals lower element-wise into `SqlValue::Array`; there is
         // no array-literal `SqlValue` the constant folder could produce.
+        // Bare fractional literals inside `ARRAY[...]` become `Float` so
+        // schemaless collections store numeric arrays (`[0.1,0.2,0.3]`) rather
+        // than exact-decimal strings (`["0.1","0.2","0.3"]`), while explicit
+        // `::NUMERIC`/`::DECIMAL` casts and top-level scalars keep `Decimal`.
         ast::Expr::Array(ast::Array { elem, .. }) => {
             let vals = elem
                 .iter()
-                .map(|e| expr_to_sql_value(e, crs))
+                .map(|e| array_elem_to_sql_value(e, crs))
                 .collect::<Result<_>>()?;
             Ok(SqlValue::Array(vals))
         }
@@ -124,6 +128,56 @@ pub(crate) fn expr_to_sql_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Resul
     }
 }
 
+/// Lower an assignment RHS expression (`SET col = <expr>`), folding constant
+/// `ARRAY[...]` literals through [`expr_to_sql_value`] so `SET col = ARRAY[0.1, 0.2]`
+/// preserves float elements on schemaless updates just like `VALUES`.
+pub(crate) fn convert_assignment_value_expr(
+    expr: &ast::Expr,
+    scope: &crate::resolver::ColumnScope<'_>,
+    crs: &CrsContext<'_>,
+) -> Result<SqlExpr> {
+    if matches!(expr, ast::Expr::Array(_))
+        && let Ok(val) = expr_to_sql_value(expr, crs)
+    {
+        return Ok(SqlExpr::Literal(val));
+    }
+    crate::resolver::expr::convert_expr(expr, scope)
+}
+
+fn array_elem_to_sql_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Result<SqlValue> {
+    if let Some(f) = bare_fractional_float(expr) {
+        return Ok(SqlValue::Float(f));
+    }
+    if let ast::Expr::Array(ast::Array { elem, .. }) = expr {
+        let vals = elem
+            .iter()
+            .map(|e| array_elem_to_sql_value(e, crs))
+            .collect::<Result<_>>()?;
+        return Ok(SqlValue::Array(vals));
+    }
+    expr_to_sql_value(expr, crs)
+}
+
+/// If `expr` is a bare fractional number literal (or unary `+/-` over one),
+/// return its `f64` value. Explicit casts (`'0.1'::NUMERIC`, `DECIMAL '0.1'`)
+/// and integers return `None`.
+fn bare_fractional_float(expr: &ast::Expr) -> Option<f64> {
+    match expr {
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) if n.contains('.') && !n.contains('e') && !n.contains('E') => {
+                n.parse::<f64>().ok()
+            }
+            _ => None,
+        },
+        ast::Expr::UnaryOp { op, expr } => match op {
+            ast::UnaryOperator::Minus => bare_fractional_float(expr).map(|f| -f),
+            ast::UnaryOperator::Plus => bare_fractional_float(expr),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn fold_constant_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Result<SqlValue> {
     let sql_expr =
         crate::resolver::expr::convert_expr(expr, &crate::resolver::ColumnScope::Unchecked)?;
@@ -132,4 +186,47 @@ fn fold_constant_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Result<SqlValu
             detail: format!("value expression: {expr}"),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crs() -> CrsContext<'static> {
+        CrsContext::builtin_only()
+    }
+
+    #[test]
+    fn array_fractional_literals_become_floats_while_scalars_and_casts_stay_decimals() {
+        assert_eq!(
+            parse_values_cell("ARRAY[0.1, -0.2, 3, 0.3]", &crs()).unwrap(),
+            SqlValue::Array(vec![
+                SqlValue::Float(0.1),
+                SqlValue::Float(-0.2),
+                SqlValue::Int(3),
+                SqlValue::Float(0.3),
+            ])
+        );
+        // Nested arrays also convert bare fractional elements to floats.
+        assert_eq!(
+            parse_values_cell("ARRAY[ARRAY[0.5, 1.5]]", &crs()).unwrap(),
+            SqlValue::Array(vec![SqlValue::Array(vec![
+                SqlValue::Float(0.5),
+                SqlValue::Float(1.5),
+            ])])
+        );
+        // Explicit NUMERIC/DECIMAL casts inside ARRAY[...] keep Decimal.
+        assert_eq!(
+            parse_values_cell("ARRAY['0.10'::NUMERIC, NUMERIC '0.20']", &crs()).unwrap(),
+            SqlValue::Array(vec![
+                SqlValue::Decimal("0.10".parse().unwrap()),
+                SqlValue::Decimal("0.20".parse().unwrap()),
+            ])
+        );
+        // Top-level fractional scalar stays Decimal.
+        assert_eq!(
+            parse_values_cell("12.50", &crs()).unwrap(),
+            SqlValue::Decimal("12.50".parse().unwrap())
+        );
+    }
 }
