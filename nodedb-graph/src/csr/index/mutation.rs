@@ -6,24 +6,23 @@ use super::types::CsrIndex;
 use crate::csr::rebuild::journal::{CsrWriteOp, OpOutcome};
 
 impl CsrIndex {
-    /// Incrementally add an unweighted edge (goes into mutable buffer).
-    /// Uses weight 1.0 if the graph already has weighted edges.
-    ///
-    /// Returns `Err(GraphError::LabelOverflow)` if the label id space is
-    /// exhausted. Production callers should always surface this to the
-    /// client; silently ignoring it reproduces the silent-wrap bug the
-    /// `u32` widening was meant to fix.
+    /// Incrementally add an unweighted simple edge (`edge_id = ""`).
     pub fn add_edge(&mut self, src: &str, label: &str, dst: &str) -> Result<(), crate::GraphError> {
-        self.add_edge_internal(src, label, dst, "", 1.0, false)
+        self.add_edge_internal(src, label, dst, "", "", 1.0, false)
     }
 
-    /// Add an unweighted edge scoped to `collection`.
-    ///
-    /// The collection tag is what lets a collection-scoped MATCH / RAG read
-    /// (`... IN '<collection>'`) see only its own edges even though every
-    /// collection's edges share one per-`(database, tenant)` CSR partition
-    /// (nodes, node-labels and surrogates are shared across collections; only
-    /// edges carry the collection axis).
+    /// Incrementally add an unweighted parallel edge with an explicit `edge_id`.
+    pub fn add_edge_with_id(
+        &mut self,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+    ) -> Result<(), crate::GraphError> {
+        self.add_edge_internal(src, label, dst, "", edge_id, 1.0, false)
+    }
+
+    /// Add an unweighted simple edge (`edge_id = ""`) scoped to `collection`.
     pub fn add_edge_in_collection(
         &mut self,
         src: &str,
@@ -31,11 +30,22 @@ impl CsrIndex {
         dst: &str,
         collection: &str,
     ) -> Result<(), crate::GraphError> {
-        self.add_edge_internal(src, label, dst, collection, 1.0, false)
+        self.add_edge_internal(src, label, dst, collection, "", 1.0, false)
     }
 
-    /// Add a weighted edge scoped to `collection`. See
-    /// [`Self::add_edge_in_collection`] and [`Self::add_edge_weighted`].
+    /// Add an unweighted parallel edge with `edge_id` scoped to `collection`.
+    pub fn add_edge_with_id_in_collection(
+        &mut self,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+        collection: &str,
+    ) -> Result<(), crate::GraphError> {
+        self.add_edge_internal(src, label, dst, collection, edge_id, 1.0, false)
+    }
+
+    /// Add a weighted simple edge scoped to `collection`.
     pub fn add_edge_weighted_in_collection(
         &mut self,
         src: &str,
@@ -44,13 +54,23 @@ impl CsrIndex {
         collection: &str,
         weight: f64,
     ) -> Result<(), crate::GraphError> {
-        self.add_edge_internal(src, label, dst, collection, weight, weight != 1.0)
+        self.add_edge_internal(src, label, dst, collection, "", weight, weight != 1.0)
     }
 
-    /// Add a stored edge record scoped to `collection`. Its weight is the
-    /// `weight` of the stored property object (see
-    /// [`crate::csr::weights::extract_weight_from_properties`]), `1.0` when
-    /// absent.
+    /// Add a weighted parallel edge with `edge_id` scoped to `collection`.
+    pub fn add_edge_weighted_with_id_in_collection(
+        &mut self,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+        collection: &str,
+        weight: f64,
+    ) -> Result<(), crate::GraphError> {
+        self.add_edge_internal(src, label, dst, collection, edge_id, weight, weight != 1.0)
+    }
+
+    /// Add a stored edge record (`edge_id = ""`) scoped to `collection`.
     pub fn insert_record_edge(
         &mut self,
         src: &str,
@@ -59,15 +79,24 @@ impl CsrIndex {
         collection: &str,
         properties: &[u8],
     ) -> Result<(), crate::GraphError> {
-        let weight = crate::csr::weights::extract_weight_from_properties(properties);
-        self.add_edge_weighted_in_collection(src, label, dst, collection, weight)
+        self.insert_record_edge_with_id(src, label, dst, "", collection, properties)
     }
 
-    /// Incrementally add a weighted edge (goes into mutable buffer).
-    ///
-    /// If this is the first weighted edge (weight != 1.0), initializes
-    /// the weight tracking infrastructure (backfills existing buffer
-    /// entries with 1.0).
+    /// Add a stored edge record with explicit `edge_id` scoped to `collection`.
+    pub fn insert_record_edge_with_id(
+        &mut self,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+        collection: &str,
+        properties: &[u8],
+    ) -> Result<(), crate::GraphError> {
+        let weight = crate::csr::weights::extract_weight_from_properties(properties);
+        self.add_edge_weighted_with_id_in_collection(src, label, dst, edge_id, collection, weight)
+    }
+
+    /// Incrementally add a weighted simple edge (`edge_id = ""`).
     pub fn add_edge_weighted(
         &mut self,
         src: &str,
@@ -75,25 +104,41 @@ impl CsrIndex {
         dst: &str,
         weight: f64,
     ) -> Result<(), crate::GraphError> {
-        self.add_edge_internal(src, label, dst, "", weight, weight != 1.0)
+        self.add_edge_internal(src, label, dst, "", "", weight, weight != 1.0)
     }
 
+    /// Incrementally add a weighted parallel edge with `edge_id`.
+    pub fn add_edge_weighted_with_id(
+        &mut self,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+        weight: f64,
+    ) -> Result<(), crate::GraphError> {
+        self.add_edge_internal(src, label, dst, "", edge_id, weight, weight != 1.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn add_edge_internal(
         &mut self,
         src: &str,
         label: &str,
         dst: &str,
         collection: &str,
+        edge_id: &str,
         weight: f64,
         force_weights: bool,
     ) -> Result<(), crate::GraphError> {
-        let result = self.apply_add_edge(src, label, dst, collection, weight, force_weights);
+        let result =
+            self.apply_add_edge(src, label, dst, collection, edge_id, weight, force_weights);
         self.journal_record(
             || CsrWriteOp::AddEdge {
                 src: src.to_string(),
                 label: label.to_string(),
                 dst: dst.to_string(),
                 collection: collection.to_string(),
+                edge_id: edge_id.to_string(),
                 weight,
                 force_weights,
             },
@@ -103,12 +148,14 @@ impl CsrIndex {
     }
 
     /// The edge insert itself, unjournaled.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_add_edge(
         &mut self,
         src: &str,
         label: &str,
         dst: &str,
         collection: &str,
+        edge_id: &str,
         weight: f64,
         force_weights: bool,
     ) -> Result<(), crate::GraphError> {
@@ -116,62 +163,81 @@ impl CsrIndex {
         let dst_id = self.ensure_node(dst)?;
         let label_id = self.ensure_label(label)?;
         let collection_id = self.ensure_collection(collection);
+        if !edge_id.is_empty() && !self.has_edge_ids {
+            self.enable_edge_ids();
+        }
+        let eid_id = self.ensure_edge_id(edge_id);
 
-        // Check for duplicates in buffer. Edge identity is collection-aware:
-        // the same `(label, dst)` under a DIFFERENT collection is a distinct
-        // edge and must NOT be deduplicated away.
-        let out = &self.buffer_out[src_id as usize];
-        let out_colls = &self.buffer_out_collections[src_id as usize];
-        if out
-            .iter()
-            .zip(out_colls.iter())
-            .any(|(&(l, d), &c)| l == label_id && d == dst_id && c == collection_id)
-        {
+        if self.buffer_has_out_edge(src_id, label_id, dst_id, collection_id, eid_id) {
             return Ok(());
         }
-        // A dense copy is the edge itself: a deleted one comes back.
-        if self.dense_has_edge(src_id, label_id, dst_id, collection_id) {
+        if self.dense_has_edge(src_id, label_id, dst_id, collection_id, eid_id) {
             self.deleted_edges
-                .remove(&(src_id, label_id, dst_id, collection_id));
+                .remove(&(src_id, label_id, dst_id, collection_id, eid_id));
             return Ok(());
         }
 
-        // Initialize weight tracking on first non-default weight.
         if force_weights && !self.has_weights {
             self.enable_weights();
         }
 
-        self.buffer_out[src_id as usize].push((label_id, dst_id));
-        self.buffer_in[dst_id as usize].push((label_id, src_id));
-        self.buffer_out_collections[src_id as usize].push(collection_id);
-        self.buffer_in_collections[dst_id as usize].push(collection_id);
-
-        if self.has_weights {
-            self.buffer_out_weights[src_id as usize].push(weight);
-            self.buffer_in_weights[dst_id as usize].push(weight);
-        }
-
-        // A node-edge removal marks buffered edges deleted too. With no dense
-        // copy that mark names this edge only, so it goes.
+        self.push_buffer_edge(src_id, dst_id, label_id, collection_id, eid_id, weight);
         self.deleted_edges
-            .remove(&(src_id, label_id, dst_id, collection_id));
+            .remove(&(src_id, label_id, dst_id, collection_id, eid_id));
         Ok(())
     }
 
-    /// Incrementally remove an edge under the unscoped (`""`) collection.
-    ///
-    /// Kept for callers that operate on a single-collection CSR (NodeDB-Lite
-    /// keys one `CsrIndex` per collection) or add edges via the collection-less
-    /// [`Self::add_edge`]. Origin's collection-scoped delete path uses
-    /// [`Self::remove_edge_in_collection`].
-    pub fn remove_edge(&mut self, src: &str, label: &str, dst: &str) {
-        self.remove_edge_in_collection(src, label, dst, "");
+    pub(crate) fn buffer_has_out_edge(
+        &self,
+        src_id: u32,
+        label_id: u32,
+        dst_id: u32,
+        collection_id: u32,
+        eid_id: u32,
+    ) -> bool {
+        let s = src_id as usize;
+        let out = &self.buffer_out[s];
+        let out_colls = &self.buffer_out_collections[s];
+        out.iter().enumerate().any(|(k, &(l, d))| {
+            l == label_id
+                && d == dst_id
+                && out_colls[k] == collection_id
+                && (!self.has_edge_ids || self.buffer_out_edge_ids[s][k] == eid_id)
+        })
     }
 
-    /// Incrementally remove the `(src, label, dst, collection)` edge.
-    ///
-    /// Only the copy tagged with `collection` is removed — an identical triple
-    /// under a different collection is left intact.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_buffer_edge(
+        &mut self,
+        src_id: u32,
+        dst_id: u32,
+        label_id: u32,
+        collection_id: u32,
+        eid_id: u32,
+        weight: f64,
+    ) {
+        let s = src_id as usize;
+        let d = dst_id as usize;
+        self.buffer_out[s].push((label_id, dst_id));
+        self.buffer_in[d].push((label_id, src_id));
+        self.buffer_out_collections[s].push(collection_id);
+        self.buffer_in_collections[d].push(collection_id);
+        if self.has_edge_ids {
+            self.buffer_out_edge_ids[s].push(eid_id);
+            self.buffer_in_edge_ids[d].push(eid_id);
+        }
+        if self.has_weights {
+            self.buffer_out_weights[s].push(weight);
+            self.buffer_in_weights[d].push(weight);
+        }
+    }
+
+    /// Incrementally remove a simple edge (`edge_id = ""`) under the unscoped `""` collection.
+    pub fn remove_edge(&mut self, src: &str, label: &str, dst: &str) {
+        self.remove_edge_with_id_in_collection(src, label, dst, "", "");
+    }
+
+    /// Incrementally remove the `(src, label, dst, collection)` simple edge (`edge_id = ""`).
     pub fn remove_edge_in_collection(
         &mut self,
         src: &str,
@@ -179,13 +245,26 @@ impl CsrIndex {
         dst: &str,
         collection: &str,
     ) {
-        self.apply_remove_edge(src, label, dst, collection);
+        self.remove_edge_with_id_in_collection(src, label, dst, "", collection);
+    }
+
+    /// Incrementally remove the specific `(src, label, dst, edge_id, collection)` edge.
+    pub fn remove_edge_with_id_in_collection(
+        &mut self,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+        collection: &str,
+    ) {
+        self.apply_remove_edge(src, label, dst, collection, edge_id);
         self.journal_record(
             || CsrWriteOp::RemoveEdge {
                 src: src.to_string(),
                 label: label.to_string(),
                 dst: dst.to_string(),
                 collection: collection.to_string(),
+                edge_id: edge_id.to_string(),
             },
             OpOutcome::Applied,
         );
@@ -198,6 +277,7 @@ impl CsrIndex {
         label: &str,
         dst: &str,
         collection: &str,
+        edge_id: &str,
     ) {
         let (Some(&src_id), Some(&dst_id)) = (self.node_to_id.get(src), self.node_to_id.get(dst))
         else {
@@ -209,39 +289,67 @@ impl CsrIndex {
         let Some(&collection_id) = self.collection_to_id.get(collection) else {
             return;
         };
+        let Some(eid_id) = self.edge_id_index(edge_id) else {
+            return;
+        };
 
-        // Remove from buffer if present (keep parallel buffers in sync).
-        let out_buf = &self.buffer_out[src_id as usize];
-        let out_colls = &self.buffer_out_collections[src_id as usize];
-        if let Some(pos) = out_buf
-            .iter()
-            .zip(out_colls.iter())
-            .position(|(&(l, d), &c)| l == label_id && d == dst_id && c == collection_id)
-        {
-            self.buffer_out[src_id as usize].swap_remove(pos);
-            self.buffer_out_collections[src_id as usize].swap_remove(pos);
-            if self.has_weights {
-                self.buffer_out_weights[src_id as usize].swap_remove(pos);
-            }
-        }
-        let in_buf = &self.buffer_in[dst_id as usize];
-        let in_colls = &self.buffer_in_collections[dst_id as usize];
-        if let Some(pos) = in_buf
-            .iter()
-            .zip(in_colls.iter())
-            .position(|(&(l, s), &c)| l == label_id && s == src_id && c == collection_id)
-        {
-            self.buffer_in[dst_id as usize].swap_remove(pos);
-            self.buffer_in_collections[dst_id as usize].swap_remove(pos);
-            if self.has_weights {
-                self.buffer_in_weights[dst_id as usize].swap_remove(pos);
-            }
-        }
+        Self::swap_remove_from_buf(
+            &mut self.buffer_out[src_id as usize],
+            &mut self.buffer_out_collections[src_id as usize],
+            self.has_weights
+                .then_some(&mut self.buffer_out_weights[src_id as usize]),
+            self.has_edge_ids
+                .then_some(&mut self.buffer_out_edge_ids[src_id as usize]),
+            label_id,
+            dst_id,
+            collection_id,
+            eid_id,
+        );
+        Self::swap_remove_from_buf(
+            &mut self.buffer_in[dst_id as usize],
+            &mut self.buffer_in_collections[dst_id as usize],
+            self.has_weights
+                .then_some(&mut self.buffer_in_weights[dst_id as usize]),
+            self.has_edge_ids
+                .then_some(&mut self.buffer_in_edge_ids[dst_id as usize]),
+            label_id,
+            src_id,
+            collection_id,
+            eid_id,
+        );
 
-        // Mark as deleted in dense CSR.
-        if self.dense_has_edge(src_id, label_id, dst_id, collection_id) {
+        if self.dense_has_edge(src_id, label_id, dst_id, collection_id, eid_id) {
             self.deleted_edges
-                .insert((src_id, label_id, dst_id, collection_id));
+                .insert((src_id, label_id, dst_id, collection_id, eid_id));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn swap_remove_from_buf(
+        buf: &mut Vec<(u32, u32)>,
+        colls: &mut Vec<u32>,
+        weights: Option<&mut Vec<f64>>,
+        eids: Option<&mut Vec<u32>>,
+        label_id: u32,
+        other_id: u32,
+        coll_id: u32,
+        eid_id: u32,
+    ) {
+        let pos = buf.iter().enumerate().position(|(k, &(l, o))| {
+            l == label_id
+                && o == other_id
+                && colls[k] == coll_id
+                && eids.as_ref().is_none_or(|es| es[k] == eid_id)
+        });
+        if let Some(pos) = pos {
+            buf.swap_remove(pos);
+            colls.swap_remove(pos);
+            if let Some(w) = weights {
+                w.swap_remove(pos);
+            }
+            if let Some(es) = eids {
+                es.swap_remove(pos);
+            }
         }
     }
 
@@ -264,59 +372,58 @@ impl CsrIndex {
         };
         let mut removed = 0;
 
-        // Collect outgoing edges (collection-tagged) then remove reverse
-        // references. Every collection's copy of an edge is removed — node
-        // deletion cascades across all collections.
-        let out_edges = self.dense_iter_out_coll(node_id);
-        for (label_id, dst_id, coll_id) in &out_edges {
-            let in_buf = &self.buffer_in[*dst_id as usize];
-            let in_colls = &self.buffer_in_collections[*dst_id as usize];
-            if let Some(pos) = in_buf
-                .iter()
-                .zip(in_colls.iter())
-                .position(|(&(l, s), &c)| l == *label_id && s == node_id && c == *coll_id)
-            {
-                self.buffer_in[*dst_id as usize].swap_remove(pos);
-                self.buffer_in_collections[*dst_id as usize].swap_remove(pos);
-                if self.has_weights {
-                    self.buffer_in_weights[*dst_id as usize].swap_remove(pos);
-                }
-            }
+        let out_edges = self.dense_iter_out_coll_eid(node_id);
+        for (label_id, dst_id, coll_id, eid_id) in &out_edges {
+            let d = *dst_id as usize;
+            Self::swap_remove_from_buf(
+                &mut self.buffer_in[d],
+                &mut self.buffer_in_collections[d],
+                self.has_weights.then_some(&mut self.buffer_in_weights[d]),
+                self.has_edge_ids.then_some(&mut self.buffer_in_edge_ids[d]),
+                *label_id,
+                node_id,
+                *coll_id,
+                *eid_id,
+            );
             self.deleted_edges
-                .insert((node_id, *label_id, *dst_id, *coll_id));
+                .insert((node_id, *label_id, *dst_id, *coll_id, *eid_id));
             removed += 1;
         }
-        self.buffer_out[node_id as usize].clear();
-        self.buffer_out_collections[node_id as usize].clear();
+        let n = node_id as usize;
+        self.buffer_out[n].clear();
+        self.buffer_out_collections[n].clear();
         if self.has_weights {
-            self.buffer_out_weights[node_id as usize].clear();
+            self.buffer_out_weights[n].clear();
+        }
+        if self.has_edge_ids {
+            self.buffer_out_edge_ids[n].clear();
         }
 
-        // Collect incoming edges (collection-tagged) then remove reverse
-        // references.
-        let in_edges = self.dense_iter_in_coll(node_id);
-        for (label_id, src_id, coll_id) in &in_edges {
-            let out_buf = &self.buffer_out[*src_id as usize];
-            let out_colls = &self.buffer_out_collections[*src_id as usize];
-            if let Some(pos) = out_buf
-                .iter()
-                .zip(out_colls.iter())
-                .position(|(&(l, d), &c)| l == *label_id && d == node_id && c == *coll_id)
-            {
-                self.buffer_out[*src_id as usize].swap_remove(pos);
-                self.buffer_out_collections[*src_id as usize].swap_remove(pos);
-                if self.has_weights {
-                    self.buffer_out_weights[*src_id as usize].swap_remove(pos);
-                }
-            }
+        let in_edges = self.dense_iter_in_coll_eid(node_id);
+        for (label_id, src_id, coll_id, eid_id) in &in_edges {
+            let s = *src_id as usize;
+            Self::swap_remove_from_buf(
+                &mut self.buffer_out[s],
+                &mut self.buffer_out_collections[s],
+                self.has_weights.then_some(&mut self.buffer_out_weights[s]),
+                self.has_edge_ids
+                    .then_some(&mut self.buffer_out_edge_ids[s]),
+                *label_id,
+                node_id,
+                *coll_id,
+                *eid_id,
+            );
             self.deleted_edges
-                .insert((*src_id, *label_id, node_id, *coll_id));
+                .insert((*src_id, *label_id, node_id, *coll_id, *eid_id));
             removed += 1;
         }
-        self.buffer_in[node_id as usize].clear();
-        self.buffer_in_collections[node_id as usize].clear();
+        self.buffer_in[n].clear();
+        self.buffer_in_collections[n].clear();
         if self.has_weights {
-            self.buffer_in_weights[node_id as usize].clear();
+            self.buffer_in_weights[n].clear();
+        }
+        if self.has_edge_ids {
+            self.buffer_in_edge_ids[n].clear();
         }
 
         removed

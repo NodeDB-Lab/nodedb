@@ -29,6 +29,7 @@ use crate::csr::CsrIndex;
 use crate::csr::index::LabelFilter;
 use crate::overlay_delta::GraphOverlayDelta;
 use crate::path_params::ShortestPathParams;
+use crate::traversal::weighted_path::weighted_shortest_path;
 use crate::traversal_overlay::node_present;
 
 /// String-keyed bidirectional BFS that merges the transaction's staged
@@ -55,6 +56,17 @@ pub(crate) fn shortest_path_overlay(
     } = params;
     if src == dst {
         return node_present(partition, overlay, src).then(|| vec![src.to_string()]);
+    }
+    if partition.is_some_and(|csr| csr.has_weights()) || overlay.has_weights() {
+        let gate = PathGate::new(partition, label_filter, frontier_bitmap, [src, dst]);
+        return weighted_shortest_path(
+            src.to_string(),
+            dst.to_string(),
+            max_depth,
+            max_visited,
+            |s| s.clone(),
+            |node| forward_neighbors_weighted(node, &gate, overlay),
+        );
     }
 
     // parent maps: node -> the neighbour it was reached from. The endpoint
@@ -137,12 +149,17 @@ fn forward_neighbors(node: &str, gate: &PathGate<'_>, overlay: &GraphOverlayDelt
         && let Some(&node_id) = csr.node_to_id.get(node)
     {
         csr.record_access(node_id);
-        for (lid, dst) in csr.dense_iter_out(node_id) {
+        for (lid, dst, eid) in csr.dense_iter_out_with_id(node_id) {
             if !durable_labels.keeps(lid) {
                 continue;
             }
             let dst_name = &csr.id_to_node[dst as usize];
-            if overlay.is_tombstoned(node, csr.label_name(lid), dst_name) {
+            if overlay.is_edge_tombstoned(
+                node,
+                csr.label_name(lid),
+                dst_name,
+                csr.edge_id_name(eid),
+            ) {
                 continue;
             }
             if !gate.admits_durable(csr, dst, dst_name) {
@@ -159,6 +176,39 @@ fn forward_neighbors(node: &str, gate: &PathGate<'_>, overlay: &GraphOverlayDelt
     out
 }
 
+fn forward_neighbors_weighted(
+    node: &str,
+    gate: &PathGate<'_>,
+    overlay: &GraphOverlayDelta,
+) -> Vec<(String, String, f64)> {
+    let mut out = Vec::new();
+    if let Some((csr, durable_labels)) = gate.durable.as_ref()
+        && let Some(&node_id) = csr.node_to_id.get(node)
+    {
+        csr.record_access(node_id);
+        for (lid, dst, eid, w) in csr.dense_iter_out_weighted_with_id(node_id) {
+            if !durable_labels.keeps(lid) {
+                continue;
+            }
+            let dst_name = &csr.id_to_node[dst as usize];
+            if overlay.is_edge_tombstoned(
+                node,
+                csr.label_name(lid),
+                dst_name,
+                csr.edge_id_name(eid),
+            ) || !gate.admits_durable(csr, dst, dst_name)
+            {
+                continue;
+            }
+            out.push((dst_name.clone(), dst_name.clone(), w));
+        }
+    }
+    for (_, dst, _, w) in overlay.out_neighbors_with_id(node, gate.labels) {
+        out.push((dst.to_string(), dst.to_string(), w));
+    }
+    out
+}
+
 /// IN neighbours of `node`: durable CSR in edges (skipping staged
 /// tombstones and gated durable sources) unioned with staged in edges.
 fn backward_neighbors(node: &str, gate: &PathGate<'_>, overlay: &GraphOverlayDelta) -> Vec<String> {
@@ -167,12 +217,17 @@ fn backward_neighbors(node: &str, gate: &PathGate<'_>, overlay: &GraphOverlayDel
         && let Some(&node_id) = csr.node_to_id.get(node)
     {
         csr.record_access(node_id);
-        for (lid, src) in csr.dense_iter_in(node_id) {
+        for (lid, src, eid) in csr.dense_iter_in_with_id(node_id) {
             if !durable_labels.keeps(lid) {
                 continue;
             }
             let src_name = &csr.id_to_node[src as usize];
-            if overlay.is_tombstoned(src_name, csr.label_name(lid), node) {
+            if overlay.is_edge_tombstoned(
+                src_name,
+                csr.label_name(lid),
+                node,
+                csr.edge_id_name(eid),
+            ) {
                 continue;
             }
             if !gate.admits_durable(csr, src, src_name) {
