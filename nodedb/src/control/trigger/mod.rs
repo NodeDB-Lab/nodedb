@@ -17,6 +17,6 @@ pub mod scope;
 pub mod statement_txn;
 pub mod when_parse;
 
-pub use condition::try_eval_simple_condition;
+pub use condition::{evaluate_when_condition, parse_when_condition, try_eval_simple_condition};
 pub use registry::{DmlEvent, TriggerRegistry};
 pub use scope::{SyncFire, TriggerScope};

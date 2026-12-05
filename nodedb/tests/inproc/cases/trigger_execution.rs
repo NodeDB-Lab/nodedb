@@ -756,7 +756,27 @@ fn simple_when_condition_false() {
 }
 
 #[test]
-fn complex_when_condition_defaults_to_true() {
-    // Complex conditions not evaluable without DataFusion default to true (fire).
-    assert!(nodedb::control::trigger::fire_common::evaluate_simple_condition("NEW.total > 100"));
+fn complex_when_condition_evaluates_with_3vl() {
+    use nodedb::control::planner::procedural::executor::bindings::RowBindings;
+    use nodedb::control::trigger::evaluate_when_condition;
+    use nodedb_crs::CrsContext;
+    use nodedb_types::Value;
+    use std::collections::HashMap;
+
+    let crs = CrsContext::builtin_only();
+    // Unbound missing column evaluates as NULL (UNKNOWN) and does not fire.
+    assert!(!nodedb::control::trigger::fire_common::evaluate_simple_condition("NEW.total > 100"));
+
+    let match_row = RowBindings::after_insert(
+        "orders",
+        HashMap::from([("total".to_string(), Value::Integer(150))]),
+    );
+    assert!(evaluate_when_condition("NEW.total > 100", &match_row, &crs).unwrap());
+
+    let null_row = RowBindings::after_insert(
+        "orders",
+        HashMap::from([("total".to_string(), Value::Null)]),
+    );
+    assert!(!evaluate_when_condition("NEW.total > 100", &null_row, &crs).unwrap());
+    assert!(!evaluate_when_condition("NOT (NEW.total = NULL)", &null_row, &crs).unwrap());
 }

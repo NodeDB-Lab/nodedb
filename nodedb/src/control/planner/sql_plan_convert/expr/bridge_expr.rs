@@ -11,10 +11,17 @@ use super::super::value::sql_value_to_nodedb_value;
 /// single-collection evaluation contexts (WHERE, CHECK, GENERATED).
 /// For join contexts where the merged document uses qualified keys
 /// (`"t1.col"`), use [`sql_expr_to_bridge_expr_qualified`] instead.
+#[derive(Clone, Copy)]
+enum QualifierMode {
+    Bare,
+    Qualified,
+    TriggerOldNew,
+}
+
 pub(in crate::control::planner::sql_plan_convert) fn sql_expr_to_bridge_expr(
     expr: &SqlExpr,
 ) -> crate::bridge::expr_eval::SqlExpr {
-    convert_expr_inner(expr, false)
+    convert_expr_inner(expr, QualifierMode::Bare)
 }
 
 /// Like [`sql_expr_to_bridge_expr`] but qualifies column references
@@ -22,13 +29,27 @@ pub(in crate::control::planner::sql_plan_convert) fn sql_expr_to_bridge_expr(
 pub(in crate::control::planner::sql_plan_convert) fn sql_expr_to_bridge_expr_qualified(
     expr: &SqlExpr,
 ) -> crate::bridge::expr_eval::SqlExpr {
-    convert_expr_inner(expr, true)
+    convert_expr_inner(expr, QualifierMode::Qualified)
 }
 
-fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval::SqlExpr {
+/// Like [`sql_expr_to_bridge_expr`] for trigger `WHEN` clauses: maps `OLD.col`
+/// to [`crate::bridge::expr_eval::SqlExpr::OldColumn`] and `NEW.col` / bare
+/// columns to [`crate::bridge::expr_eval::SqlExpr::Column`].
+pub(crate) fn sql_expr_to_trigger_expr(expr: &SqlExpr) -> crate::bridge::expr_eval::SqlExpr {
+    convert_expr_inner(expr, QualifierMode::TriggerOldNew)
+}
+
+fn convert_expr_inner(expr: &SqlExpr, mode: QualifierMode) -> crate::bridge::expr_eval::SqlExpr {
     use crate::bridge::expr_eval::SqlExpr as BExpr;
     match expr {
         SqlExpr::Column { table, name } => {
+            if matches!(mode, QualifierMode::TriggerOldNew)
+                && table
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("old"))
+            {
+                return BExpr::OldColumn(name.clone());
+            }
             // `EXCLUDED.col` references the row proposed for insertion in
             // `INSERT ... ON CONFLICT DO UPDATE`. Emit the dedicated
             // variant so the upsert handler can resolve against the
@@ -40,7 +61,7 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
             {
                 return BExpr::ExcludedColumn(name.clone());
             }
-            if qualify {
+            if matches!(mode, QualifierMode::Qualified) {
                 BExpr::Column(nodedb_sql::planner::qualified_name(table.as_deref(), name))
             } else {
                 BExpr::Column(name.clone())
@@ -48,9 +69,9 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
         }
         SqlExpr::Literal(v) => BExpr::Literal(sql_value_to_nodedb_value(v)),
         SqlExpr::BinaryOp { left, op, right } => BExpr::BinaryOp {
-            left: Box::new(convert_expr_inner(left, qualify)),
+            left: Box::new(convert_expr_inner(left, mode)),
             op: convert_binary_op(*op),
-            right: Box::new(convert_expr_inner(right, qualify)),
+            right: Box::new(convert_expr_inner(right, mode)),
         },
         SqlExpr::QuantifiedCompare {
             left,
@@ -58,17 +79,14 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
             all,
             right,
         } => BExpr::QuantifiedCompare {
-            left: Box::new(convert_expr_inner(left, qualify)),
+            left: Box::new(convert_expr_inner(left, mode)),
             op: convert_binary_op(*op),
             all: *all,
-            right: Box::new(convert_expr_inner(right, qualify)),
+            right: Box::new(convert_expr_inner(right, mode)),
         },
         SqlExpr::Function { name, args, .. } => BExpr::Function {
             name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| convert_expr_inner(a, qualify))
-                .collect(),
+            args: args.iter().map(|a| convert_expr_inner(a, mode)).collect(),
         },
         SqlExpr::Case {
             operand,
@@ -77,19 +95,14 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
         } => BExpr::Case {
             operand: operand
                 .as_ref()
-                .map(|e| Box::new(convert_expr_inner(e, qualify))),
+                .map(|e| Box::new(convert_expr_inner(e, mode))),
             when_thens: when_then
                 .iter()
-                .map(|(w, t)| {
-                    (
-                        convert_expr_inner(w, qualify),
-                        convert_expr_inner(t, qualify),
-                    )
-                })
+                .map(|(w, t)| (convert_expr_inner(w, mode), convert_expr_inner(t, mode)))
                 .collect(),
             else_expr: else_expr
                 .as_ref()
-                .map(|e| Box::new(convert_expr_inner(e, qualify))),
+                .map(|e| Box::new(convert_expr_inner(e, mode))),
         },
         SqlExpr::Cast { expr, to_type } => {
             // A name no runtime cast covers casts to text. A `DECIMAL(p,s)`
@@ -97,7 +110,7 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
             let cast_type = crate::bridge::expr_eval::CastType::from_type_name(to_type)
                 .unwrap_or(crate::bridge::expr_eval::CastType::String);
             BExpr::Cast {
-                expr: Box::new(convert_expr_inner(expr, qualify)),
+                expr: Box::new(convert_expr_inner(expr, mode)),
                 to_type: cast_type,
             }
         }
@@ -108,15 +121,15 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
         SqlExpr::UnaryOp {
             op: nodedb_sql::types::UnaryOp::Neg,
             expr,
-        } => BExpr::Negate(Box::new(convert_expr_inner(expr, qualify))),
+        } => BExpr::Negate(Box::new(convert_expr_inner(expr, mode))),
         SqlExpr::UnaryOp {
             op: nodedb_sql::types::UnaryOp::Not,
             expr,
-        } => BExpr::logical_not(convert_expr_inner(expr, qualify)),
+        } => BExpr::logical_not(convert_expr_inner(expr, mode)),
 
         // `e IS NULL` / `e IS NOT NULL` — direct passthrough.
         SqlExpr::IsNull { expr, negated } => BExpr::IsNull {
-            expr: Box::new(convert_expr_inner(expr, qualify)),
+            expr: Box::new(convert_expr_inner(expr, mode)),
             negated: *negated,
         },
 
@@ -129,9 +142,9 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
             high,
             negated,
         } => {
-            let e = convert_expr_inner(expr, qualify);
-            let l = convert_expr_inner(low, qualify);
-            let h = convert_expr_inner(high, qualify);
+            let e = convert_expr_inner(expr, mode);
+            let l = convert_expr_inner(low, mode);
+            let h = convert_expr_inner(high, mode);
             if *negated {
                 let lt = BExpr::BinaryOp {
                     left: Box::new(e.clone()),
@@ -176,7 +189,7 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
             list,
             negated,
         } => {
-            let target = convert_expr_inner(expr, qualify);
+            let target = convert_expr_inner(expr, mode);
             if list.is_empty() {
                 // Empty list: `e IN ()` = false, `e NOT IN ()` = true.
                 return BExpr::Literal(nodedb_types::Value::Bool(*negated));
@@ -192,14 +205,11 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
                     crate::bridge::expr_eval::BinaryOp::Or,
                 )
             };
-            // Empty list is handled above, so `list` is guaranteed non-empty
-            // here: we reduce `(target eq list[0]) op (target eq list[1]) op ...`
-            // without touching `.unwrap()` or `.expect()`.
             list.iter()
                 .map(|item| BExpr::BinaryOp {
                     left: Box::new(target.clone()),
                     op: eq_op,
-                    right: Box::new(convert_expr_inner(item, qualify)),
+                    right: Box::new(convert_expr_inner(item, mode)),
                 })
                 .reduce(|acc, next| BExpr::BinaryOp {
                     left: Box::new(acc),
@@ -222,8 +232,8 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
             let call = BExpr::Function {
                 name: fn_name.into(),
                 args: vec![
-                    convert_expr_inner(expr, qualify),
-                    convert_expr_inner(pattern, qualify),
+                    convert_expr_inner(expr, mode),
+                    convert_expr_inner(pattern, mode),
                 ],
             };
             if *negated {
@@ -241,7 +251,7 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
         SqlExpr::ArrayLiteral(elems) => {
             let lowered: Vec<BExpr> = elems
                 .iter()
-                .map(|elem| convert_expr_inner(elem, qualify))
+                .map(|elem| convert_expr_inner(elem, mode))
                 .collect();
             let literals: Option<Vec<nodedb_types::Value>> = lowered
                 .iter()
