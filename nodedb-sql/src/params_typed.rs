@@ -185,18 +185,10 @@ fn param_to_ast_expr(param: &ParamValue, span: Span) -> Expr {
                 number(format!("{f:e}"))
             }
         }
-        ParamValue::Decimal(d) => {
-            if d.scale() == 0 {
-                typed(
-                    DataType::Numeric(sqlparser::ast::ExactNumberInfo::None),
-                    d.to_string(),
-                )
-            } else if d.is_sign_negative() {
-                neg(number(d.abs().to_string()))
-            } else {
-                number(d.to_string())
-            }
-        }
+        ParamValue::Decimal(d) => typed(
+            DataType::Numeric(sqlparser::ast::ExactNumberInfo::None),
+            d.to_string(),
+        ),
         ParamValue::Text(s) => spanned(Value::SingleQuotedString(s.clone())),
         ParamValue::Timestamp(dt) => typed(
             DataType::Timestamp(None, TimezoneInfo::None),
