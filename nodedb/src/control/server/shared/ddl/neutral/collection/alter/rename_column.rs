@@ -20,24 +20,27 @@ use super::strict_schema::{
 use super::support::{err, status};
 use super::vector_model::move_vector_model_row;
 
-/// Whether renaming the key column to `new_name` repairs a collection whose
-/// stored key name and declared key name already differ, instead of
-/// introducing a new split. `declared_primary_key` is the schema's declared
-/// key name, `None` for a keyless collection that keys on
-/// [`nodedb_types::ROWID_COLUMN`].
-fn restores_key_name(declared_primary_key: Option<&str>, new_name: &str) -> bool {
-    match declared_primary_key {
-        Some(key) => key.eq_ignore_ascii_case(new_name),
-        None => new_name.eq_ignore_ascii_case(nodedb_types::ROWID_COLUMN),
+/// The key spelling a repair rename to `new_name` restores, or `None` when the
+/// rename restores nothing. A repair gives a column back the key name that
+/// writes bind: a declared key name, or [`nodedb_types::ROWID_COLUMN`] for a
+/// keyless collection.
+///
+/// `key_position` is the renamed column's place among the schema's key columns,
+/// `None` for a column outside the key. A key column restores only the declared
+/// name at its own place, so a composite key's columns cannot swap names.
+fn restored_key_name(
+    declared: &[String],
+    key_position: Option<usize>,
+    new_name: &str,
+) -> Option<String> {
+    let matches = |key: &str| key.eq_ignore_ascii_case(new_name);
+    if declared.is_empty() {
+        return matches(nodedb_types::ROWID_COLUMN).then(|| nodedb_types::ROWID_COLUMN.to_string());
     }
-}
-
-/// The canonical spelling a repair rename restores: the declared key name,
-/// or [`nodedb_types::ROWID_COLUMN`] for a keyless collection.
-fn canonical_key_name(declared_primary_key: Option<&str>) -> String {
-    declared_primary_key
-        .map(str::to_string)
-        .unwrap_or_else(|| nodedb_types::ROWID_COLUMN.to_string())
+    match key_position {
+        Some(position) => declared.get(position).filter(|key| matches(key)).cloned(),
+        None => declared.iter().find(|key| matches(key)).cloned(),
+    }
 }
 
 /// ALTER COLLECTION <name> RENAME COLUMN <old_name> TO <new_name>
@@ -70,6 +73,11 @@ pub(super) async fn alter_collection_rename_column(
         ));
     }
 
+    let key_position = schema
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .position(|c| c.name.eq_ignore_ascii_case(old_name));
     let col = schema
         .columns
         .iter_mut()
@@ -84,8 +92,8 @@ pub(super) async fn alter_collection_rename_column(
     // (or, with no declared key, the fixed `_rowid` name), which a column
     // rename does not carry along. Renaming the key column back to that
     // name repairs a collection whose two names already differ.
-    let restores_declared_key = restores_key_name(coll.declared_primary_key.as_deref(), new_name);
-    if col.primary_key && !restores_declared_key {
+    let restored = restored_key_name(&coll.declared_primary_key, key_position, new_name);
+    if col.primary_key && restored.is_none() {
         return Err(err(
             "0A000",
             format!("cannot rename primary key column '{old_name}' of '{name}'"),
@@ -95,11 +103,7 @@ pub(super) async fn alter_collection_rename_column(
     // guard above and every later lookup compare by the canonical spelling.
     // Store that spelling, not whatever case the caller typed, so a second
     // repair rename does not fail the duplicate check against itself.
-    col.name = if restores_declared_key {
-        canonical_key_name(coll.declared_primary_key.as_deref())
-    } else {
-        new_name.to_string()
-    };
+    col.name = restored.unwrap_or_else(|| new_name.to_string());
     schema.version = schema.version.saturating_add(1);
 
     let mut updated = coll;
@@ -131,29 +135,40 @@ pub(super) async fn alter_collection_rename_column(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_key_name, restores_key_name};
+    use super::restored_key_name;
+
+    fn keys(names: &[&str]) -> Vec<String> {
+        names.iter().map(ToString::to_string).collect()
+    }
 
     #[test]
-    fn a_declared_key_name_restores_case_insensitively() {
-        assert!(restores_key_name(Some("id"), "ID"));
-        assert!(restores_key_name(Some("id"), "id"));
+    fn a_declared_key_name_restores_in_its_declared_spelling() {
+        let declared = keys(&["ID"]);
+        assert_eq!(
+            restored_key_name(&declared, Some(0), "id").as_deref(),
+            Some("ID")
+        );
+        assert_eq!(
+            restored_key_name(&declared, None, "id").as_deref(),
+            Some("ID")
+        );
+        assert_eq!(restored_key_name(&declared, Some(0), "other"), None);
     }
 
     #[test]
     fn a_keyless_collection_restores_only_rowid() {
-        assert!(restores_key_name(None, "_rowid"));
-        assert!(restores_key_name(None, "_ROWID"));
-        assert!(!restores_key_name(None, "rid"));
+        let rowid = Some(nodedb_types::ROWID_COLUMN);
+        assert_eq!(restored_key_name(&[], Some(0), "_ROWID").as_deref(), rowid);
+        assert_eq!(restored_key_name(&[], Some(0), "rid"), None);
     }
 
     #[test]
-    fn an_unrelated_new_name_does_not_restore() {
-        assert!(!restores_key_name(Some("id"), "other"));
-    }
-
-    #[test]
-    fn canonical_key_name_prefers_the_declared_spelling() {
-        assert_eq!(canonical_key_name(Some("ID")), "ID");
-        assert_eq!(canonical_key_name(None), nodedb_types::ROWID_COLUMN);
+    fn a_composite_key_column_restores_only_its_own_place() {
+        let declared = keys(&["a", "b"]);
+        assert_eq!(
+            restored_key_name(&declared, Some(1), "b").as_deref(),
+            Some("b")
+        );
+        assert_eq!(restored_key_name(&declared, Some(1), "a"), None);
     }
 }
