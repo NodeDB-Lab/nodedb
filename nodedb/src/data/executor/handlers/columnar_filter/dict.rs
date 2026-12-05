@@ -130,16 +130,7 @@ pub(super) fn eval_dict_filter_bitmask(
 
 /// Build a packed `Vec<u64>` bitmask from a `&[bool]` validity slice.
 pub(super) fn build_validity_bitmask(valid: &[bool], row_count: usize) -> Vec<u64> {
-    use nodedb_query::simd_filter;
-
-    let words = simd_filter::words_for(row_count);
-    let mut bm = vec![0u64; words];
-    for (i, &v) in valid.iter().enumerate().take(row_count) {
-        if v {
-            bm[i / 64] |= 1u64 << (i % 64);
-        }
-    }
-    bm
+    crate::engine::timeseries::grouped_filter::dict_valid_mask(valid, row_count)
 }
 
 #[cfg(test)]

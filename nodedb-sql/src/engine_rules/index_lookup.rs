@@ -202,7 +202,7 @@ fn equality_candidates(expr: &FilterExpr) -> Vec<(String, SqlValue, Option<SqlEx
             field,
             op: CompareOp::Eq,
             value,
-        } => vec![(field.clone(), value.clone(), None)],
+        } if !matches!(value, SqlValue::Null) => vec![(field.clone(), value.clone(), None)],
         FilterExpr::Expr(sql_expr) => equalities_from_expr(sql_expr),
         _ => Vec::new(),
     }
@@ -310,8 +310,9 @@ fn is_column_eq_literal(expr: &SqlExpr) -> bool {
         SqlExpr::BinaryOp { left, op: BinaryOp::Eq, right }
             if matches!(
                 (left.as_ref(), right.as_ref()),
-                (SqlExpr::Column { .. }, SqlExpr::Literal(_))
-                | (SqlExpr::Literal(_), SqlExpr::Column { .. }),
+                (SqlExpr::Column { .. }, SqlExpr::Literal(v))
+                | (SqlExpr::Literal(v), SqlExpr::Column { .. })
+                if !matches!(v, SqlValue::Null)
             )
     )
 }
@@ -329,5 +330,75 @@ fn lowercase_string_value(v: &SqlValue) -> SqlValue {
         SqlValue::String(s.to_lowercase())
     } else {
         v.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready_index(field: &str) -> IndexSpec {
+        IndexSpec {
+            name: format!("idx_{field}"),
+            field: format!("$.{field}"),
+            unique: false,
+            case_insensitive: false,
+            state: IndexState::Ready,
+            predicate: None,
+        }
+    }
+
+    #[test]
+    fn null_equality_does_not_drive_index_lookup() {
+        let indexes = [ready_index("email"), ready_index("tag")];
+
+        let cmp_null = [Filter {
+            expr: FilterExpr::Comparison {
+                field: "email".into(),
+                op: CompareOp::Eq,
+                value: SqlValue::Null,
+            },
+        }];
+        assert!(find_indexed_equality(&cmp_null, &indexes).is_none());
+
+        let expr_null = [Filter {
+            expr: FilterExpr::Expr(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column {
+                    table: None,
+                    name: "email".into(),
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(SqlExpr::Literal(SqlValue::Null)),
+            }),
+        }];
+        assert!(find_indexed_equality(&expr_null, &indexes).is_none());
+
+        // Sibling non-NULL indexed equality still drives lookup with `email = NULL` kept residual.
+        let mixed = [Filter {
+            expr: FilterExpr::Expr(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::BinaryOp {
+                    left: Box::new(SqlExpr::Column {
+                        table: None,
+                        name: "email".into(),
+                    }),
+                    op: BinaryOp::Eq,
+                    right: Box::new(SqlExpr::Literal(SqlValue::Null)),
+                }),
+                op: BinaryOp::And,
+                right: Box::new(SqlExpr::BinaryOp {
+                    left: Box::new(SqlExpr::Column {
+                        table: None,
+                        name: "tag".into(),
+                    }),
+                    op: BinaryOp::Eq,
+                    right: Box::new(SqlExpr::Literal(SqlValue::String("vip".into()))),
+                }),
+            }),
+        }];
+        let hit = find_indexed_equality(&mixed, &indexes).expect("tag equality remains usable");
+        assert_eq!(hit.index.field, "$.tag");
+        assert_eq!(hit.value, SqlValue::String("vip".into()));
+        assert!(hit.residual.is_some());
+        assert!(hit.others.is_empty());
     }
 }

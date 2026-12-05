@@ -307,10 +307,11 @@ fn row_identity_batch<'p>(
     })
 }
 
-/// A document key's bytes: its rendered string.
+/// A document key's bytes: its rendered string, skipping SQL NULL literals.
 fn document_keys(target_keys: &[SqlValue]) -> Vec<Vec<u8>> {
     target_keys
         .iter()
+        .filter(|key| !matches!(key, SqlValue::Null))
         .map(|key| sql_value_to_string(key).into_bytes())
         .collect()
 }

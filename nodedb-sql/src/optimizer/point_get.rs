@@ -96,6 +96,9 @@ fn extract_pk_equality(filter: &Filter, pk: Option<&str>) -> Option<(String, Sql
         },
         _ => return None,
     };
+    if matches!(value, SqlValue::Null) {
+        return None;
+    }
     key_column_named(column, pk).map(|key| (key, value.clone()))
 }
 
@@ -341,5 +344,46 @@ mod tests {
             let plan = optimize(equality_scan("sku", engine), &SkuCatalog).unwrap();
             assert!(matches!(plan, SqlPlan::Scan { .. }), "{plan:?}");
         }
+    }
+
+    #[test]
+    fn pk_equality_with_null_literal_stays_a_scan() {
+        let SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            projection,
+            sort_keys,
+            limit,
+            offset,
+            distinct,
+            window_functions,
+            temporal,
+            ..
+        } = id_scan()
+        else {
+            panic!("id_scan is a scan");
+        };
+        let scan = SqlPlan::Scan {
+            collection,
+            alias,
+            engine,
+            filters: vec![Filter {
+                expr: FilterExpr::Comparison {
+                    field: "id".into(),
+                    op: CompareOp::Eq,
+                    value: SqlValue::Null,
+                },
+            }],
+            projection,
+            sort_keys,
+            limit,
+            offset,
+            distinct,
+            window_functions,
+            temporal,
+        };
+        let plan = optimize(scan, &UsersCatalog).unwrap();
+        assert!(matches!(plan, SqlPlan::Scan { .. }), "{plan:?}");
     }
 }

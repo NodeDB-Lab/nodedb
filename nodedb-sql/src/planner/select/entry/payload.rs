@@ -84,15 +84,28 @@ pub(super) fn apply_vector_payload(
                         field,
                         op: CompareOp::Eq,
                         value,
-                    } if is_indexed(field) => {
+                    } if !matches!(value, SqlValue::Null) && is_indexed(field) => {
                         peeled.push(SqlPayloadAtom::Eq(field.clone(), value.clone()));
                         false
                     }
                     FilterExpr::InList { field, values } if is_indexed(field) => {
-                        peeled.push(SqlPayloadAtom::In(field.clone(), values.clone()));
-                        false
+                        let non_null: Vec<SqlValue> = values
+                            .iter()
+                            .filter(|v| !matches!(v, SqlValue::Null))
+                            .cloned()
+                            .collect();
+                        if non_null.is_empty() {
+                            true
+                        } else {
+                            peeled.push(SqlPayloadAtom::In(field.clone(), non_null));
+                            false
+                        }
                     }
-                    FilterExpr::Between { field, low, high } if is_indexed(field) => {
+                    FilterExpr::Between { field, low, high }
+                        if !matches!(low, SqlValue::Null)
+                            && !matches!(high, SqlValue::Null)
+                            && is_indexed(field) =>
+                    {
                         peeled.push(SqlPayloadAtom::Range {
                             field: field.clone(),
                             low: Some(low.clone()),
@@ -103,10 +116,12 @@ pub(super) fn apply_vector_payload(
                         false
                     }
                     FilterExpr::Comparison { field, op, value }
-                        if matches!(
-                            op,
-                            CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge
-                        ) && is_indexed(field) =>
+                        if !matches!(value, SqlValue::Null)
+                            && matches!(
+                                op,
+                                CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge
+                            )
+                            && is_indexed(field) =>
                     {
                         let inclusive = matches!(op, CompareOp::Le | CompareOp::Ge);
                         let upper = matches!(op, CompareOp::Lt | CompareOp::Le);
@@ -124,11 +139,15 @@ pub(super) fn apply_vector_payload(
                         op: BinaryOp::Eq,
                         right,
                     }) => match (&**left, &**right) {
-                        (SqlExpr::Column { name, .. }, SqlExpr::Literal(v)) if is_indexed(name) => {
+                        (SqlExpr::Column { name, .. }, SqlExpr::Literal(v))
+                            if !matches!(v, SqlValue::Null) && is_indexed(name) =>
+                        {
                             peeled.push(SqlPayloadAtom::Eq(name.clone(), v.clone()));
                             false
                         }
-                        (SqlExpr::Literal(v), SqlExpr::Column { name, .. }) if is_indexed(name) => {
+                        (SqlExpr::Literal(v), SqlExpr::Column { name, .. })
+                            if !matches!(v, SqlValue::Null) && is_indexed(name) =>
+                        {
                             peeled.push(SqlPayloadAtom::Eq(name.clone(), v.clone()));
                             false
                         }
@@ -141,15 +160,15 @@ pub(super) fn apply_vector_payload(
                     }) => match &**expr {
                         SqlExpr::Column { name, .. } if is_indexed(name) => {
                             let mut lits = Vec::with_capacity(list.len());
-                            let all_lit = list.iter().all(|e| {
-                                if let SqlExpr::Literal(v) = e {
+                            let all_lit = list.iter().all(|e| match e {
+                                SqlExpr::Literal(SqlValue::Null) => true,
+                                SqlExpr::Literal(v) => {
                                     lits.push(v.clone());
                                     true
-                                } else {
-                                    false
                                 }
+                                _ => false,
                             });
-                            if all_lit {
+                            if all_lit && !lits.is_empty() {
                                 peeled.push(SqlPayloadAtom::In(name.clone(), lits));
                                 false
                             } else {
@@ -168,7 +187,10 @@ pub(super) fn apply_vector_payload(
                             SqlExpr::Column { name, .. },
                             SqlExpr::Literal(lo),
                             SqlExpr::Literal(hi),
-                        ) if is_indexed(name) => {
+                        ) if !matches!(lo, SqlValue::Null)
+                            && !matches!(hi, SqlValue::Null)
+                            && is_indexed(name) =>
+                        {
                             peeled.push(SqlPayloadAtom::Range {
                                 field: name.clone(),
                                 low: Some(lo.clone()),
@@ -188,7 +210,7 @@ pub(super) fn apply_vector_payload(
                     {
                         match (&**left, &**right) {
                             (SqlExpr::Column { name, .. }, SqlExpr::Literal(v))
-                                if is_indexed(name) =>
+                                if !matches!(v, SqlValue::Null) && is_indexed(name) =>
                             {
                                 let inclusive = matches!(op, BinaryOp::Le | BinaryOp::Ge);
                                 let upper = matches!(op, BinaryOp::Lt | BinaryOp::Le);

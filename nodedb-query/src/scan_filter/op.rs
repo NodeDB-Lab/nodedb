@@ -48,6 +48,7 @@ pub enum FilterOp {
     Exists,
     NotExists,
     Or,
+    Not,
     /// Arbitrary expression predicate: the filter's `expr` field holds a
     /// `nodedb_query::expr::SqlExpr`. The scan evaluator runs the expression
     /// against the full row and treats truthy results as a match. Used when
@@ -92,6 +93,7 @@ impl FilterOp {
             "exists" => Self::Exists,
             "not_exists" => Self::NotExists,
             "or" => Self::Or,
+            "not" => Self::Not,
             "expr" => Self::Expr,
             "gt_col" => Self::GtColumn,
             "gte_col" => Self::GteColumn,
@@ -131,6 +133,7 @@ impl FilterOp {
             Self::Exists => "exists",
             Self::NotExists => "not_exists",
             Self::Or => "or",
+            Self::Not => "not",
             Self::Expr => "expr",
             Self::GtColumn => "gt_col",
             Self::GteColumn => "gte_col",
@@ -159,7 +162,7 @@ impl<'de> serde::Deserialize<'de> for FilterOp {
 mod tests {
     use super::*;
 
-    const ALL: [FilterOp; 29] = [
+    const ALL: [FilterOp; 30] = [
         FilterOp::Eq,
         FilterOp::Ne,
         FilterOp::Gt,
@@ -182,6 +185,7 @@ mod tests {
         FilterOp::Exists,
         FilterOp::NotExists,
         FilterOp::Or,
+        FilterOp::Not,
         FilterOp::Expr,
         FilterOp::GtColumn,
         FilterOp::GteColumn,

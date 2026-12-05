@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 
+use nodedb_query::{Edge, Truth};
+
 use crate::bridge::envelope::ErrorCode;
 
 /// Why an expression in a value-generating recursive CTE could not be reduced
@@ -99,14 +101,9 @@ pub fn eval_sql_expr(sql_text: &str, ctx: &Ctx) -> EvalResult<nodedb_types::Valu
 /// `Ok(false)` is the only outcome that terminates a recursion; every failure
 /// is an error, never a silent stop.
 pub fn eval_condition(sql_text: &str, ctx: &Ctx) -> EvalResult<bool> {
-    match eval_sql_expr(sql_text, ctx)? {
-        nodedb_types::Value::Bool(b) => Ok(b),
-        // SQL treats an unknown (NULL) predicate as not-true, which for a
-        // recursive step means the row does not participate. That is a real
-        // termination, not a failure to evaluate.
-        nodedb_types::Value::Null => Ok(false),
-        _ => Err(EvalError::NonBooleanCondition),
-    }
+    let value = eval_sql_expr(sql_text, ctx)?;
+    let truth = Truth::from_value(&value).ok_or(EvalError::NonBooleanCondition)?;
+    Ok(Edge::RecursiveWhere.admits(truth))
 }
 
 /// Evaluate a sqlparser expression against a row context.
@@ -148,10 +145,13 @@ pub fn eval_ast_expr(expr: &sqlparser::ast::Expr, ctx: &Ctx) -> EvalResult<noded
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr: inner,
-        } => match eval_ast_expr(inner, ctx)? {
-            Value::Bool(b) => Ok(Value::Bool(!b)),
-            other => Err(unsupported_operand("NOT", &other)),
-        },
+        } => {
+            let val = eval_ast_expr(inner, ctx)?;
+            match Truth::from_value(&val) {
+                Some(truth) => Ok(truth.not().to_value()),
+                None => Err(unsupported_operand("NOT", &val)),
+            }
+        }
 
         Expr::BinaryOp { left, op, right } => {
             let l = eval_ast_expr(left, ctx)?;
@@ -228,6 +228,18 @@ fn eval_binary_op(
             type_name(r)
         ),
     };
+
+    if matches!(op, And | Or) {
+        let (Some(lt), Some(rt)) = (Truth::from_value(l), Truth::from_value(r)) else {
+            return Err(unsupported());
+        };
+        let truth = if matches!(op, And) {
+            lt.and(rt)
+        } else {
+            lt.or(rt)
+        };
+        return Ok(truth.to_value());
+    }
 
     match (l, r) {
         (Value::Integer(a), Value::Integer(b)) => match op {

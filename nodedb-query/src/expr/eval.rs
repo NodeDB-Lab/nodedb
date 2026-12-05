@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
-use crate::value_ops::{coerced_eq, is_truthy};
+use crate::truth::{Edge, Truth, sql_eq};
 
 use super::binary::eval_binary_op;
 pub use super::eval_error::EvalError;
@@ -335,16 +335,12 @@ impl SqlExpr {
                 };
                 for (when_expr, then_expr) in when_thens {
                     let when_val = when_expr.eval_scope(scope, crs)?;
-                    // A WHEN is taken only on `true`. A NULL operand or a NULL
-                    // WHEN value compares as NULL, and a NULL condition is not
-                    // taken.
-                    let matches = match &op_val {
-                        Some(ov) => {
-                            !ov.is_null() && !when_val.is_null() && coerced_eq(ov, &when_val)
-                        }
-                        None => is_truthy(&when_val),
+                    // A WHEN arm is taken only when it evaluates to `Truth::True`.
+                    let truth = match &op_val {
+                        Some(ov) => sql_eq(ov, &when_val),
+                        None => Truth::from_truthy(&when_val),
                     };
-                    if matches {
+                    if Edge::CaseWhen.admits(truth) {
                         return then_expr.eval_scope(scope, crs);
                     }
                 }
@@ -367,7 +363,7 @@ impl SqlExpr {
             SqlExpr::NullIf(a, b) => {
                 let va = a.eval_scope(scope, crs)?;
                 let vb = b.eval_scope(scope, crs)?;
-                if coerced_eq(&va, &vb) {
+                if Edge::CaseWhen.admits(sql_eq(&va, &vb)) {
                     Ok(Value::Null)
                 } else {
                     Ok(va)
@@ -432,17 +428,9 @@ fn eval_quantified_compare(
         }
     };
     if items.is_empty() {
-        return Ok(Value::Bool(all));
+        return Ok(Truth::from_bool(all).to_value());
     }
-    let mut saw_null = false;
-    if let Some(decided) = eval_quantified_items(lhs, op, all, items, &mut saw_null)? {
-        return Ok(Value::Bool(decided));
-    }
-    Ok(if saw_null {
-        Value::Null
-    } else {
-        Value::Bool(all)
-    })
+    Ok(eval_quantified_items(lhs, op, all, items)?.to_value())
 }
 
 fn eval_quantified_items(
@@ -450,28 +438,20 @@ fn eval_quantified_items(
     op: super::types::BinaryOp,
     all: bool,
     items: &[Value],
-    saw_null: &mut bool,
-) -> Result<Option<bool>, EvalError> {
+) -> Result<Truth, EvalError> {
     let flatten_nested = !matches!(lhs, Value::Array(_));
+    let mut acc = if all { Truth::True } else { Truth::False };
     for elem in items {
-        if flatten_nested && let Value::Array(sub) = elem {
-            if let Some(decided) = eval_quantified_items(lhs, op, all, sub, saw_null)? {
-                return Ok(Some(decided));
-            }
-            continue;
-        }
-        match eval_binary_op(lhs, op, elem)? {
-            Value::Bool(b) => {
-                if !all && b {
-                    return Ok(Some(true));
-                }
-                if all && !b {
-                    return Ok(Some(false));
-                }
-            }
-            Value::Null => *saw_null = true,
-            _ => *saw_null = true,
+        let step = if flatten_nested && let Value::Array(sub) = elem {
+            eval_quantified_items(lhs, op, all, sub)?
+        } else {
+            let val = eval_binary_op(lhs, op, elem)?;
+            Truth::from_value(&val).unwrap_or(Truth::Unknown)
+        };
+        acc = if all { acc.and(step) } else { acc.or(step) };
+        if (!all && acc == Truth::True) || (all && acc == Truth::False) {
+            return Ok(acc);
         }
     }
-    Ok(None)
+    Ok(acc)
 }

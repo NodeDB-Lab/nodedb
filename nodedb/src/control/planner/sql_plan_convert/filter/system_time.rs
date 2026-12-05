@@ -34,13 +34,20 @@ pub(crate) fn system_time_filters_to_ordinals(
 
 /// The AND-group that replaces `filter`.
 fn rewrite(filter: ScanFilter) -> crate::Result<Vec<ScanFilter>> {
-    if filter.op == FilterOp::Or {
+    if matches!(filter.op, FilterOp::Or | FilterOp::Not) {
+        let op = filter.op;
         let clauses = filter
             .clauses
             .into_iter()
             .map(system_time_filters_to_ordinals)
             .collect::<crate::Result<Vec<_>>>()?;
-        return Ok(vec![or(clauses)]);
+        return Ok(vec![ScanFilter {
+            field: String::new(),
+            op,
+            value: Value::Null,
+            clauses,
+            expr: None,
+        }]);
     }
     if let Some(expr) = &filter.expr
         && expr_reads_system_time(expr)
@@ -80,7 +87,7 @@ fn rewrite(filter: ScanFilter) -> crate::Result<Vec<ScanFilter>> {
         FilterOp::IsNull | FilterOp::IsNotNull | FilterOp::Exists | FilterOp::NotExists => {
             Ok(vec![filter])
         }
-        FilterOp::MatchAll | FilterOp::Or | FilterOp::Expr => Ok(vec![filter]),
+        FilterOp::MatchAll | FilterOp::Or | FilterOp::Not | FilterOp::Expr => Ok(vec![filter]),
         FilterOp::Contains
         | FilterOp::Like
         | FilterOp::NotLike
@@ -233,6 +240,7 @@ mod tests {
     fn admits(group: &[ScanFilter], ordinal: i64) -> bool {
         group.iter().all(|f| match f.op {
             FilterOp::Or => f.clauses.iter().any(|c| admits(c, ordinal)),
+            FilterOp::Not => !f.clauses.iter().any(|c| admits(c, ordinal)),
             FilterOp::Lte => matches!(f.value, Value::Integer(b) if ordinal <= b),
             FilterOp::Gt => matches!(f.value, Value::Integer(b) if ordinal > b),
             other => panic!("unexpected op {other:?}"),

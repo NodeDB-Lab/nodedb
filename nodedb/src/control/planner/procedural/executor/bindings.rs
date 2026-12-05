@@ -190,6 +190,26 @@ impl RowBindings {
         }
         .scan()
     }
+
+    pub(crate) fn new_row(&self) -> Option<&HashMap<String, Value>> {
+        self.new_row.as_ref()
+    }
+
+    pub(crate) fn old_row(&self) -> Option<&HashMap<String, Value>> {
+        self.old_row.as_ref()
+    }
+
+    pub(crate) fn tg_op(&self) -> &str {
+        &self.tg_op
+    }
+
+    pub(crate) fn tg_table_name(&self) -> &str {
+        &self.tg_table_name
+    }
+
+    pub(crate) fn tg_when(&self) -> &str {
+        &self.tg_when
+    }
 }
 
 /// Single-pass lexical scanner for trigger/procedure bindings.

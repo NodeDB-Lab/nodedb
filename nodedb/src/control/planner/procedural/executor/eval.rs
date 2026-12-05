@@ -9,6 +9,8 @@
 //! Uses sqlparser for expression parsing and a simple tree-walk evaluator
 //! for constant expressions.
 
+use nodedb_query::{Edge, Truth};
+
 use crate::control::state::SharedState;
 use crate::types::TenantId;
 
@@ -50,15 +52,19 @@ pub async fn evaluate_condition(
         return Ok(result);
     }
 
-    match try_eval_constant(condition_sql)? {
-        Some(nodedb_types::Value::Bool(b)) => Ok(b),
-        Some(nodedb_types::Value::Integer(i)) => Ok(i != 0),
-        Some(nodedb_types::Value::Float(f)) => Ok(f != 0.0),
-        Some(_) => Ok(false),
-        None => Err(crate::Error::PlanError {
-            detail: format!("cannot evaluate condition: {condition_sql}"),
-        }),
-    }
+    let truth = match try_eval_constant(condition_sql)? {
+        Some(nodedb_types::Value::Bool(b)) => Truth::from_bool(b),
+        Some(nodedb_types::Value::Null) => Truth::Unknown,
+        Some(nodedb_types::Value::Integer(i)) => Truth::from_bool(i != 0),
+        Some(nodedb_types::Value::Float(f)) => Truth::from_bool(f != 0.0),
+        Some(_) => Truth::False,
+        None => {
+            return Err(crate::Error::PlanError {
+                detail: format!("cannot evaluate condition: {condition_sql}"),
+            });
+        }
+    };
+    Ok(Edge::ProceduralIf.admits(truth))
 }
 
 /// Evaluate a SQL expression as an integer.
@@ -190,10 +196,15 @@ fn eval_expr(expr: &sqlparser::ast::Expr) -> Result<Option<nodedb_types::Value>,
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr: inner,
-        } => Ok(match eval_expr(inner)? {
-            Some(nodedb_types::Value::Bool(b)) => Some(nodedb_types::Value::Bool(!b)),
-            _ => None,
-        }),
+        } => Ok(eval_expr(inner)?
+            .and_then(|v| Truth::from_value(&v))
+            .map(|t| t.not().to_value())),
+        Expr::IsNull(inner) => {
+            Ok(eval_expr(inner)?.map(|v| nodedb_types::Value::Bool(v.is_null())))
+        }
+        Expr::IsNotNull(inner) => {
+            Ok(eval_expr(inner)?.map(|v| nodedb_types::Value::Bool(!v.is_null())))
+        }
         Expr::BinaryOp { left, op, right } => match (eval_expr(left)?, eval_expr(right)?) {
             (Some(l), Some(r)) => eval_binary_op(&l, op, &r),
             _ => Ok(None),
@@ -210,6 +221,22 @@ fn eval_binary_op(
 ) -> Result<Option<nodedb_types::Value>, ConstEvalError> {
     use nodedb_types::Value;
     use sqlparser::ast::BinaryOperator::*;
+
+    if matches!(op, And | Or) {
+        let (Some(lt), Some(rt)) = (Truth::from_value(l), Truth::from_value(r)) else {
+            return Ok(None);
+        };
+        let truth = if matches!(op, And) {
+            lt.and(rt)
+        } else {
+            lt.or(rt)
+        };
+        return Ok(Some(truth.to_value()));
+    }
+
+    if (l.is_null() || r.is_null()) && matches!(op, Gt | GtEq | Lt | LtEq | Eq | NotEq) {
+        return Ok(Some(Value::Null));
+    }
 
     match (l, r) {
         (Value::Integer(a), Value::Integer(b)) => match op {

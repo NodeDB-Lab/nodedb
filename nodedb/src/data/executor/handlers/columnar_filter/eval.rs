@@ -8,6 +8,7 @@ use super::ColumnarSource;
 use super::dict::{eval_dict_filter_bitmask, eval_dict_filter_sparse};
 use crate::bridge::scan_filter::{FilterOp, ScanFilter};
 use crate::engine::timeseries::columnar_memtable::{ColumnData, ColumnType, NULL_SYMBOL_ID};
+use crate::engine::timeseries::grouped_filter::known_mask;
 
 /// Evaluate filters on a sparse set of row indices (e.g., after time-range pruning).
 ///
@@ -169,7 +170,7 @@ pub(crate) fn eval_filters_bitmask(
                         let a = (rt.gte_f64)(slice, fv);
                         let b = (rt.lte_f64)(slice, fv);
                         let eq = simd_filter::bitmask_and(&a, &b);
-                        let not_null = (rt.gte_f64)(slice, f64::NEG_INFINITY);
+                        let not_null = known_mask(rt, col_data, row_count);
                         simd_filter::bitmask_and(
                             &simd_filter::bitmask_not(&eq, row_count),
                             &not_null,
@@ -245,7 +246,7 @@ pub(crate) fn eval_filters_bitmask(
                     }
                     // A NULL cell is neither equal nor unequal to a value.
                     "ne" => {
-                        let not_null = (rt.ne_u32)(slice, NULL_SYMBOL_ID);
+                        let not_null = known_mask(rt, col_data, row_count);
                         match dict.get_id(filter_str) {
                             Some(target_id) => {
                                 simd_filter::bitmask_and(&(rt.ne_u32)(slice, target_id), &not_null)

@@ -11,6 +11,7 @@
 //! - Anti-join via WHERE NOT EXISTS { MATCH ... }
 //! - Multiple comma-separated patterns (self-join)
 
+use nodedb_types::Value;
 use serde::{Deserialize, Serialize};
 
 /// A complete MATCH query with clauses, predicates, and return projection.
@@ -164,6 +165,31 @@ pub enum WherePredicate {
         op: ComparisonOp,
         value: String,
     },
+    /// `a.w = NULL` / `a.w <> NULL` / `a.age > NULL`
+    NullComparison {
+        binding: String,
+        field: String,
+        op: ComparisonOp,
+    },
+    /// `a.w IS NULL` / `a.w IS NOT NULL`
+    IsNull {
+        binding: String,
+        field: String,
+        negated: bool,
+    },
+    /// `a.w IN (1, NULL)` / `a.w NOT IN (1, NULL)`
+    InList {
+        binding: String,
+        field: String,
+        values: Vec<Value>,
+        negated: bool,
+    },
+    /// Logical conjunction (`left AND right`).
+    And(Vec<WherePredicate>),
+    /// Logical disjunction (`left OR right`).
+    Or(Vec<WherePredicate>),
+    /// Kleene three-valued negation (`NOT expr`).
+    Not(Box<WherePredicate>),
     /// `WHERE NOT EXISTS { MATCH (a)-[:BLOCKED]->(b) }`
     NotExists { sub_pattern: MatchClause },
     /// `WHERE id(r) = 'purchase-001'` or `WHERE id(r1) <> id(r2)`.
@@ -173,6 +199,85 @@ pub enum WherePredicate {
         value: String,
         rhs_is_id: bool,
     },
+    /// `WHERE id(r) = NULL` / `WHERE id(r) <> NULL`.
+    IdNullComparison { binding: String, op: ComparisonOp },
+    /// `WHERE id(r) IS NULL` / `WHERE id(r) IS NOT NULL`.
+    IdIsNull { binding: String, negated: bool },
+    /// `WHERE id(r) IN ('a', NULL)` / `WHERE id(r) NOT IN ('a', NULL)`.
+    IdInList {
+        binding: String,
+        values: Vec<Value>,
+        negated: bool,
+    },
+}
+
+impl WherePredicate {
+    /// Append every `(binding, field)` property access referenced anywhere in
+    /// this predicate tree.
+    pub fn collect_property_accesses<'a>(&'a self, out: &mut Vec<(&'a str, &'a str)>) {
+        match self {
+            Self::Equals { binding, field, .. }
+            | Self::Comparison { binding, field, .. }
+            | Self::NullComparison { binding, field, .. }
+            | Self::IsNull { binding, field, .. }
+            | Self::InList { binding, field, .. }
+                if !field.is_empty() =>
+            {
+                out.push((binding.as_str(), field.as_str()));
+            }
+            Self::And(parts) | Self::Or(parts) => {
+                for part in parts {
+                    part.collect_property_accesses(out);
+                }
+            }
+            Self::Not(inner) => inner.collect_property_accesses(out),
+            Self::Equals { .. }
+            | Self::Comparison { .. }
+            | Self::NullComparison { .. }
+            | Self::IsNull { .. }
+            | Self::InList { .. }
+            | Self::NotExists { .. }
+            | Self::Id { .. }
+            | Self::IdNullComparison { .. }
+            | Self::IdIsNull { .. }
+            | Self::IdInList { .. } => {}
+        }
+    }
+
+    /// Append every binding variable referenced inside an `id(<var>)` call
+    /// anywhere in this predicate tree.
+    pub fn collect_id_calls<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::Id {
+                binding,
+                value,
+                rhs_is_id,
+                ..
+            } => {
+                out.push(binding.as_str());
+                if *rhs_is_id {
+                    out.push(value.as_str());
+                }
+            }
+            Self::IdNullComparison { binding, .. }
+            | Self::IdIsNull { binding, .. }
+            | Self::IdInList { binding, .. } => {
+                out.push(binding.as_str());
+            }
+            Self::And(parts) | Self::Or(parts) => {
+                for part in parts {
+                    part.collect_id_calls(out);
+                }
+            }
+            Self::Not(inner) => inner.collect_id_calls(out),
+            Self::Equals { .. }
+            | Self::Comparison { .. }
+            | Self::NullComparison { .. }
+            | Self::IsNull { .. }
+            | Self::InList { .. }
+            | Self::NotExists { .. } => {}
+        }
+    }
 }
 
 /// Comparison operator for WHERE predicates.
@@ -286,18 +391,7 @@ impl MatchQuery {
             out.extend(col.expr.split_once('.'));
         }
         for predicate in &self.where_predicates {
-            match predicate {
-                WherePredicate::Equals { binding, field, .. }
-                | WherePredicate::Comparison { binding, field, .. }
-                    if !field.is_empty() =>
-                {
-                    out.push((binding.as_str(), field.as_str()));
-                }
-                WherePredicate::Equals { .. }
-                | WherePredicate::Comparison { .. }
-                | WherePredicate::NotExists { .. }
-                | WherePredicate::Id { .. } => {}
-            }
+            predicate.collect_property_accesses(&mut out);
         }
         out
     }
@@ -321,19 +415,12 @@ impl MatchQuery {
                 maybe_push(var);
             }
         }
+        let mut where_ids = Vec::new();
         for predicate in &self.where_predicates {
-            if let WherePredicate::Id {
-                binding,
-                value,
-                rhs_is_id,
-                ..
-            } = predicate
-            {
-                maybe_push(binding);
-                if *rhs_is_id {
-                    maybe_push(value);
-                }
-            }
+            predicate.collect_id_calls(&mut where_ids);
+        }
+        for var in where_ids {
+            maybe_push(var);
         }
         out
     }

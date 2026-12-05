@@ -98,6 +98,7 @@ fn collect_pk_equalities(
     keys: &mut Vec<SqlValue>,
 ) -> bool {
     match expr {
+        ast::Expr::Nested(inner) => collect_pk_equalities(inner, key, keys),
         ast::Expr::BinaryOp {
             left,
             op: ast::BinaryOperator::Eq,
@@ -111,6 +112,7 @@ fn collect_pk_equalities(
                 return false;
             };
             match key.literal(value) {
+                Some(SqlValue::Null) => true,
                 Some(v) => {
                     keys.push(v);
                     true
@@ -128,6 +130,7 @@ fn collect_pk_equalities(
             list,
             negated: false,
         } if is_column(inner, key.name) => list.iter().all(|item| match key.literal(item) {
+            Some(SqlValue::Null) => true,
             Some(v) => {
                 keys.push(v);
                 true
@@ -233,5 +236,16 @@ mod tests {
     fn a_non_instant_key_keeps_its_literal() {
         let info = collection(column("id", SqlDataType::String));
         assert_eq!(keys(&info, "id = 5"), vec![SqlValue::Int(5)]);
+    }
+
+    #[test]
+    fn null_key_equality_and_in_null_never_produce_null_point_keys() {
+        let info = collection(column("id", SqlDataType::String));
+        assert!(keys(&info, "id = NULL").is_empty());
+        assert!(keys(&info, "id IN (NULL)").is_empty());
+        assert_eq!(
+            keys(&info, "id IN ('a', NULL, 'b')"),
+            vec![SqlValue::String("a".into()), SqlValue::String("b".into())]
+        );
     }
 }

@@ -127,17 +127,8 @@ fn value_type_tag(v: &Value) -> &'static str {
 /// Render a single `ScanFilter` to a stable canonical string clause.
 fn render_filter(f: &ScanFilter) -> String {
     match f.op {
-        FilterOp::Or => {
-            let groups: Vec<String> = f
-                .clauses
-                .iter()
-                .map(|group| {
-                    let parts: Vec<String> = group.iter().map(render_filter).collect();
-                    format!("({})", parts.join(" AND "))
-                })
-                .collect();
-            format!("({})", groups.join(" OR "))
-        }
+        FilterOp::Or => format!("({})", render_clause_groups(&f.clauses)),
+        FilterOp::Not => format!("NOT ({})", render_clause_groups(&f.clauses)),
         FilterOp::Expr => {
             // NOTE: expr predicates are keyed per-exact (not shape-normalized) —
             // acceptable and bounded; shape-normalizing arbitrary SqlExpr is a
@@ -173,6 +164,17 @@ fn render_filter(f: &ScanFilter) -> String {
             format!("{} {} {}", f.field, f.op.as_str(), value_type_tag(&f.value))
         }
     }
+}
+
+fn render_clause_groups(clauses: &[Vec<ScanFilter>]) -> String {
+    let groups: Vec<String> = clauses
+        .iter()
+        .map(|group| {
+            let parts: Vec<String> = group.iter().map(render_filter).collect();
+            format!("({})", parts.join(" AND "))
+        })
+        .collect();
+    groups.join(" OR ")
 }
 
 /// Derive a stable canonical text from a slice of `ScanFilter`s.

@@ -10,6 +10,7 @@
 //! not pass all filters, the handler MUST return `NOT_FOUND` (no info leak).
 //! Empty `rls_filters` means no RLS policies apply — allow unconditionally.
 
+use nodedb_query::Edge;
 use nodedb_types::Value;
 
 use crate::bridge::scan_filter::ScanFilter;
@@ -75,8 +76,8 @@ fn check_value(rls_filters: &[u8], doc: &Value, crs: &nodedb_crs::CrsContext<'_>
             return false;
         }
     };
-    match ScanFilter::all_match_value(&filters, doc, crs) {
-        Ok(pass) => pass,
+    match ScanFilter::all_truth(&filters, doc, crs) {
+        Ok(truth) => Edge::Policy.admits(truth),
         Err(e) => {
             tracing::warn!(error = %e, "RLS filter evaluation failed — denying access");
             false
