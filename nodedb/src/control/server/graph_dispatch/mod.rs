@@ -34,6 +34,7 @@ pub mod read_groups;
 pub mod read_scope;
 pub(crate) mod shard_reads;
 pub mod shortest_path;
+mod shortest_path_weighted;
 pub(crate) mod subgraph_edges;
 pub mod traverse_subgraph;
 pub mod walk_reads;
