@@ -172,7 +172,7 @@ pub async fn run_post_apply_async_side_effects(
         // applied-index watcher bumps, or a write racing ahead of them
         // materializes the index with defaults and pins it there.
         CatalogEntry::PutVectorIndexParams(stored) => {
-            super::vector::put_async(*stored, shared).await;
+            super::vector::put_async(*stored, shared).await?;
         }
         // AWAITED: a same-name re-CREATE can follow immediately, and
         // `SetParams` is refused while the dropped index is still materialized.
@@ -184,7 +184,7 @@ pub async fn run_post_apply_async_side_effects(
             ..
         } => {
             super::vector::delete_async(database_id, tenant_id, collection, field_name, shared)
-                .await;
+                .await?;
         }
         // AWAITED: the owed-compaction row apply wrote is removed once every
         // core compacted durably. A failed fan-out leaves the row to the
@@ -300,7 +300,7 @@ pub async fn run_post_apply_async_side_effects(
                 .catalog()
                 .list_vector_index_params_in_database(target_descriptor.id.as_u64())?;
             for entry in params {
-                super::vector::put_async(entry, Arc::clone(&shared)).await;
+                super::vector::put_async(entry, Arc::clone(&shared)).await?;
             }
         }
         // AWAITED: every core opens the array before the applied-index

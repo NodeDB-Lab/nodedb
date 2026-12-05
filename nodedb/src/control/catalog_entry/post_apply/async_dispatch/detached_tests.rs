@@ -146,14 +146,8 @@ async fn a_pending_tier_register_releases_the_node_at_shutdown() {
     assert_released_at_shutdown(&shared).await;
 }
 
-/// The install outlives the dispatch deadline and waits for a silent core. The
-/// clock is paused, so the deadline passes at once.
-#[tokio::test(start_paused = true)]
-async fn a_pending_vector_install_releases_the_node_at_shutdown() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (shared, _data_sides) = node_with_a_silent_core(&dir);
-
-    let entry = StoredVectorIndexParams {
+fn vector_params() -> StoredVectorIndexParams {
+    StoredVectorIndexParams {
         database_id: 0,
         tenant_id: 1,
         collection: "documents".into(),
@@ -167,8 +161,62 @@ async fn a_pending_vector_install_releases_the_node_at_shutdown() {
         ivf_cells: 64,
         ivf_nprobe: 16,
         modification_hlc: nodedb_types::Hlc::ZERO,
-    };
-    vector::put_async(entry, Arc::clone(&shared)).await;
+    }
+}
+
+/// Shutdown arrives while the caller still waits on the first dispatch
+/// deadline. The call fails and releases the node.
+async fn assert_fails_at_early_shutdown(
+    shared: &Arc<SharedState>,
+    call: tokio::task::JoinHandle<crate::Result<()>>,
+) {
+    assert_released_at_shutdown(shared).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the call returns before the dispatch deadline")
+        .expect("the call does not panic");
+    assert!(
+        outcome.is_err(),
+        "an unanswered change keeps its owed marker"
+    );
+}
+
+#[tokio::test]
+async fn a_vector_install_fails_at_a_shutdown_before_the_deadline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (shared, _data_sides) = node_with_a_silent_core(&dir);
+
+    let call = tokio::spawn(vector::put_async(vector_params(), Arc::clone(&shared)));
+
+    assert_fails_at_early_shutdown(&shared, call).await;
+}
+
+#[tokio::test]
+async fn a_vector_drop_fails_at_a_shutdown_before_the_deadline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (shared, _data_sides) = node_with_a_silent_core(&dir);
+
+    let call = tokio::spawn(vector::delete_async(
+        0,
+        1,
+        "documents".into(),
+        "embedding".into(),
+        Arc::clone(&shared),
+    ));
+
+    assert_fails_at_early_shutdown(&shared, call).await;
+}
+
+/// The install outlives the dispatch deadline and waits for a silent core. The
+/// clock is paused, so the deadline passes at once.
+#[tokio::test(start_paused = true)]
+async fn a_pending_vector_install_releases_the_node_at_shutdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (shared, _data_sides) = node_with_a_silent_core(&dir);
+
+    vector::put_async(vector_params(), Arc::clone(&shared))
+        .await
+        .expect("handed off after the deadline");
 
     assert_released_at_shutdown(&shared).await;
 }
@@ -185,7 +233,8 @@ async fn a_pending_vector_drop_releases_the_node_at_shutdown() {
         "embedding".into(),
         Arc::clone(&shared),
     )
-    .await;
+    .await
+    .expect("handed off after the deadline");
 
     assert_released_at_shutdown(&shared).await;
 }

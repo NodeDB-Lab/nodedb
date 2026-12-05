@@ -35,5 +35,6 @@ pub mod spatial_ref_sys;
 pub mod synonym_group;
 pub mod text_index;
 pub mod vector;
+mod vector_plans;
 
 pub use dispatcher::run_post_apply_async_side_effects;
