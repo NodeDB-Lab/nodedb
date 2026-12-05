@@ -1,28 +1,18 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! `cross_core_shortest_path` — the bidirectional search of one core's
-//! `CsrIndex::shortest_path`, run hop by hop across every topology (single
-//! core, single-node multi-core, clustered), so `GRAPH PATH FROM 'src' TO
-//! 'dst'` answers the same path everywhere.
+//! `cross_core_shortest_path` — wave-batched Dijkstra over every topology
+//! (single core, single-node multi-core, clustered), matching `CsrIndex`'s
+//! bounded weighted shortest-path semantics.
 //!
-//! Each step expands one forward level (outgoing edges of the forward
-//! frontier) and then one backward level (incoming edges of the backward
-//! frontier) through [`super::hop::execute_neighbor_hop`]: every frontier node
-//! expands at the node that owns its key vShard, and every crossed edge comes
-//! back as a `(frontier node, label, neighbour)` triple. A level relaxes its
-//! edges in `(neighbour, frontier node)` name order: a new node's parent is
-//! the smallest-named frontier node reaching it, and the search stops at the
-//! first node both sides reached. The visit cap is checked before each step.
-//! One core does all of this in the same order, so a capped search answers
-//! the same path here as there.
-//!
-//! Round `k` meets on a path of `2k - 1` edges (forward level) or `2k` edges
-//! (backward level), so the first meeting is a shortest path, and
-//! `max_depth.div_ceil(2)` rounds reach every path of at most `max_depth`
-//! edges. A meeting on a longer path answers no path.
+//! Each wave pops all unvisited heap states tied at the minimum `(dist, hops)`
+//! and expands their frontier nodes in one batched
+//! [`super::hop::execute_neighbor_hop`] call with `with_weights: true`.
+//! Parallel edges between `(u, v)` collapse to their minimum finite
+//! non-negative weight, negative or non-finite weights are skipped, and equal
+//! `(dist, hops)` states pop in neighbor-name order.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 use crate::bridge::envelope::Response;
 use crate::control::state::SharedState;
@@ -33,7 +23,6 @@ use crate::types::{DatabaseId, TenantId, TxnId};
 use super::bfs::{walk_visit_cap, whole_hop};
 use super::helpers::{encode_path, ok_response};
 use super::hop::{NeighborHopParams, execute_neighbor_hop};
-use super::neighbor_rows::NeighborRow;
 use super::presence::{PresenceScope, graph_nodes_present};
 use super::shard_reads::ShardReadLog;
 use nodedb_physical::physical_plan::GraphReadScope;
@@ -57,10 +46,8 @@ pub struct CrossCoreShortestPathParams {
     pub options: GraphTraversalOptions,
     /// Each node that expands part of the walk confirms its groups first.
     pub linearizable: bool,
-    /// AND-ed edge-property predicate. A path crosses only edges it admits:
-    /// the forward side tests each outgoing edge, the backward side each
-    /// incoming edge in its physical orientation. Empty admits every edge.
-    /// Non-empty requires `collection`.
+    /// AND-ed edge-property predicate. A path crosses only edges it admits.
+    /// Empty admits every edge. Non-empty requires `collection`.
     pub edge_predicate: Vec<MetadataFilter>,
     /// The session's transaction. The path sees its staged edge writes.
     pub txn_id: Option<TxnId>,
@@ -68,15 +55,33 @@ pub struct CrossCoreShortestPathParams {
     pub read_scope: GraphReadScope,
 }
 
-/// Node → the node it was reached from. An endpoint maps to itself.
-type Parents = HashMap<String, String>;
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OrdF64(f64);
 
-/// Cross-core / cross-shard shortest-path orchestration.
+impl Eq for OrdF64 {}
+
+impl PartialOrd for OrdF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+struct ArenaNode {
+    name: String,
+    parent: Option<usize>,
+}
+
+/// Cross-core / cross-shard weighted shortest-path orchestration.
 ///
 /// Returns a JSON array `[src, hop_1, ..., dst]`, `[src]` when `src == dst`,
 /// or an empty array when no path is found or either endpoint is absent from
-/// the graph. `GRAPH PATH` is directed: the
-/// forward side follows outgoing edges, the backward side incoming ones.
+/// the graph.
 pub async fn cross_core_shortest_path(
     shared: &SharedState,
     params: CrossCoreShortestPathParams,
@@ -96,9 +101,6 @@ pub async fn cross_core_shortest_path(
         read_scope,
     } = params;
     let whole = whole_hop();
-    // One core finds no path when either endpoint is absent from its graph,
-    // before it compares them. The presence read spans every collection, so it
-    // joins the read-set unscoped.
     let mut presence_reads = ShardReadLog::new();
     let present = graph_nodes_present(
         shared,
@@ -122,123 +124,138 @@ pub async fn cross_core_shortest_path(
     if src == dst {
         return Ok(ok_response(encode_path(&[src])?));
     }
-    let mut reads = ShardReadLog::new();
     let cap = walk_visit_cap(shared, &options);
-    let mut fwd: Parents = HashMap::from([(src.clone(), src.clone())]);
-    let mut bwd: Parents = HashMap::from([(dst.clone(), dst.clone())]);
-    let mut fwd_frontier = vec![src];
-    let mut bwd_frontier = vec![dst];
-    let mut path: Vec<String> = Vec::new();
-    let mut met = false;
+    if max_depth == 0 || cap == 0 {
+        return Ok(ok_response(encode_path::<String>(&[])?));
+    }
 
-    for _round in 0..max_depth.div_ceil(2) {
-        if fwd.len() + bwd.len() >= cap {
-            break;
-        }
-        for forward in [true, false] {
-            let (frontier, direction) = if forward {
-                (&fwd_frontier, Direction::Out)
-            } else {
-                (&bwd_frontier, Direction::In)
-            };
-            let triples = if frontier.is_empty() {
-                Vec::new()
-            } else {
-                let hop = execute_neighbor_hop(
-                    shared,
-                    tenant_id,
-                    database_id,
-                    NeighborHopParams {
-                        collection: collection.as_deref(),
-                        frontier,
-                        edge_labels: &edge_labels,
-                        direction,
-                        options: &whole,
-                        discovered_so_far: fwd.len() + bwd.len(),
-                        linearizable,
-                        edge_predicate: &edge_predicate,
-                        with_properties: false,
-                        txn_id,
-                        read_scope,
-                    },
-                )
-                .await?;
-                reads.merge(hop.reads);
-                hop.rows.into_iter().map(NeighborRow::into_triple).collect()
-            };
-            let (this, other) = if forward {
-                (&mut fwd, &bwd)
-            } else {
-                (&mut bwd, &fwd)
-            };
-            let (next, meeting) = relax_level(triples, this, other);
-            if let Some(meeting) = meeting {
-                path = within_depth(reconstruct(&meeting, &fwd, &bwd), max_depth);
-                met = true;
+    let mut reads = ShardReadLog::new();
+    let mut arena: Vec<ArenaNode> = vec![ArenaNode {
+        name: src.clone(),
+        parent: None,
+    }];
+    let mut min_hops: HashMap<String, usize> = HashMap::new();
+    let mut visited_count = 0usize;
+    let mut heap: BinaryHeap<Reverse<(OrdF64, usize, String, usize)>> = BinaryHeap::new();
+    heap.push(Reverse((OrdF64(0.0), 0usize, src, 0usize)));
+
+    let mut path: Vec<String> = Vec::new();
+    while let Some(&Reverse((wave_dist, wave_hops, _, _))) = heap.peek() {
+        let mut wave: Vec<(f64, usize, String, usize)> = Vec::new();
+        while let Some(&Reverse((d, h, _, _))) = heap.peek() {
+            if d != wave_dist || h != wave_hops {
                 break;
             }
-            if forward {
-                fwd_frontier = next;
-            } else {
-                bwd_frontier = next;
+            let Some(Reverse((OrdF64(dist), hops, name, arena_idx))) = heap.pop() else {
+                break;
+            };
+            let prev_hops = min_hops.get(&name).copied().unwrap_or(usize::MAX);
+            if hops >= prev_hops {
+                continue;
+            }
+            if prev_hops == usize::MAX {
+                visited_count += 1;
+                if visited_count > cap {
+                    heap.clear();
+                    wave.clear();
+                    break;
+                }
+            }
+            min_hops.insert(name.clone(), hops);
+            if name == dst {
+                path = reconstruct_arena(&arena, arena_idx);
+                heap.clear();
+                wave.clear();
+                break;
+            }
+            if hops < max_depth {
+                wave.push((dist, hops, name, arena_idx));
             }
         }
-        if met || (fwd_frontier.is_empty() && bwd_frontier.is_empty()) {
+        if !path.is_empty() {
             break;
+        }
+        if wave.is_empty() {
+            continue;
+        }
+
+        let frontier: Vec<String> = wave.iter().map(|(_, _, name, _)| name.clone()).collect();
+        let hop = execute_neighbor_hop(
+            shared,
+            tenant_id,
+            database_id,
+            NeighborHopParams {
+                collection: collection.as_deref(),
+                frontier: &frontier,
+                edge_labels: &edge_labels,
+                direction: Direction::Out,
+                options: &whole,
+                discovered_so_far: visited_count,
+                linearizable,
+                edge_predicate: &edge_predicate,
+                with_properties: false,
+                with_weights: true,
+                txn_id,
+                read_scope,
+            },
+        )
+        .await?;
+        reads.merge(hop.reads);
+
+        let mut best_by_src: HashMap<String, BTreeMap<String, f64>> = HashMap::new();
+        for row in hop.rows {
+            let w = row.edge_weight();
+            if !w.is_finite() || w < 0.0 {
+                continue;
+            }
+            best_by_src
+                .entry(row.src)
+                .or_default()
+                .entry(row.node)
+                .and_modify(|cur| {
+                    if w < *cur {
+                        *cur = w;
+                    }
+                })
+                .or_insert(w);
+        }
+
+        for (dist, hops, name, arena_idx) in wave {
+            let Some(neighbors) = best_by_src.get(&name) else {
+                continue;
+            };
+            let next_hops = hops + 1;
+            for (next_name, &w) in neighbors {
+                if next_hops >= min_hops.get(next_name).copied().unwrap_or(usize::MAX) {
+                    continue;
+                }
+                let next_idx = arena.len();
+                arena.push(ArenaNode {
+                    name: next_name.clone(),
+                    parent: Some(arena_idx),
+                });
+                heap.push(Reverse((
+                    OrdF64(dist + w),
+                    next_hops,
+                    next_name.clone(),
+                    next_idx,
+                )));
+            }
         }
     }
 
-    // Every vShard the walk expanded joins the transaction read-set.
     reads.publish(tenant_id, database_id, collection);
     Ok(ok_response(encode_path(&path)?))
 }
 
-/// Relax one level's `(frontier node, label, neighbour)` edges into `this`
-/// side, in `(neighbour, frontier node)` name order. Returns the level's new
-/// nodes, and the first neighbour the `other` side already reached.
-fn relax_level(
-    mut triples: Vec<(String, String, String)>,
-    this: &mut Parents,
-    other: &Parents,
-) -> (Vec<String>, Option<String>) {
-    triples.sort_by(|a, b| (&a.2, &a.0).cmp(&(&b.2, &b.0)));
-    let mut next = Vec::new();
-    for (from, _label, to) in triples {
-        if let Entry::Vacant(slot) = this.entry(to.clone()) {
-            slot.insert(from);
-            next.push(to.clone());
-        }
-        if other.contains_key(&to) {
-            return (next, Some(to));
-        }
-    }
-    (next, None)
-}
-
-/// `path` when it has at most `max_depth` edges, else no path.
-fn within_depth(path: Vec<String>, max_depth: usize) -> Vec<String> {
-    if path.len().saturating_sub(1) <= max_depth {
-        path
-    } else {
-        Vec::new()
-    }
-}
-
-/// The path through `meeting`: forward parents back to the source, then
-/// backward parents on to the destination.
-fn reconstruct(meeting: &str, fwd: &Parents, bwd: &Parents) -> Vec<String> {
-    let mut path = vec![meeting.to_string()];
-    let mut cursor = meeting;
-    while let Some(parent) = fwd.get(cursor).filter(|p| p.as_str() != cursor) {
-        path.push(parent.clone());
-        cursor = parent.as_str();
+fn reconstruct_arena(arena: &[ArenaNode], tail_idx: usize) -> Vec<String> {
+    let mut path = Vec::new();
+    let mut cur = Some(tail_idx);
+    while let Some(idx) = cur {
+        path.push(arena[idx].name.clone());
+        cur = arena[idx].parent;
     }
     path.reverse();
-    let mut cursor = meeting;
-    while let Some(parent) = bwd.get(cursor).filter(|p| p.as_str() != cursor) {
-        path.push(parent.clone());
-        cursor = parent.as_str();
-    }
     path
 }
 
@@ -246,37 +263,33 @@ fn reconstruct(meeting: &str, fwd: &Parents, bwd: &Parents) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn parents(pairs: &[(&str, &str)]) -> Parents {
-        pairs
-            .iter()
-            .map(|(child, parent)| (child.to_string(), parent.to_string()))
-            .collect()
-    }
-
     #[test]
-    fn a_path_joins_both_sides_at_the_meeting_node() {
-        let fwd = parents(&[("a", "a"), ("b", "a")]);
-        let bwd = parents(&[("d", "d"), ("c", "d"), ("b", "c")]);
-        assert_eq!(reconstruct("b", &fwd, &bwd), vec!["a", "b", "c", "d"]);
-    }
-
-    #[test]
-    fn a_path_longer_than_max_depth_is_no_path() {
-        let path = || ["a", "b", "c"].map(str::to_string).to_vec();
-        assert!(within_depth(path(), 1).is_empty());
-        assert_eq!(within_depth(path(), 2), path());
-    }
-
-    #[test]
-    fn a_level_relaxes_in_name_order() {
-        let mut this = parents(&[("a", "a")]);
-        let other = parents(&[("d", "d"), ("b", "d"), ("z", "d")]);
-        let triples = vec![
-            ("a".to_string(), "L".to_string(), "z".to_string()),
-            ("a".to_string(), "L".to_string(), "b".to_string()),
+    fn arena_reconstruction_reverses_parent_chain() {
+        let arena = vec![
+            ArenaNode {
+                name: "a".into(),
+                parent: None,
+            },
+            ArenaNode {
+                name: "b".into(),
+                parent: Some(0),
+            },
+            ArenaNode {
+                name: "c".into(),
+                parent: Some(1),
+            },
         ];
-        let (next, meeting) = relax_level(triples, &mut this, &other);
-        assert_eq!(meeting.as_deref(), Some("b"));
-        assert_eq!(next, vec!["b"]);
+        assert_eq!(reconstruct_arena(&arena, 2), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn heap_orders_lower_weight_then_fewer_hops_then_name() {
+        let mut heap: BinaryHeap<Reverse<(OrdF64, usize, String, usize)>> = BinaryHeap::new();
+        heap.push(Reverse((OrdF64(5.0), 1, "b".into(), 1)));
+        heap.push(Reverse((OrdF64(2.0), 2, "z".into(), 2)));
+        heap.push(Reverse((OrdF64(2.0), 1, "a".into(), 3)));
+        assert_eq!(heap.pop().unwrap().0.2, "a");
+        assert_eq!(heap.pop().unwrap().0.2, "z");
+        assert_eq!(heap.pop().unwrap().0.2, "b");
     }
 }

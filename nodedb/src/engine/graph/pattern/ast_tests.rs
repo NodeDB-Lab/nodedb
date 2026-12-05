@@ -2,7 +2,7 @@
 
 use nodedb_types::Value;
 
-use super::*;
+use super::ast::*;
 
 #[test]
 fn edge_binding_fixed_length() {
@@ -79,6 +79,65 @@ fn edge_direction_to_csr() {
 }
 
 #[test]
+fn parse_id_call_recognizes_valid_calls() {
+    assert_eq!(parse_id_call("id(r)"), Some("r"));
+    assert_eq!(parse_id_call("  ID ( r1 ) "), Some("r1"));
+    assert_eq!(parse_id_call("id(ﬀﬀ)"), Some("ﬀﬀ"));
+    assert_eq!(parse_id_call("id()"), None);
+    assert_eq!(parse_id_call("id(r.price)"), None);
+    assert_eq!(parse_id_call("id(r) + 1"), None);
+    assert_eq!(parse_id_call("identity(r)"), None);
+}
+
+#[test]
+fn id_call_edge_vars_collects_nested_predicates() {
+    let query = MatchQuery {
+        clauses: vec![MatchClause {
+            patterns: vec![PatternChain {
+                triples: vec![PatternTriple {
+                    src: NodeBinding {
+                        name: Some("a".into()),
+                        label: None,
+                    },
+                    edge: EdgeBinding {
+                        name: Some("r".into()),
+                        edge_type: Some("K".into()),
+                        direction: EdgeDirection::Right,
+                        min_hops: 1,
+                        max_hops: 1,
+                    },
+                    dst: NodeBinding {
+                        name: Some("b".into()),
+                        label: None,
+                    },
+                }],
+            }],
+            optional: false,
+        }],
+        where_predicates: vec![WherePredicate::Not(Box::new(WherePredicate::Or(vec![
+            WherePredicate::Id {
+                binding: "r".into(),
+                op: ComparisonOp::Eq,
+                value: "p1".into(),
+                rhs_is_id: false,
+            },
+            WherePredicate::IdIsNull {
+                binding: "r".into(),
+                negated: true,
+            },
+        ])))],
+        return_columns: vec![],
+        distinct: false,
+        limit: None,
+        offset: None,
+        order_by: vec![],
+        collection: None,
+    };
+    assert!(query.id_call_edge_vars().contains("r"));
+    assert!(!query.reads_node_properties());
+}
+
+#[test]
 fn serde_and_msgpack_roundtrip_with_compound_where_predicates() {
     let query = MatchQuery {
         clauses: vec![MatchClause {
@@ -122,6 +181,12 @@ fn serde_and_msgpack_roundtrip_with_compound_where_predicates() {
                 values: vec![Value::Integer(1), Value::Null],
                 negated: false,
             },
+            WherePredicate::Id {
+                binding: "r".into(),
+                op: ComparisonOp::Eq,
+                value: "e1".into(),
+                rhs_is_id: false,
+            },
         ])))],
         return_columns: vec![ReturnColumn {
             expr: "a".into(),
@@ -141,9 +206,11 @@ fn serde_and_msgpack_roundtrip_with_compound_where_predicates() {
     assert_eq!(parsed.limit, Some(10));
     assert!(parsed.reads_node_properties());
     assert!(parsed.edge_property_vars().contains("r"));
+    assert!(parsed.id_call_edge_vars().contains("r"));
 
     let msgpack = zerompk::to_msgpack_vec(&query).unwrap();
     let decoded: MatchQuery = zerompk::from_msgpack(&msgpack).unwrap();
     assert_eq!(decoded.where_predicates.len(), 1);
     assert!(decoded.reads_node_properties());
+    assert!(decoded.id_call_edge_vars().contains("r"));
 }

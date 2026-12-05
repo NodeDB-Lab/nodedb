@@ -21,11 +21,11 @@ use super::temporal::visibility::{EDGE_APPLIED, EDGE_CUTS};
 use super::temporal::{is_sentinel, parse_versioned_edge_key};
 use crate::engine::durability_gate::GatedDatabase;
 
-/// `(collection, src, label, dst)` — a base-edge identity (no version suffix).
-pub(super) type BaseKey = (String, String, String, String);
+/// `(collection, src, label, dst, edge_id)` — a base-edge identity (no version suffix).
+pub(super) type BaseKey = (String, String, String, String, String);
 
 /// Database- and tenant-qualified `BaseKey`. Used when scanning across tenants.
-pub(super) type TenantBaseKey = (u64, u64, String, String, String, String);
+pub(super) type TenantBaseKey = (u64, u64, String, String, String, String, String);
 
 /// Edge table: composite key `(db, tid, "collection\x00src\x00label\x00dst\x00{system_from:020}")` → value.
 ///
@@ -70,12 +70,13 @@ pub(super) fn redb_err<E: std::fmt::Display>(ctx: &str, e: E) -> crate::Error {
 pub use nodedb_types::graph::Direction;
 
 /// Decoded edge record yielded by `EdgeStore::scan_all_edges_decoded`:
-/// `(database, tenant, collection, src, label, dst, properties)`. Current-state
+/// `(database, tenant, collection, src, label, dst, edge_id, properties)`. Current-state
 /// only — each base key resolves to its newest version no TRUNCATE hides, and
 /// a base whose version is a tombstone or a GDPR erasure is left out.
 pub type EdgeRecord = (
     DatabaseId,
     TenantId,
+    String,
     String,
     String,
     String,
@@ -90,6 +91,8 @@ pub struct Edge {
     pub src_id: String,
     pub label: String,
     pub dst_id: String,
+    /// Optional parallel edge identifier (`""` for default simple edges).
+    pub edge_id: String,
     pub properties: Vec<u8>,
 }
 
@@ -230,7 +233,7 @@ fn migrate_legacy_node_surrogates(
         let Some(nodes) = legacy.get(&(db_id, tid)) else {
             continue;
         };
-        let Some((collection, src, _, dst, _)) = parse_versioned_edge_key(composite) else {
+        let Some((collection, src, _, dst, _, _)) = parse_versioned_edge_key(composite) else {
             continue;
         };
         for node in [src, dst] {

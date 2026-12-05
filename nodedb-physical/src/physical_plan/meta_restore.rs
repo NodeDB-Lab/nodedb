@@ -36,6 +36,10 @@ pub struct RestoredEdgeVersion {
     pub src_id: String,
     pub label: String,
     pub dst_id: String,
+    /// Parallel edge identifier (`""` for the default simple edge).
+    #[serde(default)]
+    #[msgpack(default)]
+    pub edge_id: String,
     pub src_surrogate: u32,
     pub dst_surrogate: u32,
     /// The system time the backup holds the version at.
@@ -229,6 +233,7 @@ mod tests {
                 src_id: "alice".into(),
                 label: "KNOWS".into(),
                 dst_id: "bob".into(),
+                edge_id: String::new(),
                 src_surrogate: 4,
                 dst_surrogate: 5,
                 system_from: 100,

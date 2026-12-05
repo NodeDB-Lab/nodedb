@@ -47,7 +47,15 @@ impl CoreLoop {
             return self.response_error(task, error);
         }
         // Each edge's version journals in one write-set part. One edge over
-        // the row image limit refuses the batch before any edge is written.
+        // the row image limit or with an invalid edge ID refuses the batch
+        // before any edge is written.
+        for edge in edges {
+            if let Err(refusal) =
+                crate::data::executor::row_image_limit::check_edge_id(&edge.edge_id)
+            {
+                return self.response_error(task, refusal);
+            }
+        }
         if let Some(refusal) = edges.iter().find_map(|edge| {
             crate::data::executor::row_image_limit::check_edge(
                 edge.collection.as_str(),
@@ -88,6 +96,7 @@ impl CoreLoop {
                 src_id: &edge.src_id,
                 label: &edge.label,
                 dst_id: &edge.dst_id,
+                edge_id: &edge.edge_id,
             };
             let csr_prior = self.capture_edge_csr(&target);
             let stamp = match self.graph_write_stamp() {
@@ -118,6 +127,7 @@ impl CoreLoop {
                     &edge.label,
                     &edge.dst_id,
                 )
+                .with_id(&edge.edge_id)
                 .with_surrogates(edge.src_surrogate, edge.dst_surrogate),
                 &edge.properties,
                 stamp,
@@ -139,7 +149,7 @@ impl CoreLoop {
                     if let Err(e) = self.mirror_edge_csr(
                         database_id,
                         tid,
-                        (&edge.src_id, &edge.label, &edge.dst_id),
+                        (&edge.src_id, &edge.label, &edge.dst_id, &edge.edge_id),
                         edge.collection.as_str(),
                         current.as_deref(),
                     ) {
@@ -152,6 +162,7 @@ impl CoreLoop {
                             src_id: edge.src_id.clone(),
                             label: edge.label.clone(),
                             dst_id: edge.dst_id.clone(),
+                            edge_id: edge.edge_id.clone(),
                             properties: edge.properties.clone(),
                             src_surrogate: edge.src_surrogate.as_u32(),
                             dst_surrogate: edge.dst_surrogate.as_u32(),
@@ -185,6 +196,7 @@ impl CoreLoop {
                 &edge.src_id,
                 &edge.label,
                 &edge.dst_id,
+                &edge.edge_id,
             ) {
                 return self.refuse_edge_batch(task, landed, e.into());
             }
@@ -204,6 +216,7 @@ impl CoreLoop {
                     src_id: &edge.src_id,
                     label: &edge.label,
                     dst_id: &edge.dst_id,
+                    edge_id: &edge.edge_id,
                     src_surrogate: edge.src_surrogate,
                     dst_surrogate: edge.dst_surrogate,
                     op: crate::event::WriteOp::Insert,
@@ -232,6 +245,7 @@ mod tests {
             src_id: src.to_string(),
             label: "KNOWS".to_string(),
             dst_id: dst.to_string(),
+            edge_id: String::new(),
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),
             valid_from_ms: None,

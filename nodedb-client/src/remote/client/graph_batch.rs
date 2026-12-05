@@ -58,6 +58,10 @@ pub(super) fn build_insert_edges_sql(
     let mut params = Vec::new();
     for edge in edges {
         push_endpoints(&mut sql, edge.src.as_str(), edge.dst.as_str(), &edge.label);
+        if !edge.edge_id.is_empty() {
+            sql.push_str(" ID ");
+            sql.push_str(&quote_string_literal(&edge.edge_id));
+        }
         if !edge.properties.is_empty() {
             sql.push_str(" PROPERTIES ");
             sql.push_str(&properties_literal(
@@ -88,6 +92,10 @@ pub(crate) fn build_delete_edges_sql(collection: &str, edges: &[EdgeId]) -> Node
             )));
         }
         push_endpoints(&mut sql, edge.src.as_str(), edge.dst.as_str(), &edge.label);
+        if !edge.edge_id.is_empty() {
+            sql.push_str(" ID ");
+            sql.push_str(&quote_string_literal(&edge.edge_id));
+        }
     }
     Ok(sql)
 }

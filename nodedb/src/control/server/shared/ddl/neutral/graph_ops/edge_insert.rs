@@ -8,7 +8,7 @@
 //! write before anything is written.
 
 use nodedb_physical::physical_plan::GraphOp;
-use nodedb_sql::ddl_ast::GraphEdgeSpec;
+use nodedb_sql::ddl_ast::{GraphEdgeId, GraphEdgeSpec};
 use nodedb_sql::valid_time::clause_interval;
 use nodedb_types::protocol::EdgeWrite;
 use nodedb_types::{CollectionKey, QualifiedCollection, Surrogate};
@@ -19,7 +19,9 @@ use crate::control::state::SharedState;
 use crate::types::{DatabaseId, RecordHomes};
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::edge_parse::{properties_to_msgpack, validate_edge_label};
+use super::edge_parse::{
+    properties_and_weight_to_msgpack, validate_edge_id_clause, validate_edge_label,
+};
 use super::edge_unit::{
     EdgeWriteKind, PreparedEdge, admit_edge_write, bound_surrogate, endpoint_surrogates,
     in_transaction_block, stage_edges, write_edge_unit,
@@ -32,21 +34,31 @@ pub struct EdgeInsert {
     pub src: String,
     pub dst: String,
     pub label: String,
+    pub edge_id: String,
     pub properties: Vec<u8>,
     pub valid_from_ms: Option<i64>,
     pub valid_until_ms: Option<i64>,
 }
 
-/// The edges of a parsed `GRAPH INSERT EDGE`, their `PROPERTIES` encoded.
+/// The edges of a parsed `GRAPH INSERT EDGE`, their `ID` and `PROPERTIES` resolved.
 pub fn edge_inserts_from_specs(specs: Vec<GraphEdgeSpec>) -> Result<Vec<EdgeInsert>, DdlError> {
     specs
         .into_iter()
         .map(|spec| {
+            let edge_id = match spec.id {
+                GraphEdgeId::Default => String::new(),
+                GraphEdgeId::Explicit(id) => {
+                    validate_edge_id_clause(&id)?;
+                    id
+                }
+                GraphEdgeId::Auto => uuid::Uuid::new_v4().to_string(),
+            };
             Ok(EdgeInsert {
                 src: spec.src,
                 dst: spec.dst,
                 label: spec.label,
-                properties: properties_to_msgpack(spec.properties)?,
+                edge_id,
+                properties: properties_and_weight_to_msgpack(spec.properties, spec.weight)?,
                 valid_from_ms: spec.valid_from_ms,
                 valid_until_ms: spec.valid_until_ms,
             })
@@ -61,12 +73,14 @@ pub fn edge_inserts_from_writes(writes: Vec<EdgeWrite>) -> Result<Vec<EdgeInsert
     writes
         .into_iter()
         .map(|write| {
+            validate_edge_id_clause(&write.edge_id)?;
             let properties = nodedb_graph::encode_edge_properties(write.properties)
                 .map_err(|e| DdlError::internal(format!("edge properties encode error: {e}")))?;
             Ok(EdgeInsert {
                 src: write.src.as_str().to_owned(),
                 dst: write.dst.as_str().to_owned(),
                 label: write.label,
+                edge_id: write.edge_id,
                 properties,
                 valid_from_ms: write.valid_from_ms,
                 valid_until_ms: write.valid_until_ms,
@@ -98,6 +112,7 @@ pub async fn insert_edges(
             return Err(ddl_err("42601", "GRAPH INSERT EDGE requires FROM and TO"));
         }
         validate_edge_label(&edge.label)?;
+        validate_edge_id_clause(&edge.edge_id)?;
         check_valid_interval(&collection, edge)?;
     }
     let tenant_id = identity.tenant_id;
@@ -179,6 +194,7 @@ fn prepare_edge(
         src,
         dst,
         label,
+        edge_id,
         properties,
         valid_from_ms,
         valid_until_ms,
@@ -197,6 +213,7 @@ fn prepare_edge(
             src_id: src,
             label,
             dst_id: dst,
+            edge_id,
             properties,
             src_surrogate,
             dst_surrogate,

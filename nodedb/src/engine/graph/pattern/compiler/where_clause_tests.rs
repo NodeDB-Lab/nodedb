@@ -107,3 +107,66 @@ fn rejects_malformed_boolean_where_syntax() {
         assert!(parse(sql).is_err(), "expected error for: {sql}");
     }
 }
+
+#[test]
+fn parses_id_predicates_inside_boolean_and_3vl_forms() {
+    let q_not = parse("MATCH (a)-[r:K]->(b) WHERE NOT (id(r) = 'p1') RETURN id(r)").unwrap();
+    assert!(matches!(
+        q_not.where_predicates.as_slice(),
+        [WherePredicate::Not(inner)]
+            if matches!(
+                inner.as_ref(),
+                WherePredicate::Id {
+                    binding,
+                    op: ComparisonOp::Eq,
+                    value,
+                    rhs_is_id: false,
+                } if binding == "r" && value == "p1"
+            )
+    ));
+
+    let q_neq = parse("MATCH (a)-[r:K]->(b) WHERE id(r) != 'p1' RETURN b").unwrap();
+    assert!(matches!(
+        q_neq.where_predicates.as_slice(),
+        [WherePredicate::Id {
+            binding,
+            op: ComparisonOp::Neq,
+            value,
+            rhs_is_id: false,
+        }] if binding == "r" && value == "p1"
+    ));
+
+    let q_null = parse(
+        "MATCH (a)-[r:K]->(b) WHERE id(r) = NULL AND id(r) IS NOT NULL AND id(r) IN ('p1', NULL) \
+         RETURN b",
+    )
+    .unwrap();
+    assert!(matches!(
+        q_null.where_predicates.as_slice(),
+        [
+            WherePredicate::IdNullComparison {
+                binding: b1,
+                op: ComparisonOp::Eq,
+            },
+            WherePredicate::IdIsNull {
+                binding: b2,
+                negated: true,
+            },
+            WherePredicate::IdInList {
+                binding: b3,
+                values,
+                negated: false,
+            },
+        ] if b1 == "r"
+            && b2 == "r"
+            && b3 == "r"
+            && values == &[Value::String("p1".into()), Value::Null]
+    ));
+
+    let varlen_not = parse("MATCH (a)-[r:K*1..3]->(b) WHERE NOT (id(r) = 'p1') RETURN b")
+        .expect_err("nested id(r) still rejects variable-length relationship");
+    assert!(
+        varlen_not.to_string().contains("variable-length"),
+        "{varlen_not}"
+    );
+}

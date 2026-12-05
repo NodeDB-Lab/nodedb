@@ -224,10 +224,11 @@ fn build(key: &HistoricalCsrKey, source: &HistoricalCsrSource<'_>) -> crate::Res
         csr.add_node(node)?;
     }
     for edge in &edges {
-        csr.insert_record_edge(
+        csr.insert_record_edge_with_id(
             &edge.src,
             &edge.label,
             &edge.dst,
+            &edge.edge_id,
             &edge.collection,
             &edge.properties,
         )?;

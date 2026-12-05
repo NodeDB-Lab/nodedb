@@ -286,6 +286,7 @@ pub async fn create_graph_index(
             src_id: parent.to_string(),
             label: index_name.clone(),
             dst_id: child.to_string(),
+            edge_id: String::new(),
             src_surrogate: *src_surrogate,
             dst_surrogate: *dst_surrogate,
             valid_from_ms: None,

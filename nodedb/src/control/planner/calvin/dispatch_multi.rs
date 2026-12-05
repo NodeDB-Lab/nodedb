@@ -326,6 +326,7 @@ mod tests {
                 src_id,
                 label: "links".to_owned(),
                 dst_id,
+                edge_id: String::new(),
                 properties: Vec::new(),
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),

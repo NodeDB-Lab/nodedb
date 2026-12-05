@@ -46,47 +46,96 @@ impl zerompk::ToMessagePack for DocumentRow {
     }
 }
 
-#[derive(Serialize, zerompk::ToMessagePack)]
-#[msgpack(map)]
+#[derive(Serialize)]
 pub(in crate::data::executor) struct NeighborEntry<'a> {
     pub label: &'a str,
     pub node: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<&'a str>,
 }
 
-/// One `NeighborsMulti` row: `{src, label, node[, properties]}`. The
-/// `properties` key is present only when the hop returns edge properties,
-/// and holds the edge's stored property image as a MessagePack `bin`: a
-/// native tagged object, so every value keeps its type, or empty for `{}`.
+impl zerompk::ToMessagePack for NeighborEntry<'_> {
+    fn write<W: zerompk::Write>(&self, writer: &mut W) -> zerompk::Result<()> {
+        writer.write_map_len(2usize + self.id.is_some() as usize)?;
+        writer.write_string("label")?;
+        writer.write_string(self.label)?;
+        writer.write_string("node")?;
+        writer.write_string(self.node)?;
+        if let Some(id) = self.id {
+            writer.write_string("id")?;
+            writer.write_string(id)?;
+        }
+        Ok(())
+    }
+}
+
+/// One `NeighborsMulti` row: `{src, label, node[, id][, properties][, weight]}`.
+/// `id` is omitted for simple (`""`) edges. `properties` is present only when
+/// the hop returns edge properties, holding the edge's stored property image
+/// as MessagePack `bin`. `weight` is omitted unless `with_weights` was asked
+/// and the edge's weight is non-default (`!= 1.0`).
 pub(in crate::data::executor) struct NeighborMultiEntry<'a> {
     pub src: &'a str,
     pub label: &'a str,
     pub node: &'a str,
+    pub id: Option<&'a str>,
     pub properties: Option<&'a [u8]>,
+    pub weight: Option<f64>,
 }
 
 impl zerompk::ToMessagePack for NeighborMultiEntry<'_> {
     fn write<W: zerompk::Write>(&self, writer: &mut W) -> zerompk::Result<()> {
-        writer.write_map_len(if self.properties.is_some() { 4 } else { 3 })?;
+        let count = 3usize
+            + self.id.is_some() as usize
+            + self.properties.is_some() as usize
+            + self.weight.is_some() as usize;
+        writer.write_map_len(count)?;
         writer.write_string("src")?;
         writer.write_string(self.src)?;
         writer.write_string("label")?;
         writer.write_string(self.label)?;
         writer.write_string("node")?;
         writer.write_string(self.node)?;
+        if let Some(id) = self.id {
+            writer.write_string("id")?;
+            writer.write_string(id)?;
+        }
         if let Some(properties) = self.properties {
             writer.write_string("properties")?;
             writer.write_binary(properties)?;
+        }
+        if let Some(weight) = self.weight {
+            writer.write_string("weight")?;
+            writer.write_f64(weight)?;
         }
         Ok(())
     }
 }
 
-#[derive(Serialize, zerompk::ToMessagePack)]
-#[msgpack(map)]
+#[derive(Serialize)]
 pub(in crate::data::executor) struct SubgraphEdge<'a> {
     pub src: &'a str,
     pub label: &'a str,
     pub dst: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<&'a str>,
+}
+
+impl zerompk::ToMessagePack for SubgraphEdge<'_> {
+    fn write<W: zerompk::Write>(&self, writer: &mut W) -> zerompk::Result<()> {
+        writer.write_map_len(3usize + self.id.is_some() as usize)?;
+        writer.write_string("src")?;
+        writer.write_string(self.src)?;
+        writer.write_string("label")?;
+        writer.write_string(self.label)?;
+        writer.write_string("dst")?;
+        writer.write_string(self.dst)?;
+        if let Some(id) = self.id {
+            writer.write_string("id")?;
+            writer.write_string(id)?;
+        }
+        Ok(())
+    }
 }
 
 /// Structured response for DML with RETURNING clause.
@@ -322,5 +371,59 @@ mod tests {
             panic!("expected object");
         };
         assert!(!second.contains_key("body"));
+    }
+
+    #[test]
+    fn neighbor_and_subgraph_omit_optional_id_and_default_weight() {
+        let simple_json = decode_payload_to_json(
+            &encode(&NeighborEntry {
+                label: "KNOWS",
+                node: "bob",
+                id: None,
+            })
+            .unwrap(),
+        );
+        assert_eq!(simple_json, "{\"label\":\"KNOWS\",\"node\":\"bob\"}");
+
+        let parallel_json = decode_payload_to_json(
+            &encode(&NeighborEntry {
+                label: "BUYS",
+                node: "bob",
+                id: Some("p1"),
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            parallel_json,
+            "{\"label\":\"BUYS\",\"node\":\"bob\",\"id\":\"p1\"}"
+        );
+
+        let multi_json = decode_payload_to_json(
+            &encode(&NeighborMultiEntry {
+                src: "alice",
+                label: "BUYS",
+                node: "bob",
+                id: Some("p1"),
+                properties: None,
+                weight: Some(2.5),
+            })
+            .unwrap(),
+        );
+        assert!(multi_json.contains("\"id\":\"p1\""), "{multi_json}");
+        assert!(multi_json.contains("\"weight\":2.5"), "{multi_json}");
+
+        let sub_json = decode_payload_to_json(
+            &encode(&SubgraphEdge {
+                src: "alice",
+                label: "BUYS",
+                dst: "bob",
+                id: Some("p1"),
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            sub_json,
+            "{\"src\":\"alice\",\"label\":\"BUYS\",\"dst\":\"bob\",\"id\":\"p1\"}"
+        );
     }
 }

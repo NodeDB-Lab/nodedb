@@ -3,6 +3,8 @@
 //! Edges at a bitemporal cut, read by a range scan over one collection's
 //! key prefix, or over every collection of a tenant.
 
+use std::collections::BTreeMap;
+
 use redb::{ReadableDatabase, ReadableTable};
 
 use nodedb_types::{Surrogate, TenantId};
@@ -20,6 +22,8 @@ pub struct CutEdge {
     pub src: String,
     pub label: String,
     pub dst: String,
+    /// Optional parallel edge identifier (`""` for default simple edges).
+    pub edge_id: String,
     pub properties: Vec<u8>,
     /// The source endpoint's identity the version recorded.
     pub src_surrogate: Option<Surrogate>,
@@ -27,16 +31,11 @@ pub struct CutEdge {
     pub dst_surrogate: Option<Surrogate>,
 }
 
-/// The version a base edge resolves to while its versions stream past in
-/// ascending system time.
-struct BaseResolution {
-    collection: String,
-    src: String,
-    label: String,
-    dst: String,
-    /// The newest qualifying payload, or `None` when the newest qualifying
-    /// version is a sentinel or none qualified yet.
-    payload: Option<EdgeValuePayload>,
+type BaseKey5 = (String, String, String, String, String);
+
+struct StoredCutVersion {
+    system_from: i64,
+    bytes: Vec<u8>,
 }
 
 impl EdgeStore {
@@ -108,8 +107,8 @@ impl EdgeStore {
             .map_err(|e| redb_err("open edges", e))?;
         let mut visibility = read_visibility(&read_txn)?;
 
-        let mut out = Vec::new();
-        let mut current: Option<BaseResolution> = None;
+        // Group by 5-tuple so interleaved legacy 5-part and 6-part keys stay grouped by edge.
+        let mut groups: BTreeMap<BaseKey5, Vec<StoredCutVersion>> = BTreeMap::new();
         let range = table
             .range((db, t, prefix.as_str())..)
             .map_err(|e| redb_err("collection edge range", e))?;
@@ -119,67 +118,62 @@ impl EdgeStore {
             if kd != db || kt != t || !composite.starts_with(&prefix) {
                 break;
             }
-            let Some((coll, src, edge_label, dst, sys)) = parse_versioned_edge_key(composite)
+            let Some((coll, src, edge_label, dst, edge_id, sys)) =
+                parse_versioned_edge_key(composite)
             else {
                 continue;
             };
             if label.is_some_and(|wanted| wanted != edge_label) {
                 continue;
             }
-            let same_base = current.as_ref().is_some_and(|base| {
-                base.collection == coll
-                    && base.src == src
-                    && base.label == edge_label
-                    && base.dst == dst
-            });
-            if !same_base {
-                if let Some(done) = current.take() {
-                    push_resolved(&mut out, done);
-                }
-                current = Some(BaseResolution {
-                    collection: coll.to_string(),
-                    src: src.to_string(),
-                    label: edge_label.to_string(),
-                    dst: dst.to_string(),
-                    payload: None,
-                });
-            }
             if !visibility.visible_at(db, t, coll, composite, sys, cutoff_ordinal)? {
                 continue;
             }
-            let bytes = value.value();
-            let Some(base) = current.as_mut() else {
-                continue;
-            };
-            if is_tombstone(bytes) || is_gdpr_erasure(bytes) {
-                base.payload = None;
-                continue;
-            }
-            let payload = EdgeValuePayload::decode(bytes)?;
-            let valid = valid_at_ms
-                .is_none_or(|vt| payload.valid_from_ms <= vt && vt < payload.valid_until_ms);
-            if valid {
-                base.payload = Some(payload);
-            }
+            groups
+                .entry((
+                    coll.to_string(),
+                    src.to_string(),
+                    edge_label.to_string(),
+                    dst.to_string(),
+                    edge_id.to_string(),
+                ))
+                .or_default()
+                .push(StoredCutVersion {
+                    system_from: sys,
+                    bytes: value.value().to_vec(),
+                });
         }
-        if let Some(done) = current.take() {
-            push_resolved(&mut out, done);
+
+        let mut out = Vec::new();
+        for ((coll, src, edge_label, dst, edge_id), mut versions) in groups {
+            versions.sort_by_key(|v| v.system_from);
+            let mut resolved: Option<EdgeValuePayload> = None;
+            for version in versions {
+                if is_tombstone(&version.bytes) || is_gdpr_erasure(&version.bytes) {
+                    resolved = None;
+                    continue;
+                }
+                let payload = EdgeValuePayload::decode(&version.bytes)?;
+                let valid = valid_at_ms
+                    .is_none_or(|vt| payload.valid_from_ms <= vt && vt < payload.valid_until_ms);
+                if valid {
+                    resolved = Some(payload);
+                }
+            }
+            if let Some(payload) = resolved {
+                out.push(CutEdge {
+                    collection: coll,
+                    src_surrogate: payload.src(),
+                    dst_surrogate: payload.dst(),
+                    src,
+                    label: edge_label,
+                    dst,
+                    edge_id,
+                    properties: payload.properties,
+                });
+            }
         }
         Ok(out)
-    }
-}
-
-fn push_resolved(out: &mut Vec<CutEdge>, base: BaseResolution) {
-    if let Some(payload) = base.payload {
-        out.push(CutEdge {
-            collection: base.collection,
-            src_surrogate: payload.src(),
-            dst_surrogate: payload.dst(),
-            src: base.src,
-            label: base.label,
-            dst: base.dst,
-            properties: payload.properties,
-        });
     }
 }
 

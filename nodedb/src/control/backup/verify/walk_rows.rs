@@ -119,20 +119,31 @@ impl Walk<'_> {
         sink: &mut dyn FnMut(Row),
     ) -> Result<(), Error> {
         // The newest version of each edge carries its current state.
-        let mut newest: HashMap<(&str, &str, &str, &str), i64> = HashMap::new();
+        let mut newest: HashMap<(&str, &str, &str, &str, &str), i64> = HashMap::new();
         for (key, _) in edges {
-            let (stored, src, label, dst, system_from) =
+            let (stored, src, label, dst, edge_id, system_from) =
                 parse_versioned_edge_key(key).ok_or_else(|| malformed(key))?;
             let held = newest
-                .entry((stored, src, label, dst))
+                .entry((stored, src, label, dst, edge_id))
                 .or_insert(system_from);
             *held = (*held).max(system_from);
         }
         for (key, value) in edges {
-            let (stored, src, label, dst, system_from) =
+            let (stored, src, label, dst, edge_id, system_from) =
                 parse_versioned_edge_key(key).ok_or_else(|| malformed(key))?;
-            let endpoints: [&[u8]; 3] = [src.as_bytes(), label.as_bytes(), dst.as_bytes()];
-            let mut hasher = RowHasher::new(VerifiedPart::Edges, &endpoints);
+            let endpoints_3: [&[u8]; 3] = [src.as_bytes(), label.as_bytes(), dst.as_bytes()];
+            let endpoints_4: [&[u8]; 4] = [
+                src.as_bytes(),
+                label.as_bytes(),
+                dst.as_bytes(),
+                edge_id.as_bytes(),
+            ];
+            let endpoints: &[&[u8]] = if edge_id.is_empty() {
+                &endpoints_3
+            } else {
+                &endpoints_4
+            };
+            let mut hasher = RowHasher::new(VerifiedPart::Edges, endpoints);
             if is_tombstone(value) {
                 hasher.bytes(b't', &[]);
             } else if is_gdpr_erasure(value) {
@@ -143,11 +154,11 @@ impl Walk<'_> {
             // An edge hashes without its system time, so its newest
             // version's hash is its current state.
             let hash = hasher.finish();
-            let is_newest = newest.get(&(stored, src, label, dst)) == Some(&system_from);
+            let is_newest = newest.get(&(stored, src, label, dst, edge_id)) == Some(&system_from);
             sink(Row {
                 collection: self.bare(stored)?,
                 part: VerifiedPart::Edges,
-                key: Some(key_hash(VerifiedPart::Edges, &endpoints)),
+                key: Some(key_hash(VerifiedPart::Edges, endpoints)),
                 hash,
                 expire_at_ms: 0,
                 stamp: Some(system_from),

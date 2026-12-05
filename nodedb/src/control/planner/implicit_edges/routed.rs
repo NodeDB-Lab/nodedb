@@ -75,6 +75,7 @@ pub(super) async fn push_edge_delete(
             src_id: src.to_string(),
             label,
             dst_id: dst.to_string(),
+            edge_id: String::new(),
             src_surrogate,
             dst_surrogate,
             // A mirrored edge is reconciliation of the document write that owns
@@ -143,6 +144,7 @@ pub(super) async fn push_edge_put(
             src_id: src.to_string(),
             label,
             dst_id: dst.to_string(),
+            edge_id: String::new(),
             properties,
             src_surrogate,
             dst_surrogate,

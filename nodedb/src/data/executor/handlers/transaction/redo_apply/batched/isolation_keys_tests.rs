@@ -83,6 +83,7 @@ fn push_graph_install(ring: &mut Ring) {
             src_id: "carol".into(),
             label: "KNOWS".into(),
             dst_id: "dave".into(),
+            edge_id: String::new(),
             properties: Vec::new(),
             src_surrogate: 31_101,
             dst_surrogate: 31_102,

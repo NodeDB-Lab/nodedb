@@ -33,6 +33,16 @@ impl CsrIndex {
         } else {
             Vec::new()
         };
+        let mut new_out_edge_ids: Vec<Vec<u32>> = if self.has_edge_ids {
+            vec![Vec::new(); n]
+        } else {
+            Vec::new()
+        };
+        let mut new_in_edge_ids: Vec<Vec<u32>> = if self.has_edge_ids {
+            vec![Vec::new(); n]
+        } else {
+            Vec::new()
+        };
 
         // Collect surviving dense edges.
         for node in 0..n {
@@ -47,9 +57,13 @@ impl CsrIndex {
                     let lid = self.out_labels[i];
                     let dst = self.out_targets[i];
                     let coll = self.out_collections.get(i).copied().unwrap_or(0);
-                    if !self.deleted_edges.contains(&(node_id, lid, dst, coll)) {
+                    let eid = self.dense_out_edge_id(i);
+                    if !self.deleted_edges.contains(&(node_id, lid, dst, coll, eid)) {
                         new_out_edges[node].push((lid, dst));
                         new_out_collections[node].push(coll);
+                        if self.has_edge_ids {
+                            new_out_edge_ids[node].push(eid);
+                        }
                         if self.has_weights {
                             let w = self
                                 .out_weights
@@ -69,9 +83,13 @@ impl CsrIndex {
                     let lid = self.in_labels[i];
                     let src = self.in_targets[i];
                     let coll = self.in_collections.get(i).copied().unwrap_or(0);
-                    if !self.deleted_edges.contains(&(src, lid, node_id, coll)) {
+                    let eid = self.dense_in_edge_id(i);
+                    if !self.deleted_edges.contains(&(src, lid, node_id, coll, eid)) {
                         new_in_edges[node].push((lid, src));
                         new_in_collections[node].push(coll);
+                        if self.has_edge_ids {
+                            new_in_edge_ids[node].push(eid);
+                        }
                         if self.has_weights {
                             let w = self
                                 .in_weights
@@ -84,22 +102,36 @@ impl CsrIndex {
             }
         }
 
-        // Merge buffer edges. Dedup is collection-aware: an identical
-        // `(label, dst)` under a different collection is a distinct edge and
-        // must survive alongside the existing one.
+        // Merge buffer edges. Dedup keys on `(label, neighbor, collection, edge_id)`.
         for node in 0..n {
             for (buf_idx, &(lid, dst)) in self.buffer_out[node].iter().enumerate() {
                 let coll = self.buffer_out_collections[node]
                     .get(buf_idx)
                     .copied()
                     .unwrap_or(0);
-                if !new_out_edges[node]
+                let eid = if self.has_edge_ids {
+                    self.buffer_out_edge_ids[node]
+                        .get(buf_idx)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let exists = new_out_edges[node]
                     .iter()
-                    .zip(new_out_collections[node].iter())
-                    .any(|(&(l, d), &c)| l == lid && d == dst && c == coll)
-                {
+                    .enumerate()
+                    .any(|(pos, &(l, d))| {
+                        l == lid
+                            && d == dst
+                            && new_out_collections[node][pos] == coll
+                            && (!self.has_edge_ids || new_out_edge_ids[node][pos] == eid)
+                    });
+                if !exists {
                     new_out_edges[node].push((lid, dst));
                     new_out_collections[node].push(coll);
+                    if self.has_edge_ids {
+                        new_out_edge_ids[node].push(eid);
+                    }
                     if self.has_weights {
                         let w = self.buffer_out_weights[node]
                             .get(buf_idx)
@@ -114,13 +146,26 @@ impl CsrIndex {
                     .get(buf_idx)
                     .copied()
                     .unwrap_or(0);
-                if !new_in_edges[node]
-                    .iter()
-                    .zip(new_in_collections[node].iter())
-                    .any(|(&(l, s), &c)| l == lid && s == src && c == coll)
-                {
+                let eid = if self.has_edge_ids {
+                    self.buffer_in_edge_ids[node]
+                        .get(buf_idx)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let exists = new_in_edges[node].iter().enumerate().any(|(pos, &(l, s))| {
+                    l == lid
+                        && s == src
+                        && new_in_collections[node][pos] == coll
+                        && (!self.has_edge_ids || new_in_edge_ids[node][pos] == eid)
+                });
+                if !exists {
                     new_in_edges[node].push((lid, src));
                     new_in_collections[node].push(coll);
+                    if self.has_edge_ids {
+                        new_in_edge_ids[node].push(eid);
+                    }
                     if self.has_weights {
                         let w = self.buffer_in_weights[node]
                             .get(buf_idx)
@@ -145,6 +190,23 @@ impl CsrIndex {
         self.in_targets = in_.targets.into();
         self.in_labels = in_.labels.into();
         self.in_collections = in_.collections;
+
+        if self.has_edge_ids {
+            self.out_edge_ids = Some(
+                new_out_edge_ids
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+            self.in_edge_ids = Some(
+                new_in_edge_ids
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+        }
 
         // Build weight arrays (flatten per-node vecs into contiguous array).
         if self.has_weights {
@@ -176,6 +238,14 @@ impl CsrIndex {
         }
         for buf in &mut self.buffer_in_collections {
             buf.clear();
+        }
+        if self.has_edge_ids {
+            for buf in &mut self.buffer_out_edge_ids {
+                buf.clear();
+            }
+            for buf in &mut self.buffer_in_edge_ids {
+                buf.clear();
+            }
         }
         if self.has_weights {
             for buf in &mut self.buffer_out_weights {

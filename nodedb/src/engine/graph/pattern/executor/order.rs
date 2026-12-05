@@ -49,10 +49,7 @@ pub(super) fn order_values(
                 .iter()
                 .find(|ret| ret.alias.as_deref() == Some(col.expr.as_str()))
                 .map_or(col.expr.as_str(), |ret| ret.expr.as_str());
-            let value = match expr.split_once('.') {
-                Some((binding, field)) => tail.property(row, binding, field)?,
-                None => row.get(expr).cloned(),
-            };
+            let value = tail.eval_expr(row, expr)?;
             Ok(value.unwrap_or(Value::Null))
         })
         .collect()

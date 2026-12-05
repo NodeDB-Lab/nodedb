@@ -258,13 +258,12 @@ async fn gather_algo_edges(
     merge_edge_parts(payloads, state.tuning.graph.max_gathered_algo_edges)
 }
 
-/// Union each owner's exported edges, sorted by `(src, label, dst)`. An edge
-/// two owners hold (both endpoint homes, or a replica) appears once. The run
-/// needs every edge in one CSR on one core, so past `cap` distinct edges it is
-/// refused with the count gathered so far, never answered from part of the
-/// graph.
+/// Union each owner's exported edges, sorted by `(src, label, dst, edge_id)`.
+/// An edge two owners hold (both endpoint homes, or a replica) appears once.
+/// Past `cap` distinct edges the run is refused with the count gathered so
+/// far, never answered from part of the graph.
 fn merge_edge_parts(payloads: Vec<Payload>, cap: usize) -> crate::Result<Vec<AlgoEdge>> {
-    let mut union: BTreeMap<(String, String, String), f64> = BTreeMap::new();
+    let mut union: BTreeMap<(String, String, String, String), f64> = BTreeMap::new();
     for payload in payloads {
         if payload.is_empty() {
             continue;
@@ -274,7 +273,7 @@ fn merge_edge_parts(payloads: Vec<Payload>, cap: usize) -> crate::Result<Vec<Alg
                 detail: format!("graph algorithm edge export decode: {e}"),
             })?;
         for edge in part {
-            union.insert((edge.src, edge.label, edge.dst), edge.weight);
+            union.insert((edge.src, edge.label, edge.dst, edge.edge_id), edge.weight);
         }
         if union.len() > cap {
             return Err(crate::Error::LimitExceeded {
@@ -286,11 +285,12 @@ fn merge_edge_parts(payloads: Vec<Payload>, cap: usize) -> crate::Result<Vec<Alg
     }
     Ok(union
         .into_iter()
-        .map(|((src, label, dst), weight)| AlgoEdge {
+        .map(|((src, label, dst, edge_id), weight)| AlgoEdge {
             src,
             label,
             dst,
             weight,
+            edge_id,
         })
         .collect())
 }
@@ -305,7 +305,36 @@ mod tests {
             label: "l".into(),
             dst: dst.into(),
             weight: 1.0,
+            edge_id: String::new(),
         }
+    }
+
+    fn parallel_edge(src: &str, dst: &str, id: &str, weight: f64) -> AlgoEdge {
+        AlgoEdge {
+            src: src.into(),
+            label: "l".into(),
+            dst: dst.into(),
+            weight,
+            edge_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn parallel_edges_with_distinct_ids_stay_separate_across_owners() {
+        let merged = merge_edge_parts(
+            vec![
+                part(&[parallel_edge("a", "b", "e1", 2.0)]),
+                part(&[
+                    parallel_edge("a", "b", "e1", 2.0),
+                    parallel_edge("a", "b", "e2", 5.0),
+                ]),
+            ],
+            10,
+        )
+        .expect("merge");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].edge_id, "e1");
+        assert_eq!(merged[1].edge_id, "e2");
     }
 
     fn part(edges: &[AlgoEdge]) -> Payload {

@@ -165,7 +165,7 @@ impl Splitter<'_> {
         section: &'static str,
         key: &str,
     ) -> Result<(usize, Option<usize>), SnapshotInstallError> {
-        let (_, src, _, dst, _) =
+        let (_, src, _, dst, _, _) =
             parse_versioned_edge_key(key).ok_or_else(|| unroutable(self.group_id, section, key))?;
         let src_core = self
             .cores

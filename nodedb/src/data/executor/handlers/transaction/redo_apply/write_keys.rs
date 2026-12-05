@@ -17,10 +17,16 @@ use super::sub_ops::{RedoKvOp, document_op, kv_op};
 /// The edge `sub` writes, `None` for any sub-record that is no edge put or
 /// delete.
 pub(super) fn edge_write(sub: &RedoSubRecord) -> Option<TxnWrite> {
-    let (collection, src, label, dst) = match RecordType::from_raw(sub.record_type)? {
+    let (collection, src, label, dst, edge_id) = match RecordType::from_raw(sub.record_type)? {
         RecordType::Put => {
             let put = zerompk::from_msgpack::<crate::wal::EdgePutRedo>(&sub.payload).ok()?;
-            (put.collection, put.src_id, put.label, put.dst_id)
+            (
+                put.collection,
+                put.src_id,
+                put.label,
+                put.dst_id,
+                put.edge_id,
+            )
         }
         RecordType::Delete => {
             let delete = zerompk::from_msgpack::<crate::wal::EdgeDeleteRedo>(&sub.payload).ok()?;
@@ -29,6 +35,7 @@ pub(super) fn edge_write(sub: &RedoSubRecord) -> Option<TxnWrite> {
                 delete.src_id,
                 delete.label,
                 delete.dst_id,
+                delete.edge_id,
             )
         }
         _ => return None,
@@ -39,6 +46,7 @@ pub(super) fn edge_write(sub: &RedoSubRecord) -> Option<TxnWrite> {
             src: src.into_boxed_str(),
             label: label.into_boxed_str(),
             dst: dst.into_boxed_str(),
+            edge_id: edge_id.into_boxed_str(),
         },
     })
 }

@@ -57,6 +57,8 @@ pub struct ReplicatedBatchEdge {
     pub src_id: String,
     pub label: String,
     pub dst_id: String,
+    #[serde(default)]
+    pub edge_id: String,
     /// Leader-assigned global surrogate for the source node (binding key =
     /// `src_id.as_bytes()`).
     pub src_surrogate: u32,

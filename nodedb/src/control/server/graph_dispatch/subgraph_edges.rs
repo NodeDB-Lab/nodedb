@@ -46,6 +46,7 @@ pub(crate) struct WalkEdge {
     pub src: String,
     pub label: String,
     pub dst: String,
+    pub id: String,
     /// The edge's property object, when the walk returns properties.
     pub properties: Option<HashMap<String, Value>>,
 }
@@ -55,7 +56,7 @@ pub(crate) struct WalkEdge {
 #[derive(Default)]
 pub(super) struct PhysicalEdges {
     edges: Vec<WalkEdge>,
-    seen: HashSet<(String, String, String)>,
+    seen: HashSet<(String, String, String, String)>,
 }
 
 impl PhysicalEdges {
@@ -67,17 +68,23 @@ impl PhysicalEdges {
                 src: frontier_node,
                 label,
                 node: neighbor,
+                id,
                 properties,
+                weight: _,
             } = row;
             let (src, dst) = match orientation {
                 EdgeOrientation::Out => (frontier_node, neighbor),
                 EdgeOrientation::In => (neighbor, frontier_node),
             };
-            if self.seen.insert((src.clone(), label.clone(), dst.clone())) {
+            if self
+                .seen
+                .insert((src.clone(), label.clone(), dst.clone(), id.clone()))
+            {
                 self.edges.push(WalkEdge {
                     src,
                     label,
                     dst,
+                    id,
                     properties,
                 });
             }
@@ -98,7 +105,9 @@ mod tests {
             src: source.into(),
             label: label.into(),
             node: neighbor.into(),
+            id: String::new(),
             properties: None,
+            weight: None,
         }
     }
 
@@ -107,6 +116,7 @@ mod tests {
             src: src.into(),
             label: label.into(),
             dst: dst.into(),
+            id: String::new(),
             properties: None,
         }
     }

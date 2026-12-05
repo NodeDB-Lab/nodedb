@@ -69,6 +69,7 @@ fn purge_removes_all_tenant_data() {
             src_id: "u0".into(),
             label: "KNOWS".into(),
             dst_id: "u1".into(),
+            edge_id: String::new(),
             properties: vec![],
             src_surrogate: doc_surrogate("u0"),
             dst_surrogate: doc_surrogate("u1"),

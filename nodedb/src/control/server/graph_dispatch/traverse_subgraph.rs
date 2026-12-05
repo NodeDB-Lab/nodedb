@@ -107,7 +107,7 @@ fn subgraph_value(walk: SubgraphWalk) -> Value {
     let edges = edges
         .into_iter()
         .map(|edge| {
-            Value::Object(HashMap::from([
+            let mut map = HashMap::from([
                 ("from".to_string(), Value::String(edge.src)),
                 ("to".to_string(), Value::String(edge.dst)),
                 ("label".to_string(), Value::String(edge.label)),
@@ -115,7 +115,11 @@ fn subgraph_value(walk: SubgraphWalk) -> Value {
                     "properties".to_string(),
                     Value::Object(edge.properties.unwrap_or_default()),
                 ),
-            ]))
+            ]);
+            if !edge.id.is_empty() {
+                map.insert("id".to_string(), Value::String(edge.id));
+            }
+            Value::Object(map)
         })
         .collect();
     Value::Object(HashMap::from([
@@ -295,6 +299,7 @@ impl WalkHop<'_> {
                     linearizable: self.linearizable,
                     edge_predicate: self.edge_predicate,
                     with_properties: self.with_properties,
+                    with_weights: false,
                     txn_id: self.txn_id,
                     read_scope: self.read_scope,
                 },
@@ -302,7 +307,9 @@ impl WalkHop<'_> {
             .await?;
             reads.merge(hop.reads);
             let mut rows = hop.rows;
-            rows.sort_by(|a, b| (&a.src, &a.label, &a.node).cmp(&(&b.src, &b.label, &b.node)));
+            rows.sort_by(|a, b| {
+                (&a.src, &a.label, &a.node, &a.id).cmp(&(&b.src, &b.label, &b.node, &b.id))
+            });
             passes.push((pass, rows));
         }
         Ok(passes)
@@ -325,12 +332,14 @@ mod tests {
                     src: "a".into(),
                     label: "L".into(),
                     dst: "b".into(),
+                    id: String::new(),
                     properties: Some(HashMap::from([("price".to_string(), price.clone())])),
                 },
                 WalkEdge {
                     src: "b".into(),
                     label: "L".into(),
                     dst: "a".into(),
+                    id: String::new(),
                     properties: None,
                 },
             ],

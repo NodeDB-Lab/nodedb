@@ -117,6 +117,8 @@ impl CsrIndex {
         let labels = (self.out_labels.len() + self.in_labels.len()) * 2;
         let weights = self.out_weights.as_ref().map_or(0, |w| w.len() * 8)
             + self.in_weights.as_ref().map_or(0, |w| w.len() * 8);
+        let edge_ids = self.out_edge_ids.as_ref().map_or(0, |e| e.len() * 4)
+            + self.in_edge_ids.as_ref().map_or(0, |e| e.len() * 4);
         let buffer: usize = self
             .buffer_out
             .iter()
@@ -129,9 +131,31 @@ impl CsrIndex {
             .chain(self.buffer_in_weights.iter())
             .map(|b| b.len() * 8)
             .sum();
+        let buffer_edge_ids: usize = self
+            .buffer_out_edge_ids
+            .iter()
+            .chain(self.buffer_in_edge_ids.iter())
+            .map(|b| b.len() * 4)
+            .sum();
         let interning = self.id_to_node.iter().map(|s| s.len() + 24).sum::<usize>()
-            + self.id_to_label.iter().map(|s| s.len() + 24).sum::<usize>();
-        offsets + targets + labels + weights + buffer + buffer_weights + interning
+            + self.id_to_label.iter().map(|s| s.len() + 24).sum::<usize>()
+            + if self.has_edge_ids {
+                self.id_to_edge_id
+                    .iter()
+                    .map(|s| s.len() + 24)
+                    .sum::<usize>()
+            } else {
+                0
+            };
+        offsets
+            + targets
+            + labels
+            + weights
+            + edge_ids
+            + buffer
+            + buffer_weights
+            + buffer_edge_ids
+            + interning
     }
 }
 

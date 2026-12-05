@@ -47,27 +47,36 @@ pub struct EdgeWrite {
     pub src: NodeId,
     pub dst: NodeId,
     pub label: String,
+    #[serde(default)]
+    pub edge_id: String,
     pub properties: HashMap<String, Value>,
     pub valid_from_ms: Option<i64>,
     pub valid_until_ms: Option<i64>,
 }
 
 impl EdgeWrite {
-    /// An edge `src -> dst` labelled `label`, with no properties, valid for
-    /// all time.
+    /// An edge `src -> dst` labelled `label`, with default empty `edge_id`,
+    /// no properties, and valid for all time.
     pub fn new(src: NodeId, dst: NodeId, label: impl Into<String>) -> Self {
         Self {
             src,
             dst,
             label: label.into(),
+            edge_id: String::new(),
             properties: HashMap::new(),
             valid_from_ms: None,
             valid_until_ms: None,
         }
     }
+
+    /// Attach an explicit parallel edge identifier.
+    pub fn with_id(mut self, edge_id: impl Into<String>) -> Self {
+        self.edge_id = edge_id.into();
+        self
+    }
 }
 
-/// One edge to delete, named by its endpoints and label.
+/// One edge to delete, named by its endpoints, label, and optional edge ID.
 #[derive(
     Debug,
     Clone,
@@ -82,6 +91,26 @@ pub struct EdgeKey {
     pub src: NodeId,
     pub dst: NodeId,
     pub label: String,
+    #[serde(default)]
+    pub edge_id: String,
+}
+
+impl EdgeKey {
+    /// Key for the default simple edge `(src, dst, label)`.
+    pub fn new(src: NodeId, dst: NodeId, label: impl Into<String>) -> Self {
+        Self {
+            src,
+            dst,
+            label: label.into(),
+            edge_id: String::new(),
+        }
+    }
+
+    /// Attach an explicit parallel edge identifier.
+    pub fn with_id(mut self, edge_id: impl Into<String>) -> Self {
+        self.edge_id = edge_id.into();
+        self
+    }
 }
 
 /// The `payload` of an `EdgePutBatch` request. The request's `collection`
@@ -139,11 +168,10 @@ mod tests {
     #[test]
     fn delete_batch_roundtrips() {
         let batch = EdgeDeleteBatch {
-            edges: vec![EdgeKey {
-                src: node("a"),
-                dst: node("b"),
-                label: "knows".into(),
-            }],
+            edges: vec![
+                EdgeKey::new(node("a"), node("b"), "knows"),
+                EdgeKey::new(node("a"), node("b"), "knows").with_id("e-2"),
+            ],
         };
         let bytes = zerompk::to_msgpack_vec(&batch).expect("encode");
         let back: EdgeDeleteBatch = zerompk::from_msgpack(&bytes).expect("decode");

@@ -133,6 +133,13 @@ pub(crate) fn check_installed_row(
     Ok(())
 }
 
+/// Validate an edge's optional parallel identifier (`""` allowed).
+pub(crate) fn check_edge_id(edge_id: &str) -> crate::Result<()> {
+    nodedb_types::id::validate_edge_id(edge_id).map_err(|e| crate::Error::BadRequest {
+        detail: format!("invalid graph edge id: {e}"),
+    })
+}
+
 /// Refuse an edge whose properties, endpoints or label are over
 /// [`MAX_ROW_IMAGE_BYTES`], or whose properties have a map key that is not
 /// a string. The refusal names the first part over the limit.

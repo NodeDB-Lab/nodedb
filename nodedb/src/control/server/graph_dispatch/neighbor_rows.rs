@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Decode of `NeighborsMulti` rows: `{src, label, node[, properties]}`.
+//! Decode of `NeighborsMulti` rows: `{src, label, node[, id][, properties][, weight]}`.
 //!
 //! A local broadcast and a remote `dispatch_route` return the same msgpack
 //! array, since the same op produces it on any node. A row carries no
@@ -19,14 +19,18 @@ pub(crate) struct NeighborRow {
     pub label: String,
     /// The neighbour reached.
     pub node: String,
+    /// Parallel edge identifier (`""` for the default simple edge).
+    pub id: String,
     /// The edge's property object, when the hop returns properties.
     pub properties: Option<HashMap<String, Value>>,
+    /// Edge weight, when `with_weights` was asked and `!= 1.0`.
+    pub weight: Option<f64>,
 }
 
 impl NeighborRow {
-    /// `(frontier node, label, neighbour)`.
-    pub(crate) fn into_triple(self) -> (String, String, String) {
-        (self.src, self.label, self.node)
+    /// Effective numeric weight (`1.0` when omitted).
+    pub(crate) fn edge_weight(&self) -> f64 {
+        self.weight.unwrap_or(1.0)
     }
 }
 
@@ -34,10 +38,9 @@ impl NeighborRow {
 ///
 /// A payload that is not an array, or a row without a non-empty string
 /// `src` and `node`, fails with a `Codec` error naming the row. Dropping it
-/// returns a partial neighbor set as a complete one. `label` is "" when
-/// absent: a label-less edge is a valid graph shape. `properties` is absent
-/// or nil when the hop returns none, else the edge's stored property image as
-/// `bin`, decoded to its typed fields.
+/// returns a partial neighbor set as a complete one. `label` and `id` are ""
+/// when absent. `properties` is absent or nil when the hop returns none, else
+/// the edge's stored property image as `bin`, decoded to its typed fields.
 pub(crate) fn decode_neighbor_rows(payload: &[u8]) -> crate::Result<Vec<NeighborRow>> {
     if payload.is_empty() {
         return Ok(Vec::new());
@@ -64,16 +67,8 @@ fn decode_row(index: usize, item: Value) -> crate::Result<NeighborRow> {
         .ok_or_else(|| row_err(index, "lacks a non-empty string `src`".into()))?;
     let node = non_empty_string(&mut fields, "node")
         .ok_or_else(|| row_err(index, "lacks a non-empty string `node`".into()))?;
-    let label = match fields.remove("label") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(label)) => label,
-        Some(other) => {
-            return Err(row_err(
-                index,
-                format!("has a non-string `label`: {other:?}"),
-            ));
-        }
-    };
+    let label = optional_string(&mut fields, "label", index)?;
+    let id = optional_string(&mut fields, "id", index)?;
     let properties = match fields.remove("properties") {
         None | Some(Value::Null) => None,
         Some(Value::Bytes(image)) => {
@@ -91,12 +86,40 @@ fn decode_row(index: usize, item: Value) -> crate::Result<NeighborRow> {
             ));
         }
     };
+    let weight = match fields.remove("weight") {
+        None | Some(Value::Null) => None,
+        Some(Value::Float(w)) => Some(w),
+        Some(Value::Integer(i)) => Some(i as f64),
+        Some(other) => {
+            return Err(row_err(
+                index,
+                format!("has a non-numeric `weight`: {other:?}"),
+            ));
+        }
+    };
     Ok(NeighborRow {
         src,
         label,
         node,
+        id,
         properties,
+        weight,
     })
+}
+
+fn optional_string(
+    fields: &mut HashMap<String, Value>,
+    key: &str,
+    index: usize,
+) -> crate::Result<String> {
+    match fields.remove(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(value)) => Ok(value),
+        Some(other) => Err(row_err(
+            index,
+            format!("has a non-string `{key}`: {other:?}"),
+        )),
+    }
 }
 
 fn non_empty_string(fields: &mut HashMap<String, Value>, key: &str) -> Option<String> {
@@ -125,18 +148,32 @@ mod tests {
             src: src.into(),
             label: label.into(),
             node: node.into(),
+            id: String::new(),
             properties: None,
+            weight: None,
         }
     }
 
     #[test]
-    fn well_formed_rows_decode_with_an_optional_label() {
+    fn well_formed_rows_decode_with_optional_label_id_and_weight() {
         let rows = decode_neighbor_rows(&encode(serde_json::json!([
-            {"src": "a", "label": "K", "node": "b"},
+            {"src": "a", "label": "K", "node": "b", "id": "e1", "weight": 2.5},
             {"src": "b", "node": "c"},
         ])))
         .unwrap();
-        assert_eq!(rows, vec![row("a", "K", "b"), row("b", "", "c")]);
+        assert_eq!(
+            rows,
+            vec![
+                NeighborRow {
+                    id: "e1".into(),
+                    weight: Some(2.5),
+                    ..row("a", "K", "b")
+                },
+                row("b", "", "c")
+            ]
+        );
+        assert_eq!(rows[0].edge_weight(), 2.5);
+        assert_eq!(rows[1].edge_weight(), 1.0);
     }
 
     /// A row as a hop writes it, its properties the stored image as `bin`.

@@ -335,6 +335,8 @@ pub enum ReplicatedWrite {
         src_id: String,
         label: String,
         dst_id: String,
+        #[serde(default)]
+        edge_id: String,
         properties: Vec<u8>,
         /// Leader-assigned source surrogate.
         src_surrogate: u32,
@@ -352,6 +354,8 @@ pub enum ReplicatedWrite {
         src_id: String,
         label: String,
         dst_id: String,
+        #[serde(default)]
+        edge_id: String,
         /// Leader-assigned source surrogate.
         src_surrogate: u32,
         /// Leader-assigned global surrogate for the destination node (binding

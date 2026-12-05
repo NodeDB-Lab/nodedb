@@ -120,6 +120,36 @@ pub(super) fn eval_predicate_truth(
             })?;
             eval_not_exists_truth(row, sub_pattern, tail, exec)
         }
+        WherePredicate::Id {
+            binding,
+            op,
+            value,
+            rhs_is_id,
+        } => Ok(Some(eval_id_truth(
+            row, tail, binding, *op, value, *rhs_is_id,
+        ))),
+        WherePredicate::IdNullComparison { .. } => Ok(Some(Truth::Unknown)),
+        WherePredicate::IdIsNull { binding, negated } => {
+            let is_null = tail.id_value(row, binding).is_none();
+            Ok(Some(Truth::from_bool(if *negated {
+                !is_null
+            } else {
+                is_null
+            })))
+        }
+        WherePredicate::IdInList {
+            binding,
+            values,
+            negated,
+        } => {
+            let lhs_owned = tail.id_value(row, binding);
+            let lhs = lhs_owned.as_ref().unwrap_or(&Value::Null);
+            Ok(Some(if *negated {
+                sql_not_in(lhs, values)
+            } else {
+                sql_in(lhs, values)
+            }))
+        }
     }
 }
 
@@ -222,6 +252,30 @@ fn eval_comparison_truth(
         Some(stored) => compare_truth(op, &stored, &expected),
         None => Truth::Unknown,
     })
+}
+
+/// Evaluate `id(<binding>) <op> <rhs>` without numeric/bool coercion under 3VL.
+/// Unbound or `Null` bindings yield `Truth::Unknown`.
+fn eval_id_truth(
+    row: &BindingRow,
+    tail: &QueryTail<'_>,
+    binding: &str,
+    op: ComparisonOp,
+    value: &str,
+    rhs_is_id: bool,
+) -> Truth {
+    let Some(lhs) = tail.id_value(row, binding) else {
+        return Truth::Unknown;
+    };
+    let rhs = if rhs_is_id {
+        match tail.id_value(row, value) {
+            Some(v) => v,
+            None => return Truth::Unknown,
+        }
+    } else {
+        Value::String(value.to_string())
+    };
+    compare_truth(op, &lhs, &rhs)
 }
 
 /// Apply a `ComparisonOp` to two string-typed node identities.

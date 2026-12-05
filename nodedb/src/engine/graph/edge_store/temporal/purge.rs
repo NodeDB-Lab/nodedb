@@ -16,7 +16,12 @@
 //! Versions above `H` stay. A TRUNCATE cut at or below `H` that a newer cut
 //! at or below `H` shadows goes as well.
 
-use super::keys::{is_tombstone, parse_versioned_edge_key, versioned_edge_key};
+use std::collections::BTreeMap;
+
+use super::keys::{
+    is_legacy_versioned_edge_key, is_tombstone, legacy_versioned_edge_key,
+    parse_versioned_edge_key, versioned_edge_key_with_id,
+};
 use super::visibility::{EDGE_APPLIED, EDGE_CUTS, ReadVisibility, cut_key, read_visibility};
 use crate::engine::graph::edge_store::home_bytes::EdgeStorageDelta;
 use crate::engine::graph::edge_store::storage_bytes::{
@@ -130,21 +135,24 @@ impl EdgeStore {
             .map_err(|e| redb_err("open edges read purge", e))?;
         let mut visibility = read_visibility(&read_txn)?;
 
-        // Versioned keys sort by base, then by system time ascending.
+        // Group versions by `(src, label, dst, edge_id)` so interleaved legacy 5-part
+        // and 6-part keys for an edge still sort strictly by `system_from`.
         let prefix = format!("{collection}\x00");
         let range = edges
             .range((db, t, prefix.as_str())..)
             .map_err(|e| redb_err("range purge", e))?;
 
         let mut victims: Vec<Victim> = Vec::new();
-        let mut group: Option<BaseVersions> = None;
+        let mut groups: BTreeMap<Base, Vec<StoredVersion>> = BTreeMap::new();
         for entry in range {
             let (k, v) = entry.map_err(|e| redb_err("entry purge", e))?;
             let (kd, kt, key_str) = k.value();
             if kd != db || kt != t || !key_str.starts_with(&prefix) {
                 break;
             }
-            let Some((_, src, label, dst, system_from)) = parse_versioned_edge_key(key_str) else {
+            let Some((_, src, label, dst, edge_id, system_from)) =
+                parse_versioned_edge_key(key_str)
+            else {
                 continue;
             };
             let version = StoredVersion {
@@ -156,38 +164,30 @@ impl EdgeStore {
                 src: src.to_string(),
                 label: label.to_string(),
                 dst: dst.to_string(),
+                edge_id: edge_id.to_string(),
             };
-            match group.as_mut() {
-                Some(current) if current.base == base => current.versions.push(version),
-                _ => {
-                    if let Some(done) = group.take() {
-                        done.push_victims(
-                            &mut visibility,
-                            (db, t, collection),
-                            horizon,
-                            &mut victims,
-                        )?;
-                    }
-                    group = Some(BaseVersions {
-                        base,
-                        versions: vec![version],
-                    });
-                }
-            }
+            groups.entry(base).or_default().push(version);
         }
-        if let Some(done) = group {
-            done.push_victims(&mut visibility, (db, t, collection), horizon, &mut victims)?;
+        for (base, mut versions) in groups {
+            versions.sort_by_key(|v| v.system_from);
+            BaseVersions { base, versions }.push_victims(
+                &mut visibility,
+                (db, t, collection),
+                horizon,
+                &mut victims,
+            )?;
         }
         let cuts = visibility.cuts_shadowed_at(db, t, collection, horizon)?;
         Ok((victims, cuts))
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Base {
     src: String,
     label: String,
     dst: String,
+    edge_id: String,
 }
 
 /// One stored version of a base.
@@ -245,7 +245,7 @@ impl BaseVersions {
                 _ => false,
             };
             if goes {
-                victims.push(Victim::new(collection, &self.base, version.system_from)?);
+                victims.push(Victim::new(collection, &self.base, version)?);
             }
         }
         Ok(())
@@ -258,11 +258,26 @@ struct Victim {
 }
 
 impl Victim {
-    fn new(collection: &str, base: &Base, system_from: i64) -> crate::Result<Self> {
-        let fwd_key =
-            versioned_edge_key(collection, &base.src, &base.label, &base.dst, system_from)?;
-        let rev_key =
-            versioned_edge_key(collection, &base.dst, &base.label, &base.src, system_from)?;
+    fn new(collection: &str, base: &Base, version: &StoredVersion) -> crate::Result<Self> {
+        let fwd_key = version.fwd_key.clone();
+        let rev_key = if is_legacy_versioned_edge_key(&version.fwd_key) {
+            legacy_versioned_edge_key(
+                collection,
+                &base.dst,
+                &base.label,
+                &base.src,
+                version.system_from,
+            )?
+        } else {
+            versioned_edge_key_with_id(
+                collection,
+                &base.dst,
+                &base.label,
+                &base.src,
+                &base.edge_id,
+                version.system_from,
+            )?
+        };
         Ok(Self { fwd_key, rev_key })
     }
 }

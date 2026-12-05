@@ -48,6 +48,7 @@ fn edge_key() -> KeyRepr {
         src: "n1".into(),
         label: "l".into(),
         dst: "n2".into(),
+        edge_id: "".into(),
     }
 }
 

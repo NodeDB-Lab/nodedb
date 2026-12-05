@@ -60,9 +60,16 @@ impl CoreLoop {
                 collection,
                 kv_key,
             ))),
-            KeyRepr::Edge { src, label, dst } => self
+            KeyRepr::Edge {
+                src,
+                label,
+                dst,
+                edge_id,
+            } => self
                 .edge_store
-                .latest_version_ordinal(EdgeRef::new(db, tenant, collection, src, label, dst))
+                .latest_version_ordinal(
+                    EdgeRef::new(db, tenant, collection, src, label, dst).with_id(edge_id),
+                )
                 .map(Some),
         }
     }

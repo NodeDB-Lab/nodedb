@@ -17,34 +17,34 @@ use crate::types::{DatabaseId, TenantId};
 /// shared between the staging handlers and the Neighbors/Hop read-merge.
 pub type GraphCollKey = (DatabaseId, TenantId, String);
 
-/// One staged edge identity: `(src_id, label, dst_id)`, exactly the tuple
-/// `EdgeStore` / `ShardedCsrIndex` key an edge by.
-pub(super) type EdgeKey = (String, String, String);
+/// One staged edge identity: `(src_id, label, dst_id, edge_id)`, matching the
+/// durable `EdgeStore` / `CsrIndex` key.
+pub(super) type EdgeKey = (String, String, String, String);
 
-/// A borrowed edge identity `(src_id, label, dst_id)`. It hashes and
+/// A borrowed edge identity `(src_id, label, dst_id, edge_id)`. It hashes and
 /// compares like an [`EdgeKey`] and encodes to the same MessagePack bytes,
 /// so an edge lookup builds no owned key.
 #[derive(Debug, Clone, Copy, Hash)]
-pub(super) struct EdgeRef<'a>(pub &'a str, pub &'a str, pub &'a str);
+pub(super) struct EdgeRef<'a>(pub &'a str, pub &'a str, pub &'a str, pub &'a str);
 
 impl hashbrown::Equivalent<EdgeKey> for EdgeRef<'_> {
     fn equivalent(&self, key: &EdgeKey) -> bool {
-        self.0 == key.0 && self.1 == key.1 && self.2 == key.2
+        self.0 == key.0 && self.1 == key.1 && self.2 == key.2 && self.3 == key.3
     }
 }
 
 impl ToMessagePack for EdgeRef<'_> {
     fn write<W: Write>(&self, writer: &mut W) -> zerompk::Result<()> {
-        (self.0, self.1, self.2).write(writer)
+        (self.0, self.1, self.2, self.3).write(writer)
     }
 }
 
-/// One staged edge put: `(collection, (src, label, dst), properties)`.
-pub type StagedEdgePut = (String, (String, String, String), Vec<u8>);
+/// One staged edge put: `(collection, (src, label, dst, edge_id), properties)`.
+pub type StagedEdgePut = (String, (String, String, String, String), Vec<u8>);
 
-/// One staged edge put of a known collection: `(src, label, dst,
+/// One staged edge put of a known collection: `(src, label, dst, edge_id,
 /// properties, valid time)`.
-pub type CollectionEdgePut = (String, String, String, Vec<u8>, EdgeValidTime);
+pub type CollectionEdgePut = (String, String, String, String, Vec<u8>, EdgeValidTime);
 
 /// Staged node-label delta: labels added and labels removed in this
 /// transaction. A label that appears in both (added then removed, or vice
@@ -99,6 +99,7 @@ pub enum StagedEdge {
         src: String,
         label: String,
         dst: String,
+        edge_id: String,
         properties: Vec<u8>,
         valid: EdgeValidTime,
     },
@@ -106,6 +107,7 @@ pub enum StagedEdge {
         src: String,
         label: String,
         dst: String,
+        edge_id: String,
     },
 }
 

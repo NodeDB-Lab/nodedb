@@ -107,7 +107,7 @@ fn edge_unit(
     key: &str,
     value: &[u8],
 ) -> crate::Result<EdgeUnit> {
-    let (_, src_id, label, dst_id, system_from) =
+    let (_, src_id, label, dst_id, edge_id, system_from) =
         parse_versioned_edge_key(key).ok_or_else(|| malformed(key))?;
     let collection = name.bare.as_str();
     if is_gdpr_erasure(value) {
@@ -136,6 +136,7 @@ fn edge_unit(
             src_id: src_id.to_string(),
             label: label.to_string(),
             dst_id: dst_id.to_string(),
+            edge_id: edge_id.to_string(),
             src_surrogate: src.surrogate.as_u32(),
             dst_surrogate: dst.surrogate.as_u32(),
             system_from,
@@ -184,7 +185,7 @@ pub(super) async fn edge_units(
     // built: one routed batch per collection.
     let mut nodes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for key in by_key.keys() {
-        let (stored, src_id, _, dst_id, _) =
+        let (stored, src_id, _, dst_id, _, _) =
             parse_versioned_edge_key(key).ok_or_else(|| malformed(key))?;
         let name = target.resolve(stored)?;
         let ids = nodes.entry(name.bare).or_default();
@@ -222,6 +223,7 @@ mod tests {
                 src_id: "a".into(),
                 label: "L".into(),
                 dst_id: dst.into(),
+                edge_id: String::new(),
                 src_surrogate: 1,
                 dst_surrogate: 2,
                 system_from,

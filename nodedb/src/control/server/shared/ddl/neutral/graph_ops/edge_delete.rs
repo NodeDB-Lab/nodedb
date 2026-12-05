@@ -26,18 +26,19 @@ use crate::control::write_resolve::{WriteResolveContext, resolver_for_plan};
 use crate::types::{DatabaseId, RecordHomes};
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::edge_parse::validate_edge_label;
+use super::edge_parse::{validate_edge_id_clause, validate_edge_label};
 use super::edge_unit::{
     EdgeWriteKind, PreparedEdge, admit_edge_write, bound_surrogate, endpoint_surrogates,
     in_transaction_block, stage_edges, write_edge_unit,
 };
 use super::support::ddl_err;
 
-/// One edge to delete: its endpoints and label.
+/// One edge to delete: its endpoints, label, and optional edge ID.
 pub struct EdgeRemoval {
     pub src: String,
     pub dst: String,
     pub label: String,
+    pub edge_id: String,
 }
 
 impl From<GraphEdgeKey> for EdgeRemoval {
@@ -46,6 +47,7 @@ impl From<GraphEdgeKey> for EdgeRemoval {
             src: key.src,
             dst: key.dst,
             label: key.label,
+            edge_id: key.edge_id.unwrap_or_default(),
         }
     }
 }
@@ -56,6 +58,7 @@ impl From<EdgeKey> for EdgeRemoval {
             src: key.src.as_str().to_owned(),
             dst: key.dst.as_str().to_owned(),
             label: key.label,
+            edge_id: key.edge_id,
         }
     }
 }
@@ -83,6 +86,7 @@ pub async fn delete_edges(
             return Err(ddl_err("42601", "GRAPH DELETE EDGE requires FROM and TO"));
         }
         validate_edge_label(&edge.label)?;
+        validate_edge_id_clause(&edge.edge_id)?;
     }
     let tenant_id = identity.tenant_id;
 
@@ -98,7 +102,13 @@ pub async fn delete_edges(
     )
     .await?;
     let mut prepared = Vec::with_capacity(edges.len());
-    for EdgeRemoval { src, dst, label } in edges {
+    for EdgeRemoval {
+        src,
+        dst,
+        label,
+        edge_id,
+    } in edges
+    {
         // Dual-home: stored forward on `from_key(src)` and reverse on
         // `from_key(dst)`, so a delete tombstones both homes.
         let homes = RecordHomes::edge(&src, &dst);
@@ -115,6 +125,7 @@ pub async fn delete_edges(
                 src_id: src,
                 label,
                 dst_id: dst,
+                edge_id,
                 src_surrogate,
                 dst_surrogate,
                 rls_write_check: RlsWriteCheck::pending_injection(),

@@ -21,6 +21,8 @@ mod chain_nodes;
 mod clauses;
 mod helpers;
 mod parser;
+#[cfg(test)]
+mod parser_tests;
 mod where_clause;
 
 pub use parser::parse;

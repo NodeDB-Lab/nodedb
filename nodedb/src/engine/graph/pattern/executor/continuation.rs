@@ -15,7 +15,7 @@ use super::core::{
 use super::edge_props::EdgeCapture;
 use super::expansion::{VarLenCursor, VarLenPattern, resume_variable_length};
 use super::overlay_expand;
-use super::row::{Bound, lookup};
+use super::row::{Bound, clear_trail, lookup};
 use super::types::{BindingRow, ContinuationSeed, ExecutionState, MatchOutcome, VarLenResume};
 use super::varlen_named::{self, NameOrId};
 use crate::engine::graph::csr::{CsrIndex, GraphOverlayDelta};
@@ -43,11 +43,13 @@ pub(super) fn run_chain_from(
     overlay: Option<&GraphOverlayDelta>,
 ) -> Result<Vec<BindingRow>, crate::Error> {
     let mut rows = initial_rows;
+    let prev_track_trail = state.track_trail;
+    state.track_trail = chain.triples.len() > 1;
 
     for (triple_idx, triple) in chain.triples.iter().enumerate().skip(start_idx) {
         let mut next_rows = Vec::new();
         for row in &rows {
-            next_rows.extend(execute_triple(
+            match execute_triple(
                 triple,
                 triple_idx,
                 csr,
@@ -55,7 +57,13 @@ pub(super) fn run_chain_from(
                 state,
                 frontier_bitmap,
                 overlay,
-            )?);
+            ) {
+                Ok(out) => next_rows.extend(out),
+                Err(e) => {
+                    state.track_trail = prev_track_trail;
+                    return Err(e);
+                }
+            }
         }
         rows = next_rows;
         if rows.is_empty() {
@@ -63,6 +71,12 @@ pub(super) fn run_chain_from(
         }
     }
 
+    state.track_trail = prev_track_trail;
+    if chain.triples.len() > 1 {
+        for row in &mut rows {
+            clear_trail(row);
+        }
+    }
     Ok(rows)
 }
 
@@ -419,279 +433,4 @@ pub fn execute_varlen_resume<'a>(
         truncation: state.varlen_resume,
         unresolved_frontier: state.frontier,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::core::MatchExecCtx;
-    use super::super::core::execute;
-    use super::super::core::triple::tests::{make_csr, make_sparse, props_for, s};
-    use super::super::expansion::{VarLenCaps, VarLenPattern, expand_variable_length};
-    use super::super::types::{BindingRow, ContinuationSeed, VarLenResume};
-    use super::{execute_continuation, execute_varlen_resume};
-    use crate::engine::graph::edge_store::Direction;
-
-    /// `VarLenResume` round-trips through zerompk byte-for-byte. The resume
-    /// cursor rides the SPSC bridge inside `GraphOp::MatchVarLenResume` as a
-    /// MessagePack blob, so it MUST survive ser/de unchanged.
-    #[test]
-    fn varlen_resume_zerompk_round_trip() {
-        let mut source_row = BindingRow::new();
-        source_row.insert("a".to_string(), s("n0"));
-        source_row.insert("x".to_string(), s("anchor"));
-        let resume = VarLenResume {
-            triple_idx: 2,
-            source_row,
-            frontier: vec![
-                ("n3".to_string(), "n0->n1->n3".to_string()),
-                ("n7".to_string(), "n0->n2->n7".to_string()),
-                ("n11".to_string(), String::new()),
-                ("n0".to_string(), "n0".to_string()),
-            ],
-            depth: 4,
-        };
-
-        let bytes = zerompk::to_msgpack_vec(&resume).expect("serialize VarLenResume");
-        let decoded: VarLenResume =
-            zerompk::from_msgpack(&bytes).expect("deserialize VarLenResume");
-        assert_eq!(decoded, resume, "VarLenResume must round-trip via zerompk");
-    }
-
-    /// Plan/handler-level union-equivalence at the resume-orchestration level: a
-    /// `MATCH (a)-[*1..6]->(b)` expansion that TRUNCATES at a low cap,
-    /// then is RESUMED via [`execute_varlen_resume`] (the exact function the DP
-    /// `MatchVarLenResume` handler calls), produces — unioned with the first-pass
-    /// rows — the SAME `b` binding set as a single uncapped MATCH over the same
-    /// graph. The cap is injected via `VarLenCaps`, NOT by lowering the prod const.
-    #[test]
-    fn varlen_resume_handler_union_equals_uncapped_match() {
-        // Chain n0 -> n1 -> ... -> n6. `(a)-[*1..6]->(b)` from n0 reaches
-        // {n1..n6}; a low results cap forces mid-expansion truncation.
-        let edges: Vec<(String, String, String)> = (0..6)
-            .map(|i| (format!("n{i}"), "l".to_string(), format!("n{}", i + 1)))
-            .collect();
-        let edge_refs: Vec<(&str, &str, &str)> = edges
-            .iter()
-            .map(|(s, l, d)| (s.as_str(), l.as_str(), d.as_str()))
-            .collect();
-        let (csr, store, _dir) = make_csr(&edge_refs);
-        let (sparse, _sdir) = make_sparse();
-        let props = props_for(&sparse, &csr);
-
-        let query = super::super::super::compiler::parse(
-            "MATCH (a)-[:l*1..6]->(b) WHERE a = 'n0' RETURN a, b",
-        )
-        .unwrap();
-
-        // Ground truth: single uncapped MATCH.
-        let full_b: std::collections::HashSet<String> = execute(
-            &query,
-            MatchExecCtx {
-                csr: &csr,
-                edge_store: &store,
-                frontier_bitmap: None,
-                is_remote_node: None,
-                varlen_caps: VarLenCaps::default(),
-                props: &props,
-                overlay: None,
-            },
-        )
-        .unwrap()
-        .rows
-        .into_iter()
-        .filter_map(|r| r["b"].as_str().map(str::to_string))
-        .collect();
-        assert_eq!(full_b.len(), 6, "uncapped MATCH reaches n1..n6 from n0");
-
-        // First pass: drive truncation directly via a low cap on the same
-        // varlen expansion the executor uses, capturing the resume cursor.
-        let src = csr.node_id_raw("n0").unwrap();
-        let pat = VarLenPattern {
-            label_filter: Some("l"),
-            direction: Direction::Out,
-            min_hops: 1,
-            max_hops: 6,
-            want_path: false,
-            collection_filter: super::super::expansion::CollectionFilter::Unscoped,
-        };
-        let caps = VarLenCaps {
-            max_results: 2,
-            max_frontier: usize::MAX,
-        };
-        let first = expand_variable_length(&csr, src, &pat, caps, None);
-        let cursor = first.cursor.clone().expect("low cap must truncate");
-
-        let mut source_row = BindingRow::new();
-        source_row.insert("a".to_string(), s("n0"));
-
-        // First-pass rows' `b` bindings (what the originating shard emitted).
-        let mut union_b: std::collections::HashSet<String> = first
-            .results
-            .iter()
-            .map(|(dst, _)| csr.node_name_raw(*dst).to_string())
-            .collect();
-
-        // Resume — possibly across multiple rounds — through the handler-level
-        // entry point, unioning each round's `b` bindings.
-        let mut next = Some(VarLenResume {
-            triple_idx: 0,
-            source_row: source_row.clone(),
-            frontier: cursor.frontier,
-            depth: cursor.depth,
-        });
-        while let Some(resume) = next.take() {
-            let outcome = execute_varlen_resume(
-                &query,
-                MatchExecCtx {
-                    csr: &csr,
-                    edge_store: &store,
-                    frontier_bitmap: None,
-                    is_remote_node: None,
-                    varlen_caps: VarLenCaps::default(),
-                    props: &props,
-                    overlay: None,
-                },
-                resume,
-            )
-            .unwrap();
-            for row in &outcome.rows {
-                assert_eq!(row["a"], s("n0"), "source binding carried through resume");
-                union_b.extend(row["b"].as_str().map(str::to_string));
-            }
-            next = outcome.truncation.into_iter().next().map(|t| VarLenResume {
-                triple_idx: 0,
-                source_row: source_row.clone(),
-                frontier: t.frontier,
-                depth: t.depth,
-            });
-        }
-
-        assert_eq!(
-            union_b, full_b,
-            "first-pass ∪ resumed `b` bindings must equal the uncapped MATCH set"
-        );
-    }
-
-    /// Resume produces the correct tail. Graph `(x)-[:E]->(y)-[:E]->(z)` with
-    /// `root -E-> mid -E-> leaf`. Resume at triple_idx 1 with the seed bindings
-    /// `{x:root, y:mid}` (i.e. triple 0 already satisfied on the originating
-    /// shard). `mid` HAS a local out-edge `mid->leaf`, so the tail resolves to
-    /// `z = leaf` and the row carries through the seed bindings.
-    #[test]
-    fn continuation_resumes_tail_with_seed_bindings() {
-        let (csr, store, _dir) = make_csr(&[("root", "E", "mid"), ("mid", "E", "leaf")]);
-        let (sparse, _sdir) = make_sparse();
-        let props = props_for(&sparse, &csr);
-        let query =
-            super::super::super::compiler::parse("MATCH (x)-[:E]->(y)-[:E]->(z) RETURN x, y, z")
-                .unwrap();
-
-        let mut seed = BindingRow::new();
-        seed.insert("x".to_string(), s("root"));
-        seed.insert("y".to_string(), s("mid"));
-
-        let outcome = execute_continuation(
-            &query,
-            MatchExecCtx {
-                csr: &csr,
-                edge_store: &store,
-                frontier_bitmap: None,
-                is_remote_node: None,
-                varlen_caps: VarLenCaps::default(),
-                props: &props,
-                overlay: None,
-            },
-            ContinuationSeed {
-                triple_idx: 1,
-                seed_row: seed,
-            },
-        )
-        .unwrap();
-
-        assert_eq!(outcome.rows.len(), 1, "expected exactly one tail row");
-        assert_eq!(
-            outcome.rows[0]["x"],
-            s("root"),
-            "seed binding x carried through"
-        );
-        assert_eq!(
-            outcome.rows[0]["y"],
-            s("mid"),
-            "seed binding y carried through"
-        );
-        assert_eq!(outcome.rows[0]["z"], s("leaf"), "tail resolved z=leaf");
-        assert!(outcome.unresolved_frontier.is_empty());
-    }
-
-    /// Resume with no matching tail edge yields empty rows. `mid` has NO local
-    /// out-edge, so resuming triple 1 from `{x:root, y:mid}` produces nothing.
-    #[test]
-    fn continuation_no_matching_tail_edge_is_empty() {
-        let (csr, store, _dir) = make_csr(&[("root", "E", "mid")]);
-        let (sparse, _sdir) = make_sparse();
-        let props = props_for(&sparse, &csr);
-        let query =
-            super::super::super::compiler::parse("MATCH (x)-[:E]->(y)-[:E]->(z) RETURN x, y, z")
-                .unwrap();
-
-        let mut seed = BindingRow::new();
-        seed.insert("x".to_string(), s("root"));
-        seed.insert("y".to_string(), s("mid"));
-
-        let outcome = execute_continuation(
-            &query,
-            MatchExecCtx {
-                csr: &csr,
-                edge_store: &store,
-                frontier_bitmap: None,
-                is_remote_node: None,
-                varlen_caps: VarLenCaps::default(),
-                props: &props,
-                overlay: None,
-            },
-            ContinuationSeed {
-                triple_idx: 1,
-                seed_row: seed,
-            },
-        )
-        .unwrap();
-
-        assert!(
-            outcome.rows.is_empty(),
-            "mid has no local out-edge; tail must be empty, got {:?}",
-            outcome.rows
-        );
-    }
-
-    /// `execute()` (the from-scratch path) is unchanged: a full query still
-    /// returns the same rows. Sanity that the chain-core refactor preserved
-    /// from-scratch behaviour.
-    #[test]
-    fn full_execute_unchanged_after_refactor() {
-        let (csr, store, _dir) = make_csr(&[("root", "E", "mid"), ("mid", "E", "leaf")]);
-        let (sparse, _sdir) = make_sparse();
-        let props = props_for(&sparse, &csr);
-        let query = super::super::super::compiler::parse(
-            "MATCH (x)-[:E]->(y)-[:E]->(z) WHERE x = 'root' RETURN x, y, z",
-        )
-        .unwrap();
-        let rows = execute(
-            &query,
-            MatchExecCtx {
-                csr: &csr,
-                edge_store: &store,
-                frontier_bitmap: None,
-                is_remote_node: None,
-                varlen_caps: VarLenCaps::default(),
-                props: &props,
-                overlay: None,
-            },
-        )
-        .unwrap()
-        .rows;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["x"], s("root"));
-        assert_eq!(rows[0]["y"], s("mid"));
-        assert_eq!(rows[0]["z"], s("leaf"));
-    }
 }

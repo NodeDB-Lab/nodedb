@@ -18,10 +18,9 @@ use crate::GraphError;
 const RKYV_MAGIC: &[u8; 6] = b"RKCS1\0";
 /// Format version for rkyv-serialized CSR snapshots.
 ///
-/// A snapshot carries per-edge collection tags and per-collection node
-/// surrogates. A snapshot of any other version is rejected. The CSR then
-/// rebuilds from the collection-scoped durable edge store.
-pub const CSR_FORMAT_VERSION: u8 = 2;
+/// v3 adds optional parallel edge-ID interning and dense/buffer edge-ID arrays
+/// alongside per-collection tags and surrogates.
+pub const CSR_FORMAT_VERSION: u8 = 3;
 
 struct RestoredSurrogates {
     collection_surrogates: HashMap<(u32, u32), u32>,
@@ -44,6 +43,7 @@ struct CsrSnapshotRkyv {
     nodes: Vec<String>,
     labels: Vec<String>,
     collections: Vec<String>,
+    edge_ids: Vec<String>,
     out_offsets: Vec<u32>,
     out_targets: Vec<u32>,
     out_labels: Vec<u32>,
@@ -56,10 +56,8 @@ struct CsrSnapshotRkyv {
     buffer_in: Vec<Vec<(u32, u32)>>,
     buffer_out_collections: Vec<Vec<u32>>,
     buffer_in_collections: Vec<Vec<u32>>,
-    /// Deleted-edge identities `(src, label, dst, collection)`. Collection is
-    /// part of the key so per-collection copies of a shared triple tombstone
-    /// independently.
-    deleted: Vec<(u32, u32, u32, u32)>,
+    /// Deleted-edge identities `(src, label, dst, collection, edge_id)`.
+    deleted: Vec<(u32, u32, u32, u32, u32)>,
     /// Per-collection node surrogates `(collection_id, local_id, raw_surrogate)`.
     /// The reverse map is rebuilt from this on load rather than stored twice.
     collection_surrogates: Vec<(u32, u32, u32)>,
@@ -68,6 +66,11 @@ struct CsrSnapshotRkyv {
     in_weights: Option<Vec<f64>>,
     buffer_out_weights: Vec<Vec<f64>>,
     buffer_in_weights: Vec<Vec<f64>>,
+    has_edge_ids: bool,
+    out_edge_ids: Option<Vec<u32>>,
+    in_edge_ids: Option<Vec<u32>>,
+    buffer_out_edge_ids: Vec<Vec<u32>>,
+    buffer_in_edge_ids: Vec<Vec<u32>>,
 }
 
 impl CsrIndex {
@@ -84,6 +87,11 @@ impl CsrIndex {
             nodes: self.id_to_node.clone(),
             labels: self.id_to_label.clone(),
             collections: self.id_to_collection.clone(),
+            edge_ids: if self.has_edge_ids {
+                self.id_to_edge_id.clone()
+            } else {
+                Vec::new()
+            },
             out_offsets: self.out_offsets.clone(),
             out_targets: self.out_targets.to_vec(),
             out_labels: self.out_labels.to_vec(),
@@ -107,6 +115,11 @@ impl CsrIndex {
             in_weights: self.in_weights.as_ref().map(|w| w.to_vec()),
             buffer_out_weights: self.buffer_out_weights.clone(),
             buffer_in_weights: self.buffer_in_weights.clone(),
+            has_edge_ids: self.has_edge_ids,
+            out_edge_ids: self.out_edge_ids.as_ref().map(|e| e.to_vec()),
+            in_edge_ids: self.in_edge_ids.as_ref().map(|e| e.to_vec()),
+            buffer_out_edge_ids: self.buffer_out_edge_ids.clone(),
+            buffer_in_edge_ids: self.buffer_in_edge_ids.clone(),
         };
         let rkyv_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).map_err(|e| {
             GraphError::CheckpointSerialize {
@@ -211,11 +224,71 @@ impl CsrIndex {
             let s = w.as_slice();
             DenseArray::zero_copy(backing.clone(), s.as_ptr().cast::<f64>(), s.len())
         });
+        let out_edge_ids = archived.out_edge_ids.as_ref().map(|e| unsafe {
+            let s = e.as_slice();
+            DenseArray::zero_copy(backing.clone(), s.as_ptr().cast::<u32>(), s.len())
+        });
+        let in_edge_ids = archived.in_edge_ids.as_ref().map(|e| unsafe {
+            let s = e.as_slice();
+            DenseArray::zero_copy(backing.clone(), s.as_ptr().cast::<u32>(), s.len())
+        });
 
         // Deserialize mutable/small fields (strings, buffers, offsets).
         let snap: CsrSnapshotRkyv =
             rkyv::from_bytes::<CsrSnapshotRkyv, rkyv::rancor::Error>(&backing).ok()?;
+        Some(Self::assemble_restored(
+            snap,
+            out_targets,
+            out_labels,
+            in_targets,
+            in_labels,
+            out_weights,
+            in_weights,
+            out_edge_ids,
+            in_edge_ids,
+            memory,
+        ))
+    }
 
+    /// Rebuild edge-id interning maps (always keeping `0 => ""`).
+    fn restore_edge_id_interning(persisted: Vec<String>) -> (HashMap<String, u32>, Vec<String>) {
+        let mut id_to_edge_id = if persisted.is_empty() {
+            vec![String::new()]
+        } else {
+            persisted
+        };
+        if !id_to_edge_id[0].is_empty() {
+            id_to_edge_id.insert(0, String::new());
+        }
+        let edge_id_to_id = id_to_edge_id
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i as u32))
+            .collect();
+        (edge_id_to_id, id_to_edge_id)
+    }
+
+    fn normalize_node_buffers<T>(bufs: Vec<Vec<T>>, node_count: usize) -> Vec<Vec<T>> {
+        if bufs.len() == node_count {
+            bufs
+        } else {
+            (0..node_count).map(|_| Vec::new()).collect()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_restored(
+        snap: CsrSnapshotRkyv,
+        out_targets: super::dense_array::DenseArray<u32>,
+        out_labels: super::dense_array::DenseArray<u32>,
+        in_targets: super::dense_array::DenseArray<u32>,
+        in_labels: super::dense_array::DenseArray<u32>,
+        out_weights: Option<super::dense_array::DenseArray<f64>>,
+        in_weights: Option<super::dense_array::DenseArray<f64>>,
+        out_edge_ids: Option<super::dense_array::DenseArray<u32>>,
+        in_edge_ids: Option<super::dense_array::DenseArray<u32>>,
+        memory: ScopedMemory,
+    ) -> Self {
         let node_to_id: HashMap<String, u32> = snap
             .nodes
             .iter()
@@ -228,67 +301,64 @@ impl CsrIndex {
             .enumerate()
             .map(|(i, l)| (l.clone(), i as u32))
             .collect();
-        let node_count = snap.nodes.len();
-        let access_counts = (0..node_count)
-            .map(|_| std::sync::atomic::AtomicU32::new(0))
-            .collect();
-        let buffer_out_weights = if snap.buffer_out_weights.len() == node_count {
-            snap.buffer_out_weights
-        } else {
-            vec![Vec::new(); node_count]
-        };
-        let buffer_in_weights = if snap.buffer_in_weights.len() == node_count {
-            snap.buffer_in_weights
-        } else {
-            vec![Vec::new(); node_count]
-        };
         let collection_to_id: HashMap<String, u32> = snap
             .collections
             .iter()
             .enumerate()
             .map(|(i, c)| (c.clone(), i as u32))
             .collect();
-        let buffer_out_collections = if snap.buffer_out_collections.len() == node_count {
-            snap.buffer_out_collections
-        } else {
-            vec![Vec::new(); node_count]
-        };
-        let buffer_in_collections = if snap.buffer_in_collections.len() == node_count {
-            snap.buffer_in_collections
-        } else {
-            vec![Vec::new(); node_count]
-        };
+        let (edge_id_to_id, id_to_edge_id) = Self::restore_edge_id_interning(snap.edge_ids);
+        let node_count = snap.nodes.len();
+        let access_counts = (0..node_count)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect();
+        let buffer_out_weights = Self::normalize_node_buffers(snap.buffer_out_weights, node_count);
+        let buffer_in_weights = Self::normalize_node_buffers(snap.buffer_in_weights, node_count);
+        let buffer_out_edge_ids =
+            Self::normalize_node_buffers(snap.buffer_out_edge_ids, node_count);
+        let buffer_in_edge_ids = Self::normalize_node_buffers(snap.buffer_in_edge_ids, node_count);
+        let buffer_out_collections =
+            Self::normalize_node_buffers(snap.buffer_out_collections, node_count);
+        let buffer_in_collections =
+            Self::normalize_node_buffers(snap.buffer_in_collections, node_count);
         let collection_count = snap.collections.len();
         let RestoredSurrogates {
             collection_surrogates,
             surrogate_to_local,
         } = Self::restore_surrogates(snap.collection_surrogates, collection_count, node_count);
 
-        Some(Self {
+        Self {
             node_to_id,
             id_to_node: snap.nodes,
             label_to_id,
             id_to_label: snap.labels,
             collection_to_id,
             id_to_collection: snap.collections,
+            edge_id_to_id,
+            id_to_edge_id,
             out_offsets: snap.out_offsets,
             out_targets,
             out_labels,
             out_collections: snap.out_collections,
             out_weights,
+            out_edge_ids,
             in_offsets: snap.in_offsets,
             in_targets,
             in_labels,
             in_collections: snap.in_collections,
             in_weights,
+            in_edge_ids,
             buffer_out: snap.buffer_out,
             buffer_in: snap.buffer_in,
             buffer_out_weights,
             buffer_in_weights,
+            buffer_out_edge_ids,
+            buffer_in_edge_ids,
             buffer_out_collections,
             buffer_in_collections,
             deleted_edges: snap.deleted.into_iter().collect(),
             has_weights: snap.has_weights,
+            has_edge_ids: snap.has_edge_ids,
             node_label_bits: vec![0; node_count],
             node_label_to_id: HashMap::new(),
             node_label_names: Vec::new(),
@@ -299,7 +369,7 @@ impl CsrIndex {
             partition_tag: crate::csr::local_node_id::next_partition_tag(),
             memory,
             rebuild_journal: None,
-        })
+        }
     }
 
     /// Rebuild the per-collection surrogate map and its reverse index from a
@@ -326,93 +396,27 @@ impl CsrIndex {
 
     /// Reconstruct CsrIndex from deserialized snapshot fields.
     #[cfg(not(target_endian = "little"))]
-    fn from_snapshot_fields(snap: CsrSnapshotRkyv, memory: ScopedMemory) -> Self {
-        let node_to_id: HashMap<String, u32> = snap
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i as u32))
-            .collect();
-        let label_to_id: HashMap<String, u32> = snap
-            .labels
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (l.clone(), i as u32))
-            .collect();
-
-        let node_count = snap.nodes.len();
-        let access_counts = (0..node_count)
-            .map(|_| std::sync::atomic::AtomicU32::new(0))
-            .collect();
-
-        let buffer_out_weights = if snap.buffer_out_weights.len() == node_count {
-            snap.buffer_out_weights
-        } else {
-            vec![Vec::new(); node_count]
-        };
-        let buffer_in_weights = if snap.buffer_in_weights.len() == node_count {
-            snap.buffer_in_weights
-        } else {
-            vec![Vec::new(); node_count]
-        };
-        let collection_to_id: HashMap<String, u32> = snap
-            .collections
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.clone(), i as u32))
-            .collect();
-        let buffer_out_collections = if snap.buffer_out_collections.len() == node_count {
-            snap.buffer_out_collections
-        } else {
-            vec![Vec::new(); node_count]
-        };
-        let buffer_in_collections = if snap.buffer_in_collections.len() == node_count {
-            snap.buffer_in_collections
-        } else {
-            vec![Vec::new(); node_count]
-        };
-        let collection_count = snap.collections.len();
-        let RestoredSurrogates {
-            collection_surrogates,
-            surrogate_to_local,
-        } = Self::restore_surrogates(snap.collection_surrogates, collection_count, node_count);
-
-        Self {
-            node_to_id,
-            id_to_node: snap.nodes,
-            label_to_id,
-            id_to_label: snap.labels,
-            collection_to_id,
-            id_to_collection: snap.collections,
-            out_offsets: snap.out_offsets,
-            out_targets: snap.out_targets.into(),
-            out_labels: snap.out_labels.into(),
-            out_collections: snap.out_collections,
-            out_weights: snap.out_weights.map(Into::into),
-            in_offsets: snap.in_offsets,
-            in_targets: snap.in_targets.into(),
-            in_labels: snap.in_labels.into(),
-            in_collections: snap.in_collections,
-            in_weights: snap.in_weights.map(Into::into),
-            buffer_out: snap.buffer_out,
-            buffer_in: snap.buffer_in,
-            buffer_out_weights,
-            buffer_in_weights,
-            buffer_out_collections,
-            buffer_in_collections,
-            deleted_edges: snap.deleted.into_iter().collect(),
-            has_weights: snap.has_weights,
-            node_label_bits: vec![0; node_count],
-            node_label_to_id: HashMap::new(),
-            node_label_names: Vec::new(),
-            collection_surrogates,
-            surrogate_to_local,
-            access_counts,
-            query_epoch: 0,
-            partition_tag: crate::csr::local_node_id::next_partition_tag(),
+    fn from_snapshot_fields(mut snap: CsrSnapshotRkyv, memory: ScopedMemory) -> Self {
+        let out_targets = std::mem::take(&mut snap.out_targets).into();
+        let out_labels = std::mem::take(&mut snap.out_labels).into();
+        let in_targets = std::mem::take(&mut snap.in_targets).into();
+        let in_labels = std::mem::take(&mut snap.in_labels).into();
+        let out_weights = snap.out_weights.take().map(Into::into);
+        let in_weights = snap.in_weights.take().map(Into::into);
+        let out_edge_ids = snap.out_edge_ids.take().map(Into::into);
+        let in_edge_ids = snap.in_edge_ids.take().map(Into::into);
+        Self::assemble_restored(
+            snap,
+            out_targets,
+            out_labels,
+            in_targets,
+            in_labels,
+            out_weights,
+            in_weights,
+            out_edge_ids,
+            in_edge_ids,
             memory,
-            rebuild_journal: None,
-        }
+        )
     }
 }
 
@@ -531,7 +535,7 @@ mod tests {
         let bytes = csr
             .checkpoint_to_bytes()
             .expect("test governor ceiling covers this reservation");
-        assert_eq!(bytes[6], 2);
+        assert_eq!(bytes[6], CSR_FORMAT_VERSION);
 
         let restored = CsrIndex::from_checkpoint(&bytes, test_memory())
             .expect("roundtrip")

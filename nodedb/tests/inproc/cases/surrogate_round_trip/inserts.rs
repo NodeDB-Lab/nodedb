@@ -100,6 +100,7 @@ pub(super) fn insert_graph(
                 src_id: src.clone(),
                 label: "LINKED".into(),
                 dst_id: dst.clone(),
+                edge_id: String::new(),
                 properties: vec![],
                 src_surrogate: Surrogate::new(s),
                 dst_surrogate: Surrogate::new(s + 100),

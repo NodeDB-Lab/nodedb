@@ -26,11 +26,12 @@ impl EdgeStore {
             db,
             tid,
             &prefix,
-            |fwd_collection, fwd_src, fwd_label, fwd_dst| Edge {
+            |fwd_collection, fwd_src, fwd_label, fwd_dst, fwd_eid| Edge {
                 collection: fwd_collection.to_string(),
                 src_id: fwd_src.to_string(),
                 label: fwd_label.to_string(),
                 dst_id: fwd_dst.to_string(),
+                edge_id: fwd_eid.to_string(),
                 properties: Vec::new(),
             },
         )
@@ -66,11 +67,11 @@ impl EdgeStore {
             .open_table(REVERSE_EDGES)
             .map_err(|e| redb_err("open reverse", e))?;
 
-        // In the reverse index the key is `{coll}\x00{dst}\x00{label}\x00{src}\x00{sys}`.
+        // In the reverse index the key is `{coll}\x00{dst}\x00{label}\x00{src}\x00{edge_id}\x00{sys}`.
         // So the parsed tuple's "src" position IS the original dst, and the
         // "dst" position IS the original src. We track bases by the logical
-        // `(label, src, dst)`, i.e. after the swap.
-        let mut bases: BTreeSet<(String, String, String)> = BTreeSet::new();
+        // `(label, src, dst, edge_id)`, i.e. after the swap.
+        let mut bases: BTreeSet<(String, String, String, String)> = BTreeSet::new();
         let range = table
             .range((db, t, prefix.as_str())..)
             .map_err(|e| redb_err("range", e))?;
@@ -80,19 +81,24 @@ impl EdgeStore {
             if kd != db || kt != t || !composite.starts_with(&prefix) {
                 break;
             }
-            let Some((_coll, _rev_dst, rev_label, rev_src, _sys)) =
+            let Some((_coll, _rev_dst, rev_label, rev_src, edge_id, _sys)) =
                 parse_versioned_edge_key(composite)
             else {
                 continue;
             };
-            bases.insert((rev_label.to_string(), rev_src.to_string(), dst.to_string()));
+            bases.insert((
+                rev_label.to_string(),
+                rev_src.to_string(),
+                dst.to_string(),
+                edge_id.to_string(),
+            ));
         }
         drop(table);
         drop(read_txn);
 
         // The forward Ceiling decides each base: live, ended or hidden.
         let mut edges = Vec::with_capacity(bases.len());
-        for (label, src_id, dst_id) in bases {
+        for (label, src_id, dst_id, edge_id) in bases {
             let Some(props) = self.ceiling_resolve_edge(
                 EdgeRef::new(
                     DatabaseId::new(db),
@@ -101,7 +107,8 @@ impl EdgeStore {
                     &src_id,
                     &label,
                     &dst_id,
-                ),
+                )
+                .with_id(&edge_id),
                 i64::MAX,
                 None,
             )?
@@ -113,6 +120,7 @@ impl EdgeStore {
                 src_id,
                 label,
                 dst_id,
+                edge_id,
                 properties: props,
             });
         }

@@ -204,6 +204,7 @@ mod tests {
             src_id: "node_src".to_owned(),
             label: "knows".to_owned(),
             dst_id: dst,
+            edge_id: String::new(),
             properties: Vec::new(),
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),

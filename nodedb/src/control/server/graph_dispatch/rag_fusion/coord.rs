@@ -376,6 +376,7 @@ async fn walk_from_seeds(
                 linearizable: scope.linearizable,
                 edge_predicate: &[],
                 with_properties: false,
+                with_weights: false,
                 txn_id: scope.txn_id,
                 read_scope: scope.read_scope,
             },

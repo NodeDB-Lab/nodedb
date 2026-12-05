@@ -304,12 +304,17 @@ impl CoreLoop {
                     |pass| {
                         partition
                             .map(|p| {
-                                p.neighbors_in_collection(node, label_filter, pass, collection)
+                                p.neighbors_in_collection_with_ids(
+                                    node,
+                                    label_filter,
+                                    pass,
+                                    collection,
+                                )
                             })
                             .unwrap_or_default()
                     },
                 )?;
-                for (_, other) in neighbors {
+                for (_, other, _) in neighbors {
                     if !visited.contains(&other) && offered.insert(other.clone()) {
                         candidates.push(other);
                     }

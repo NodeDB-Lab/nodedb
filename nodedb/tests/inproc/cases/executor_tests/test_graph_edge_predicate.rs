@@ -40,6 +40,7 @@ fn core_with(edges: &[(&str, &str, Vec<u8>)]) -> Core {
                 src_id: (*src).into(),
                 label: "L".into(),
                 dst_id: (*dst).into(),
+                edge_id: String::new(),
                 properties: props.clone(),
                 src_surrogate: doc_surrogate(src),
                 dst_surrogate: doc_surrogate(dst),
@@ -67,6 +68,7 @@ fn neighbors_multi(
         rls_filters: Vec::new(),
         edge_predicate,
         with_properties,
+        with_weights: false,
         scope: nodedb_physical::physical_plan::GraphReadScope::default(),
     })
 }
@@ -210,6 +212,7 @@ fn a_predicate_without_a_collection_is_refused() {
             rls_filters: Vec::new(),
             edge_predicate: score_above(5),
             with_properties: false,
+            with_weights: false,
             scope: nodedb_physical::physical_plan::GraphReadScope::default(),
         }),
     );

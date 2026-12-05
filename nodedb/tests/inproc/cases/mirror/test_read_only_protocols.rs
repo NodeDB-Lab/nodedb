@@ -298,11 +298,7 @@ async fn native_batches_refuse_writes() {
     assert_native_refused(&edge_put, READ_ONLY);
 
     let delete = EdgeDeleteBatch {
-        edges: vec![EdgeKey {
-            src: node("a"),
-            dst: node("b"),
-            label: "L".to_string(),
-        }],
+        edges: vec![EdgeKey::new(node("a"), node("b"), "L")],
     };
     let edge_delete = send_request(
         &mut stream,

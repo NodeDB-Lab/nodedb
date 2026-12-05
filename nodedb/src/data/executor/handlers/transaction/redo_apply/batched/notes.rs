@@ -79,7 +79,12 @@ impl SpillWeight for NoteRow {
         let key = match &self.key {
             None | Some(KeyRepr::Surrogate(_)) => 8,
             Some(KeyRepr::KvKey(key)) => 16 + key.len(),
-            Some(KeyRepr::Edge { src, label, dst }) => 48 + src.len() + label.len() + dst.len(),
+            Some(KeyRepr::Edge {
+                src,
+                label,
+                dst,
+                edge_id,
+            }) => 48 + src.len() + label.len() + dst.len() + edge_id.len(),
         };
         28 + self.scope.collection.spill_weight() + key
     }
@@ -187,6 +192,7 @@ mod tests {
                 src: "a".into(),
                 label: "l".into(),
                 dst: "b".into(),
+                edge_id: "".into(),
             }),
         ] {
             let row = NoteRow {

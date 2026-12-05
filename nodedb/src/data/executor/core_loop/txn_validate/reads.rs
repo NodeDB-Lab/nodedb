@@ -364,6 +364,7 @@ mod tests {
                     src: Box::from("a"),
                     label: Box::from("L"),
                     dst: Box::from("b"),
+                    edge_id: Box::from(""),
                 }),
             )
         };

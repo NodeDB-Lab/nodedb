@@ -8,7 +8,9 @@ use std::collections::HashSet;
 use super::DEFAULT_MAX_VISITED;
 use crate::csr::{CsrIndex, Direction};
 use crate::overlay_delta::GraphOverlayDelta;
-use crate::traversal_overlay::{OverlaySubgraphParams, subgraph_overlay};
+use crate::traversal_overlay::{
+    OverlaySubgraphParams, subgraph_overlay, subgraph_with_ids_overlay,
+};
 
 impl CsrIndex {
     /// Materialize a subgraph as `(src, label, dst)` edge tuples within
@@ -39,6 +41,27 @@ impl CsrIndex {
         overlay: Option<&GraphOverlayDelta>,
     ) -> Vec<(String, String, String)> {
         Self::subgraph_on(
+            Some(self),
+            start_nodes,
+            label_filter,
+            direction,
+            max_depth,
+            max_visited,
+            overlay,
+        )
+    }
+
+    /// Materialize a subgraph preserving parallel edges as `(src, label, dst, edge_id)` tuples.
+    pub fn subgraph_with_ids(
+        &self,
+        start_nodes: &[&str],
+        label_filter: &[&str],
+        direction: Direction,
+        max_depth: usize,
+        max_visited: usize,
+        overlay: Option<&GraphOverlayDelta>,
+    ) -> Vec<(String, String, String, String)> {
+        Self::subgraph_with_ids_on(
             Some(self),
             start_nodes,
             label_filter,
@@ -80,6 +103,39 @@ impl CsrIndex {
         }
     }
 
+    /// [`Self::subgraph_with_ids`] over an optional partition.
+    pub fn subgraph_with_ids_on(
+        partition: Option<&Self>,
+        start_nodes: &[&str],
+        label_filter: &[&str],
+        direction: Direction,
+        max_depth: usize,
+        max_visited: usize,
+        overlay: Option<&GraphOverlayDelta>,
+    ) -> Vec<(String, String, String, String)> {
+        match (partition, overlay) {
+            (_, Some(ov)) if !ov.is_empty() => subgraph_with_ids_overlay(
+                partition,
+                OverlaySubgraphParams {
+                    start_nodes,
+                    label_filter,
+                    direction,
+                    max_depth,
+                    max_visited,
+                },
+                ov,
+            ),
+            (Some(csr), _) => csr.subgraph_dense_with_ids(
+                start_nodes,
+                label_filter,
+                direction,
+                max_depth,
+                max_visited,
+            ),
+            (None, _) => Vec::new(),
+        }
+    }
+
     /// Durable-only subgraph materialization over the dense u32 CSR ids.
     fn subgraph_dense(
         &self,
@@ -89,13 +145,66 @@ impl CsrIndex {
         max_depth: usize,
         max_visited: usize,
     ) -> Vec<(String, String, String)> {
+        let mut seen: HashSet<(u32, u32, u32)> = HashSet::new();
+        self.subgraph_dense_core(
+            start_nodes,
+            label_filter,
+            direction,
+            max_depth,
+            max_visited,
+            |s, l, d, _eid| {
+                seen.insert((s, l, d)).then(|| {
+                    (
+                        self.id_to_node[s as usize].clone(),
+                        self.label_name(l).to_string(),
+                        self.id_to_node[d as usize].clone(),
+                    )
+                })
+            },
+        )
+    }
+
+    fn subgraph_dense_with_ids(
+        &self,
+        start_nodes: &[&str],
+        label_filter: &[&str],
+        direction: Direction,
+        max_depth: usize,
+        max_visited: usize,
+    ) -> Vec<(String, String, String, String)> {
+        let mut seen: HashSet<(u32, u32, u32, u32)> = HashSet::new();
+        self.subgraph_dense_core(
+            start_nodes,
+            label_filter,
+            direction,
+            max_depth,
+            max_visited,
+            |s, l, d, eid| {
+                seen.insert((s, l, d, eid)).then(|| {
+                    (
+                        self.id_to_node[s as usize].clone(),
+                        self.label_name(l).to_string(),
+                        self.id_to_node[d as usize].clone(),
+                        self.edge_id_name(eid).to_string(),
+                    )
+                })
+            },
+        )
+    }
+
+    fn subgraph_dense_core<T>(
+        &self,
+        start_nodes: &[&str],
+        label_filter: &[&str],
+        direction: Direction,
+        max_depth: usize,
+        max_visited: usize,
+        mut push_edge: impl FnMut(u32, u32, u32, u32) -> Option<T>,
+    ) -> Vec<T> {
         let labels = self.label_filter(label_filter);
         let mut visited: HashSet<u32> = HashSet::new();
         let mut frontier: Vec<u32> = Vec::new();
         let mut edges = Vec::new();
-        // Each physical edge once: `Both` reaches an edge from both ends, and
-        // one triple can be stored under several collections.
-        let mut seen: HashSet<(u32, u32, u32)> = HashSet::new();
 
         for &node in start_nodes {
             if let Some(&id) = self.node_to_id.get(node)
@@ -105,8 +214,6 @@ impl CsrIndex {
             }
         }
 
-        // Level by level, as `traverse_bfs_dense`: every frontier node's edges
-        // are recorded, then the level's new nodes are admitted in name order.
         for _depth in 0..max_depth {
             if frontier.is_empty() || visited.len() >= max_visited {
                 break;
@@ -115,14 +222,10 @@ impl CsrIndex {
             for &node_id in &frontier {
                 self.record_access(node_id);
                 if matches!(direction, Direction::Out | Direction::Both) {
-                    for (lid, dst) in self.dense_iter_out(node_id) {
+                    for (lid, dst, eid) in self.dense_iter_out_with_id(node_id) {
                         if labels.keeps(lid) {
-                            if seen.insert((node_id, lid, dst)) {
-                                edges.push((
-                                    self.id_to_node[node_id as usize].clone(),
-                                    self.label_name(lid).to_string(),
-                                    self.id_to_node[dst as usize].clone(),
-                                ));
+                            if let Some(edge) = push_edge(node_id, lid, dst, eid) {
+                                edges.push(edge);
                             }
                             if !visited.contains(&dst) {
                                 candidates.push(dst);
@@ -131,14 +234,10 @@ impl CsrIndex {
                     }
                 }
                 if matches!(direction, Direction::In | Direction::Both) {
-                    for (lid, src) in self.dense_iter_in(node_id) {
+                    for (lid, src, eid) in self.dense_iter_in_with_id(node_id) {
                         if labels.keeps(lid) {
-                            if seen.insert((src, lid, node_id)) {
-                                edges.push((
-                                    self.id_to_node[src as usize].clone(),
-                                    self.label_name(lid).to_string(),
-                                    self.id_to_node[node_id as usize].clone(),
-                                ));
+                            if let Some(edge) = push_edge(src, lid, node_id, eid) {
+                                edges.push(edge);
                             }
                             if !visited.contains(&src) {
                                 candidates.push(src);
@@ -150,34 +249,24 @@ impl CsrIndex {
             frontier = self.admit_by_name(candidates, &mut visited, max_visited);
         }
 
-        // The last admitted level is never expanded. Its edges to admitted
-        // nodes, itself included, are still part of the subgraph.
         for &node_id in &frontier {
             if matches!(direction, Direction::Out | Direction::Both) {
-                for (lid, dst) in self.dense_iter_out(node_id) {
+                for (lid, dst, eid) in self.dense_iter_out_with_id(node_id) {
                     if labels.keeps(lid)
                         && visited.contains(&dst)
-                        && seen.insert((node_id, lid, dst))
+                        && let Some(edge) = push_edge(node_id, lid, dst, eid)
                     {
-                        edges.push((
-                            self.id_to_node[node_id as usize].clone(),
-                            self.label_name(lid).to_string(),
-                            self.id_to_node[dst as usize].clone(),
-                        ));
+                        edges.push(edge);
                     }
                 }
             }
             if matches!(direction, Direction::In | Direction::Both) {
-                for (lid, src) in self.dense_iter_in(node_id) {
+                for (lid, src, eid) in self.dense_iter_in_with_id(node_id) {
                     if labels.keeps(lid)
                         && visited.contains(&src)
-                        && seen.insert((src, lid, node_id))
+                        && let Some(edge) = push_edge(src, lid, node_id, eid)
                     {
-                        edges.push((
-                            self.id_to_node[src as usize].clone(),
-                            self.label_name(lid).to_string(),
-                            self.id_to_node[node_id as usize].clone(),
-                        ));
+                        edges.push(edge);
                     }
                 }
             }
