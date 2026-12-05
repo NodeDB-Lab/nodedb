@@ -2,6 +2,7 @@
 
 //! KV field-level operation handlers: FieldGet, FieldSet.
 
+use nodedb_physical::physical_plan::UpdateValue;
 use nodedb_query::msgpack_scan::{KvBodyShape, kv_body_shape};
 use tracing::debug;
 
@@ -30,8 +31,8 @@ pub(in crate::data::executor) struct KvFieldGetArgs<'a> {
 /// Arguments for [`CoreLoop::execute_kv_field_set`] beyond the shared
 /// single-key identity context.
 pub(in crate::data::executor) struct KvFieldSetArgs<'a> {
-    /// Field name → new value (msgpack-encoded bytes).
-    pub updates: &'a [(String, Vec<u8>)],
+    /// Field name → new value (literal msgpack or SQL expression).
+    pub updates: &'a [(String, UpdateValue)],
     /// See `KvOp::FieldSet::if_present`.
     pub if_present: bool,
     /// When `Some`, project the STORED post-image (the merged row) per spec
@@ -183,9 +184,12 @@ impl CoreLoop {
         // staged value and its COMMIT-time durable replay never diverge.
         let computed = match super::field_compute::merge_field_updates(
             collection,
+            key,
             current.as_deref(),
             updates,
             declared,
+            if_present,
+            &self.crs_context(),
         ) {
             Ok(c) => c,
             Err(e) => return self.response_error(task, e),
@@ -202,6 +206,9 @@ impl CoreLoop {
             collection,
             &self.crs_context(),
         ) {
+            return self.response_error(task, e);
+        }
+        if let Err(e) = self.check_kv_constraints(did, tid, collection, &computed.new_value, key) {
             return self.response_error(task, e);
         }
 
@@ -286,7 +293,7 @@ mod tests {
         let did = task.request.database_id.as_u64();
         let check = RlsWriteCheck::NoPolicyApplies;
         let set = |core: &mut CoreLoop, field: &str, len: usize| {
-            let updates = [(field.to_string(), text(len))];
+            let updates = [(field.to_string(), UpdateValue::Literal(text(len)))];
             core.execute_kv_field_set(
                 KvAtomicCtx {
                     task: &task,

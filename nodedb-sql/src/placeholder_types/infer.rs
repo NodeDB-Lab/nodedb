@@ -197,6 +197,7 @@ mod tests {
             data_type,
             int_width: None,
             float_width: None,
+            is_array: false,
         })
     }
 
@@ -206,6 +207,7 @@ mod tests {
             data_type,
             int_width,
             float_width: None,
+            is_array: false,
         })
     }
 
@@ -215,6 +217,20 @@ mod tests {
             data_type: SqlDataType::Float64,
             int_width: None,
             float_width: Some(float_width),
+            is_array: false,
+        })
+    }
+
+    /// An array parameter type taken from a catalog column.
+    fn from_col_array(
+        data_type: SqlDataType,
+        int_width: Option<IntWidth>,
+    ) -> Option<InferredParamType> {
+        Some(InferredParamType {
+            data_type,
+            int_width,
+            float_width: None,
+            is_array: true,
         })
     }
 
@@ -700,5 +716,65 @@ mod tests {
         assert_eq!(infer("SELECT $1 FROM t"), vec![None]);
         // Function argument.
         assert_eq!(infer("SELECT id FROM t WHERE abs($1) = n"), vec![None]);
+    }
+
+    #[test]
+    fn quantified_any_and_all_resolve_column_array_types() {
+        assert_eq!(
+            infer("SELECT id FROM t WHERE n = ANY($1)"),
+            vec![from_col_array(SqlDataType::Int64, Some(IntWidth::I32))]
+        );
+        assert_eq!(
+            infer("SELECT id FROM t WHERE big = ANY($1)"),
+            vec![from_col_array(SqlDataType::Int64, Some(IntWidth::I64))]
+        );
+        assert_eq!(
+            infer("SELECT id FROM t WHERE label <> ALL($1)"),
+            vec![from_col_array(SqlDataType::String, None)]
+        );
+        assert_eq!(
+            infer("SELECT id FROM t WHERE flag = ANY($1)"),
+            vec![from_col_array(SqlDataType::Bool, None)]
+        );
+        assert_eq!(
+            infer("SELECT id FROM t WHERE ratio = ANY($1)"),
+            vec![Some(InferredParamType {
+                data_type: SqlDataType::Float64,
+                int_width: None,
+                float_width: Some(FloatWidth::F32),
+                is_array: true,
+            })]
+        );
+    }
+
+    #[test]
+    fn quantified_array_literal_types_element_placeholders() {
+        assert_eq!(
+            infer("SELECT id FROM t WHERE n = ANY(ARRAY[$1, $2])"),
+            vec![
+                from_col(SqlDataType::Int64, Some(IntWidth::I32)),
+                from_col(SqlDataType::Int64, Some(IntWidth::I32)),
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_array_cast_types_placeholder() {
+        assert_eq!(
+            infer("SELECT $1::INT[]"),
+            vec![from_col_array(SqlDataType::Int64, Some(IntWidth::I32))]
+        );
+        assert_eq!(
+            infer("SELECT CAST($1 AS TEXT[])"),
+            vec![from_col_array(SqlDataType::String, None)]
+        );
+        assert_eq!(
+            infer("SELECT id FROM t WHERE n = $1 AND n = ANY($1)"),
+            vec![None]
+        );
+        assert_eq!(
+            infer("SELECT id, (n = ANY($1)) FROM t"),
+            vec![from_col_array(SqlDataType::Int64, Some(IntWidth::I32))]
+        );
     }
 }

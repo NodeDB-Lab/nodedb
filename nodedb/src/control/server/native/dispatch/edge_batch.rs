@@ -54,6 +54,14 @@ pub(crate) async fn handle_edge_put_batch(
     if let Some(refusal) = batch_size_refusal(ctx, seq, EDGE_BATCH_LIMIT, batch.edges.len()) {
         return refusal;
     }
+    if ctx.sessions.is_read_only_transaction(ctx.peer_addr) {
+        return error_to_native(
+            seq,
+            &crate::Error::ReadOnlyTransaction {
+                statement: "GRAPH INSERT EDGE".to_owned(),
+            },
+        );
+    }
     let txn_ctx = DmlTxnCtx {
         sessions: ctx.sessions,
         session_id: ctx.peer_addr.into(),
@@ -89,6 +97,14 @@ pub(crate) async fn handle_edge_delete_batch(
     };
     if let Some(refusal) = batch_size_refusal(ctx, seq, EDGE_BATCH_LIMIT, batch.edges.len()) {
         return refusal;
+    }
+    if ctx.sessions.is_read_only_transaction(ctx.peer_addr) {
+        return error_to_native(
+            seq,
+            &crate::Error::ReadOnlyTransaction {
+                statement: "GRAPH DELETE EDGE".to_owned(),
+            },
+        );
     }
     let txn_ctx = DmlTxnCtx {
         sessions: ctx.sessions,

@@ -42,7 +42,9 @@ fn reads_outer(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::Column(name) => nodedb_query::working_field::lateral_outer_column(name).is_some(),
         SqlExpr::Literal(_) | SqlExpr::OldColumn(_) | SqlExpr::ExcludedColumn(_) => false,
-        SqlExpr::BinaryOp { left, right, .. } => reads_outer(left) || reads_outer(right),
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
+            reads_outer(left) || reads_outer(right)
+        }
         SqlExpr::Negate(inner) | SqlExpr::Cast { expr: inner, .. } => reads_outer(inner),
         SqlExpr::IsNull { expr: inner, .. } => reads_outer(inner),
         SqlExpr::Function { args, .. } | SqlExpr::Coalesce(args) => args.iter().any(reads_outer),
@@ -80,6 +82,17 @@ pub(super) fn bind_outer_columns(
         SqlExpr::BinaryOp { left, op, right } => SqlExpr::BinaryOp {
             left: bind_box(left)?,
             op: *op,
+            right: bind_box(right)?,
+        },
+        SqlExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => SqlExpr::QuantifiedCompare {
+            left: bind_box(left)?,
+            op: *op,
+            all: *all,
             right: bind_box(right)?,
         },
         SqlExpr::Negate(inner) => SqlExpr::Negate(bind_box(inner)?),

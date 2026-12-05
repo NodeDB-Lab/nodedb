@@ -44,6 +44,7 @@ use crate::data::executor::response_codec::ReturningRowsReply;
 use crate::control::sequence::SequenceAccess;
 
 use super::compose::kernel::{project_row, redact_rows, stamp_computed_columns};
+use super::compose::star::{expanded_star_columns, row_star_columns};
 use super::project::cell_keys;
 use super::redaction::RedactionCtx;
 use super::schema::OutputSchema;
@@ -66,7 +67,10 @@ pub fn shape_returning_rows(
     let announced = announced_columns(projection);
 
     if payload.is_empty() {
-        return Ok(match announced {
+        let empty_schema = announced.or_else(|| {
+            projection.filter(|s| s.is_star && s.star.expanded && !s.columns.is_empty())
+        });
+        return Ok(match empty_schema {
             Some(schema) => empty_announced(schema),
             None => single_result_column_empty(),
         });
@@ -114,8 +118,35 @@ pub fn shape_returning_rows(
         &nodedb_crs::CrsContext::new(crs_set),
     )?;
 
+    if let Some(schema) = projection
+        && schema.is_star
+        && !schema.star.spans.is_empty()
+    {
+        let cols = if schema.star.expanded {
+            expanded_star_columns(schema, &rows)
+        } else {
+            row_star_columns(schema, &rows, OutputSchema::identity_column(projection))
+        };
+        return Ok(project_and_retype(
+            &cols.lookup_keys,
+            cols.display_names,
+            cols.column_types,
+            &rows,
+        ));
+    }
     let Some(schema) = announced else {
-        let column_types = ShapedRows::text_types(columns.len());
+        let column_types: Vec<DdlColType> = columns
+            .iter()
+            .map(|col| {
+                projection
+                    .and_then(|s| {
+                        s.columns
+                            .iter()
+                            .find(|c| c.lookup_key == *col || c.display_name == *col)
+                    })
+                    .map_or(DdlColType::Text, |c| c.ty)
+            })
+            .collect();
         return Ok(ShapedRows::from_rows(columns, column_types, rows));
     };
     Ok(project_onto_announced(schema, &rows))
@@ -161,12 +192,23 @@ fn project_onto_announced(schema: &OutputSchema, rows: &[ShapedRow]) -> ShapedRo
         .map(|c| c.display_name.clone())
         .collect();
     let column_types: Vec<DdlColType> = schema.columns.iter().map(|c| c.ty).collect();
+    project_and_retype(&lookup_keys, display_names, column_types, rows)
+}
+
+/// Project `rows` onto `(lookup_keys, display_names)` and re-read text cells
+/// into their announced `column_types`.
+fn project_and_retype(
+    lookup_keys: &[String],
+    display_names: Vec<String>,
+    column_types: Vec<DdlColType>,
+    rows: &[ShapedRow],
+) -> ShapedRows {
     let keys = cell_keys(&display_names);
 
     let projected = rows
         .iter()
         .map(|row| {
-            let mut out = project_row(row, &lookup_keys, &display_names, &keys);
+            let mut out = project_row(row, lookup_keys, &display_names, &keys);
             for (key, ct) in keys.iter().zip(column_types.iter()) {
                 if let Some(cell) = out.get_mut(key) {
                     retype_cell(*ct, cell);
@@ -652,5 +694,127 @@ mod tests {
         )
         .expect_err("a malformed payload is refused");
         assert!(err.to_string().contains("RowsPayload"), "got: {err}");
+    }
+
+    #[test]
+    fn returning_star_preserves_declared_column_types() {
+        use crate::control::server::response_shape::star_layout::{
+            StarLayout, StarReach, StarSpan,
+        };
+
+        let bytes = typed_payload(
+            &["id", "age", "active", "emb"],
+            vec![vec![
+                Value::Integer(1),
+                Value::Integer(10),
+                Value::Bool(true),
+                Value::Array(vec![Value::Float(0.1), Value::Float(0.2)]),
+            ]],
+        );
+        let schema = OutputSchema {
+            columns: vec![
+                OutputColumn {
+                    display_name: "id".into(),
+                    lookup_key: "id".into(),
+                    ty: DdlColType::Int4,
+                },
+                OutputColumn {
+                    display_name: "age".into(),
+                    lookup_key: "age".into(),
+                    ty: DdlColType::Int4,
+                },
+                OutputColumn {
+                    display_name: "active".into(),
+                    lookup_key: "active".into(),
+                    ty: DdlColType::Bool,
+                },
+                OutputColumn {
+                    display_name: "emb".into(),
+                    lookup_key: "emb".into(),
+                    ty: DdlColType::Float4Array,
+                },
+            ],
+            is_star: true,
+            star: StarLayout {
+                expanded: true,
+                spans: vec![StarSpan {
+                    columns: 0..4,
+                    reach: StarReach::WholeRow,
+                }],
+                computed_keys: Vec::new(),
+            },
+            ..OutputSchema::default()
+        };
+
+        let shaped = shape_returning_rows(
+            &bytes,
+            Some(&schema),
+            None,
+            None,
+            nodedb_crs::CustomCrsSet::empty(),
+        )
+        .expect("shape");
+        assert_eq!(shaped.columns, ["id", "age", "active", "emb"]);
+        assert_eq!(
+            shaped.column_types,
+            [
+                DdlColType::Int4,
+                DdlColType::Int4,
+                DdlColType::Bool,
+                DdlColType::Float4Array,
+            ]
+        );
+    }
+
+    #[test]
+    fn open_returning_star_preserves_declared_types_and_defaults_dynamic_to_text() {
+        use crate::control::server::response_shape::star_layout::{
+            StarLayout, StarReach, StarSpan,
+        };
+
+        let bytes = payload(
+            &["id", "age", "extra"],
+            &[&[Some("a"), Some("10"), Some("x")]],
+        );
+        let schema = OutputSchema {
+            columns: vec![
+                OutputColumn {
+                    display_name: "id".into(),
+                    lookup_key: "id".into(),
+                    ty: DdlColType::Text,
+                },
+                OutputColumn {
+                    display_name: "age".into(),
+                    lookup_key: "age".into(),
+                    ty: DdlColType::Int4,
+                },
+            ],
+            is_star: true,
+            star: StarLayout {
+                expanded: false,
+                spans: vec![StarSpan {
+                    columns: 0..2,
+                    reach: StarReach::WholeRow,
+                }],
+                computed_keys: Vec::new(),
+            },
+            ..OutputSchema::default()
+        };
+
+        let shaped = shape_returning_rows(
+            &bytes,
+            Some(&schema),
+            None,
+            None,
+            nodedb_crs::CustomCrsSet::empty(),
+        )
+        .expect("shape");
+        assert_eq!(shaped.columns, ["id", "age", "extra"]);
+        assert_eq!(
+            shaped.column_types,
+            [DdlColType::Text, DdlColType::Int4, DdlColType::Text]
+        );
+        // `retype_cell` converted "10" to Value::Integer(10) under Int4.
+        assert_eq!(shaped.rows[0]["age"], Value::Integer(10));
     }
 }

@@ -326,7 +326,7 @@ pub(crate) async fn streaming_star_response(
         guard.add_rows(values.len() as u64);
     }
 
-    if values.is_empty() {
+    if values.is_empty() && !(schema.star.expanded && !schema.columns.is_empty()) {
         let schema = Arc::new(vec![text_field("result")]);
         return Response::Query(QueryResponse::new(
             schema,

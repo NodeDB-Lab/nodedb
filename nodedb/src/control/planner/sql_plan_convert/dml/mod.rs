@@ -33,3 +33,4 @@ pub(super) use vector_primary::{
     convert_vector_primary_delete, convert_vector_primary_insert, convert_vector_primary_truncate,
     convert_vector_primary_update,
 };
+pub(super) use write_checks::check_not_null_rows;

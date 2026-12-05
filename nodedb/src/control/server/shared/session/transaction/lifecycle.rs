@@ -38,6 +38,18 @@ impl SessionStore {
     /// ([`super::super::txn_snapshot::ensure_txn_snapshot`]), so BEGIN takes
     /// none. An aborted block refuses BEGIN with SQLSTATE `25P02`.
     pub fn begin(&self, addr: impl Into<SessionId>) -> crate::Result<()> {
+        self.begin_with_access(addr, None)
+    }
+
+    /// BEGIN — enter a transaction block with an optional explicit access mode.
+    /// When `Idle -> InBlock`, applies `access` or inherits
+    /// `default_transaction_read_only`. Nested `BEGIN` inside an open block
+    /// keeps the active mode.
+    pub fn begin_with_access(
+        &self,
+        addr: impl Into<SessionId>,
+        access: Option<nodedb_sql::txn_control::AccessMode>,
+    ) -> crate::Result<()> {
         self.write_session(addr, |session| match session.tx_state {
             TransactionState::Idle => {
                 session.tx_state = TransactionState::InBlock;
@@ -48,6 +60,7 @@ impl SessionStore {
                 session.tx_id = Some(TxnId::new(NEXT_TXN_ID.fetch_add(1, Ordering::Relaxed)));
                 session.tx_vshards.clear();
                 session.tx_dp_staged.clear();
+                session.apply_begin_access_mode(access);
                 Ok(())
             }
             TransactionState::InBlock => {
@@ -59,6 +72,50 @@ impl SessionStore {
             }
         })
         .unwrap_or(Ok(()))
+    }
+
+    /// Whether the active transaction (or autocommit statement when
+    /// `default_transaction_read_only = on`) is read-only.
+    pub fn is_read_only_transaction(&self, addr: impl Into<SessionId>) -> bool {
+        self.read_session(addr, |s| s.is_read_only_transaction())
+            .unwrap_or(false)
+    }
+
+    /// Set the current transaction's access mode directly (used by explicit
+    /// ephemeral/stateless transaction setup).
+    pub fn set_transaction_access_mode(
+        &self,
+        addr: impl Into<SessionId>,
+        access: nodedb_sql::txn_control::AccessMode,
+    ) {
+        self.write_session(addr, |s| {
+            s.set_current_txn_read_only(access == nodedb_sql::txn_control::AccessMode::ReadOnly);
+        });
+    }
+
+    /// Apply `SET TRANSACTION READ ONLY|WRITE` (`is_session_characteristics = false`)
+    /// or `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY|WRITE` (`true`).
+    ///
+    /// Returns `false` when `SET TRANSACTION` ran outside a transaction block
+    /// (a no-op in PostgreSQL), `true` otherwise.
+    pub fn apply_transaction_read_only(
+        &self,
+        addr: impl Into<SessionId>,
+        is_session_characteristics: bool,
+        read_only: bool,
+    ) -> bool {
+        self.write_session(addr, |session| {
+            if is_session_characteristics {
+                session.set_session_read_only_default(read_only);
+                true
+            } else if session.tx_state == TransactionState::InBlock {
+                session.set_current_txn_read_only(read_only);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
     }
 
     /// Whether the connection at `addr` is inside a transaction block. Mirrors
@@ -157,6 +214,7 @@ impl SessionStore {
             session.tx_reservation_vshards.clear();
             session.tx_reservation_owner = None;
             session.savepoints.clear();
+            session.clear_txn_access_mode();
             // Note: pending_sequence_reservations and pending_field_inference
             // are taken separately (take_pending_reservations /
             // take_pending_field_inference) so the caller can finalize them
@@ -191,6 +249,7 @@ impl SessionStore {
                 session.savepoints.clear();
                 session.pending_offset_commits.clear();
                 session.pending_field_inference.clear();
+                session.clear_txn_access_mode();
                 std::mem::take(&mut session.pending_sequence_reservations)
             })
             .unwrap_or_default();

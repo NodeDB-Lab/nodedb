@@ -97,7 +97,7 @@ pub(super) async fn fire_before(
             task.plan,
             PhysicalPlan::Document(DocumentOp::PointUpdate { .. })
         )
-        && has_check_constraints(
+        && has_subquery_check_constraints(
             ctx.state,
             task.database_id,
             task.tenant_id,
@@ -196,8 +196,25 @@ pub(super) fn has_check_constraints(
     Ok(entry.is_some_and(|stored| !stored.check_constraints.is_empty()))
 }
 
+/// Whether `collection` has any subquery CHECK constraint that must evaluate on
+/// the Control Plane.
+fn has_subquery_check_constraints(
+    state: &SharedState,
+    database_id: crate::types::DatabaseId,
+    tenant_id: crate::types::TenantId,
+    collection: &str,
+) -> crate::Result<bool> {
+    let bare = nodedb_types::CollectionKey::from_qualified_str(database_id, collection)?.name();
+    let entry =
+        state
+            .credentials
+            .catalog()
+            .get_collection(database_id, tenant_id.as_u64(), bare)?;
+    Ok(entry.is_some_and(|stored| stored.check_constraints.iter().any(|c| c.has_subquery)))
+}
+
 /// Check the NEW row an INSERT or UPDATE writes, as its BEFORE bodies left
-/// it, against the collection's CHECK constraints.
+/// it, against the collection's subquery CHECK constraints.
 async fn enforce_checks(
     ctx: &TxnTaskContext<'_>,
     database_id: crate::types::DatabaseId,
@@ -220,7 +237,7 @@ async fn enforce_checks(
     else {
         return Ok(());
     };
-    if entry.check_constraints.is_empty() {
+    if !entry.check_constraints.iter().any(|c| c.has_subquery) {
         return Ok(());
     }
     crate::control::server::shared::check_constraint::enforce_check_constraints(

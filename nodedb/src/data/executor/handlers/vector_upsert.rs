@@ -286,6 +286,15 @@ impl CoreLoop {
             | VectorDirectWriteIntent::InsertIfAbsent
             | VectorDirectWriteIntent::Upsert => {}
         }
+        let check_key = (
+            crate::types::DatabaseId::new(database_id),
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        let row_identity = nodedb_types::StorageKey::for_surrogate(surrogate).to_identity();
+        if let Err(e) = self.check_vector_constraints(&check_key, &fields, Some(&row_identity)) {
+            return self.response_error(task, e);
+        }
 
         // The sidecar is written UNCONDITIONALLY, including for a row whose
         // statement supplied only the vector: the sparse row is what makes the

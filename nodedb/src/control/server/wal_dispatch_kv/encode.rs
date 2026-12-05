@@ -206,7 +206,7 @@ pub(crate) fn encode_kv_incr_float(
 pub(crate) fn encode_kv_field_set(
     collection: &str,
     key: &[u8],
-    updates: &[(String, Vec<u8>)],
+    updates: &[(String, UpdateValue)],
     surrogate: u32,
     if_present: bool,
     declared: &[DeclaredColumn],
@@ -719,8 +719,8 @@ mod tests {
     #[test]
     fn kv_field_set_encodes_updates_with_surrogate() {
         let updates = vec![
-            ("score".to_string(), b"42".to_vec()),
-            ("name".to_string(), b"alice".to_vec()),
+            ("score".to_string(), UpdateValue::Literal(b"42".to_vec())),
+            ("name".to_string(), UpdateValue::Literal(b"alice".to_vec())),
         ];
         let entry = encode_kv_field_set("players", b"p1", &updates, 11, true, &[]).unwrap();
 
@@ -729,7 +729,7 @@ mod tests {
                 &str,
                 String,
                 Vec<u8>,
-                Vec<(String, Vec<u8>)>,
+                Vec<(String, UpdateValue)>,
                 u32,
                 bool,
                 Vec<DeclaredColumn>,

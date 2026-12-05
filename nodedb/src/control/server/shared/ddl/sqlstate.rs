@@ -8,15 +8,16 @@ use crate::bridge::envelope::ErrorCode;
 
 /// The SQLSTATE for a rejected constraint of kind `constraint`.
 ///
-/// `not_null` and `unique` keep their specific codes; `generated_always`
-/// (a write to a generated column) is `428C9`. A CRDT delta refusal carries
-/// its violation kind: `fk_missing` is `23503`, and `rls_policy` /
-/// `permission_denied` are `42501`. Every other kind is the generic
-/// integrity class `23000`, never `unique_violation`.
+/// `not_null`, `unique`, and `check` keep their specific codes;
+/// `generated_always` (a write to a generated column) is `428C9`. A CRDT
+/// delta refusal carries its violation kind: `fk_missing` is `23503`, and
+/// `rls_policy` / `permission_denied` are `42501`. Every other kind is the
+/// generic integrity class `23000`, never `unique_violation`.
 pub fn constraint_sqlstate(constraint: &str) -> &'static str {
     match constraint {
         "not_null" => sqlstate::NOT_NULL_VIOLATION,
         "unique" => sqlstate::UNIQUE_VIOLATION,
+        "check" => sqlstate::CHECK_VIOLATION,
         "generated_always" => sqlstate::GENERATED_ALWAYS,
         "fk_missing" => sqlstate::FOREIGN_KEY_VIOLATION,
         "rls_policy" | "permission_denied" => sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -379,6 +380,7 @@ mod tests {
     #[test]
     fn constraint_kinds_map_to_their_own_sqlstate() {
         assert_eq!(constraint_sqlstate("unique"), sqlstate::UNIQUE_VIOLATION);
+        assert_eq!(constraint_sqlstate("check"), sqlstate::CHECK_VIOLATION);
         assert_eq!(
             constraint_sqlstate("not_null"),
             sqlstate::NOT_NULL_VIOLATION

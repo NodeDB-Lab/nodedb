@@ -119,18 +119,29 @@ impl CoreLoop {
         // decision and the COMMIT-time one are made on a byte-identical image.
         // It runs before prevalidation and before any overlay mutation, so a
         // refusal leaves nothing behind.
+        let ts_time_key = self.declared_ts_time_key(
+            task.request.database_id,
+            crate::types::TenantId::new(tid),
+            collection,
+        );
         if let Err(error) = crate::data::executor::handlers::timeseries::admit_ilp_lines(
             rls_write_check,
             parsed.lines(),
-            self.declared_ts_time_key(
-                task.request.database_id,
-                crate::types::TenantId::new(tid),
-                collection,
-            ),
+            ts_time_key,
             now_ms,
             tid,
             collection,
             &self.crs_context(),
+        ) {
+            return self.response_error(task, error);
+        }
+        if let Err(error) = self.check_timeseries_ilp_constraints(
+            task.request.database_id.as_u64(),
+            tid,
+            collection,
+            parsed.lines(),
+            ts_time_key,
+            now_ms,
         ) {
             return self.response_error(task, error);
         }

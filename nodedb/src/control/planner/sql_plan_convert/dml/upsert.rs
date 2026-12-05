@@ -77,6 +77,8 @@ pub(in super::super) fn convert_upsert(
     // A write that supplies a generated column is refused, in its rows and
     // in its `ON CONFLICT DO UPDATE SET` targets.
     super::write_checks::refuse_generated_cells(user_collection, &gates.generated, rows)?;
+    super::write_checks::check_not_null_rows(ctx, user_collection, rows)?;
+    super::write_checks::check_not_null_assignments(ctx, user_collection, on_conflict_updates)?;
     crate::control::security::catalog::collection_generated::refuse_generated_write(
         user_collection,
         &gates.generated,

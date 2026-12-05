@@ -105,6 +105,14 @@ impl SqlPlan {
             | Self::VectorPrimaryInsert(VectorPrimaryInsertPlan {
                 volatile_defaults: true,
                 ..
+            })
+            | Self::Update {
+                volatile_defaults: true,
+                ..
+            }
+            | Self::VectorPrimaryUpdate(VectorPrimaryUpdatePlan {
+                volatile_defaults: true,
+                ..
             }) => DataDependent,
             Self::PointGet {
                 engine: EngineType::DocumentSchemaless | EngineType::DocumentStrict,
@@ -238,6 +246,7 @@ mod tests {
             filters: Vec::new(),
             target_keys,
             returning: None,
+            volatile_defaults: false,
         }
     }
 

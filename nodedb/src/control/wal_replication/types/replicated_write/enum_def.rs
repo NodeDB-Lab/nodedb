@@ -534,7 +534,7 @@ pub enum ReplicatedWrite {
         /// See `KvPut::declared_columns`.
         declared_columns: Arc<Vec<DeclaredColumn>>,
         key: Vec<u8>,
-        updates: Vec<(String, Vec<u8>)>,
+        updates: Vec<(String, UpdateValue)>,
         surrogate: u32,
         /// See `KvOp::FieldSet::if_present`.
         if_present: bool,

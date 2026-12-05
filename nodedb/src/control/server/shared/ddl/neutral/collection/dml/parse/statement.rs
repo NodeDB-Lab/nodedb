@@ -50,6 +50,7 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_
     let is_upsert = keyword.starts_with("UPSERT");
     let is_object_literal = after_coll_name.starts_with('{') || after_coll_name.starts_with('[');
     let mut coll_type: Option<nodedb_types::CollectionType> = None;
+    let mut defaulted_cols: Vec<String> = Vec::new();
     let catalog = state.credentials.catalog();
     if let Ok(Some(coll)) = catalog.get_collection(database_id, tenant_id.as_u64(), &coll_name) {
         // Skip non-schemaless collections for standard VALUES INSERT (let SQL path handle).
@@ -57,6 +58,7 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_
         if !is_upsert && !is_object_literal && !coll.collection_type.is_schemaless() {
             return None;
         }
+        defaulted_cols = collect_defaulted_columns(&coll);
         coll_type = Some(coll.collection_type.clone());
     }
 
@@ -72,9 +74,57 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_
 
     let crs = crate::control::crs_context::crs_context_for(state);
     with_returning(
-        parse_values_form(sql, keyword, &coll_name, coll_type, &crs, tenant_id),
+        parse_values_form(
+            sql,
+            keyword,
+            &coll_name,
+            coll_type,
+            &defaulted_cols,
+            &crs,
+            tenant_id,
+        ),
         returning_clause,
     )
+}
+
+fn collect_defaulted_columns(
+    coll: &crate::control::security::catalog::StoredCollection,
+) -> Vec<String> {
+    use nodedb_types::{CollectionType, DocumentMode};
+    let mut cols = Vec::new();
+    match &coll.collection_type {
+        CollectionType::Document(DocumentMode::Strict(schema)) => {
+            for col in &schema.columns {
+                if col.default.is_some() {
+                    cols.push(col.name.clone());
+                }
+            }
+        }
+        CollectionType::KeyValue(config) => {
+            for col in &config.schema.columns {
+                if col.default.is_some() {
+                    cols.push(col.name.clone());
+                }
+            }
+        }
+        CollectionType::Document(DocumentMode::Schemaless) | CollectionType::Columnar(_) => {
+            for (name, type_str) in &coll.fields {
+                let (_, _, _, default_expr) =
+                    nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_str);
+                if default_expr.is_some() {
+                    cols.push(name.clone());
+                }
+            }
+        }
+    }
+    for def in &coll.field_defs {
+        if (!def.default_expr.is_empty() || def.sequence_name.is_some())
+            && !cols.iter().any(|c| c.eq_ignore_ascii_case(&def.name))
+        {
+            cols.push(def.name.clone());
+        }
+    }
+    cols
 }
 
 /// Return the slice after `<verb> INTO <ws>`, skipping leading comments.
@@ -222,6 +272,7 @@ fn parse_values_form(
     keyword: &str,
     coll_name: &str,
     coll_type: Option<nodedb_types::CollectionType>,
+    defaulted_cols: &[String],
     crs: &nodedb_crs::CrsContext<'_>,
     tenant_id: crate::types::TenantId,
 ) -> Option<Result<ParsedInsert, DdlError>> {
@@ -253,7 +304,7 @@ fn parse_values_form(
     };
     let mut rows = Vec::with_capacity(tuples.len());
     for tuple in tuples {
-        match parse_row(&columns, tuple, crs, tenant_id) {
+        match parse_row(&columns, tuple, defaulted_cols, crs, tenant_id) {
             Ok(row) => rows.push(row),
             Err(error) => return Some(Err(error)),
         }
@@ -272,6 +323,7 @@ fn parse_values_form(
 fn parse_row(
     columns: &[&str],
     tuple: &str,
+    defaulted_cols: &[String],
     crs: &nodedb_crs::CrsContext<'_>,
     tenant_id: crate::types::TenantId,
 ) -> Result<ParsedRow, DdlError> {
@@ -291,6 +343,13 @@ fn parse_row(
     for (col, val) in columns.iter().zip(values.iter()) {
         let col = col.trim().trim_matches('"');
         let val = val.trim();
+        if val.eq_ignore_ascii_case("default") {
+            if defaulted_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+                continue;
+            }
+            fields.insert(col.to_string(), nodedb_types::Value::Null);
+            continue;
+        }
         if col.eq_ignore_ascii_case("id")
             || col.eq_ignore_ascii_case("document_id")
             || col.eq_ignore_ascii_case("key")
@@ -319,6 +378,7 @@ mod tests {
             "INSERT INTO ",
             "tﬀﬀ",
             None,
+            &[],
             &nodedb_crs::CrsContext::builtin_only(),
             crate::types::TenantId::new(1),
         )
@@ -338,6 +398,7 @@ mod tests {
             "UPSERT INTO ",
             "c",
             None,
+            &[],
             &nodedb_crs::CrsContext::builtin_only(),
             crate::types::TenantId::new(1),
         )

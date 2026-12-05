@@ -282,7 +282,7 @@ fn collect_columns<'e>(expr: &'e SqlExpr, out: &mut Vec<(Option<&'e str>, &'e st
     match expr {
         SqlExpr::Column { table, name } => out.push((table.as_deref(), name.as_str())),
         SqlExpr::Literal(_) | SqlExpr::Subquery(_) | SqlExpr::Wildcard => {}
-        SqlExpr::BinaryOp { left, right, .. } => {
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
             collect_columns(left, out);
             collect_columns(right, out);
         }

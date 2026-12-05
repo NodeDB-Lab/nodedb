@@ -118,6 +118,7 @@ impl NodeDbError {
                 | ErrorDetails::NoActiveSqlTransaction
                 | ErrorDetails::InvalidSavepointSpecification { .. }
                 | ErrorDetails::InvalidTransactionState { .. }
+                | ErrorDetails::ReadOnlySqlTransaction { .. }
                 | ErrorDetails::DependentObjectsExist { .. }
                 | ErrorDetails::InvalidLimitValue { .. }
                 | ErrorDetails::BackupTenantMismatch { .. }

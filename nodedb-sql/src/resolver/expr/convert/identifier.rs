@@ -10,8 +10,10 @@ use crate::resolver::ColumnScope;
 use crate::types::*;
 
 /// SQL-standard niladic functions: written without parentheses. Parsers
-/// emit them as bare identifiers; we promote them to function calls so
-/// they fold to a value at plan time instead of resolving to a column.
+/// emit them as bare identifiers; we promote them to function calls only when
+/// unquoted and not shadowed by a declared column or output alias in scope.
+/// Note: `version` is NOT a zero-arg SQL keyword function (`version()` needs
+/// parentheses).
 pub(crate) fn is_zero_arg_keyword_function(name: &str) -> bool {
     matches!(
         name,
@@ -23,19 +25,24 @@ pub(crate) fn is_zero_arg_keyword_function(name: &str) -> bool {
             | "current_user"
             | "current_role"
             | "current_schema"
+            | "current_catalog"
             | "session_user"
             | "user"
-            | "version"
     )
 }
 
 pub(super) fn convert_identifier(ident: &Ident, scope: &ColumnScope<'_>) -> Result<SqlExpr> {
     let name = normalize_ident(ident);
-    // SQL-standard zero-arg keyword functions parse as bare
-    // identifiers (no parentheses): `SELECT current_timestamp`,
-    // `SELECT current_user`, etc. Promote them to function calls
-    // so const folding evaluates them like the parenthesised form.
-    if is_zero_arg_keyword_function(&name) {
+    // Quoted identifiers are always column references. Unquoted SQL niladic
+    // keyword functions promote to function calls only when no declared
+    // column or output alias with that name exists in scope.
+    if ident.quote_style.is_none()
+        && is_zero_arg_keyword_function(&name)
+        && !scope.has_declared_or_output_column(&name)
+    {
+        if name == "current_schema" {
+            return Ok(crate::resolver::expr::functions::current_schema_literal());
+        }
         return Ok(SqlExpr::Function {
             name,
             args: vec![],
@@ -160,5 +167,123 @@ mod tests {
             }
             other => panic!("expected Column, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bare_version_resolves_as_column_not_function() {
+        let expr = first_select_expr("SELECT version FROM u6");
+        let sql_expr = convert_expr(&expr, &ColumnScope::Unchecked).expect("version resolves");
+        assert!(
+            matches!(
+                sql_expr,
+                SqlExpr::Column {
+                    table: None,
+                    ref name,
+                } if name == "version"
+            ),
+            "expected Column(version), got {sql_expr:?}"
+        );
+    }
+
+    #[test]
+    fn quoted_keyword_identifiers_resolve_as_columns() {
+        for sql in [
+            r#"SELECT "version" FROM u6"#,
+            r#"SELECT "user" FROM u7"#,
+            r#"SELECT "current_date" FROM u7"#,
+            r#"SELECT "current_schema" FROM u7"#,
+            r#"SELECT "current_timestamp" FROM u7"#,
+        ] {
+            let expr = first_select_expr(sql);
+            let sql_expr = convert_expr(&expr, &ColumnScope::Unchecked).expect(sql);
+            assert!(
+                matches!(sql_expr, SqlExpr::Column { table: None, .. }),
+                "{sql}: expected Column, got {sql_expr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn qualified_keyword_identifiers_resolve_as_columns() {
+        for (sql, expected_col) in [
+            ("SELECT u6.version FROM u6", "version"),
+            (r#"SELECT u6."version" FROM u6"#, "version"),
+            (r#"SELECT u7."user" FROM u7"#, "user"),
+            ("SELECT u7.current_date FROM u7", "current_date"),
+            ("SELECT u7.current_schema FROM u7", "current_schema"),
+        ] {
+            let expr = first_select_expr(sql);
+            let sql_expr = convert_expr(&expr, &ColumnScope::Unchecked).expect(sql);
+            let expected_tbl = if expected_col == "version" {
+                "u6"
+            } else {
+                "u7"
+            };
+            assert!(
+                matches!(
+                    sql_expr,
+                    SqlExpr::Column {
+                        table: Some(ref tbl),
+                        ref name,
+                    } if tbl == expected_tbl && name == expected_col
+                ),
+                "{sql}: expected Column({expected_tbl}.{expected_col}), got {sql_expr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unquoted_current_schema_prefers_declared_column_else_public() {
+        use crate::resolver::columns::{ResolvedTable, TableScope};
+        let declared_scope = TableScope::single(ResolvedTable {
+            name: "u7".into(),
+            alias: None,
+            info: CollectionInfo {
+                name: "u7".into(),
+                engine: EngineType::DocumentStrict,
+                columns: vec![ColumnInfo {
+                    name: "current_schema".into(),
+                    data_type: SqlDataType::String,
+                    nullable: true,
+                    is_primary_key: false,
+                    default: None,
+                    raw_type: None,
+                    int_width: None,
+                    float_width: None,
+                }],
+                primary_key: None,
+                has_auto_tier: false,
+                indexes: Vec::new(),
+                bitemporal: false,
+                primary: nodedb_types::PrimaryEngine::Document,
+                vector_primary: None,
+                partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                open_schema: false,
+                text_indexes: None,
+            },
+        })
+        .expect("scope");
+
+        let expr = first_select_expr("SELECT current_schema FROM u7");
+        let sql_expr =
+            convert_expr(&expr, &ColumnScope::Relations(&declared_scope)).expect("column");
+        assert!(
+            matches!(
+                sql_expr,
+                SqlExpr::Column {
+                    table: None,
+                    ref name,
+                } if name == "current_schema"
+            ),
+            "expected Column(current_schema), got {sql_expr:?}"
+        );
+
+        let empty_scope = TableScope::new();
+        let bare = first_select_expr("SELECT current_schema");
+        let sql_expr = convert_expr(&bare, &ColumnScope::Relations(&empty_scope)).expect("literal");
+        assert!(
+            matches!(sql_expr, SqlExpr::Literal(SqlValue::String(ref s)) if s == "public"),
+            "expected Literal(\"public\"), got {sql_expr:?}"
+        );
     }
 }

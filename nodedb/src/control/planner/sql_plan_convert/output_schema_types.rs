@@ -102,6 +102,7 @@ pub fn infer_computed_expr_type(expr: &SqlExpr, types: &HashMap<String, DdlColTy
         },
         SqlExpr::IsNull { .. }
         | SqlExpr::InList { .. }
+        | SqlExpr::QuantifiedCompare { .. }
         | SqlExpr::Between { .. }
         | SqlExpr::Like { .. } => DdlColType::Bool,
         // `time_bucket` keeps the type of the column it buckets.

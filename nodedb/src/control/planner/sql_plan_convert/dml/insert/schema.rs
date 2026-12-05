@@ -49,9 +49,13 @@ pub(crate) fn build_columnar_schema(
         // resolver reads the leading type token and keeps a spaced parameter
         // list whole.
         let col_type = ColumnType::from_declared_type(type_str).unwrap_or(ColumnType::String);
+        let (_, is_pk, is_not_null, _) =
+            nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_str);
         let col = if is_key(name) {
             has_id = true;
             ColumnDef::required(name.clone(), col_type).with_primary_key()
+        } else if is_not_null || is_pk {
+            ColumnDef::required(name.clone(), col_type)
         } else {
             ColumnDef::nullable(name.clone(), col_type)
         };

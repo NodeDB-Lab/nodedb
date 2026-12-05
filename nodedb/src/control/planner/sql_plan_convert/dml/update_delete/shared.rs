@@ -63,11 +63,11 @@ pub(super) fn document_collection_is_shadowed_clone(
 ///
 /// Prefers the user's serialized `WHERE` predicate (`filter_bytes`) verbatim.
 /// Only when it is empty AND the planner pre-resolved `target_keys` does it
-/// synthesize one `id = <key>` `Eq` filter per key. When `target_keys` is also
-/// empty (no WHERE at all) the empty `filter_bytes` is returned as-is (match
-/// all) — so callers that must NEVER match all rows (the DELETE gate) must only
-/// call this with a non-empty `target_keys`, which then guarantees a non-empty
-/// result.
+/// synthesize an equality filter (for 1 key) or a single `FilterOp::In` filter
+/// (for multiple keys) on `"id"`. When `target_keys` is also empty (no WHERE
+/// at all) the empty `filter_bytes` is returned as-is (match all) — so callers
+/// that must NEVER match all rows (the DELETE gate) must only call this with a
+/// non-empty `target_keys`, which then guarantees a non-empty result.
 pub(super) fn pk_effective_filter(
     filter_bytes: Vec<u8>,
     target_keys: &[SqlValue],
@@ -76,16 +76,26 @@ pub(super) fn pk_effective_filter(
         return Ok(filter_bytes);
     }
     use crate::bridge::scan_filter::{FilterOp, ScanFilter};
-    let pk_filters: Vec<ScanFilter> = target_keys
-        .iter()
-        .map(|key| ScanFilter {
+    let pk_filters = match target_keys {
+        [single] => vec![ScanFilter {
             field: "id".to_string(),
             op: FilterOp::Eq,
-            value: nodedb_types::Value::String(sql_value_to_string(key)),
+            value: nodedb_types::Value::String(sql_value_to_string(single)),
             clauses: Vec::new(),
             expr: None,
-        })
-        .collect();
+        }],
+        many => vec![ScanFilter {
+            field: "id".to_string(),
+            op: FilterOp::In,
+            value: nodedb_types::Value::Array(
+                many.iter()
+                    .map(|key| nodedb_types::Value::String(sql_value_to_string(key)))
+                    .collect(),
+            ),
+            clauses: Vec::new(),
+            expr: None,
+        }],
+    };
     zerompk::to_msgpack_vec(&pk_filters).map_err(|e| crate::Error::Serialization {
         format: "msgpack".into(),
         detail: format!("pk filter encode: {e}"),
@@ -116,5 +126,9 @@ mod tests {
         ];
         let bytes = delete_effective_filter(&[], &keys).expect("synthesize filter");
         assert!(!bytes.is_empty());
+        let decoded: Vec<crate::bridge::scan_filter::ScanFilter> =
+            zerompk::from_msgpack(&bytes).expect("decode filters");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].op, crate::bridge::scan_filter::FilterOp::In);
     }
 }

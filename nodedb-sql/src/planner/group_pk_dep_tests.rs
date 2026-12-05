@@ -225,6 +225,17 @@ fn single_table_non_id_columnar_pk_and_schemaless_pk() {
         2,
         "extra_note added, zero-arg current_timestamp not added"
     );
+
+    let SqlPlan::Aggregate { group_by, .. } =
+        plan(r#"SELECT id, "current_timestamp", COUNT(*) FROM docs_pk GROUP BY id"#)
+    else {
+        panic!("expected Aggregate");
+    };
+    assert_eq!(
+        group_by.len(),
+        2,
+        "quoted \"current_timestamp\" is a column and must be added to GROUP BY"
+    );
 }
 
 #[test]

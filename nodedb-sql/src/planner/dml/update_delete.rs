@@ -9,8 +9,8 @@ use super::super::dml_helpers::{
     VectorPrimaryUpdateParams, build_vector_primary_delete_plan,
     build_vector_primary_truncate_plan, build_vector_primary_update_plan,
     check_declared_float_ranges_in_assignments, check_declared_int_ranges_in_assignments,
-    extract_point_keys, extract_table_name_from_table_with_joins, is_vector_primary,
-    refuse_implicit_key_column,
+    convert_assignment_value_expr, extract_point_keys, extract_table_name_from_table_with_joins,
+    is_default_keyword, is_vector_primary, refuse_implicit_key_column, resolve_assignment_default,
 };
 use crate::engine_rules::{self, DeleteParams, TruncateParams, UpdateParams};
 use crate::error::{Result, SqlError};
@@ -19,7 +19,6 @@ use crate::planner::ast_helpers::strip_and_convert_filters;
 use crate::planner::declared_type_coerce::coerce_assignments_to_declared_types;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
-use crate::resolver::expr::convert_expr;
 use crate::types::*;
 
 /// Plan an UPDATE statement.
@@ -78,7 +77,13 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
     // stored document ever has, and the UPDATE silently matches no row.
     let where_ref = target_alias.as_deref().unwrap_or(table_name.as_str());
 
-    let mut assigns = convert_assignments(&update.assignments, &target_scope, &target_scope)?;
+    let (mut assigns, volatile_defaults) = convert_assignments(
+        &update.assignments,
+        &target_scope,
+        &target_scope,
+        &info.columns,
+        catalog,
+    )?;
     // A KV `SET key = ...` writes the implicit key as a body cell, the same
     // ambiguity the KV INSERT path refuses.
     if info.engine == EngineType::KeyValue {
@@ -132,6 +137,7 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
             filters,
             target_keys,
             returning: None,
+            volatile_defaults,
         });
     }
 
@@ -143,42 +149,64 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
         filters,
         target_keys,
         returning: None,
+        volatile_defaults,
     })
 }
 
-/// Convert `update.assignments` into `Vec<(col, SqlExpr)>`.
+/// Convert `update.assignments` into `(Vec<(col, SqlExpr)>, volatile_defaults)`.
 pub(super) fn convert_assignments(
     assignments: &[ast::Assignment],
     target_scope: &TableScope,
     value_scope: &TableScope,
-) -> Result<Vec<(String, SqlExpr)>> {
-    assignments
-        .iter()
-        .map(|a| {
-            let col = match &a.target {
-                ast::AssignmentTarget::ColumnName(name) => {
-                    if name.0.len() > 1 {
-                        return Err(SqlError::Unsupported {
-                            detail: format!(
-                                "qualified column name in SET target: {SCHEMA_QUALIFIED_MSG}"
-                            ),
-                        });
-                    }
-                    normalize_object_name_checked(name)?
+    declared_columns: &[ColumnInfo],
+    catalog: &dyn SqlCatalog,
+) -> Result<(Vec<(String, SqlExpr)>, bool)> {
+    let mut out = Vec::with_capacity(assignments.len());
+    let mut volatile = false;
+    for a in assignments {
+        let col = match &a.target {
+            ast::AssignmentTarget::ColumnName(name) => {
+                if name.0.len() > 1 {
+                    return Err(SqlError::Unsupported {
+                        detail: format!(
+                            "qualified column name in SET target: {SCHEMA_QUALIFIED_MSG}"
+                        ),
+                    });
                 }
-                ast::AssignmentTarget::Tuple(names) => names
+                normalize_object_name_checked(name)?
+            }
+            ast::AssignmentTarget::Tuple(names) => {
+                if is_default_keyword(&a.value) {
+                    return Err(SqlError::Unsupported {
+                        detail: "tuple assignment target with DEFAULT is not supported".into(),
+                    });
+                }
+                names
                     .iter()
                     .map(normalize_object_name_checked)
                     .collect::<Result<Vec<_>>>()?
-                    .join(","),
-            };
-            for name in col.split(',') {
-                target_scope.check_write_name(name)?;
+                    .join(",")
             }
-            let val = convert_expr(&a.value, &ColumnScope::Relations(value_scope))?;
-            Ok((col, val))
-        })
-        .collect()
+        };
+        for name in col.split(',') {
+            target_scope.check_write_name(name)?;
+        }
+        let (val, col_volatile) = if is_default_keyword(&a.value) {
+            resolve_assignment_default(&col, declared_columns, catalog)?
+        } else {
+            (
+                convert_assignment_value_expr(
+                    &a.value,
+                    &ColumnScope::Relations(value_scope),
+                    &catalog.crs_context(),
+                )?,
+                false,
+            )
+        };
+        volatile |= col_volatile;
+        out.push((col, val));
+    }
+    Ok((out, volatile))
 }
 
 /// Plan a DELETE statement.

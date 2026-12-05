@@ -46,6 +46,9 @@ pub fn first_sequence_accessor(expr: &SqlExpr) -> Option<&str> {
         SqlExpr::InList { expr, list, .. } => {
             first_sequence_accessor(expr).or_else(|| list.iter().find_map(first_sequence_accessor))
         }
+        SqlExpr::QuantifiedCompare { left, right, .. } => {
+            first_sequence_accessor(left).or_else(|| first_sequence_accessor(right))
+        }
         SqlExpr::Between {
             expr, low, high, ..
         } => first_sequence_accessor(expr)
@@ -121,6 +124,10 @@ fn collect_columns(expr: &SqlExpr, out: &mut Vec<String>) {
             for item in list {
                 collect_columns(item, out);
             }
+        }
+        SqlExpr::QuantifiedCompare { left, right, .. } => {
+            collect_columns(left, out);
+            collect_columns(right, out);
         }
         SqlExpr::Between {
             expr, low, high, ..

@@ -38,8 +38,8 @@ pub(in crate::data::executor) struct StageKvPredicateUpdateParams<'a> {
     pub collection: &'a str,
     /// Serialized `Vec<ScanFilter>` (MessagePack). Empty matches every row.
     pub filter_bytes: &'a [u8],
-    /// Field assignments: `(field_name, msgpack_value_bytes)`.
-    pub updates: &'a [(String, Vec<u8>)],
+    /// Field assignments: `(field_name, UpdateValue)`.
+    pub updates: &'a [(String, nodedb_physical::physical_plan::UpdateValue)],
     /// Compiled RLS write policy gating each matched row's staged post-image.
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
     /// The cut BASE is matched at: `None` for the current rows, `Some` for
@@ -105,14 +105,21 @@ impl CoreLoop {
                 Err(resp) => return resp,
             };
 
+        let crs = self.crs_context();
         let mut affected = 0usize;
         for row in matched {
-            let computed =
-                match merge_field_updates(collection, Some(row.body.as_slice()), updates, declared)
-                {
-                    Ok(c) => c,
-                    Err(e) => return self.response_error(task, e),
-                };
+            let computed = match merge_field_updates(
+                collection,
+                &row.key,
+                Some(row.body.as_slice()),
+                updates,
+                declared,
+                true,
+                &crs,
+            ) {
+                Ok(c) => c,
+                Err(e) => return self.response_error(task, e),
+            };
             if let Err(e) =
                 crate::engine::kv::KvRowTooLarge::check(collection, &row.key, &computed.new_value)
             {
@@ -128,6 +135,15 @@ impl CoreLoop {
                 did.as_u64(),
                 tid,
                 collection,
+            ) {
+                return self.response_error(task, e);
+            }
+            if let Err(e) = self.check_kv_constraints(
+                did.as_u64(),
+                tid,
+                collection,
+                &computed.new_value,
+                &row.key,
             ) {
                 return self.response_error(task, e);
             }
@@ -441,7 +457,9 @@ mod tests {
 
         let updates = vec![(
             "n".to_string(),
-            nodedb_types::json_to_msgpack(&serde_json::json!(0)).unwrap(),
+            nodedb_physical::physical_plan::UpdateValue::Literal(
+                nodedb_types::json_to_msgpack(&serde_json::json!(0)).unwrap(),
+            ),
         )];
         let resp = core.stage_kv_predicate_update(StageKvPredicateUpdateParams {
             task: &task,

@@ -14,6 +14,7 @@ use super::super::period_lock;
 use super::super::permission_tree;
 use super::super::procedure;
 use super::super::typeguard;
+use super::read_only::read_only_ddl_error;
 use super::route_tokens::{RouteTokens, mentions};
 use super::sync_wait;
 
@@ -23,15 +24,22 @@ pub(super) async fn try_string(
     sql: &str,
     upper: &str,
     database_id: DatabaseId,
+    read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
     // Stored procedures. None of `CREATE [OR REPLACE] PROCEDURE`, `DROP
     // PROCEDURE`, `SHOW PROCEDURES`, or `CALL <procedure>(...)` parse into any
     // typed AST variant — the router dispatches all of them by string
     // prefix from the raw SQL / token slice, before the parse gate.
     if upper.starts_with("CREATE OR REPLACE PROCEDURE ") || upper.starts_with("CREATE PROCEDURE ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE PROCEDURE")));
+        }
         return Some(procedure::create_procedure(state, identity, database_id, sql).await);
     }
     if upper.starts_with("DROP PROCEDURE ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP PROCEDURE")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(procedure::drop_procedure(state, identity, database_id, &parts).await);
     }
@@ -42,7 +50,7 @@ pub(super) async fn try_string(
         // A body commits in its own system transaction, even inside a client's
         // block. The catalog does not record whether a body writes, so every
         // successful CALL waits.
-        let result = procedure::call_procedure(state, identity, database_id, sql).await;
+        let result = procedure::call_procedure(state, identity, database_id, sql, read_only).await;
         return Some(sync_wait::confirmed(state, database_id, result).await);
     }
 
@@ -54,19 +62,31 @@ pub(super) async fn try_string(
     if upper.starts_with("CREATE OR REPLACE AGGREGATE FUNCTION ")
         || upper.starts_with("CREATE AGGREGATE FUNCTION ")
     {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE FUNCTION")));
+        }
         return Some(function::create_wasm_aggregate(state, identity, database_id, sql).await);
     }
     if upper.starts_with("CREATE OR REPLACE FUNCTION ") || upper.starts_with("CREATE FUNCTION ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE FUNCTION")));
+        }
         if is_wasm_function(sql) {
             return Some(function::create_wasm_function(state, identity, database_id, sql).await);
         }
         return Some(function::create_function(state, identity, database_id, sql).await);
     }
     if upper.starts_with("DROP FUNCTION ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP FUNCTION")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(function::drop_function(state, identity, database_id, &parts).await);
     }
     if upper.starts_with("ALTER FUNCTION ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ALTER FUNCTION")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(function::alter_function(state, identity, database_id, &parts).await);
     }
@@ -79,6 +99,9 @@ pub(super) async fn try_string(
     // permission trees, and period locks. Each is recognized by the clause
     // that follows the collection name, before the parse gate.
     if let Some(arm) = alter_collection_arm(sql) {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ALTER TABLE")));
+        }
         return Some(match arm {
             AlterCollectionArm::StateConstraint => {
                 constraint::add_state_constraint(state, identity, database_id, sql).await
@@ -116,6 +139,9 @@ pub(super) async fn try_string(
         ));
     }
     if upper.starts_with("DROP CONSTRAINT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP CONSTRAINT")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(constraint::drop_constraint(state, identity, database_id, &parts).await);
     }
@@ -126,12 +152,21 @@ pub(super) async fn try_string(
     // `MiscStmt::ShowTypeGuards`, but string dispatch claims it before the
     // parse gate).
     if upper.starts_with("CREATE TYPEGUARD ") || upper.starts_with("CREATE OR REPLACE TYPEGUARD ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE TYPEGUARD")));
+        }
         return Some(typeguard::create_typeguard(state, identity, database_id, sql).await);
     }
     if upper.starts_with("ALTER TYPEGUARD ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ALTER TYPEGUARD")));
+        }
         return Some(typeguard::alter_typeguard(state, identity, database_id, sql).await);
     }
     if upper.starts_with("DROP TYPEGUARD ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP TYPEGUARD")));
+        }
         return Some(typeguard::drop_typeguard(state, identity, database_id, sql).await);
     }
     if upper.starts_with("VALIDATE TYPEGUARD ON ") {

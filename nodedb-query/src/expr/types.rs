@@ -55,6 +55,14 @@ pub enum SqlExpr {
     /// evaluated via `eval_with_excluded()`. Returns NULL in plain
     /// `eval()` / `eval_with_old()`.
     ExcludedColumn(String),
+    /// Quantified comparison: `left <op> ANY(right)` (`all = false`) or
+    /// `left <op> ALL(right)` (`all = true`).
+    QuantifiedCompare {
+        left: Box<SqlExpr>,
+        op: BinaryOp,
+        all: bool,
+        right: Box<SqlExpr>,
+    },
 }
 
 /// Binary operators.

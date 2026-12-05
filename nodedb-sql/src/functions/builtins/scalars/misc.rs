@@ -105,6 +105,65 @@ pub(super) fn misc_functions() -> Vec<FunctionMeta> {
             arg_types::NO_ARGS,
         ),
         m(
+            "current_user",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
+            "session_user",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
+            "current_role",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
+            "user",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
+            "current_catalog",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
+            "current_schema",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        ),
+        m(
             "format_type",
             Scalar,
             2,

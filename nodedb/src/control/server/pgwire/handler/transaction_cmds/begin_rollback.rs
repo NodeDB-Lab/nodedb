@@ -32,17 +32,8 @@ impl NodeDbPgHandler {
                 &message,
             ));
         }
-        match lifecycle::run_begin(&self.sessions, session_id) {
-            Ok(()) => {
-                if let Some(access) = modes.access {
-                    self.sessions.set_parameter(
-                        session_id,
-                        "transaction_access_mode".into(),
-                        access.parameter_value().into(),
-                    );
-                }
-                Ok(vec![Response::Execution(Tag::new("BEGIN"))])
-            }
+        match lifecycle::run_begin_with_access(&self.sessions, session_id, modes.access) {
+            Ok(()) => Ok(vec![Response::Execution(Tag::new("BEGIN"))]),
             Err(e) => Err(error_to_pg(&e)),
         }
     }

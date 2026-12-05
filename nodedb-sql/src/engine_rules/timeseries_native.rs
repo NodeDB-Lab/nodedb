@@ -41,6 +41,7 @@ pub(super) fn native_shape(p: &AggregateParams) -> Option<NativeShape> {
             | SqlExpr::IsNull { .. }
             | SqlExpr::Case { .. }
             | SqlExpr::InList { .. }
+            | SqlExpr::QuantifiedCompare { .. }
             | SqlExpr::Between { .. }
             | SqlExpr::Like { .. }
             | SqlExpr::ArrayLiteral(_)

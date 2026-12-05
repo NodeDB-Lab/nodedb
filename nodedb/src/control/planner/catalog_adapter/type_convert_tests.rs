@@ -285,3 +285,37 @@ fn structured_schema_columns_are_json() {
     }
     assert_eq!(convert_column_type(&ColumnType::Bytes), SqlDataType::Bytes);
 }
+
+#[test]
+fn schemaless_declared_serial_or_int_pk_keeps_its_declared_type() {
+    use nodedb_types::columnar::{DocumentMode, IntWidth};
+
+    let mut stored = StoredCollection::new(1, "p2", "owner");
+    stored.collection_type = CollectionType::Document(DocumentMode::Schemaless);
+    stored.declared_primary_key = vec!["id".to_string()];
+    stored.fields = vec![
+        (
+            "id".to_string(),
+            "INT NOT NULL DEFAULT nextval('p2_id_seq') PRIMARY KEY".to_string(),
+        ),
+        ("age".to_string(), "INTEGER".to_string()),
+    ];
+
+    let (_, columns, pk) = convert_collection_type(&stored);
+    assert_eq!(pk.as_deref(), Some("id"));
+    let id_col = columns
+        .iter()
+        .find(|c| c.name == "id")
+        .expect("id column present");
+    assert!(id_col.is_primary_key);
+    assert_eq!(id_col.data_type, SqlDataType::Int64);
+    assert_eq!(id_col.int_width, Some(IntWidth::I32));
+    assert_eq!(id_col.default.as_deref(), Some("nextval('p2_id_seq')"));
+
+    // An undeclared schemaless id continues to default to String.
+    let mut undeclared = StoredCollection::new(1, "docs", "owner");
+    undeclared.collection_type = CollectionType::Document(DocumentMode::Schemaless);
+    let (_, docs_cols, _) = convert_collection_type(&undeclared);
+    assert_eq!(docs_cols[0].data_type, SqlDataType::String);
+    assert_eq!(docs_cols[0].int_width, None);
+}

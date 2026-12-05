@@ -149,7 +149,12 @@ fn convert_expr_inner(expr: &Expr, depth: &mut usize, scope: &ColumnScope<'_>) -
             compare_op,
             right,
             ..
-        } => operators::convert_any_op(left, compare_op, right, depth, scope),
+        } => operators::convert_quantified_op(left, compare_op, false, right, depth, scope),
+        Expr::AllOp {
+            left,
+            compare_op,
+            right,
+        } => operators::convert_quantified_op(left, compare_op, true, right, depth, scope),
         _ => Err(SqlError::Unsupported {
             detail: format!("expression: {expr}"),
         }),

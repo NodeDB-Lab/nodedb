@@ -86,7 +86,7 @@ pub async fn enforce_statement_checks(
         Ok(Some(c)) => c,
         _ => return Ok(()),
     };
-    if coll.check_constraints.is_empty() {
+    if !coll.check_constraints.iter().any(|c| c.has_subquery) {
         return Ok(());
     }
 

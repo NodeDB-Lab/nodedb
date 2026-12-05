@@ -629,7 +629,10 @@ mod tests {
                 declared: &[],
             },
             KvFieldSetArgs {
-                updates: &[("emb".to_string(), emb_2d_encoded)],
+                updates: &[(
+                    "emb".to_string(),
+                    nodedb_physical::physical_plan::UpdateValue::Literal(emb_2d_encoded),
+                )],
                 if_present: true,
                 returning: None,
                 rls_filters: &[],

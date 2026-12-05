@@ -159,6 +159,16 @@ async fn plan_authorize_and_admit_once(
     let _preauthorized_tasks =
         authorize_task_set(identity, &tasks, &state.permissions, &state.roles, &emitter)?;
 
+    if query_ctx.read_only_transaction()
+        && let Some(statement) = tasks.iter().find_map(|task| {
+            crate::control::server::shared::write_admission::plan_write_command(&task.plan)
+        })
+    {
+        return Err(crate::Error::ReadOnlyTransaction {
+            statement: statement.to_owned(),
+        });
+    }
+
     let sum_target_reads = append_derived_tasks(
         state,
         &mut tasks,

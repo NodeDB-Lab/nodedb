@@ -219,6 +219,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::RoleInheritanceDepthExceeded { .. }
         | crate::Error::OllpExhausted { .. }
         | crate::Error::MirrorReadOnly { .. }
+        | crate::Error::ReadOnlyTransaction { .. }
         | crate::Error::MirrorSyncTimeout { .. }
         | crate::Error::StaleReadNotLeader { .. }
         | crate::Error::WalReadOnly { .. } => None,
@@ -383,6 +384,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::RoleInheritanceCycle { .. }
         | crate::Error::RoleInheritanceDepthExceeded { .. }
         | crate::Error::MirrorReadOnly { .. }
+        | crate::Error::ReadOnlyTransaction { .. }
         | crate::Error::MirrorSyncTimeout { .. } => false,
     }
 }

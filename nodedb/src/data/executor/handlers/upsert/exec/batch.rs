@@ -243,6 +243,7 @@ impl CoreLoop {
                     },
                 )
                 .and_then(|prepared| {
+                    let prepared = prepared.with_identity(&key.identity);
                     crate::data::executor::handlers::rls_write_gate::admit_installed_row(
                         rls_write_check,
                         prepared.installed(),

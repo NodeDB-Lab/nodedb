@@ -17,6 +17,9 @@ pub(crate) struct KvInsertParams<'a> {
     pub rows_ast: &'a [ast::Parens<Vec<ast::Expr>>],
     pub intent: KvInsertIntent,
     pub on_conflict_updates: Vec<(String, SqlExpr)>,
+    /// Whether any `ON CONFLICT ... DO UPDATE SET` assignment resolved a
+    /// volatile `DEFAULT` at plan time.
+    pub on_conflict_volatile: bool,
     /// Schema-defined primary-key column name from `CollectionInfo::primary_key`.
     /// When supplied, that column is used as the KV key regardless of
     /// whether it is named `"key"`. Falls back to the literal name `"key"`

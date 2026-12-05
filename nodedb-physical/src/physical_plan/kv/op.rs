@@ -10,7 +10,7 @@ use super::declared_columns::KvDeclaredColumns;
 use super::resolved_mutation::KvResolvedMutation;
 use super::sorted_read::{SortedIndexRead, SortedIndexSpec};
 use super::transfer_amount::TransferAmount;
-use crate::physical_plan::document::ReturningSpec;
+use crate::physical_plan::document::{ReturningSpec, UpdateValue};
 
 /// KV engine physical operations.
 ///
@@ -332,8 +332,8 @@ pub enum KvOp {
         /// The declared columns the merged row re-types under.
         declared_columns: KvDeclaredColumns,
         key: Vec<u8>,
-        /// Field name → new value (msgpack-encoded bytes; empty = NULL).
-        updates: Vec<(String, Vec<u8>)>,
+        /// Field name → new value (literal msgpack or SQL expression).
+        updates: Vec<(String, UpdateValue)>,
         /// Content-addressed identity on `(collection, key)`, threaded to the
         /// write-back so a field merge keeps the row's original surrogate.
         surrogate: Surrogate,
@@ -668,8 +668,8 @@ pub enum KvOp {
         declared_columns: KvDeclaredColumns,
         /// Serialized `Vec<ScanFilter>` (MessagePack). Empty matches every row.
         filters: Vec<u8>,
-        /// Field assignments: `(field_name, msgpack_value_bytes)`.
-        updates: Vec<(String, Vec<u8>)>,
+        /// Field assignments: `(field_name, UpdateValue)`.
+        updates: Vec<(String, UpdateValue)>,
         /// Compiled row-level-security WRITE predicate, evaluated against each
         /// matched row's post-image once the assignments have been applied, or
         /// the reason no predicate is attached.

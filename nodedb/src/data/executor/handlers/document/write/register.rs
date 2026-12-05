@@ -139,6 +139,7 @@ impl CoreLoop {
             declared_columns,
             declared_key,
             type_guards,
+            check_constraints,
         } = crate::data::executor::handlers::document::write::WireConfigFields::from_wire(
             wire,
             user_collection,
@@ -162,6 +163,7 @@ impl CoreLoop {
             declared_key,
             text_fields: text_fields.clone(),
             type_guards,
+            check_constraints,
             incarnation,
             digest,
             added_columns: added_columns.to_vec(),

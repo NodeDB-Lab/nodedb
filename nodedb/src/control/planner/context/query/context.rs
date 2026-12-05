@@ -105,6 +105,9 @@ pub struct QueryContext {
     /// call builds reads at it (`statement_cut`).
     pub(super) txn_snapshot:
         std::sync::Mutex<Option<crate::control::server::shared::session::TxnSnapshotCut>>,
+    /// Whether the calling session is in a `READ ONLY` transaction (or
+    /// `default_transaction_read_only = on`).
+    pub(super) read_only_transaction: std::sync::atomic::AtomicBool,
 }
 
 impl QueryContext {
@@ -154,6 +157,7 @@ impl QueryContext {
             ),
             session_sequences: std::sync::Mutex::new(None),
             txn_snapshot: std::sync::Mutex::new(None),
+            read_only_transaction: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -194,11 +198,23 @@ impl QueryContext {
             ),
             session_sequences: std::sync::Mutex::new(None),
             txn_snapshot: std::sync::Mutex::new(None),
+            read_only_transaction: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
 impl QueryContext {
+    /// Mark whether the active transaction is `READ ONLY`.
+    pub fn set_read_only_transaction(&self, read_only: bool) {
+        self.read_only_transaction
+            .store(read_only, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the active transaction is `READ ONLY`.
+    pub fn read_only_transaction(&self) -> bool {
+        self.read_only_transaction
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// Bind the calling connection's `currval` map for the next plan call.
     pub fn set_session_sequences(
         &self,

@@ -61,6 +61,9 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::WrongObjectType { detail } => {
             crate::Error::WrongObjectType { detail }
         }
+        nodedb_sql::SqlError::ReadOnlyTransaction { statement } => {
+            crate::Error::ReadOnlyTransaction { statement }
+        }
         // A constant expression that divides by zero is the same condition the
         // row-scope evaluator raises, so it carries the same code.
         nodedb_sql::SqlError::DivisionByZero => crate::Error::DivisionByZero,

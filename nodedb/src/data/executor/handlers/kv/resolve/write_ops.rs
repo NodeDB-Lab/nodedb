@@ -73,6 +73,7 @@ impl CoreLoop {
             collection,
             &self.crs_context(),
         )?;
+        self.check_kv_constraints(did, tid, collection, &stored_bytes, key)?;
 
         let response_payload = match returning {
             Some(spec) => self.kv_stored_rows_payload(
@@ -273,9 +274,12 @@ impl CoreLoop {
 
         let computed = crate::data::executor::handlers::kv::field_compute::merge_field_updates(
             collection,
+            key,
             current.as_deref(),
             updates,
             declared,
+            if_present,
+            &self.crs_context(),
         )?;
         admit_kv_row(
             rls_write_check,
@@ -285,6 +289,7 @@ impl CoreLoop {
             collection,
             &self.crs_context(),
         )?;
+        self.check_kv_constraints(did, tid, collection, &computed.new_value, key)?;
 
         let response_payload = match returning {
             Some(spec) => self.kv_stored_rows_payload(

@@ -21,6 +21,7 @@ use super::super::graph_ops;
 use super::super::match_ops;
 use super::super::query_functions;
 
+use super::read_only::{read_only_ddl_error, stmt_write_command};
 use super::route_tokens::RouteTokens;
 use super::{
     string_admin, string_engine_ops, string_introspection, string_schema, string_streaming,
@@ -44,30 +45,61 @@ pub async fn try_dispatch(
     // Trim so prefix-anchored arms (SELECT TOPK(, SELECT RANK(, …) still
     // match a statement that arrives with leading whitespace or a newline.
     let upper = sql.trim().to_uppercase();
+    let read_only = txn_ctx
+        .sessions
+        .is_read_only_transaction(txn_ctx.session_id);
 
-    if let Some(r) = string_admin::try_string(state, identity, sql, &upper, database_id).await {
-        return Some(r);
-    }
-    if let Some(r) = string_schema::try_string(state, identity, sql, &upper, database_id).await {
-        return Some(r);
-    }
     if let Some(r) =
-        string_streaming::try_string(state, identity, sql, &upper, database_id, txn_ctx).await
+        string_admin::try_string(state, identity, sql, &upper, database_id, read_only).await
     {
         return Some(r);
     }
     if let Some(r) =
-        string_versioning::try_string(state, identity, sql, &upper, database_id, txn_ctx).await
+        string_schema::try_string(state, identity, sql, &upper, database_id, read_only).await
+    {
+        return Some(r);
+    }
+    if let Some(r) = string_streaming::try_string(
+        state,
+        identity,
+        sql,
+        &upper,
+        database_id,
+        txn_ctx,
+        read_only,
+    )
+    .await
+    {
+        return Some(r);
+    }
+    if let Some(r) = string_versioning::try_string(
+        state,
+        identity,
+        sql,
+        &upper,
+        database_id,
+        txn_ctx,
+        read_only,
+    )
+    .await
+    {
+        return Some(r);
+    }
+    if let Some(r) = string_engine_ops::try_string(
+        state,
+        identity,
+        sql,
+        &upper,
+        database_id,
+        txn_ctx,
+        read_only,
+    )
+    .await
     {
         return Some(r);
     }
     if let Some(r) =
-        string_engine_ops::try_string(state, identity, sql, &upper, database_id, txn_ctx).await
-    {
-        return Some(r);
-    }
-    if let Some(r) =
-        string_introspection::try_string(state, identity, sql, &upper, database_id).await
+        string_introspection::try_string(state, identity, sql, &upper, database_id, read_only).await
     {
         return Some(r);
     }
@@ -101,6 +133,9 @@ pub async fn try_dispatch(
                 // neither reaches this arm.
                 let tokens = RouteTokens::new(sql);
                 if is_copy_from(&tokens) {
+                    if read_only {
+                        return Some(Err(read_only_ddl_error("COPY")));
+                    }
                     let parts: Vec<&str> = sql.split_whitespace().collect();
                     return Some(bulk::copy_from(state, identity, &parts).await);
                 }
@@ -108,35 +143,47 @@ pub async fn try_dispatch(
                 // INSERT INTO x { } — object literal syntax; intercept for
                 // trigger/sequence handling. It runs after the typed-AST parse
                 // gate, in the `None` branch.
-                if is_object_literal_write(&tokens, "INSERT")
-                    && let Some(result) =
+                if is_object_literal_write(&tokens, "INSERT") {
+                    if read_only {
+                        return Some(Err(read_only_ddl_error("INSERT")));
+                    }
+                    if let Some(result) =
                         collection::insert_document(state, identity, database_id, sql, txn_ctx)
                             .await
-                {
-                    return Some(
-                        sync_wait::confirmed_unless_staged(state, database_id, txn_ctx, result)
-                            .await,
-                    );
+                    {
+                        return Some(
+                            sync_wait::confirmed_unless_staged(state, database_id, txn_ctx, result)
+                                .await,
+                        );
+                    }
                 }
 
                 // UPSERT INTO — same as INSERT but merges into existing document
                 // if it exists. Handles both (cols) VALUES (vals) and { } object
                 // literal forms.
-                if (is_upsert_values(&tokens) || is_object_literal_write(&tokens, "UPSERT"))
-                    && let Some(result) =
+                if is_upsert_values(&tokens) || is_object_literal_write(&tokens, "UPSERT") {
+                    if read_only {
+                        return Some(Err(read_only_ddl_error("UPSERT")));
+                    }
+                    if let Some(result) =
                         collection::upsert_document(state, identity, database_id, sql, txn_ctx)
                             .await
-                {
-                    return Some(
-                        sync_wait::confirmed_unless_staged(state, database_id, txn_ctx, result)
-                            .await,
-                    );
+                    {
+                        return Some(
+                            sync_wait::confirmed_unless_staged(state, database_id, txn_ctx, result)
+                                .await,
+                        );
+                    }
                 }
             }
 
             return query_functions::try_dispatch(state, identity, database_id, sql).await;
         }
     };
+
+    if read_only && let Some(command) = stmt_write_command(&stmt) {
+        return Some(Err(read_only_ddl_error(command)));
+    }
 
     // `MATCH` pattern queries parse into `GraphStmt::MatchQuery`, the body with
     // its `AS OF` clauses split off. The `match_ops` handler compiles the body

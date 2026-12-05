@@ -84,6 +84,12 @@ impl CoreLoop {
                 }
             }
         }
+        // Every row meets the collection's CHECK constraints before any row stages.
+        for row in &rows {
+            if let Err(e) = self.check_kv_constraints(did, tid, collection, &row.stored, row.key) {
+                return self.response_error(task, e);
+            }
+        }
         // Every row is held to the row limit before the first one stages.
         for row in &rows {
             if let Err(e) =

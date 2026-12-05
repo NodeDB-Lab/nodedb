@@ -73,6 +73,8 @@ pub(in crate::data::executor) use install_flush::InstallFlushError;
 pub(in crate::data::executor) use parsed_batch::ParsedTsBatch;
 pub(in crate::data::executor) use resolve_ingest::{StampedIngest, carry_source_ordinals};
 pub(in crate::data::executor) use resolve_rows::TsResolveInput;
-pub(in crate::data::executor) use rls_gate::{MsgpackBatch, admit_ilp_lines, admit_msgpack_rows};
+pub(in crate::data::executor) use rls_gate::{
+    MsgpackBatch, admit_ilp_lines, admit_msgpack_rows, normalize_msgpack_to_ilp,
+};
 pub(in crate::data::executor) use scan::TimeseriesScanParams;
 pub(in crate::data::executor) use stream_load::{TsStreamAt, TsStreamLoads};

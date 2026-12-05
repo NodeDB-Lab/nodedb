@@ -333,14 +333,24 @@ impl CoreLoop {
                 reason: "line-protocol measurement does not match routed collection".into(),
             });
         }
+        let ts_time_key =
+            self.declared_ts_time_key(args.task.request.database_id, tenant, args.collection);
         crate::data::executor::handlers::timeseries::admit_ilp_lines(
             args.rls_write_check,
             parsed.lines(),
-            self.declared_ts_time_key(args.task.request.database_id, tenant, args.collection),
+            ts_time_key,
             now_ms,
             args.tid,
             args.collection,
             &self.crs_context(),
+        )?;
+        self.check_timeseries_ilp_constraints(
+            args.task.request.database_id.as_u64(),
+            args.tid,
+            args.collection,
+            parsed.lines(),
+            ts_time_key,
+            now_ms,
         )?;
         self.prevalidate_deferred_ilp_ingest(args.task, tenant, args.collection, parsed.lines())?;
         let preview = self.preview_lines(&preview_target(args), parsed.lines(), now_ms);

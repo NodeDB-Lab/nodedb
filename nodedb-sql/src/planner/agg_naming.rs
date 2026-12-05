@@ -86,6 +86,7 @@ pub fn group_key_row_name(key: &SqlExpr, index: usize) -> String {
         | SqlExpr::IsNull { .. }
         | SqlExpr::Case { .. }
         | SqlExpr::InList { .. }
+        | SqlExpr::QuantifiedCompare { .. }
         | SqlExpr::Between { .. }
         | SqlExpr::Like { .. }
         | SqlExpr::ArrayLiteral(_)

@@ -170,6 +170,7 @@ impl GatewayErrorMap {
             | Error::RoleInheritanceDepthExceeded { .. }
             | Error::OllpExhausted { .. }
             | Error::MirrorReadOnly { .. }
+            | Error::ReadOnlyTransaction { .. }
             | Error::MirrorSyncTimeout { .. }
             | Error::StaleReadNotLeader { .. }
             | Error::WalReadOnly { .. } => format!(

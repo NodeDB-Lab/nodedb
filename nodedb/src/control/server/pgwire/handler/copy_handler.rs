@@ -151,6 +151,14 @@ impl NodeDbPgHandler {
                 dry_run,
                 force,
             } => {
+                if !dry_run && self.sessions.is_read_only_transaction(session_id) {
+                    self.sessions.fail_transaction(session_id);
+                    return Err(crate::control::server::pgwire::types::error_to_pg(
+                        &crate::Error::ReadOnlyTransaction {
+                            statement: "COPY RESTORE".to_owned(),
+                        },
+                    ));
+                }
                 let connection_id = match session_id {
                     SessionId::Connection(connection_id) => connection_id,
                     SessionId::LegacySocket(_) => {

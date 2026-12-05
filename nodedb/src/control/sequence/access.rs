@@ -56,6 +56,7 @@ pub struct SessionSequenceAccess<'a> {
     session: Option<Arc<SessionSequenceValues>>,
     database_id: DatabaseId,
     tenant_id: TenantId,
+    read_only: bool,
 }
 
 impl<'a> SessionSequenceAccess<'a> {
@@ -70,6 +71,7 @@ impl<'a> SessionSequenceAccess<'a> {
             session,
             database_id,
             tenant_id,
+            read_only: false,
         }
     }
 
@@ -86,6 +88,13 @@ impl<'a> SessionSequenceAccess<'a> {
         Self::new(&state.sequence_registry, session, database_id, tenant_id)
     }
 
+    /// Enforce read-only transaction checks (`25006`) on mutating calls
+    /// (`nextval`, `setval`).
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
     /// The same session's access, scoped to `database_id`.
     pub fn in_database(&self, database_id: DatabaseId) -> Self {
         Self {
@@ -93,12 +102,18 @@ impl<'a> SessionSequenceAccess<'a> {
             session: self.session.clone(),
             database_id,
             tenant_id: self.tenant_id,
+            read_only: self.read_only,
         }
     }
 }
 
 impl SequenceAccess for SessionSequenceAccess<'_> {
     fn nextval(&self, name: &str) -> crate::Result<i64> {
+        if self.read_only {
+            return Err(crate::Error::ReadOnlyTransaction {
+                statement: "nextval()".to_owned(),
+            });
+        }
         let database_id = self.database_id.as_u64();
         let tenant_id = self.tenant_id.as_u64();
         let value = self
@@ -134,6 +149,11 @@ impl SequenceAccess for SessionSequenceAccess<'_> {
     }
 
     fn setval(&self, name: &str, value: i64) -> crate::Result<i64> {
+        if self.read_only {
+            return Err(crate::Error::ReadOnlyTransaction {
+                statement: "setval()".to_owned(),
+            });
+        }
         let value = self
             .registry
             .setval(

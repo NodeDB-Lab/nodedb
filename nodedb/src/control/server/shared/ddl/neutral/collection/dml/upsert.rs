@@ -100,8 +100,9 @@ async fn upsert_parsed(
     if let Ok(Some(coll_def)) =
         catalog.get_collection(database_id, tenant_id.as_u64(), &parsed.coll_name)
     {
-        // General CHECK constraints (Control Plane enforcement, can have subqueries).
-        if !fires_row_body && !coll_def.check_constraints.is_empty() {
+        // Subquery CHECK constraints (Control Plane enforcement). Simple
+        // CHECKs run on the Data Plane against the actual post-image.
+        if !fires_row_body && coll_def.check_constraints.iter().any(|c| c.has_subquery) {
             for fields in &rows {
                 crate::control::server::shared::check_constraint::enforce_check_constraints(
                     state,

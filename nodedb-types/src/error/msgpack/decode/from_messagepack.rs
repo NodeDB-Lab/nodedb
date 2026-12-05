@@ -119,6 +119,10 @@ impl<'a> FromMessagePack<'a> for ErrorDetails {
                 let (detail,) = read1_str(reader, field_count)?;
                 Ok(ErrorDetails::InvalidTransactionState { detail })
             }
+            TAG_READ_ONLY_SQL_TRANSACTION => {
+                let (detail,) = read1_str(reader, field_count)?;
+                Ok(ErrorDetails::ReadOnlySqlTransaction { detail })
+            }
             TAG_COLLECTION_NOT_FOUND => {
                 let (collection,) = read1_str(reader, field_count)?;
                 Ok(ErrorDetails::CollectionNotFound { collection })
@@ -744,6 +748,7 @@ mod tests {
             TAG_BACKUP_TENANT_MISMATCH,
             TAG_INVALID_SAVEPOINT_SPECIFICATION,
             TAG_INVALID_TRANSACTION_STATE,
+            TAG_READ_ONLY_SQL_TRANSACTION,
         ] {
             assert!(
                 matches!(
@@ -850,6 +855,9 @@ mod tests {
             },
             ErrorDetails::NotFound {
                 detail: "exchange rate for USD/EUR".into(),
+            },
+            ErrorDetails::ReadOnlySqlTransaction {
+                detail: "cannot execute INSERT in a read-only transaction".into(),
             },
         ];
         for v in variants {

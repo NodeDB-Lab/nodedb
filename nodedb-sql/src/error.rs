@@ -73,6 +73,12 @@ pub enum SqlError {
     #[error("{detail}")]
     WrongObjectType { detail: String },
 
+    /// A statement attempted a write (such as `nextval` or `setval`) inside a
+    /// read-only transaction. PostgreSQL rejects the same input with SQLSTATE
+    /// `25006` (`read_only_sql_transaction`).
+    #[error("cannot execute {statement} in a read-only transaction")]
+    ReadOnlyTransaction { statement: String },
+
     #[error("unknown column '{column}' in table '{table}'")]
     UnknownColumn { table: String, column: String },
 

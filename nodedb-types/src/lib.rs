@@ -59,6 +59,7 @@ pub mod namespace;
 pub mod numeric_cmp;
 pub mod object_msgpack;
 pub mod path_component;
+pub mod pg_array_text;
 pub mod pg_compat;
 pub mod protocol;
 pub mod result;

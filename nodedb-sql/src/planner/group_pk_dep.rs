@@ -427,7 +427,10 @@ impl Visitor for ColumnDepCollector<'_> {
         match expr {
             ast::Expr::Identifier(ident) => {
                 let col = normalize_ident(ident);
-                if is_zero_arg_keyword_function(&col) {
+                if ident.quote_style.is_none()
+                    && is_zero_arg_keyword_function(&col)
+                    && !self.scope.has_declared_or_output_column(&col)
+                {
                     return ControlFlow::Continue(());
                 }
                 if self.skip_output_aliases && self.select_aliases.contains(&col) {

@@ -87,7 +87,7 @@ fn expr_holds_subquery(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::Subquery(_) => true,
         SqlExpr::Column { .. } | SqlExpr::Literal(_) | SqlExpr::Wildcard => false,
-        SqlExpr::BinaryOp { left, right, .. } => {
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
             expr_holds_subquery(left) || expr_holds_subquery(right)
         }
         SqlExpr::UnaryOp { expr, .. }

@@ -193,7 +193,7 @@ fn expr_reads_working_field(expr: &SqlExpr) -> bool {
         SqlExpr::Column { table, name } => {
             is_working_field(name) || table.as_deref().is_some_and(is_working_field)
         }
-        SqlExpr::BinaryOp { left, right, .. } => {
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
             expr_reads_working_field(left) || expr_reads_working_field(right)
         }
         SqlExpr::UnaryOp { expr, .. }

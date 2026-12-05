@@ -83,6 +83,8 @@ impl CoreLoop {
             collection,
             &self.crs_context(),
         )?;
+        self.check_kv_constraints(did, tid, collection, &computed.new_source, source_key)?;
+        self.check_kv_constraints(did, tid, collection, &computed.new_dest, dest_key)?;
 
         // `execute_kv_transfer` puts both rows with `ttl_ms: 0`, clearing any
         // TTL either held. Preserved verbatim.
@@ -180,6 +182,7 @@ impl CoreLoop {
             dest_collection,
             &self.crs_context(),
         )?;
+        self.check_kv_constraints(did, tid, dest_collection, &dest_data, dest_key)?;
 
         // The destination is read only to pin its drift precondition: the live
         // handler overwrites whatever is there, and so does the apply.

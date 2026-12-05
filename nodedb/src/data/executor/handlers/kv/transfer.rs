@@ -161,6 +161,11 @@ impl CoreLoop {
         ) {
             return self.response_error(task, e);
         }
+        for (k, v) in [(source_key, &new_source), (dest_key, &new_dest)] {
+            if let Err(e) = self.check_kv_constraints(did, tid, collection, v, k) {
+                return self.response_error(task, e);
+            }
+        }
 
         // Both rows are bound and within the row limit before either is
         // written, so a transfer cannot half-apply.
@@ -315,6 +320,9 @@ impl CoreLoop {
             dest_collection,
             &self.crs_context(),
         ) {
+            return self.response_error(task, e);
+        }
+        if let Err(e) = self.check_kv_constraints(did, tid, dest_collection, dest_data, dest_key) {
             return self.response_error(task, e);
         }
 

@@ -84,6 +84,9 @@ pub enum ErrorDetails {
     /// `detail` names the statement or the refused state.
     #[serde(rename = "invalid_transaction_state")]
     InvalidTransactionState { detail: String },
+    /// A write statement ran inside a read-only transaction.
+    #[serde(rename = "read_only_sql_transaction")]
+    ReadOnlySqlTransaction { detail: String },
 
     // Read path
     #[serde(rename = "collection_not_found")]

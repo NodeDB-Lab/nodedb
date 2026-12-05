@@ -8,7 +8,8 @@ use nodedb_types::DatabaseId;
 use sqlparser::ast;
 
 use super::super::dml_helpers::{
-    coerce_and_check_rows, convert_value_rows, materialize_defaults_in_rows,
+    coerce_and_check_rows, convert_assignment_value_expr, convert_value_cells, is_default_keyword,
+    materialize_defaults_in_rows, resolve_assignment_default,
 };
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::{
@@ -16,7 +17,6 @@ use crate::parser::normalize::{
 };
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
-use crate::resolver::expr::convert_expr;
 use crate::types::*;
 
 /// The pseudo-relation `ON CONFLICT DO UPDATE` uses for the proposed row.
@@ -53,18 +53,25 @@ pub(super) fn resolve_target(
     Ok((table_name, info))
 }
 
-/// The statement's `VALUES` rows.
+/// The statement's `VALUES` rows, or a single empty row for `DEFAULT VALUES`.
 ///
 /// `verb` names the statement in the refusal a non-`VALUES` source gets.
 pub(super) fn values_rows<'a>(
     ins: &'a ast::Insert,
     verb: &str,
-) -> Result<&'a [ast::Parens<Vec<ast::Expr>>]> {
-    let source = ins.source.as_ref().ok_or_else(|| SqlError::Parse {
-        detail: format!("{verb} requires VALUES"),
-    })?;
+) -> Result<std::borrow::Cow<'a, [ast::Parens<Vec<ast::Expr>>]>> {
+    let Some(source) = ins.source.as_ref() else {
+        if ins.columns.is_empty() && ins.assignments.is_empty() {
+            return Ok(std::borrow::Cow::Owned(vec![ast::Parens::with_empty_span(
+                Vec::new(),
+            )]));
+        }
+        return Err(SqlError::Parse {
+            detail: format!("{verb} requires VALUES"),
+        });
+    };
     match &*source.body {
-        ast::SetExpr::Values(values) => Ok(&values.rows),
+        ast::SetExpr::Values(values) => Ok(std::borrow::Cow::Borrowed(&values.rows)),
         _ => Err(SqlError::Unsupported {
             detail: format!("{verb} source must be VALUES"),
         }),
@@ -112,7 +119,10 @@ pub(super) enum OnConflict {
     DoNothing,
     /// `ON CONFLICT (...) DO UPDATE SET ...` — apply the assignments against
     /// the existing row on conflict.
-    DoUpdate(Vec<(String, SqlExpr)>),
+    DoUpdate {
+        updates: Vec<(String, SqlExpr)>,
+        volatile: bool,
+    },
 }
 
 /// `columns` and `primary_key` name the collection's declared columns and its
@@ -126,6 +136,7 @@ pub(super) fn classify_on_conflict(
     scope: &TableScope,
     columns: &[ColumnInfo],
     primary_key: Option<&str>,
+    catalog: &dyn SqlCatalog,
 ) -> Result<OnConflict> {
     let Some(on) = ins.on.as_ref() else {
         return Ok(OnConflict::None);
@@ -148,6 +159,7 @@ pub(super) fn classify_on_conflict(
             }
             check_conflict_target(oc.conflict_target.as_ref(), columns, primary_key)?;
             let mut pairs = Vec::with_capacity(do_update.assignments.len());
+            let mut volatile = false;
             for a in &do_update.assignments {
                 let name = match &a.target {
                     ast::AssignmentTarget::ColumnName(obj) => normalize_object_name_checked(obj)?,
@@ -158,10 +170,25 @@ pub(super) fn classify_on_conflict(
                     }
                 };
                 scope.check_write_name(&name)?;
-                let expr = convert_expr(&a.value, &ColumnScope::Relations(scope))?;
+                let (expr, col_volatile) = if is_default_keyword(&a.value) {
+                    resolve_assignment_default(&name, columns, catalog)?
+                } else {
+                    (
+                        convert_assignment_value_expr(
+                            &a.value,
+                            &ColumnScope::Relations(scope),
+                            &catalog.crs_context(),
+                        )?,
+                        false,
+                    )
+                };
+                volatile |= col_volatile;
                 pairs.push((name, expr));
             }
-            Ok(OnConflict::DoUpdate(pairs))
+            Ok(OnConflict::DoUpdate {
+                updates: pairs,
+                volatile,
+            })
         }
     }
 }
@@ -250,12 +277,12 @@ pub(super) fn typed_rows(
     rows_ast: &[ast::Parens<Vec<ast::Expr>>],
     catalog: &dyn SqlCatalog,
 ) -> Result<TypedRows> {
-    let mut rows = convert_value_rows(columns, rows_ast, &catalog.crs_context())?;
+    let mut rows = convert_value_cells(columns, rows_ast, &catalog.crs_context())?;
     for (column, _) in rows.iter().flatten() {
         crate::valid_time::check_write_column(&info.name, info.bitemporal, column)?;
     }
-    let valid_time = crate::valid_time::extract_valid_rows(&info.name, &mut rows)?;
-    let volatile_defaults = materialize_defaults_in_rows(&info.columns, &mut rows, catalog)?;
+    let valid_time = crate::valid_time::extract_valid_cell_rows(&info.name, &mut rows)?;
+    let (mut rows, volatile_defaults) = materialize_defaults_in_rows(&info.columns, rows, catalog)?;
     coerce_and_check_rows(info, &mut rows)?;
     Ok(TypedRows {
         rows,

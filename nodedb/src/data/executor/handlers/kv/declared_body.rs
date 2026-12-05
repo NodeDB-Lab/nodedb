@@ -72,11 +72,15 @@ pub(in crate::data::executor) fn fit_kv_image(
 }
 
 /// The atomic gate of a live write: fit the computed `image` to `declared`,
-/// then decide the image it stores against the write policy.
+/// decide the image it stores against the write policy, and validate any
+/// table-level `CHECK` constraints against the fitted post-image.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::data::executor) fn fit_and_admit_kv_image(
     image: &[u8],
     declared: &[DeclaredColumn],
     rls_write_check: &nodedb_types::RlsWriteCheck,
+    check_constraints: &[crate::data::executor::enforcement::check_constraint::CompiledCheckConstraint],
+    identity_column: &str,
     key: &[u8],
     tid: u64,
     collection: &str,
@@ -84,15 +88,17 @@ pub(in crate::data::executor) fn fit_and_admit_kv_image(
 ) -> Result<Option<Vec<u8>>, AtomicError> {
     let fitted =
         fit_kv_image(image, declared).map_err(|error| AtomicError::Declared(Box::new(error)))?;
-    super::rls::admit_kv_row(
-        rls_write_check,
-        fitted.as_deref().unwrap_or(image),
+    let final_image = fitted.as_deref().unwrap_or(image);
+    super::rls::admit_kv_row(rls_write_check, final_image, key, tid, collection, crs)
+        .map_err(|error| AtomicError::Rejected(Box::new(error)))?;
+    crate::data::executor::enforcement::check_constraint::check::check_kv_constraints_with(
+        check_constraints,
+        identity_column,
+        final_image,
         key,
-        tid,
-        collection,
         crs,
     )
-    .map_err(|error| AtomicError::Rejected(Box::new(error)))?;
+    .map_err(|code| AtomicError::Rejected(Box::new(crate::Error::DataPlane(code))))?;
     Ok(fitted)
 }
 

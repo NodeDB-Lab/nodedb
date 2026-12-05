@@ -194,6 +194,13 @@ impl<'a> ClassifySink<'a> {
             &identity,
             new_stored,
         )?;
+        core.stage_check_doc_constraints(
+            new_stored,
+            &identity,
+            self.database_id,
+            self.tid,
+            collection,
+        )?;
         core.stage_admit_write(
             self.rls_write_check,
             new_stored,

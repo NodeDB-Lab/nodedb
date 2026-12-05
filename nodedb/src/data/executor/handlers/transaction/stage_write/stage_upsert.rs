@@ -102,6 +102,15 @@ impl CoreLoop {
         if let Err(e) = self.stage_check_ctx_row_image(ctx, &stored_bytes) {
             return self.response_error(ctx.task, e);
         }
+        if let Err(e) = self.stage_check_doc_constraints(
+            &stored_bytes,
+            &ctx.document_id,
+            ctx.database_id,
+            ctx.tid,
+            ctx.collection,
+        ) {
+            return self.response_error(ctx.task, e);
+        }
 
         // Gate whichever body this branch actually resolved — the incoming row
         // when absent, the merge with the stored row when present. The merged

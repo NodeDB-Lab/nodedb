@@ -47,6 +47,17 @@ pub(in super::super) fn convert_merge(
     } = args;
     let target_key = ctx.collection_key(target);
     let qualified_target = nodedb_types::QualifiedCollection::new(ctx.database_id, target);
+    for clause in clauses {
+        match &clause.action {
+            MergePlanAction::Update { assignments } => {
+                super::write_checks::check_not_null_assignments(ctx, target, assignments)?;
+            }
+            MergePlanAction::Insert { columns, values } => {
+                super::write_checks::check_not_null_merge_insert(ctx, target, columns, values)?;
+            }
+            MergePlanAction::Delete | MergePlanAction::DoNothing => {}
+        }
+    }
     // The source is any SELECT: its WHERE, LIMIT and the rest of the
     // subquery hold, and its read policy applies. The whole source is read
     // before the first write, so no collection is written while it is read.

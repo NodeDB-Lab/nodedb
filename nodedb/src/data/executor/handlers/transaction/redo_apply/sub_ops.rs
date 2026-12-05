@@ -19,6 +19,7 @@ use crate::wal::{DocumentDeleteRedo, DocumentPutRedo, RedoSubRecord};
 pub(in crate::data::executor) enum RedoDocOp {
     Put {
         collection: String,
+        document_id: String,
         /// The post-image as MessagePack.
         value: Vec<u8>,
         surrogate: u32,
@@ -55,6 +56,7 @@ pub(super) fn document_op(sub: &RedoSubRecord) -> Option<RedoDocOp> {
     match RecordType::from_raw(sub.record_type) {
         Some(RecordType::Put) => DocumentPutRedo::decode(&sub.payload).map(|put| RedoDocOp::Put {
             collection: put.collection,
+            document_id: put.document_id,
             value: put.value,
             surrogate: put.surrogate,
             clone_copy: put.clone_copy,

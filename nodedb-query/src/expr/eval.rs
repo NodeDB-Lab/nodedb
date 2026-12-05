@@ -379,6 +379,99 @@ impl SqlExpr {
                 let is_null = v.is_null();
                 Ok(Value::Bool(if *negated { !is_null } else { is_null }))
             }
+
+            SqlExpr::QuantifiedCompare {
+                left,
+                op,
+                all,
+                right,
+            } => {
+                let lhs = left.eval_scope(scope, crs)?;
+                let rhs = right.eval_scope(scope, crs)?;
+                eval_quantified_compare(&lhs, *op, *all, &rhs)
+            }
         }
     }
+}
+
+/// Evaluate `lhs <op> ANY(rhs)` (`all = false`) or `lhs <op> ALL(rhs)`
+/// (`all = true`) with exact PostgreSQL three-valued NULL semantics.
+fn eval_quantified_compare(
+    lhs: &Value,
+    op: super::types::BinaryOp,
+    all: bool,
+    rhs: &Value,
+) -> Result<Value, EvalError> {
+    use super::types::BinaryOp;
+    if !matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+    ) {
+        return Err(EvalError::ArgumentType {
+            function: if all { "ALL" } else { "ANY" },
+            position: 2,
+            expected: "comparison operator",
+            got: "binary operator",
+        });
+    }
+    let items = match rhs {
+        Value::Null => return Ok(Value::Null),
+        Value::Array(items) => items,
+        other => {
+            return Err(EvalError::ArgumentType {
+                function: if all { "ALL" } else { "ANY" },
+                position: 2,
+                expected: "an array",
+                got: other.type_name(),
+            });
+        }
+    };
+    if items.is_empty() {
+        return Ok(Value::Bool(all));
+    }
+    let mut saw_null = false;
+    if let Some(decided) = eval_quantified_items(lhs, op, all, items, &mut saw_null)? {
+        return Ok(Value::Bool(decided));
+    }
+    Ok(if saw_null {
+        Value::Null
+    } else {
+        Value::Bool(all)
+    })
+}
+
+fn eval_quantified_items(
+    lhs: &Value,
+    op: super::types::BinaryOp,
+    all: bool,
+    items: &[Value],
+    saw_null: &mut bool,
+) -> Result<Option<bool>, EvalError> {
+    let flatten_nested = !matches!(lhs, Value::Array(_));
+    for elem in items {
+        if flatten_nested && let Value::Array(sub) = elem {
+            if let Some(decided) = eval_quantified_items(lhs, op, all, sub, saw_null)? {
+                return Ok(Some(decided));
+            }
+            continue;
+        }
+        match eval_binary_op(lhs, op, elem)? {
+            Value::Bool(b) => {
+                if !all && b {
+                    return Ok(Some(true));
+                }
+                if all && !b {
+                    return Ok(Some(false));
+                }
+            }
+            Value::Null => *saw_null = true,
+            _ => *saw_null = true,
+        }
+    }
+    Ok(None)
 }

@@ -68,6 +68,7 @@ impl DocConfigWire {
             .enforcement
             .materialized_sum_sources
             .sort_by(|a, b| sum_source_key(a).cmp(&sum_source_key(b)));
+        sorted.enforcement.check_constraints.sort();
         sorted.declared_columns.sort_by(|a, b| a.name.cmp(&b.name));
         sorted.vector_fields.sort();
         let encoded = zerompk::to_msgpack_vec(&sorted)
@@ -229,6 +230,15 @@ mod tests {
         w.vector_fields[0].1 = 5;
         variants.push(w);
 
+        let mut w = base();
+        w.enforcement
+            .check_constraints
+            .push(crate::physical_plan::CheckConstraintWire {
+                name: "chk_pos".into(),
+                check_sql: "NEW.x > 0".into(),
+            });
+        variants.push(w);
+
         for (i, variant) in variants.iter().enumerate() {
             assert_ne!(digest(variant), base_digest, "variant {i} kept the digest");
         }
@@ -236,11 +246,23 @@ mod tests {
 
     #[test]
     fn set_like_lists_in_another_order_give_one_digest() {
-        let mut reordered = base();
+        let mut ordered = base();
+        ordered.enforcement.check_constraints = vec![
+            crate::physical_plan::CheckConstraintWire {
+                name: "a".into(),
+                check_sql: "x > 0".into(),
+            },
+            crate::physical_plan::CheckConstraintWire {
+                name: "b".into(),
+                check_sql: "y > 0".into(),
+            },
+        ];
+        let mut reordered = ordered.clone();
         reordered.index_paths.reverse();
         reordered.declared_columns.reverse();
         reordered.vector_fields.reverse();
-        assert_eq!(digest(&reordered), digest(&base()));
+        reordered.enforcement.check_constraints.reverse();
+        assert_eq!(digest(&reordered), digest(&ordered));
     }
 
     /// The canonical bytes decode to the wire form they came from. The base

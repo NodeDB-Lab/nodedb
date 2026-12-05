@@ -80,4 +80,6 @@ pub struct VectorPrimaryUpdatePlan {
     pub returning: Option<crate::types::ResolvedReturning>,
     /// Resolved primary-key column name. See `Insert::primary_key`.
     pub primary_key: Option<String>,
+    /// Whether any `SET col = DEFAULT` evaluated a volatile default at plan time.
+    pub volatile_defaults: bool,
 }

@@ -349,7 +349,16 @@ pub(crate) fn calvin_answer(
     // One result set per RETURNING plan, as the per-task loop folds one per
     // task.
     let mut warnings = Vec::new();
-    let mut rows = fold.rows;
+    let mut rows: Vec<_> = fold
+        .rows
+        .into_iter()
+        .map(|shaped| {
+            crate::control::server::response_shape::frozen_answer::apply_announced_projection(
+                shaped,
+                exec.output_schema,
+            )
+        })
+        .collect();
     for shaped in &mut rows {
         if let Some(notice) = shaped.notice.take() {
             warnings.push(notice);

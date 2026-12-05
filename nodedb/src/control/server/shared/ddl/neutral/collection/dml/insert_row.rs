@@ -57,9 +57,9 @@ pub(super) async fn prepare_insert_row(
         fields.insert(field_def.name.clone(), typed);
     }
 
-    // General CHECK constraints (Control Plane enforcement, can have
-    // subqueries), after the BEFORE bodies and the sequence values.
-    if !coll_def.check_constraints.is_empty() {
+    // Subquery CHECK constraints (Control Plane enforcement), after the
+    // BEFORE bodies and sequence values. Simple CHECKs run on the Data Plane.
+    if coll_def.check_constraints.iter().any(|c| c.has_subquery) {
         crate::control::server::shared::check_constraint::enforce_check_constraints(
             state,
             identity,

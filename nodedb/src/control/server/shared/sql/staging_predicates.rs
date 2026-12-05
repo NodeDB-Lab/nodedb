@@ -196,15 +196,21 @@ fn kv_write_shape(op: &KvOp) -> Option<StagedWriteShape> {
         } => Some(StagedWriteShape::ConflictUpsert),
         KvOp::Delete { .. } => Some(StagedWriteShape::Delete),
         // Predicate DML: the row set resolves against BASE ∪ OVERLAY at
-        // statement time, the same shapes as Document `BulkUpdate`/`BulkDelete`.
-        KvOp::PredicateUpdate { .. } => Some(StagedWriteShape::Update),
+        // SQL `UPDATE` on a keyed KV row (`if_present: true`) reports an
+        // affected row count (`UPDATE 0` / `UPDATE 1`), like `PredicateUpdate`.
+        KvOp::FieldSet {
+            if_present: true, ..
+        }
+        | KvOp::PredicateUpdate { .. } => Some(StagedWriteShape::Update),
         KvOp::PredicateDelete { .. } => Some(StagedWriteShape::Delete),
         // These return a computed value, not a row count — forward the payload verbatim.
         KvOp::Incr { .. }
         | KvOp::IncrFloat { .. }
         | KvOp::Cas { .. }
         | KvOp::GetSet { .. }
-        | KvOp::FieldSet { .. }
+        | KvOp::FieldSet {
+            if_present: false, ..
+        }
         | KvOp::Transfer { .. }
         | KvOp::TransferItem { .. } => Some(StagedWriteShape::RawPayload),
         // Mutates TTL metadata in place, not Insert/Delete of the row itself.

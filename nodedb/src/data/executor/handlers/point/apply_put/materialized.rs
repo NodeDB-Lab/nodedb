@@ -25,6 +25,7 @@ use tracing::warn;
 pub(super) struct MaterializedDocumentPut<'a> {
     pub row: InstalledDocumentRow<'a>,
     pub installed: SharedInstalledDocument,
+    pub document_identity: Option<nodedb_types::RowIdentity>,
     pub index_text: bool,
     pub user_roles: &'a [String],
     pub enforce: bool,
@@ -41,6 +42,7 @@ impl CoreLoop {
         let MaterializedDocumentPut {
             row,
             installed,
+            document_identity,
             index_text,
             user_roles,
             enforce,
@@ -88,6 +90,7 @@ impl CoreLoop {
                     tid,
                     collection,
                     value,
+                    document_identity: document_identity.as_ref(),
                     old_value: &slot.predecessor,
                     user_roles,
                     period: PeriodCheck::live(resolved_targets),
@@ -146,6 +149,7 @@ impl CoreLoop {
                 tid,
                 collection,
                 value,
+                document_identity: document_identity.as_ref(),
                 old_value: &old_value,
                 user_roles,
                 period: PeriodCheck::live(resolved_targets),

@@ -303,6 +303,17 @@ impl CoreLoop {
         ) {
             return response;
         }
+        for (_, row) in &new_rows {
+            if let Err(e) = self.check_columnar_constraints(
+                task.request.database_id.as_u64(),
+                tid,
+                collection,
+                &schema,
+                row,
+            ) {
+                return self.response_error(task, e);
+            }
+        }
 
         // The key the pre-image carried names the base row a key-changing
         // update removes; recorded before the put below stages the surrogate.

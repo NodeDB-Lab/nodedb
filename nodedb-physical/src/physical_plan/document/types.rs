@@ -110,9 +110,36 @@ pub struct EnforcementOptions {
     /// body and validates REQUIRED, type and CHECK.
     #[serde(default)]
     pub type_guards: Vec<nodedb_types::TypeGuardFieldDef>,
+    /// Simple (non-subquery) table CHECK constraints evaluated by the Data
+    /// Plane against the resolved/merged post-image of every write.
+    #[serde(default)]
+    pub check_constraints: Vec<CheckConstraintWire>,
     /// The conversion that gave the catalog row its storage mode, if any.
     #[serde(default)]
     pub storage_conversion: Option<StorageConversion>,
+}
+
+/// Wire form of a simple (non-subquery) collection `CHECK` constraint.
+///
+/// Propagated from the catalog to the Data Plane so every write path evaluates
+/// the constraint against the actual post-image.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub struct CheckConstraintWire {
+    /// Constraint name, reported verbatim in violation messages.
+    pub name: String,
+    /// Raw SQL expression text (may carry `NEW.` column qualifiers).
+    pub check_sql: String,
 }
 
 impl EnforcementOptions {

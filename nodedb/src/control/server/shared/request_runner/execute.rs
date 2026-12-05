@@ -163,10 +163,15 @@ async fn run_attempt(
         .sessions
         .set_current_database(txn_ctx.session_id, req.database_id);
     if let Some(access) = access_mode {
-        txn_ctx.sessions.set_parameter(
+        txn_ctx
+            .sessions
+            .set_transaction_access_mode(txn_ctx.session_id, access);
+    } else if let Some((src_sessions, src_id)) = req.session_overrides
+        && src_sessions.is_read_only_transaction(src_id)
+    {
+        txn_ctx.sessions.set_transaction_access_mode(
             txn_ctx.session_id,
-            "transaction_access_mode".into(),
-            access.parameter_value().into(),
+            nodedb_sql::txn_control::AccessMode::ReadOnly,
         );
     }
 

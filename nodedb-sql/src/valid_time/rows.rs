@@ -6,8 +6,25 @@ use super::coerce::value_to_ms;
 use super::columns::ValidColumn;
 use super::error::ValidTimeWriteError;
 use crate::error::Result;
+use crate::planner::dml_helpers::ValuesCell;
 use crate::types::ValidInterval;
 use crate::types_expr::SqlValue;
+
+/// Remove `_ts_valid_from` / `_ts_valid_until` from every [`ValuesCell`] row of
+/// an insert into `collection`, and return one interval per row, in row order.
+pub(crate) fn extract_valid_cell_rows(
+    collection: &str,
+    rows: &mut [Vec<(String, ValuesCell)>],
+) -> Result<Vec<Option<ValidInterval>>> {
+    rows.iter_mut()
+        .map(|row| {
+            extract_valid_row_by(collection, row, |cell| match cell {
+                ValuesCell::Value(v) => v,
+                ValuesCell::Default => SqlValue::Null,
+            })
+        })
+        .collect()
+}
 
 /// Remove `_ts_valid_from` / `_ts_valid_until` from every row of an insert
 /// into `collection`, and return one interval per row, in row order.
@@ -15,18 +32,20 @@ use crate::types_expr::SqlValue;
 /// A row with neither column gets `None`. A row with `_ts_valid_from` alone
 /// is open-ended. A row with `_ts_valid_until` alone is refused, and so is a
 /// row whose bounds leave the interval empty.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn extract_valid_rows(
     collection: &str,
     rows: &mut [Vec<(String, SqlValue)>],
 ) -> Result<Vec<Option<ValidInterval>>> {
     rows.iter_mut()
-        .map(|row| extract_valid_row(collection, row))
+        .map(|row| extract_valid_row_by(collection, row, |value| value))
         .collect()
 }
 
-fn extract_valid_row(
+fn extract_valid_row_by<T>(
     collection: &str,
-    row: &mut Vec<(String, SqlValue)>,
+    row: &mut Vec<(String, T)>,
+    to_sql_value: impl Fn(T) -> SqlValue,
 ) -> Result<Option<ValidInterval>> {
     let mut from_ms = None;
     let mut until_ms = None;
@@ -34,10 +53,10 @@ fn extract_valid_row(
     for (name, value) in row.drain(..) {
         match ValidColumn::of(&name) {
             Some(column @ ValidColumn::From) => {
-                from_ms = Some(value_to_ms(collection, column, &value)?)
+                from_ms = Some(value_to_ms(collection, column, &to_sql_value(value))?)
             }
             Some(column @ ValidColumn::Until) => {
-                until_ms = Some(value_to_ms(collection, column, &value)?)
+                until_ms = Some(value_to_ms(collection, column, &to_sql_value(value))?)
             }
             None => kept.push((name, value)),
         }

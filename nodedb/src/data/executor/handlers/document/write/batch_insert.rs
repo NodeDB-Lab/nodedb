@@ -240,6 +240,7 @@ impl CoreLoop {
                     break;
                 }
             };
+            let prepared = prepared.with_identity(&row_identity);
             if let Err(error) = crate::data::executor::handlers::rls_write_gate::admit_installed_row(
                 rls_write_check,
                 prepared.installed(),

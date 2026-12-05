@@ -458,6 +458,12 @@ impl CoreLoop {
             | VectorDirectWriteIntent::Upsert => {}
         }
 
+        if let Err(e) =
+            self.check_vector_constraints(&ctx.coll_key, &fields, Some(&ctx.document_id))
+        {
+            return self.response_error(task, e);
+        }
+
         let (staged, sidecar) = match encode_staged_vector_row(vector, &fields) {
             Ok(encoded) => encoded,
             Err(e) => return self.response_error(task, e),

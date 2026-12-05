@@ -107,6 +107,7 @@ pub(super) fn projection_to_column(
                 | SqlExpr::Wildcard
                 | SqlExpr::IsNull { .. }
                 | SqlExpr::InList { .. }
+                | SqlExpr::QuantifiedCompare { .. }
                 | SqlExpr::Between { .. }
                 | SqlExpr::Like { .. }
                 | SqlExpr::ArrayLiteral(_) => infer_computed_expr_type(expr, types),
@@ -359,20 +360,6 @@ impl StarSide {
 
 /// Maps a projection list to an `OutputSchema` fragment using `types`.
 ///
-/// A `Star` / `QualifiedStar` in the projection sets `is_star` and expands
-/// into `ordered_cols`. The expansion is not marked expanded, so the shaper
-/// derives a star's columns from the rows.
-pub(super) fn schema_from_projection(
-    projection: &[Projection],
-    types: &HashMap<String, DdlColType>,
-    ordered_cols: &[OutputColumn],
-) -> OutputSchema {
-    let side = StarSide::single(ordered_cols.to_vec(), false);
-    schema_from_star_sides(projection, types, std::slice::from_ref(&side))
-}
-
-/// Maps a projection list to an `OutputSchema` fragment using `types`.
-///
 /// A `Star` expands into every side in `sides` order. A `QualifiedStar`
 /// expands into the sides its qualifier names. A star lists every column of
 /// its sides, even one an earlier entry already names, as PostgreSQL does.
@@ -550,7 +537,8 @@ mod tests {
                 alias: "c".to_string(),
             },
         ];
-        let schema = schema_from_projection(&projection, &types, &[]);
+        let schema =
+            schema_from_star_sides(&projection, &types, &[StarSide::single(Vec::new(), false)]);
         assert_eq!(schema.columns.len(), 3);
         assert_eq!(schema.columns[1].display_name, "n");
         assert_eq!(schema.columns[2].display_name, "c");

@@ -190,6 +190,8 @@ impl CoreLoop {
             let old_pk = key_columns.key_of(&row, collection)?;
             let new_row = assignments.apply(schema, row, &crs)?;
             admit_columnar_row(rls_write_check, &new_row, schema, tid, collection, &crs)?;
+            self.check_columnar_constraints(key.0.as_u64(), tid, collection, schema, &new_row)
+                .map_err(crate::Error::DataPlane)?;
             resolved.push((old_pk, new_row));
             Ok(())
         })?;

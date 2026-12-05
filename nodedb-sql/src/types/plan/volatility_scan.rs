@@ -35,6 +35,7 @@ pub fn expr_calls(expr: &SqlExpr, matches: &dyn Fn(&str) -> bool) -> bool {
                 || else_expr.as_deref().is_some_and(calls)
         }
         SqlExpr::InList { expr, list, .. } => calls(expr) || list.iter().any(calls),
+        SqlExpr::QuantifiedCompare { left, right, .. } => calls(left) || calls(right),
         SqlExpr::Between {
             expr, low, high, ..
         } => calls(expr) || calls(low) || calls(high),

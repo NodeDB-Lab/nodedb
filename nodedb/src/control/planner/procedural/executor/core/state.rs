@@ -71,6 +71,9 @@ pub struct StatementExecutor<'a> {
     /// SYNC AFTER body. The body's writes stage into it and commit with the
     /// statement.
     pub(super) joined: Option<&'a DmlTxnCtx<'a>>,
+    /// Enforce read-only transaction checks (`25006`) on statements executed
+    /// inside this procedural executor.
+    pub(super) read_only: bool,
 }
 
 /// Control flow signal from statement execution.
@@ -141,7 +144,14 @@ impl<'a> StatementExecutor<'a> {
             cross_shard_origin: None,
             applied_key: None,
             joined: None,
+            read_only: false,
         }
+    }
+
+    /// Run as a read-only transaction block (refusing writes with `25006`).
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
     }
 
     /// Run as a server-run body: one transaction, committed at the end of

@@ -269,6 +269,7 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
             target_keys,
             returning,
             primary_key,
+            volatile_defaults: _,
         }) => visitor.vector_primary_update(VectorPrimaryUpdateVisitArgs {
             collection,
             field,

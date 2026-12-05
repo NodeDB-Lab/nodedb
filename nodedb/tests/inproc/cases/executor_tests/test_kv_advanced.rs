@@ -489,8 +489,10 @@ fn kv_field_get_and_set() {
             key: b"u1".to_vec(),
             updates: vec![(
                 "region".into(),
-                nodedb_types::value_to_msgpack(&nodedb_types::Value::String("eu-west".into()))
-                    .unwrap(),
+                nodedb_physical::physical_plan::UpdateValue::Literal(
+                    nodedb_types::value_to_msgpack(&nodedb_types::Value::String("eu-west".into()))
+                        .unwrap(),
+                ),
             )],
             surrogate: nodedb_test_support::kv_rows::kv_row_surrogate(b"u1".as_ref()),
             // HSET semantics: an absent key is created.

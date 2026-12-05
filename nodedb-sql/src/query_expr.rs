@@ -284,6 +284,18 @@ fn convert<E: From<SqlError>>(
         }
         .into()),
 
+        SExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => Ok(QExpr::QuantifiedCompare {
+            left: Box::new(convert(left, source_refs, qualified, resolve)?),
+            op: convert_binary_op(*op)?,
+            all: *all,
+            right: Box::new(convert(right, source_refs, qualified, resolve)?),
+        }),
+
         SExpr::Wildcard => Err(SqlError::Unsupported {
             detail: "a wildcard has no expression form here".to_string(),
         }

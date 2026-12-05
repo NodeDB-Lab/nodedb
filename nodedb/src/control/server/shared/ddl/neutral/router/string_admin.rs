@@ -19,6 +19,7 @@ use super::super::service_account;
 use super::super::system_ddl;
 use super::super::tenant;
 use super::super::user;
+use super::read_only::read_only_ddl_error;
 
 pub(super) async fn try_string(
     state: &SharedState,
@@ -26,6 +27,7 @@ pub(super) async fn try_string(
     sql: &str,
     upper: &str,
     database_id: DatabaseId,
+    read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
     // String-recognized user/role families. `DROP USER` parses into a typed
     // `AuthStmt::DropUser` that carries no `if_exists` flag (so it mishandles
@@ -34,14 +36,23 @@ pub(super) async fn try_string(
     // raw token slice, before the parse gate, with token-based
     // `strip_if_exists` / `strip_if_not_exists` handling.
     if upper.starts_with("DROP USER ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP USER")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(user::drop_user(state, identity, &parts).await);
     }
     if upper.starts_with("CREATE ROLE ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE ROLE")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(role::create_role(state, identity, &parts).await);
     }
     if upper.starts_with("DROP ROLE ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP ROLE")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(role::drop_role(state, identity, &parts).await);
     }
@@ -51,14 +62,23 @@ pub(super) async fn try_string(
     // string prefix, before the parse gate, with token-based
     // `IF [NOT] EXISTS` stripping.
     if upper.starts_with("CREATE SERVICE ACCOUNT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE SERVICE ACCOUNT")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(service_account::create_service_account(state, identity, &parts).await);
     }
     if upper.starts_with("DROP SERVICE ACCOUNT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP SERVICE ACCOUNT")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(service_account::drop_service_account(state, identity, &parts).await);
     }
     if upper.starts_with("ALTER SERVICE ACCOUNT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ALTER SERVICE ACCOUNT")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(
             service_account::alter_service_account_set_databases(state, identity, &parts).await,
@@ -72,10 +92,16 @@ pub(super) async fn try_string(
     // precedes the emergency `BLACKLIST AUTH USERS WHERE` handler, which it
     // shadows.
     if upper.starts_with("CREATE API KEY ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE API KEY")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(apikey::create_api_key(state, identity, &parts).await);
     }
     if upper.starts_with("REVOKE API KEY ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("REVOKE API KEY")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(apikey::revoke_api_key(state, identity, &parts).await);
     }
@@ -88,10 +114,16 @@ pub(super) async fn try_string(
         return Some(apikey::list_api_keys(state, identity, &parts));
     }
     if upper.starts_with("CREATE AUTH KEY ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE AUTH KEY")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(auth_key::create_auth_key(state, identity, &parts));
     }
     if upper.starts_with("ROTATE AUTH KEY ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ROTATE AUTH KEY")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(auth_key::rotate_auth_key(state, identity, &parts));
     }
@@ -100,10 +132,16 @@ pub(super) async fn try_string(
         return Some(auth_key::list_auth_keys(state, identity, &parts));
     }
     if upper.starts_with("DEACTIVATE AUTH USER ") || upper.starts_with("ALTER AUTH USER ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ALTER AUTH USER")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(auth_user::handle_auth_user(state, identity, &parts));
     }
     if upper.starts_with("PURGE AUTH USERS ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("PURGE AUTH USERS")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(auth_user::purge_auth_users(state, identity, &parts));
     }
@@ -112,10 +150,16 @@ pub(super) async fn try_string(
         return Some(auth_user::show_auth_users(state, identity, &parts));
     }
     if upper.starts_with("BLACKLIST ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("BLACKLIST")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(blacklist::handle_blacklist(state, identity, &parts));
     }
     if upper.starts_with("UNBLACKLIST ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("UNBLACKLIST")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(blacklist::handle_unblacklist(state, identity, &parts));
     }
@@ -146,6 +190,9 @@ pub(super) async fn try_string(
     // either the typed `IN DATABASE` variant or a `42601` parse error. A
     // neutral string prefix for them will be unreachable and break parity.
     if upper.starts_with("CREATE TENANT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE TENANT")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(tenant::create_tenant(state, identity, &parts).await);
     }
@@ -155,14 +202,23 @@ pub(super) async fn try_string(
             && parts[3].eq_ignore_ascii_case("IN")
             && parts[4].eq_ignore_ascii_case("DATABASE");
         if !is_in_database_form {
+            if read_only {
+                return Some(Err(read_only_ddl_error("ALTER TENANT")));
+            }
             return Some(tenant::alter_tenant(state, identity, database_id, &parts).await);
         }
     }
     if upper.starts_with("DROP TENANT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP TENANT")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(tenant::drop_tenant(state, identity, &parts).await);
     }
     if upper.starts_with("PURGE TENANT ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("PURGE TENANT")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(tenant::purge_tenant(state, identity, database_id, &parts).await);
     }
@@ -175,14 +231,23 @@ pub(super) async fn try_string(
     // intentionally kept after the `BLACKLIST ` guard, so `bulk_blacklist`
     // stays unreachable.
     if upper.starts_with("EMERGENCY LOCKDOWN") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("EMERGENCY LOCKDOWN")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(emergency_ddl::emergency_lockdown(state, identity, &parts));
     }
     if upper.starts_with("EMERGENCY UNLOCK") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("EMERGENCY UNLOCK")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(emergency_ddl::emergency_unlock(state, identity, &parts));
     }
     if upper.starts_with("BLACKLIST AUTH USERS WHERE") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("BLACKLIST")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(emergency_ddl::bulk_blacklist(state, identity, &parts));
     }
@@ -192,6 +257,9 @@ pub(super) async fn try_string(
     // the raw token slice, before the parse gate, with `parts`-based field /
     // value extraction.
     if upper.starts_with("ALTER SYSTEM ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("ALTER SYSTEM")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(system_ddl::alter_system(state, identity, &parts));
     }

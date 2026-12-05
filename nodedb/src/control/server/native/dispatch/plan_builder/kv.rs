@@ -181,7 +181,14 @@ pub(crate) async fn build_field_set(
         .ok_or_else(|| crate::Error::BadRequest {
             detail: "missing 'updates'".to_string(),
         })?
-        .clone();
+        .iter()
+        .map(|(field, bytes)| {
+            (
+                field.clone(),
+                nodedb_physical::physical_plan::UpdateValue::Literal(bytes.clone()),
+            )
+        })
+        .collect();
     let surrogate = super::helpers::assign_surrogate(ctx, collection, &key).await?;
 
     Ok(PhysicalPlan::Kv(KvOp::FieldSet {

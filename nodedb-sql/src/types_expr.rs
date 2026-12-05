@@ -138,6 +138,14 @@ pub enum SqlExpr {
     },
     /// Array literal: `ARRAY[1.0, 2.0, 3.0]`
     ArrayLiteral(Vec<SqlExpr>),
+    /// Quantified comparison: `left <op> ANY(right)` (`all = false`) or
+    /// `left <op> ALL(right)` (`all = true`).
+    QuantifiedCompare {
+        left: Box<SqlExpr>,
+        op: BinaryOp,
+        all: bool,
+        right: Box<SqlExpr>,
+    },
 }
 
 /// Binary operators.

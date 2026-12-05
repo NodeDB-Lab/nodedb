@@ -136,6 +136,16 @@ impl CoreLoop {
         ) {
             return self.response_error(task, error);
         }
+        if let Err(error) = self.check_timeseries_ilp_constraints(
+            task.request.database_id.as_u64(),
+            tid.as_u64(),
+            collection.as_str(),
+            parsed.lines(),
+            time_key.as_deref(),
+            now_ms,
+        ) {
+            return self.response_error(task, error);
+        }
         // A value a declared DECIMAL, UUID or BOOLEAN column does not take
         // refuses the statement before any row is resolved.
         if let Err(error) = self.admit_declared_ts_values(

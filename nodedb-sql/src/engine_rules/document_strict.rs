@@ -100,6 +100,7 @@ impl EngineRules for StrictRules {
             filters: p.filters,
             target_keys: p.target_keys,
             returning: p.returning,
+            volatile_defaults: p.volatile_defaults,
         }])
     }
 

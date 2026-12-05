@@ -208,6 +208,7 @@ impl NodeDbPgHandler {
                     tenant_id,
                     database_id,
                     session_id,
+                    projection,
                 },
             );
         }
@@ -270,6 +271,7 @@ impl NodeDbPgHandler {
                 tenant_id,
                 database_id,
                 session_id,
+                projection,
             },
         )
     }
@@ -290,6 +292,7 @@ impl NodeDbPgHandler {
             tenant_id,
             database_id,
             session_id,
+            projection,
         } = shaping;
         // The session takes the sequence values the frozen RETURNING rows
         // drew, as the single-shard dispatch loop's evaluation records them,
@@ -300,7 +303,8 @@ impl NodeDbPgHandler {
             self.sessions.sequence_values(session_id),
             write_database,
             tenant_id,
-        );
+        )
+        .with_read_only(self.sessions.is_read_only_transaction(session_id));
         let plans: Vec<&crate::bridge::envelope::PhysicalPlan> =
             tasks.iter().map(|task| &task.plan).collect();
         let fold = fold_calvin_batch(&plans, apply_resp, &CalvinFoldCtx { session: &session })
@@ -318,6 +322,10 @@ impl NodeDbPgHandler {
         // its tasks' rows.
         let mut has_rows = false;
         if let Some(shaped) = CalvinBatchFold::one_result_set(fold.rows) {
+            let shaped =
+                crate::control::server::response_shape::frozen_answer::apply_announced_projection(
+                    shaped, projection,
+                );
             has_rows = true;
             let (response, notice) = super::super::shape_encode::shaped_returning_query_response(
                 shaped,
@@ -347,4 +355,6 @@ struct CalvinBatchShaping<'a> {
     database_id: DatabaseId,
     /// The session that takes the sequence values the RETURNING rows drew.
     session_id: SessionId,
+    /// Announced output columns/types for `RETURNING` projections.
+    projection: Option<&'a crate::control::server::response_shape::schema::OutputSchema>,
 }

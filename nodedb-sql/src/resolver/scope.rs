@@ -103,4 +103,12 @@ impl ColumnScope<'_> {
             Self::Relations(scope) => scope.allows_cp_functions(),
         }
     }
+
+    /// Whether `column` names a declared column or output alias in this scope.
+    pub fn has_declared_or_output_column(&self, column: &str) -> bool {
+        match self {
+            Self::Unchecked => false,
+            Self::Relations(scope) => scope.has_declared_or_output_column(column),
+        }
+    }
 }

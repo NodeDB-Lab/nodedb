@@ -460,14 +460,13 @@ mod tests {
             "ARRAY[1.0, 2, 3.5]",
             &nodedb_crs::CrsContext::builtin_only(),
         );
-        let exact = |text: &str| nodedb_types::Value::Decimal(text.parse().expect("decimal"));
 
         assert_eq!(
             value,
             Ok(nodedb_types::Value::Array(vec![
-                exact("1.0"),
+                nodedb_types::Value::Float(1.0),
                 nodedb_types::Value::Integer(2),
-                exact("3.5"),
+                nodedb_types::Value::Float(3.5),
             ]))
         );
     }

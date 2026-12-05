@@ -17,7 +17,7 @@ use crate::control::server::shared::session::{DmlTxnCtx, TransactionState};
 use crate::control::server::shared::statement_exec::{
     AtomicRoute, AtomicStatement, StatementExec, route_atomic_statement,
 };
-use crate::control::server::shared::write_admission::plan_is_write;
+use crate::control::server::shared::write_admission::{plan_is_write, plan_write_command};
 
 use super::sql::resp;
 use super::sql_fold::{answer_to_native, statement_error_to_native};
@@ -112,6 +112,19 @@ pub(super) async fn execute_planned(
     let output_schema = admission.output_schema;
     if admission.tasks.is_empty() {
         return resp(NativeResponse::status_row(seq, "OK"));
+    }
+    if ctx.sessions.is_read_only_transaction(ctx.peer_addr)
+        && let Some(statement) = admission
+            .tasks
+            .iter()
+            .find_map(|task| plan_write_command(&task.plan))
+    {
+        return resp(error_to_native(
+            seq,
+            &crate::Error::ReadOnlyTransaction {
+                statement: statement.to_owned(),
+            },
+        ));
     }
 
     // The shared atomic routes, the ones every protocol takes: the implicit

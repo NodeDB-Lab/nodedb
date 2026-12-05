@@ -138,6 +138,12 @@ impl CompiledDefault {
         Ok(sql_value_to_ndb(coerced))
     }
 
+    /// Evaluate to one SQL planner literal. `catalog` resolves `nextval` and `currval`.
+    pub fn evaluate_sql(&self, catalog: &dyn SqlCatalog) -> crate::Result<SqlValue> {
+        let evaluated = self.evaluate(catalog)?;
+        default_value_to_sql(&self.column, evaluated)
+    }
+
     /// Evaluate to one value. `catalog` resolves `nextval` and `currval`.
     ///
     /// Takes no expression text, so the per-row path cannot re-parse.
@@ -213,6 +219,11 @@ impl ColumnDefaults {
         self.defaults.is_empty()
     }
 
+    /// Look up the compiled DEFAULT declared for `column`, if any.
+    pub fn default_for(&self, column: &str) -> Option<&CompiledDefault> {
+        self.defaults.iter().find(|d| d.column == column)
+    }
+
     /// Fill in every column of `row` that declares a DEFAULT and the statement
     /// omitted.
     ///
@@ -235,8 +246,7 @@ impl ColumnDefaults {
             if row.iter().any(|(name, _)| name == default.column()) {
                 continue;
             }
-            let evaluated = default.evaluate(catalog)?;
-            let value = default_value_to_sql(default.column(), evaluated)?;
+            let value = default.evaluate_sql(catalog)?;
             volatile |= default.is_volatile();
             row.push((default.column().to_string(), value));
         }

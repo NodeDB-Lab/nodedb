@@ -486,7 +486,10 @@ mod tests {
             declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cache"),
             key: b"k".to_vec(),
-            updates: vec![("field".to_owned(), b"v".to_vec())],
+            updates: vec![(
+                "field".to_owned(),
+                nodedb_physical::physical_plan::UpdateValue::Literal(b"v".to_vec()),
+            )],
             surrogate: Surrogate::new(1),
             if_present: false,
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),

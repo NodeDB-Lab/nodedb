@@ -408,3 +408,124 @@ fn is_distinct_from_over_columns() {
         );
     }
 }
+
+#[test]
+fn quantified_compare_any_all_three_valued_logic() {
+    let qc = |left: Value, op: BinaryOp, all: bool, right: Value| SqlExpr::QuantifiedCompare {
+        left: Box::new(SqlExpr::Literal(left)),
+        op,
+        all,
+        right: Box::new(SqlExpr::Literal(right)),
+    };
+    let eval = |e: SqlExpr| e.eval(&doc(), &crs()).unwrap();
+    let arr = |items: Vec<Value>| Value::Array(items);
+
+    let with_null = arr(vec![Value::Integer(1), Value::Null]);
+    assert_eq!(
+        eval(qc(
+            Value::Integer(1),
+            BinaryOp::Eq,
+            false,
+            with_null.clone()
+        )),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval(qc(
+            Value::Integer(2),
+            BinaryOp::Eq,
+            false,
+            with_null.clone()
+        )),
+        Value::Null
+    );
+    assert_eq!(
+        eval(SqlExpr::logical_not(qc(
+            Value::Integer(1),
+            BinaryOp::Eq,
+            false,
+            with_null.clone()
+        ))),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        eval(SqlExpr::logical_not(qc(
+            Value::Integer(2),
+            BinaryOp::Eq,
+            false,
+            with_null.clone()
+        ))),
+        Value::Null
+    );
+
+    assert_eq!(
+        eval(qc(Value::Null, BinaryOp::Eq, false, arr(vec![]))),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        eval(qc(Value::Null, BinaryOp::Eq, true, arr(vec![]))),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval(qc(Value::Integer(1), BinaryOp::Eq, false, Value::Null)),
+        Value::Null
+    );
+    assert_eq!(
+        eval(qc(Value::Integer(1), BinaryOp::Eq, true, Value::Null)),
+        Value::Null
+    );
+
+    let nums = arr(vec![Value::Integer(2), Value::Integer(4)]);
+    assert_eq!(
+        eval(qc(Value::Integer(3), BinaryOp::Gt, false, nums.clone())),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval(qc(Value::Integer(3), BinaryOp::Gt, true, nums)),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        eval(qc(
+            Value::Integer(1),
+            BinaryOp::NotEq,
+            true,
+            with_null.clone()
+        )),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        eval(qc(Value::Integer(2), BinaryOp::NotEq, true, with_null)),
+        Value::Null
+    );
+    assert_eq!(
+        eval(qc(
+            Value::Integer(3),
+            BinaryOp::NotEq,
+            true,
+            arr(vec![Value::Integer(1), Value::Integer(2)])
+        )),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval(qc(
+            Value::Integer(3),
+            BinaryOp::Eq,
+            false,
+            arr(vec![
+                arr(vec![Value::Integer(1), Value::Integer(2)]),
+                arr(vec![Value::Integer(3), Value::Integer(4)])
+            ])
+        )),
+        Value::Bool(true)
+    );
+
+    let node = qc(
+        Value::Integer(1),
+        BinaryOp::GtEq,
+        true,
+        arr(vec![Value::Integer(1)]),
+    );
+    let encoded = zerompk::to_msgpack_vec(&node).unwrap();
+    let decoded: SqlExpr = zerompk::from_msgpack(&encoded).unwrap();
+    assert_eq!(decoded, node);
+}

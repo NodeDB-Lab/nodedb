@@ -33,6 +33,8 @@ pub(in super::super) fn convert_kv_insert(
     let collection_key = ctx.collection_key(collection);
     let coll_qualified = super::super::convert::db_qualified(ctx.database_id, collection);
     let qualified_collection = nodedb_types::QualifiedCollection::new(ctx.database_id, collection);
+    super::write_checks::check_not_null_kv_entries(ctx, collection, entries)?;
+    super::write_checks::check_not_null_assignments(ctx, collection, on_conflict_updates)?;
     let collection = coll_qualified.as_str();
     // The conflict branch merges the assignments into the body stored under
     // the row's key, and a named key column is a copy of that key in the

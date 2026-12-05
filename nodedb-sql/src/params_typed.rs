@@ -8,7 +8,9 @@
 //! spells it as a typed literal. The resolver reads both back through the
 //! typed-literal rule, so the bound value keeps its type.
 
-use sqlparser::ast::{DataType, Expr, TimezoneInfo, TypedString, Value, ValueWithSpan};
+use sqlparser::ast::{
+    Array, DataType, Expr, TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan,
+};
 use sqlparser::tokenizer::Span;
 
 use crate::params::ParamValue;
@@ -58,7 +60,8 @@ pub(crate) fn placeholder_to_typed(
     // expression their SQL text spells, as is a non-finite float
     // (`'NaN'::FLOAT8`).
     let spelled = match param {
-        ParamValue::Duration(_) | ParamValue::Array(_) | ParamValue::Object(_) => true,
+        ParamValue::Duration(_) | ParamValue::Object(_) => true,
+        ParamValue::Array(items) => return Some(array_param_to_expr(items, span)),
         ParamValue::Float64(f) => !f.is_finite(),
         _ => false,
     };
@@ -117,6 +120,94 @@ fn parse_expr_text(text: &str) -> Option<Expr> {
         .ok()?
         .parse_expr()
         .ok()
+}
+
+/// Build an AST `Expr::Array` directly from `items` so empty arrays,
+/// negative numbers, special strings, NULLs, and nested arrays bind without
+/// text-roundtrip parsing.
+fn array_param_to_expr(items: &[ParamValue], span: Span) -> Expr {
+    let elem = items
+        .iter()
+        .map(|item| param_to_ast_expr(item, span))
+        .collect();
+    Expr::Array(Array { elem, named: true })
+}
+
+fn param_to_ast_expr(param: &ParamValue, span: Span) -> Expr {
+    let spanned = |value| Expr::Value(ValueWithSpan { value, span });
+    let number = |text: String| spanned(Value::Number(text, false));
+    let neg = |inner: Expr| Expr::UnaryOp {
+        op: UnaryOperator::Minus,
+        expr: Box::new(inner),
+    };
+    let typed = |data_type, text| {
+        Expr::TypedString(TypedString {
+            data_type,
+            value: ValueWithSpan {
+                value: Value::SingleQuotedString(text),
+                span,
+            },
+            uses_odbc_syntax: false,
+        })
+    };
+    match param {
+        ParamValue::Null | ParamValue::IntNull(_) => spanned(Value::Null),
+        ParamValue::Bool(b) => spanned(Value::Boolean(*b)),
+        ParamValue::Int64(n) => {
+            if *n < 0 {
+                neg(number(n.unsigned_abs().to_string()))
+            } else {
+                number(n.to_string())
+            }
+        }
+        ParamValue::Int32(n) => {
+            let n = i64::from(*n);
+            if n < 0 {
+                neg(number(n.unsigned_abs().to_string()))
+            } else {
+                number(n.to_string())
+            }
+        }
+        ParamValue::Int16(n) => {
+            let n = i64::from(*n);
+            if n < 0 {
+                neg(number(n.unsigned_abs().to_string()))
+            } else {
+                number(n.to_string())
+            }
+        }
+        ParamValue::Float64(f) => {
+            if !f.is_finite() {
+                parse_expr_text(&float_literal_text(*f)).unwrap_or_else(|| spanned(Value::Null))
+            } else if *f < 0.0 {
+                neg(number(format!("{:e}", f.abs())))
+            } else {
+                number(format!("{f:e}"))
+            }
+        }
+        ParamValue::Decimal(d) => typed(
+            DataType::Numeric(sqlparser::ast::ExactNumberInfo::None),
+            d.to_string(),
+        ),
+        ParamValue::Text(s) => spanned(Value::SingleQuotedString(s.clone())),
+        ParamValue::Timestamp(dt) => typed(
+            DataType::Timestamp(None, TimezoneInfo::None),
+            dt.to_iso8601(),
+        ),
+        ParamValue::Timestamptz(dt) => {
+            typed(DataType::Timestamp(None, TimezoneInfo::Tz), dt.to_iso8601())
+        }
+        ParamValue::Uuid(u) => typed(DataType::Uuid, u.clone()),
+        ParamValue::Bytes(b) => typed(
+            DataType::Bytea,
+            nodedb_types::bytea_text::format_bytea_hex(b),
+        ),
+        ParamValue::Duration(_) | ParamValue::Object(_) => {
+            parse_expr_text(&crate::params_composite::param_sql_text(param))
+                .unwrap_or_else(|| spanned(Value::Null))
+        }
+        ParamValue::Array(items) => array_param_to_expr(items, span),
+    }
 }
 
 /// The SQL text of a float parameter.
@@ -332,5 +423,29 @@ mod tests {
                 other => panic!("a literal, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn array_params_bind_directly_for_empty_negative_null_and_quoted_text() {
+        let bound_arr = |param: ParamValue| {
+            let mut stmts = parse_sql("SELECT * FROM t WHERE id = ANY($1)").unwrap();
+            bind_params(&mut stmts[0], &[param]);
+            stmts[0].to_string()
+        };
+        assert_eq!(
+            bound_arr(ParamValue::Array(vec![])),
+            "SELECT * FROM t WHERE id = ANY(ARRAY[])"
+        );
+        let neg = bound_arr(ParamValue::Array(vec![
+            ParamValue::Int32(-1),
+            ParamValue::Null,
+            ParamValue::Int32(3),
+        ]));
+        assert_eq!(neg, "SELECT * FROM t WHERE id = ANY(ARRAY[-1, NULL, 3])");
+        let quoted = bound_arr(ParamValue::Array(vec![
+            ParamValue::Text("a,b".into()),
+            ParamValue::Text("it's".into()),
+        ]));
+        assert!(quoted.contains("ARRAY['a,b', 'it''s']"), "{quoted}");
     }
 }

@@ -183,6 +183,7 @@ pub fn dispatch<V: PlanVisitor>(visitor: &mut V, plan: &SqlPlan) -> Result<V::Ou
             filters,
             target_keys,
             returning,
+            volatile_defaults: _,
         } => visitor.update(UpdateVisitArgs {
             collection,
             engine: *engine,

@@ -41,6 +41,16 @@ impl CoreLoop {
             ));
         }
 
+        if let Err(e) = self.check_kv_constraints(
+            params.did,
+            params.tid,
+            params.collection,
+            params.value,
+            params.key,
+        ) {
+            return Err(self.response_error(task, e));
+        }
+
         // See `CoreLoop::kv_ttl_now_ms` for the precedence this resolves.
         let now_ms: u64 = self.kv_ttl_now_ms(task);
         let search_target = KvSearchTarget::new(params.did, params.tid, params.collection);
@@ -164,6 +174,10 @@ impl CoreLoop {
             return self.response_error(task, kv_duplicate_key(collection, key));
         }
 
+        if let Err(e) = self.check_kv_constraints(did, tid, collection, value, key) {
+            return self.response_error(task, e);
+        }
+
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);
         if let Err(e) = self.kv_engine.put(crate::engine::kv::KvPutParams {
@@ -267,6 +281,10 @@ impl CoreLoop {
                 );
             }
             return self.response_affected(task, 0);
+        }
+
+        if let Err(e) = self.check_kv_constraints(did, tid, collection, value, key) {
+            return self.response_error(task, e);
         }
 
         let search_target = KvSearchTarget::new(did, tid, collection);

@@ -68,6 +68,10 @@ pub(super) fn validate_deterministic(expr: &SqlExpr) -> Result<(), ExprParseErro
             validate_deterministic(b)
         }
         SqlExpr::IsNull { expr, .. } => validate_deterministic(expr),
+        SqlExpr::QuantifiedCompare { left, right, .. } => {
+            validate_deterministic(left)?;
+            validate_deterministic(right)
+        }
         SqlExpr::Column(_)
         | SqlExpr::Literal(_)
         | SqlExpr::OldColumn(_)
@@ -128,6 +132,10 @@ pub(super) fn collect_columns(expr: &SqlExpr, deps: &mut Vec<String>) {
             collect_columns(b, deps);
         }
         SqlExpr::IsNull { expr, .. } => collect_columns(expr, deps),
+        SqlExpr::QuantifiedCompare { left, right, .. } => {
+            collect_columns(left, deps);
+            collect_columns(right, deps);
+        }
         SqlExpr::Literal(_) | SqlExpr::OldColumn(_) | SqlExpr::ExcludedColumn(_) => {}
     }
 }

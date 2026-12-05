@@ -301,7 +301,7 @@ pub(super) fn drop_index(collection: &str, field: &str) -> ReplicatedWrite {
 pub(super) fn field_set(
     target: WireTarget<'_>,
     key: &[u8],
-    updates: &[(String, Vec<u8>)],
+    updates: &[(String, UpdateValue)],
     surrogate: u32,
     if_present: bool,
     returning: WireReturning<'_>,

@@ -160,12 +160,14 @@ impl CoreLoop {
                 )
             };
             let prepared = prepared.and_then(|prepared| {
+                let row_identity = crate::engine::document::store::RowIdentity::from_user_key(
+                    document_id.as_str(),
+                );
+                let prepared = prepared.with_identity(&row_identity);
                 crate::data::executor::handlers::rls_write_gate::admit_installed_row(
                     rls_write_check,
                     prepared.installed(),
-                    &crate::engine::document::store::RowIdentity::from_user_key(
-                        document_id.as_str(),
-                    ),
+                    &row_identity,
                     &self.identity_column(db_id, tid, collection.as_str()),
                     tid,
                     collection.as_str(),

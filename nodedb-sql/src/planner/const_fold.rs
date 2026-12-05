@@ -149,6 +149,30 @@ pub fn fold_constant_scoped(
                 None => Ok(None),
             }
         }
+        SqlExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => {
+            let (Some(l), Some(r)) = (
+                fold_constant_scoped(left, registry, scope, crs)?,
+                fold_constant_scoped(right, registry, scope, crs)?,
+            ) else {
+                return Ok(None);
+            };
+            let expr = nodedb_query::expr::SqlExpr::QuantifiedCompare {
+                left: Box::new(nodedb_query::expr::SqlExpr::Literal(sql_to_ndb_value(l))),
+                op: crate::query_expr::convert_binary_op(*op)?,
+                all: *all,
+                right: Box::new(nodedb_query::expr::SqlExpr::Literal(sql_to_ndb_value(r))),
+            };
+            let empty = nodedb_types::Value::Object(std::collections::HashMap::new());
+            match expr.eval(&empty, crs) {
+                Ok(v) => Ok(Some(ndb_to_sql_value(v))),
+                Err(e) => eval_failure(e),
+            }
+        }
         _ => Ok(None),
     }
 }

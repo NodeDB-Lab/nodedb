@@ -114,7 +114,13 @@ impl QueryContext {
         // only from it, so the adapter must know which session is planning.
         // `Arc` because the converters evaluate column DEFAULTs that read the
         // catalog — `nextval` and `currval` — after planning returns.
-        let catalog = Arc::new(catalog.with_session_sequences(self.session_sequences()));
+        let catalog = Arc::new(
+            catalog
+                .with_session_sequences(self.session_sequences())
+                .with_read_only_transaction(
+                    purpose != PlanningPurpose::Metadata && self.read_only_transaction(),
+                ),
+        );
         let plans = nodedb_sql::plan_sql(sql, catalog.as_ref())
             .map_err(|e| map_plan_error(e, tenant_id))?;
         // Fold catalog-dependent cast expressions (::regclass, ::regtype) to
@@ -134,6 +140,14 @@ impl QueryContext {
             })
             .collect::<nodedb_sql::Result<_>>()
             .map_err(|error| map_plan_error(error, tenant_id))?;
+        if purpose == PlanningPurpose::Execute
+            && self.read_only_transaction()
+            && let Some(statement) = super::read_only_sql_plan::sql_plan_write_command(&plans)
+        {
+            return Err(crate::Error::ReadOnlyTransaction {
+                statement: statement.to_owned(),
+            });
+        }
         let version_set = catalog.take_recorded_versions();
         let (output_schema, _returning) =
             resolve_returning_and_output_schema(&plans, catalog.as_ref(), database_id, tenant_id)?;
@@ -309,7 +323,8 @@ impl QueryContext {
         let catalog = Arc::new(
             inputs
                 .build_adapter(tenant_id.as_u64(), database_id)
-                .with_session_sequences(self.session_sequences()),
+                .with_session_sequences(self.session_sequences())
+                .with_read_only_transaction(self.read_only_transaction()),
         );
         let raw_plans = nodedb_sql::plan_sql_with_params(sql, params, catalog.as_ref())
             .map_err(|error| map_plan_error(error, tenant_id))?;
@@ -327,6 +342,13 @@ impl QueryContext {
             })
             .collect::<nodedb_sql::Result<_>>()
             .map_err(|error| map_plan_error(error, tenant_id))?;
+        if self.read_only_transaction()
+            && let Some(statement) = super::read_only_sql_plan::sql_plan_write_command(&plans)
+        {
+            return Err(crate::Error::ReadOnlyTransaction {
+                statement: statement.to_owned(),
+            });
+        }
         let (output_schema, _returning) =
             resolve_returning_and_output_schema(&plans, catalog.as_ref(), database_id, tenant_id)?;
         let mut tasks = self

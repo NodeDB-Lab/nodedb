@@ -93,7 +93,9 @@ impl PlanAccessors {
             | SqlExpr::Literal(_)
             | SqlExpr::OldColumn(_)
             | SqlExpr::ExcludedColumn(_) => {}
-            SqlExpr::BinaryOp { left, right, .. } | SqlExpr::NullIf(left, right) => {
+            SqlExpr::BinaryOp { left, right, .. }
+            | SqlExpr::NullIf(left, right)
+            | SqlExpr::QuantifiedCompare { left, right, .. } => {
                 self.collect(left);
                 self.collect(right);
             }

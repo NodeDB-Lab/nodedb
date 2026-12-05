@@ -152,6 +152,13 @@ impl CoreLoop {
             })
             .map_err(ErrorCode::from)?
             .stored;
+        self.check_stored_document_constraints(
+            &config_key,
+            &stored_image,
+            ctx.strict_schema.as_ref(),
+            Some(&document_identity),
+            &ctx.identity_column,
+        )?;
         let response_payload = resolved_response_payload(
             returning,
             rls_filters,

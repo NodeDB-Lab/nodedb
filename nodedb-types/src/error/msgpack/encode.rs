@@ -154,6 +154,9 @@ impl ToMessagePack for ErrorDetails {
             ErrorDetails::InvalidTransactionState { detail } => {
                 write1(writer, TAG_INVALID_TRANSACTION_STATE, detail)
             }
+            ErrorDetails::ReadOnlySqlTransaction { detail } => {
+                write1(writer, TAG_READ_ONLY_SQL_TRANSACTION, detail)
+            }
             ErrorDetails::CollectionNotFound { collection } => {
                 write1(writer, TAG_COLLECTION_NOT_FOUND, collection)
             }

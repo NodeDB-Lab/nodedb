@@ -155,6 +155,14 @@ impl CoreLoop {
         let stored_image = self.encode_point_update_body(image_params, &body)?;
         let value = point_update_body_to_msgpack(&body);
 
+        self.check_stored_document_constraints(
+            &config_key,
+            &stored_image,
+            ctx.strict_schema.as_ref(),
+            Some(&document_identity),
+            &ctx.identity_column,
+        )?;
+
         rls_write_gate::admit_stored_row(
             rls_write_check,
             rls_write_gate::GatedRow {

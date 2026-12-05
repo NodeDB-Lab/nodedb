@@ -70,6 +70,37 @@ pub(in crate::data::executor) fn incr_float_reply(value: f64, written: &[u8]) ->
 }
 
 impl CoreLoop {
+    /// Snapshot a KV collection's compiled `CHECK` constraints and identity
+    /// column before mutably borrowing `self.kv_engine`.
+    fn kv_check_spec(
+        &self,
+        did: u64,
+        tid: u64,
+        collection: &str,
+    ) -> (
+        Vec<crate::data::executor::enforcement::check_constraint::CompiledCheckConstraint>,
+        String,
+    ) {
+        let config_key = (
+            crate::types::DatabaseId::new(did),
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        match self.judged_doc_config(&config_key) {
+            Some(config) if !config.check_constraints.is_empty() => (
+                config.check_constraints.clone(),
+                config
+                    .declared_key
+                    .clone()
+                    .unwrap_or_else(|| nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string()),
+            ),
+            _ => (
+                Vec::new(),
+                nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string(),
+            ),
+        }
+    }
+
     pub(in crate::data::executor) fn execute_kv_incr(
         &mut self,
         ctx: KvAtomicCtx<'_>,
@@ -103,8 +134,19 @@ impl CoreLoop {
         // applied to the computed bytes rather than to a duplicate of the
         // increment arithmetic out here.
         let crs = self.crs_context();
+        let (check_constraints, id_col) = self.kv_check_spec(did, tid, collection);
         let admit = |image: &[u8]| {
-            fit_and_admit_kv_image(image, declared, rls_write_check, key, tid, collection, &crs)
+            fit_and_admit_kv_image(
+                image,
+                declared,
+                rls_write_check,
+                &check_constraints,
+                &id_col,
+                key,
+                tid,
+                collection,
+                &crs,
+            )
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);
@@ -182,8 +224,19 @@ impl CoreLoop {
             .unwrap_or_else(current_ms);
         // Same engine-internal compute-and-persist as `Incr` — see there.
         let crs = self.crs_context();
+        let (check_constraints, id_col) = self.kv_check_spec(did, tid, collection);
         let admit = |image: &[u8]| {
-            fit_and_admit_kv_image(image, declared, rls_write_check, key, tid, collection, &crs)
+            fit_and_admit_kv_image(
+                image,
+                declared,
+                rls_write_check,
+                &check_constraints,
+                &id_col,
+                key,
+                tid,
+                collection,
+                &crs,
+            )
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);
@@ -261,8 +314,19 @@ impl CoreLoop {
         // `new_value` itself, so the declared rule and the policy apply to the
         // image the engine computes — see `Incr`.
         let crs = self.crs_context();
+        let (check_constraints, id_col) = self.kv_check_spec(did, tid, collection);
         let admit = |image: &[u8]| {
-            fit_and_admit_kv_image(image, declared, rls_write_check, key, tid, collection, &crs)
+            fit_and_admit_kv_image(
+                image,
+                declared,
+                rls_write_check,
+                &check_constraints,
+                &id_col,
+                key,
+                tid,
+                collection,
+                &crs,
+            )
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);
@@ -352,8 +416,19 @@ impl CoreLoop {
         // the declared rule and the policy apply to the image the engine
         // computes — see `Incr`.
         let crs = self.crs_context();
+        let (check_constraints, id_col) = self.kv_check_spec(did, tid, collection);
         let admit = |image: &[u8]| {
-            fit_and_admit_kv_image(image, declared, rls_write_check, key, tid, collection, &crs)
+            fit_and_admit_kv_image(
+                image,
+                declared,
+                rls_write_check,
+                &check_constraints,
+                &id_col,
+                key,
+                tid,
+                collection,
+                &crs,
+            )
         };
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);

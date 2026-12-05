@@ -65,6 +65,11 @@ impl<'a> StatementExecutor<'a> {
         // after the transaction commits, so a rolled-back body publishes
         // nothing.
         if crate::control::sql_dispatch::is_sql_extension(&bound_sql) {
+            if self.read_only {
+                return Err(crate::Error::ReadOnlyTransaction {
+                    statement: "PUBLISH".to_owned(),
+                });
+            }
             // A shipped block carries only the DML its origin routed here:
             // the origin publishes from its own commit.
             if matches!(self.body, Some(super::AtomicBody::CrossShardApply)) {
@@ -122,6 +127,7 @@ impl<'a> StatementExecutor<'a> {
         };
         let ctx = crate::control::planner::context::QueryContext::for_state(self.state);
         ctx.set_txn_snapshot(snapshot);
+        ctx.set_read_only_transaction(self.read_only);
         let ctx = &ctx;
         let bound_sql = &bound_sql;
         // A stored-procedure body is server-defined code, not a client
@@ -240,6 +246,14 @@ impl<'a> StatementExecutor<'a> {
                 None => {
                     let mut open =
                         OpenSystemTxn::begin(self.state, self.identity.clone(), self.event_source)?;
+                    if self.read_only
+                        && let Ok(txn_ctx) = open.txn_ctx()
+                    {
+                        txn_ctx.sessions.set_transaction_access_mode(
+                            txn_ctx.session_id,
+                            nodedb_sql::txn_control::AccessMode::ReadOnly,
+                        );
+                    }
                     if let Some((key, target_vshard)) = self.commit_key() {
                         open.set_applied_key(key, target_vshard);
                     }

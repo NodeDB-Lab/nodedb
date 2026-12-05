@@ -34,10 +34,18 @@ pub(in crate::data::executor) fn kv_stored_docs(
     rows: &[KvStoredRow<'_>],
     shape: KvRowShape<'_>,
 ) -> crate::Result<Vec<Value>> {
+    let custom_pk = shape.declared_pk.is_some_and(|pk| pk != "key");
     rows.iter()
         .map(|(key, value)| {
             let (_key_str, body) = kv_row_to_doc_with_shape(key, value, shape)?;
-            doc_format::decode_document_value(&body)
+            let mut doc = doc_format::decode_document_value(&body)?;
+            if custom_pk
+                && nodedb_query::msgpack_scan::extract_field(value, 0, "key").is_none()
+                && let Value::Object(map) = &mut doc
+            {
+                map.remove("key");
+            }
+            Ok(doc)
         })
         .collect::<crate::Result<Vec<_>>>()
 }

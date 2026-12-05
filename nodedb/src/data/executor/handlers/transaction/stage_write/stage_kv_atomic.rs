@@ -290,7 +290,9 @@ impl CoreLoop {
                     Ok(bytes) => bytes,
                     Err(e) => return self.response_error(ctx.task, e),
                 };
-                if let Err(e) = self.stage_admit_kv_image(ctx, &new_bytes, rls_write_check) {
+                if let Err(e) =
+                    self.stage_admit_and_check_kv_image(ctx, key, &new_bytes, rls_write_check)
+                {
                     return self.response_error(ctx.task, e);
                 }
                 if let Err(e) =
@@ -328,7 +330,9 @@ impl CoreLoop {
                     }
                     Err(e) => return self.response_error(ctx.task, e),
                 };
-                if let Err(e) = self.stage_admit_kv_image(ctx, &new_bytes, rls_write_check) {
+                if let Err(e) =
+                    self.stage_admit_and_check_kv_image(ctx, key, &new_bytes, rls_write_check)
+                {
                     return self.response_error(ctx.task, e);
                 }
                 if let Err(e) =
@@ -368,6 +372,19 @@ impl CoreLoop {
         )
     }
 
+    /// Admit and `CHECK`-validate a staged KV post-image.
+    pub(super) fn stage_admit_and_check_kv_image(
+        &self,
+        ctx: &StageCtx<'_>,
+        key: &[u8],
+        image: &[u8],
+        rls_write_check: &nodedb_types::RlsWriteCheck,
+    ) -> crate::Result<()> {
+        self.stage_admit_kv_image(ctx, image, rls_write_check)?;
+        self.check_kv_constraints(ctx.database_id, ctx.tid, ctx.collection, image, key)
+            .map_err(crate::Error::DataPlane)
+    }
+
     // ── Cas: compare BASE ∪ OVERLAY current, stage on match ─────────────
 
     fn stage_kv_cas(
@@ -393,7 +410,9 @@ impl CoreLoop {
                 Ok(bytes) => bytes,
                 Err(e) => return self.response_error(ctx.task, e),
             };
-            if let Err(e) = self.stage_admit_kv_image(ctx, &write_bytes, rls_write_check) {
+            if let Err(e) =
+                self.stage_admit_and_check_kv_image(ctx, key, &write_bytes, rls_write_check)
+            {
                 return self.response_error(ctx.task, e);
             }
             if let Err(e) =
@@ -440,7 +459,8 @@ impl CoreLoop {
             Ok(bytes) => bytes,
             Err(e) => return self.response_error(ctx.task, e),
         };
-        if let Err(e) = self.stage_admit_kv_image(ctx, &write_bytes, rls_write_check) {
+        if let Err(e) = self.stage_admit_and_check_kv_image(ctx, key, &write_bytes, rls_write_check)
+        {
             return self.response_error(ctx.task, e);
         }
         if let Err(e) = crate::engine::kv::KvRowTooLarge::check(ctx.collection, key, &write_bytes) {

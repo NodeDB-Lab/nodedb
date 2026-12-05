@@ -31,6 +31,10 @@ pub(in crate::data::executor) struct PutEnforcement<'a> {
     /// The incoming body in MessagePack form for both storage modes (a strict
     /// collection encodes its Binary Tuple separately).
     pub(in crate::data::executor) value: &'a [u8],
+    /// The row's client-visible identity when supplied by the caller. Used to
+    /// materialize `identity_column` during `CHECK` evaluation when a schemaless
+    /// body omits it.
+    pub(in crate::data::executor) document_identity: Option<&'a nodedb_types::RowIdentity>,
     /// The row as currently stored, when one exists.
     pub(in crate::data::executor) old_value: &'a Option<Vec<u8>>,
     pub(in crate::data::executor) user_roles: &'a [String],
@@ -60,6 +64,7 @@ impl CoreLoop {
             tid,
             collection,
             value,
+            document_identity,
             old_value,
             user_roles,
             period,
@@ -73,6 +78,8 @@ impl CoreLoop {
         };
 
         append_only::check_point_put(collection, &config.enforcement, old_value)
+            .map_err(map_enforcement_error)?;
+        self.check_canonical_document_constraints(config_key, value, document_identity)
             .map_err(map_enforcement_error)?;
         if let Some(ref pl) = config.enforcement.period_lock {
             self.check_period_lock_as(

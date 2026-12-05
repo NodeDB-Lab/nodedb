@@ -49,28 +49,18 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
         SqlExpr::Literal(v) => BExpr::Literal(sql_value_to_nodedb_value(v)),
         SqlExpr::BinaryOp { left, op, right } => BExpr::BinaryOp {
             left: Box::new(convert_expr_inner(left, qualify)),
-            op: match op {
-                nodedb_sql::types::BinaryOp::Add => crate::bridge::expr_eval::BinaryOp::Add,
-                nodedb_sql::types::BinaryOp::Sub => crate::bridge::expr_eval::BinaryOp::Sub,
-                nodedb_sql::types::BinaryOp::Mul => crate::bridge::expr_eval::BinaryOp::Mul,
-                nodedb_sql::types::BinaryOp::Div => crate::bridge::expr_eval::BinaryOp::Div,
-                nodedb_sql::types::BinaryOp::Mod => crate::bridge::expr_eval::BinaryOp::Mod,
-                nodedb_sql::types::BinaryOp::Eq => crate::bridge::expr_eval::BinaryOp::Eq,
-                nodedb_sql::types::BinaryOp::Ne => crate::bridge::expr_eval::BinaryOp::NotEq,
-                nodedb_sql::types::BinaryOp::Gt => crate::bridge::expr_eval::BinaryOp::Gt,
-                nodedb_sql::types::BinaryOp::Ge => crate::bridge::expr_eval::BinaryOp::GtEq,
-                nodedb_sql::types::BinaryOp::Lt => crate::bridge::expr_eval::BinaryOp::Lt,
-                nodedb_sql::types::BinaryOp::Le => crate::bridge::expr_eval::BinaryOp::LtEq,
-                nodedb_sql::types::BinaryOp::And => crate::bridge::expr_eval::BinaryOp::And,
-                nodedb_sql::types::BinaryOp::Or => crate::bridge::expr_eval::BinaryOp::Or,
-                nodedb_sql::types::BinaryOp::Concat => crate::bridge::expr_eval::BinaryOp::Concat,
-                nodedb_sql::types::BinaryOp::IsDistinctFrom => {
-                    crate::bridge::expr_eval::BinaryOp::IsDistinctFrom
-                }
-                nodedb_sql::types::BinaryOp::IsNotDistinctFrom => {
-                    crate::bridge::expr_eval::BinaryOp::IsNotDistinctFrom
-                }
-            },
+            op: convert_binary_op(*op),
+            right: Box::new(convert_expr_inner(right, qualify)),
+        },
+        SqlExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => BExpr::QuantifiedCompare {
+            left: Box::new(convert_expr_inner(left, qualify)),
+            op: convert_binary_op(*op),
+            all: *all,
             right: Box::new(convert_expr_inner(right, qualify)),
         },
         SqlExpr::Function { name, args, .. } => BExpr::Function {
@@ -276,6 +266,29 @@ fn convert_expr_inner(expr: &SqlExpr, qualify: bool) -> crate::bridge::expr_eval
     }
 }
 
+fn convert_binary_op(op: nodedb_sql::types::BinaryOp) -> crate::bridge::expr_eval::BinaryOp {
+    use crate::bridge::expr_eval::BinaryOp as B;
+    use nodedb_sql::types::BinaryOp as S;
+    match op {
+        S::Add => B::Add,
+        S::Sub => B::Sub,
+        S::Mul => B::Mul,
+        S::Div => B::Div,
+        S::Mod => B::Mod,
+        S::Eq => B::Eq,
+        S::Ne => B::NotEq,
+        S::Gt => B::Gt,
+        S::Ge => B::GtEq,
+        S::Lt => B::Lt,
+        S::Le => B::LtEq,
+        S::And => B::And,
+        S::Or => B::Or,
+        S::Concat => B::Concat,
+        S::IsDistinctFrom => B::IsDistinctFrom,
+        S::IsNotDistinctFrom => B::IsNotDistinctFrom,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -399,5 +412,42 @@ mod tests {
             right: Box::new(lit(SqlValue::Int(1))),
         };
         assert_eq!(eval(unary(Not, n_is_one)), Value::Bool(true));
+    }
+
+    #[test]
+    fn quantified_compare_bridges_and_evaluates_3vl() {
+        let eq_any = SqlExpr::QuantifiedCompare {
+            left: Box::new(col("n")),
+            op: nodedb_sql::types::BinaryOp::Eq,
+            all: false,
+            right: Box::new(SqlExpr::ArrayLiteral(vec![
+                SqlExpr::Literal(SqlValue::Int(7)),
+                SqlExpr::Literal(SqlValue::Null),
+            ])),
+        };
+        let eval = |e: SqlExpr| {
+            sql_expr_to_bridge_expr(&e)
+                .eval(&row(), &nodedb_crs::CrsContext::builtin_only())
+                .expect("eval")
+        };
+        assert_eq!(eval(eq_any), Value::Bool(true));
+
+        let miss_with_null = SqlExpr::QuantifiedCompare {
+            left: Box::new(col("n")),
+            op: nodedb_sql::types::BinaryOp::Eq,
+            all: false,
+            right: Box::new(SqlExpr::ArrayLiteral(vec![
+                SqlExpr::Literal(SqlValue::Int(9)),
+                SqlExpr::Literal(SqlValue::Null),
+            ])),
+        };
+        assert_eq!(eval(miss_with_null.clone()), Value::Null);
+        assert_eq!(
+            eval(SqlExpr::UnaryOp {
+                op: nodedb_sql::types::UnaryOp::Not,
+                expr: Box::new(miss_with_null),
+            }),
+            Value::Null
+        );
     }
 }

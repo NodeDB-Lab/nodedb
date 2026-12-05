@@ -5,6 +5,7 @@ pub mod balanced;
 pub mod chain_guard;
 pub mod chain_link;
 pub mod chain_verify;
+pub mod check_constraint;
 pub mod funnel;
 pub mod hash_chain;
 pub mod images;

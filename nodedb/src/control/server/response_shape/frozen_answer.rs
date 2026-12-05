@@ -71,7 +71,7 @@ pub fn shape_frozen_answer(
     let shaped = CalvinBatchFold::one_result_set(sets).ok_or_else(|| crate::Error::Internal {
         detail: "calvin RETURNING: a frozen answer holds no result set".into(),
     })?;
-    Ok(announced(shaped, projection))
+    Ok(apply_announced_projection(shaped, projection))
 }
 
 /// A recorder for a caller with no session: it records nothing.
@@ -88,13 +88,31 @@ impl SequenceRecorder for NoSession {
 }
 
 /// `shaped` under the names and types `projection` announced, one column per
-/// announced column. A star, or a list of another width, keeps its own.
-fn announced(shaped: ShapedRows, projection: Option<&OutputSchema>) -> ShapedRows {
-    let Some(schema) =
-        projection.filter(|schema| !schema.is_star && schema.columns.len() == shaped.columns.len())
-    else {
+/// announced column. A star keeps the payload's column names while applying
+/// every declared `DdlColType` that `projection` knows for those columns.
+pub(crate) fn apply_announced_projection(
+    mut shaped: ShapedRows,
+    projection: Option<&OutputSchema>,
+) -> ShapedRows {
+    let Some(schema) = projection else {
         return shaped;
     };
+    if schema.is_star {
+        for (idx, col) in shaped.columns.iter().enumerate() {
+            if let Some(declared) = schema
+                .columns
+                .iter()
+                .find(|c| c.lookup_key == *col || c.display_name == *col)
+                && idx < shaped.column_types.len()
+            {
+                shaped.column_types[idx] = declared.ty;
+            }
+        }
+        return shaped;
+    }
+    if schema.columns.len() != shaped.columns.len() {
+        return shaped;
+    }
     let old_keys = shaped.cell_keys();
     let columns: Vec<String> = schema
         .columns
@@ -160,7 +178,7 @@ mod tests {
             cp_computed: Vec::new(),
             declared_key: None,
         };
-        let answered = announced(shaped, Some(&schema));
+        let answered = apply_announced_projection(shaped, Some(&schema));
         assert_eq!(answered.columns, ["next"]);
         assert_eq!(answered.column_types, [DdlColType::Int8]);
         assert_eq!(answered.rows[0]["next"], Value::Integer(4));

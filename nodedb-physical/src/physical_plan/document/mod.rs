@@ -35,9 +35,9 @@ pub use sum_target::{RedoSumTargets, ResolvedSumTarget, SumTargetKey, resolved_s
 pub use text_field_set::TextFieldSet;
 pub use timeseries_schema::TimeseriesSchema;
 pub use types::{
-    BalancedDef, EnforcementOptions, GeneratedColumnSpec, MaterializedSumBinding, PeriodLockConfig,
-    RegisteredIndex, RegisteredIndexState, ReturningColumns, ReturningItem, ReturningSpec,
-    StorageConversion, StorageMode,
+    BalancedDef, CheckConstraintWire, EnforcementOptions, GeneratedColumnSpec,
+    MaterializedSumBinding, PeriodLockConfig, RegisteredIndex, RegisteredIndexState,
+    ReturningColumns, ReturningItem, ReturningSpec, StorageConversion, StorageMode,
 };
 pub use update_value::UpdateValue;
 pub use valid_time::{

@@ -8,7 +8,9 @@
 
 use core::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, LimitClause, Query, Statement, Value, ValueWithSpan, Visitor};
+use sqlparser::ast::{
+    ArrayElemTypeDef, DataType, Expr, LimitClause, Query, Statement, Value, ValueWithSpan, Visitor,
+};
 
 use super::slots::{
     InferenceContext, InferredParamType, parse_placeholder_body, placeholder_index,
@@ -72,11 +74,9 @@ impl Visitor for InferenceContext {
             ..
         } = expr
             && let Some(index) = placeholder_index(inner)
+            && let Some(inferred) = cast_data_type_to_inferred(data_type)
         {
-            let type_name = data_type.to_string();
-            if let Some(ty) = type_name_to_sql_data_type(&type_name) {
-                self.record(index, InferredParamType::from_cast(ty, &type_name));
-            }
+            self.record(index, inferred);
         }
         // Any other expression shape: not a form this pass infers. The walk
         // continues into it regardless — this hook only adds conclusions.
@@ -110,6 +110,26 @@ impl Visitor for InferenceContext {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// Resolve a SQL cast target `data_type` to an [`InferredParamType`], supporting
+/// scalar types and single/multi-dimensional array types (e.g. `INT[]`, `TEXT[]`).
+fn cast_data_type_to_inferred(data_type: &DataType) -> Option<InferredParamType> {
+    if let DataType::Array(elem_def) = data_type {
+        let inner = match elem_def {
+            ArrayElemTypeDef::AngleBracket(dt)
+            | ArrayElemTypeDef::SquareBracket(dt, _)
+            | ArrayElemTypeDef::Parenthesis(dt)
+            | ArrayElemTypeDef::Qualified(dt, _) => dt.as_ref(),
+            ArrayElemTypeDef::None => return None,
+        };
+        let elem_name = inner.to_string();
+        let ty = type_name_to_sql_data_type(&elem_name)?;
+        return Some(InferredParamType::from_cast_array(ty, &elem_name));
+    }
+    let type_name = data_type.to_string();
+    let ty = type_name_to_sql_data_type(&type_name)?;
+    Some(InferredParamType::from_cast(ty, &type_name))
 }
 
 /// Map a SQL type name to the planner's resolved type.

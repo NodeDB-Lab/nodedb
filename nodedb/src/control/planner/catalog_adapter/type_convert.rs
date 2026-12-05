@@ -61,24 +61,35 @@ pub(crate) fn convert_collection_type(
                 .single_declared_key()
                 .map(str::to_string)
                 .unwrap_or_else(|| "id".to_string());
-            // `stored.fields` carries every declared column by name, the pk
-            // included, so its DEFAULT clause is recovered the same way the
-            // columnar arm recovers one for its synthetic-pk field.
-            let pk_default = stored
+            let pk_col = stored
                 .fields
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(&pk_name))
-                .and_then(|(_, type_str)| declared_default(type_str));
-            let mut columns = vec![ColumnInfo {
-                name: pk_name.clone(),
-                data_type: SqlDataType::String,
-                nullable: false,
-                is_primary_key: true,
-                default: pk_default,
-                raw_type: None,
-                int_width: None,
-                float_width: None,
-            }];
+                .map(|(_, type_str)| {
+                    let info = declared_column_info(&pk_name, type_str);
+                    let data_type = if matches!(info.data_type, SqlDataType::Unknown) {
+                        SqlDataType::String
+                    } else {
+                        info.data_type
+                    };
+                    ColumnInfo {
+                        is_primary_key: true,
+                        nullable: false,
+                        data_type,
+                        ..info
+                    }
+                })
+                .unwrap_or_else(|| ColumnInfo {
+                    name: pk_name.clone(),
+                    data_type: SqlDataType::String,
+                    nullable: false,
+                    is_primary_key: true,
+                    default: None,
+                    raw_type: None,
+                    int_width: None,
+                    float_width: None,
+                });
+            let mut columns = vec![pk_col];
             // Add tracked fields from catalog.
             for (name, type_str) in &stored.fields {
                 if name.eq_ignore_ascii_case(&pk_name) {
@@ -190,12 +201,14 @@ pub(crate) fn convert_collection_type(
 /// default is judged against exactly the type its column will carry at
 /// INSERT time.
 pub(crate) fn declared_column_info(name: &str, type_str: &str) -> ColumnInfo {
+    let (_, is_pk, is_not_null, default) =
+        nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_str);
     ColumnInfo {
         name: name.to_string(),
         data_type: parse_type_str(type_str),
-        nullable: true,
+        nullable: !is_not_null && !is_pk,
         is_primary_key: false,
-        default: declared_default(type_str),
+        default,
         raw_type: Some(type_str.to_string()),
         int_width: IntWidth::from_declared_type(type_str),
         float_width: FloatWidth::from_declared_type(type_str),

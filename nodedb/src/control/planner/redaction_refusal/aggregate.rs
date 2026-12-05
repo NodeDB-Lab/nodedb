@@ -164,7 +164,7 @@ pub(crate) fn collect_columns<'e>(expr: &'e SqlExpr, out: &mut Vec<&'e str>) {
             out.push(name.as_str());
         }
         SqlExpr::Literal(_) => {}
-        SqlExpr::BinaryOp { left, right, .. } => {
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
             collect_columns(left, out);
             collect_columns(right, out);
         }

@@ -188,6 +188,7 @@ pub(super) fn execution_error(context: &str, error: crate::Error) -> ClusterErro
         | crate::Error::RoleInheritanceDepthExceeded { .. }
         | crate::Error::OllpExhausted { .. }
         | crate::Error::MirrorReadOnly { .. }
+        | crate::Error::ReadOnlyTransaction { .. }
         | crate::Error::MirrorSyncTimeout { .. }
         | crate::Error::StaleReadNotLeader { .. }
         | crate::Error::WalReadOnly { .. }) => {

@@ -119,6 +119,16 @@ impl CoreLoop {
         } else {
             (proposed, None)
         };
+        let check_key = (
+            crate::types::DatabaseId::new(database_id),
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        let row_identity = match std::str::from_utf8(pk_bytes) {
+            Ok(pk) if !pk.is_empty() => nodedb_types::RowIdentity::from_user_key(pk),
+            _ => StorageKey::for_surrogate(surrogate).to_identity(),
+        };
+        self.check_vector_constraints(&check_key, &fields, Some(&row_identity))?;
         let sidecar = encode_sidecar(&fields)?;
         crate::data::executor::row_image_native::check_vector_row(
             collection,

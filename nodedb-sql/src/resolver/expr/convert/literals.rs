@@ -2,7 +2,10 @@
 
 //! Literal, cast, array, and interval conversion.
 
-use sqlparser::ast::{Array, DataType, Expr, Interval, TypedString, Value, ValueWithSpan};
+use nodedb_types::pg_array_text::{PgArrayItem, parse_pg_array};
+use sqlparser::ast::{
+    Array, ArrayElemTypeDef, DataType, Expr, Interval, TypedString, Value, ValueWithSpan,
+};
 
 use crate::error::{Result, SqlError};
 use crate::resolver::ColumnScope;
@@ -66,6 +69,11 @@ pub(super) fn convert_cast(
         return convert_expr_depth(expr, depth, scope);
     }
     let inner = convert_expr_depth(expr, depth, scope)?;
+    if let DataType::Array(elem_def) = data_type
+        && let Some(casted) = try_convert_array_cast(&inner, elem_def)?
+    {
+        return Ok(casted);
+    }
     // Resolved for every cast, so a `DECIMAL(p,s)` typmod that is not valid
     // is refused here, never at run time.
     let kind = TypedKind::of(data_type)?;
@@ -81,6 +89,71 @@ pub(super) fn convert_cast(
     Ok(SqlExpr::Cast {
         expr: Box::new(inner),
         to_type: format!("{data_type}"),
+    })
+}
+
+fn try_convert_array_cast(inner: &SqlExpr, elem_def: &ArrayElemTypeDef) -> Result<Option<SqlExpr>> {
+    let elem_dt = match elem_def {
+        ArrayElemTypeDef::AngleBracket(dt)
+        | ArrayElemTypeDef::SquareBracket(dt, _)
+        | ArrayElemTypeDef::Parenthesis(dt)
+        | ArrayElemTypeDef::Qualified(dt, _) => Some(dt.as_ref()),
+        ArrayElemTypeDef::None => None,
+    };
+    match inner {
+        SqlExpr::Literal(SqlValue::Null) => Ok(Some(SqlExpr::Literal(SqlValue::Null))),
+        SqlExpr::Literal(SqlValue::String(text)) => {
+            let items = parse_pg_array(text).map_err(|_| SqlError::InvalidTextRepresentation {
+                type_name: "anyarray",
+                text: text.clone(),
+            })?;
+            Ok(Some(pg_array_items_to_expr(items, elem_dt)?))
+        }
+        SqlExpr::ArrayLiteral(elems) => Ok(Some(cast_array_literal_elems(elems, elem_dt)?)),
+        _ => Ok(None),
+    }
+}
+
+fn pg_array_items_to_expr(items: Vec<PgArrayItem>, elem_dt: Option<&DataType>) -> Result<SqlExpr> {
+    let converted = items
+        .into_iter()
+        .map(|item| match item {
+            PgArrayItem::Null => Ok(SqlExpr::Literal(SqlValue::Null)),
+            PgArrayItem::Text(s) => {
+                cast_array_scalar(SqlExpr::Literal(SqlValue::String(s)), elem_dt)
+            }
+            PgArrayItem::Array(sub) => pg_array_items_to_expr(sub, elem_dt),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SqlExpr::ArrayLiteral(converted))
+}
+
+fn cast_array_literal_elems(elems: &[SqlExpr], elem_dt: Option<&DataType>) -> Result<SqlExpr> {
+    let converted = elems
+        .iter()
+        .map(|elem| match elem {
+            SqlExpr::ArrayLiteral(sub) => cast_array_literal_elems(sub, elem_dt),
+            SqlExpr::Literal(SqlValue::Null) => Ok(SqlExpr::Literal(SqlValue::Null)),
+            other => cast_array_scalar(other.clone(), elem_dt),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SqlExpr::ArrayLiteral(converted))
+}
+
+fn cast_array_scalar(elem: SqlExpr, elem_dt: Option<&DataType>) -> Result<SqlExpr> {
+    let Some(dt) = elem_dt else {
+        return Ok(elem);
+    };
+    let kind = TypedKind::of(dt)?;
+    if let SqlExpr::Literal(value) = &elem
+        && let Some(kind) = kind
+        && let Some(typed) = kind.cast(value.clone())?
+    {
+        return Ok(SqlExpr::Literal(typed));
+    }
+    Ok(SqlExpr::Cast {
+        expr: Box::new(elem),
+        to_type: format!("{dt}"),
     })
 }
 

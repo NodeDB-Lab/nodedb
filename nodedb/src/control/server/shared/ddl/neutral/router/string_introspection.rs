@@ -21,6 +21,7 @@ use super::super::quota_ddl;
 use super::super::scope_ddl;
 use super::super::scope_query_ddl;
 use super::super::session_admin;
+use super::read_only::{introspection_prefix_write, read_only_ddl_error};
 
 /// Rows `SHOW TRIGGER DLQ` returns without an explicit LIMIT.
 const DEFAULT_DLQ_LIMIT: usize = 100;
@@ -31,7 +32,11 @@ pub(super) async fn try_string(
     sql: &str,
     upper: &str,
     database_id: DatabaseId,
+    read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
+    if read_only && let Some(cmd) = introspection_prefix_write(upper) {
+        return Some(Err(read_only_ddl_error(cmd)));
+    }
     // Administrative introspection & audit: SHOW USERS, SHOW TENANTS, SHOW
     // ROLES, SHOW SESSION, EXPORT AUDIT, SHOW AUDIT IN DATABASE / WHERE / LOG,
     // SHOW GRANTS. `SHOW USERS`, `SHOW GRANTS`, and `SHOW AUDIT…` parse into
@@ -374,6 +379,9 @@ pub(super) async fn try_string(
     // spellings the docs advertise are rejected by the SQL parser outright.
     // Both are parsed here so every documented form reaches one handler.
     if let Some(request) = parse_drop_index(sql, upper, database_id) {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP INDEX")));
+        }
         return Some(collection::drop_index(state, identity, &request).await);
     }
 

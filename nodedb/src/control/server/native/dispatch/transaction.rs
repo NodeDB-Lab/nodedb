@@ -86,17 +86,8 @@ pub(crate) fn handle_begin(ctx: &DispatchCtx<'_>, seq: u64, modes: &TxnModes) ->
     // session. `SessionStore::begin` no-ops when the peer has no entry, so
     // the session must exist first.
     ctx.sessions.ensure_session(*ctx.peer_addr);
-    match lifecycle::run_begin(ctx.sessions, ctx.peer_addr.into()) {
-        Ok(()) => {
-            if let Some(access) = modes.access {
-                ctx.sessions.set_parameter(
-                    *ctx.peer_addr,
-                    "transaction_access_mode".into(),
-                    access.parameter_value().into(),
-                );
-            }
-            NativeResponse::status_row(seq, "BEGIN")
-        }
+    match lifecycle::run_begin_with_access(ctx.sessions, ctx.peer_addr.into(), modes.access) {
+        Ok(()) => NativeResponse::status_row(seq, "BEGIN"),
         Err(e) => super::error_to_native(seq, &e),
     }
 }

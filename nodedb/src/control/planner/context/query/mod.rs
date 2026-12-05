@@ -5,6 +5,7 @@ mod convert_plans;
 mod functions;
 mod planning;
 mod planning_built;
+mod read_only_sql_plan;
 mod statement_cut;
 mod tuning;
 

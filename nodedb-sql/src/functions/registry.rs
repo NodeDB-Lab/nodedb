@@ -387,6 +387,10 @@ mod tests {
             &[
                 "now",
                 "current_timestamp",
+                "localtimestamp",
+                "current_date",
+                "current_time",
+                "localtime",
                 "datetime",
                 "to_datetime",
                 "unix_secs",
@@ -488,7 +492,18 @@ mod tests {
         // `nodedb_query::functions::system::try_eval`.
         assert_all(
             "system",
-            &["version", "format_type", "pg_get_expr", "col_description"],
+            &[
+                "version",
+                "current_user",
+                "session_user",
+                "current_role",
+                "user",
+                "current_catalog",
+                "current_schema",
+                "format_type",
+                "pg_get_expr",
+                "col_description",
+            ],
         );
 
         // `nodedb_query::geo_functions::eval_geo_function`. Distinct from

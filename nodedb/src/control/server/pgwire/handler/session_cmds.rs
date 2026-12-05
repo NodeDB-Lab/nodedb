@@ -6,63 +6,12 @@ use pgwire::api::results::Response;
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::session::SessionId;
+use crate::control::server::shared::session::{
+    SessionId, TransactionCmd, parse_transaction_cmd_sql,
+};
 
 use super::super::types::sqlstate_error;
 use super::core::NodeDbPgHandler;
-
-/// Outcome of classifying a `SET TRANSACTION` / `SET SESSION CHARACTERISTICS` command.
-enum TransactionCmd {
-    /// `READ ONLY` — store access mode, return SET.
-    SetReadOnly,
-    /// `READ WRITE` — store access mode, return SET.
-    SetReadWrite,
-    /// `ISOLATION LEVEL SERIALIZABLE | REPEATABLE READ | READ COMMITTED | READ UNCOMMITTED`.
-    /// Accepted, and the transaction runs serializable.
-    AcceptIsolation,
-    /// An unknown isolation level or option — reject with SQLSTATE 0A000.
-    RejectIsolation(String),
-}
-
-/// Classify a `SET TRANSACTION` or `SET SESSION CHARACTERISTICS` SQL statement.
-///
-/// `upper` must be `sql.to_uppercase()`. `sql` is the original, used for error messages.
-fn classify_transaction_cmd(upper: &str, sql: &str) -> TransactionCmd {
-    // Isolation-level branch: check before READ ONLY/READ WRITE so that a statement
-    // like "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED" does not accidentally
-    // match the READ-only access-mode branch.
-    if upper.contains("ISOLATION LEVEL") {
-        let named = [
-            "SERIALIZABLE",
-            "REPEATABLE READ",
-            "READ COMMITTED",
-            "READ UNCOMMITTED",
-        ]
-        .iter()
-        .any(|level| upper.contains(level));
-        if named {
-            return TransactionCmd::AcceptIsolation;
-        }
-        return TransactionCmd::RejectIsolation(format!(
-            "unsupported SET TRANSACTION option: {}",
-            sql.split_whitespace().skip(2).collect::<Vec<_>>().join(" ")
-        ));
-    }
-
-    // Access-mode branch.
-    if upper.contains("READ ONLY") {
-        return TransactionCmd::SetReadOnly;
-    }
-    if upper.contains("READ WRITE") {
-        return TransactionCmd::SetReadWrite;
-    }
-
-    // Unknown option.
-    TransactionCmd::RejectIsolation(format!(
-        "unsupported SET TRANSACTION option: {}",
-        sql.split_whitespace().skip(2).collect::<Vec<_>>().join(" ")
-    ))
-}
 
 impl NodeDbPgHandler {
     /// Handle SET commands: parse, validate, store in session.
@@ -77,23 +26,30 @@ impl NodeDbPgHandler {
 
         // Handle SET TRANSACTION ... and SET SESSION CHARACTERISTICS AS TRANSACTION ...
         let upper = sql.to_uppercase();
-        if upper.starts_with("SET TRANSACTION") || upper.starts_with("SET SESSION CHARACTERISTICS")
-        {
-            match classify_transaction_cmd(&upper, sql) {
+        if let Some((is_session, cmd)) = parse_transaction_cmd_sql(sql) {
+            match cmd {
                 TransactionCmd::SetReadOnly => {
-                    self.sessions.set_parameter(
-                        session_id,
-                        "transaction_access_mode".into(),
-                        "read_only".into(),
-                    );
+                    if !self
+                        .sessions
+                        .apply_transaction_read_only(session_id, is_session, true)
+                    {
+                        self.sessions.push_notice(
+                            session_id,
+                            "SET TRANSACTION can only be used in transaction blocks".to_owned(),
+                        );
+                    }
                     return Ok(vec![Response::Execution(Tag::new("SET"))]);
                 }
                 TransactionCmd::SetReadWrite => {
-                    self.sessions.set_parameter(
-                        session_id,
-                        "transaction_access_mode".into(),
-                        "read_write".into(),
-                    );
+                    if !self
+                        .sessions
+                        .apply_transaction_read_only(session_id, is_session, false)
+                    {
+                        self.sessions.push_notice(
+                            session_id,
+                            "SET TRANSACTION can only be used in transaction blocks".to_owned(),
+                        );
+                    }
                     return Ok(vec![Response::Execution(Tag::new("SET"))]);
                 }
                 TransactionCmd::AcceptIsolation => {
@@ -246,7 +202,8 @@ impl NodeDbPgHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::{TransactionCmd, classify_transaction_cmd};
+    use super::TransactionCmd;
+    use crate::control::server::shared::session::classify_transaction_cmd;
 
     /// tenant_id values above u32::MAX must parse without error via u64.
     #[test]

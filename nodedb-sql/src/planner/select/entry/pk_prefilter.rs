@@ -135,6 +135,25 @@ fn pk_keys(expr: &SqlExpr, pk: &str) -> Option<Vec<SqlValue>> {
                 _ => None,
             })
             .collect(),
+        SqlExpr::QuantifiedCompare {
+            left,
+            op: BinaryOp::Eq,
+            all: false,
+            right,
+        } if is_pk(left) => match right.as_ref() {
+            SqlExpr::ArrayLiteral(list) => {
+                let mut keys = Vec::new();
+                for item in list {
+                    match item {
+                        SqlExpr::Literal(SqlValue::Null) => {}
+                        SqlExpr::Literal(value) => keys.push(value.clone()),
+                        _ => return None,
+                    }
+                }
+                Some(keys)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }

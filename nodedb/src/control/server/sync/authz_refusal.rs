@@ -200,6 +200,7 @@ pub(super) fn deterministic_refusal(
         | crate::Error::RoleInheritanceCycle { .. }
         | crate::Error::RoleInheritanceDepthExceeded { .. }
         | crate::Error::MirrorReadOnly { .. }
+        | crate::Error::ReadOnlyTransaction { .. }
         | crate::Error::MirrorSyncTimeout { .. }
         | crate::Error::StaleReadNotLeader { .. }
         | crate::Error::WalReadOnly { .. }

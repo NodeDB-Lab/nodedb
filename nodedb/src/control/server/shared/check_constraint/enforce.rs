@@ -10,19 +10,12 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
 
-use super::simple::enforce_simple_check;
 use super::subquery::enforce_subquery_check;
 
-/// Evaluate all general CHECK constraints for a document being written.
+/// Evaluate subquery `CHECK` constraints for a document being written.
 ///
-/// Returns `Ok(())` if all constraints pass, or a [`DdlError`] with the
-/// constraint name and expression on failure.
-///
-/// Two evaluation paths:
-/// - **Simple CHECK** (no subquery): strip `NEW.` prefixes, parse into `SqlExpr`,
-///   evaluate directly against the document — same evaluator as typeguard CHECK.
-/// - **Subquery CHECK**: substitute `NEW.field` with literal SQL values, plan and
-///   dispatch a `SELECT` query, check the result.
+/// Non-subquery `CHECK` constraints are enforced on the Data Plane against
+/// the resolved/merged post-image of every write.
 pub async fn enforce_check_constraints(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -33,12 +26,6 @@ pub async fn enforce_check_constraints(
     for constraint in constraints {
         if constraint.has_subquery {
             enforce_subquery_check(state, identity, database_id, constraint, fields).await?;
-        } else {
-            enforce_simple_check(
-                constraint,
-                fields,
-                &crate::control::crs_context::crs_context_for(state),
-            )?;
         }
     }
 

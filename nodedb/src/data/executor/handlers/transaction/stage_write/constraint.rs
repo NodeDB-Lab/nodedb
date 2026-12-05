@@ -237,4 +237,37 @@ impl CoreLoop {
             &rows,
         )
     }
+
+    /// Evaluate table-level `CHECK` constraints against one staged document
+    /// post-image (`Binary Tuple` when strict, MessagePack otherwise).
+    pub(in crate::data::executor) fn stage_check_doc_constraints(
+        &self,
+        body: &[u8],
+        identity: &nodedb_types::RowIdentity,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+    ) -> crate::Result<()> {
+        let config_key = (
+            DatabaseId::new(database_id),
+            TenantId::new(tid),
+            collection.to_string(),
+        );
+        if self
+            .judged_doc_config(&config_key)
+            .is_none_or(|config| config.check_constraints.is_empty())
+        {
+            return Ok(());
+        }
+        let schema = self.resolve_strict_schema(database_id, tid, collection);
+        let identity_column = self.identity_column(database_id, tid, collection);
+        self.check_stored_document_constraints(
+            &config_key,
+            body,
+            schema.as_ref(),
+            Some(identity),
+            &identity_column,
+        )
+        .map_err(crate::Error::DataPlane)
+    }
 }

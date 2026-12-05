@@ -73,6 +73,7 @@ impl CoreLoop {
             MaterializedDocumentPut {
                 row,
                 installed: image,
+                document_identity: None,
                 index_text: true,
                 user_roles: &[],
                 enforce: false,

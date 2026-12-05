@@ -127,6 +127,7 @@ impl CoreLoop {
                     documents.push(match row.value {
                         Some(value) => RedoDocOp::Put {
                             collection: collection.clone(),
+                            document_id: row.doc_id.as_str().to_string(),
                             value,
                             surrogate: row.surrogate,
                             clone_copy: false,

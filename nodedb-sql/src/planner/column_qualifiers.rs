@@ -34,7 +34,7 @@ fn requalify(expr: &mut SqlExpr, qualifier: &impl Fn(&mut Option<String>, &mut S
     match expr {
         SqlExpr::Column { table, name } => qualifier(table, name),
         SqlExpr::Literal(_) | SqlExpr::Wildcard | SqlExpr::Subquery(_) => {}
-        SqlExpr::BinaryOp { left, right, .. } => {
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
             requalify(left, qualifier);
             requalify(right, qualifier);
         }

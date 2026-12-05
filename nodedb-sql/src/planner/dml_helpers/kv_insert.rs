@@ -3,12 +3,13 @@
 //! Plan construction for the KV engine's `VALUES`-clause insert paths
 //! (plain `INSERT`, `UPSERT`, and `INSERT ... ON CONFLICT DO UPDATE`).
 
+use super::declared_defaults::materialize_cell_row;
 use super::params::KvInsertParams;
 use super::range_check::{
     check_declared_float_ranges, check_declared_float_ranges_in_assignments,
     check_declared_int_ranges, check_declared_int_ranges_in_assignments,
 };
-use super::value_convert::expr_to_sql_value;
+use super::value_convert::{ValuesCell, expr_to_values_cell};
 use crate::error::{Result, SqlError};
 use crate::planner::declared_type_coerce::{
     coerce_assignments_to_declared_types, coerce_row_to_declared_types,
@@ -33,6 +34,7 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
         rows_ast,
         intent,
         mut on_conflict_updates,
+        on_conflict_volatile,
         pk_col,
         declared_columns,
         catalog,
@@ -41,8 +43,9 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
     // driven entirely by matching column *names* against `key_col_name`/
     // `"ttl"`. With an empty `columns` list there is no key to bind to, so
     // every row would silently become an empty-keyed, empty-valued entry
-    // (all colliding). Reject rather than corrupt.
-    if columns.is_empty() {
+    // (all colliding). `DEFAULT VALUES` (an empty row list) still proceeds
+    // so declared defaults can materialize.
+    if columns.is_empty() && rows_ast.iter().any(|row| !row.is_empty()) {
         return Err(SqlError::PositionalKvInsertUnsupported {
             collection: table_name,
         });
@@ -81,15 +84,16 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
     // property of the declaration, not of the row.
     let compiled_defaults = ColumnDefaults::compile_columns(declared_columns)?;
     let mut coerced_rows: Vec<Vec<(String, SqlValue)>> = Vec::with_capacity(rows_ast.len());
-    let mut volatile_defaults = false;
+    let mut volatile_defaults = on_conflict_volatile;
     let crs = catalog.crs_context();
     for row_exprs in rows_ast {
-        let mut row: Vec<(String, SqlValue)> = Vec::with_capacity(columns.len());
+        let mut cell_row: Vec<(String, ValuesCell)> = Vec::with_capacity(columns.len());
         for (i, col) in columns.iter().enumerate() {
             let Some(expr) = row_exprs.get(i) else { break };
-            row.push((col.clone(), expr_to_sql_value(expr, &crs)?));
+            cell_row.push((col.clone(), expr_to_values_cell(expr, &crs)?));
         }
-        volatile_defaults |= compiled_defaults.materialize_row(&mut row, catalog)?;
+        let (mut row, row_volatile) = materialize_cell_row(&compiled_defaults, cell_row, catalog)?;
+        volatile_defaults |= row_volatile;
         // Checked after DEFAULTs land, so a defaulted `key` column is refused too.
         refuse_implicit_key_column(
             &table_name,
@@ -268,6 +272,7 @@ mod kv_on_conflict_range_tests {
             rows_ast: &[ast::Parens::with_empty_span(vec![key_value_expr("a")])],
             intent: KvInsertIntent::Put,
             on_conflict_updates: updates,
+            on_conflict_volatile: false,
             pk_col: Some("key"),
             declared_columns: &declared,
             catalog: &NoCatalog,
@@ -313,6 +318,7 @@ mod kv_on_conflict_range_tests {
             rows_ast: &[ast::Parens::with_empty_span(row)],
             intent: KvInsertIntent::Put,
             on_conflict_updates: updates,
+            on_conflict_volatile: false,
             pk_col: Some(pk),
             declared_columns: &declared,
             catalog: &NoCatalog,

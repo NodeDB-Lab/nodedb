@@ -81,52 +81,26 @@ pub fn shape_decoded_rows(
             let lookup_keys: Vec<String> = s.columns.iter().map(|c| c.lookup_key.clone()).collect();
             let display_names: Vec<String> =
                 s.columns.iter().map(|c| c.display_name.clone()).collect();
-            // Row cells are stored under per-column unique keys, not display
-            // names: duplicate display names (`SELECT w.id, b.id` → `id`,
-            // `id`) would collide in the row map and collapse both wire
-            // columns to the last value. Encoders re-derive the same keys via
-            // `cell_keys` when reading cells.
-            let keys = super::super::project::cell_keys(&display_names);
-            let mut projected_rows: Vec<ShapedRow> = rows
-                .iter()
-                .map(|row| project_row(row, &lookup_keys, &display_names, &keys))
-                .collect();
-            // Carry each projected column's real catalog type, aligned in
-            // order with `display_names`. Only the pgwire encoder consumes
-            // these — mapping them to typed RowDescription OIDs and rendering
-            // each cell in that type's PostgreSQL text form; native/http
-            // ignore column types entirely.
             let column_types: Vec<DdlColType> = s.columns.iter().map(|c| c.ty).collect();
-            // An integer cell is checked at the width its column announces:
-            // a `SUM` over `integer` past `i64` is "bigint out of range".
-            super::super::int_fit::fit_integer_cells(&keys, &column_types, &mut projected_rows)?;
-            Ok(ShapedRows::from_rows(
-                display_names,
-                column_types,
-                projected_rows,
-            ))
+            project_typed_rows(&rows, &lookup_keys, display_names, column_types)
         }
-        // A star over closed relations returns their storage order. A star
-        // over an open relation reads its columns from the rows. Both keep
-        // each named entry in its SELECT-list place.
+        // A star over closed relations returns their storage order and declared
+        // column types. A star over an open relation reads its columns from the
+        // rows, keeping declared types for declared columns and `Text` for
+        // undeclared fields. Both keep each named entry in its SELECT-list
+        // place.
         Some(s) if s.is_star && !s.star.spans.is_empty() => {
-            let (lookup_keys, display_names) = if s.star.expanded {
+            let cols = if s.star.expanded {
                 super::star::expanded_star_columns(s, &rows)
             } else {
                 super::star::row_star_columns(s, &rows, OutputSchema::identity_column(projection))
             };
-            let keys = super::super::project::cell_keys(&display_names);
-            let projected_rows: Vec<ShapedRow> = rows
-                .iter()
-                .map(|row| project_row(row, &lookup_keys, &display_names, &keys))
-                .collect();
-            // Every star cell renders as TEXT, as a row-derived star does.
-            let column_types = ShapedRows::text_types(display_names.len());
-            Ok(ShapedRows::from_rows(
-                display_names,
-                column_types,
-                projected_rows,
-            ))
+            project_typed_rows(
+                &rows,
+                &cols.lookup_keys,
+                cols.display_names,
+                cols.column_types,
+            )
         }
         _ => {
             // Star / derived columns come from rows with no catalog type, so
@@ -137,6 +111,33 @@ pub fn shape_decoded_rows(
             Ok(ShapedRows::from_rows(columns, column_types, rows))
         }
     }
+}
+
+/// Project `rows` onto `(lookup_keys, display_names)` while preserving
+/// `column_types` and validating declared integer widths.
+fn project_typed_rows(
+    rows: &[ShapedRow],
+    lookup_keys: &[String],
+    display_names: Vec<String>,
+    column_types: Vec<DdlColType>,
+) -> crate::Result<ShapedRows> {
+    // Row cells are stored under per-column unique keys, not display names:
+    // duplicate display names (`SELECT w.id, b.id` → `id`, `id`) would collide
+    // in the row map and collapse both wire columns to the last value.
+    // Encoders re-derive the same keys via `cell_keys` when reading cells.
+    let keys = super::super::project::cell_keys(&display_names);
+    let mut projected_rows: Vec<ShapedRow> = rows
+        .iter()
+        .map(|row| project_row(row, lookup_keys, &display_names, &keys))
+        .collect();
+    // An integer cell is checked at the width its column announces:
+    // a `SUM` over `integer` past `i64` is "bigint out of range".
+    super::super::int_fit::fit_integer_cells(&keys, &column_types, &mut projected_rows)?;
+    Ok(ShapedRows::from_rows(
+        display_names,
+        column_types,
+        projected_rows,
+    ))
 }
 
 /// Stamp the projection's Control-Plane computed columns onto the flat rows.
@@ -863,5 +864,117 @@ mod tests {
         };
         assert_eq!(document.get("id"), Some(&text("r1")));
         assert_eq!(document.get("n"), Some(&Value::Integer(5)));
+    }
+
+    #[test]
+    fn expanded_star_preserves_declared_types_and_defaults_uncovered_to_text() {
+        let decoded = one_row(&[
+            ("id", Value::Integer(1)),
+            ("age", Value::Integer(10)),
+            ("active", Value::Bool(true)),
+            ("emb", Value::Array(vec![Value::Float(0.1)])),
+            ("_ts_system", Value::Integer(99)),
+        ]);
+        let projection = with_expanded_star(
+            OutputSchema {
+                columns: vec![
+                    crate::control::server::response_shape::schema::OutputColumn {
+                        display_name: "id".into(),
+                        lookup_key: "id".into(),
+                        ty: DdlColType::Int4,
+                    },
+                    crate::control::server::response_shape::schema::OutputColumn {
+                        display_name: "age".into(),
+                        lookup_key: "age".into(),
+                        ty: DdlColType::Int4,
+                    },
+                    crate::control::server::response_shape::schema::OutputColumn {
+                        display_name: "active".into(),
+                        lookup_key: "active".into(),
+                        ty: DdlColType::Bool,
+                    },
+                    crate::control::server::response_shape::schema::OutputColumn {
+                        display_name: "emb".into(),
+                        lookup_key: "emb".into(),
+                        ty: DdlColType::Float4Array,
+                    },
+                ],
+                ..OutputSchema::default()
+            },
+            0..4,
+            StarReach::WholeRow,
+        );
+
+        let shaped = shape_decoded_rows(
+            decoded,
+            RowContext::Flat,
+            Some(&projection),
+            None,
+            None,
+            nodedb_crs::CustomCrsSet::empty(),
+        )
+        .expect("shape rows");
+        assert_eq!(
+            shaped.columns,
+            vec!["id", "age", "active", "emb", "_ts_system"]
+        );
+        assert_eq!(
+            shaped.column_types,
+            vec![
+                DdlColType::Int4,
+                DdlColType::Int4,
+                DdlColType::Bool,
+                DdlColType::Float4Array,
+                DdlColType::Text,
+            ]
+        );
+    }
+
+    #[test]
+    fn open_star_preserves_declared_column_types_and_types_dynamic_as_text() {
+        let decoded = one_row(&[
+            ("id", text("a")),
+            ("age", Value::Integer(10)),
+            ("extra", text("dyn")),
+        ]);
+        let projection = OutputSchema {
+            columns: vec![
+                crate::control::server::response_shape::schema::OutputColumn {
+                    display_name: "id".into(),
+                    lookup_key: "id".into(),
+                    ty: DdlColType::Text,
+                },
+                crate::control::server::response_shape::schema::OutputColumn {
+                    display_name: "age".into(),
+                    lookup_key: "age".into(),
+                    ty: DdlColType::Int4,
+                },
+            ],
+            is_star: true,
+            star: StarLayout {
+                expanded: false,
+                spans: vec![StarSpan {
+                    columns: 0..2,
+                    reach: StarReach::WholeRow,
+                }],
+                computed_keys: Vec::new(),
+            },
+            ..OutputSchema::default()
+        };
+
+        let shaped = shape_decoded_rows(
+            decoded,
+            RowContext::Flat,
+            Some(&projection),
+            None,
+            None,
+            nodedb_crs::CustomCrsSet::empty(),
+        )
+        .expect("shape rows");
+        assert_eq!(shaped.columns, vec!["id", "age", "extra"]);
+        assert_eq!(
+            shaped.column_types,
+            vec![DdlColType::Text, DdlColType::Int4, DdlColType::Text]
+        );
     }
 }

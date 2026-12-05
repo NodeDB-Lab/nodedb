@@ -115,16 +115,22 @@ impl CoreLoop {
                 value,
                 ..
             } = mutation
-                && let Err(error) = admit_kv_row(
+            {
+                if let Err(error) = admit_kv_row(
                     rls_write_check,
                     value,
                     key,
                     tid,
                     collection.as_str(),
                     &self.crs_context(),
-                )
-            {
-                return self.response_error(task, error);
+                ) {
+                    return self.response_error(task, error);
+                }
+                if let Err(error) =
+                    self.check_kv_constraints(did, tid, collection.as_str(), value, key)
+                {
+                    return self.response_error(task, error);
+                }
             }
             // A row over the row limit is refused here, before any mutation
             // applies.

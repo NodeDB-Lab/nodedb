@@ -9,6 +9,7 @@
 mod describe_columns;
 mod dispatch;
 mod helpers;
+mod read_only;
 mod route_tokens;
 mod string_admin;
 mod string_engine_ops;

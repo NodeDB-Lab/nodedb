@@ -17,6 +17,7 @@ use super::super::stream_select;
 use super::super::timeseries;
 use super::super::topic;
 use super::super::topic_subscribe;
+use super::read_only::read_only_ddl_error;
 use super::route_tokens::{RouteTokens, mentions};
 use super::sync_wait::confirmed_unless_staged;
 
@@ -27,6 +28,7 @@ pub(super) async fn try_string(
     upper: &str,
     database_id: DatabaseId,
     txn_ctx: &DmlTxnCtx<'_>,
+    read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
     // Schedule SHOW. `SHOW SCHEDULE HISTORY <name>` parses into a typed
     // `AutomationStmt::ShowScheduleHistory` and `SHOW SCHEDULES` into
@@ -117,6 +119,9 @@ pub(super) async fn try_string(
         )));
     }
     if upper.starts_with("COMMIT OFFSET ") || upper.starts_with("COMMIT OFFSETS ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("COMMIT OFFSET")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(consumer_group::commit_offset(state, identity, database_id, &parts).await);
     }
@@ -127,10 +132,16 @@ pub(super) async fn try_string(
     // parse gate. The `SHOW TOPIC` prefix has no trailing space, so it
     // captures both `SHOW TOPICS` and the bare-singular input.
     if upper.starts_with("CREATE TOPIC ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("CREATE TOPIC")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(topic::create_topic(state, identity, database_id, &parts, sql).await);
     }
     if upper.starts_with("DROP TOPIC ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("DROP TOPIC")));
+        }
         let parts: Vec<&str> = sql.split_whitespace().collect();
         return Some(topic::drop_topic(state, identity, database_id, &parts).await);
     }
@@ -138,6 +149,9 @@ pub(super) async fn try_string(
         return Some(topic::show_topics(state, identity, database_id));
     }
     if upper.starts_with("PUBLISH TO ") {
+        if read_only {
+            return Some(Err(read_only_ddl_error("PUBLISH")));
+        }
         let result = topic::handle_publish(state, identity, database_id, sql, txn_ctx).await;
         return Some(confirmed_unless_staged(state, database_id, txn_ctx, result).await);
     }

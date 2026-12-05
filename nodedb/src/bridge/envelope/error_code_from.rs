@@ -339,6 +339,7 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::CrdtApplyRequiresAdmission
             | crate::Error::CloneWriteRequiresMaterialize { .. }
             | crate::Error::MirrorReadOnly { .. }
+            | crate::Error::ReadOnlyTransaction { .. }
             | crate::Error::MirrorSyncTimeout { .. }
             | crate::Error::WrongObjectType { .. }
             | crate::Error::AmbiguousColumn { .. }

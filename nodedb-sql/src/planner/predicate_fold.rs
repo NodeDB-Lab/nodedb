@@ -47,6 +47,7 @@ pub(crate) fn is_predicate_expr(expr: &SqlExpr) -> bool {
         }
         | SqlExpr::IsNull { .. }
         | SqlExpr::InList { .. }
+        | SqlExpr::QuantifiedCompare { .. }
         | SqlExpr::Between { .. }
         | SqlExpr::Like { .. } => true,
         SqlExpr::UnaryOp {

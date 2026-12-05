@@ -426,6 +426,9 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
         E::MirrorReadOnly {
             database: "db".into(),
         },
+        E::ReadOnlyTransaction {
+            statement: "INSERT".into(),
+        },
         E::MirrorSyncTimeout {
             database: "db".into(),
             waited_ms: 1,

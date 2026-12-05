@@ -135,7 +135,13 @@ pub(super) fn plan_update_from(
     let value_scope = join_scope
         .clone()
         .with_column_naming(ColumnNaming::JoinWriteRow);
-    let mut assigns = convert_assignments(&update.assignments, &target_scope, &value_scope)?;
+    let (mut assigns, _) = convert_assignments(
+        &update.assignments,
+        &target_scope,
+        &value_scope,
+        &target_info.columns,
+        catalog,
+    )?;
     // Each value reads the joined source row at run time, which the plan
     // cannot carry as a typed interval.
     for column in assigns.iter().flat_map(|(target, _)| target.split(',')) {

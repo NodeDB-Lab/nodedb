@@ -207,31 +207,78 @@ impl CoreLoop {
         // the declared `TIME_KEY`. `admit_msgpack_rows` performs that exact
         // normalization, so this gate and the one COMMIT replay runs decide a
         // byte-identical image and cannot disagree.
+        let ts_time_key = self.declared_ts_time_key(
+            task.request.database_id,
+            crate::types::TenantId::new(tid),
+            collection,
+        );
+        let exact = self.declared_ts_exact_columns(
+            task.request.database_id,
+            crate::types::TenantId::new(tid),
+            collection,
+        );
+        let msgpack_batch = crate::data::executor::handlers::timeseries::MsgpackBatch {
+            payload,
+            measurement: collection
+                .split_once(':')
+                .map(|(_, name)| name)
+                .unwrap_or(collection),
+            time_key: ts_time_key,
+            default_timestamp_ms: now_ms,
+            exact: &exact,
+        };
         if let Err(error) = crate::data::executor::handlers::timeseries::admit_msgpack_rows(
             rls_write_check,
             crate::data::executor::handlers::timeseries::MsgpackBatch {
-                payload,
-                measurement: collection
-                    .split_once(':')
-                    .map(|(_, name)| name)
-                    .unwrap_or(collection),
-                time_key: self.declared_ts_time_key(
-                    task.request.database_id,
-                    crate::types::TenantId::new(tid),
-                    collection,
-                ),
-                default_timestamp_ms: now_ms,
-                exact: &self.declared_ts_exact_columns(
-                    task.request.database_id,
-                    crate::types::TenantId::new(tid),
-                    collection,
-                ),
+                payload: msgpack_batch.payload,
+                measurement: msgpack_batch.measurement,
+                time_key: msgpack_batch.time_key,
+                default_timestamp_ms: msgpack_batch.default_timestamp_ms,
+                exact: msgpack_batch.exact,
             },
             tid,
             collection,
             &self.crs_context(),
         ) {
             return self.response_error(task, error);
+        }
+        let check_key = (
+            task.request.database_id,
+            crate::types::TenantId::new(tid),
+            collection.to_string(),
+        );
+        if self
+            .judged_doc_config(&check_key)
+            .is_some_and(|c| !c.check_constraints.is_empty())
+        {
+            let ilp_text =
+                match crate::data::executor::handlers::timeseries::normalize_msgpack_to_ilp(
+                    &msgpack_batch,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => return self.response_error(task, e),
+                };
+            let parsed = match crate::engine::timeseries::ilp::parse_batch(&ilp_text) {
+                Ok(p) => p,
+                Err(e) => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::DataException {
+                            detail: format!("timeseries normalize parse failed: {e}"),
+                        },
+                    );
+                }
+            };
+            if let Err(e) = self.check_timeseries_ilp_constraints(
+                task.request.database_id.as_u64(),
+                tid,
+                collection,
+                parsed.lines(),
+                ts_time_key,
+                now_ms,
+            ) {
+                return self.response_error(task, e);
+            }
         }
         // A row the preview rejects is not staged: the statement reports it.
         let target = preview_target(&stage);

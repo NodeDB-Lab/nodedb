@@ -31,6 +31,17 @@ pub(super) fn resolve_sequence_accessors(
             op: *op,
             right: resolve(right)?,
         },
+        SqlExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => SqlExpr::QuantifiedCompare {
+            left: resolve(left)?,
+            op: *op,
+            all: *all,
+            right: resolve(right)?,
+        },
         SqlExpr::UnaryOp { op, expr } => SqlExpr::UnaryOp {
             op: *op,
             expr: resolve(expr)?,

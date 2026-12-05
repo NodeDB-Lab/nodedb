@@ -331,6 +331,7 @@ impl SessionStore {
     pub fn reset_for_database_switch(&self, id: impl Into<SessionId>, new_db: DatabaseId) {
         self.write_session(id, |session| {
             session.tx_state = TransactionState::Idle;
+            session.clear_txn_access_mode();
             debug_assert_eq!(session.tx_buffer.len(), session.tx_lease_scopes.len());
             session.tx_buffer.clear();
             session.tx_lease_scopes.clear();

@@ -54,6 +54,17 @@ pub(super) fn group_row_columns(expr: SqlExpr, names: &GroupRowNames) -> SqlExpr
             op,
             right: go_box(right),
         },
+        SqlExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => SqlExpr::QuantifiedCompare {
+            left: go_box(left),
+            op,
+            all,
+            right: go_box(right),
+        },
         SqlExpr::UnaryOp { op, expr } => SqlExpr::UnaryOp {
             op,
             expr: go_box(expr),

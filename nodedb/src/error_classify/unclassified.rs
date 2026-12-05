@@ -71,6 +71,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::CrdtApplyRequiresAdmission
         | Error::CrdtApplyForbiddenInTransaction
         | Error::NotInTransactionBlock { .. }
+        | Error::ReadOnlyTransaction { .. }
         | Error::CrdtAdmissionTimeout { .. }
         | Error::NoLeader { .. }
         | Error::NotLeader { .. }

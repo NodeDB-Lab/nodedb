@@ -254,6 +254,15 @@ impl CoreLoop {
         if let Err(e) = self.stage_check_ctx_row_image(ctx, &body) {
             return self.response_error(ctx.task, e);
         }
+        if let Err(e) = self.stage_check_doc_constraints(
+            &body,
+            &ctx.document_id,
+            ctx.database_id,
+            ctx.tid,
+            ctx.collection,
+        ) {
+            return self.response_error(ctx.task, e);
+        }
         // Gate the staged post-image on the collection's write policy: this is
         // the row the COMMIT install will write, and the assignments and any
         // regenerated columns are already applied to it.
@@ -334,6 +343,13 @@ impl CoreLoop {
             valid,
         )?;
         self.stage_check_ctx_row_image(ctx, &body)?;
+        self.stage_check_doc_constraints(
+            &body,
+            &ctx.document_id,
+            ctx.database_id,
+            ctx.tid,
+            ctx.collection,
+        )?;
         // The encoded body is the materialized row, defaults and generated
         // columns applied: the image the direct insert's gate decides.
         self.stage_admit_write(
