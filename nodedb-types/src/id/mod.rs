@@ -19,7 +19,7 @@ pub use collection::CollectionId;
 pub use collection_key::{CollectionKey, CollectionKeyError};
 pub use database::DatabaseId;
 pub use document::DocumentId;
-pub use edge::{EdgeId, EdgeIdParseError};
+pub use edge::{EdgeId, EdgeIdParseError, validate_edge_id};
 pub use error::{ID_MAX_LEN, IdError};
 pub use id_type::IdType;
 pub use node::NodeId;

@@ -108,6 +108,7 @@
 //! 95  bm25_query
 //! 96  bm25_field
 //! 97  text_k
+//! 98  edge_id
 //! ```
 
 mod field_count;

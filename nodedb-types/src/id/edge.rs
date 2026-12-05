@@ -7,22 +7,42 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use super::error::{IdError, validate};
+use super::error::{ID_MAX_LEN, IdError, validate};
 use super::node::NodeId;
+
+/// Validate an explicit graph edge identifier (`""` is allowed as the default).
+///
+/// Rejects strings exceeding [`ID_MAX_LEN`] or containing NUL bytes (`\0`).
+pub fn validate_edge_id(id: &str) -> Result<(), IdError> {
+    if id.len() > ID_MAX_LEN {
+        return Err(IdError::TooLong {
+            len: id.len(),
+            max: ID_MAX_LEN,
+        });
+    }
+    if id.contains('\0') {
+        return Err(IdError::ContainsNul);
+    }
+    Ok(())
+}
 
 /// Identifies a graph edge. Returned by `graph_insert_edge`.
 ///
-/// An edge is uniquely identified by `(src, dst, label)` with bitemporal
-/// versioning. Re-inserting the same triple writes a new version of that edge
-/// rather than adding a parallel edge. The `seq` field is reserved
-/// wire-compatibility metadata and is always `0`.
+/// An edge is uniquely identified by `(src, dst, label, edge_id)` with
+/// bitemporal versioning. When `edge_id` is empty (`""`), re-inserting the same
+/// triple updates that edge in place; distinct non-empty `edge_id` values create
+/// independent parallel edges. The `seq` field is reserved wire-compatibility
+/// metadata and is always `0`.
 ///
 /// # Wire format
 /// Serialization uses the **structured fields** (serde / zerompk).
-/// The `Display` / `FromStr` impl uses the **length-prefixed** text form
-/// `"{src_len}:{src}|{label_len}:{label}|{dst_len}:{dst}|{seq}"` — unambiguous
-/// even when node IDs or labels contain `|`, `:`, or `--` characters.
-/// The Display form is used only for logging and the pgwire DELETE path.
+/// The `Display` / `FromStr` impl uses the **length-prefixed** text form:
+/// - `"{src_len}:{src}|{label_len}:{label}|{dst_len}:{dst}|{seq}"` when
+///   `edge_id` is empty.
+/// - `"{src_len}:{src}|{label_len}:{label}|{dst_len}:{dst}|{seq}|{eid_len}:{eid}"`
+///   when `edge_id` is non-empty.
+///
+/// Both forms are unambiguous even when IDs or labels contain `|`, `:`, or `--`.
 #[derive(
     Debug,
     Clone,
@@ -44,37 +64,52 @@ pub struct EdgeId {
     pub dst: NodeId,
     /// Edge label / relationship type (e.g. `"KNOWS"`, `"RELATES_TO"`).
     pub label: String,
-    /// Sequence number within the `(src, dst, label)` bucket. Always `0`.
-    ///
-    /// An edge is identified by `(src, dst, label)` alone. A second insert of
-    /// the same triple writes a new version of that edge and replaces its
-    /// properties. It never adds a parallel edge.
+    /// Sequence number within the `(src, dst, label)` bucket. Reserved (`0`).
     pub seq: u64,
+    /// Parallel edge identifier (`""` for the default simple edge).
+    #[serde(default)]
+    pub edge_id: String,
 }
 
 impl EdgeId {
-    /// Create an `EdgeId` for `(src, dst, label)` with `seq = 0`.
+    /// Create an `EdgeId` for `(src, dst, label)` with default empty `edge_id` and `seq = 0`.
     ///
     /// Validates the label against the same rules as `NodeId::try_new`. Returns
     /// `Err(IdError)` if the label is empty, too long, or contains a NUL byte.
     /// Node IDs are accepted pre-validated (callers hold `NodeId` values which
     /// were already validated at construction time).
     pub fn try_first(src: NodeId, dst: NodeId, label: impl Into<String>) -> Result<Self, IdError> {
+        Self::try_with_id(src, dst, label, String::new())
+    }
+
+    /// Create an `EdgeId` for `(src, dst, label, edge_id)` with `seq = 0`.
+    ///
+    /// Validates `label` (non-empty, length cap, no NUL) and `edge_id` (empty
+    /// allowed, length cap, no NUL).
+    pub fn try_with_id(
+        src: NodeId,
+        dst: NodeId,
+        label: impl Into<String>,
+        edge_id: impl Into<String>,
+    ) -> Result<Self, IdError> {
         let label = label.into();
+        let edge_id = edge_id.into();
         validate(&label)?;
+        validate_edge_id(&edge_id)?;
         Ok(Self {
             src,
             dst,
             label,
             seq: 0,
+            edge_id,
         })
     }
 
-    /// Create an `EdgeId` with an explicit sequence number.
+    /// Create an `EdgeId` with an explicit sequence number and default empty `edge_id`.
     ///
     /// Validates the label against the same rules as `NodeId::try_new`. Returns
     /// `Err(IdError)` if the label is empty, too long, or contains a NUL byte.
-    #[deprecated(note = "edges are uniquely identified by (src, dst, label); seq is always 0")]
+    #[deprecated(note = "use try_with_id for parallel edges; seq is always 0")]
     pub fn try_with_seq(
         src: NodeId,
         dst: NodeId,
@@ -88,6 +123,7 @@ impl EdgeId {
             dst,
             label,
             seq,
+            edge_id: String::new(),
         })
     }
 }
@@ -96,7 +132,7 @@ impl EdgeId {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EdgeIdParseError {
     #[error(
-        "missing segment: expected format '{{src_len}}:{{src}}|{{label_len}}:{{label}}|{{dst_len}}:{{dst}}|{{seq}}'"
+        "missing segment: expected format '{{src_len}}:{{src}}|{{label_len}}:{{label}}|{{dst_len}}:{{dst}}|{{seq}}[|{{eid_len}}:{{eid}}]'"
     )]
     MissingSegment,
     #[error("invalid length prefix in segment '{segment}': {reason}")]
@@ -106,12 +142,15 @@ pub enum EdgeIdParseError {
     /// The label embedded in the wire string failed ID validation.
     #[error("invalid label: {0}")]
     InvalidLabel(IdError),
+    /// The edge ID embedded in the wire string failed validation.
+    #[error("invalid edge id: {0}")]
+    InvalidEdgeId(IdError),
 }
 
 impl fmt::Display for EdgeId {
-    /// Length-prefixed format: `"{src_len}:{src}|{label_len}:{label}|{dst_len}:{dst}|{seq}"`.
-    ///
-    /// Unambiguous regardless of what characters appear in node IDs or labels.
+    /// Length-prefixed format:
+    /// `"{src_len}:{src}|{label_len}:{label}|{dst_len}:{dst}|{seq}"` (or with trailing
+    /// `"|{eid_len}:{eid}"` when `edge_id` is non-empty).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let src = self.src.as_str();
         let label = &self.label;
@@ -126,7 +165,11 @@ impl fmt::Display for EdgeId {
             dst.len(),
             dst,
             self.seq
-        )
+        )?;
+        if !self.edge_id.is_empty() {
+            write!(f, "|{}:{}", self.edge_id.len(), self.edge_id)?;
+        }
+        Ok(())
     }
 }
 
@@ -147,7 +190,7 @@ impl FromStr for EdgeId {
                         reason: format!("{e}"),
                     })?;
             let after_colon = &input[colon + 1..];
-            if after_colon.len() < len {
+            if after_colon.len() < len || !after_colon.is_char_boundary(len) {
                 return Err(EdgeIdParseError::MissingSegment);
             }
             let value = &after_colon[..len];
@@ -163,18 +206,43 @@ impl FromStr for EdgeId {
             Ok((value, rest))
         }
 
+        fn take_final_segment(input: &str) -> Result<&str, EdgeIdParseError> {
+            let colon = input.find(':').ok_or(EdgeIdParseError::MissingSegment)?;
+            let len_str = &input[..colon];
+            let len: usize =
+                len_str
+                    .parse()
+                    .map_err(|e| EdgeIdParseError::InvalidLengthPrefix {
+                        segment: len_str.to_owned(),
+                        reason: format!("{e}"),
+                    })?;
+            let after_colon = &input[colon + 1..];
+            if after_colon.len() != len || !after_colon.is_char_boundary(len) {
+                return Err(EdgeIdParseError::MissingSegment);
+            }
+            Ok(after_colon)
+        }
+
         let (src, rest) = take_segment(s, '|')?;
         let (label, rest) = take_segment(rest, '|')?;
         let (dst, rest) = take_segment(rest, '|')?;
 
-        // Remaining `rest` is the seq value.
-        let seq: u64 = rest.parse().map_err(|e| EdgeIdParseError::InvalidSeq {
-            value: rest.to_owned(),
+        let (seq_str, eid_rest) = match rest.split_once('|') {
+            Some((seq_part, eid_part)) => (seq_part, Some(eid_part)),
+            None => (rest, None),
+        };
+        let seq: u64 = seq_str.parse().map_err(|e| EdgeIdParseError::InvalidSeq {
+            value: seq_str.to_owned(),
             reason: format!("{e}"),
         })?;
+        let edge_id = match eid_rest {
+            Some(eid_part) => take_final_segment(eid_part)?,
+            None => "",
+        };
 
-        // Validate the label parsed from the wire string.
+        // Validate the label and edge_id parsed from the wire string.
         validate(label).map_err(EdgeIdParseError::InvalidLabel)?;
+        validate_edge_id(edge_id).map_err(EdgeIdParseError::InvalidEdgeId)?;
 
         Ok(EdgeId {
             // src and dst come from previously-validated wire bytes (NodeDB server output).
@@ -182,6 +250,7 @@ impl FromStr for EdgeId {
             dst: NodeId::from_validated(dst.to_owned()),
             label: label.to_owned(),
             seq,
+            edge_id: edge_id.to_owned(),
         })
     }
 }
@@ -345,6 +414,7 @@ mod tests {
             dst: NodeId::from_validated("b".to_owned()),
             label: String::new(),
             seq: 0,
+            edge_id: String::new(),
         };
         let s = e.to_string();
         let err = s
@@ -354,5 +424,32 @@ mod tests {
             err,
             EdgeIdParseError::InvalidLabel(IdError::Empty)
         ));
+    }
+
+    #[test]
+    fn edge_id_try_with_id_roundtrip() {
+        let e = EdgeId::try_with_id(
+            NodeId::try_new("alice").expect("v"),
+            NodeId::try_new("bob").expect("v"),
+            "BUYS",
+            "purchase-001|v:2",
+        )
+        .expect("valid edge_id");
+        assert_eq!(e.edge_id, "purchase-001|v:2");
+        let s = e.to_string();
+        let parsed: EdgeId = s.parse().expect("5-segment parse must succeed");
+        assert_eq!(parsed, e);
+
+        let bytes = zerompk::to_msgpack_vec(&e).expect("encode");
+        let decoded: EdgeId = zerompk::from_msgpack(&bytes).expect("decode");
+        assert_eq!(decoded, e);
+
+        let bad_nul = EdgeId::try_with_id(
+            NodeId::try_new("a").expect("v"),
+            NodeId::try_new("b").expect("v"),
+            "L",
+            "bad\0id",
+        );
+        assert_eq!(bad_nul, Err(IdError::ContainsNul));
     }
 }

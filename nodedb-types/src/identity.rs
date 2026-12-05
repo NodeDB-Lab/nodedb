@@ -27,11 +27,13 @@ pub enum KeyRepr {
     Surrogate(u32),
     /// Raw Key-Value engine key bytes.
     KvKey(Box<[u8]>),
-    /// Graph edge identity: `(source node, edge label, destination node)`.
+    /// Graph edge identity: `(source node, edge label, destination node, edge id)`.
     Edge {
         src: Box<str>,
         label: Box<str>,
         dst: Box<str>,
+        #[serde(default)]
+        edge_id: Box<str>,
     },
 }
 
@@ -57,12 +59,25 @@ impl zerompk::ToMessagePack for KeyRepr {
                 writer.write_u32(KEY_REPR_TAG_KV)?;
                 writer.write_binary(bytes)?;
             }
-            KeyRepr::Edge { src, label, dst } => {
+            KeyRepr::Edge {
+                src,
+                label,
+                dst,
+                edge_id,
+            } => {
                 writer.write_u32(KEY_REPR_TAG_EDGE)?;
-                writer.write_array_len(3)?;
-                writer.write_string(src)?;
-                writer.write_string(label)?;
-                writer.write_string(dst)?;
+                if edge_id.is_empty() {
+                    writer.write_array_len(3)?;
+                    writer.write_string(src)?;
+                    writer.write_string(label)?;
+                    writer.write_string(dst)?;
+                } else {
+                    writer.write_array_len(4)?;
+                    writer.write_string(src)?;
+                    writer.write_string(label)?;
+                    writer.write_string(dst)?;
+                    writer.write_string(edge_id)?;
+                }
             }
         }
         Ok(())
@@ -84,16 +99,22 @@ impl<'de> zerompk::FromMessagePack<'de> for KeyRepr {
             }
             KEY_REPR_TAG_EDGE => {
                 let inner = reader.read_array_len()?;
-                if inner != 3 {
+                if inner != 3 && inner != 4 {
                     return Err(zerompk::Error::InvalidMarker(0));
                 }
                 let src = reader.read_string()?;
                 let label = reader.read_string()?;
                 let dst = reader.read_string()?;
+                let edge_id = if inner == 4 {
+                    Box::from(reader.read_string()?.as_ref())
+                } else {
+                    Box::from("")
+                };
                 Ok(KeyRepr::Edge {
                     src: Box::from(src.as_ref()),
                     label: Box::from(label.as_ref()),
                     dst: Box::from(dst.as_ref()),
+                    edge_id,
                 })
             }
             _ => Err(zerompk::Error::InvalidMarker(0)),
@@ -128,7 +149,16 @@ mod tests {
             src: Box::from("alice"),
             label: Box::from("FOLLOWS"),
             dst: Box::from("bob"),
+            edge_id: Box::from(""),
         };
         assert_eq!(roundtrip(&k), k);
+
+        let k2 = KeyRepr::Edge {
+            src: Box::from("alice"),
+            label: Box::from("BUYS"),
+            dst: Box::from("bob"),
+            edge_id: Box::from("p-001"),
+        };
+        assert_eq!(roundtrip(&k2), k2);
     }
 }

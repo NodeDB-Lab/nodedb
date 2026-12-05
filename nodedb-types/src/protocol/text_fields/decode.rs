@@ -316,6 +316,9 @@ impl<'a> zerompk::FromMessagePack<'a> for TextFields {
                 FID_TEXT_K => {
                     out.text_k = Some(reader.read_f64()?);
                 }
+                FID_EDGE_ID => {
+                    out.edge_id = Some(reader.read_string()?.into_owned());
+                }
                 // A field ID the encoder never writes is a malformed frame.
                 unknown => {
                     return Err(zerompk::Error::UnknownKey(format!(

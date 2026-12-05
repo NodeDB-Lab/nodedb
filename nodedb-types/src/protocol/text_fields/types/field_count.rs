@@ -300,6 +300,9 @@ impl TextFields {
         if self.text_k.is_some() {
             n += 1;
         }
+        if self.edge_id.is_some() {
+            n += 1;
+        }
         n
     }
 }
