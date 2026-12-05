@@ -6,6 +6,7 @@
 use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::CheckConstraintWire;
 use nodedb_query::expr::{RowLookup, SqlExpr};
+use nodedb_query::{Edge, Truth};
 use nodedb_types::Value;
 
 use crate::bridge::envelope::ErrorCode;
@@ -45,8 +46,8 @@ impl CompiledCheckConstraint {
 
     /// Evaluate this constraint against one post-image row.
     ///
-    /// Matches PostgreSQL `CHECK` semantics: `TRUE`, `NULL` (`UNKNOWN`), and
-    /// non-zero integer pass; `FALSE` (or zero/other non-true scalar) rejects
+    /// Collapses via [`Edge::Check`]: `TRUE`, `NULL` (`UNKNOWN`), and
+    /// non-zero values pass; `FALSE` (or zero/other falsey scalar) rejects
     /// with SQLSTATE `23514` (`check_violation`). Evaluation errors keep their
     /// own SQLSTATE (e.g. `22012` for division by zero).
     pub fn evaluate<R: RowLookup + ?Sized>(
@@ -56,16 +57,20 @@ impl CompiledCheckConstraint {
     ) -> Result<(), ErrorCode> {
         let expr = self.expr.as_ref().map_err(Clone::clone)?;
         let result = expr.eval_borrowed(row, crs).map_err(ErrorCode::from)?;
-        match result {
-            Value::Bool(true) | Value::Null => Ok(()),
-            Value::Integer(n) if n != 0 => Ok(()),
-            _ => Err(ErrorCode::RejectedConstraint {
+        let truth = match result {
+            Value::Integer(n) => Truth::from_bool(n != 0),
+            ref other => Truth::from_value(other).unwrap_or(Truth::False),
+        };
+        if Edge::Check.admits(truth) {
+            Ok(())
+        } else {
+            Err(ErrorCode::RejectedConstraint {
                 constraint: "check".into(),
                 detail: format!(
                     "CHECK constraint '{}' violated: {}",
                     self.name, self.check_sql
                 ),
-            }),
+            })
         }
     }
 }

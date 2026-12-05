@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_query::Truth;
 use nodedb_types::Value;
 
 use super::filters::compare_filter;
@@ -20,19 +21,19 @@ use crate::control::security::predicate::{CompareOp, PredicateValue};
 /// never a document field: the operands are the only values in scope.
 const OPERAND: &str = "operand";
 
-/// Whether `left <op> right` holds for this session.
+/// Three-valued SQL result of `left <op> right` for this session.
 ///
 /// Uses the comparison rules a row filter applies, so `'5' = 5` and `LIKE`
 /// decide as they do on a stored row. `None` when either side is a document
 /// field or a session reference the session cannot resolve: the caller
 /// denies, as it does for every unresolved reference. An evaluation error
-/// decides `false`.
+/// decides `Truth::False`.
 pub fn compare_values(
     left: &PredicateValue,
     op: CompareOp,
     right: &PredicateValue,
     auth: &AuthContext,
-) -> Option<bool> {
+) -> Option<Truth> {
     if matches!(left, PredicateValue::Field(_)) || matches!(right, PredicateValue::Field(_)) {
         return None;
     }
@@ -42,8 +43,8 @@ pub fn compare_values(
     let operands = Value::Object(HashMap::from([(OPERAND.to_string(), left)]));
     Some(
         filter
-            .matches_value(&operands, &nodedb_crs::CrsContext::builtin_only())
-            .unwrap_or(false),
+            .eval_truth(&operands, &nodedb_crs::CrsContext::builtin_only())
+            .unwrap_or(Truth::False),
     )
 }
 
@@ -89,7 +90,7 @@ mod tests {
         assert_eq!(filters.len(), 1, "{text} lowers to one filter: {filters:?}");
         assert!(
             filters.iter().all(|filter| !filter.field.is_empty()
-                || matches!(filter.op, FilterOp::MatchAll | FilterOp::Or)),
+                || matches!(filter.op, FilterOp::MatchAll | FilterOp::Or | FilterOp::Not)),
             "no comparison reads an empty field: {filters:?}"
         );
         filters[0].op == FilterOp::MatchAll
@@ -161,12 +162,24 @@ mod tests {
         let expired = PredicateValue::Literal(serde_json::json!("expired"));
         assert_eq!(
             compare_values(&scope, CompareOp::Eq, &active, &auth()),
-            Some(true)
+            Some(Truth::True)
         );
         assert_eq!(
             compare_values(&scope, CompareOp::Eq, &expired, &auth()),
-            Some(false)
+            Some(Truth::False)
         );
+        let null_val = PredicateValue::Literal(serde_json::Value::Null);
+        assert_eq!(
+            compare_values(&scope, CompareOp::Eq, &null_val, &auth()),
+            Some(Truth::Unknown)
+        );
+        let negated_null = RlsPredicate::Not(Box::new(RlsPredicate::CompareValues {
+            left: scope.clone(),
+            op: CompareOp::Eq,
+            right: null_val,
+        }));
+        let deny_filters = substitute_to_scan_filters(&negated_null, &auth()).expect("resolves");
+        assert_eq!(deny_filters[0].field, "__rls_deny__");
         let negated = RlsPredicate::Not(Box::new(RlsPredicate::CompareValues {
             left: scope,
             op: CompareOp::Eq,

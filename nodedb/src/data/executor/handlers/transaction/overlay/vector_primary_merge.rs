@@ -233,14 +233,15 @@ fn sidecar_passes_payload_filters(
         }
     })?;
     for atom in payload_filters {
+        use nodedb_query::truth::{Edge, sql_eq, sql_in};
         use nodedb_types::PayloadAtom;
         let matches = match atom {
             PayloadAtom::Eq(name, expected) => doc
                 .get(&name.to_ascii_lowercase())
-                .is_some_and(|actual| actual.eq_coerced(expected)),
+                .is_some_and(|actual| Edge::Filter.admits(sql_eq(actual, expected))),
             PayloadAtom::In(name, expected) => doc
                 .get(&name.to_ascii_lowercase())
-                .is_some_and(|actual| expected.iter().any(|expected| actual.eq_coerced(expected))),
+                .is_some_and(|actual| Edge::Filter.admits(sql_in(actual, expected))),
             PayloadAtom::Range {
                 field,
                 low,
