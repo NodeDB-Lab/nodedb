@@ -8,7 +8,7 @@
 //! edge missing a required clause refuses the whole statement.
 
 use super::{
-    super::graph_types::{GraphEdgeKey, GraphEdgeSpec, GraphProperties},
+    super::graph_types::{GraphEdgeId, GraphEdgeKey, GraphEdgeSpec, GraphProperties},
     super::statement::{GraphStmt, NodedbStatement},
     cursor::{Cursor, missing_clause, set_once},
     tokenizer::Tok,
@@ -19,9 +19,9 @@ use crate::valid_time::{ClauseBound, ValidTimeClause};
 const INSERT: &str = "GRAPH INSERT EDGE";
 const DELETE: &str = "GRAPH DELETE EDGE";
 
-/// Parse `GRAPH INSERT EDGE IN <c> FROM <a> TO <b> TYPE <l> [PROPERTIES ...]
-/// [VALID_TIME <from> [UNTIL <until>]]`, followed by any number of further
-/// edges.
+/// Parse `GRAPH INSERT EDGE IN <c> FROM <a> TO <b> TYPE <l> [ID <key>|AUTO]
+/// [WEIGHT <w>] [PROPERTIES ...] [VALID_TIME <from> [UNTIL <until>]]`, followed
+/// by any number of further edges.
 pub(super) fn parse_insert_edge(toks: &[Tok<'_>]) -> Result<NodedbStatement, SqlError> {
     let mut c = Cursor::new(toks, INSERT, 3);
     let mut collection = None;
@@ -30,7 +30,7 @@ pub(super) fn parse_insert_edge(toks: &[Tok<'_>]) -> Result<NodedbStatement, Sql
     while let Some(clause) = c.next_clause()? {
         match clause.as_str() {
             "IN" => set_once(&mut collection, c.value("IN")?, "IN", INSERT)?,
-            "FROM" | "TO" | "TYPE" | "PROPERTIES" | "VALID_TIME" | "UNTIL" => {
+            "FROM" | "TO" | "TYPE" | "ID" | "WEIGHT" | "PROPERTIES" | "VALID_TIME" | "UNTIL" => {
                 if draft.has(&clause) {
                     drafts.push(std::mem::take(&mut draft));
                 }
@@ -53,8 +53,8 @@ pub(super) fn parse_insert_edge(toks: &[Tok<'_>]) -> Result<NodedbStatement, Sql
     }))
 }
 
-/// Parse `GRAPH DELETE EDGE IN <c> FROM <a> TO <b> TYPE <l>`, followed by any
-/// number of further edges.
+/// Parse `GRAPH DELETE EDGE IN <c> FROM <a> TO <b> TYPE <l> [ID <key>]`,
+/// followed by any number of further edges.
 pub(super) fn parse_delete_edge(toks: &[Tok<'_>]) -> Result<NodedbStatement, SqlError> {
     let mut c = Cursor::new(toks, DELETE, 3);
     let mut collection = None;
@@ -63,7 +63,7 @@ pub(super) fn parse_delete_edge(toks: &[Tok<'_>]) -> Result<NodedbStatement, Sql
     while let Some(clause) = c.next_clause()? {
         match clause.as_str() {
             "IN" => set_once(&mut collection, c.value("IN")?, "IN", DELETE)?,
-            "FROM" | "TO" | "TYPE" => {
+            "FROM" | "TO" | "TYPE" | "ID" => {
                 if draft.has(&clause) {
                     edges.push(std::mem::take(&mut draft).finish()?);
                 }
@@ -85,6 +85,8 @@ struct EdgeDraft {
     src: Option<String>,
     dst: Option<String>,
     label: Option<String>,
+    id: Option<GraphEdgeId>,
+    weight: Option<f64>,
     properties: Option<GraphProperties>,
     valid_time: ValidTimeClause,
 }
@@ -99,6 +101,8 @@ impl EdgeDraft {
             "FROM" => self.src.is_some(),
             "TO" => self.dst.is_some(),
             "TYPE" => self.label.is_some(),
+            "ID" => self.id.is_some(),
+            "WEIGHT" => self.weight.is_some(),
             "PROPERTIES" => self.properties.is_some(),
             _ => false,
         }
@@ -115,6 +119,8 @@ impl EdgeDraft {
             "FROM" => self.src = Some(c.value("FROM")?),
             "TO" => self.dst = Some(c.value("TO")?),
             "TYPE" => self.label = Some(c.value("TYPE")?),
+            "ID" => self.id = Some(c.edge_id_spec()?),
+            "WEIGHT" => self.weight = Some(c.f64("WEIGHT")?),
             "PROPERTIES" => self.properties = Some(c.properties()?),
             _ => return Err(c.unknown_clause()),
         }
@@ -134,6 +140,8 @@ impl EdgeDraft {
             label: self
                 .label
                 .ok_or_else(|| missing_clause(INSERT, "TYPE <label>"))?,
+            id: self.id.unwrap_or(GraphEdgeId::Default),
+            weight: self.weight,
             properties: self.properties.unwrap_or(GraphProperties::None),
             valid_from_ms: valid.map(|interval| interval.from_ms),
             valid_until_ms: valid.and_then(|interval| interval.until_ms),
@@ -147,6 +155,7 @@ struct KeyDraft {
     src: Option<String>,
     dst: Option<String>,
     label: Option<String>,
+    edge_id: Option<String>,
 }
 
 impl KeyDraft {
@@ -156,6 +165,7 @@ impl KeyDraft {
             "FROM" => self.src.is_some(),
             "TO" => self.dst.is_some(),
             "TYPE" => self.label.is_some(),
+            "ID" => self.edge_id.is_some(),
             _ => false,
         }
     }
@@ -166,6 +176,7 @@ impl KeyDraft {
             "FROM" => self.src = Some(c.value("FROM")?),
             "TO" => self.dst = Some(c.value("TO")?),
             "TYPE" => self.label = Some(c.value("TYPE")?),
+            "ID" => self.edge_id = Some(c.value("ID")?),
             _ => return Err(c.unknown_clause()),
         }
         Ok(())
@@ -182,6 +193,7 @@ impl KeyDraft {
             label: self
                 .label
                 .ok_or_else(|| missing_clause(DELETE, "TYPE <label>"))?,
+            edge_id: self.edge_id,
         })
     }
 }

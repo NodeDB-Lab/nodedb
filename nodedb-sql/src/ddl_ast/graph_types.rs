@@ -28,12 +28,28 @@ pub enum GraphProperties {
     Quoted(String),
 }
 
+/// Edge identifier specification on `GRAPH INSERT EDGE`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum GraphEdgeId {
+    /// Omitted `ID` clause — targets the default `""` simple edge.
+    #[default]
+    Default,
+    /// User-supplied deterministic identifier (`ID '<key>'`).
+    Explicit(String),
+    /// Server-generated unique identifier (`ID AUTO`).
+    Auto,
+}
+
 /// One edge of a `GRAPH INSERT EDGE` statement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GraphEdgeSpec {
     pub src: String,
     pub dst: String,
     pub label: String,
+    /// Optional parallel edge identifier (`Default`, `Explicit(key)`, or `Auto`).
+    pub id: GraphEdgeId,
+    /// Optional `WEIGHT <f64>` shorthand stored in `"weight"` property.
+    pub weight: Option<f64>,
     pub properties: GraphProperties,
     /// `VALID_TIME <from>`: start of the edge's valid time, ms since
     /// epoch. `None` makes the edge valid from `i64::MIN`.
@@ -49,4 +65,6 @@ pub struct GraphEdgeKey {
     pub src: String,
     pub dst: String,
     pub label: String,
+    /// Optional `ID '<key>'`; `None` targets the default `""` edge.
+    pub edge_id: Option<String>,
 }

@@ -194,6 +194,8 @@ mod tests {
                 assert_eq!(edge.src, "TO");
                 assert_eq!(edge.dst, "FROM");
                 assert_eq!(edge.label, "LABEL");
+                assert_eq!(edge.id, crate::ddl_ast::GraphEdgeId::Default);
+                assert_eq!(edge.weight, None);
                 assert_eq!(edge.properties, GraphProperties::None);
             }
             other => panic!("expected GraphInsertEdge, got {other:?}"),
@@ -212,6 +214,7 @@ mod tests {
                         src: "a".into(),
                         dst: "b".into(),
                         label: "l".into(),
+                        edge_id: None,
                     }]
                 );
             }
@@ -1003,5 +1006,46 @@ mod tests {
             parsed(&sql),
             NodedbStatement::Graph(GraphStmt::GraphInsertEdge { .. })
         ));
+    }
+
+    #[test]
+    fn parse_graph_insert_edge_id_and_weight_variants() {
+        use crate::ddl_ast::GraphEdgeId;
+
+        match parsed(
+            "GRAPH INSERT EDGE IN 'orders' \
+             FROM 'a' TO 'b' TYPE 'BUYS' ID 'p-1' WEIGHT 2.5 PROPERTIES { price: 10 } \
+             FROM 'a' TO 'b' TYPE 'BUYS' ID AUTO \
+             FROM 'a' TO 'b' TYPE 'BUYS' ID 'auto'",
+        ) {
+            NodedbStatement::Graph(GraphStmt::GraphInsertEdge { collection, edges }) => {
+                assert_eq!(collection, "orders");
+                assert_eq!(edges.len(), 3);
+                assert_eq!(edges[0].id, GraphEdgeId::Explicit("p-1".into()));
+                assert_eq!(edges[0].weight, Some(2.5));
+                assert!(matches!(edges[0].properties, GraphProperties::Object(_)));
+                assert_eq!(edges[1].id, GraphEdgeId::Auto);
+                assert_eq!(edges[1].weight, None);
+                assert_eq!(edges[2].id, GraphEdgeId::Explicit("auto".into()));
+            }
+            other => panic!("expected GraphInsertEdge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_graph_delete_edge_with_id_and_multi() {
+        match parsed(
+            "GRAPH DELETE EDGE IN 'orders' \
+             FROM 'a' TO 'b' TYPE 'BUYS' ID 'p-1' \
+             FROM 'a' TO 'b' TYPE 'BUYS' ID 'p-2'",
+        ) {
+            NodedbStatement::Graph(GraphStmt::GraphDeleteEdge { collection, edges }) => {
+                assert_eq!(collection, "orders");
+                assert_eq!(edges.len(), 2);
+                assert_eq!(edges[0].edge_id.as_deref(), Some("p-1"));
+                assert_eq!(edges[1].edge_id.as_deref(), Some("p-2"));
+            }
+            other => panic!("expected GraphDeleteEdge, got {other:?}"),
+        }
     }
 }
