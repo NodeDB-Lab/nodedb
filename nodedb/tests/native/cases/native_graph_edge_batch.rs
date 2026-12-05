@@ -302,7 +302,7 @@ async fn parallel_edge_batches_coexist_and_delete_by_edge_id() {
         .await
         .rows
         .expect("stats rows");
-    assert_eq!(stats_before[0][2], Value::String("2".into()));
+    assert_eq!(stats_before[0][2], Value::Integer(2));
 
     // Targeted EdgeDeleteBatch removes only p1, leaving p2 intact.
     let del = client
@@ -318,7 +318,7 @@ async fn parallel_edge_batches_coexist_and_delete_by_edge_id() {
         .await
         .rows
         .expect("stats rows");
-    assert_eq!(stats_after[0][2], Value::String("1".into()));
+    assert_eq!(stats_after[0][2], Value::Integer(1));
 
     let remaining = client
         .sql("MATCH (a)-[r:L]->(b) IN 'nb_parallel' RETURN id(r), r.price")
@@ -327,9 +327,6 @@ async fn parallel_edge_batches_coexist_and_delete_by_edge_id() {
         .expect("match rows");
     assert_eq!(
         remaining,
-        vec![vec![
-            Value::String("p2".into()),
-            Value::String("200".into())
-        ]]
+        vec![vec![Value::String("p2".into()), Value::Integer(200)]]
     );
 }
