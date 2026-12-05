@@ -11,6 +11,7 @@
 //! - Anti-join via WHERE NOT EXISTS { MATCH ... }
 //! - Multiple comma-separated patterns (self-join)
 
+use nodedb_types::Value;
 use serde::{Deserialize, Serialize};
 
 /// A complete MATCH query with clauses, predicates, and return projection.
@@ -164,8 +165,63 @@ pub enum WherePredicate {
         op: ComparisonOp,
         value: String,
     },
+    /// `a.w = NULL` / `a.w <> NULL` / `a.age > NULL`
+    NullComparison {
+        binding: String,
+        field: String,
+        op: ComparisonOp,
+    },
+    /// `a.w IS NULL` / `a.w IS NOT NULL`
+    IsNull {
+        binding: String,
+        field: String,
+        negated: bool,
+    },
+    /// `a.w IN (1, NULL)` / `a.w NOT IN (1, NULL)`
+    InList {
+        binding: String,
+        field: String,
+        values: Vec<Value>,
+        negated: bool,
+    },
+    /// Logical conjunction (`left AND right`).
+    And(Vec<WherePredicate>),
+    /// Logical disjunction (`left OR right`).
+    Or(Vec<WherePredicate>),
+    /// Kleene three-valued negation (`NOT expr`).
+    Not(Box<WherePredicate>),
     /// `WHERE NOT EXISTS { MATCH (a)-[:BLOCKED]->(b) }`
     NotExists { sub_pattern: MatchClause },
+}
+
+impl WherePredicate {
+    /// Append every `(binding, field)` property access referenced anywhere in
+    /// this predicate tree.
+    pub fn collect_property_accesses<'a>(&'a self, out: &mut Vec<(&'a str, &'a str)>) {
+        match self {
+            Self::Equals { binding, field, .. }
+            | Self::Comparison { binding, field, .. }
+            | Self::NullComparison { binding, field, .. }
+            | Self::IsNull { binding, field, .. }
+            | Self::InList { binding, field, .. }
+                if !field.is_empty() =>
+            {
+                out.push((binding.as_str(), field.as_str()));
+            }
+            Self::And(parts) | Self::Or(parts) => {
+                for part in parts {
+                    part.collect_property_accesses(out);
+                }
+            }
+            Self::Not(inner) => inner.collect_property_accesses(out),
+            Self::Equals { .. }
+            | Self::Comparison { .. }
+            | Self::NullComparison { .. }
+            | Self::IsNull { .. }
+            | Self::InList { .. }
+            | Self::NotExists { .. } => {}
+        }
+    }
 }
 
 /// Comparison operator for WHERE predicates.
@@ -259,17 +315,7 @@ impl MatchQuery {
             out.extend(col.expr.split_once('.'));
         }
         for predicate in &self.where_predicates {
-            match predicate {
-                WherePredicate::Equals { binding, field, .. }
-                | WherePredicate::Comparison { binding, field, .. }
-                    if !field.is_empty() =>
-                {
-                    out.push((binding.as_str(), field.as_str()));
-                }
-                WherePredicate::Equals { .. }
-                | WherePredicate::Comparison { .. }
-                | WherePredicate::NotExists { .. } => {}
-            }
+            predicate.collect_property_accesses(&mut out);
         }
         out
     }
@@ -326,125 +372,5 @@ impl MatchQuery {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use sonic_rs;
-
-    #[test]
-    fn edge_binding_fixed_length() {
-        let e = EdgeBinding {
-            name: None,
-            edge_type: Some("KNOWS".into()),
-            direction: EdgeDirection::Right,
-            min_hops: 1,
-            max_hops: 1,
-        };
-        assert!(!e.is_variable_length());
-    }
-
-    #[test]
-    fn edge_binding_variable_length() {
-        let e = EdgeBinding {
-            name: None,
-            edge_type: Some("KNOWS".into()),
-            direction: EdgeDirection::Right,
-            min_hops: 1,
-            max_hops: 3,
-        };
-        assert!(e.is_variable_length());
-    }
-
-    #[test]
-    fn bound_names_extraction() {
-        let query = MatchQuery {
-            clauses: vec![MatchClause {
-                patterns: vec![PatternChain {
-                    triples: vec![PatternTriple {
-                        src: NodeBinding {
-                            name: Some("a".into()),
-                            label: Some("Person".into()),
-                        },
-                        edge: EdgeBinding {
-                            name: Some("r".into()),
-                            edge_type: Some("KNOWS".into()),
-                            direction: EdgeDirection::Right,
-                            min_hops: 1,
-                            max_hops: 1,
-                        },
-                        dst: NodeBinding {
-                            name: Some("b".into()),
-                            label: Some("Person".into()),
-                        },
-                    }],
-                }],
-                optional: false,
-            }],
-            where_predicates: vec![],
-            return_columns: vec![],
-            distinct: false,
-            limit: None,
-            offset: None,
-            order_by: vec![],
-            collection: None,
-        };
-
-        assert_eq!(query.bound_node_names(), vec!["a", "b"]);
-        assert_eq!(query.bound_edge_names(), vec!["r"]);
-    }
-
-    #[test]
-    fn edge_direction_to_csr() {
-        assert_eq!(
-            EdgeDirection::Right.to_csr_direction(),
-            crate::engine::graph::edge_store::Direction::Out
-        );
-        assert_eq!(
-            EdgeDirection::Left.to_csr_direction(),
-            crate::engine::graph::edge_store::Direction::In
-        );
-    }
-
-    #[test]
-    fn serde_roundtrip() {
-        let query = MatchQuery {
-            clauses: vec![MatchClause {
-                patterns: vec![PatternChain {
-                    triples: vec![PatternTriple {
-                        src: NodeBinding {
-                            name: Some("a".into()),
-                            label: None,
-                        },
-                        edge: EdgeBinding {
-                            name: None,
-                            edge_type: Some("LIKES".into()),
-                            direction: EdgeDirection::Both,
-                            min_hops: 1,
-                            max_hops: 3,
-                        },
-                        dst: NodeBinding {
-                            name: Some("b".into()),
-                            label: None,
-                        },
-                    }],
-                }],
-                optional: true,
-            }],
-            where_predicates: vec![],
-            return_columns: vec![ReturnColumn {
-                expr: "a".into(),
-                alias: None,
-            }],
-            distinct: false,
-            limit: Some(10),
-            offset: None,
-            order_by: vec![],
-            collection: None,
-        };
-
-        let json = sonic_rs::to_string(&query).unwrap();
-        let parsed: MatchQuery = sonic_rs::from_str(&json).unwrap();
-        assert_eq!(parsed.clauses.len(), 1);
-        assert!(parsed.clauses[0].optional);
-        assert_eq!(parsed.limit, Some(10));
-    }
-}
+#[path = "ast_tests.rs"]
+mod tests;

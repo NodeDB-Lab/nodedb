@@ -13,6 +13,7 @@ pub(super) mod late_tail;
 pub(super) mod order;
 pub(super) mod overlay_expand;
 pub(super) mod predicates;
+pub(super) mod predicates_eval;
 pub(super) mod properties;
 pub(super) mod row;
 pub(super) mod types;
