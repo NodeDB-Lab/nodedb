@@ -318,6 +318,7 @@ mod redo_streamed_calvin;
 mod redo_streamed_commit;
 mod reindex_concurrent;
 mod request_of_mixed_verbs;
+mod restart_after_soft_drop;
 mod restart_refused_write_not_resurrected;
 mod restart_skipped_insert_not_resurrected;
 mod returning_vote_object_literal;
