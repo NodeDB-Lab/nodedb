@@ -86,11 +86,12 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
     let mut coerced_rows: Vec<Vec<(String, SqlValue)>> = Vec::with_capacity(rows_ast.len());
     let mut volatile_defaults = on_conflict_volatile;
     let crs = catalog.crs_context();
+    let describing = catalog.is_describing();
     for row_exprs in rows_ast {
         let mut cell_row: Vec<(String, ValuesCell)> = Vec::with_capacity(columns.len());
         for (i, col) in columns.iter().enumerate() {
             let Some(expr) = row_exprs.get(i) else { break };
-            cell_row.push((col.clone(), expr_to_values_cell(expr, &crs)?));
+            cell_row.push((col.clone(), expr_to_values_cell(expr, &crs, describing)?));
         }
         let (mut row, row_volatile) = materialize_cell_row(&compiled_defaults, cell_row, catalog)?;
         volatile_defaults |= row_volatile;
@@ -101,7 +102,7 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
             row.iter().map(|(name, _)| name.as_str()),
         )?;
         // The key column is exempt — see `coerce_rows_to_declared_types`.
-        coerce_row_to_declared_types(declared_columns, &mut row, Some(key_col_name))?;
+        coerce_row_to_declared_types(declared_columns, &mut row, Some(key_col_name), describing)?;
         coerced_rows.push(row);
     }
     // KV returns early from every INSERT/UPSERT entry point, so the declared
@@ -119,6 +120,7 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
         &mut on_conflict_updates,
         Some(key_col_name),
         &crs,
+        describing,
     )?;
     check_declared_int_ranges_in_assignments(declared_columns, &on_conflict_updates)?;
     check_declared_float_ranges_in_assignments(declared_columns, &on_conflict_updates)?;

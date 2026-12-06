@@ -13,22 +13,26 @@ use sqlparser::ast;
 use crate::error::{Result, SqlError};
 use crate::types::SqlValue;
 
-use super::value_convert::expr_to_sql_value;
+use super::value_convert::expr_to_sql_value_for;
 
 /// The function name the object-literal rewrite emits.
 pub(crate) const OBJECT_FUNCTION: &str = "jsonb_build_object";
 
 /// The typed object `func` builds, or `None` when `func` is not
 /// `jsonb_build_object`.
-pub(super) fn object_value(func: &ast::Function, crs: &CrsContext<'_>) -> Option<Result<SqlValue>> {
+pub(super) fn object_value(
+    func: &ast::Function,
+    crs: &CrsContext<'_>,
+    describing: bool,
+) -> Option<Result<SqlValue>> {
     let name = func.name.0.last()?.as_ident()?;
     if !name.value.eq_ignore_ascii_case(OBJECT_FUNCTION) {
         return None;
     }
-    Some(build(func, crs))
+    Some(build(func, crs, describing))
 }
 
-fn build(func: &ast::Function, crs: &CrsContext<'_>) -> Result<SqlValue> {
+fn build(func: &ast::Function, crs: &CrsContext<'_>, describing: bool) -> Result<SqlValue> {
     let args = match &func.args {
         ast::FunctionArguments::List(list) => &list.args,
         ast::FunctionArguments::None => return Ok(SqlValue::Object(Vec::new())),
@@ -46,7 +50,7 @@ fn build(func: &ast::Function, crs: &CrsContext<'_>) -> Result<SqlValue> {
         let ast::Value::SingleQuotedString(key) = &key.value else {
             return Err(malformed("a key that is not a string literal"));
         };
-        fields.push((key.clone(), expr_to_sql_value(value, crs)?));
+        fields.push((key.clone(), expr_to_sql_value_for(value, crs, describing)?));
     }
     Ok(SqlValue::Object(fields))
 }
@@ -87,7 +91,7 @@ mod tests {
             .first()
             .and_then(|row| row.iter().next())
             .expect("one cell");
-        expr_to_sql_value(cell, &CrsContext::builtin_only())
+        expr_to_sql_value_for(cell, &CrsContext::builtin_only(), false)
     }
 
     #[test]

@@ -167,7 +167,9 @@ pub(in super::super) fn convert_vector_primary_insert(
         // The conflict branch patches the sidecar of the node stored under
         // `doc_id`, which keeps its surrogate. An assignment to the key
         // column must name that key.
-        check_assignments_keep_key(collection, key_column, on_conflict_updates, &doc_id)?;
+        if !ctx.is_metadata() {
+            check_assignments_keep_key(collection, key_column, on_conflict_updates, &doc_id)?;
+        }
         let mut fields = row.payload_fields.clone();
         if !is_auto_rowid_pk(primary_key)
             && !fields
@@ -560,6 +562,45 @@ mod tests {
                 targets: VectorWriteTargets::Predicate(bytes),
                 ..
             }) if bytes.is_empty()
+        ));
+    }
+
+    #[test]
+    fn metadata_allows_placeholder_conflict_assignment_to_key() {
+        let mut ctx = make_ctx(0);
+        ctx.purpose = crate::control::planner::sql_plan_convert::PlanningPurpose::Metadata;
+        let rows = vec![VectorPrimaryRow {
+            vector: Vec::new(),
+            payload_fields: std::collections::HashMap::from([("id".to_string(), SqlValue::Null)]),
+        }];
+        let conflict = vec![("id".to_string(), SqlExpr::Literal(SqlValue::Null))];
+        convert_vector_primary_insert(VectorPrimaryInsertArgs {
+            collection: "vecs",
+            cfg: &cfg(),
+            rows: &rows,
+            intent: VectorPrimaryInsertIntent::Upsert,
+            on_conflict_updates: &conflict,
+            primary_key: "id",
+            tenant_id: crate::types::TenantId::new(1),
+            ctx: &ctx,
+        })
+        .expect("Metadata skips conflict key assignment check for placeholders");
+
+        ctx.purpose = crate::control::planner::sql_plan_convert::PlanningPurpose::Execute;
+        let err = convert_vector_primary_insert(VectorPrimaryInsertArgs {
+            collection: "vecs",
+            cfg: &cfg(),
+            rows: &rows,
+            intent: VectorPrimaryInsertIntent::Upsert,
+            on_conflict_updates: &conflict,
+            primary_key: "id",
+            tenant_id: crate::types::TenantId::new(1),
+            ctx: &ctx,
+        })
+        .expect_err("Execute must still enforce NOT NULL on conflict key assignment");
+        assert!(matches!(
+            err,
+            crate::Error::RejectedConstraint { ref constraint, .. } if constraint == "not_null"
         ));
     }
 }

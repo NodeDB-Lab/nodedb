@@ -62,9 +62,12 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     let updates = assignments_to_update_values(assignments)?;
 
     // A declared PRIMARY KEY implies NOT NULL on every key column. Check
-    // before any engine dispatch so every engine is covered by one gate.
+    // before any engine dispatch so every engine is covered by one gate
+    // during Execute (never Metadata/Describe, where `$N` arrives as `NULL`).
     let declared_key = super::super::declared_key_columns_of(ctx, collection_key)?;
-    refuse_null_key_assignment(collection, &declared_key, assignments)?;
+    if !ctx.is_metadata() {
+        refuse_null_key_assignment(collection, &declared_key, assignments)?;
+    }
     let declared_primary_key = match declared_key.as_slice() {
         [single] => Some(single.clone()),
         _ => None,
@@ -185,13 +188,15 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
     let crdt_fields = if is_crdt {
         // The partial upsert merges these fields into the row stored under
         // each target key, so an identity assignment must name that key.
-        for key in target_keys {
-            super::super::key_assignment::check_assignments_keep_key(
-                collection,
-                identity_column,
-                assignments,
-                &sql_value_to_string(key),
-            )?;
+        if !ctx.is_metadata() {
+            for key in target_keys {
+                super::super::key_assignment::check_assignments_keep_key(
+                    collection,
+                    identity_column,
+                    assignments,
+                    &sql_value_to_string(key),
+                )?;
+            }
         }
         Some(super::super::crdt_gate::literal_assignments_to_fields_body(
             assignments,
@@ -600,6 +605,28 @@ mod tests {
                 &set("id", SqlExpr::Literal(SqlValue::Int(2)))
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn metadata_allows_null_pk_assignment_and_execute_refuses_23502() {
+        let (mut ctx, _dir) = ctx_with_catalog();
+        ctx.purpose = crate::control::planner::sql_plan_convert::PlanningPurpose::Metadata;
+        let assignments = vec![("id".to_string(), SqlExpr::Literal(SqlValue::Null))];
+        let keys = vec![SqlValue::String("k1".to_string())];
+        convert_update(update_params("crdt_coll", &assignments, &keys, true, &ctx))
+            .expect("Metadata allows NULL PK assignment placeholder on UPDATE");
+
+        ctx.purpose = crate::control::planner::sql_plan_convert::PlanningPurpose::Execute;
+        let err = convert_update(update_params("crdt_coll", &assignments, &keys, true, &ctx))
+            .expect_err("Execute must refuse NULL PK assignment");
+        assert!(
+            matches!(
+                err,
+                crate::Error::RejectedConstraint { ref constraint, .. }
+                    if constraint == "not_null"
+            ),
+            "unexpected error: {err:?}"
         );
     }
 }

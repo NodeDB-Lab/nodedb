@@ -93,10 +93,15 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
             assigns.iter().map(|(name, _)| name.as_str()),
         )?;
     }
+    let describing = catalog.is_describing();
     // The valid-time pair leaves the assignments before the declared-type
     // pass reads them, the same order the INSERT path keeps.
-    let valid_time =
-        crate::valid_time::extract_valid_assign(&table_name, &mut assigns, &catalog.crs_context())?;
+    let valid_time = crate::valid_time::extract_valid_assign(
+        &table_name,
+        &mut assigns,
+        &catalog.crs_context(),
+        describing,
+    )?;
     // Fold each constant assignment and re-type it to its declared column
     // type before the range check reads it. The INSERT path's
     // `coerce_and_check_rows` keeps the same order. The schemaless-document
@@ -108,6 +113,7 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
         &mut assigns,
         info.primary_key.as_deref(),
         &catalog.crs_context(),
+        describing,
     )?;
     check_declared_int_ranges_in_assignments(&info.columns, &assigns)?;
     check_declared_float_ranges_in_assignments(&info.columns, &assigns)?;
@@ -138,6 +144,7 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
             target_keys,
             returning: None,
             volatile_defaults,
+            describing,
         });
     }
 

@@ -88,8 +88,10 @@ pub(in super::super) fn convert_kv_insert(
         let mut batch = Vec::with_capacity(entries.len());
         let mut surrogates = Vec::with_capacity(entries.len());
         for (key_val, value_cols) in entries {
-            let key = kv_entry_key(collection, key_val)?;
-            if let Some(key_column) = key_column.as_deref() {
+            let key = kv_entry_key(ctx, collection, key_val)?;
+            if !ctx.is_metadata()
+                && let Some(key_column) = key_column.as_deref()
+            {
                 check_assignments_keep_key(
                     collection,
                     key_column,
@@ -117,8 +119,10 @@ pub(in super::super) fn convert_kv_insert(
     }
     let mut tasks = Vec::with_capacity(entries.len());
     for (key_val, value_cols) in entries {
-        let key = kv_entry_key(collection, key_val)?;
-        if let Some(key_column) = key_column.as_deref() {
+        let key = kv_entry_key(ctx, collection, key_val)?;
+        if !ctx.is_metadata()
+            && let Some(key_column) = key_column.as_deref()
+        {
             check_assignments_keep_key(
                 collection,
                 key_column,
@@ -196,9 +200,18 @@ pub(in super::super) fn convert_kv_insert(
 
 /// The stored key of one row. A declared PRIMARY KEY implies NOT NULL. The
 /// planner substitutes `SqlValue::Null` for a column the statement omitted,
-/// so this also refuses an omitted key, not only an explicit `NULL` literal.
-fn kv_entry_key(collection: &str, key_val: &SqlValue) -> crate::Result<Vec<u8>> {
+/// so Execute refuses omitted or `NULL` keys with SQLSTATE `23502`. Metadata
+/// planning accepts `NULL` placeholders so `Describe` still returns a row
+/// description.
+fn kv_entry_key(
+    ctx: &ConvertContext,
+    collection: &str,
+    key_val: &SqlValue,
+) -> crate::Result<Vec<u8>> {
     if matches!(key_val, SqlValue::Null) {
+        if ctx.is_metadata() {
+            return Ok(Vec::new());
+        }
         return Err(crate::Error::RejectedConstraint {
             collection: collection.to_string(),
             constraint: "not_null".to_string(),
@@ -254,3 +267,89 @@ fn kv_key_column(
 
 /// The key column of a KV collection with no declared primary key.
 const KV_KEY_COLUMN: &str = "key";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::planner::sql_plan_convert::PlanningPurpose;
+
+    fn ctx(purpose: PlanningPurpose) -> ConvertContext {
+        ConvertContext {
+            purpose,
+            retention_registry: None,
+            array_catalog: None,
+            credentials: None,
+            surrogate_assigner:
+                crate::control::planner::sql_plan_convert::test_support::test_assigner(),
+            bitemporal_retention_registry: None,
+            max_vector_dim: 0,
+            force_shuffle_join: false,
+            shuffle_num_parts: 0,
+            force_shuffle_agg: false,
+            shuffle_agg_num_parts: 0,
+            broadcast_threshold_bytes: 8 * 1024 * 1024,
+            shuffle_agg_threshold: 10_000,
+            prefetched: Default::default(),
+            reads_txn_snapshot: false,
+            database_id: crate::types::DatabaseId::DEFAULT,
+            tenant_id: crate::types::TenantId::new(0),
+        }
+    }
+
+    #[test]
+    fn metadata_allows_null_key_and_conflict_assignment_while_execute_refuses() {
+        let single = vec![(
+            SqlValue::Null,
+            vec![("value".to_string(), SqlValue::String("v1".into()))],
+        )];
+        let conflict = vec![("key".to_string(), SqlExpr::Literal(SqlValue::Null))];
+
+        convert_kv_insert(
+            "rk",
+            &single,
+            0,
+            KvInsertIntent::Put,
+            &conflict,
+            TenantId::new(1),
+            &ctx(PlanningPurpose::Metadata),
+        )
+        .expect("Metadata allows NULL placeholder KV key");
+
+        let err = convert_kv_insert(
+            "rk",
+            &single,
+            0,
+            KvInsertIntent::Insert,
+            &[],
+            TenantId::new(1),
+            &ctx(PlanningPurpose::Execute),
+        )
+        .expect_err("Execute must still refuse NULL KV key");
+        assert!(
+            matches!(
+                err,
+                crate::Error::RejectedConstraint { ref constraint, .. }
+                    if constraint == "not_null"
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let batch = vec![
+            (SqlValue::Null, vec![("value".to_string(), SqlValue::Null)]),
+            (
+                SqlValue::String("k2".into()),
+                vec![("value".to_string(), SqlValue::Null)],
+            ),
+        ];
+        convert_kv_insert(
+            "rk",
+            &batch,
+            0,
+            KvInsertIntent::Insert,
+            &[],
+            TenantId::new(1),
+            &ctx(PlanningPurpose::Metadata),
+        )
+        .expect("Metadata allows batch NULL placeholder KV keys");
+    }
+}

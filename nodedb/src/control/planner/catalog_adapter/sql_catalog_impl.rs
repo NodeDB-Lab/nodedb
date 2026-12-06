@@ -12,6 +12,10 @@ use super::adapter::OriginCatalog;
 use super::type_convert::convert_collection_type;
 
 impl SqlCatalog for OriginCatalog {
+    fn is_describing(&self) -> bool {
+        self.describing
+    }
+
     /// The built-in registry plus the user-defined CRSs of this catalog.
     fn crs_context(&self) -> nodedb_crs::CrsContext<'_> {
         crate::control::crs_context::catalog_crs_context(self.credentials.catalog())

@@ -16,12 +16,13 @@ use crate::types_expr::SqlExpr;
 /// of a write to `collection`, and return the valid-time change they make.
 ///
 /// Either bound can be set alone. A bound left out keeps its stored value.
-/// Each value folds to a constant at plan time, so a value that reads the
-/// row is refused. A tuple target naming a valid-time column is refused.
+/// During `Describe` (`describing = true`), `NULL` placeholders are skipped so
+/// parameterized assignments describe cleanly.
 pub(crate) fn extract_valid_assign(
     collection: &str,
     assignments: &mut Vec<(String, SqlExpr)>,
     crs: &CrsContext<'_>,
+    describing: bool,
 ) -> Result<ValidIntervalAssign> {
     let mut assign = ValidIntervalAssign::default();
     let mut kept = Vec::with_capacity(assignments.len());
@@ -42,6 +43,9 @@ pub(crate) fn extract_valid_assign(
                 "an expression that reads the row",
             ));
         };
+        if describing && matches!(value, crate::types_expr::SqlValue::Null) {
+            continue;
+        }
         let ms = value_to_ms(collection, column, &value)?;
         match column {
             ValidColumn::From => assign.from_ms = Some(ms),
@@ -75,7 +79,7 @@ mod tests {
                 SqlExpr::Literal(SqlValue::Int(99)),
             ),
         ];
-        let assign = extract_valid_assign("c", &mut assignments, &crs()).expect("extracts");
+        let assign = extract_valid_assign("c", &mut assignments, &crs(), false).expect("extracts");
         assert_eq!(
             assign,
             ValidIntervalAssign {
@@ -89,7 +93,7 @@ mod tests {
     #[test]
     fn no_valid_column_is_no_change() {
         let mut assignments = vec![("v".to_string(), SqlExpr::Literal(SqlValue::Int(1)))];
-        let assign = extract_valid_assign("c", &mut assignments, &crs()).expect("extracts");
+        let assign = extract_valid_assign("c", &mut assignments, &crs(), false).expect("extracts");
         assert!(assign.is_unchanged());
         assert_eq!(assignments.len(), 1);
     }
@@ -103,7 +107,40 @@ mod tests {
                 name: "v".into(),
             },
         )];
-        let err = extract_valid_assign("c", &mut assignments, &crs()).expect_err("refused");
+        let err = extract_valid_assign("c", &mut assignments, &crs(), false).expect_err("refused");
+        assert!(
+            matches!(
+                err,
+                SqlError::ValidTimeWrite(ValidTimeWriteError::NotATime { .. })
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn describing_skips_null_valid_time_assignment_placeholders() {
+        let mut assignments = vec![
+            (
+                "_ts_valid_from".to_string(),
+                SqlExpr::Literal(SqlValue::Null),
+            ),
+            (
+                "_ts_valid_until".to_string(),
+                SqlExpr::Literal(SqlValue::Null),
+            ),
+            ("v".to_string(), SqlExpr::Literal(SqlValue::Int(1))),
+        ];
+        let assign =
+            extract_valid_assign("c", &mut assignments, &crs(), true).expect("Describe skips");
+        assert!(assign.is_unchanged());
+        assert_eq!(assignments.len(), 1);
+
+        let mut exec_assignments = vec![(
+            "_ts_valid_from".to_string(),
+            SqlExpr::Literal(SqlValue::Null),
+        )];
+        let err = extract_valid_assign("c", &mut exec_assignments, &crs(), false)
+            .expect_err("Execute must still refuse NULL valid-time assignment");
         assert!(
             matches!(
                 err,

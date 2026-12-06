@@ -63,7 +63,7 @@ pub(in super::super::super) fn declared_key_columns_of(
 }
 
 /// Resolve a row's document id and surrogate, refusing a NULL or omitted
-/// declared primary key first. A declared `PRIMARY KEY` implies `NOT NULL`.
+/// declared primary key during Execute. A declared `PRIMARY KEY` implies `NOT NULL`.
 ///
 /// Enforcement keys on the DDL-declared column, not the resolved
 /// `primary_key`. The two diverge whenever a natural key sits on a column
@@ -71,13 +71,14 @@ pub(in super::super::super) fn declared_key_columns_of(
 /// to `id` and declares `sku`.
 ///
 /// Identity minting runs on the same declared name. A present declared key
-/// content-addresses a surrogate via [`assign_for_pk`]. With no declared key,
-/// minting uses the resolved `primary_key`. An auto-`_rowid` pk or a missing
-/// key mints a fresh surrogate.
+/// content-addresses a surrogate via [`assign_for_pk`]. During Metadata/Describe,
+/// unbound `$N` parameters arrive as `NULL`, so an explicit or absent declared key
+/// skips the `NOT NULL` refusal and receives the `Surrogate::ZERO` metadata
+/// placeholder via [`assign_fresh`].
 ///
 /// The caller resolves `declared` once per statement, so a multi-row INSERT
 /// reads the catalog once rather than once per row. Both steps are one call,
-/// so no caller mints an identity without the NOT NULL check running first.
+/// so no Execute caller mints an identity without the NOT NULL check running first.
 pub(in super::super) fn resolve_doc_identity_with_declared(
     ctx: &ConvertContext,
     key: CollectionKey<'_>,
@@ -85,7 +86,9 @@ pub(in super::super) fn resolve_doc_identity_with_declared(
     declared: Option<&str>,
     row: &[(String, SqlValue)],
 ) -> crate::Result<(String, Surrogate)> {
-    if let Some(declared) = declared {
+    if !ctx.is_metadata()
+        && let Some(declared) = declared
+    {
         match extract_doc_id(row, declared) {
             DocId::Present(_) => {}
             DocId::ExplicitNull | DocId::Absent => {
@@ -214,7 +217,11 @@ pub(in super::super) fn columnar_row_surrogates(
                     out.push(assign_for_pk(ctx, key, identity.as_bytes())?);
                 }
                 KeyParts::Missing(column) => {
-                    return Err(missing_key_error(key.name(), &column));
+                    if ctx.is_metadata() {
+                        out.push(Surrogate::ZERO);
+                    } else {
+                        return Err(missing_key_error(key.name(), &column));
+                    }
                 }
             }
         }
@@ -233,4 +240,112 @@ pub(in super::super) fn columnar_row_surrogates(
         out.push(surrogate);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::planner::sql_plan_convert::PlanningPurpose;
+
+    fn ctx(purpose: PlanningPurpose) -> ConvertContext {
+        ConvertContext {
+            purpose,
+            retention_registry: None,
+            array_catalog: None,
+            credentials: None,
+            surrogate_assigner:
+                crate::control::planner::sql_plan_convert::test_support::test_assigner(),
+            bitemporal_retention_registry: None,
+            max_vector_dim: 0,
+            force_shuffle_join: false,
+            shuffle_num_parts: 0,
+            force_shuffle_agg: false,
+            shuffle_agg_num_parts: 0,
+            broadcast_threshold_bytes: 8 * 1024 * 1024,
+            shuffle_agg_threshold: 10_000,
+            prefetched: Default::default(),
+            reads_txn_snapshot: false,
+            database_id: crate::types::DatabaseId::DEFAULT,
+            tenant_id: crate::types::TenantId::new(0),
+        }
+    }
+
+    #[test]
+    fn metadata_allows_null_or_absent_declared_pk_and_execute_refuses_23502() {
+        let key = CollectionKey::from_bare(crate::types::DatabaseId::DEFAULT, "r");
+        let null_row = vec![
+            ("id".to_string(), SqlValue::Null),
+            ("n".to_string(), SqlValue::Int(1)),
+        ];
+        let absent_row = vec![("n".to_string(), SqlValue::Int(1))];
+
+        for row in [&null_row, &absent_row] {
+            let meta = resolve_doc_identity_with_declared(
+                &ctx(PlanningPurpose::Metadata),
+                key,
+                "id",
+                Some("id"),
+                row,
+            )
+            .expect("Metadata skips declared-PK NOT NULL refusal for placeholders");
+            assert_eq!(meta.1, Surrogate::ZERO);
+
+            let err = resolve_doc_identity_with_declared(
+                &ctx(PlanningPurpose::Execute),
+                key,
+                "id",
+                Some("id"),
+                row,
+            )
+            .expect_err("Execute must still enforce NOT NULL on declared PK");
+            assert!(
+                matches!(
+                    err,
+                    crate::Error::RejectedConstraint { ref constraint, .. }
+                        if constraint == "not_null"
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_allows_missing_composite_pk_and_execute_refuses_23502() {
+        let key = CollectionKey::from_bare(crate::types::DatabaseId::DEFAULT, "rc");
+        let composite = vec!["region".to_string(), "id".to_string()];
+        let null_row = vec![
+            ("region".to_string(), SqlValue::String("eu".into())),
+            ("id".to_string(), SqlValue::Null),
+        ];
+        let refs = [&null_row];
+
+        let meta = columnar_row_surrogates(
+            &ctx(PlanningPurpose::Metadata),
+            key,
+            &refs,
+            "id",
+            None,
+            &composite,
+        )
+        .expect("Metadata allows missing composite key placeholder");
+        assert_eq!(meta, vec![Surrogate::ZERO]);
+
+        let err = columnar_row_surrogates(
+            &ctx(PlanningPurpose::Execute),
+            key,
+            &refs,
+            "id",
+            None,
+            &composite,
+        )
+        .expect_err("Execute must refuse missing composite key part");
+        assert!(
+            matches!(
+                err,
+                crate::Error::RejectedConstraint { ref constraint, .. }
+                    if constraint == "not_null"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
 }

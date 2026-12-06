@@ -100,11 +100,13 @@ fn plan_upsert_rows(
     let columns = resolve_insert_columns(columns, &info, &rows_ast)?;
 
     let typed = typed_rows(&info, &columns, &rows_ast, catalog)?;
+    let describing = catalog.is_describing();
     // `DO UPDATE SET` sets valid time the way `UPDATE ... SET` does.
     let on_conflict_valid_time = crate::valid_time::extract_valid_assign(
         &table_name,
         &mut on_conflict_updates,
         &catalog.crs_context(),
+        describing,
     )?;
     // `DO UPDATE SET col = <constant>` writes through the same path as the
     // inserted row, so its constants carry the same declared-type contract.
@@ -113,6 +115,7 @@ fn plan_upsert_rows(
         &mut on_conflict_updates,
         info.primary_key.as_deref(),
         &catalog.crs_context(),
+        describing,
     )?;
     check_declared_int_ranges_in_assignments(&info.columns, &on_conflict_updates)?;
     check_declared_float_ranges_in_assignments(&info.columns, &on_conflict_updates)?;
@@ -134,6 +137,7 @@ fn plan_upsert_rows(
             intent: VectorPrimaryInsertIntent::Upsert,
             on_conflict_updates,
             primary_key: info.primary_key.clone(),
+            describing,
         });
     }
 

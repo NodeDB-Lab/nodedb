@@ -155,6 +155,7 @@ pub(super) fn plan_update_from(
         &mut assigns,
         target_info.primary_key.as_deref(),
         &catalog.crs_context(),
+        catalog.is_describing(),
     )?;
     check_declared_int_ranges_in_assignments(&target_info.columns, &assigns)?;
     check_declared_float_ranges_in_assignments(&target_info.columns, &assigns)?;
