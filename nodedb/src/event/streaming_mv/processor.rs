@@ -15,7 +15,7 @@ use crate::event::types::WriteEvent;
 
 use super::registry::MvRegistry;
 use super::state::{AggInput, MvState};
-use super::types::{AggDef, AggFunction};
+use super::types::AggDef;
 
 /// Process a WriteEvent against all streaming MVs sourced from a given stream.
 ///
@@ -114,6 +114,22 @@ pub fn backfill_from_buffer(
 
 /// Update a single MV's state from a CdcEvent.
 fn update_mv(event: &CdcEvent, mv_state: &MvState) {
+    if let Some(filter) = mv_state.filter() {
+        match event_matches_filter(event, filter) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                tracing::warn!(
+                    mv = %mv_state.name,
+                    sequence = event.sequence,
+                    %error,
+                    "streaming MV WHERE failed on an event; the event is not aggregated"
+                );
+                return;
+            }
+        }
+    }
+
     // Extract GROUP BY key from the event.
     let group_key = extract_group_key(event, &mv_state.group_by_columns);
 
@@ -133,7 +149,59 @@ fn update_mv(event: &CdcEvent, mv_state: &MvState) {
     );
 }
 
-/// Extract the GROUP BY key by concatenating column values from the event.
+/// The value of an event envelope field: `event_type`, `op`, `collection`,
+/// `partition`, `row_id` or `tenant_id`. `None` for any other name.
+fn envelope_value(event: &CdcEvent, field: &str) -> Option<nodedb_types::Value> {
+    use nodedb_types::Value;
+    match field {
+        "event_type" | "op" => Some(Value::String(event.op.clone())),
+        "collection" => Some(Value::String(event.collection.clone())),
+        "partition" => Some(Value::Integer(i64::from(event.partition))),
+        "row_id" => Some(Value::String(event.row_id.clone())),
+        "tenant_id" => Some(Value::from_u64(event.tenant_id)),
+        _ => None,
+    }
+}
+
+/// Field lookup over one event: envelope metadata first, then the decoded
+/// `new_value` object. A missing field resolves to NULL. Only the fields the
+/// predicate reads are converted.
+fn event_field_lookup<'a>(
+    event: &'a CdcEvent,
+) -> impl Fn(&str) -> Option<std::borrow::Cow<'a, nodedb_types::Value>> + 'a {
+    move |name| {
+        envelope_value(event, name)
+            .or_else(|| {
+                event
+                    .new_value
+                    .as_ref()
+                    .and_then(|value| value.get(name))
+                    .map(nodedb_types::conversion::json_to_value_ref)
+            })
+            .map(std::borrow::Cow::Owned)
+    }
+}
+
+/// Evaluate a streaming MV's compiled `WHERE` predicate against one CDC event.
+///
+/// Mirrors [`extract_group_key`] precedence: envelope metadata (`event_type`,
+/// `op`, `collection`, `partition`, `row_id`, `tenant_id`) overlays the decoded
+/// `new_value` object. The result collapses at the filter edge, as it does for
+/// a stored row: only a true or truthy result admits the event, and NULL
+/// admits none. A missing field reads as NULL, under the row evaluator's
+/// comparison rules.
+fn event_matches_filter(
+    event: &CdcEvent,
+    filter: &nodedb_query::SqlExpr,
+) -> Result<bool, nodedb_query::EvalError> {
+    let result = filter.eval_with(
+        &event_field_lookup(event),
+        &nodedb_crs::CrsContext::builtin_only(),
+    )?;
+    Ok(nodedb_query::Edge::Filter.admits(nodedb_query::Truth::from_truthy(&result)))
+}
+
+/// Extract the GROUP BY key by encoding each column segment cleanly.
 ///
 /// Looks for column values in:
 /// 1. CdcEvent's own fields (event_type, collection, partition, etc.)
@@ -142,45 +210,45 @@ fn extract_group_key(event: &CdcEvent, group_by_columns: &[String]) -> String {
     let mut parts = Vec::with_capacity(group_by_columns.len());
 
     for col in group_by_columns {
-        let val = match col.as_str() {
-            "event_type" | "op" => event.op.clone(),
-            "collection" => event.collection.clone(),
-            "partition" => event.partition.to_string(),
-            "row_id" => event.row_id.clone(),
-            "tenant_id" => event.tenant_id.to_string(),
+        let encoded = match col.as_str() {
+            "event_type" | "op" => super::group_key::encode_text_cell(&event.op),
+            "collection" => super::group_key::encode_text_cell(&event.collection),
+            "partition" => super::group_key::encode_text_cell(&event.partition.to_string()),
+            "row_id" => super::group_key::encode_text_cell(&event.row_id),
+            "tenant_id" => super::group_key::encode_text_cell(&event.tenant_id.to_string()),
             // Look in new_value JSON.
-            field => event
-                .new_value
-                .as_ref()
-                .and_then(|v| v.get(field))
-                .map(|v| match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_else(|| "NULL".to_string()),
+            field => super::group_key::encode_json_cell(
+                event.new_value.as_ref().and_then(|v| v.get(field)),
+            ),
         };
-        parts.push(val);
+        parts.push(encoded);
     }
 
-    parts.join(":")
+    super::group_key::join_encoded_segments(&parts)
 }
 
 /// Extract one aggregate's input from the event.
 ///
-/// COUNT takes the event itself. SUM / MIN / MAX / AVG take the value of the
-/// aggregate's source column — the same one the definition-time redaction
-/// refusal decides on — read from new_value as the exact `Value` it holds:
-/// an integer stays an integer, a `u64` above `i64::MAX` stays exact. A
-/// missing or null field is [`AggInput::Absent`]. Which values a function
-/// takes is the state's rule (`GroupState::update`).
+/// `COUNT(*)` and `COUNT` of a literal take the event itself. `COUNT(col)` /
+/// `SUM` / `MIN` / `MAX` / `AVG` take the value of the aggregate's source
+/// column: an envelope field (`event_type`, `op`, `collection`, `partition`,
+/// `row_id`, `tenant_id`) or a field of `new_value` (`AggInput::Absent` for
+/// missing or JSON `null`).
 fn extract_agg_input(event: &CdcEvent, agg: &AggDef) -> AggInput {
-    if agg.function == AggFunction::Count {
+    if agg.counts_every_event() {
         return AggInput::Event;
     }
     let Some(field_name) = agg.source_field() else {
         // An aggregate naming no column has nothing to read.
         return AggInput::Absent;
     };
+    // A plain name reads an envelope field first. A `doc_get` path names the
+    // body, even when a body field shares its name with an envelope field.
+    if !agg.reads_body()
+        && let Some(value) = envelope_value(event, field_name)
+    {
+        return AggInput::Value(value);
+    }
     match event.new_value.as_ref().and_then(|v| v.get(field_name)) {
         None | Some(serde_json::Value::Null) => AggInput::Absent,
         Some(v) => AggInput::Value(nodedb_types::conversion::json_to_value_ref(v)),
@@ -188,214 +256,5 @@ fn extract_agg_input(event: &CdcEvent, agg: &AggDef) -> AggInput {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nodedb_types::Value;
-
-    fn agg(function: AggFunction, input_expr: &str) -> AggDef {
-        AggDef {
-            output_name: "out".into(),
-            function,
-            input_expr: input_expr.into(),
-        }
-    }
-
-    fn make_event(op: &str, total: f64) -> CdcEvent {
-        CdcEvent {
-            sequence: 1,
-            partition: 0,
-            collection: "orders".into(),
-            op: op.into(),
-            row_id: "o-1".into(),
-            event_time: 0,
-            lsn: 100,
-            index: 100,
-            epoch: 0,
-            database_id: crate::types::DatabaseId::new(7),
-            tenant_id: 1,
-            new_value: Some(serde_json::json!({"total": total, "status": "active"})),
-            old_value: None,
-            schema_version: 0,
-            field_diffs: None,
-            system_time_ms: None,
-            valid_time_ms: None,
-            source: crate::event::EventSource::User,
-        }
-    }
-
-    #[test]
-    fn extract_group_key_from_event_field() {
-        let event = make_event("INSERT", 99.0);
-        let key = extract_group_key(&event, &["event_type".into()]);
-        assert_eq!(key, "INSERT");
-    }
-
-    #[test]
-    fn extract_group_key_from_new_value() {
-        let event = make_event("INSERT", 99.0);
-        let key = extract_group_key(&event, &["status".into()]);
-        assert_eq!(key, "active");
-    }
-
-    #[test]
-    fn extract_group_key_multi_column() {
-        let event = make_event("INSERT", 99.0);
-        let key = extract_group_key(&event, &["event_type".into(), "status".into()]);
-        assert_eq!(key, "INSERT:active");
-    }
-
-    #[test]
-    fn extract_agg_input_count() {
-        let event = make_event("INSERT", 99.0);
-        assert_eq!(
-            extract_agg_input(&event, &agg(AggFunction::Count, "")),
-            AggInput::Event
-        );
-    }
-
-    #[test]
-    fn extract_agg_input_sum() {
-        let event = make_event("INSERT", 42.5);
-        assert_eq!(
-            extract_agg_input(&event, &agg(AggFunction::Sum, "total")),
-            AggInput::Value(Value::Float(42.5))
-        );
-    }
-
-    /// An integer field stays an exact integer, and a `u64` above `i64::MAX`
-    /// keeps its number.
-    #[test]
-    fn extract_agg_input_keeps_integers_exact() {
-        let mut event = make_event("INSERT", 0.0);
-        event.new_value = Some(serde_json::json!({
-            "big": 9_007_199_254_740_993_i64,
-            "huge": u64::MAX,
-            "none": null,
-        }));
-        assert_eq!(
-            extract_agg_input(&event, &agg(AggFunction::Sum, "big")),
-            AggInput::Value(Value::Integer(9_007_199_254_740_993))
-        );
-        assert_eq!(
-            extract_agg_input(&event, &agg(AggFunction::Max, "huge")),
-            AggInput::Value(Value::from_u64(u64::MAX))
-        );
-        assert_eq!(
-            extract_agg_input(&event, &agg(AggFunction::Min, "none")),
-            AggInput::Absent
-        );
-        assert_eq!(
-            extract_agg_input(&event, &agg(AggFunction::Min, "missing")),
-            AggInput::Absent
-        );
-    }
-
-    /// A `doc_get` wrapper names the same stored column the plain form does, so
-    /// both the extraction and the definition-time refusal see one field name.
-    #[test]
-    fn extract_agg_input_reads_a_doc_get_wrapped_field() {
-        let event = make_event("INSERT", 7.5);
-        assert_eq!(
-            extract_agg_input(
-                &event,
-                &agg(AggFunction::Sum, "doc_get(new_value, '$.total')")
-            ),
-            AggInput::Value(Value::Float(7.5))
-        );
-    }
-
-    /// A non-COUNT aggregate naming no column reads nothing, so
-    /// `GroupState::update` takes no input from it.
-    #[test]
-    fn extract_agg_input_without_a_column_is_absent() {
-        let event = make_event("INSERT", 42.5);
-        assert_eq!(
-            extract_agg_input(&event, &agg(AggFunction::Sum, "  ")),
-            AggInput::Absent
-        );
-    }
-
-    #[test]
-    fn process_event_updates_mv() {
-        let registry = MvRegistry::new();
-        let def = crate::event::streaming_mv::types::StreamingMvDef {
-            database_id: crate::types::DatabaseId::new(7),
-            tenant_id: 1,
-            name: "order_stats".into(),
-            source_stream: "orders_stream".into(),
-            group_by_columns: vec!["event_type".into()],
-            aggregates: vec![
-                AggDef {
-                    output_name: "cnt".into(),
-                    function: AggFunction::Count,
-                    input_expr: String::new(),
-                },
-                AggDef {
-                    output_name: "total_sum".into(),
-                    function: AggFunction::Sum,
-                    input_expr: "total".into(),
-                },
-            ],
-            filter_expr: None,
-            owner: "admin".into(),
-            created_at: 0,
-        };
-        registry.register(def);
-
-        let e1 = make_event("INSERT", 100.0);
-        let e2 = make_event("INSERT", 50.0);
-        let e3 = make_event("UPDATE", 30.0);
-
-        process_event_for_mvs(&e1, &registry, "orders_stream");
-        process_event_for_mvs(&e2, &registry, "orders_stream");
-        process_event_for_mvs(&e3, &registry, "orders_stream");
-
-        let state = registry
-            .get_state(crate::types::DatabaseId::new(7), 1, "order_stats")
-            .unwrap();
-        let results = state.read_results().unwrap();
-
-        let insert_row = results.iter().find(|(k, _)| k == "INSERT").unwrap();
-        assert_eq!(insert_row.1[0].1, Value::Integer(2)); // COUNT = 2
-        assert_eq!(insert_row.1[1].1, Value::Float(150.0)); // SUM = 150
-
-        let update_row = results.iter().find(|(k, _)| k == "UPDATE").unwrap();
-        assert_eq!(update_row.1[0].1, Value::Integer(1)); // COUNT = 1
-    }
-
-    /// A write event in a non-default database names its collection
-    /// qualified. The view reads the bare name, as a stream's buffered event
-    /// carries it.
-    #[test]
-    fn a_non_default_database_write_groups_by_the_bare_collection() {
-        let db = crate::types::DatabaseId::new(7);
-        let registry = MvRegistry::new();
-        registry.register(crate::event::streaming_mv::types::StreamingMvDef {
-            database_id: db,
-            tenant_id: 1,
-            name: "per_collection".into(),
-            source_stream: "orders_stream".into(),
-            group_by_columns: vec!["collection".into()],
-            aggregates: vec![AggDef {
-                output_name: "cnt".into(),
-                function: AggFunction::Count,
-                input_expr: String::new(),
-            }],
-            filter_expr: None,
-            owner: "admin".into(),
-            created_at: 0,
-        });
-
-        let event = crate::event::test_utils::write_event_in(db, "orders");
-        assert_eq!(event.collection.as_ref(), "7/orders");
-        process_write_event_for_mvs(&event, &registry, "orders_stream");
-
-        let results = registry
-            .get_state(db, 1, "per_collection")
-            .expect("view state")
-            .read_results()
-            .expect("view results");
-        assert!(results.iter().any(|(key, _)| key == "orders"));
-        assert!(!results.iter().any(|(key, _)| key.contains('/')));
-    }
-}
+#[path = "processor_tests.rs"]
+mod tests;

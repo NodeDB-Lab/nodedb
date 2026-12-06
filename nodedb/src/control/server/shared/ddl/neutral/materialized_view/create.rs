@@ -220,7 +220,7 @@ async fn create_streaming_mv(
     )?;
     crate::control::relation_name::check_relation_name("materialized view", name)?;
 
-    let parsed = super::streaming_parse::parse_streaming_mv(query_sql)?;
+    let parsed = super::streaming_parse::parse_streaming_mv(query_sql, identity.tenant_id)?;
     let tenant_id = identity.tenant_id.as_u64();
 
     // Verify the source change stream exists.
@@ -249,6 +249,13 @@ async fn create_streaming_mv(
         source_collection,
         &parsed.group_by_columns,
         &parsed.aggregates,
+    )
+    .map_err(|error| err("42501", error.to_string()))?;
+    crate::control::planner::redaction_refusal::refuse_redacted_streaming_mv_filters(
+        &state.redaction,
+        tenant_id,
+        source_collection,
+        &parsed.filter_columns,
     )
     .map_err(|error| err("42501", error.to_string()))?;
 

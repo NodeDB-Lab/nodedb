@@ -185,18 +185,27 @@ Continuously-updating aggregation fed by change streams. Each incoming event upd
 
 ```sql
 CREATE MATERIALIZED VIEW order_stats STREAMING AS
-SELECT time_bucket('5 minutes', event_time) AS bucket,
+SELECT status,
        count(*) AS order_count,
-       sum(doc_get(new_value, '$.total')::FLOAT) AS revenue
+       sum(doc_get(new_value, '$.total')) AS revenue
 FROM order_changes
 WHERE event_type = 'INSERT'
-GROUP BY bucket;
+GROUP BY status;
 
 -- Query the continuously-updating view
 SELECT * FROM order_stats;
 ```
 
-Streaming MVs support COUNT, SUM, MIN, MAX, and AVG aggregates. State is persisted to redb every 30 seconds and restored on startup. Watermark-driven finalization marks time buckets as complete.
+The SELECT list holds GROUP BY columns and COUNT, SUM, MIN, MAX, and AVG aggregates. An aggregate takes a column or `doc_get(new_value, '$.field')`. A column names a field of the new value, or `event_type`, `op`, `collection`, `partition`, `row_id`, or `tenant_id`. COUNT also takes `*` or a literal.
+
+`WHERE` tests each change event:
+
+- A column names a field as in the SELECT list. A value that is not a boolean admits the event when it is truthy, as in a table `WHERE`.
+- A `DELETE` event has no new value, so its fields read as NULL.
+- An event whose `WHERE` fails to evaluate is left out of the view and logged. The view does not fail.
+- `CREATE` refuses subqueries, qualified columns, `new_value`, `old_value`, aggregates, window functions, and functions with no per-row evaluator.
+
+State is persisted to redb every 30 seconds and restored on startup. Watermark-driven finalization marks time buckets as complete.
 
 ## LISTEN/NOTIFY
 
