@@ -508,7 +508,7 @@ mod tests {
         let assigner = Arc::new(SurrogateAssigner::new(registry, credentials, wal));
         let execute = context(PlanningPurpose::Execute, assigner);
         let sel = nodedb_sql::types::DmlSelectionQuery {
-            query: Box::new(SqlPlan::ConstantResult {
+            query: Box::new(nodedb_sql::types::SqlPlan::ConstantResult {
                 columns: vec!["id".into()],
                 values: vec![nodedb_sql::types::SqlValue::String("a".into())],
                 cast_types: vec![None],
@@ -516,7 +516,7 @@ mod tests {
             }),
             key_columns: vec!["id".into()],
         };
-        let plan = SqlPlan::Update {
+        let plan = nodedb_sql::types::SqlPlan::Update {
             collection: "users".into(),
             engine: nodedb_sql::types::EngineType::DocumentStrict,
             assignments: Vec::new(),

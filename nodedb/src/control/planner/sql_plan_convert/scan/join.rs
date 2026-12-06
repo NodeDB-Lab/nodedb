@@ -919,7 +919,11 @@ mod tests {
                 else {
                     unreachable!()
                 };
-                assert_eq!(on, [("id".to_string(), "k".to_string())], "{engine:?}");
+                assert_eq!(
+                    on.as_slice(),
+                    [("id".to_string(), "k".to_string())],
+                    "{engine:?}"
+                );
                 assert!(right_collection.as_str().is_empty(), "{engine:?}");
                 let embedded = unwrap_broadcast(right_input.as_deref().expect("embedded"));
                 match embedded {
@@ -1003,7 +1007,7 @@ mod tests {
                         ..
                     }),
                 ) => {
-                    assert_eq!(projection, ["v".to_string()]);
+                    assert_eq!(projection.as_slice(), ["v".to_string()]);
                     assert!(!computed_columns.is_empty());
                 }
                 other => panic!("{engine:?}: unexpected plan {other:?}"),
