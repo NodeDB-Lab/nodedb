@@ -109,7 +109,17 @@ fn parse_single_statement(sql: &str) -> Option<ast::Statement> {
 /// writes. `None` for any other statement.
 fn written_collection(parsed: Option<&ast::Statement>, sql: &str) -> Option<String> {
     if let Some(stmt) = parsed {
-        match stmt {
+        let unwrapped = match stmt {
+            ast::Statement::Query(query) => match query.body.as_ref() {
+                ast::SetExpr::Insert(inner)
+                | ast::SetExpr::Update(inner)
+                | ast::SetExpr::Delete(inner)
+                | ast::SetExpr::Merge(inner) => inner,
+                _ => return None,
+            },
+            other => other,
+        };
+        match unwrapped {
             ast::Statement::Insert(insert) => {
                 if let ast::TableObject::TableName(name) = &insert.table {
                     return normalize_object_name_checked(name).ok();
@@ -165,8 +175,13 @@ fn checked_by_route(
     checks: &RequestChecks<'_>,
     parsed: Option<&ast::Statement>,
 ) -> crate::Result<bool> {
-    let Some(ast::Statement::Update(update)) = parsed else {
-        return Ok(false);
+    let update = match parsed {
+        Some(ast::Statement::Update(update)) => update,
+        Some(ast::Statement::Query(query)) => match query.body.as_ref() {
+            ast::SetExpr::Update(ast::Statement::Update(update)) => update,
+            _ => return Ok(false),
+        },
+        _ => return Ok(false),
     };
     if update.from.is_some() || update.limit.is_some() || !update.table.joins.is_empty() {
         return Ok(false);

@@ -17,6 +17,11 @@ use nodedb_sql::parser::preprocess::lex::{
 };
 use nodedb_types::{DatabaseId, strip_prefix_ascii_case_insensitive};
 
+use super::with_ast::{
+    extract_with_collection, extract_with_insert_fields, extract_with_update_fields,
+    extract_with_where_id,
+};
+
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::auth_context::AuthContext;
 use crate::control::security::identity::{AuthenticatedIdentity, Permission};
@@ -198,12 +203,16 @@ pub(super) fn extract_collection_from_sql(sql: &str) -> Option<(String, bool)> {
             .unwrap_or(after.len());
         Some((after[..end].to_lowercase(), false))
     } else {
-        None
+        extract_with_collection(sql)
     }
 }
 
 /// Extract column/value pairs from `INSERT INTO x (col1, col2) VALUES (val1, val2)`.
 fn extract_insert_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Value>, String> {
+    if let Some(fields) = extract_with_insert_fields(sql) {
+        return Ok(fields);
+    }
+
     let cols_start = sql.find('(').ok_or_else(|| {
         let preview: String = sql.chars().take(60).collect();
         format!("missing '(' in INSERT: {preview}")
@@ -259,6 +268,10 @@ fn extract_insert_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Valu
 
 /// Extract column/value pairs from `UPDATE x SET col1 = val1, col2 = val2 WHERE ...`.
 fn extract_update_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Value>, String> {
+    if let Some(fields) = extract_with_update_fields(sql) {
+        return Ok(fields);
+    }
+
     let set_pos = find_ascii_case_insensitive(sql, " SET ")
         .ok_or_else(|| "missing SET keyword in UPDATE".to_string())?
         + 5;
@@ -288,6 +301,9 @@ fn extract_update_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Valu
 ///
 /// Only matches standalone `id` with word boundaries — `userid`, `order_id` etc. won't match.
 fn extract_where_id(sql: &str) -> Option<String> {
+    if let Some(where_id) = extract_with_where_id(sql) {
+        return where_id;
+    }
     let where_pos = find_ascii_case_insensitive(sql, " WHERE ")?;
     let after = &sql[where_pos + 7..];
     // Find standalone "ID" with word boundary checks.
@@ -361,7 +377,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 }
 
 /// Parse a SQL literal string into a Value (best-effort).
-fn parse_sql_literal(s: &str) -> nodedb_types::Value {
+pub(super) fn parse_sql_literal(s: &str) -> nodedb_types::Value {
     let s = s.trim();
 
     if s.eq_ignore_ascii_case("NULL") {
@@ -460,5 +476,21 @@ mod tests {
     fn extract_update_fields_with_unicode_before_set_preserves_original_offsets() {
         let fields = extract_update_fields("UPDATE tǰ SET x = 10 WHERE id = '1'").unwrap();
         assert_eq!(fields.get("x"), Some(&nodedb_types::Value::Integer(10)));
+    }
+
+    #[test]
+    fn with_cte_update_extracts_collection_fields_and_where_id() {
+        let sql = "WITH s AS (SELECT id FROM t WHERE id = 'ignored') UPDATE orders SET status = 'bad', n = 6 FROM s WHERE orders.id = 'o1'";
+        assert_eq!(
+            extract_collection_from_sql(sql),
+            Some(("orders".to_string(), false))
+        );
+        let fields = extract_update_fields(sql).unwrap();
+        assert_eq!(
+            fields.get("status"),
+            Some(&nodedb_types::Value::String("bad".into()))
+        );
+        assert_eq!(fields.get("n"), Some(&nodedb_types::Value::Integer(6)));
+        assert_eq!(extract_where_id(sql), Some("o1".to_string()));
     }
 }
