@@ -84,13 +84,13 @@ fn signed_jwt_fixture(issuer: &str, audience: &str, claimed_tenant_id: u64) -> (
     use rsa::signature::{SignatureEncoding, Signer};
     use rsa::traits::PublicKeyParts;
 
-    let mut rng = rsa::rand_core::OsRng;
-    let private_key = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
-    let public_key = rsa::RsaPublicKey::from(&private_key);
+    let mut rng = getrandom::SysRng;
+    let private_key = rsa::PrivateKey::new(&mut rng, 1024).unwrap();
+    let public_key = rsa::PublicKey::from(&private_key);
     let jwks = format!(
         r#"{{"keys":[{{"kty":"RSA","kid":"tenant-binding","alg":"RS256","use":"sig","n":"{}","e":"{}"}}]}}"#,
-        b64(&public_key.n().to_bytes_be()),
-        b64(&public_key.e().to_bytes_be()),
+        b64(&public_key.n().as_ref().to_be_bytes_trimmed_vartime()),
+        b64(&public_key.e().to_be_bytes_trimmed_vartime()),
     );
     let header = b64(br#"{"alg":"RS256","kid":"tenant-binding"}"#);
     let issued_at = std::time::SystemTime::now()
@@ -105,7 +105,7 @@ fn signed_jwt_fixture(issuer: &str, audience: &str, claimed_tenant_id: u64) -> (
         .as_bytes(),
     );
     let signing_input = format!("{header}.{payload}");
-    let signing_key = SigningKey::<sha2::Sha256>::new(private_key);
+    let signing_key = SigningKey::<sha2_011::Sha256>::new(private_key);
     let signature: rsa::pkcs1v15::Signature = signing_key.sign(signing_input.as_bytes());
     let token = format!("{signing_input}.{}", b64(&signature.to_bytes()));
 
