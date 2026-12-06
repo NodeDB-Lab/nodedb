@@ -9,16 +9,61 @@ NodeDB uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### ⚠️ Breaking changes
+### ⚠️ Breaking changes — Empty Data Directory Required
 
-- **Long names:** long collection, field and array names no longer break checkpoints. The on-disk layout changed, so start on an empty data directory.
+- **Start on an empty data directory.** 0.7.0 changes on-disk WAL, snapshot, graph, and streaming-MV layouts and cannot open a 0.6.x data directory.
+- **WAL header and record types (`nodedb-wal`):**
+  - `HEADER_SIZE` grew from 63 to 71 bytes to store `system_ordinal` (`i64`), keeping version timestamps identical between live apply and WAL replay.
+  - Removed `GraphNodeCascade` (type `65`). Added required record types `RedoStreamRef` (`70`), `RedoBoundary` (`71`), `DocumentIndexBuild` (`72`), and `DocumentIndexRetire` (`73`), and extended `ProposalApplied` with a MessagePack change-event tail.
+- **Snapshot format:** `SNAPSHOT_FORMAT_VERSION` reset from `3` to `1` with typed snapshot chunk framing.
+- **Graph storage (`nodedb-graph` / `EdgeStore`):**
+  - `CSR_FORMAT_VERSION` bumped to `3` with lazy parallel `edge_id` arrays.
+  - `EdgeStore` base keys expanded to 5 parts `(collection, src, label, dst, edge_id)` (versioned redb keys use 6 null-delimited parts while still decoding legacy 5-part keys).
+  - Node surrogate mappings moved to `node_surrogates_v2` keyed by `(db, tid, collection, node_name)` (auto-migrating legacy `node_surrogates` rows).
+- **Streaming materialized views:** `mv_state.redb` state keys changed to `"v2:{database_id}:{tenant_id}:{mv_name}"` backed by exact `ExactSum` accumulators.
+- **Cluster and sync wire:** `WIRE_BUILD_ID` bumps with the release and requires exact build matching across cluster nodes; upgrade NodeDB-Lite and `nodedb-client` alongside the server.
+
+### Rust API changes
+
+- **`nodedb-types`:** Removed `ShardVersion` and `WriteVersion` (transactions read snapshot cuts instead of per-write version stamps).
+- **`EdgeId` (`nodedb-types`):** Added `edge_id: String`, `EdgeId::try_with_id`, and `validate_edge_id`; `EdgeWrite` and `EdgeKey` carry `edge_id`; `EdgeId.seq` is deprecated and always `0`.
+- **`nodedb-client`:** Added `NodeDbGraph::graph_insert_edge_with_id` and propagated `edge_id` across `NativeClient` and `NodeDbRemote`.
+
+### Added
+
+- **Directed multigraph and weighted shortest paths:**
+  - `GRAPH INSERT EDGE` accepts `ID '<key>'` or `ID AUTO` (UUID) for parallel edges on one `(src, dst, label)` triple, plus `WEIGHT <f64>` shorthand stored in `"weight"`. Omitting `ID` keeps upsert-in-place simple-edge behavior.
+  - `GRAPH DELETE EDGE ... ID '<key>'` targets a specific parallel edge; omitting `ID` removes only the default simple edge.
+  - `MATCH` supports `id(r)` in `RETURN`, `WHERE`, and `ORDER BY`, with 5-tuple trail deduplication across parallel edges.
+  - `GRAPH PATH` uses bidirectional BFS when traversed edges have unit weight (`1.0`) and wave-batched weighted Dijkstra when edge weights differ from `1.0`.
+- **Unified SQL three-valued logic (3VL):**
+  - Kleene 3VL (`Truth` and `Edge` boundary collapse) across `WHERE`, `CHECK`, `IN`, `NOT IN`, trigger `WHEN` clauses, RLS policies, and compound `AND` / `OR` / `NOT` / `IS NULL` / `IN` predicates in `MATCH ... WHERE`.
+  - `IS [NOT] DISTINCT FROM` null-safe comparisons; `NULL` keys excluded from index equality lookups and CRDT primary-key DML.
+- **SQL and pgwire:**
+  - `BEGIN READ ONLY`, `START TRANSACTION READ ONLY`, `SET TRANSACTION READ ONLY`, `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`, and `default_transaction_read_only` enforced across pgwire, native, and HTTP/WebSocket with SQLSTATE `25006`.
+  - Data Plane `CHECK` constraint enforcement (`ALTER COLLECTION ... ADD CONSTRAINT ... CHECK (NEW....)`) against coerced post-images across engines (`23514`), `NOT NULL` enforcement (`23502`), and `DEFAULT` keyword resolution across `INSERT`, `UPSERT`, `ON CONFLICT DO UPDATE`, `UPDATE`, and `MERGE`.
+  - `SELECT *` and `RETURNING *` advertise declared column OIDs (including `VECTOR` as `float4[]`, OID `1021`) while defaulting undeclared dynamic fields to `TEXT`.
+  - Extended-query `Parse` rejects multi-statement requests with SQLSTATE `42601`.
+  - `RETURNING` emits DML command tags (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) across all engines.
+  - `ANY` / `ALL` quantified comparisons and typed/text array parameters (`= ANY($1)`).
+  - Removed `version` from zero-argument SQL keywords, preserved quoted/unquoted keyword column names, and added niladic builtins (`localtimestamp`, `current_date`, `current_time`, `localtime`, `current_user`, `session_user`, `current_role`, `user`, `current_catalog`, `current_schema`).
+  - Unified sequential multi-statement request runner across HTTP (`/v1/query`, `/v1/query/stream`, `/v1/ws`), native batches, and pgwire simple queries with read-your-own-writes and atomic rollback.
+  - `SHOW GRAPH STATS` returns typed `Value::Integer` counts (`node_count`, `edge_count`, `distinct_label_count`).
+  - Snapshot-isolated transaction blocks, spill-backed large joins/transactions/Calvin payloads, chunked redo streaming, `ALTER COLLECTION ... ADD COLUMN` on columnar/timeseries/spatial collections, composite primary keys on columnar collections, `pg_proc`/`pg_constraint`/`information_schema` introspection views, and `Describe` column metadata for DSL and DDL statements.
+- **Configuration and operations:**
+  - `[server.sql] txn_wrapper_stateless` (default `true`, `NODEDB_SQL_TXN_WRAPPER_STATELESS`) enables stateless `BEGIN ... COMMIT` / `ROLLBACK` wrappers on HTTP/WebSocket queries.
+  - Automatic `memory_limit` detection from cgroup v2/v1 limits and `/proc/meminfo` (75% of the lower ceiling, 64 MiB floor, 1 GiB fallback).
+  - `[auth] ddl_authorization` modes (`open`, `tenant_admin`, `permission`, `owner`, `mix`) for schema DDL authorization.
+  - Memory-pressure write backpressure (`53200`), read-only WAL latching (`WalReadOnly`) on terminal disk/durability failures, dead Data Plane core reaping, WAL-size pressure checkpointing, and new geospatial/raster crates (`nodedb-srid`, `nodedb-crs`, `nodedb-raster`, `nodedb-raster-load`).
 
 ### Fixed
 
-- **Large rows:** updating a row of about 500 KiB or more no longer fails or stops the node from restarting.
-- **WAL recovery:** the first write after a crash no longer overwrites the end of a committed record.
-- **io_uring WAL:** a full disk now reports out of space instead of a generic I/O error.
-- **Row-level security:** write policies now apply to document inserts in transactions and multi-shard writes, and quotas now apply to them too.
+- **Long names:** long collection, field and array names no longer break checkpoints.
+- **Large rows:** updating a row of about 500 KiB or more no longer fails or stops the node from restarting; oversize WAL records frame cleanly and stay aligned after recovery.
+- **WAL recovery and durability:** the first write after a crash no longer overwrites the end of a committed record; `io_uring` WAL reports out-of-space instead of a generic I/O error; consensus, recovery, and restore paths are crash-safe.
+- **Row-level security and isolation:** write policies and quotas apply to transactional document inserts and multi-shard writes; graph node surrogates and KV table identities are scoped by collection and tenant.
+- **Search and fusion:** `GRAPH RAG FUSION` supports read-your-own-writes and native BM25; hybrid search projects document columns and orders by score; vector and full-text search work on columnar and KV collections; built-in functions check argument types and coerce untyped literals.
+- **Transactions, triggers, and DDL:** statement triggers fire once per write; autocommit `TRUNCATE` resets sequences across transports; period-lock reference rows are judged at Calvin admission; transactional DDL guards reject irreversible storage-mutating DDL inside transactions (`25001`) and compensate failures cleanly.
 
 ---
 

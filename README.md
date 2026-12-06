@@ -214,9 +214,9 @@ cargo nextest run --all-features
 
 ## Release Status
 
-NodeDB Origin is in **public beta**; the current release is **v0.6.2 (2026-10-16)**. All eight engines are feature-complete and covered by tests. Server binaries, Docker images and the crates.io crates ship at the same version. The CRDT sync protocol and the native protocol still change between minor releases, so upgrade NodeDB Lite and `nodedb-client` together with the server.
+NodeDB Origin is in **public beta**; the current release is **v0.7.0 (2026-12)**. All eight engines are feature-complete and covered by tests. Server binaries, Docker images and the crates.io crates ship at the same version. The CRDT sync protocol and the native protocol still change between minor releases, so upgrade NodeDB Lite and `nodedb-client` together with the server.
 
-**v0.6 — Beta (today).** Build new products on it. Expect internal changes (storage layout, on-disk format, replication internals) between minor releases: a 0.5.0 data directory cannot be opened by 0.6, so start 0.6 on an empty directory. Patch and minor bumps land as needed. The beta period is deliberately for real workloads to surface edge cases we can't manufacture in-house.
+**v0.7 — Beta (today).** Build new products on it. Expect internal changes (storage layout, on-disk format, replication internals) between minor releases: a 0.6.x data directory cannot be opened by 0.7, so start 0.7 on an empty directory. Patch and minor bumps land as needed. The beta period is deliberately for real workloads to surface edge cases we can't manufacture in-house.
 
 **v1.0.0 — Production-ready (target: after the beta hardening period).** What 1.0 guarantees:
 
@@ -249,11 +249,13 @@ offer NodeDB itself to third parties as a hosted database service (DBaaS).**
 
 - **Everything except the server — [Apache 2.0](LICENSE.APACHE-2.0), no strings.**
   The shared kernel that both Origin and [NodeDB-Lite](https://github.com/NodeDB-Lab/nodedb-lite)
-  build on: the engines (`nodedb-vector`, `nodedb-vector-gpu`, `nodedb-graph`,
-  `nodedb-fts`, `nodedb-spatial`, `nodedb-columnar`, `nodedb-array`), the
+  build on: the engines (`nodedb-vector`, `nodedb-graph`,
+  `nodedb-fts`, `nodedb-spatial`, `nodedb-columnar`, `nodedb-array`,
+  `nodedb-raster`, `nodedb-raster-load`), the
   foundations (`nodedb-mem`, `nodedb-wal`, `nodedb-crdt`), and the supporting
-  crates (`nodedb-types`, `nodedb-codec`, `nodedb-strict`, `nodedb-sql`,
-  `nodedb-query`, `nodedb-physical`, `nodedb-client`). Use them freely in your own
+  crates (`nodedb-types`, `nodedb-srid`, `nodedb-crs`, `nodedb-codec`,
+  `nodedb-strict`, `nodedb-sql`, `nodedb-query`, `nodedb-physical`,
+  `nodedb-client`). Use them freely in your own
   projects, SDKs, and tools.
 - **The server — [Business Source License 1.1](LICENSE).** Only four crates:
   `nodedb` (the server binary), `nodedb-bridge`, `nodedb-raft`, `nodedb-cluster` —
