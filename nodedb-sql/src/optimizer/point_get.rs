@@ -37,9 +37,16 @@ pub fn optimize(plan: SqlPlan, catalog: &dyn SqlCatalog) -> crate::Result<SqlPla
             ref temporal,
             ..
         } if filters.len() == 1 && !temporal.is_temporal() && has_point_lookup(engine) => {
-            let pk = catalog
-                .get_collection(DatabaseId::DEFAULT, collection)?
-                .and_then(|info| info.primary_key);
+            let info = catalog.get_collection(DatabaseId::DEFAULT, collection)?;
+            // A composite-key collection carries multiple `is_primary_key`
+            // columns; a single-column equality never identifies one row.
+            if info
+                .as_ref()
+                .is_some_and(|i| i.columns.iter().filter(|c| c.is_primary_key).count() > 1)
+            {
+                return Ok(plan);
+            }
+            let pk = info.and_then(|info| info.primary_key);
             if let Some((key_col, key_val)) = extract_pk_equality(&filters[0], pk.as_deref()) {
                 return Ok(SqlPlan::PointGet {
                     collection: collection.clone(),
@@ -333,6 +340,51 @@ mod tests {
         let plan = optimize(
             equality_scan("id", EngineType::DocumentSchemaless),
             &SkuCatalog,
+        )
+        .unwrap();
+        assert!(matches!(plan, SqlPlan::Scan { .. }), "{plan:?}");
+    }
+
+    struct CompositeKeyCatalog;
+
+    impl SqlCatalog for CompositeKeyCatalog {
+        fn get_collection(
+            &self,
+            _: DatabaseId,
+            name: &str,
+        ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+            let key_col = |col_name: &str| ColumnInfo {
+                name: col_name.to_string(),
+                data_type: SqlDataType::String,
+                nullable: false,
+                is_primary_key: true,
+                default: None,
+                raw_type: None,
+                int_width: None,
+                float_width: None,
+            };
+            Ok(Some(CollectionInfo {
+                name: name.to_string(),
+                engine: EngineType::Columnar,
+                columns: vec![key_col("region"), key_col("id")],
+                primary_key: None,
+                has_auto_tier: false,
+                indexes: Vec::new(),
+                bitemporal: false,
+                primary: nodedb_types::PrimaryEngine::Columnar,
+                vector_primary: None,
+                partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                open_schema: CollectionInfo::open_schema_for(EngineType::Columnar),
+                text_indexes: None,
+            }))
+        }
+    }
+
+    #[test]
+    fn a_composite_key_part_equality_stays_a_scan() {
+        let plan = optimize(
+            equality_scan("id", EngineType::Columnar),
+            &CompositeKeyCatalog,
         )
         .unwrap();
         assert!(matches!(plan, SqlPlan::Scan { .. }), "{plan:?}");

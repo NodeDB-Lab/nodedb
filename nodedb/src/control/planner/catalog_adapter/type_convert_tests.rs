@@ -237,12 +237,54 @@ fn declared_composite_key_marks_every_key_column() {
         ("x".to_string(), "INT".to_string()),
     ];
 
-    let (_, columns, _) = convert_collection_type(&stored);
+    let (_, columns, pk) = convert_collection_type(&stored);
+    assert_eq!(pk, None);
     let keys: Vec<(&str, bool)> = columns
         .iter()
         .map(|c| (c.name.as_str(), c.is_primary_key))
         .collect();
     assert_eq!(keys, [("region", true), ("id", true), ("x", false)]);
+}
+
+#[test]
+fn columnar_and_spatial_non_id_key_resolves_declared_primary_key_name() {
+    for collection_type in [CollectionType::columnar(), CollectionType::spatial("geom")] {
+        let mut stored = StoredCollection::new(1, "coll", "owner");
+        stored.collection_type = collection_type;
+        stored.declared_primary_key = vec!["code".to_string()];
+        stored.fields = vec![
+            ("code".to_string(), "TEXT PRIMARY KEY".to_string()),
+            ("id".to_string(), "TEXT".to_string()),
+            ("geom".to_string(), "GEOMETRY SPATIAL_INDEX".to_string()),
+        ];
+
+        let (_, columns, pk) = convert_collection_type(&stored);
+        assert_eq!(pk.as_deref(), Some("code"));
+        let id_col = columns.iter().find(|c| c.name == "id").expect("id present");
+        assert!(!id_col.is_primary_key, "non-key id must not be flagged pk");
+        assert!(id_col.nullable, "non-key id must stay nullable");
+        let code_col = columns
+            .iter()
+            .find(|c| c.name == "code")
+            .expect("code present");
+        assert!(code_col.is_primary_key);
+        assert!(!code_col.nullable);
+    }
+}
+
+#[test]
+fn timeseries_with_id_column_has_no_primary_key() {
+    let mut stored = StoredCollection::new(1, "ts", "owner");
+    stored.collection_type = CollectionType::timeseries("timestamp", "1h");
+    stored.fields = vec![
+        ("timestamp".to_string(), "TIMESTAMP TIME_KEY".to_string()),
+        ("id".to_string(), "TEXT".to_string()),
+        ("cpu".to_string(), "FLOAT".to_string()),
+    ];
+
+    let (_, columns, pk) = convert_collection_type(&stored);
+    assert_eq!(pk, None);
+    assert!(columns.iter().all(|c| !c.is_primary_key));
 }
 
 /// A declared `id` keeps its declared place. A collection with no

@@ -110,15 +110,23 @@ fn plan_key_batch<'p>(
         SqlPlan::Insert(InsertPlan {
             collection,
             rows,
-            primary_key: Some(primary_key),
+            primary_key,
             ..
         })
         | SqlPlan::Upsert(UpsertPlan {
             collection,
             rows,
-            primary_key: Some(primary_key),
+            primary_key,
             ..
-        }) => row_identity_batch(ctx, collection, primary_key, rows)?,
+        }) => match primary_key.as_deref() {
+            Some(pk) => row_identity_batch(ctx, collection, pk, rows)?,
+            None => {
+                if composite_key_columns(ctx, ctx.collection_key(collection))?.is_empty() {
+                    return Ok(None);
+                }
+                row_identity_batch(ctx, collection, nodedb_types::DEFAULT_IDENTITY_COLUMN, rows)?
+            }
+        },
         SqlPlan::VectorPrimaryInsert(VectorPrimaryInsertPlan {
             collection,
             rows,
@@ -420,6 +428,7 @@ mod tests {
                 engine: EngineType::DocumentSchemaless,
                 filters: Vec::new(),
                 target_keys: vec![SqlValue::String("x".to_string())],
+                selection_query: None,
             },
             SqlPlan::Update {
                 collection: "cache".to_string(),
@@ -430,6 +439,7 @@ mod tests {
                 target_keys: vec![SqlValue::String("k".to_string())],
                 returning: None,
                 volatile_defaults: false,
+                selection_query: None,
             },
             SqlPlan::Delete {
                 returning: None,
@@ -437,6 +447,7 @@ mod tests {
                 engine: EngineType::KeyValue,
                 filters: Vec::new(),
                 target_keys: vec![SqlValue::String("k".to_string())],
+                selection_query: None,
             },
         ];
         let batches = plan_key_batches(&plans, &ctx);

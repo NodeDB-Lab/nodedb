@@ -2,6 +2,34 @@
 //! `PlanVisitor` method bodies for DML variants on `ConvertVisitor`.
 //! Defined as a macro and invoked once from `adapter.rs` inside the single impl block.
 
+/// Resolve the primary-key name for an INSERT/UPSERT converter call.
+///
+/// Composite-key collections carry `primary_key == None` because no single
+/// column identifies a row; `declared_key_columns_of` identifies that case so
+/// only unexpected `None` plans fail.
+pub(super) fn resolve_write_primary_key<'a>(
+    ctx: &super::super::convert::ConvertContext,
+    collection: &str,
+    primary_key: Option<&'a str>,
+    verb: &str,
+) -> crate::Result<&'a str> {
+    match primary_key {
+        Some(pk) => Ok(pk),
+        None => {
+            let key = ctx.collection_key(collection);
+            if super::super::dml::declared_key_columns_of(ctx, key)?.len() < 2 {
+                return Err(crate::Error::PlanError {
+                    detail: format!(
+                        "{verb} converter reached collection '{collection}' with no resolved \
+                         primary key"
+                    ),
+                });
+            }
+            Ok(nodedb_types::DEFAULT_IDENTITY_COLUMN)
+        }
+    }
+}
+
 macro_rules! impl_dml_arms_for_convert_visitor {
     () => {
         fn insert(
@@ -19,12 +47,12 @@ macro_rules! impl_dml_arms_for_convert_visitor {
                 column_schema,
                 primary_key,
             } = args;
-            let primary_key = primary_key.ok_or_else(|| crate::Error::PlanError {
-                detail: format!(
-                    "insert converter reached collection '{collection}' with no resolved \
-                     primary key"
-                ),
-            })?;
+            let primary_key = super::arms_dml::resolve_write_primary_key(
+                self.ctx,
+                collection,
+                primary_key,
+                "insert",
+            )?;
             // The columnar ingest reads valid time from the row's own cells.
             // A document row carries it on its op instead.
             let rows = match route {
@@ -68,12 +96,12 @@ macro_rules! impl_dml_arms_for_convert_visitor {
                 column_schema,
                 primary_key,
             } = args;
-            let primary_key = primary_key.ok_or_else(|| crate::Error::PlanError {
-                detail: format!(
-                    "upsert converter reached collection '{collection}' with no resolved \
-                     primary key"
-                ),
-            })?;
+            let primary_key = super::arms_dml::resolve_write_primary_key(
+                self.ctx,
+                collection,
+                primary_key,
+                "upsert",
+            )?;
             // The columnar ingest reads valid time from the row and from the
             // conflict assignments, as for `insert`. A document op carries
             // both apart from the row.
@@ -410,6 +438,7 @@ mod tests {
             target_keys: Vec::new(),
             returning: None,
             volatile_defaults: false,
+            selection_query: None,
         };
         let tasks = convert(&[plan], TENANT, &ctx()).expect("converts");
         match &tasks[0].plan {
