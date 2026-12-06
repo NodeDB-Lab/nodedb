@@ -24,12 +24,6 @@ ignore = [
     # equivalent. Migrating off is tracked as a post-0.1.0 followup; the
     # advisory has no security impact.
     "RUSTSEC-2025-0134", # review-by: 2027-01-31
-    # Marvin Attack against RSA 0.9.10. No safe upgrade is available
-    # upstream. NodeDB does not perform RSA decryption with attacker-
-    # controlled ciphertexts on a network-observable timing path; the dep
-    # comes in via a transitive crate. Tracked as a post-0.1.0 followup
-    # to migrate the upstream away from `rsa`.
-    "RUSTSEC-2023-0071", # review-by: 2027-01-31
     # The following crates are unmaintained but have no safe upgrade and
     # arrive transitively. Each will be revisited as upstreams move off
     # them; none has a known security impact.

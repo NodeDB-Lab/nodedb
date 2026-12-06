@@ -17,7 +17,7 @@ pub const KEY_ID: &str = "nodedb-test-jwks";
 
 /// A running JWKS endpoint and the private key its published key verifies.
 pub struct JwksFixture {
-    signing_key: SigningKey<sha2::Sha256>,
+    signing_key: SigningKey<sha2_011::Sha256>,
     jwks_url: String,
 }
 
@@ -33,14 +33,14 @@ impl JwksFixture {
     pub async fn spawn() -> Self {
         // 1024-bit: the key is thrown away with the test, and generation cost
         // is paid on every run.
-        let mut rng = rsa::rand_core::OsRng;
-        let private_key = rsa::RsaPrivateKey::new(&mut rng, 1024)
-            .expect("RSA fixture key generation must succeed");
-        let public_key = rsa::RsaPublicKey::from(&private_key);
+        let mut rng = getrandom::SysRng;
+        let private_key =
+            rsa::PrivateKey::new(&mut rng, 1024).expect("RSA fixture key generation must succeed");
+        let public_key = rsa::PublicKey::from(&private_key);
         let jwks = format!(
             r#"{{"keys":[{{"kty":"RSA","kid":"{KEY_ID}","alg":"RS256","use":"sig","n":"{}","e":"{}"}}]}}"#,
-            b64(&public_key.n().to_bytes_be()),
-            b64(&public_key.e().to_bytes_be()),
+            b64(&public_key.n().as_ref().to_be_bytes_trimmed_vartime()),
+            b64(&public_key.e().to_be_bytes_trimmed_vartime()),
         );
 
         let listener = tokio::net::TcpListener::bind("[::]:0")
@@ -90,7 +90,7 @@ impl JwksFixture {
         });
 
         Self {
-            signing_key: SigningKey::<sha2::Sha256>::new(private_key),
+            signing_key: SigningKey::<sha2_011::Sha256>::new(private_key),
             jwks_url: format!("http://localhost:{}/jwks.json", addr.port()),
         }
     }
