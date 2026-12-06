@@ -15,10 +15,10 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
 use crate::bridge::envelope::{ErrorCode, Response as DpResponse};
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::pgwire::types::error_to_sqlstate;
+use crate::control::server::pgwire::types::{error_to_pg, error_to_sqlstate};
 use crate::control::server::shared::ddl::sqlstate::error_code_to_sqlstate;
 use crate::control::server::shared::session::{
-    AbortReason, CommitOutcome, SessionId, TxnDataPlane, commit,
+    AbortReason, CommitOutcome, SessionId, TxnDataPlane, commit, lifecycle,
 };
 use nodedb_physical::physical_task::PhysicalTask;
 
@@ -55,6 +55,32 @@ impl NodeDbPgHandler {
         match self.commit_session_outcome(identity, session_id).await? {
             CommitOutcome::Committed => Ok(vec![Response::Execution(Tag::new("COMMIT"))]),
             CommitOutcome::RolledBack => Ok(vec![Response::Execution(Tag::new("ROLLBACK"))]),
+            CommitOutcome::Aborted { reason } => Err(commit_abort_to_pgerror(&reason)),
+        }
+    }
+
+    /// Handle COMMIT / END ... AND CHAIN.
+    pub(in crate::control::server::pgwire::handler) async fn handle_commit_chain(
+        &self,
+        identity: &AuthenticatedIdentity,
+        session_id: SessionId,
+    ) -> PgWireResult<Vec<Response>> {
+        let Some(access) = self.sessions.chain_access_mode(session_id) else {
+            return Err(error_to_pg(&crate::Error::from(
+                nodedb_types::NodeDbError::no_active_transaction("COMMIT AND CHAIN"),
+            )));
+        };
+        match self.commit_session_outcome(identity, session_id).await? {
+            CommitOutcome::Committed => {
+                lifecycle::run_begin_with_access(&self.sessions, session_id, Some(access))
+                    .map_err(|e| error_to_pg(&e))?;
+                Ok(vec![Response::Execution(Tag::new("COMMIT"))])
+            }
+            CommitOutcome::RolledBack => {
+                lifecycle::run_begin_with_access(&self.sessions, session_id, Some(access))
+                    .map_err(|e| error_to_pg(&e))?;
+                Ok(vec![Response::Execution(Tag::new("ROLLBACK"))])
+            }
             CommitOutcome::Aborted { reason } => Err(commit_abort_to_pgerror(&reason)),
         }
     }

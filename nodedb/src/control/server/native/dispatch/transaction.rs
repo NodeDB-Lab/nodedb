@@ -117,6 +117,52 @@ pub(crate) async fn handle_commit(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResp
     }
 }
 
+pub(crate) async fn handle_commit_chain(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResponse {
+    let Some(access) = ctx.sessions.chain_access_mode(ctx.peer_addr) else {
+        return super::error_to_native(
+            seq,
+            &crate::Error::from(nodedb_types::NodeDbError::no_active_transaction(
+                "COMMIT AND CHAIN",
+            )),
+        );
+    };
+    let dp = NativeTxnDp { state: ctx.state };
+    let sync_database = crate::control::mirror::source::sync::commit_sync_database(
+        ctx.state,
+        ctx.sessions,
+        ctx.peer_addr,
+    );
+    match commit::run_commit(
+        ctx.sessions,
+        ctx.peer_addr.into(),
+        ctx.identity,
+        ctx.state,
+        &dp,
+    )
+    .await
+    {
+        CommitOutcome::Committed => {
+            let response = match lifecycle::run_begin_with_access(
+                ctx.sessions,
+                ctx.peer_addr.into(),
+                Some(access),
+            ) {
+                Ok(()) => NativeResponse::status_row(seq, "COMMIT"),
+                Err(e) => super::error_to_native(seq, &e),
+            };
+            super::sql_planned::mirror_confirmed(ctx, seq, sync_database, response).await
+        }
+        CommitOutcome::RolledBack => {
+            match lifecycle::run_begin_with_access(ctx.sessions, ctx.peer_addr.into(), Some(access))
+            {
+                Ok(()) => NativeResponse::status_row(seq, "ROLLBACK"),
+                Err(e) => super::error_to_native(seq, &e),
+            }
+        }
+        CommitOutcome::Aborted { reason } => commit_abort_to_native(seq, &reason),
+    }
+}
+
 pub(crate) async fn handle_rollback(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResponse {
     let dp = NativeTxnDp { state: ctx.state };
     // The session left the block either way. An error is reported: this
@@ -130,6 +176,33 @@ pub(crate) async fn handle_rollback(ctx: &DispatchCtx<'_>, seq: u64) -> NativeRe
     )
     .await
     {
+        Ok(()) => NativeResponse::status_row(seq, "ROLLBACK"),
+        Err(e) => super::error_to_native(seq, &e),
+    }
+}
+
+pub(crate) async fn handle_rollback_chain(ctx: &DispatchCtx<'_>, seq: u64) -> NativeResponse {
+    let Some(access) = ctx.sessions.chain_access_mode(ctx.peer_addr) else {
+        return super::error_to_native(
+            seq,
+            &crate::Error::from(nodedb_types::NodeDbError::no_active_transaction(
+                "ROLLBACK AND CHAIN",
+            )),
+        );
+    };
+    let dp = NativeTxnDp { state: ctx.state };
+    if let Err(e) = lifecycle::run_rollback(
+        ctx.sessions,
+        ctx.peer_addr.into(),
+        ctx.identity,
+        ctx.state,
+        &dp,
+    )
+    .await
+    {
+        return super::error_to_native(seq, &e);
+    }
+    match lifecycle::run_begin_with_access(ctx.sessions, ctx.peer_addr.into(), Some(access)) {
         Ok(()) => NativeResponse::status_row(seq, "ROLLBACK"),
         Err(e) => super::error_to_native(seq, &e),
     }

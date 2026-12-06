@@ -54,6 +54,9 @@ pub async fn run_rollback(
     // Taken, not discarded: the entries name every collection whose Data-Plane
     // registration this transaction moved, and the restoration below needs them.
     let discarded_ddl = ddl_buffer::take();
+    // Discard pending cross-shard reads noted earlier in this request so a
+    // ROLLBACK AND CHAIN cannot attach them to the successor transaction.
+    let _ = super::pending_shard_reads::take();
     // Snapshot the overlay identity BEFORE `rollback()` clears session state,
     // so the staging overlay can be released on EVERY vShard the transaction
     // staged writes to (a transaction can span multiple cores).
