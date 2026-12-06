@@ -102,15 +102,11 @@ impl ShardedCsrIndex {
         self.partitions.remove(&(db, tid)).is_some()
     }
 
-    /// Collection-scoped in-memory reclaim.
-    ///
-    /// Clears the dropped collection's surrogate bindings in this partition.
-    /// Collection-scoped edge removal from persistent storage is handled by
-    /// `EdgeStore::purge_collection`, and stale in-memory adjacency is
-    /// reclaimed on tenant drop or CSR rebuild.
+    /// Remove every edge, deleted-edge tombstone, and surrogate binding
+    /// belonging to `collection` from this tenant's partition on this core.
     pub fn drop_collection(&mut self, db: DatabaseId, tid: TenantId, collection: &str) {
         if let Some(partition) = self.partitions.get_mut(&(db, tid)) {
-            partition.clear_collection_surrogates(collection);
+            partition.remove_collection(collection);
         }
     }
 
@@ -331,5 +327,47 @@ mod tests {
             assert_eq!(part.edge_count(), 1);
             assert_eq!(part.node_count(), 2);
         }
+    }
+
+    #[test]
+    fn drop_collection_removes_only_target_collection_edges_and_surrogates() {
+        use nodedb_types::Surrogate;
+
+        let mut sharded = ShardedCsrIndex::new();
+        let db2 = DatabaseId::new(2);
+        {
+            let p1 = sharded.get_or_create(DB, tid(1), test_memory());
+            p1.add_edge_in_collection("a", "k", "b", "g").unwrap();
+            p1.add_edge_in_collection("a", "k", "b", "other").unwrap();
+            p1.set_node_surrogate("g", "a", Surrogate::new(10));
+            p1.set_node_surrogate("other", "a", Surrogate::new(20));
+            p1.compact().unwrap();
+        }
+        {
+            let p2 = sharded.get_or_create(db2, tid(1), test_memory());
+            p2.add_edge_in_collection("a", "k", "b", "g").unwrap();
+        }
+
+        sharded.drop_collection(DB, tid(1), "g");
+
+        let p1 = sharded.partition(DB, tid(1)).unwrap();
+        assert_eq!(p1.collection_id("g"), None);
+        assert!(
+            p1.neighbors_in_collection("a", &[], crate::Direction::Out, "g")
+                .is_empty()
+        );
+        assert_eq!(p1.node_surrogate("g", "a"), None);
+        assert_eq!(
+            p1.neighbors_in_collection("a", &[], crate::Direction::Out, "other"),
+            vec![("k".to_string(), "b".to_string())]
+        );
+        assert_eq!(p1.node_surrogate("other", "a"), Some(Surrogate::new(20)));
+        assert_eq!(
+            sharded
+                .partition(db2, tid(1))
+                .unwrap()
+                .neighbors_in_collection("a", &[], crate::Direction::Out, "g"),
+            vec![("k".to_string(), "b".to_string())]
+        );
     }
 }

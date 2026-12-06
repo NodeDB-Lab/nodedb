@@ -11,6 +11,9 @@
 //! - `label_filter` — an edge-label filter resolved against the partition
 //! - `restore`   — exact edge writes and the reversals a rollback uses
 
+pub mod collection_remove;
+#[cfg(test)]
+mod collection_remove_tests;
 pub mod interning;
 pub mod label_filter;
 pub mod lookup;

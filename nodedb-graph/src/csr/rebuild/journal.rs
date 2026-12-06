@@ -62,6 +62,9 @@ pub(crate) enum CsrWriteOp {
     ClearCollectionSurrogates {
         collection: String,
     },
+    RemoveCollection {
+        collection: String,
+    },
     AddNodeLabel {
         node: String,
         label: String,
@@ -90,6 +93,7 @@ impl CsrWriteOp {
             Self::SetNodeSurrogate { .. } => "set_node_surrogate",
             Self::RestoreNodeSurrogate { .. } => "restore_node_surrogate",
             Self::ClearCollectionSurrogates { .. } => "clear_collection_surrogates",
+            Self::RemoveCollection { .. } => "remove_collection",
             Self::AddNodeLabel { .. } => "add_node_label",
             Self::RemoveNodeLabel { .. } => "remove_node_label",
             Self::WithdrawNewestNode { .. } => "withdraw_newest_node",
@@ -130,7 +134,8 @@ impl CsrWriteOp {
             | Self::RestoreNodeSurrogate {
                 collection, node, ..
             } => collection.len() + node.len(),
-            Self::ClearCollectionSurrogates { collection } => collection.len(),
+            Self::ClearCollectionSurrogates { collection }
+            | Self::RemoveCollection { collection } => collection.len(),
             Self::AddNode { name } => name.len(),
             Self::AddNodeLabel { node, label } | Self::RemoveNodeLabel { node, label } => {
                 node.len() + label.len()
@@ -287,6 +292,10 @@ impl CsrIndex {
             }
             CsrWriteOp::ClearCollectionSurrogates { collection } => {
                 self.apply_clear_collection_surrogates(collection);
+                OpOutcome::Applied
+            }
+            CsrWriteOp::RemoveCollection { collection } => {
+                self.apply_remove_collection(collection);
                 OpOutcome::Applied
             }
             CsrWriteOp::AddNodeLabel { node, label } => {
