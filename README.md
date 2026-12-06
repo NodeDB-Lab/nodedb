@@ -261,7 +261,7 @@ offer NodeDB itself to third parties as a hosted database service (DBaaS).**
   `nodedb` (the server binary), `nodedb-bridge`, `nodedb-raft`, `nodedb-cluster` —
   the three-plane runtime and distribution layer. Free for any use _except_
   operating it as a managed/hosted database service on others' behalf. Converts
-  to Apache 2.0 on 2030-05-01.
+  to Apache 2.0 on 2030-12-01.
 
 Cloud providers and marketplaces may offer one-click or self-deploy NodeDB images
 freely — that's explicitly permitted; the line is operational, not promotional.
