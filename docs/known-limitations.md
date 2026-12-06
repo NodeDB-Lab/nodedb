@@ -4,7 +4,6 @@ NodeDB developers and operators use this reference to identify active limits and
 
 ## Graph Engine
 
-- **No parallel edges for one triple.** Edges are keyed by `(collection, src, dst, label)`. Re-inserting that triple creates a new bitemporal version and replaces its properties. Single and batch removal APIs reject non-zero sequence values with an error. Use distinct `TYPE` labels, intermediate nodes, or list properties for multiple relationships.
 - **Batch and traversal caps.** `GRAPH INSERT EDGE` and `GRAPH DELETE EDGE` accept at most `1000` edges per statement. Edge `TYPE` labels cap at `256` bytes, and traversals stop at depth `64`. Split larger loads across multiple statements.
 - **Graph reads under RLS.** `GRAPH TRAVERSE`, `GRAPH PATH`, `GRAPH NEIGHBORS`, and `MATCH` stop with SQLSTATE `0A000` under read RLS. Graph algorithms, GraphRAG fusion, and `SHOW GRAPH STATS` also stop under read policies. Run SQL `SELECT` for filtered reads, or use a role free of read policies.
 
@@ -47,7 +46,7 @@ See [Row-Level Security](security/rls.md).
 | Key-Value DML | `UPDATE SET` accepts literal right-hand values only. `INSERT ... SELECT` and `MERGE` fail. | Compute values in the client, or use a Document collection. |
 | Vector-primary (`engine='vector'`) | `INSERT ... SELECT`, `UPDATE ... FROM`, `MERGE`, and `ALTER COLLECTION ... ADD COLUMN` fail. | Declare all `payload_indexes` at `CREATE COLLECTION`. |
 | Array SQL | Standard `SELECT`, `INSERT`, `UPSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and `MERGE` fail. | Use `CREATE ARRAY`, `INSERT INTO ARRAY`, `DELETE FROM ARRAY`, `DROP ARRAY`, `ARRAY_SLICE`, `ARRAY_AGG`, and `ARRAY_ELEMENTWISE`. |
-| Constraints and views | `FOREIGN KEY`, `REFERENCES`, and `CHECK` in `CREATE COLLECTION` fail. Non-materialized `CREATE VIEW` is unsupported. | Enforce foreign keys in client code, use `CREATE TYPEGUARD` on schemaless collections, and use `CREATE MATERIALIZED VIEW` or CTEs. |
+| Constraints and views | `FOREIGN KEY`, `REFERENCES`, inline `CHECK` inside `CREATE COLLECTION`, and non-materialized `CREATE VIEW` are unsupported. | Enforce foreign keys in client code, add `CHECK` constraints with `ALTER COLLECTION ... ADD CONSTRAINT ... CHECK (NEW....)`, and use `CREATE MATERIALIZED VIEW` or CTEs for views. |
 | Indexes | `CREATE INDEX` rejects multi-column, expression, and `WHERE` partial indexes. KV indexes reject `UNIQUE`, `COLLATE NOCASE`, partial predicates, and nested paths. | Create single-column indexes, or use a strict Document collection for unique or nested indexes. |
 | Schema and catalog DDL | Strict `ALTER COLUMN ... TYPE` rejects row-rewriting or narrowing changes. `DROP COLLECTION ... CASCADE`, `CREATE SEQUENCE ... GAP_FREE`, `ALTER DATABASE ... SET DEFAULT`, and `ALTER CHANGE STREAM` pause or resume return `0A000`. | Create a new collection for type changes, remove dependents individually, use `ALTER USER ... SET DEFAULT DATABASE`, and recreate streams to change state. |
 | Materialized sums | Propagation stops after one hop (`A -> B`). Chaining a target as another source fails (`0A000`). | Compute multi-hop totals in application code or a streaming materialized view. |

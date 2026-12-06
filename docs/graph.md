@@ -6,17 +6,19 @@ NodeDB's graph engine uses a native CSR (Compressed Sparse Row) adjacency index 
 
 ## Storage Model
 
-Edges are persisted in a redb B-Tree with forward and reverse indexes, both keyed by a `(tenant_id, composite)` tuple:
+Edges are persisted in a redb B-Tree (`EdgeStore`) with forward and reverse indexes, keyed by `(db_id, tenant_id, composite)` where the base identity is `(collection, src, label, dst, edge_id)`:
 
 ```
 Forward Index (EDGES table):
-  Key:   (tenant_id: u32, "src\x00edge_label\x00dst")
-  Value: edge properties (native tagged MessagePack object)
+  Key:   (db_id: u64, tenant_id: u64, "collection\x00src\x00edge_label\x00dst\x00edge_id\x00{system_from:020}")
+  Value: edge properties (native tagged MessagePack payload or tombstone/erasure sentinel)
 
 Reverse Index (REVERSE_EDGES table):
-  Key:   (tenant_id: u32, "dst\x00edge_label\x00src")
-  Value: [] (existence check only)
+  Key:   (db_id: u64, tenant_id: u64, "collection\x00dst\x00edge_label\x00src\x00edge_id\x00{system_from:020}")
+  Value: [] (or tombstone/erasure sentinel)
 ```
+
+When `edge_id` is omitted, it defaults to `""` (the single simple edge for that `(src, dst, label)` triple). Distinct non-empty `edge_id` values create independent parallel edges (directed multigraph).
 
 Edge properties keep every value's exact type. A Decimal stays a Decimal, and a UUID, an instant or bytes keep their kinds. A `weight` property weighs the edge in the CSR: an integer, a float, or a Decimal rounded to the nearest `f64`. Any other `weight`, or none, weighs `1.0`.
 
@@ -26,12 +28,13 @@ At query time the in-memory CSR is partitioned by tenant (`ShardedCsrIndex` = on
 
 ```
 CsrIndex (per tenant):
-  out_offsets: Vec<u32>   [num_nodes + 1]    — offset into target array per node
-  out_targets: Vec<u32>   [num_edges]        — destination node IDs (contiguous)
-  out_labels:  Vec<u32>   [num_edges]        — edge labels (parallel array)
-  out_weights: Vec<f64>   [num_edges]        — optional, allocated only when weighted
+  out_offsets:  Vec<u32>    [num_nodes + 1]    — offset into target array per node
+  out_targets:  Vec<u32>    [num_edges]        — destination node IDs (contiguous)
+  out_labels:   Vec<u32>    [num_edges]        — edge labels (parallel array)
+  out_weights:  Vec<f64>    [num_edges]        — optional, allocated only when weighted
+  out_edge_ids: Vec<String> [num_edges]        — optional, allocated when parallel edge IDs exist
 
-  in_offsets / in_targets / in_labels / in_weights — symmetric for inbound
+  in_offsets / in_targets / in_labels / in_weights / in_edge_ids — symmetric for inbound
 ```
 
 Each `CsrIndex` gets a unique partition tag at construction. Public APIs that return dense node indices hand out `LocalNodeId { id, partition_tag }` — using a node id from one partition with another partition's API panics at the boundary.
@@ -53,13 +56,22 @@ GRAPH INSERT EDGE IN 'edges' FROM 'users:alice' TO 'users:bob' TYPE 'KNOWS'
 -- Object literal form (equivalent):
 GRAPH INSERT EDGE IN 'edges' FROM 'users:alice' TO 'users:bob' TYPE 'KNOWS'
   PROPERTIES { since: 2020, weight: 0.9 };
+
+-- Parallel edges (directed multigraph) with explicit ID or ID AUTO, plus WEIGHT shorthand:
+GRAPH INSERT EDGE IN 'edges' FROM 'users:alice' TO 'users:bob' TYPE 'PAYS'
+  ID 'tx-001' WEIGHT 2.5 PROPERTIES { amount: 120 };
+GRAPH INSERT EDGE IN 'edges' FROM 'users:alice' TO 'users:bob' TYPE 'PAYS'
+  ID AUTO WEIGHT 1.0 PROPERTIES { amount: 45 };
 ```
 
 The `IN '<collection>'` clause is **required** — edges are overlays on a named document collection, not a global namespace. Statements without `IN` fail to parse.
 
+- **`ID '<key>'` / `ID AUTO`:** Optional parallel edge identifier. Omitting `ID` uses the default simple edge (`""`) and updates an existing `(src, dst, label)` edge in place. Passing `ID '<key>'` or `ID AUTO` (which generates a UUID) stores an independent parallel edge.
+- **`WEIGHT <f64>`:** Optional finite numeric weight shorthand stored in the edge's `"weight"` property.
+
 #### Several edges in one statement
 
-A clause an edge already has starts the next edge. Each edge takes its own `PROPERTIES`, `VALID_TIME` and `UNTIL`.
+A clause an edge already has starts the next edge. Each edge takes its own `ID`, `WEIGHT`, `PROPERTIES`, `VALID_TIME` and `UNTIL`.
 
 ```sql
 GRAPH INSERT EDGE IN 'edges'
@@ -75,9 +87,10 @@ A row-level-security write policy decides each edge on its own `PROPERTIES`, as 
 
 ```sql
 GRAPH DELETE EDGE IN 'edges' FROM 'users:alice' TO 'users:bob' TYPE 'KNOWS';
+GRAPH DELETE EDGE IN 'edges' FROM 'users:alice' TO 'users:bob' TYPE 'PAYS' ID 'tx-001';
 ```
 
-Removes both forward and reverse index entries atomically. Cascading delete is available for all edges touching a node.
+Removes both forward and reverse index entries atomically. When `ID '<key>'` is specified, only that parallel edge is deleted; omitting `ID` deletes only the default (`""`) simple edge and leaves parallel edges intact. Cascading delete is available for all edges touching a node.
 
 #### Several edges in one statement
 
@@ -113,12 +126,12 @@ Native clients send the same writes without SQL text:
 
 | Opcode | Payload (`payload` field, MessagePack) | Answer |
 |---|---|---|
-| `EdgePutBatch` (`0x9D`) | `EdgePutBatch { edges: [EdgeWrite] }`. Each edge carries `src`, `dst`, `label`, `properties` (typed values), `valid_from_ms`, `valid_until_ms`. | `rows_affected`: edges written |
-| `EdgeDeleteBatch` (`0x9E`) | `EdgeDeleteBatch { edges: [EdgeKey] }`. Each edge carries `src`, `dst`, `label`. | `rows_affected`: edges deleted |
+| `EdgePutBatch` (`0x9D`) | `EdgePutBatch { edges: [EdgeWrite] }`. Each `EdgeWrite` carries `src`, `dst`, `label`, `edge_id` (`""` for simple edge), `properties` (typed values), `valid_from_ms`, `valid_until_ms`. | `rows_affected`: edges written |
+| `EdgeDeleteBatch` (`0x9E`) | `EdgeDeleteBatch { edges: [EdgeKey] }`. Each `EdgeKey` carries `src`, `dst`, `label`, `edge_id` (`""` for simple edge). | `rows_affected`: edges deleted |
 
 `EdgePut` carries one edge's typed `properties` object in its `properties` field. The native client keeps every property's type on both opcodes. The pgwire client sends `PROPERTIES` as JSON text, so it refuses a Decimal, UUID, instant or bytes property.
 
-The request's `collection` field names the collection. A request runs the same handler as the SQL statement: one unit, the same edge cap, write grant and per-edge write policy. In `nodedb-client`, `NodeDbGraph::graph_insert_edges` and `NodeDbGraph::graph_delete_edges` send one request (native) or one statement (pgwire).
+The request's `collection` field names the collection. A request runs the same handler as the SQL statement: one unit, the same edge cap, write grant and per-edge write policy. In `nodedb-client`, `NodeDbGraph::graph_insert_edge_with_id` inserts a single parallel edge, while `NodeDbGraph::graph_insert_edges` and `NodeDbGraph::graph_delete_edges` send one batch request (native) or one statement (pgwire).
 
 ---
 
@@ -172,7 +185,7 @@ GRAPH PATH FROM 'users:alice' TO 'users:charlie';
 GRAPH PATH FROM 'users:alice' TO 'users:charlie' MAX_DEPTH 5 LABEL 'knows';
 ```
 
-Cross-core BFS path finding. Returns an ordered list of node IDs, or empty array if no path exists within `MAX_DEPTH` (default 10). `EDGE WHERE` restricts the path to edges whose properties match, tested in each edge's stored direction.
+Cross-core shortest-path search. Uses bidirectional BFS when traversed edges carry unit weight (`1.0`), and falls back to bounded weighted Dijkstra when any traversed edge carries a non-unit weight (`weight != 1.0`). Returns an ordered list of node IDs, or an empty array if no path exists within `MAX_DEPTH` (default 10). `EDGE WHERE` restricts the path to edges whose properties match, tested in each edge's stored direction.
 
 ---
 
@@ -214,23 +227,25 @@ NodeDB embeds a Cypher-subset pattern engine. MATCH queries arrive through any p
 | -------------------------------- | ------------------------------------------------------------------------ |
 | `MATCH`                          | Required. Pattern to match against the graph.                            |
 | `OPTIONAL MATCH`                 | LEFT JOIN semantics — preserves rows with no match.                      |
-| `WHERE`                          | Filter on bound variables. Supports `=`, `!=`, `<`, `<=`, `>`, `>=`.     |
+| `WHERE`                          | Filter on bound variables. Supports `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, `IN`, `NOT IN`, `AND`, `OR`, and `NOT` under SQL 3VL. |
 | `WHERE NOT EXISTS { MATCH ... }` | Anti-join — exclude rows matching a sub-pattern.                         |
-| `RETURN`                         | Project bindings. Supports aliases (`AS`). Default: all bound variables. |
+| `RETURN`                         | Project bindings and `id(r)`. Supports aliases (`AS`). Default: all bound variables. |
 | `ORDER BY`                       | Sort the merged results. `ASC` or `DESC`. NULLs last for `ASC`, first for `DESC`. |
 | `LIMIT`                          | Cap the merged result count, after `ORDER BY` and `OFFSET`.              |
 | `OFFSET`                         | Skip rows of the ordered, merged result. Follows `LIMIT`.                |
 
-Multiple comma-separated patterns in one `MATCH` clause act as self-joins.
+Multiple comma-separated patterns in one `MATCH` clause act as self-joins. Trail deduplication ensures a single pattern match never traverses the same `(collection, src, label, dst, edge_id)` edge twice, while allowing distinct parallel edges between the same pair of nodes.
 
-`a.field` reads node `a`'s document. `r.field` reads relationship `r`'s edge properties, in `WHERE`, `RETURN` and `ORDER BY`. A relationship property needs a fixed-length relationship, because a variable-length one binds a path. It needs no `IN '<collection>'`: the crossed edge names its own collection. Every projected cell keeps its stored type. A native client reads a Decimal as a Decimal. pgwire and HTTP render it as text or JSON. A missing property, and a variable `OPTIONAL MATCH` left unmatched, is SQL NULL.
+`a.field` reads node `a`'s document. `r.field` reads relationship `r`'s edge properties, and `id(r)` reads its parallel `edge_id` (`""` for default simple edges), in `WHERE`, `RETURN`, and `ORDER BY`. A relationship property or `id(r)` needs a fixed-length relationship, because a variable-length one binds a path. It needs no `IN '<collection>'`: the crossed edge names its own collection. Every projected cell keeps its stored type. A native client reads a Decimal as a Decimal. pgwire and HTTP render it as text or JSON. A missing property, and a variable `OPTIONAL MATCH` left unmatched, is SQL NULL.
+
+`WHERE` predicates follow SQL Kleene three-valued logic (`= NULL`, `!= NULL`, and `NOT (x = NULL)` evaluate to unknown and do not match; use `IS NULL` / `IS NOT NULL`).
 
 `ORDER BY` and `LIMIT` apply to the whole result, merged from every core and shard. An `ORDER BY` key need not be a `RETURN` column. It can also name a `RETURN` alias. `ORDER BY` compares typed values: numbers by value across integer, float and Decimal, text by its bytes.
 
 ```sql
 MATCH (a)-[r:transfers_to]->(b) IN 'accounts'
-WHERE r.amount > 1000
-RETURN a, b, r.at
+WHERE r.amount > 1000 AND (id(r) = 'tx-001' OR r.priority IS NOT NULL)
+RETURN a, b, id(r) AS edge_id, r.at
 ORDER BY r.amount DESC
 LIMIT 10 OFFSET 20
 ```

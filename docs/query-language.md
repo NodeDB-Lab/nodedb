@@ -47,9 +47,19 @@ SELECT * FROM users WHERE role IN ('admin', 'editor');
 
 -- Null checks
 SELECT * FROM users WHERE deleted_at IS NULL;
+SELECT * FROM users WHERE role IS DISTINCT FROM 'guest';
 ```
 
 Timestamp-valued strings compare by instant, not bytes: a stored ISO-8601 value (`'2026-07-02T13:00:00.000000Z'`) matches a SQL-style literal (`'2026-07-02 13:00:00'`) in `=` and range predicates when both sides parse as datetimes. Non-datetime strings keep lexicographic comparison.
+
+#### Three-Valued Logic (Kleene 3VL)
+
+Boolean predicates in `WHERE`, `IN`, `NOT IN`, `ANY` / `ALL`, and `CHECK` constraints evaluate under SQL Kleene three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`):
+
+- **Comparisons with `NULL`:** `x = NULL` and `x != NULL` evaluate to `UNKNOWN`.
+- **Boolean connectives:** `NOT UNKNOWN` is `UNKNOWN`; `FALSE AND UNKNOWN` is `FALSE`; `TRUE OR UNKNOWN` is `TRUE`. Consequently `NOT (x = NULL)` stays `UNKNOWN`.
+- **`IN` / `NOT IN`:** `x IN (1, NULL)` returns `TRUE` when `x = 1` and `UNKNOWN` otherwise; `x NOT IN (1, NULL)` returns `FALSE` when `x = 1` and `UNKNOWN` otherwise, so it never evaluates to `TRUE`.
+- **Boundary rules:** `WHERE` admits rows only when the predicate evaluates to `TRUE` (filtering out `FALSE` and `UNKNOWN`). `CHECK` constraints accept `TRUE` and `UNKNOWN` (`NULL`) and reject only `FALSE` (`23514`). Use `IS NULL`, `IS NOT NULL`, or `IS [NOT] DISTINCT FROM` to test `NULL` explicitly.
 
 ### Aggregates
 
@@ -186,9 +196,13 @@ INSERT INTO users { name: 'Alice', email: 'alice@example.com', age: 30 };
 
 -- INSERT ... SELECT
 INSERT INTO archive SELECT * FROM orders WHERE created_at < '2025-01-01';
+
+-- DEFAULT keyword (uses column default, or NULL if nullable)
+INSERT INTO users (id, name, role) VALUES ('u3', 'Cara', DEFAULT);
+INSERT INTO users DEFAULT VALUES;
 ```
 
-`INSERT` is strict: a duplicate primary key raises `unique_violation` (SQLSTATE `23505`). To write "insert if absent" or "insert or overwrite" semantics, use `ON CONFLICT` or `UPSERT`.
+`INSERT` is strict: a duplicate primary key raises `unique_violation` (SQLSTATE `23505`). To write "insert if absent" or "insert or overwrite" semantics, use `ON CONFLICT` or `UPSERT`. Unquoted `DEFAULT` resolves to the column's declared default expression or `NULL` (failing with `23502` on `NOT NULL` columns without a default); quoted `"default"` stays a column identifier.
 
 ### INSERT ... ON CONFLICT
 
@@ -224,9 +238,14 @@ UPSERT INTO users { id: 'u1', name: 'Alice', role: 'admin' };
 -- Point update (O(1) by ID)
 UPDATE users SET role = 'admin' WHERE id = 'u1';
 
+-- Reset a column to its declared default (or NULL if nullable)
+UPDATE users SET role = DEFAULT WHERE id = 'u1';
+
 -- Bulk update
 UPDATE users SET status = 'inactive' WHERE last_login < '2025-01-01';
 ```
+
+`UPDATE`, `UPSERT`, `INSERT ... ON CONFLICT DO UPDATE`, and `MERGE` accept unquoted `DEFAULT` as the right-hand value; `NOT NULL` columns without a default reject `DEFAULT` with SQLSTATE `23502`.
 
 ### DELETE
 
@@ -502,6 +521,19 @@ CREATE COLLECTION locations (
 ```sql
 ALTER TABLE orders ADD COLUMN priority INT;
 ```
+
+### Constraints
+
+Add and remove `CHECK` constraints with `ALTER COLLECTION`:
+
+```sql
+ALTER COLLECTION orders ADD CONSTRAINT positive_total CHECK (NEW.total >= 0);
+ALTER COLLECTION orders DROP CONSTRAINT positive_total;
+```
+
+- **Post-image reference:** `CHECK` expressions reference incoming or updated fields via `NEW.<field>`.
+- **Enforcement:** Non-subquery `CHECK` constraints compile once and execute on the Data Plane against the coerced post-image across `INSERT`, `UPSERT`, `UPDATE`, and `MERGE` (subquery `CHECK` constraints execute on the Control Plane).
+- **3VL semantics:** A row passes when the expression evaluates to `TRUE` or `UNKNOWN` (`NULL`); `FALSE` rejects the write with SQLSTATE `23514`. `NOT NULL` columns reject `NULL` or missing values with SQLSTATE `23502`.
 
 ### Storage Conversion
 
@@ -1125,6 +1157,8 @@ COMMIT;
 
 Isolation level: **serializable snapshot**. Every transaction block runs serializable, whatever level `BEGIN`, `START TRANSACTION`, `SET TRANSACTION` or `SET SESSION CHARACTERISTICS` names. `SERIALIZABLE`, `REPEATABLE READ`, `READ COMMITTED` and `READ UNCOMMITTED` are all accepted, and `SHOW transaction_isolation` reports `serializable`. `DEFERRABLE` is refused with SQLSTATE `0A000`.
 
+Read-only mode is enforced across pgwire, native, and stateless HTTP/WebSocket requests via `BEGIN READ ONLY`, `START TRANSACTION READ ONLY`, `SET TRANSACTION READ ONLY` (or `READ WRITE`), `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`, or `SET default_transaction_read_only = on`. Any write DML, mutating DDL/DSL, sequence mutation (`nextval`/`setval`), or direct write opcode inside a read-only transaction stops with SQLSTATE `25006` (`read_only_sql_transaction`).
+
 - **Snapshot.** A block takes one snapshot at its first statement, not at `BEGIN`. Every read in the block sees that snapshot plus the block's own writes.
 - **Validation.** `COMMIT` checks, at the moment the writes apply, that nothing the block read or overwrote changed after its snapshot. If something changed, `COMMIT` fails with SQLSTATE `40001` (`could not serialize access`). The client must retry the whole block.
 - **Read-only blocks.** A block that wrote nothing commits without validation and never fails with `40001`. A reader can page through a large result set inside one read-only block, and every page reads the same snapshot.
@@ -1387,7 +1421,7 @@ SHOW USERS;
 | ----------------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `WITH RECURSIVE`              | Supported     | Iterative fixed-point execution. For graph traversal, the native `GRAPH TRAVERSE`, `GRAPH PATH`, and algorithm functions remain more efficient.                                                                                                                                                                                     |
 | `UPDATE/DELETE ... JOIN`      | Not supported | The Data Plane executes mutations as single-collection atomic operations through the SPSC bridge. Multi-collection mutations would require cross-engine coordination that breaks the isolation model. Rewrite as a subquery: `DELETE FROM orders WHERE user_id IN (SELECT id FROM users WHERE ...)`.                                |
-| `FOREIGN KEY`                 | Not enforced  | In a distributed system with CRDT sync and eventual consistency at the edge, enforcing FK constraints across collections would require cross-shard coordination on every write — killing write throughput. CRDT constraint validation (UNIQUE, FK, CHECK) is enforced at delta-apply time for synced collections, but not for general SQL. |
+| `FOREIGN KEY`                 | Not enforced  | In a distributed system with CRDT sync and eventual consistency at the edge, enforcing FK constraints across collections would require cross-shard coordination on every write — killing write throughput. CRDT constraint validation (`UNIQUE`, `FK`, `CHECK`) runs at delta-apply time for synced collections; for general SQL, use `ALTER COLLECTION ... ADD CONSTRAINT ... CHECK (NEW....)` for `CHECK` constraints while `FOREIGN KEY` remains unenforced. |
 | `COPY TO` (export)            | Supported     | Writes a collection or a query result to an absolute server-side path as NDJSON, JSON array, or CSV. See [Bulk Import and Export](#bulk-import-and-export).                                                                                                                                                                      |
 | `UPDATE/DELETE` on timeseries | Not supported | Timeseries collections use append-only columnar memtables with cascading compression (ALP + FastLanes + FSST + Gorilla + LZ4). In-place mutation would break compression chains and invalidate block statistics. Use retention policies to age out old data.                                                                        |
 | `EXPLAIN ANALYZE`             | Not yet       | Requires instrumentation across the SPSC bridge to collect per-core execution stats from the Data Plane and merge them on the Control Plane. The bridge currently returns results but not timing metadata. Planned.                                                                                                                 |
