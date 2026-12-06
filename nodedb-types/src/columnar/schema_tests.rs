@@ -142,3 +142,35 @@ fn bitemporal_columns_resolve_by_reserved_name() {
     assert_eq!(plain.ts_valid_from_idx(), None);
     assert_eq!(plain.ts_valid_until_idx(), None);
 }
+
+#[test]
+fn an_old_layout_keeps_column_order_across_several_drops() {
+    let mut schema = StrictSchema::new(
+        ["id", "a", "b", "c", "d"]
+            .into_iter()
+            .map(|name| ColumnDef::nullable(name, ColumnType::String))
+            .collect(),
+    )
+    .unwrap();
+    for name in ["a", "c"] {
+        let position = schema.column_index(name).unwrap();
+        let def = schema.columns.remove(position);
+        schema.version += 1;
+        schema.dropped_columns.push(DroppedColumn {
+            def,
+            position,
+            dropped_at_version: schema.version,
+        });
+    }
+    let names = |version| -> Vec<String> {
+        schema
+            .schema_for_version(version)
+            .columns
+            .into_iter()
+            .map(|column| column.name)
+            .collect()
+    };
+    assert_eq!(names(1), ["id", "a", "b", "c", "d"]);
+    assert_eq!(names(2), ["id", "b", "c", "d"]);
+    assert_eq!(names(3), ["id", "b", "d"]);
+}

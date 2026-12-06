@@ -271,26 +271,23 @@ impl StrictSchema {
     /// columns dropped after `version` are re-inserted at their original
     /// positions.
     pub fn schema_for_version(&self, version: u32) -> StrictSchema {
-        // Start with live columns that existed at this version.
-        let mut cols: Vec<ColumnDef> = self
-            .columns
-            .iter()
-            .filter(|c| c.added_at_version <= version)
-            .cloned()
-            .collect();
-
-        // Re-insert dropped columns that were still alive at this version,
-        // sorted by position (ascending) so inserts don't shift later indices.
-        let mut to_reinsert: Vec<&DroppedColumn> = self
+        // A drop records the position the column held in the list of that
+        // moment. Undoing the drops from the latest to the earliest rebuilds
+        // each of those lists before its position is used.
+        let mut later_drops: Vec<&DroppedColumn> = self
             .dropped_columns
             .iter()
-            .filter(|dc| dc.def.added_at_version <= version && dc.dropped_at_version > version)
+            .filter(|dc| dc.dropped_at_version > version)
             .collect();
-        to_reinsert.sort_by_key(|dc| dc.position);
-        for dc in to_reinsert {
+        later_drops.sort_by_key(|dc| std::cmp::Reverse(dc.dropped_at_version));
+        let mut cols = self.columns.clone();
+        for dc in later_drops {
             let pos = dc.position.min(cols.len());
             cols.insert(pos, dc.def.clone());
         }
+        // A column added after `version` stays until here, because later
+        // positions count it.
+        cols.retain(|c| c.added_at_version <= version);
 
         StrictSchema {
             version,
