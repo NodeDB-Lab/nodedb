@@ -18,7 +18,7 @@ use crate::{
     },
     types::SharedInstalledDocument,
 };
-use nodedb_physical::physical_plan::ResolvedSumTarget;
+use nodedb_physical::physical_plan::{ResolvedSumTarget, StorageMode};
 use redb::WriteTransaction;
 use tracing::warn;
 
@@ -128,13 +128,21 @@ impl CoreLoop {
         let old_doc_for_index: Option<serde_json::Value> = match old_value.as_ref() {
             Some(b) if maintains_index => Some(match self.doc_configs.get(&config_key) {
                 Some(config) => self.decode_stored_document(config, b)?,
-                // A collection this core holds no config for stores
-                // schemaless bodies.
-                None => crate::data::executor::doc_format::decode_document_or_binary_tuple(
-                    b,
-                    None,
-                    "stored row body",
-                )?,
+                // No config: the collection is dropped, or this core has not
+                // registered it. The image's own schema reads the row.
+                None => {
+                    let schema = match &*installed.schema {
+                        StorageMode::Strict { schema } => {
+                            Some(super::installed_schema::layout(schema, b)?)
+                        }
+                        StorageMode::Schemaless => None,
+                    };
+                    crate::data::executor::doc_format::decode_document_or_binary_tuple(
+                        b,
+                        schema.as_deref(),
+                        "stored row body",
+                    )?
+                }
             }),
             _ => None,
         };
