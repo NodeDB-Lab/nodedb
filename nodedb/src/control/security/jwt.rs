@@ -409,11 +409,11 @@ fn verify_rsa_sha256(public_key_der: &[u8], message: &[u8], signature: &[u8]) ->
 
     // Try PKCS#8 first, then PKCS#1.
     let rsa_key = if let Ok(key) =
-        <rsa::RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(public_key_der)
+        <rsa::PublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(public_key_der)
     {
         key
     } else if let Ok(key) =
-        <rsa::RsaPublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(public_key_der)
+        <rsa::PublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(public_key_der)
     {
         key
     } else {
@@ -421,11 +421,11 @@ fn verify_rsa_sha256(public_key_der: &[u8], message: &[u8], signature: &[u8]) ->
     };
 
     // Hash the message with SHA-256.
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(message);
+    use sha2_011::Digest;
+    let digest = sha2_011::Sha256::digest(message);
 
     // Verify PKCS#1 v1.5 signature.
-    let scheme = Pkcs1v15Sign::new::<sha2::Sha256>();
+    let scheme = Pkcs1v15Sign::new::<sha2_011::Sha256>();
     rsa_key.verify(scheme, &digest, signature).is_ok()
 }
 
@@ -497,9 +497,9 @@ mod tests {
         use rsa::pkcs1v15::SigningKey;
         use rsa::signature::{SignatureEncoding, Signer};
 
-        let mut rng = rsa::rand_core::OsRng;
-        let private_key = rsa::RsaPrivateKey::new(&mut rng, TEST_RSA_BITS).unwrap();
-        let public_key = rsa::RsaPublicKey::from(&private_key);
+        let mut rng = getrandom::SysRng;
+        let private_key = rsa::PrivateKey::new(&mut rng, TEST_RSA_BITS).unwrap();
+        let public_key = rsa::PublicKey::from(&private_key);
         let pub_der = {
             use rsa::pkcs8::EncodePublicKey;
             public_key.to_public_key_der().unwrap().as_ref().to_vec()
@@ -507,7 +507,7 @@ mod tests {
         let header = base64_url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
         let payload = base64_url_encode(payload_json.as_bytes());
         let signing_input = format!("{header}.{payload}");
-        let signing_key = SigningKey::<sha2::Sha256>::new(private_key);
+        let signing_key = SigningKey::<sha2_011::Sha256>::new(private_key);
         let signature: rsa::pkcs1v15::Signature = signing_key.sign(signing_input.as_bytes());
         let token = format!(
             "{signing_input}.{}",
@@ -615,9 +615,9 @@ mod tests {
         use rsa::signature::{SignatureEncoding, Signer};
 
         // Generate a test RSA key pair.
-        let mut rng = rsa::rand_core::OsRng;
-        let private_key = rsa::RsaPrivateKey::new(&mut rng, TEST_RSA_BITS).unwrap();
-        let public_key = rsa::RsaPublicKey::from(&private_key);
+        let mut rng = getrandom::SysRng;
+        let private_key = rsa::PrivateKey::new(&mut rng, TEST_RSA_BITS).unwrap();
+        let public_key = rsa::PublicKey::from(&private_key);
 
         // Export public key as DER (PKCS#8).
         let pub_der = {
@@ -632,7 +632,7 @@ mod tests {
         let signing_input = format!("{header}.{payload}");
 
         // Sign with RSA PKCS#1 v1.5.
-        let signing_key = SigningKey::<sha2::Sha256>::new(private_key);
+        let signing_key = SigningKey::<sha2_011::Sha256>::new(private_key);
         let sig: rsa::pkcs1v15::Signature = signing_key.sign(signing_input.as_bytes());
         let sig_b64 = base64_url_encode(&sig.to_bytes());
 
@@ -658,10 +658,10 @@ mod tests {
         use rsa::pkcs1v15::SigningKey;
         use rsa::signature::{SignatureEncoding, Signer};
 
-        let mut rng = rsa::rand_core::OsRng;
-        let key1 = rsa::RsaPrivateKey::new(&mut rng, TEST_RSA_BITS).unwrap();
-        let key2 = rsa::RsaPrivateKey::new(&mut rng, TEST_RSA_BITS).unwrap();
-        let pub2 = rsa::RsaPublicKey::from(&key2);
+        let mut rng = getrandom::SysRng;
+        let key1 = rsa::PrivateKey::new(&mut rng, TEST_RSA_BITS).unwrap();
+        let key2 = rsa::PrivateKey::new(&mut rng, TEST_RSA_BITS).unwrap();
+        let pub2 = rsa::PublicKey::from(&key2);
 
         let pub2_der = {
             use rsa::pkcs8::EncodePublicKey;
@@ -673,7 +673,7 @@ mod tests {
         let signing_input = format!("{header}.{payload}");
 
         // Sign with key1.
-        let signing_key = SigningKey::<sha2::Sha256>::new(key1);
+        let signing_key = SigningKey::<sha2_011::Sha256>::new(key1);
         let sig: rsa::pkcs1v15::Signature = signing_key.sign(signing_input.as_bytes());
         let sig_b64 = base64_url_encode(&sig.to_bytes());
         let token = format!("{signing_input}.{sig_b64}");

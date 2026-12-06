@@ -111,9 +111,8 @@ zune-jpeg = "0.5.15"
 lerc-rs = { version = "0.7.0", default-features = false, features = ["std"] }
 
 # Crypto
-# Pinned to the digest 0.10 generation: `rsa` (JWT RS256) has no release on
-# digest 0.11, so sha2 0.11 / hmac 0.13 / aes-gcm 0.11 / p256 0.14 cannot be
-# adopted until it does.
+# hmac/hkdf/aes-gcm stay on digest 0.10 until aes-gcm 0.11 ships; rsa 0.10
+# uses digest 0.11 via the `sha2_011` alias below.
 hmac = "0.12"
 hkdf = "0.12"
 subtle = "2"
@@ -126,7 +125,8 @@ getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] 
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 aes-gcm = "0.10"
 argon2 = "0.6"
-rsa = "0.9"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha2_011 = { package = "sha2", version = "0.11", features = ["oid"] }
 zeroize = { version = "1", features = ["derive"] }
 aws-sdk-kms = { version = "1", default-features = false, features = [
   "default-https-client",

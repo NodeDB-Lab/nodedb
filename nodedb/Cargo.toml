@@ -131,6 +131,7 @@ rustls-pemfile = { workspace = true }
 x509-parser = { workspace = true }
 pem = { workspace = true }
 rsa = { workspace = true }
+sha2_011 = { workspace = true }
 p256 = { workspace = true }
 p384 = { workspace = true }
 reqwest = { workspace = true }

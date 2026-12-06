@@ -162,11 +162,11 @@ fn verify_rsa_sha256(pkcs1_der: &[u8], message: &[u8], signature: &[u8]) -> bool
 
     // Try PKCS#1 first (what we build from JWK n,e), then PKCS#8.
     let rsa_key = if let Ok(key) =
-        <rsa::RsaPublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(pkcs1_der)
+        <rsa::PublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(pkcs1_der)
     {
         key
     } else if let Ok(key) =
-        <rsa::RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(pkcs1_der)
+        <rsa::PublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(pkcs1_der)
     {
         key
     } else {
@@ -174,10 +174,10 @@ fn verify_rsa_sha256(pkcs1_der: &[u8], message: &[u8], signature: &[u8]) -> bool
     };
 
     let digest = {
-        use sha2::Digest;
-        sha2::Sha256::digest(message)
+        use sha2_011::Digest;
+        sha2_011::Sha256::digest(message)
     };
-    let scheme = Pkcs1v15Sign::new::<sha2::Sha256>();
+    let scheme = Pkcs1v15Sign::new::<sha2_011::Sha256>();
     rsa_key.verify(scheme, &digest, signature).is_ok()
 }
 
