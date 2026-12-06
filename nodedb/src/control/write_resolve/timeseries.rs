@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use nodedb_types::RlsWriteCheck;
 
 use crate::bridge::envelope::{PhysicalPlan, Status};
-use crate::control::maintenance::clone_materializer::dispatch_local;
+use crate::control::maintenance::clone_materializer::dispatch_local_traced;
 use crate::control::state::SharedState;
 use crate::engine::timeseries::resolved_ingest::{
     RESOLVED_INGEST_FORMAT, ResolveBase, ResolvedTsBatch, TsDriftPolicy,
@@ -84,8 +84,16 @@ impl EngineWriteResolver for TimeseriesWriteResolver {
         op: PhysicalPlan,
     ) -> crate::Result<ResolvedRows> {
         let collection = &self.collection;
-        let resp =
-            dispatch_local(state, ctx.tenant_id, ctx.database_id, collection, op, None).await?;
+        let resp = dispatch_local_traced(
+            state,
+            ctx.tenant_id,
+            ctx.database_id,
+            collection,
+            op,
+            None,
+            ctx.trace_id,
+        )
+        .await?;
         if resp.status != Status::Ok {
             return Err(match resp.error_code {
                 Some(code) => crate::Error::DataPlane(*code),
@@ -218,6 +226,7 @@ pub(super) async fn resolve_ingest_tasks_for_log(
             let ctx = WriteResolveContext {
                 tenant_id: task.tenant_id,
                 database_id: task.database_id,
+                trace_id: crate::types::TraceId::ZERO,
             };
             let (plan, resolved_to) = resolve_ingest_onto(
                 state,
@@ -293,7 +302,7 @@ async fn resolve_ingest_onto(
             detail: "timeseries resolve: the plan is not a timeseries ingest".into(),
         });
     };
-    let resp = crate::control::maintenance::clone_materializer::dispatch_on_this_node(
+    let resp = crate::control::maintenance::clone_materializer::dispatch_on_this_node_traced(
         state,
         ctx.tenant_id,
         ctx.database_id,
@@ -303,6 +312,7 @@ async fn resolve_ingest_onto(
             base,
         }))),
         None,
+        ctx.trace_id,
     )
     .await?;
     if resp.status != Status::Ok {

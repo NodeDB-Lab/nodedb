@@ -16,7 +16,7 @@ use crate::bridge::envelope::Response;
 use crate::control::lease::QueryLeaseScope;
 use crate::control::server::shared::clone_write::CloneCheckedTask;
 use crate::control::state::SharedState;
-use crate::control::write_resolve::{resolver_for_plan, run_authorized_write_resolve};
+use crate::control::write_resolve::{resolver_for_plan, run_authorized_write_resolve_traced};
 use crate::types::VShardId;
 use nodedb_physical::physical_plan::PhysicalPlan;
 
@@ -67,7 +67,8 @@ pub(super) async fn admit(
     let vshard_id = checked.vshard_id();
     // The lease lives until the resolved write commits.
     let (authorized, _lease) = checked.into_parts();
-    let response = run_authorized_write_resolve(shared, authorized, resolver).await?;
+    let response =
+        run_authorized_write_resolve_traced(shared, authorized, resolver, ctx.trace_id).await?;
     Ok(Admitted::Resolved(resolved_outcome(vshard_id, response)))
 }
 

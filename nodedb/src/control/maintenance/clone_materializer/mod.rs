@@ -19,6 +19,9 @@ pub use walker::{MaterializeParams, force_materialize, materialize_database, run
 
 // Shared with the `INSERT ... SELECT` orchestrator (local dispatch, source
 // scan).
-pub(crate) use dispatch::{dispatch_local, dispatch_local_on_vshard, dispatch_on_this_node};
+pub(crate) use dispatch::{
+    dispatch_local, dispatch_local_on_vshard_traced, dispatch_local_traced, dispatch_on_this_node,
+    dispatch_on_this_node_traced,
+};
 pub(crate) use document::{SourceRow, clone_scope, read_source_row, scan_source_page};
 pub(crate) use kv::{SourceKey, read_source_key};

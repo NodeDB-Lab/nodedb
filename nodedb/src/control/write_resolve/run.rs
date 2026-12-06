@@ -43,6 +43,7 @@ pub async fn run_authorized_write_resolve_traced(
     let ctx = WriteResolveContext {
         tenant_id: task.tenant_id,
         database_id: task.database_id,
+        trace_id,
     };
     let span = tracing::info_span!(
         "write_resolve",

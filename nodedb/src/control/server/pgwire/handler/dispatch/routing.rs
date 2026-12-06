@@ -140,6 +140,7 @@ impl NodeDbPgHandler {
             crate::control::write_resolve::WriteResolveContext {
                 tenant_id: checked.tenant_id(),
                 database_id: checked.database_id(),
+                trace_id: crate::types::TraceId::ZERO,
             },
             checked.vshard_id(),
             checked.plan(),

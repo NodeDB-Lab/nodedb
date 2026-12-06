@@ -74,7 +74,7 @@ async fn propose_on_owner(
     let gateway = state.installed_gateway()?;
     let query = QueryContext {
         tenant_id: ctx.tenant_id,
-        trace_id: TraceId::generate(),
+        trace_id: owner_hop_trace(ctx.trace_id),
         database_id: ctx.database_id,
         txn_id: None,
         linearizable: false,
@@ -84,6 +84,16 @@ async fn propose_on_owner(
         .await
         .map(|outcome| outcome.payloads.into_iter().next().unwrap_or_default());
     outcome_of(state, applied)
+}
+
+/// The trace the owner hop carries: the statement's own, or a new one for a
+/// statement that has none.
+fn owner_hop_trace(statement: TraceId) -> TraceId {
+    if statement == TraceId::ZERO {
+        TraceId::generate()
+    } else {
+        statement
+    }
 }
 
 /// The propose outcome of one applied or refused resolved write.
@@ -115,5 +125,21 @@ fn outcome_of(
             Ok(ProposeOutcome::RetryRequired)
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_owner_hop_keeps_the_statement_trace() {
+        let statement = TraceId::generate();
+        assert_eq!(owner_hop_trace(statement), statement);
+    }
+
+    #[test]
+    fn a_statement_with_no_trace_gets_one_for_the_owner_hop() {
+        assert_ne!(owner_hop_trace(TraceId::ZERO), TraceId::ZERO);
     }
 }

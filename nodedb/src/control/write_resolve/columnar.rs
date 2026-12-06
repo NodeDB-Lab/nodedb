@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use nodedb_types::{RlsWriteCheck, Value};
 
 use crate::bridge::envelope::{PhysicalPlan, Status};
-use crate::control::maintenance::clone_materializer::dispatch_local;
+use crate::control::maintenance::clone_materializer::dispatch_local_traced;
 use crate::control::state::SharedState;
 use nodedb_physical::physical_plan::{ColumnarOp, ReturningSpec};
 
@@ -126,8 +126,16 @@ impl EngineWriteResolver for ColumnarWriteResolver {
         op: PhysicalPlan,
     ) -> crate::Result<ResolvedRows> {
         let collection = self.collection.as_str();
-        let resp =
-            dispatch_local(state, ctx.tenant_id, ctx.database_id, collection, op, None).await?;
+        let resp = dispatch_local_traced(
+            state,
+            ctx.tenant_id,
+            ctx.database_id,
+            collection,
+            op,
+            None,
+            ctx.trace_id,
+        )
+        .await?;
         if resp.status != Status::Ok {
             return Err(match resp.error_code {
                 Some(code) => crate::Error::DataPlane(*code),

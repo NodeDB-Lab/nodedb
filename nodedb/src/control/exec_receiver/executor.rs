@@ -257,6 +257,7 @@ impl LocalPlanExecutor {
                 crate::control::write_resolve::WriteResolveContext {
                     tenant_id,
                     database_id,
+                    trace_id: crate::types::TraceId::ZERO,
                 },
                 vshard_id,
                 &plan,

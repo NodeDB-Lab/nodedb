@@ -87,6 +87,7 @@ pub(super) async fn dispatch_local(
             crate::control::write_resolve::WriteResolveContext {
                 tenant_id,
                 database_id,
+                trace_id: crate::types::TraceId::ZERO,
             },
             vshard_id,
             &route.plan,

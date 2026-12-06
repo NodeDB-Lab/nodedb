@@ -174,6 +174,7 @@ async fn decide_edge_policies(
     let ctx = WriteResolveContext {
         tenant_id: identity.tenant_id,
         database_id,
+        trace_id: crate::types::TraceId::ZERO,
     };
     let mut decided = Vec::with_capacity(prepared.len());
     for PreparedEdge { op, homes } in prepared {
