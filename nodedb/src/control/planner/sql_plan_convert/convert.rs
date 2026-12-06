@@ -341,6 +341,11 @@ pub(super) fn convert_one(
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<Vec<PhysicalTask>> {
+    if !ctx.is_metadata() && plan.has_unresolved_dml_selection() {
+        return Err(crate::Error::PlanError {
+            detail: "unresolved DML selection subquery reached physical plan conversion".into(),
+        });
+    }
     let mut visitor = super::visitor::ConvertVisitor { tenant_id, ctx };
     let mut tasks = nodedb_sql::dispatch(&mut visitor, plan)?;
     if let Some(returning) = plan.returning() {
@@ -490,5 +495,40 @@ mod tests {
         assert!(recorded.lookups.is_empty());
         assert_eq!(recorded.fresh, 1);
         assert!(execute.prefetched.take_misses().is_empty());
+    }
+
+    #[test]
+    fn unresolved_dml_selection_fails_closed_on_execute_conversion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let credentials = Arc::new(
+            CredentialStore::open(&dir.path().join("system.redb")).expect("credential store"),
+        );
+        let registry = Arc::new(RwLock::new(SurrogateRegistry::new()));
+        let wal: Arc<dyn SurrogateWalAppender> = Arc::new(NoopWalAppender);
+        let assigner = Arc::new(SurrogateAssigner::new(registry, credentials, wal));
+        let execute = context(PlanningPurpose::Execute, assigner);
+        let sel = nodedb_sql::types::DmlSelectionQuery {
+            query: Box::new(SqlPlan::ConstantResult {
+                columns: vec!["id".into()],
+                values: vec![nodedb_sql::types::SqlValue::String("a".into())],
+                cast_types: vec![None],
+                volatile: false,
+            }),
+            key_columns: vec!["id".into()],
+        };
+        let plan = SqlPlan::Update {
+            collection: "users".into(),
+            engine: nodedb_sql::types::EngineType::DocumentStrict,
+            assignments: Vec::new(),
+            valid_time: Default::default(),
+            filters: Vec::new(),
+            target_keys: Vec::new(),
+            returning: None,
+            volatile_defaults: false,
+            selection_query: Some(sel),
+        };
+        let err = super::convert_one(&plan, TenantId::new(1), &execute)
+            .expect_err("unresolved selection_query must fail closed");
+        assert!(matches!(err, crate::Error::PlanError { .. }), "{err:?}");
     }
 }

@@ -184,6 +184,7 @@ pub fn dispatch<V: PlanVisitor>(visitor: &mut V, plan: &SqlPlan) -> Result<V::Ou
             target_keys,
             returning,
             volatile_defaults: _,
+            selection_query: _,
         } => visitor.update(UpdateVisitArgs {
             collection,
             engine: *engine,
@@ -220,6 +221,7 @@ pub fn dispatch<V: PlanVisitor>(visitor: &mut V, plan: &SqlPlan) -> Result<V::Ou
             engine,
             filters,
             target_keys,
+            selection_query: _,
         } => visitor.delete(
             collection,
             *engine,

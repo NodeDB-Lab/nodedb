@@ -48,6 +48,11 @@ fn plan_merge_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<Ve
 
     // ── Resolve target ──
     let (target_name, target_alias) = extract_table_factor_name_alias(&merge.table)?;
+    if catalog.is_statement_relation(&target_name) {
+        return Err(SqlError::Unsupported {
+            detail: format!("cannot merge into CTE or derived relation '{target_name}'"),
+        });
+    }
     // The ON clause uses the alias (or table name if no alias) as the qualifier.
     let target_ref = target_alias.as_deref().unwrap_or(target_name.as_str());
     let target_info = catalog
@@ -123,6 +128,7 @@ fn plan_merge_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<Ve
 fn plan_merge_source(factor: &ast::TableFactor, catalog: &dyn SqlCatalog) -> Result<SqlPlan> {
     match factor {
         ast::TableFactor::Table { name, alias, .. } => {
+            crate::planner::dml_helpers::check_plain_table_factor(factor, "MERGE USING")?;
             let source_name = normalize_object_name_checked(name)?;
             let source_info = catalog
                 .get_collection(DatabaseId::DEFAULT, &source_name)?
@@ -319,6 +325,7 @@ fn extract_merge_equijoin(
 fn extract_table_factor_name_alias(factor: &ast::TableFactor) -> Result<(String, Option<String>)> {
     match factor {
         ast::TableFactor::Table { name, alias, .. } => {
+            crate::planner::dml_helpers::check_plain_table_factor(factor, "MERGE target")?;
             let table_name = normalize_object_name_checked(name)?;
             let alias_str = alias
                 .as_ref()

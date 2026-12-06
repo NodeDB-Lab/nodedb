@@ -96,9 +96,10 @@ pub(super) async fn execute_statements_in_attempt(
             .await
             .map_err(|err| RunnerError::admission(at, req.sql, RunnerCause::Engine(err)))?;
         query_ctx.set_txn_snapshot(snapshot);
+        let read_txn = txn_ctx.sessions.tx_id(txn_ctx.session_id);
+        query_ctx.set_txn_id(read_txn);
         query_ctx.set_session_sequences(txn_ctx.sessions.sequence_values(txn_ctx.session_id));
 
-        let read_txn = txn_ctx.sessions.tx_id(txn_ctx.session_id);
         let admission = plan_authorize_and_admit_in_txn(
             PlanAdmissionRequest {
                 state,

@@ -244,6 +244,7 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
             filters,
             target_keys,
             primary_key,
+            selection_query: _,
         }) => visitor.vector_primary_delete(VectorPrimaryDeleteVisitArgs {
             returning: returning.as_ref(),
             collection,
@@ -270,6 +271,7 @@ pub(super) fn dispatch_rest<V: PlanVisitor>(
             returning,
             primary_key,
             volatile_defaults: _,
+            selection_query: _,
         }) => visitor.vector_primary_update(VectorPrimaryUpdateVisitArgs {
             collection,
             field,

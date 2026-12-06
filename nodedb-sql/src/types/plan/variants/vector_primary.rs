@@ -53,6 +53,7 @@ pub struct VectorPrimaryDeletePlan {
     pub target_keys: Vec<SqlValue>,
     /// Resolved primary-key column name. See `Insert::primary_key`.
     pub primary_key: Option<String>,
+    pub selection_query: Option<super::writes::DmlSelectionQuery>,
 }
 
 /// Payload of [`SqlPlan::VectorPrimaryTruncate`](crate::types::SqlPlan::VectorPrimaryTruncate).
@@ -82,4 +83,5 @@ pub struct VectorPrimaryUpdatePlan {
     pub primary_key: Option<String>,
     /// Whether any `SET col = DEFAULT` evaluated a volatile default at plan time.
     pub volatile_defaults: bool,
+    pub selection_query: Option<super::writes::DmlSelectionQuery>,
 }

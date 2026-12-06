@@ -2,6 +2,7 @@
 
 mod context;
 mod convert_plans;
+mod dml_subquery;
 mod functions;
 mod planning;
 mod planning_built;

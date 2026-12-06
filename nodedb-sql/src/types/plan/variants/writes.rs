@@ -100,3 +100,12 @@ pub struct UpsertPlan {
     /// Declared `PRIMARY KEY` column name (if any). See `Insert::primary_key`.
     pub primary_key: Option<String>,
 }
+
+/// Pre-execution key-selection query for an `UPDATE` or `DELETE` whose `WHERE`
+/// clause contains a subquery (`IN`, `NOT IN`, `EXISTS`, `NOT EXISTS`, scalar
+/// comparison).
+#[derive(Debug, Clone)]
+pub struct DmlSelectionQuery {
+    pub query: Box<crate::types::SqlPlan>,
+    pub key_columns: Vec<String>,
+}

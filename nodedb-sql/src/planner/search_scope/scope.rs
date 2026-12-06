@@ -73,15 +73,21 @@ impl Scope<'_> {
             SqlPlan::Update {
                 assignments,
                 filters,
+                selection_query,
                 ..
             }
             | SqlPlan::VectorPrimaryUpdate(VectorPrimaryUpdatePlan {
                 assignments,
                 filters,
+                selection_query,
                 ..
             }) => {
                 self.assignments(assignments)?;
-                self.filters(filters)
+                self.filters(filters)?;
+                if let Some(sel) = selection_query {
+                    self.plan(&sel.query)?;
+                }
+                Ok(())
             }
             SqlPlan::UpdateFrom {
                 source,
@@ -93,9 +99,21 @@ impl Scope<'_> {
                 self.assignments(assignments)?;
                 self.filters(target_filters)
             }
-            SqlPlan::Delete { filters, .. }
-            | SqlPlan::VectorPrimaryDelete(VectorPrimaryDeletePlan { filters, .. }) => {
-                self.filters(filters)
+            SqlPlan::Delete {
+                filters,
+                selection_query,
+                ..
+            }
+            | SqlPlan::VectorPrimaryDelete(VectorPrimaryDeletePlan {
+                filters,
+                selection_query,
+                ..
+            }) => {
+                self.filters(filters)?;
+                if let Some(sel) = selection_query {
+                    self.plan(&sel.query)?;
+                }
+                Ok(())
             }
             SqlPlan::Join {
                 left,

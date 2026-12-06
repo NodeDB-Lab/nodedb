@@ -45,6 +45,7 @@ impl NodeDbPgHandler {
         .await
         .map_err(|e| error_to_pg(&e))?;
         query_ctx.set_txn_snapshot(txn_snapshot);
+        query_ctx.set_txn_id(self.sessions.tx_id(session_id));
 
         let database_id = self
             .sessions

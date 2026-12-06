@@ -12,6 +12,7 @@ use super::super::dml_helpers::{
     convert_assignment_value_expr, extract_point_keys, extract_table_name_from_table_with_joins,
     is_default_keyword, is_vector_primary, refuse_implicit_key_column, resolve_assignment_default,
 };
+use super::subquery_select::{expr_contains_subquery, plan_dml_selection_query};
 use crate::engine_rules::{self, DeleteParams, TruncateParams, UpdateParams};
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::{SCHEMA_QUALIFIED_MSG, normalize_object_name_checked};
@@ -44,6 +45,28 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
         });
     };
 
+    if !update.table.joins.is_empty() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "UPDATE ... JOIN is not supported; use UPDATE ... FROM, MERGE, or \
+                     WHERE <col> IN (SELECT ...)"
+                .into(),
+        });
+    }
+    if update.output.is_some() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "UPDATE ... OUTPUT is not supported; use UPDATE ... RETURNING".into(),
+        });
+    }
+    if update.or.is_some() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "UPDATE OR ... conflict modifiers are not supported".into(),
+        });
+    }
+    if !update.order_by.is_empty() {
+        return Err(SqlError::Unsupported {
+            detail: "UPDATE ... ORDER BY is not supported".into(),
+        });
+    }
     if update.limit.is_some() {
         return Err(SqlError::Unsupported {
             detail: "UPDATE ... LIMIT is not supported".into(),
@@ -56,6 +79,11 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
     }
 
     let table_name = extract_table_name_from_table_with_joins(&update.table)?;
+    if catalog.is_statement_relation(&table_name) {
+        return Err(SqlError::Unsupported {
+            detail: format!("cannot update CTE or derived relation '{table_name}'"),
+        });
+    }
     let target_alias = crate::parser::normalize::table_name_from_factor(&update.table.relation)?
         .and_then(|(_, alias)| alias);
     let info = catalog
@@ -118,12 +146,25 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
     check_declared_int_ranges_in_assignments(&info.columns, &assigns)?;
     check_declared_float_ranges_in_assignments(&info.columns, &assigns)?;
 
-    let filters = match &update.selection {
-        Some(expr) => strip_and_convert_filters(vec![expr.clone()], where_ref, &target_scope)?,
-        None => Vec::new(),
+    let (filters, target_keys, selection_query) = match &update.selection {
+        Some(expr) if expr_contains_subquery(expr) => (
+            Vec::new(),
+            Vec::new(),
+            Some(plan_dml_selection_query(
+                &update.table.relation,
+                where_ref,
+                expr,
+                &info,
+                catalog,
+            )?),
+        ),
+        Some(expr) => (
+            strip_and_convert_filters(vec![expr.clone()], where_ref, &target_scope)?,
+            extract_point_keys(Some(expr), &info, &catalog.crs_context()),
+            None,
+        ),
+        None => (Vec::new(), Vec::new(), None),
     };
-
-    let target_keys = extract_point_keys(update.selection.as_ref(), &info, &catalog.crs_context());
 
     // Vector-primary collection: the row lives in the HNSW index and its
     // payload sidecar, never in the document store the engine rules target.
@@ -145,6 +186,7 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
             returning: None,
             volatile_defaults,
             describing,
+            selection_query,
         });
     }
 
@@ -157,6 +199,7 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
         target_keys,
         returning: None,
         volatile_defaults,
+        selection_query,
     })
 }
 
@@ -246,6 +289,46 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
         });
     };
 
+    if delete.using.is_some() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "DELETE ... USING is not supported; use DELETE FROM <table> WHERE <col> IN \
+                     (SELECT ...) or MERGE ... WHEN MATCHED THEN DELETE"
+                .into(),
+        });
+    }
+
+    let from_tables = match &delete.from {
+        ast::FromTable::WithFromKeyword(tables) | ast::FromTable::WithoutKeyword(tables) => tables,
+    };
+    if from_tables.len() > 1 {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "multi-table DELETE is not supported; use DELETE FROM <table> WHERE <col> IN \
+                     (SELECT ...) or MERGE ... WHEN MATCHED THEN DELETE"
+                .into(),
+        });
+    }
+    let from = from_tables.first().ok_or_else(|| SqlError::Parse {
+        detail: "DELETE requires a FROM table".into(),
+    })?;
+    if !from.joins.is_empty() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "DELETE ... JOIN is not supported; use DELETE FROM <table> WHERE <col> IN \
+                     (SELECT ...) or MERGE ... WHEN MATCHED THEN DELETE"
+                .into(),
+        });
+    }
+    if !delete.tables.is_empty() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "multi-table DELETE is not supported; use DELETE FROM <table> WHERE <col> IN \
+                     (SELECT ...) or MERGE ... WHEN MATCHED THEN DELETE"
+                .into(),
+        });
+    }
+    if delete.output.is_some() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "DELETE ... OUTPUT is not supported; use DELETE ... RETURNING".into(),
+        });
+    }
     if delete.limit.is_some() {
         return Err(SqlError::Unsupported {
             detail: "DELETE ... LIMIT is not supported".into(),
@@ -257,13 +340,12 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
         });
     }
 
-    let from_tables = match &delete.from {
-        ast::FromTable::WithFromKeyword(tables) | ast::FromTable::WithoutKeyword(tables) => tables,
-    };
-    let from = from_tables.first().ok_or_else(|| SqlError::Parse {
-        detail: "DELETE requires a FROM table".into(),
-    })?;
     let table_name = extract_table_name_from_table_with_joins(from)?;
+    if catalog.is_statement_relation(&table_name) {
+        return Err(SqlError::Unsupported {
+            detail: format!("cannot delete from CTE or derived relation '{table_name}'"),
+        });
+    }
     let target_alias = crate::parser::normalize::table_name_from_factor(&from.relation)?
         .and_then(|(_, alias)| alias);
     let info = catalog
@@ -283,12 +365,25 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
     // ever has, and the DELETE silently matches no row.
     let where_ref = target_alias.as_deref().unwrap_or(table_name.as_str());
 
-    let filters = match &delete.selection {
-        Some(expr) => strip_and_convert_filters(vec![expr.clone()], where_ref, &target_scope)?,
-        None => Vec::new(),
+    let (filters, target_keys, selection_query) = match &delete.selection {
+        Some(expr) if expr_contains_subquery(expr) => (
+            Vec::new(),
+            Vec::new(),
+            Some(plan_dml_selection_query(
+                &from.relation,
+                where_ref,
+                expr,
+                &info,
+                catalog,
+            )?),
+        ),
+        Some(expr) => (
+            strip_and_convert_filters(vec![expr.clone()], where_ref, &target_scope)?,
+            extract_point_keys(Some(expr), &info, &catalog.crs_context()),
+            None,
+        ),
+        None => (Vec::new(), Vec::new(), None),
     };
-
-    let target_keys = extract_point_keys(delete.selection.as_ref(), &info, &catalog.crs_context());
 
     // Vector-primary collection: see `plan_update`.
     if is_vector_primary(&info)
@@ -300,6 +395,7 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
             vpc,
             filters,
             target_keys,
+            selection_query,
         ));
     }
 
@@ -308,6 +404,7 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
         collection: table_name,
         filters,
         target_keys,
+        selection_query,
     })
 }
 

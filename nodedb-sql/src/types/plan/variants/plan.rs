@@ -32,7 +32,7 @@ use super::vector_primary::{
     VectorPrimaryDeletePlan, VectorPrimaryInsertPlan, VectorPrimaryTruncatePlan,
     VectorPrimaryUpdatePlan,
 };
-use super::writes::{InsertPlan, KvInsertPlan, UpsertPlan};
+use super::writes::{DmlSelectionQuery, InsertPlan, KvInsertPlan, UpsertPlan};
 
 /// The top-level plan produced by the SQL planner.
 #[derive(Debug, Clone)]
@@ -132,6 +132,7 @@ pub enum SqlPlan {
         returning: Option<crate::types::ResolvedReturning>,
         /// Whether any `SET col = DEFAULT` evaluated a volatile default at plan time.
         volatile_defaults: bool,
+        selection_query: Option<DmlSelectionQuery>,
     },
     /// `UPDATE target SET col = src.col2 FROM src WHERE target.id = src.id`
     ///
@@ -169,6 +170,7 @@ pub enum SqlPlan {
         engine: EngineType,
         filters: Vec<Filter>,
         target_keys: Vec<SqlValue>,
+        selection_query: Option<DmlSelectionQuery>,
     },
     Truncate {
         collection: String,

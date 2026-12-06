@@ -50,21 +50,37 @@ pub(super) fn validate_catalog_exprs(
         SqlPlan::Update {
             assignments,
             filters,
+            selection_query,
             ..
         }
         | SqlPlan::VectorPrimaryUpdate(VectorPrimaryUpdatePlan {
             assignments,
             filters,
+            selection_query,
             ..
         }) => {
             for (_, expr) in assignments {
                 validate_expr(expr, catalog, database_id, tenant_id)?;
             }
             validate_filters(filters, catalog, database_id, tenant_id)?;
+            if let Some(sel) = selection_query {
+                validate_catalog_exprs(&sel.query, catalog, database_id, tenant_id)?;
+            }
         }
-        SqlPlan::Delete { filters, .. }
-        | SqlPlan::VectorPrimaryDelete(VectorPrimaryDeletePlan { filters, .. }) => {
-            validate_filters(filters, catalog, database_id, tenant_id)?
+        SqlPlan::Delete {
+            filters,
+            selection_query,
+            ..
+        }
+        | SqlPlan::VectorPrimaryDelete(VectorPrimaryDeletePlan {
+            filters,
+            selection_query,
+            ..
+        }) => {
+            validate_filters(filters, catalog, database_id, tenant_id)?;
+            if let Some(sel) = selection_query {
+                validate_catalog_exprs(&sel.query, catalog, database_id, tenant_id)?;
+            }
         }
         SqlPlan::UpdateFrom {
             source,

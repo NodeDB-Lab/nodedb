@@ -12,11 +12,58 @@ use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
 use crate::planner::compare_type::coerce_column_literal;
 use crate::types::*;
 
+/// Reject non-table factors or unhandled table modifiers (table functions,
+/// hints, versions, ordinality, partitions, JSON paths, samples) in DML.
+pub(crate) fn check_plain_table_factor(factor: &ast::TableFactor, context: &str) -> Result<()> {
+    match factor {
+        ast::TableFactor::Table {
+            args,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_hints,
+            ..
+        } => {
+            if args.is_some()
+                || !with_hints.is_empty()
+                || version.is_some()
+                || *with_ordinality
+                || !partitions.is_empty()
+                || json_path.is_some()
+                || sample.is_some()
+                || !index_hints.is_empty()
+            {
+                return Err(SqlError::FeatureNotSupported {
+                    detail: format!(
+                        "{context} does not support table functions, hints, versions, \
+                         partitions, or sampling"
+                    ),
+                });
+            }
+            Ok(())
+        }
+        _ => Err(SqlError::Unsupported {
+            detail: format!("non-table relation in {context}"),
+        }),
+    }
+}
+
 pub(crate) fn extract_table_name_from_table_with_joins(
     table: &ast::TableWithJoins,
 ) -> Result<String> {
+    if !table.joins.is_empty() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "JOIN in DML relation is not supported; use UPDATE ... FROM, MERGE, or \
+                     WHERE <col> IN (SELECT ...)"
+                .into(),
+        });
+    }
+    check_plain_table_factor(&table.relation, "DML")?;
     match &table.relation {
-        ast::TableFactor::Table { name, .. } => Ok(normalize_object_name_checked(name)?),
+        ast::TableFactor::Table { name, .. } => normalize_object_name_checked(name),
         _ => Err(SqlError::Unsupported {
             detail: "non-table target in DML".into(),
         }),

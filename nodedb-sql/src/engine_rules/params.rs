@@ -84,6 +84,7 @@ pub struct UpdateParams {
     pub target_keys: Vec<SqlValue>,
     pub returning: Option<crate::types::ResolvedReturning>,
     pub volatile_defaults: bool,
+    pub selection_query: Option<crate::types::DmlSelectionQuery>,
 }
 
 /// Parameters for planning an `UPDATE target SET ... FROM src WHERE ...` operation.
@@ -110,6 +111,7 @@ pub struct DeleteParams {
     pub collection: String,
     pub filters: Vec<Filter>,
     pub target_keys: Vec<SqlValue>,
+    pub selection_query: Option<crate::types::DmlSelectionQuery>,
 }
 
 /// Parameters for planning a TRUNCATE operation.

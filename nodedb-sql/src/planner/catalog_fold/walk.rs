@@ -39,7 +39,7 @@ pub fn fold_catalog_exprs_in_plan(
     Ok(walk_plan(plan, catalog, database_id, tenant_id))
 }
 
-fn walk_plan(
+pub(super) fn walk_plan(
     plan: SqlPlan,
     catalog: &dyn SqlCatalog,
     database_id: DatabaseId,

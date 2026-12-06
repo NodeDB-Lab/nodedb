@@ -3,11 +3,14 @@
 //! CTE (WITH clause) and WITH RECURSIVE planning.
 
 pub mod inline;
+mod inline_dml;
 mod inline_lateral;
+mod inline_scan;
 mod join_link;
 mod recursive_scan;
 mod recursive_value;
 mod validate;
 
-pub use inline::{inline_cte, reads_cte_body_unchanged};
+pub use inline::inline_cte;
+pub use inline_scan::reads_cte_body_unchanged;
 pub use recursive_scan::{DEFAULT_MAX_RECURSION_DEPTH, plan_recursive_cte};
