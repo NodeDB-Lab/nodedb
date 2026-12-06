@@ -53,6 +53,26 @@ impl NodeDbPgHandler {
         Ok(vec![Response::Execution(Tag::new("ROLLBACK"))])
     }
 
+    /// Handle ROLLBACK / ABORT ... AND CHAIN.
+    pub(in crate::control::server::pgwire::handler) async fn handle_rollback_chain(
+        &self,
+        identity: &AuthenticatedIdentity,
+        session_id: SessionId,
+    ) -> PgWireResult<Vec<Response>> {
+        let Some(access) = self.sessions.chain_access_mode(session_id) else {
+            return Err(error_to_pg(&crate::Error::from(
+                nodedb_types::NodeDbError::no_active_transaction("ROLLBACK AND CHAIN"),
+            )));
+        };
+        let dp = PgwireTxnDp { handler: self };
+        lifecycle::run_rollback(&self.sessions, session_id, identity, &self.state, &dp)
+            .await
+            .map_err(|e| error_to_pg(&e))?;
+        lifecycle::run_begin_with_access(&self.sessions, session_id, Some(access))
+            .map_err(|e| error_to_pg(&e))?;
+        Ok(vec![Response::Execution(Tag::new("ROLLBACK"))])
+    }
+
     /// Reclaim an abandoned transaction's Data-Plane staging overlays when a
     /// pgwire connection ends without COMMIT/ROLLBACK.
     ///

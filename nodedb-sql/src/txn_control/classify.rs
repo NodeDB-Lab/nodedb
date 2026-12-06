@@ -17,8 +17,12 @@ pub enum TxnControl {
     Begin(TxnModes),
     /// `COMMIT` or `END`, with optional `WORK|TRANSACTION` and `AND NO CHAIN`.
     Commit,
+    /// `COMMIT` or `END`, with optional `WORK|TRANSACTION` and `AND CHAIN`.
+    CommitChain,
     /// `ROLLBACK` or `ABORT`, with optional `WORK|TRANSACTION` and `AND NO CHAIN`.
     Rollback,
+    /// `ROLLBACK` or `ABORT`, with optional `WORK|TRANSACTION` and `AND CHAIN`.
+    RollbackChain,
     /// `SAVEPOINT name`.
     Savepoint(String),
     /// `RELEASE [SAVEPOINT] name`.
@@ -28,7 +32,7 @@ pub enum TxnControl {
 }
 
 /// Classify `sql` as transaction control, or return `None` for any other
-/// statement. A spelling outside the grammar, such as `COMMIT AND CHAIN` or
+/// statement. A spelling outside the grammar, such as `COMMIT FOOBAR` or
 /// `BEGIN` with an unknown mode, returns `None`.
 pub fn classify(sql: &str) -> Option<TxnControl> {
     let tokens = tokenize(sql)?;
@@ -45,8 +49,20 @@ pub fn classify(sql: &str) -> Option<TxnControl> {
             }
             parse_modes(modes).map(TxnControl::Begin)
         }
-        "COMMIT" | "END" => no_chain_tail(skip_noise_word(rest)).then_some(TxnControl::Commit),
-        "ABORT" => no_chain_tail(skip_noise_word(rest)).then_some(TxnControl::Rollback),
+        "COMMIT" | "END" => chain_tail(skip_noise_word(rest)).map(|chain| {
+            if chain {
+                TxnControl::CommitChain
+            } else {
+                TxnControl::Commit
+            }
+        }),
+        "ABORT" => chain_tail(skip_noise_word(rest)).map(|chain| {
+            if chain {
+                TxnControl::RollbackChain
+            } else {
+                TxnControl::Rollback
+            }
+        }),
         "ROLLBACK" => {
             let rest = skip_noise_word(rest);
             if let Some((first, target)) = rest.split_first()
@@ -54,7 +70,13 @@ pub fn classify(sql: &str) -> Option<TxnControl> {
             {
                 return savepoint_name(target, true).map(TxnControl::RollbackTo);
             }
-            no_chain_tail(rest).then_some(TxnControl::Rollback)
+            chain_tail(rest).map(|chain| {
+                if chain {
+                    TxnControl::RollbackChain
+                } else {
+                    TxnControl::Rollback
+                }
+            })
         }
         "SAVEPOINT" => savepoint_name(rest, false).map(TxnControl::Savepoint),
         "RELEASE" => savepoint_name(rest, true).map(TxnControl::Release),
@@ -70,14 +92,20 @@ fn skip_noise_word(tokens: &[Token]) -> &[Token] {
     }
 }
 
-/// Return true if `tokens` is empty or exactly `AND NO CHAIN`.
-fn no_chain_tail(tokens: &[Token]) -> bool {
+/// Classify the optional `AND [NO] CHAIN` tail after `COMMIT`/`END`/`ROLLBACK`/`ABORT`.
+///
+/// Returns `Some(true)` for `AND CHAIN`, `Some(false)` for empty or `AND NO CHAIN`,
+/// and `None` for any trailing tokens outside the grammar.
+fn chain_tail(tokens: &[Token]) -> Option<bool> {
     match tokens {
-        [] => true,
-        [and, no, chain] => {
-            and.is_keyword("AND") && no.is_keyword("NO") && chain.is_keyword("CHAIN")
+        [] => Some(false),
+        [and, chain] if and.is_keyword("AND") && chain.is_keyword("CHAIN") => Some(true),
+        [and, no, chain]
+            if and.is_keyword("AND") && no.is_keyword("NO") && chain.is_keyword("CHAIN") =>
+        {
+            Some(false)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -232,6 +260,32 @@ mod tests {
     }
 
     #[test]
+    fn and_chain_spellings() {
+        for sql in [
+            "COMMIT AND CHAIN",
+            "commit work and chain;",
+            "COMMIT TRANSACTION AND CHAIN",
+            "END AND CHAIN",
+            "end work and chain",
+            "END TRANSACTION AND CHAIN;",
+            "COMMIT /* note */ AND CHAIN",
+        ] {
+            assert_eq!(classify(sql), Some(TxnControl::CommitChain), "{sql}");
+        }
+        for sql in [
+            "ROLLBACK AND CHAIN",
+            "rollback work and chain;",
+            "ROLLBACK TRANSACTION AND CHAIN",
+            "ABORT AND CHAIN",
+            "abort work and chain",
+            "ABORT TRANSACTION AND CHAIN;",
+            "ROLLBACK -- keep\n AND CHAIN",
+        ] {
+            assert_eq!(classify(sql), Some(TxnControl::RollbackChain), "{sql}");
+        }
+    }
+
+    #[test]
     fn other_statements_are_not_transaction_control() {
         for sql in [
             "",
@@ -241,7 +295,11 @@ mod tests {
             "BEGIN FOO",
             "START",
             "START TRANSACTION ISOLATION LEVEL",
-            "COMMIT AND CHAIN",
+            "COMMIT CHAIN",
+            "COMMIT AND",
+            "COMMIT AND NO",
+            "ROLLBACK NO CHAIN",
+            "ROLLBACK TO SAVEPOINT s1 AND CHAIN",
             "COMMIT PREPARED 'x'",
             "COMMIT OFFSET PARTITION 1 AT 1:1:1 ON s CONSUMER GROUP g",
             "COMMIT OFFSETS ON s CONSUMER GROUP g",

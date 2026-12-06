@@ -81,6 +81,28 @@ impl SessionStore {
             .unwrap_or(false)
     }
 
+    /// Effective transaction access mode (`ReadOnly` vs `ReadWrite`) to propagate to
+    /// the successor opened by `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN`.
+    ///
+    /// Returns `None` outside a transaction block so callers reject `AND CHAIN`
+    /// with `25P01`.
+    pub fn chain_access_mode(
+        &self,
+        addr: impl Into<SessionId>,
+    ) -> Option<nodedb_sql::txn_control::AccessMode> {
+        self.read_session(addr, |session| {
+            if session.tx_state == TransactionState::Idle {
+                return None;
+            }
+            Some(if session.is_read_only_transaction() {
+                nodedb_sql::txn_control::AccessMode::ReadOnly
+            } else {
+                nodedb_sql::txn_control::AccessMode::ReadWrite
+            })
+        })
+        .flatten()
+    }
+
     /// Set the current transaction's access mode directly (used by explicit
     /// ephemeral/stateless transaction setup).
     pub fn set_transaction_access_mode(
@@ -340,5 +362,37 @@ mod tests {
         assert_eq!(Arc::strong_count(&scope), 2);
         drop(holders);
         assert_eq!(Arc::strong_count(&scope), 1);
+    }
+
+    #[test]
+    fn chain_access_mode_captures_active_mode_and_is_none_when_idle() {
+        use nodedb_sql::txn_control::AccessMode;
+
+        let store = SessionStore::new();
+        let addr: std::net::SocketAddr = "127.0.0.1:6013".parse().expect("address");
+        store.ensure_session(addr);
+
+        assert_eq!(store.chain_access_mode(addr), None);
+
+        store
+            .begin_with_access(addr, Some(AccessMode::ReadOnly))
+            .expect("begin ro");
+        assert_eq!(store.chain_access_mode(addr), Some(AccessMode::ReadOnly));
+        store.fail_transaction(addr);
+        assert_eq!(store.chain_access_mode(addr), Some(AccessMode::ReadOnly));
+        store.rollback(addr).expect("rollback");
+        assert_eq!(store.chain_access_mode(addr), None);
+
+        store.set_parameter(addr, "default_transaction_read_only".into(), "on".into());
+        store
+            .begin_with_access(addr, Some(AccessMode::ReadWrite))
+            .expect("begin rw");
+        assert_eq!(store.chain_access_mode(addr), Some(AccessMode::ReadWrite));
+        store.commit(addr);
+
+        store.begin(addr).expect("begin default ro");
+        assert_eq!(store.chain_access_mode(addr), Some(AccessMode::ReadOnly));
+        assert!(store.apply_transaction_read_only(addr, false, false));
+        assert_eq!(store.chain_access_mode(addr), Some(AccessMode::ReadWrite));
     }
 }
