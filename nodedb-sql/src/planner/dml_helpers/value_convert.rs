@@ -40,6 +40,7 @@ pub(crate) fn convert_value_cells(
     columns: &[String],
     rows: &[ast::Parens<Vec<ast::Expr>>],
     crs: &CrsContext<'_>,
+    describing: bool,
 ) -> Result<Vec<Vec<(String, ValuesCell)>>> {
     rows.iter()
         .map(|row| {
@@ -47,7 +48,7 @@ pub(crate) fn convert_value_cells(
                 .enumerate()
                 .map(|(i, expr)| {
                     let col = columns.get(i).cloned().unwrap_or_else(|| format!("col{i}"));
-                    let cell = expr_to_values_cell(expr, crs)?;
+                    let cell = expr_to_values_cell(expr, crs, describing)?;
                     Ok((col, cell))
                 })
                 .collect::<Result<Vec<_>>>()
@@ -55,11 +56,15 @@ pub(crate) fn convert_value_cells(
         .collect()
 }
 
-pub(crate) fn expr_to_values_cell(expr: &ast::Expr, crs: &CrsContext<'_>) -> Result<ValuesCell> {
+pub(crate) fn expr_to_values_cell(
+    expr: &ast::Expr,
+    crs: &CrsContext<'_>,
+    describing: bool,
+) -> Result<ValuesCell> {
     if is_default_keyword(expr) {
         return Ok(ValuesCell::Default);
     }
-    expr_to_sql_value(expr, crs).map(ValuesCell::Value)
+    expr_to_sql_value_for(expr, crs, describing).map(ValuesCell::Value)
 }
 
 /// One `VALUES` cell written as text, resolved by the `VALUES` cell rule:
@@ -87,6 +92,17 @@ pub fn parse_values_cell(text: &str, crs: &CrsContext<'_>) -> Result<SqlValue> {
 
 /// Geo functions resolve SRIDs through `crs`.
 pub(crate) fn expr_to_sql_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Result<SqlValue> {
+    expr_to_sql_value_for(expr, crs, false)
+}
+
+/// Convert a `VALUES` expression into a `SqlValue`. During `Describe`
+/// (`describing = true`), geometry constructors fed `NULL` parameter
+/// placeholders resolve to `SqlValue::Null` instead of failing schema inference.
+pub(crate) fn expr_to_sql_value_for(
+    expr: &ast::Expr,
+    crs: &CrsContext<'_>,
+    describing: bool,
+) -> Result<SqlValue> {
     match expr {
         ast::Expr::Value(v) => convert_value(&v.value),
         // Array literals lower element-wise into `SqlValue::Array`; there is
@@ -98,7 +114,7 @@ pub(crate) fn expr_to_sql_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Resul
         ast::Expr::Array(ast::Array { elem, .. }) => {
             let vals = elem
                 .iter()
-                .map(|e| array_elem_to_sql_value(e, crs))
+                .map(|e| array_elem_to_sql_value_for(e, crs, describing))
                 .collect::<Result<_>>()?;
             Ok(SqlValue::Array(vals))
         }
@@ -108,14 +124,18 @@ pub(crate) fn expr_to_sql_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Resul
         // `ST_GeomFromText('POINT(')` would lose the row's geometry silently.
         ast::Expr::Function(func) => {
             // A typed object, the form a nested object literal rewrites to.
-            if let Some(object) = super::object_value::object_value(func, crs) {
+            if let Some(object) = super::object_value::object_value(func, crs, describing) {
                 return object;
             }
             match crate::planner::geometry_expr::fold_geometry_function(func, crs) {
-                Some(result) => result,
+                Some(Ok(val)) => Ok(val),
+                Some(Err(_)) if describing && function_args_contain_null(func) => {
+                    Ok(SqlValue::Null)
+                }
+                Some(Err(e)) => Err(e),
                 // Non-geometry functions (`now()`, `date_add(...)`, registered
                 // scalars) fold through the shared pipeline below.
-                None => fold_constant_value(expr, crs),
+                None => fold_constant_value(expr, crs, describing),
             }
         }
         // Everything else — `::TYPE` / `CAST(... AS TYPE)` casts, arithmetic,
@@ -124,7 +144,30 @@ pub(crate) fn expr_to_sql_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Resul
         // uses, so the two surfaces never drift. Only genuinely row- or
         // runtime-dependent expressions (column refs, subqueries, unknown
         // functions) fail here.
-        _ => fold_constant_value(expr, crs),
+        _ => fold_constant_value(expr, crs, describing),
+    }
+}
+
+fn function_args_contain_null(func: &ast::Function) -> bool {
+    let ast::FunctionArguments::List(list) = &func.args else {
+        return false;
+    };
+    list.args.iter().any(|arg| match arg {
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+        | ast::FunctionArg::Named {
+            arg: ast::FunctionArgExpr::Expr(e),
+            ..
+        } => expr_is_or_contains_null(e),
+        _ => false,
+    })
+}
+
+fn expr_is_or_contains_null(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Value(v) => matches!(v.value, ast::Value::Null),
+        ast::Expr::Cast { expr, .. } | ast::Expr::Nested(expr) => expr_is_or_contains_null(expr),
+        ast::Expr::Function(inner) => function_args_contain_null(inner),
+        _ => false,
     }
 }
 
@@ -144,18 +187,22 @@ pub(crate) fn convert_assignment_value_expr(
     crate::resolver::expr::convert_expr(expr, scope)
 }
 
-fn array_elem_to_sql_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Result<SqlValue> {
+fn array_elem_to_sql_value_for(
+    expr: &ast::Expr,
+    crs: &CrsContext<'_>,
+    describing: bool,
+) -> Result<SqlValue> {
     if let Some(f) = bare_fractional_float(expr) {
         return Ok(SqlValue::Float(f));
     }
     if let ast::Expr::Array(ast::Array { elem, .. }) = expr {
         let vals = elem
             .iter()
-            .map(|e| array_elem_to_sql_value(e, crs))
+            .map(|e| array_elem_to_sql_value_for(e, crs, describing))
             .collect::<Result<_>>()?;
         return Ok(SqlValue::Array(vals));
     }
-    expr_to_sql_value(expr, crs)
+    expr_to_sql_value_for(expr, crs, describing)
 }
 
 /// If `expr` is a bare fractional number literal (or unary `+/-` over one),
@@ -178,14 +225,66 @@ fn bare_fractional_float(expr: &ast::Expr) -> Option<f64> {
     }
 }
 
-fn fold_constant_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Result<SqlValue> {
+fn fold_constant_value(
+    expr: &ast::Expr,
+    crs: &CrsContext<'_>,
+    describing: bool,
+) -> Result<SqlValue> {
     let sql_expr =
         crate::resolver::expr::convert_expr(expr, &crate::resolver::ColumnScope::Unchecked)?;
-    crate::planner::const_fold::fold_constant_default(&sql_expr, crs)?.ok_or_else(|| {
-        SqlError::Unsupported {
-            detail: format!("value expression: {expr}"),
-        }
+    if let Some(value) = crate::planner::const_fold::fold_constant_default(&sql_expr, crs)? {
+        return Ok(value);
+    }
+    if describing && expr_uses_null_placeholder(&sql_expr, crs) {
+        return Ok(SqlValue::Null);
+    }
+    Err(SqlError::Unsupported {
+        detail: format!("value expression: {expr}"),
     })
+}
+
+/// True when `expr` did not fold only because an operator, cast, or
+/// registered scalar call carried a `NULL` parameter placeholder during
+/// `Describe`, never admitting column refs or unknown functions.
+fn expr_uses_null_placeholder(expr: &SqlExpr, crs: &CrsContext<'_>) -> bool {
+    match expr {
+        SqlExpr::Literal(SqlValue::Null) => true,
+        SqlExpr::Literal(_) => false,
+        SqlExpr::UnaryOp { expr, .. } | SqlExpr::Cast { expr, .. } => {
+            expr_uses_null_placeholder(expr, crs)
+        }
+        SqlExpr::BinaryOp { left, right, .. } => {
+            (expr_uses_null_placeholder(left, crs) && is_constant_or_null(right, crs))
+                || (is_constant_or_null(left, crs) && expr_uses_null_placeholder(right, crs))
+        }
+        SqlExpr::ArrayLiteral(items) => {
+            items
+                .iter()
+                .any(|item| expr_uses_null_placeholder(item, crs))
+                && items.iter().all(|item| is_constant_or_null(item, crs))
+        }
+        SqlExpr::Function { .. } => matches!(
+            crate::planner::const_fold::fold_constant_default(expr, crs),
+            Ok(Some(SqlValue::Null))
+        ),
+        SqlExpr::Column { .. }
+        | SqlExpr::Case { .. }
+        | SqlExpr::Subquery(_)
+        | SqlExpr::Wildcard
+        | SqlExpr::IsNull { .. }
+        | SqlExpr::InList { .. }
+        | SqlExpr::QuantifiedCompare { .. }
+        | SqlExpr::Between { .. }
+        | SqlExpr::Like { .. } => false,
+    }
+}
+
+fn is_constant_or_null(expr: &SqlExpr, crs: &CrsContext<'_>) -> bool {
+    expr_uses_null_placeholder(expr, crs)
+        || matches!(
+            crate::planner::const_fold::fold_constant_default(expr, crs),
+            Ok(Some(_))
+        )
 }
 
 #[cfg(test)]
@@ -227,6 +326,47 @@ mod tests {
         assert_eq!(
             parse_values_cell("12.50", &crs()).unwrap(),
             SqlValue::Decimal("12.50".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn describing_allows_null_arg_geometry_calls_only() {
+        let parse = |sql: &str| {
+            let dialect = sqlparser::dialect::PostgreSqlDialect {};
+            let mut p = sqlparser::parser::Parser::new(&dialect)
+                .try_with_sql(sql)
+                .unwrap();
+            p.parse_expr().unwrap()
+        };
+
+        let null_point = parse("ST_Point(NULL, NULL)");
+        assert_eq!(
+            expr_to_sql_value_for(&null_point, &crs(), true)
+                .expect("Describe allows NULL geometry arg"),
+            SqlValue::Null
+        );
+        assert!(expr_to_sql_value_for(&null_point, &crs(), false).is_err());
+
+        let bad_wkt = parse("ST_GeomFromText('POINT(')");
+        assert!(
+            expr_to_sql_value_for(&bad_wkt, &crs(), true).is_err(),
+            "syntax error without NULL arg still fails during Describe"
+        );
+
+        for sql in ["-NULL", "NULL + 1", "upper(NULL) || 'x'"] {
+            let expr = parse(sql);
+            assert_eq!(
+                expr_to_sql_value_for(&expr, &crs(), true).expect(sql),
+                SqlValue::Null
+            );
+            assert!(
+                expr_to_sql_value_for(&expr, &crs(), false).is_err(),
+                "{sql}"
+            );
+        }
+        assert!(
+            expr_to_sql_value_for(&parse("unknown_col + NULL"), &crs(), true).is_err(),
+            "column refs stay rejected during Describe"
         );
     }
 }

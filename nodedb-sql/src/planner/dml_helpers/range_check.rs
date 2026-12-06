@@ -12,7 +12,8 @@ use crate::planner::declared_type_coerce::coerce_rows_to_declared_types;
 use crate::types::*;
 
 /// Apply the collection's declared column types to a `VALUES` row set, then
-/// range-check the result.
+/// range-check the result. During `Describe` (`describing = true`), vector
+/// array elements with `NULL` placeholders are relaxed.
 ///
 /// The single entry point every non-KV `VALUES` path uses, so no engine can
 /// acquire one half of the contract without the other. The order is
@@ -30,8 +31,9 @@ use crate::types::*;
 pub(crate) fn coerce_and_check_rows(
     info: &CollectionInfo,
     rows: &mut [Vec<(String, SqlValue)>],
+    describing: bool,
 ) -> Result<()> {
-    coerce_rows_to_declared_types(&info.columns, rows, info.primary_key.as_deref())?;
+    coerce_rows_to_declared_types(&info.columns, rows, info.primary_key.as_deref(), describing)?;
     check_declared_int_ranges(&info.columns, rows)?;
     check_declared_float_ranges(&info.columns, rows)
 }

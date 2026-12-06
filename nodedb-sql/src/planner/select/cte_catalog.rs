@@ -102,6 +102,10 @@ impl SqlCatalog for CteCatalog<'_> {
         }
     }
 
+    fn is_describing(&self) -> bool {
+        self.inner.is_describing()
+    }
+
     fn crs_context(&self) -> nodedb_crs::CrsContext<'_> {
         self.inner.crs_context()
     }

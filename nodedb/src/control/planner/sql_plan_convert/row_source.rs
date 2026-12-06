@@ -140,8 +140,10 @@ pub(super) fn convert_insert_select(
     let target = target_qualified.as_str();
 
     // A declared PRIMARY KEY implies NOT NULL. A literal `SELECT NULL` into
-    // the pk column is knowable at plan time, before any row is scanned.
-    if let Some(declared) = super::dml::declared_primary_key_name(ctx, target_key)?
+    // the pk column is knowable at plan time, before any row is scanned
+    // (during Execute, never Metadata/Describe where `$N` arrives as `NULL`).
+    if !ctx.is_metadata()
+        && let Some(declared) = super::dml::declared_primary_key_name(ctx, target_key)?
         && maps.stored.iter().any(|(field, expr)| {
             field == &declared && matches!(expr, SqlExpr::Literal(SqlValue::Null))
         })
@@ -386,5 +388,43 @@ mod tests {
             panic!("expected a page source");
         };
         assert_eq!(page.system_time, SystemTimeScope::AsOf(1_700_000_000_000));
+    }
+
+    #[test]
+    fn metadata_allows_null_declared_pk_in_insert_select() {
+        use crate::control::security::catalog::StoredCollection;
+        use crate::control::security::credential::CredentialStore;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            CredentialStore::open(&dir.path().join("system.redb")).expect("open credential store");
+        let mut dst = StoredCollection::stamped_for_test(0, "dst", "owner");
+        dst.declared_primary_key = vec!["id".to_string()];
+        store
+            .catalog()
+            .put_collection(crate::types::DatabaseId::DEFAULT, &dst)
+            .expect("put dst collection");
+
+        let mut meta_ctx = ctx();
+        meta_ctx.credentials = Some(Arc::new(store));
+        meta_ctx.purpose = crate::control::planner::sql_plan_convert::PlanningPurpose::Metadata;
+
+        let source = scan(EngineType::DocumentSchemaless, None, false);
+        let stored_map = vec![("id".to_string(), SqlExpr::Literal(SqlValue::Null))];
+        let maps = ColumnMaps {
+            stored: &stored_map,
+            output: &[],
+        };
+        convert_insert_select("dst", &source, maps, TenantId::new(0), &meta_ctx)
+            .expect("Metadata allows NULL PK literal placeholder in INSERT ... SELECT");
+
+        meta_ctx.purpose = crate::control::planner::sql_plan_convert::PlanningPurpose::Execute;
+        let err = convert_insert_select("dst", &source, maps, TenantId::new(0), &meta_ctx)
+            .expect_err("Execute must still refuse NULL PK literal in INSERT ... SELECT");
+        assert!(matches!(
+            err,
+            crate::Error::RejectedConstraint { ref constraint, .. } if constraint == "not_null"
+        ));
     }
 }

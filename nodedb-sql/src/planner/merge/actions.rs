@@ -138,6 +138,7 @@ pub(super) fn convert_merge_action(
                 &mut assignments,
                 target.primary_key.as_deref(),
                 &crs,
+                catalog.is_describing(),
             )?;
             check_declared_int_ranges_in_assignments(&target.columns, &assignments)?;
             check_declared_float_ranges_in_assignments(&target.columns, &assignments)?;
@@ -203,7 +204,7 @@ pub(super) fn convert_merge_action(
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            coerce_insert_constants(&columns, &mut values, target, &crs)?;
+            coerce_insert_constants(&columns, &mut values, target, &crs, catalog.is_describing())?;
             Ok(MergePlanAction::Insert { columns, values })
         }
     }
@@ -250,6 +251,7 @@ fn coerce_insert_constants(
     values: &mut [SqlExpr],
     target: &CollectionInfo,
     crs: &CrsContext<'_>,
+    describing: bool,
 ) -> Result<()> {
     let mut literal_row: Vec<(String, SqlValue)> = Vec::new();
     let mut literal_slots: Vec<usize> = Vec::new();
@@ -263,7 +265,7 @@ fn coerce_insert_constants(
         return Ok(());
     }
     let mut rows = [literal_row];
-    coerce_and_check_rows(target, &mut rows)?;
+    coerce_and_check_rows(target, &mut rows, describing)?;
     let [literal_row] = rows;
     for (slot, (_, value)) in literal_slots.into_iter().zip(literal_row) {
         values[slot] = SqlExpr::Literal(value);

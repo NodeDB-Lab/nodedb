@@ -40,6 +40,7 @@ pub(crate) struct VectorPrimaryUpdateParams<'a> {
     pub target_keys: Vec<SqlValue>,
     pub returning: Option<crate::types::ResolvedReturning>,
     pub volatile_defaults: bool,
+    pub describing: bool,
 }
 
 /// Build a `SqlPlan::VectorPrimaryUpdate`.
@@ -60,6 +61,7 @@ pub(crate) fn build_vector_primary_update_plan(
         target_keys,
         returning,
         volatile_defaults,
+        describing,
     } = params;
     let mut new_vector: Option<Vec<f32>> = None;
     let mut payload_assignments = Vec::with_capacity(assignments.len());
@@ -74,7 +76,7 @@ pub(crate) fn build_vector_primary_update_plan(
             });
         }
         if column == vpc.vector_field {
-            new_vector = Some(vector_literal(&column, &expr)?);
+            new_vector = Some(vector_literal(&column, &expr, describing)?);
             continue;
         }
         payload_assignments.push((column, expr));
@@ -131,9 +133,12 @@ pub(crate) fn build_vector_primary_truncate_plan(
 /// The `f32` components of an assigned vector expression.
 ///
 /// Accepts `ARRAY[...]` of numeric literals and a pre-folded array literal.
-fn vector_literal(field: &str, expr: &SqlExpr) -> Result<Vec<f32>> {
+/// During `Describe` (`describing = true`), `NULL` placeholders are accepted
+/// so parameterized updates still produce a schema.
+fn vector_literal(field: &str, expr: &SqlExpr, describing: bool) -> Result<Vec<f32>> {
     match expr {
-        SqlExpr::Literal(SqlValue::Array(items)) => sql_values_to_vector(field, items),
+        SqlExpr::Literal(SqlValue::Null) if describing => Ok(Vec::new()),
+        SqlExpr::Literal(SqlValue::Array(items)) => sql_values_to_vector(field, items, describing),
         SqlExpr::ArrayLiteral(elems) => {
             let items = elems
                 .iter()
@@ -147,12 +152,37 @@ fn vector_literal(field: &str, expr: &SqlExpr) -> Result<Vec<f32>> {
                     }),
                 })
                 .collect::<Result<Vec<SqlValue>>>()?;
-            sql_values_to_vector(field, &items)
+            sql_values_to_vector(field, &items, describing)
         }
         other => Err(SqlError::Unsupported {
             detail: format!(
                 "vector field '{field}' must be assigned an array literal, got {other:?}"
             ),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describing_accepts_null_vector_update_placeholder_while_execute_refuses() {
+        assert_eq!(
+            vector_literal("emb", &SqlExpr::Literal(SqlValue::Null), true)
+                .expect("Describe accepts NULL vector assignment"),
+            Vec::<f32>::new()
+        );
+        assert!(vector_literal("emb", &SqlExpr::Literal(SqlValue::Null), false).is_err());
+
+        let elems = SqlExpr::ArrayLiteral(vec![
+            SqlExpr::Literal(SqlValue::Null),
+            SqlExpr::Literal(SqlValue::Float(1.0)),
+        ]);
+        assert_eq!(
+            vector_literal("emb", &elems, true).expect("Describe accepts NULL element"),
+            vec![0.0f32, 1.0f32]
+        );
+        assert!(vector_literal("emb", &elems, false).is_err());
     }
 }

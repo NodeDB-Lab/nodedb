@@ -278,6 +278,16 @@ pub trait SqlCatalog {
         Err(sequence_access_unavailable())
     }
 
+    /// Whether planning runs for `Describe` / metadata inspection instead of
+    /// execution.
+    ///
+    /// Unbound `$N` parameters arrive as `NULL` during `Describe`. Write-path
+    /// literal checks that inspect vector elements or valid-time bounds skip
+    /// `NULL` placeholders while keeping schema checks active.
+    fn is_describing(&self) -> bool {
+        false
+    }
+
     /// The CRS context SRIDs resolve against while planning: the built-in
     /// registry plus the catalog's user-defined CRSs. The default holds the
     /// built-in registry only. Origin overrides it, and a wrapping catalog

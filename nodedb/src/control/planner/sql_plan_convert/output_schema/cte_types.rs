@@ -50,6 +50,10 @@ impl<C: SqlCatalog + ?Sized> SqlCatalog for CatalogRef<'_, C> {
         self.0.lookup_array(name)
     }
 
+    fn is_describing(&self) -> bool {
+        self.0.is_describing()
+    }
+
     fn crs_context(&self) -> nodedb_crs::CrsContext<'_> {
         self.0.crs_context()
     }
@@ -159,6 +163,10 @@ impl SqlCatalog for CteTypesCatalog<'_> {
 
     fn lookup_array(&self, name: &str) -> Option<ArrayCatalogView> {
         self.inner.lookup_array(name)
+    }
+
+    fn is_describing(&self) -> bool {
+        self.inner.is_describing()
     }
 
     fn crs_context(&self) -> nodedb_crs::CrsContext<'_> {

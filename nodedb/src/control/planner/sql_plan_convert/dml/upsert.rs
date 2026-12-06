@@ -151,13 +151,17 @@ pub(in super::super) fn convert_upsert(
                     declared_pk.as_deref(),
                     row,
                 )?;
-                // The conflicting row stays stored under `doc_id`.
-                check_assignments_keep_key(
-                    collection,
-                    declared_pk.as_deref().unwrap_or(primary_key),
-                    on_conflict_updates,
-                    &doc_id,
-                )?;
+                // The conflicting row stays stored under `doc_id`. Skip during
+                // Metadata/Describe because `doc_id` may be a zero placeholder
+                // for a `NULL` parameter.
+                if !ctx.is_metadata() {
+                    check_assignments_keep_key(
+                        collection,
+                        declared_pk.as_deref().unwrap_or(primary_key),
+                        on_conflict_updates,
+                        &doc_id,
+                    )?;
+                }
                 if paged {
                     page_documents.push((doc_id, value_bytes));
                     page_surrogates.push(surrogate);
@@ -251,17 +255,30 @@ pub(in super::super) fn convert_upsert(
         // column must name the key it keeps. A row that names no key mints a
         // fresh one, so it never conflicts.
         let composite_key = composite_key_columns(ctx, key)?;
-        if composite_key.is_empty() {
-            let key_column = declared_pk.as_deref().unwrap_or(primary_key);
-            for doc_id in doc_identity_keys(primary_key, declared_pk.as_deref(), &columnar_rows) {
-                check_assignments_keep_key(collection, key_column, on_conflict_updates, &doc_id)?;
-            }
-        } else {
-            // A composite key is kept only when every key column keeps its part.
-            for row in &columnar_rows {
-                if let KeyParts::Present(parts) = key_parts(row, &composite_key) {
-                    for (column, part) in composite_key.iter().zip(&parts) {
-                        check_assignments_keep_key(collection, column, on_conflict_updates, part)?;
+        if !ctx.is_metadata() {
+            if composite_key.is_empty() {
+                let key_column = declared_pk.as_deref().unwrap_or(primary_key);
+                for doc_id in doc_identity_keys(primary_key, declared_pk.as_deref(), &columnar_rows)
+                {
+                    check_assignments_keep_key(
+                        collection,
+                        key_column,
+                        on_conflict_updates,
+                        &doc_id,
+                    )?;
+                }
+            } else {
+                // A composite key is kept only when every key column keeps its part.
+                for row in &columnar_rows {
+                    if let KeyParts::Present(parts) = key_parts(row, &composite_key) {
+                        for (column, part) in composite_key.iter().zip(&parts) {
+                            check_assignments_keep_key(
+                                collection,
+                                column,
+                                on_conflict_updates,
+                                part,
+                            )?;
+                        }
                     }
                 }
             }

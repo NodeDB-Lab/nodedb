@@ -10,18 +10,25 @@ use crate::planner::dml_helpers::ValuesCell;
 use crate::types::ValidInterval;
 use crate::types_expr::SqlValue;
 
-/// Remove `_ts_valid_from` / `_ts_valid_until` from every [`ValuesCell`] row of
-/// an insert into `collection`, and return one interval per row, in row order.
+/// Remove `_ts_valid_from` / `_ts_valid_until` from every [`ValuesCell`] row.
+/// During `Describe` (`describing = true`), `NULL` placeholders are treated as
+/// unset bounds so parameterized writes still return a column schema.
 pub(crate) fn extract_valid_cell_rows(
     collection: &str,
     rows: &mut [Vec<(String, ValuesCell)>],
+    describing: bool,
 ) -> Result<Vec<Option<ValidInterval>>> {
     rows.iter_mut()
         .map(|row| {
-            extract_valid_row_by(collection, row, |cell| match cell {
-                ValuesCell::Value(v) => v,
-                ValuesCell::Default => SqlValue::Null,
-            })
+            extract_valid_row_by(
+                collection,
+                row,
+                |cell| match cell {
+                    ValuesCell::Value(v) => v,
+                    ValuesCell::Default => SqlValue::Null,
+                },
+                describing,
+            )
         })
         .collect()
 }
@@ -38,7 +45,7 @@ pub(crate) fn extract_valid_rows(
     rows: &mut [Vec<(String, SqlValue)>],
 ) -> Result<Vec<Option<ValidInterval>>> {
     rows.iter_mut()
-        .map(|row| extract_valid_row_by(collection, row, |value| value))
+        .map(|row| extract_valid_row_by(collection, row, |value| value, false))
         .collect()
 }
 
@@ -46,22 +53,37 @@ fn extract_valid_row_by<T>(
     collection: &str,
     row: &mut Vec<(String, T)>,
     to_sql_value: impl Fn(T) -> SqlValue,
+    describing: bool,
 ) -> Result<Option<ValidInterval>> {
     let mut from_ms = None;
     let mut until_ms = None;
+    let mut saw_null_bound = false;
     let mut kept = Vec::with_capacity(row.len());
     for (name, value) in row.drain(..) {
         match ValidColumn::of(&name) {
             Some(column @ ValidColumn::From) => {
-                from_ms = Some(value_to_ms(collection, column, &to_sql_value(value))?)
+                let sql_val = to_sql_value(value);
+                if describing && matches!(sql_val, SqlValue::Null) {
+                    saw_null_bound = true;
+                } else {
+                    from_ms = Some(value_to_ms(collection, column, &sql_val)?);
+                }
             }
             Some(column @ ValidColumn::Until) => {
-                until_ms = Some(value_to_ms(collection, column, &to_sql_value(value))?)
+                let sql_val = to_sql_value(value);
+                if describing && matches!(sql_val, SqlValue::Null) {
+                    saw_null_bound = true;
+                } else {
+                    until_ms = Some(value_to_ms(collection, column, &sql_val)?);
+                }
             }
             None => kept.push((name, value)),
         }
     }
     *row = kept;
+    if saw_null_bound && describing {
+        return Ok(None);
+    }
     Ok(row_interval(collection, from_ms, until_ms)?)
 }
 
@@ -180,5 +202,39 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn describing_allows_null_valid_time_placeholders_while_execute_refuses() {
+        let mut cells = vec![vec![
+            ("id".to_string(), ValuesCell::Value(SqlValue::Null)),
+            (
+                "_ts_valid_from".to_string(),
+                ValuesCell::Value(SqlValue::Null),
+            ),
+            (
+                "_ts_valid_until".to_string(),
+                ValuesCell::Value(SqlValue::Int(20)),
+            ),
+        ]];
+        assert_eq!(
+            extract_valid_cell_rows("bt", &mut cells, true).expect("Describe skips NULL"),
+            vec![None]
+        );
+        assert_eq!(cells[0].len(), 1);
+
+        let mut exec_cells = vec![vec![(
+            "_ts_valid_from".to_string(),
+            ValuesCell::Value(SqlValue::Null),
+        )]];
+        let err = extract_valid_cell_rows("bt", &mut exec_cells, false)
+            .expect_err("Execute must still refuse NULL valid-time cell");
+        assert!(
+            matches!(
+                err,
+                SqlError::ValidTimeWrite(ValidTimeWriteError::NotATime { .. })
+            ),
+            "{err}"
+        );
     }
 }

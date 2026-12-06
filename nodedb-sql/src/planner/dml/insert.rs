@@ -159,6 +159,7 @@ fn plan_insert_rows(
             intent,
             on_conflict_updates: Vec::new(),
             primary_key: info.primary_key.clone(),
+            describing: catalog.is_describing(),
         });
     }
 

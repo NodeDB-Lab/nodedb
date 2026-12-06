@@ -51,22 +51,29 @@ pub(crate) fn declared_vector_dim(column: &ColumnInfo) -> Option<usize> {
 
 /// Coerce `value`, bound for the `VECTOR(dim)` column `column`.
 ///
-/// An array becomes an array of [`SqlValue::Float`]. Every other value is
-/// returned unchanged.
-pub(crate) fn coerce_to_vector(column: &str, value: SqlValue, dim: usize) -> Result<SqlValue> {
+/// An array becomes an array of [`SqlValue::Float`]. During `Describe`
+/// (`describing = true`), `NULL` array elements stand in for unbound `$N`
+/// parameters and become `0.0`. Every other value is returned unchanged.
+pub(crate) fn coerce_to_vector(
+    column: &str,
+    value: SqlValue,
+    dim: usize,
+    describing: bool,
+) -> Result<SqlValue> {
     let SqlValue::Array(elements) = value else {
         return Ok(value);
     };
     elements
         .into_iter()
-        .map(|element| vector_element(column, element, dim).map(SqlValue::Float))
+        .map(|element| vector_element(column, element, dim, describing).map(SqlValue::Float))
         .collect::<Result<Vec<_>>>()
         .map(SqlValue::Array)
 }
 
 /// One vector element as the `f64` the column stores.
-fn vector_element(column: &str, element: SqlValue, dim: usize) -> Result<f64> {
+fn vector_element(column: &str, element: SqlValue, dim: usize, describing: bool) -> Result<f64> {
     let number = match element {
+        SqlValue::Null if describing => 0.0,
         SqlValue::Int(i) => i as f64,
         SqlValue::Float(f) => f,
         SqlValue::Decimal(d) => d.to_f64().ok_or_else(|| SqlError::TypeMismatch {
@@ -135,7 +142,7 @@ mod tests {
     fn fractional_elements_become_floats() {
         let value = SqlValue::Array(vec![decimal("0.1"), decimal("0.2"), decimal("0.3")]);
         assert_eq!(
-            coerce_to_vector("embedding", value, 3).expect("coerces"),
+            coerce_to_vector("embedding", value, 3, false).expect("coerces"),
             SqlValue::Array(vec![
                 SqlValue::Float(0.1),
                 SqlValue::Float(0.2),
@@ -148,7 +155,7 @@ mod tests {
     fn mixed_integer_and_fractional_elements_become_floats() {
         let value = SqlValue::Array(vec![SqlValue::Int(1), decimal("0.5"), SqlValue::Float(2.0)]);
         assert_eq!(
-            coerce_to_vector("embedding", value, 3).expect("coerces"),
+            coerce_to_vector("embedding", value, 3, false).expect("coerces"),
             SqlValue::Array(vec![
                 SqlValue::Float(1.0),
                 SqlValue::Float(0.5),
@@ -161,7 +168,7 @@ mod tests {
     fn a_string_element_is_refused_naming_the_column() {
         for text in ["abc", "0.1"] {
             let value = SqlValue::Array(vec![decimal("0.1"), SqlValue::String(text.into())]);
-            let error = coerce_to_vector("embedding", value, 2).expect_err("refused");
+            let error = coerce_to_vector("embedding", value, 2, false).expect_err("refused");
             assert_eq!(
                 error,
                 SqlError::VectorElementNotNumeric {
@@ -182,7 +189,7 @@ mod tests {
         ] {
             let value = SqlValue::Array(vec![element]);
             assert!(matches!(
-                coerce_to_vector("embedding", value, 1),
+                coerce_to_vector("embedding", value, 1, false),
                 Err(SqlError::VectorElementNotNumeric { .. })
             ));
         }
@@ -192,7 +199,7 @@ mod tests {
     fn an_element_past_the_f32_range_is_refused() {
         let value = SqlValue::Array(vec![SqlValue::Float(1e39)]);
         assert!(matches!(
-            coerce_to_vector("embedding", value, 1),
+            coerce_to_vector("embedding", value, 1, false),
             Err(SqlError::FloatOutOfRange { .. })
         ));
     }
@@ -205,7 +212,7 @@ mod tests {
             SqlValue::Bytes(vec![0; 8]),
         ] {
             assert_eq!(
-                coerce_to_vector("embedding", value.clone(), 2).expect("passes"),
+                coerce_to_vector("embedding", value.clone(), 2, false).expect("passes"),
                 value
             );
         }
@@ -228,6 +235,19 @@ mod tests {
         assert_eq!(
             declared_vector_dim(&column(SqlDataType::String, None)),
             None
+        );
+    }
+
+    #[test]
+    fn null_elements_allowed_only_while_describing() {
+        let value = SqlValue::Array(vec![SqlValue::Null, SqlValue::Float(1.0)]);
+        assert!(matches!(
+            coerce_to_vector("embedding", value.clone(), 2, false),
+            Err(SqlError::VectorElementNotNumeric { .. })
+        ));
+        assert_eq!(
+            coerce_to_vector("embedding", value, 2, true).expect("Describe admits NULL"),
+            SqlValue::Array(vec![SqlValue::Float(0.0), SqlValue::Float(1.0)])
         );
     }
 }

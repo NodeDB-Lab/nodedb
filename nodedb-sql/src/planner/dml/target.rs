@@ -277,13 +277,14 @@ pub(super) fn typed_rows(
     rows_ast: &[ast::Parens<Vec<ast::Expr>>],
     catalog: &dyn SqlCatalog,
 ) -> Result<TypedRows> {
-    let mut rows = convert_value_cells(columns, rows_ast, &catalog.crs_context())?;
+    let describing = catalog.is_describing();
+    let mut rows = convert_value_cells(columns, rows_ast, &catalog.crs_context(), describing)?;
     for (column, _) in rows.iter().flatten() {
         crate::valid_time::check_write_column(&info.name, info.bitemporal, column)?;
     }
-    let valid_time = crate::valid_time::extract_valid_cell_rows(&info.name, &mut rows)?;
+    let valid_time = crate::valid_time::extract_valid_cell_rows(&info.name, &mut rows, describing)?;
     let (mut rows, volatile_defaults) = materialize_defaults_in_rows(&info.columns, rows, catalog)?;
-    coerce_and_check_rows(info, &mut rows)?;
+    coerce_and_check_rows(info, &mut rows, describing)?;
     Ok(TypedRows {
         rows,
         volatile_defaults,
