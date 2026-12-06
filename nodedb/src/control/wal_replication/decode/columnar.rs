@@ -4,8 +4,31 @@
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::DatabaseId;
-use nodedb_physical::physical_plan::{ColumnarOp, RefreshCut, TimeseriesOp, UpdateValue};
+use nodedb_physical::physical_plan::{
+    ColumnarOp, RefreshCut, ReturningSpec, TimeseriesOp, UpdateValue,
+};
 use nodedb_types::RlsWriteCheck;
+
+/// Wire fields needed to reconstruct a `ColumnarOp::Update` or `Delete`.
+pub(super) struct ColumnarBulkDmlWire<'a> {
+    pub collection: &'a str,
+    pub filters: &'a [u8],
+    pub is_update: bool,
+    pub updates: &'a [(String, UpdateValue)],
+    pub returning: Option<ReturningSpec>,
+    pub rls_filters: &'a [u8],
+}
+
+/// Wire fields needed to reconstruct a `ColumnarOp::ResolvedUpdate` or
+/// `ResolvedDelete`.
+pub(super) struct ColumnarBulkDmlResolvedWire<'a> {
+    pub collection: &'a str,
+    pub is_update: bool,
+    pub rows: &'a [super::super::types::ColumnarResolvedRow],
+    pub provenance: Option<nodedb_types::sync::wire::SyncProvenance>,
+    pub returning: Option<ReturningSpec>,
+    pub rls_filters: &'a [u8],
+}
 
 /// Reconstruct a `ColumnarOp::Truncate` plan. Same idempotent-replay
 /// contract as `kv::truncate`: whole-collection clear, no surrogate binding.
@@ -79,29 +102,30 @@ pub(super) fn timeseries_aggregate_refresh(
 /// carries the already-decided rows rather than a predicate.
 pub(super) fn bulk_dml(
     database_id: DatabaseId,
-    collection: &str,
-    filters: &[u8],
-    is_update: bool,
-    updates: &[(String, UpdateValue)],
+    wire: ColumnarBulkDmlWire<'_>,
 ) -> crate::Result<PhysicalPlan> {
     let collection =
-        nodedb_types::QualifiedCollection::from_stored(database_id, collection.to_owned())?;
-    if is_update {
+        nodedb_types::QualifiedCollection::from_stored(database_id, wire.collection.to_owned())?;
+    if wire.is_update {
         Ok(PhysicalPlan::Columnar(ColumnarOp::Update {
             collection,
-            filters: filters.to_vec(),
-            updates: updates.to_vec(),
+            filters: wire.filters.to_vec(),
+            updates: wire.updates.to_vec(),
             system_from: None,
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: wire.returning,
+            rls_filters: wire.rls_filters.to_vec(),
         }))
     } else {
         Ok(PhysicalPlan::Columnar(ColumnarOp::Delete {
             collection,
-            filters: filters.to_vec(),
+            filters: wire.filters.to_vec(),
             system_from: None,
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: wire.returning,
+            rls_filters: wire.rls_filters.to_vec(),
         }))
     }
 }
@@ -122,17 +146,16 @@ pub(super) fn bulk_dml(
 /// delete on it. An update never carries one.
 pub(super) fn bulk_dml_resolved(
     database_id: DatabaseId,
-    collection: &str,
-    is_update: bool,
-    rows: &[super::super::types::ColumnarResolvedRow],
-    provenance: Option<nodedb_types::sync::wire::SyncProvenance>,
+    wire: ColumnarBulkDmlResolvedWire<'_>,
 ) -> crate::Result<PhysicalPlan> {
+    let collection = wire.collection;
+    let provenance = wire.provenance;
     let decode_value = |bytes: &[u8]| -> crate::Result<nodedb_types::Value> {
         nodedb_types::value_from_msgpack(bytes).map_err(|e| crate::Error::Internal {
             detail: format!("columnar resolved dml row decode failed: {e}"),
         })
     };
-    if is_update {
+    if wire.is_update {
         if provenance.is_some() {
             return Err(crate::Error::Internal {
                 detail: format!(
@@ -141,8 +164,8 @@ pub(super) fn bulk_dml_resolved(
                 ),
             });
         }
-        let mut decoded = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut decoded = Vec::with_capacity(wire.rows.len());
+        for row in wire.rows {
             let pk = decode_value(&row.pk_msgpack)?;
             let new_row = match decode_value(&row.new_row_msgpack)? {
                 nodedb_types::Value::Array(values) => values,
@@ -164,9 +187,12 @@ pub(super) fn bulk_dml_resolved(
             rows: decoded,
             system_from: None,
             rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
+            returning: wire.returning,
+            rls_filters: wire.rls_filters.to_vec(),
         }))
     } else {
-        let pks = rows
+        let pks = wire
+            .rows
             .iter()
             .map(|row| decode_value(&row.pk_msgpack))
             .collect::<crate::Result<Vec<_>>>()?;
@@ -179,6 +205,8 @@ pub(super) fn bulk_dml_resolved(
             system_from: None,
             rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
             provenance,
+            returning: wire.returning,
+            rls_filters: wire.rls_filters.to_vec(),
         }))
     }
 }
@@ -298,6 +326,8 @@ mod tests {
             system_from: None,
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             provenance: Some(sync_provenance()),
+            returning: None,
+            rls_filters: Vec::new(),
         });
         let PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
             pks: decoded_pks,
@@ -309,6 +339,106 @@ mod tests {
         };
         assert_eq!(decoded_pks, pks);
         assert_eq!(provenance, Some(sync_provenance()));
+    }
+
+    #[test]
+    fn columnar_bulk_dml_round_trips_returning_and_rls_filters() {
+        let spec = ReturningSpec {
+            columns: nodedb_physical::physical_plan::ReturningColumns::Named(vec![
+                nodedb_physical::physical_plan::ReturningItem::Column {
+                    name: "id".to_string(),
+                    alias: None,
+                },
+            ]),
+            precommit: None,
+        };
+        let rls_filters = vec![10, 20, 30];
+
+        let update = PhysicalPlan::Columnar(ColumnarOp::Update {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cols"),
+            filters: vec![1, 2],
+            updates: Vec::new(),
+            system_from: None,
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            system_time: nodedb_types::SystemTimeScope::Current,
+            returning: Some(spec.clone()),
+            rls_filters: rls_filters.clone(),
+        });
+        let PhysicalPlan::Columnar(ColumnarOp::Update {
+            returning,
+            rls_filters: decoded_filters,
+            ..
+        }) = round_trip(&update)
+        else {
+            panic!("decoded to the wrong shape");
+        };
+        assert_eq!(returning, Some(spec.clone()));
+        assert_eq!(decoded_filters, rls_filters);
+
+        let delete = PhysicalPlan::Columnar(ColumnarOp::Delete {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cols"),
+            filters: vec![3, 4],
+            system_from: None,
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            system_time: nodedb_types::SystemTimeScope::Current,
+            returning: Some(spec.clone()),
+            rls_filters: rls_filters.clone(),
+        });
+        let PhysicalPlan::Columnar(ColumnarOp::Delete {
+            returning,
+            rls_filters: decoded_filters,
+            ..
+        }) = round_trip(&delete)
+        else {
+            panic!("decoded to the wrong shape");
+        };
+        assert_eq!(returning, Some(spec.clone()));
+        assert_eq!(decoded_filters, rls_filters);
+
+        let resolved_update = PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cols"),
+            rows: vec![(
+                nodedb_types::Value::Integer(1),
+                vec![
+                    nodedb_types::Value::Integer(1),
+                    nodedb_types::Value::String("x".into()),
+                ],
+            )],
+            system_from: None,
+            rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
+            returning: Some(spec.clone()),
+            rls_filters: rls_filters.clone(),
+        });
+        let PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+            returning,
+            rls_filters: decoded_filters,
+            ..
+        }) = round_trip(&resolved_update)
+        else {
+            panic!("decoded to the wrong shape");
+        };
+        assert_eq!(returning, Some(spec.clone()));
+        assert_eq!(decoded_filters, rls_filters);
+
+        let resolved_delete = PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "cols"),
+            pks: vec![nodedb_types::Value::Integer(1)],
+            system_from: None,
+            rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
+            provenance: None,
+            returning: Some(spec.clone()),
+            rls_filters: rls_filters.clone(),
+        });
+        let PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+            returning,
+            rls_filters: decoded_filters,
+            ..
+        }) = round_trip(&resolved_delete)
+        else {
+            panic!("decoded to the wrong shape");
+        };
+        assert_eq!(returning, Some(spec));
+        assert_eq!(decoded_filters, rls_filters);
     }
 
     #[test]

@@ -1643,6 +1643,8 @@ mod tests {
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                returning: None,
+                rls_filters: Vec::new(),
             }),
             PhysicalPlan::Columnar(ColumnarOp::Delete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -1650,12 +1652,16 @@ mod tests {
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                returning: None,
+                rls_filters: Vec::new(),
             }),
             PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
                 rows: Vec::new(),
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: Vec::new(),
             }),
             PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -1663,6 +1669,8 @@ mod tests {
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
                 provenance: None,
+                returning: None,
+                rls_filters: Vec::new(),
             }),
             PhysicalPlan::Columnar(ColumnarOp::MaterializeScan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

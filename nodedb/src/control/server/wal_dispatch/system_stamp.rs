@@ -227,6 +227,8 @@ mod tests {
                 system_from,
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                returning: None,
+                rls_filters: Vec::new(),
             })
         };
         let stamp = |plan: &PhysicalPlan| {
@@ -272,6 +274,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
         stamp_system_ordinals(&mut local, &clock, None);
         let fixed = stamp(&local).expect("stamped");
@@ -284,6 +288,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             provenance: None,
+            returning: None,
+            rls_filters: Vec::new(),
         });
         stamp_system_ordinals(&mut replicated, &clock, Some(leader));
         assert_eq!(stamp(&replicated), Some(leader));

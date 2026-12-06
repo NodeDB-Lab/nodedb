@@ -388,6 +388,8 @@ mod tests {
                 filter_bytes: &[],
                 system_from,
                 rls_write_check: &RlsWriteCheck::already_decided_elsewhere(),
+                returning: None,
+                rls_filters: &[],
             },
             &updates,
             None,
@@ -523,6 +525,8 @@ mod tests {
                 filter_bytes: &[],
                 system_from,
                 rls_write_check: &RlsWriteCheck::already_decided_elsewhere(),
+                returning: None,
+                rls_filters: &[],
             },
             None,
         );

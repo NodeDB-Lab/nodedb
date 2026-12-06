@@ -154,6 +154,8 @@ impl CoreLoop {
                 system_from: record.system_from,
                 rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
                 system_time: nodedb_types::SystemTimeScope::Current,
+                returning: None,
+                rls_filters: Vec::new(),
             })
         } else {
             PhysicalPlan::Columnar(ColumnarOp::Delete {
@@ -162,6 +164,8 @@ impl CoreLoop {
                 system_from: record.system_from,
                 rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
                 system_time: nodedb_types::SystemTimeScope::Current,
+                returning: None,
+                rls_filters: Vec::new(),
             })
         };
         let task = Self::replay_task(
@@ -195,6 +199,8 @@ impl CoreLoop {
                     // same version keys.
                     system_from: record.system_from,
                     rls_write_check: &replay_check,
+                    returning: None,
+                    rls_filters: &[],
                 },
                 &updates,
                 recording.then_some(&mut undo),
@@ -208,6 +214,8 @@ impl CoreLoop {
                     // The stamp the live delete's tombstones took.
                     system_from: record.system_from,
                     rls_write_check: &replay_check,
+                    returning: None,
+                    rls_filters: &[],
                 },
                 recording.then_some(&mut undo),
             )
@@ -358,6 +366,8 @@ impl CoreLoop {
                 rows: rows.clone(),
                 system_from: record.system_from,
                 rls_write_check: replay_check.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
             });
             let task = Self::replay_task(
                 tid,
@@ -368,10 +378,14 @@ impl CoreLoop {
             );
             self.execute_columnar_resolved_update(
                 &task,
-                &record.collection,
-                &rows,
-                record.system_from,
-                &replay_check,
+                crate::data::executor::handlers::columnar_resolved_mutation::ColumnarResolvedUpdate {
+                    collection: &record.collection,
+                    rows: &rows,
+                    system_from: record.system_from,
+                    rls_write_check: &replay_check,
+                    returning: None,
+                    rls_filters: &[],
+                },
                 None,
             )
         } else {
@@ -400,6 +414,8 @@ impl CoreLoop {
                 system_from: record.system_from,
                 rls_write_check: replay_check.clone(),
                 provenance: record.provenance.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
             });
             let task = Self::replay_task(
                 tid,
@@ -420,10 +436,13 @@ impl CoreLoop {
                 ),
                 None => self.execute_columnar_resolved_delete(
                     &task,
-                    &record.collection,
-                    &pks,
-                    record.system_from,
-                    &replay_check,
+                    crate::data::executor::handlers::columnar_resolved_mutation::ColumnarResolvedDelete {
+                        collection: &record.collection,
+                        pks: &pks,
+                        system_from: record.system_from,
+                        returning: None,
+                        rls_filters: &[],
+                    },
                     None,
                 ),
             }
@@ -611,6 +630,8 @@ mod tests {
             system_from: None,
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
         let outcome = wal_append_if_write(
             &wal,
@@ -647,6 +668,8 @@ mod tests {
             system_from: None,
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
         let outcome = wal_append_if_write(
             &wal,
@@ -672,6 +695,8 @@ mod tests {
             system_from: None,
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
 
         let records = append_via_autocommit(&[insert, delete]);
@@ -708,6 +733,8 @@ mod tests {
             system_from: None,
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
 
         let records = append_via_autocommit(&[insert, update]);
@@ -748,6 +775,8 @@ mod tests {
             system_from: None,
             rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
 
         let records = append_via_autocommit(&[insert, update]);

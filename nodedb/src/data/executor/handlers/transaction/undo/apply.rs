@@ -825,6 +825,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
 
         let task = make_default_task();
@@ -860,6 +862,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
 
         let task = make_default_task();

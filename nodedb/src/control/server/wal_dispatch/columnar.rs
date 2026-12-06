@@ -72,6 +72,8 @@ pub(super) fn wal_append_columnar_op(
             system_from,
             rls_write_check: _,
             system_time,
+            returning: _,
+            rls_filters: _,
         } => {
             // Replay re-executes the predicate over the current state, so a
             // record carries a current-state match only.
@@ -97,6 +99,8 @@ pub(super) fn wal_append_columnar_op(
             system_from,
             rls_write_check: _,
             system_time,
+            returning: _,
+            rls_filters: _,
         } => {
             require_current_match(collection.as_str(), system_time)?;
             // Mirrors the `Update` arm above; delete is idempotent (mark +
@@ -117,6 +121,8 @@ pub(super) fn wal_append_columnar_op(
             rows,
             system_from,
             rls_write_check: _,
+            returning: _,
+            rls_filters: _,
         } => {
             // Rows the Control Plane already resolved and decided against the
             // write policy, so the durable record carries the exact images,
@@ -138,6 +144,8 @@ pub(super) fn wal_append_columnar_op(
             system_from,
             rls_write_check: _,
             provenance,
+            returning: _,
+            rls_filters: _,
         } => {
             // A sync delete's record carries its provenance, so replay passes
             // the frame through the gate and restores the stream's mark.

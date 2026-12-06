@@ -610,6 +610,10 @@ pub enum ReplicatedWrite {
         filters: Vec<u8>,
         is_update: bool,
         updates: Vec<(String, nodedb_physical::physical_plan::UpdateValue)>,
+        /// See `PointPut::returning`.
+        returning: Option<Vec<u8>>,
+        /// See `PointPut::rls_filters`.
+        rls_filters: Vec<u8>,
     },
     CrdtImportCollection {
         tenant_id: u64,
@@ -815,6 +819,10 @@ pub enum ReplicatedWrite {
         /// Sync provenance of a Lite delete frame, encoded as zerompk bytes.
         /// Every replica gates the delete on it. `None` for any other write.
         provenance: Option<Vec<u8>>,
+        /// See `PointPut::returning`.
+        returning: Option<Vec<u8>>,
+        /// See `PointPut::rls_filters`.
+        rls_filters: Vec<u8>,
     },
 
     /// Columnar or spatial `TRUNCATE`: every replica clears the collection's

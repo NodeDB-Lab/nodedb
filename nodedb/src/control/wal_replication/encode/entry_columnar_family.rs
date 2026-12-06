@@ -65,10 +65,17 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             system_from: _,
             rls_write_check,
             system_time,
+            returning,
+            rls_filters,
         } => {
             refuse_governed_predicate_dml(collection.as_str(), rls_write_check)?;
             refuse_snapshot_predicate_dml(collection.as_str(), system_time)?;
-            columnar::bulk_delete(collection.as_str(), filters)
+            columnar::bulk_delete(
+                collection.as_str(),
+                filters,
+                encode_returning(returning),
+                rls_filters,
+            )
         }
         ColumnarOp::Update {
             collection,
@@ -79,10 +86,18 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             system_from: _,
             rls_write_check,
             system_time,
+            returning,
+            rls_filters,
         } => {
             refuse_governed_predicate_dml(collection.as_str(), rls_write_check)?;
             refuse_snapshot_predicate_dml(collection.as_str(), system_time)?;
-            columnar::bulk_update(collection.as_str(), filters, updates)
+            columnar::bulk_update(
+                collection.as_str(),
+                filters,
+                updates,
+                encode_returning(returning),
+                rls_filters,
+            )
         }
 
         // Already resolved: the wire shape carries the row set, never a
@@ -93,7 +108,14 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             // Not on the wire, as for `Update` above.
             system_from: _,
             rls_write_check: _,
-        } => columnar::bulk_resolved_update(collection.as_str(), rows)?,
+            returning,
+            rls_filters,
+        } => columnar::bulk_resolved_update(
+            collection.as_str(),
+            rows,
+            encode_returning(returning),
+            rls_filters,
+        )?,
         ColumnarOp::ResolvedDelete {
             collection,
             pks,
@@ -101,9 +123,15 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             system_from: _,
             rls_write_check: _,
             provenance,
-        } => {
-            columnar::bulk_resolved_delete(collection.as_str(), pks, encode_provenance(provenance))?
-        }
+            returning,
+            rls_filters,
+        } => columnar::bulk_resolved_delete(
+            collection.as_str(),
+            pks,
+            encode_provenance(provenance),
+            encode_returning(returning),
+            rls_filters,
+        )?,
 
         // Refused at injection under a write policy, so no predicate to
         // resolve; replicates as a plain whole-collection clear.

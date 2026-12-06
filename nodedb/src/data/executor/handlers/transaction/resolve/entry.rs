@@ -3199,6 +3199,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
         let delete = PhysicalPlan::Columnar(ColumnarOp::Delete {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "moves"),
@@ -3206,6 +3208,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
         for plan in [&update, &delete] {
             let staged = src.execute_stage_write(&make_stage_task(txn), TID, plan);
@@ -4570,6 +4574,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
         for plan in [&insert, &delete] {
             let staged = core.execute_stage_write(&make_stage_task(txn), TID, plan);

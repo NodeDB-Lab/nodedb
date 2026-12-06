@@ -225,6 +225,13 @@ pub enum ColumnarOp {
         /// merged on top. Only the match reads at this scope.
         #[serde(default)]
         system_time: SystemTimeScope,
+        /// When `Some`, return the stored post-update image of each modified
+        /// row projected per spec.
+        #[serde(default)]
+        returning: Option<ReturningSpec>,
+        /// Read filters gating the rows `returning` emits.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
     },
 
     /// Delete rows matching filter predicates.
@@ -249,6 +256,13 @@ pub enum ColumnarOp {
         /// See `ColumnarOp::Update::system_time`.
         #[serde(default)]
         system_time: SystemTimeScope,
+        /// When `Some`, return the pre-delete image of each removed row
+        /// projected per spec.
+        #[serde(default)]
+        returning: Option<ReturningSpec>,
+        /// Read filters gating the rows `returning` emits.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
     },
 
     /// Update rows the Control Plane already resolved to concrete images.
@@ -274,6 +288,13 @@ pub enum ColumnarOp {
         #[serde(default)]
         system_from: Option<i64>,
         rls_write_check: RlsWriteCheck,
+        /// When `Some`, return the stored post-update image of each modified
+        /// row projected per spec.
+        #[serde(default)]
+        returning: Option<ReturningSpec>,
+        /// Read filters gating the rows `returning` emits.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
     },
 
     /// Delete rows the Control Plane already resolved to concrete keys.
@@ -301,6 +322,13 @@ pub enum ColumnarOp {
         /// no current row instead of refusing the statement.
         #[serde(default)]
         provenance: Option<nodedb_types::sync::wire::SyncProvenance>,
+        /// When `Some`, return the pre-delete image of each removed row
+        /// projected per spec.
+        #[serde(default)]
+        returning: Option<ReturningSpec>,
+        /// Read filters gating the rows `returning` emits.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
     },
 
     /// Resolve a predicate UPDATE/DELETE to the concrete rows it would write,

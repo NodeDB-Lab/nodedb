@@ -120,6 +120,8 @@ fn a_columnar_update_doubling_a_row_past_the_limit_refuses() {
             filter_bytes: &[],
             system_from: None,
             rls_write_check: &check,
+            returning: None,
+            rls_filters: &[],
         },
         &[("s".to_string(), doubled)],
         None,

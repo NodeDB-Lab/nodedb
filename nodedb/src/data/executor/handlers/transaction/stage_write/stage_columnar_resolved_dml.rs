@@ -41,6 +41,7 @@ use nodedb_columnar::pk_index::encode_pk;
 use nodedb_types::value::Value;
 use nodedb_types::{RowIdentity, Surrogate, value_to_pk_string};
 
+use super::stage_returning::StageReturning;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
@@ -83,6 +84,7 @@ pub(in crate::data::executor) struct StageColumnarResolvedUpdateParams<'a> {
     /// resolved and the write policy admitted.
     pub rows: &'a [(Value, Vec<Value>)],
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
+    pub returning: Option<StageReturning<'a>>,
 }
 
 /// Routing identity + payload for a staged columnar `ResolvedDelete`.
@@ -92,6 +94,7 @@ pub(in crate::data::executor) struct StageColumnarResolvedDeleteParams<'a> {
     pub txn_id: TxnId,
     pub collection: &'a str,
     pub pks: &'a [Value],
+    pub returning: Option<StageReturning<'a>>,
 }
 
 impl CoreLoop {
@@ -111,10 +114,11 @@ impl CoreLoop {
             collection,
             rows,
             rls_write_check,
+            returning,
         } = params;
 
         if rows.is_empty() {
-            return self.stage_columnar_dml_response(task, 0);
+            return self.stage_columnar_dml_outcome(task, 0, returning, None, &[]);
         }
 
         let coll_key = (
@@ -122,6 +126,9 @@ impl CoreLoop {
             TenantId::new(tid),
             collection.to_string(),
         );
+        if self.is_empty_registered_columnar(&coll_key) {
+            return self.response_error(task, ErrorCode::OllpRetryRequired);
+        }
 
         let schema = match self.columnar_engine_schema(task, tid, txn_id, collection) {
             Ok(s) => s,
@@ -231,6 +238,11 @@ impl CoreLoop {
                 return self.response_error(task, e);
             }
         }
+        let post_images: Vec<Vec<Value>> = if returning.is_some() {
+            resolved.iter().map(|(_, _, r)| r.clone()).collect()
+        } else {
+            Vec::new()
+        };
         for (surrogate, identity, new_row) in resolved {
             let body = match nodedb_types::value_to_msgpack(&Value::Array(new_row)) {
                 Ok(b) => b,
@@ -248,13 +260,13 @@ impl CoreLoop {
             }
         }
 
-        self.stage_columnar_dml_response(task, affected)
+        self.stage_columnar_dml_outcome(task, affected, returning, Some(&schema), &post_images)
     }
 
     /// Stage a columnar `ResolvedDelete`: locate each shipped PK in the
     /// current BASE ∪ OVERLAY view and tombstone the surrogate it resolves
-    /// to. Returns `{"affected": N}` in the same shape
-    /// `execute_columnar_resolved_delete` returns for the autocommit path.
+    /// to. Returns `{"affected": N}` or `StagedReturningReply` when
+    /// `returning` is `Some`.
     ///
     /// Does not carry `rls_write_check`: a delete has no post-image to
     /// decide, and the Control Plane already decided the pre-image while
@@ -269,10 +281,11 @@ impl CoreLoop {
             txn_id,
             collection,
             pks,
+            returning,
         } = params;
 
         if pks.is_empty() {
-            return self.stage_columnar_dml_response(task, 0);
+            return self.stage_columnar_dml_outcome(task, 0, returning, None, &[]);
         }
 
         let coll_key = (
@@ -280,6 +293,9 @@ impl CoreLoop {
             TenantId::new(tid),
             collection.to_string(),
         );
+        if self.is_empty_registered_columnar(&coll_key) {
+            return self.response_error(task, ErrorCode::OllpRetryRequired);
+        }
 
         let schema = match self.columnar_engine_schema(task, tid, txn_id, collection) {
             Ok(s) => s,
@@ -299,19 +315,25 @@ impl CoreLoop {
             Err(resp) => return resp,
         };
 
-        let mut by_pk: HashMap<Vec<u8>, u32> = HashMap::with_capacity(matched.len());
-        for (surrogate, row) in &matched {
-            match key_columns.key_of(row, collection) {
-                Ok(key) => by_pk.insert(encode_pk(&key), *surrogate),
+        let mut by_pk: HashMap<Vec<u8>, (u32, Vec<Value>)> = HashMap::with_capacity(matched.len());
+        for (surrogate, row) in matched {
+            let pk_bytes = match key_columns.key_of(&row, collection) {
+                Ok(key) => encode_pk(&key),
                 Err(e) => return self.response_error(task, e),
             };
+            by_pk.insert(pk_bytes, (surrogate, row));
         }
 
         // Drift check BEFORE tombstoning anything: every shipped PK must
         // resolve to a surrogate in the current in-transaction view.
         let mut surrogates: Vec<(u32, RowIdentity)> = Vec::with_capacity(pks.len());
+        let mut pre_images: Vec<Vec<Value>> = if returning.is_some() {
+            Vec::with_capacity(pks.len())
+        } else {
+            Vec::new()
+        };
         for pk in pks {
-            let Some(surrogate) = by_pk.get(&encode_pk(pk)).copied() else {
+            let Some((surrogate, row)) = by_pk.remove(&encode_pk(pk)) else {
                 return self.response_error(task, ErrorCode::OllpRetryRequired);
             };
             let identity = match resolved_pk_identity(collection, pk, surrogate) {
@@ -319,6 +341,9 @@ impl CoreLoop {
                 Err(e) => return self.response_error(task, e),
             };
             surrogates.push((surrogate, identity));
+            if returning.is_some() {
+                pre_images.push(row);
+            }
         }
 
         let affected = surrogates.len();
@@ -337,7 +362,7 @@ impl CoreLoop {
             }
         }
 
-        self.stage_columnar_dml_response(task, affected)
+        self.stage_columnar_dml_outcome(task, affected, returning, Some(&schema), &pre_images)
     }
 
     /// Resolve the CURRENT in-transaction view (BASE ∪ OVERLAY, via

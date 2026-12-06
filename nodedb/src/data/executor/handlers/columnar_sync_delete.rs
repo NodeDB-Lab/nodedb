@@ -77,13 +77,15 @@ impl CoreLoop {
         );
 
         if !present.is_empty() {
-            let check = nodedb_types::RlsWriteCheck::already_decided_elsewhere();
             let response = self.execute_columnar_resolved_delete(
                 task,
-                collection,
-                &present,
-                system_from,
-                &check,
+                crate::data::executor::handlers::columnar_resolved_mutation::ColumnarResolvedDelete {
+                    collection,
+                    pks: &present,
+                    system_from,
+                    returning: None,
+                    rls_filters: &[],
+                },
                 None,
             );
             if response.status != Status::Ok {
@@ -543,19 +545,23 @@ mod tests {
                 filter_bytes: &filter_bytes,
                 system_from: None,
                 rls_write_check: &RlsWriteCheck::already_decided_elsewhere(),
+                returning: None,
+                rls_filters: &[],
             },
             None,
         );
         assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
         assert_eq!(live_rows(&core, COMPOSITE), 1);
 
-        let check = RlsWriteCheck::already_decided_elsewhere();
         let response = core.execute_columnar_resolved_delete(
             &task,
-            COMPOSITE,
-            &[composite_key("us", 1)],
-            None,
-            &check,
+            crate::data::executor::handlers::columnar_resolved_mutation::ColumnarResolvedDelete {
+                collection: COMPOSITE,
+                pks: &[composite_key("us", 1)],
+                system_from: None,
+                returning: None,
+                rls_filters: &[],
+            },
             None,
         );
         assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
@@ -573,23 +579,28 @@ mod tests {
             vec![single_row(1), single_row(2)],
         );
         let task = make_default_task();
-        let check = RlsWriteCheck::already_decided_elsewhere();
         let response = core.execute_columnar_resolved_delete(
             &task,
-            SINGLE,
-            &[Value::Integer(2)],
-            None,
-            &check,
+            crate::data::executor::handlers::columnar_resolved_mutation::ColumnarResolvedDelete {
+                collection: SINGLE,
+                pks: &[Value::Integer(2)],
+                system_from: None,
+                returning: None,
+                rls_filters: &[],
+            },
             None,
         );
         assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
         assert_eq!(live_rows(&core, SINGLE), 1);
         let missing = core.execute_columnar_resolved_delete(
             &task,
-            SINGLE,
-            &[Value::Integer(2)],
-            None,
-            &check,
+            crate::data::executor::handlers::columnar_resolved_mutation::ColumnarResolvedDelete {
+                collection: SINGLE,
+                pks: &[Value::Integer(2)],
+                system_from: None,
+                returning: None,
+                rls_filters: &[],
+            },
             None,
         );
         assert_eq!(

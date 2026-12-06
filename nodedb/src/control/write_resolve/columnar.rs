@@ -12,7 +12,7 @@ use nodedb_types::{RlsWriteCheck, Value};
 use crate::bridge::envelope::{PhysicalPlan, Status};
 use crate::control::maintenance::clone_materializer::dispatch_resolve_pass;
 use crate::control::state::SharedState;
-use nodedb_physical::physical_plan::ColumnarOp;
+use nodedb_physical::physical_plan::{ColumnarOp, ReturningSpec};
 
 use super::resolved_rows::ResolvedRows;
 use super::resolver::{EngineWriteResolver, WriteResolveContext};
@@ -26,12 +26,16 @@ pub struct ColumnarWriteResolver {
     updates: Vec<(String, nodedb_physical::physical_plan::UpdateValue)>,
     is_update: bool,
     rls_write_check: RlsWriteCheck,
+    returning: Option<ReturningSpec>,
+    rls_filters: Vec<u8>,
 }
 
 /// The resolver for `op`, or `None` when it carries no live write predicate.
 /// Exhaustive over `ColumnarOp` — a new op fails to compile here.
 pub(super) fn resolver_for_columnar_op(op: &ColumnarOp) -> Option<Box<dyn EngineWriteResolver>> {
-    let (collection, filters, updates, is_update, rls_write_check) = match op {
+    let (collection, filters, updates, is_update, rls_write_check, returning, rls_filters) =
+        match op
+    {
         // The resolve reads the current state. A block's predicate write
         // stages and is never resolved here.
         ColumnarOp::Update {
@@ -41,14 +45,34 @@ pub(super) fn resolver_for_columnar_op(op: &ColumnarOp) -> Option<Box<dyn Engine
             system_from: _,
             rls_write_check,
             system_time: _,
-        } => (collection, filters, Some(updates), true, rls_write_check),
+            returning,
+            rls_filters,
+        } => (
+            collection,
+            filters,
+            Some(updates),
+            true,
+            rls_write_check,
+            returning,
+            rls_filters,
+        ),
         ColumnarOp::Delete {
             collection,
             filters,
             system_from: _,
             rls_write_check,
             system_time: _,
-        } => (collection, filters, None, false, rls_write_check),
+            returning,
+            rls_filters,
+        } => (
+            collection,
+            filters,
+            None,
+            false,
+            rls_write_check,
+            returning,
+            rls_filters,
+        ),
         ColumnarOp::Insert { .. }
         | ColumnarOp::Scan { .. }
         | ColumnarOp::ResolvedUpdate { .. }
@@ -67,6 +91,8 @@ pub(super) fn resolver_for_columnar_op(op: &ColumnarOp) -> Option<Box<dyn Engine
         updates: updates.cloned().unwrap_or_default(),
         is_update,
         rls_write_check: rls_write_check.clone(),
+        returning: returning.clone(),
+        rls_filters: rls_filters.clone(),
     }))
 }
 
@@ -139,6 +165,8 @@ impl EngineWriteResolver for ColumnarWriteResolver {
                 rows,
                 system_from: None,
                 rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
+                returning: self.returning.clone(),
+                rls_filters: self.rls_filters.clone(),
             },
             ResolvedRows::Delete(pks) => ColumnarOp::ResolvedDelete {
                 collection: self.collection.clone(),
@@ -146,6 +174,8 @@ impl EngineWriteResolver for ColumnarWriteResolver {
                 system_from: None,
                 rls_write_check: RlsWriteCheck::decided_earlier_in_request(),
                 provenance: None,
+                returning: self.returning.clone(),
+                rls_filters: self.rls_filters.clone(),
             },
             ResolvedRows::Kv { .. }
             | ResolvedRows::Document { .. }
@@ -161,5 +191,83 @@ impl EngineWriteResolver for ColumnarWriteResolver {
                 });
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::{
+        DatabaseId, QualifiedCollection, ReturningColumns, ReturningItem, SystemTimeScope,
+    };
+
+    use super::*;
+
+    #[test]
+    fn resolver_preserves_returning_and_rls_filters_on_resolved_ops() {
+        let spec = ReturningSpec {
+            columns: ReturningColumns::Named(vec![ReturningItem::Column {
+                name: "id".to_string(),
+                alias: None,
+            }]),
+            precommit: None,
+        };
+        let rls_filters = vec![1, 2, 3];
+        let write_check = RlsWriteCheck::Predicate(vec![4, 5, 6]);
+        let collection = QualifiedCollection::new(DatabaseId::DEFAULT, "items");
+
+        let update_op = ColumnarOp::Update {
+            collection: collection.clone(),
+            filters: Vec::new(),
+            updates: Vec::new(),
+            system_from: None,
+            rls_write_check: write_check.clone(),
+            system_time: SystemTimeScope::Current,
+            returning: Some(spec.clone()),
+            rls_filters: rls_filters.clone(),
+        };
+        let resolver = resolver_for_columnar_op(&update_op).expect("update resolver");
+        let resolved = resolver
+            .apply(ResolvedRows::Update(Vec::new()))
+            .expect("apply update");
+        match resolved {
+            PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+                returning,
+                rls_filters: filters,
+                rls_write_check,
+                ..
+            }) => {
+                assert_eq!(returning, Some(spec.clone()));
+                assert_eq!(filters, rls_filters);
+                assert_eq!(rls_write_check, RlsWriteCheck::decided_earlier_in_request());
+            }
+            other => panic!("expected ResolvedUpdate, got {other:?}"),
+        }
+
+        let delete_op = ColumnarOp::Delete {
+            collection,
+            filters: Vec::new(),
+            system_from: None,
+            rls_write_check: write_check,
+            system_time: SystemTimeScope::Current,
+            returning: Some(spec.clone()),
+            rls_filters: rls_filters.clone(),
+        };
+        let resolver = resolver_for_columnar_op(&delete_op).expect("delete resolver");
+        let resolved = resolver
+            .apply(ResolvedRows::Delete(Vec::new()))
+            .expect("apply delete");
+        match resolved {
+            PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+                returning,
+                rls_filters: filters,
+                rls_write_check,
+                ..
+            }) => {
+                assert_eq!(returning, Some(spec));
+                assert_eq!(filters, rls_filters);
+                assert_eq!(rls_write_check, RlsWriteCheck::decided_earlier_in_request());
+            }
+            other => panic!("expected ResolvedDelete, got {other:?}"),
+        }
     }
 }

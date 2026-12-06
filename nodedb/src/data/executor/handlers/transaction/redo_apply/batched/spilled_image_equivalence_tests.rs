@@ -163,6 +163,8 @@ fn build_spilled_redo() -> RedoRecord {
         system_from: None,
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         system_time: nodedb_types::SystemTimeScope::Current,
+        returning: None,
+        rls_filters: Vec::new(),
     });
     let swap_b = PhysicalPlan::Columnar(ColumnarOp::Update {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, COL),
@@ -180,6 +182,8 @@ fn build_spilled_redo() -> RedoRecord {
         system_from: None,
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         system_time: nodedb_types::SystemTimeScope::Current,
+        returning: None,
+        rls_filters: Vec::new(),
     });
     let col_delete = PhysicalPlan::Columnar(ColumnarOp::Delete {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, COL),
@@ -202,6 +206,8 @@ fn build_spilled_redo() -> RedoRecord {
         system_from: None,
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         system_time: nodedb_types::SystemTimeScope::Current,
+        returning: None,
+        rls_filters: Vec::new(),
     });
     let inserted_rows: Vec<Value> = (9..=20i64)
         .map(|n| col_row_obj(&format!("ins_{n:02}"), n, n * 10))

@@ -312,18 +312,51 @@ pub(super) fn returning_target(plan: &PhysicalPlan) -> Option<ReturningTarget<'_
             )),
             _ => None,
         },
-        PhysicalPlan::Columnar(ColumnarOp::Insert {
-            collection,
-            returning: Some(spec),
-            rls_filters,
-            ..
-        }) => Some(ReturningTarget::new(
-            spec,
-            rls_filters,
-            collection.as_str(),
-            RowEngine::Columnar,
-            After,
-        )),
+        PhysicalPlan::Columnar(op) => match op {
+            ColumnarOp::Insert {
+                collection,
+                returning: Some(spec),
+                rls_filters,
+                ..
+            }
+            | ColumnarOp::Update {
+                collection,
+                returning: Some(spec),
+                rls_filters,
+                ..
+            }
+            | ColumnarOp::ResolvedUpdate {
+                collection,
+                returning: Some(spec),
+                rls_filters,
+                ..
+            } => Some(ReturningTarget::new(
+                spec,
+                rls_filters,
+                collection.as_str(),
+                RowEngine::Columnar,
+                After,
+            )),
+            ColumnarOp::Delete {
+                collection,
+                returning: Some(spec),
+                rls_filters,
+                ..
+            }
+            | ColumnarOp::ResolvedDelete {
+                collection,
+                returning: Some(spec),
+                rls_filters,
+                ..
+            } => Some(ReturningTarget::new(
+                spec,
+                rls_filters,
+                collection.as_str(),
+                RowEngine::Columnar,
+                Before,
+            )),
+            _ => None,
+        },
         PhysicalPlan::Timeseries(TimeseriesOp::Ingest {
             collection,
             returning: Some(spec),
@@ -337,8 +370,7 @@ pub(super) fn returning_target(plan: &PhysicalPlan) -> Option<ReturningTarget<'_
             After,
         )),
         // No other plan of these engines carries `RETURNING`.
-        PhysicalPlan::Columnar(_)
-        | PhysicalPlan::Timeseries(_)
+        PhysicalPlan::Timeseries(_)
         | PhysicalPlan::Graph(_)
         | PhysicalPlan::Text(_)
         | PhysicalPlan::Spatial(_)

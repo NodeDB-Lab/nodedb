@@ -34,6 +34,9 @@ pub(in crate::data::executor) struct ColumnarUpdateOutcome {
     pub inserted_pks: Vec<Vec<u8>>,
     pub displaced: Vec<(Vec<u8>, RowLocation)>,
     pub restored: Vec<(Vec<u8>, RowLocation)>,
+    /// Post-update row images in apply order, with any `_ts_system` stamp
+    /// already installed.
+    pub post_images: Vec<Vec<Value>>,
 }
 
 /// How [`CoreLoop::apply_columnar_delete_pks`] removes a key.
@@ -164,6 +167,7 @@ impl CoreLoop {
             inserted_pks: Vec::new(),
             displaced: Vec::new(),
             restored: Vec::new(),
+            post_images: Vec::new(),
         };
         let mut spatial_removed: Vec<RemovedSpatialEntry> = Vec::new();
         let mut geometry_delta = GeometryIndexDelta::default();
@@ -355,6 +359,7 @@ impl CoreLoop {
             push_removed_spatial_undo(log, spatial_removed);
             Self::push_geometry_index_undo(log, geometry_delta);
         }
+        outcome.post_images = rows.iter().map(|(_, new_row)| new_row.clone()).collect();
         Ok(outcome)
     }
 

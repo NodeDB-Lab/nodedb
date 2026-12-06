@@ -541,6 +541,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
         let meta = extract_write_metadata(&plan, TenantId::new(1));
         assert_eq!(
