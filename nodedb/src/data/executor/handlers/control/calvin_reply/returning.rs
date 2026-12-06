@@ -25,7 +25,7 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_write::row_values_to_user_object;
 use crate::data::executor::handlers::timeseries::StampedIngest;
 use crate::data::executor::handlers::transaction::overlay::{
-    Staged, TouchedSlot, decode_staged_row,
+    Staged, TouchedSlot, TxnOverlay, decode_staged_row,
 };
 use crate::data::executor::response_codec::StagedPlanImages;
 use crate::data::executor::task::ExecutionTask;
@@ -101,6 +101,13 @@ impl CoreLoop {
         let chained =
             matches!(target.engine, RowEngine::Document) && self.hash_chained(&coll_key)?;
         let rows = match (target.image, target.engine) {
+            (ReplyImage::Before, RowEngine::Columnar) => self.calvin_columnar_before_rows(
+                txn_id,
+                &coll_key,
+                target.collection,
+                &slots,
+                overlay,
+            )?,
             (ReplyImage::Before, _) => {
                 let rows =
                     self.calvin_removed_rows(&at, target, &slots, overlay.base_visible(&coll_key))?;
@@ -141,30 +148,7 @@ impl CoreLoop {
                 self.calvin_image_docs(&at, &rows)?
             }
             (ReplyImage::After, RowEngine::Columnar) => {
-                let schema = self
-                    .columnar_engines
-                    .get(&coll_key)
-                    .map(|engine| engine.schema().clone())
-                    .ok_or_else(|| ErrorCode::Internal {
-                        detail: format!(
-                            "calvin RETURNING: columnar collection '{}' has no engine after \
-                             staging",
-                            target.collection
-                        ),
-                    })?;
-                let mut rows = PlanRows::default();
-                for (slot, body) in written {
-                    let doc = decode_staged_row(body)
-                        .map(|row| row_values_to_user_object(&schema, &row))
-                        .ok_or_else(|| ErrorCode::Internal {
-                            detail: format!(
-                                "calvin RETURNING: staged columnar row {} of '{}' does not decode",
-                                slot.surrogate, target.collection
-                            ),
-                        })?;
-                    rows.push(slot.doc_id.as_str().as_bytes().to_vec(), doc);
-                }
-                rows
+                self.calvin_columnar_after_rows(txn_id, &coll_key, target.collection, &slots)?
             }
             (ReplyImage::After, RowEngine::Timeseries) => {
                 let docs = self.calvin_timeseries_docs(task, txn_id, tid, plan)?;
@@ -326,6 +310,128 @@ impl CoreLoop {
         )?;
         Ok(rows.iter().map(rmpv_to_value).collect())
     }
+
+    fn calvin_columnar_schema(
+        &self,
+        txn_id: TxnId,
+        coll_key: &CollKey,
+        collection: &str,
+    ) -> Result<nodedb_types::columnar::ColumnarSchema, ErrorCode> {
+        self.columnar_txn_schema(coll_key, Some(txn_id))
+            .map_err(ErrorCode::from)?
+            .ok_or_else(|| ErrorCode::Internal {
+                detail: format!(
+                    "calvin RETURNING: columnar collection '{collection}' has no engine after staging"
+                ),
+            })
+    }
+
+    fn calvin_columnar_after_rows(
+        &self,
+        txn_id: TxnId,
+        coll_key: &CollKey,
+        collection: &str,
+        slots: &[TouchedSlot],
+    ) -> Result<PlanRows, ErrorCode> {
+        let written: Vec<(&TouchedSlot, &[u8])> = slots
+            .iter()
+            .filter_map(|slot| match &slot.after {
+                Some(Staged::Put(body)) => Some((slot, body.as_slice())),
+                Some(Staged::Tombstone) | None => None,
+            })
+            .collect();
+        if written.is_empty() {
+            return Ok(PlanRows::default());
+        }
+        let schema = self.calvin_columnar_schema(txn_id, coll_key, collection)?;
+        let mut rows = PlanRows::default();
+        for (slot, body) in written {
+            let doc = decode_staged_row(body)
+                .map(|row| row_values_to_user_object(&schema, &row))
+                .ok_or_else(|| ErrorCode::Internal {
+                    detail: format!(
+                        "calvin RETURNING: staged columnar row {} of '{collection}' does not decode",
+                        slot.surrogate
+                    ),
+                })?;
+            rows.push(slot.doc_id.as_str().as_bytes().to_vec(), doc);
+        }
+        Ok(rows)
+    }
+
+    fn calvin_columnar_before_rows(
+        &self,
+        txn_id: TxnId,
+        coll_key: &CollKey,
+        collection: &str,
+        slots: &[TouchedSlot],
+        overlay: &TxnOverlay,
+    ) -> Result<PlanRows, ErrorCode> {
+        let removed: Vec<&TouchedSlot> = slots
+            .iter()
+            .filter(|slot| matches!(slot.after, Some(Staged::Tombstone)))
+            .collect();
+        if removed.is_empty() {
+            return Ok(PlanRows::default());
+        }
+        let schema = self.calvin_columnar_schema(txn_id, coll_key, collection)?;
+        let pending_cells = self
+            .columnar_pending_layout(coll_key, Some(txn_id))
+            .map_err(ErrorCode::from)?
+            .map(|(_, cells)| cells)
+            .unwrap_or_default();
+        let base_visible = overlay.base_visible(coll_key);
+        let mut rows = PlanRows::default();
+        for slot in removed {
+            let row_values = match &slot.before {
+                Some(Staged::Put(body)) => {
+                    Some(decode_staged_row(body).ok_or_else(|| ErrorCode::Internal {
+                        detail: format!(
+                            "calvin RETURNING: prior staged columnar row {} of '{collection}' \
+                             does not decode",
+                            slot.surrogate
+                        ),
+                    })?)
+                }
+                Some(Staged::Tombstone) => None,
+                None if base_visible => {
+                    let pk_bytes = overlay
+                        .base_pk(coll_key, slot.surrogate)
+                        .map_err(ErrorCode::from)?
+                        .ok_or_else(|| ErrorCode::Internal {
+                            detail: format!(
+                                "calvin RETURNING: columnar base key missing for deleted row {} \
+                                 of '{collection}'",
+                                slot.surrogate
+                            ),
+                        })?;
+                    let pk = nodedb_types::value_from_msgpack(&pk_bytes).map_err(|e| {
+                        ErrorCode::Internal {
+                            detail: format!(
+                                "calvin RETURNING: columnar base key of '{collection}' does not \
+                                 decode: {e}"
+                            ),
+                        }
+                    })?;
+                    let encoded_pk = nodedb_columnar::pk_index::encode_pk(&pk);
+                    self.read_columnar_row_by_pk(coll_key, &encoded_pk)
+                        .map_err(ErrorCode::from)?
+                        .map(|mut r| {
+                            r.extend_from_slice(&pending_cells);
+                            r
+                        })
+                }
+                None => None,
+            };
+            if let Some(row) = row_values {
+                rows.push(
+                    slot.doc_id.as_str().as_bytes().to_vec(),
+                    row_values_to_user_object(&schema, &row),
+                );
+            }
+        }
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -334,8 +440,8 @@ mod tests {
     use nodedb_types::Value;
 
     use super::super::fixtures::{
-        TID, coll, columnar_insert, doc_delete, doc_insert, kv_delete, kv_put, kv_put_at, text,
-        ts_ingest, vector_insert,
+        TID, coll, columnar_delete, columnar_insert, columnar_insert_row, columnar_update,
+        doc_delete, doc_insert, kv_delete, kv_put, kv_put_at, text, ts_ingest, vector_insert,
     };
     use crate::bridge::envelope::Status;
     use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
@@ -481,5 +587,103 @@ mod tests {
     #[test]
     fn a_slice_without_returning_answers_an_empty_payload() {
         assert!(stage(&[without_returning(kv_put("put"))]).plans.is_empty());
+    }
+
+    /// Staging helper that runs on an already-seeded `CoreLoop` so tests can
+    /// verify both committed base rows and earlier-staged rows in the same slice.
+    fn stage_on(core: &mut CoreLoop, plans: &[PhysicalPlan]) -> StagedReturningImages {
+        let response = core.execute_calvin_execute_static(
+            &make_default_task(),
+            CalvinExecCtx {
+                epoch: 2,
+                position: 0,
+                epoch_system_ms: 0,
+            },
+            &TenantId::new(TID),
+            plans,
+            CalvinSnapshot::NONE,
+            &[],
+        );
+        assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
+        if response.payload.is_empty() {
+            return StagedReturningImages::default();
+        }
+        zerompk::from_msgpack(response.payload.as_bytes()).expect("stage images")
+    }
+
+    #[test]
+    fn columnar_update_stages_its_post_images_and_zero_row_stages_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        // Seed a committed base row ("base1", "initial").
+        let seed_resp = core.execute_plan(
+            &make_default_task(),
+            &columnar_insert_row("base1", "initial", 81),
+        );
+        assert_eq!(seed_resp.status, Status::Ok, "{:?}", seed_resp.error_code);
+
+        let images = stage_on(
+            &mut core,
+            &[
+                columnar_update(Some("base1"), "updated"),
+                columnar_update(Some("missing"), "ignored"),
+            ],
+        );
+        assert_eq!(images.plans.len(), 2);
+        assert_eq!(images.plans[0].rows.len(), 1);
+        assert_eq!(
+            field(&images.plans[0].rows[0].fields, "id"),
+            Some(&text("base1"))
+        );
+        assert_eq!(
+            field(&images.plans[0].rows[0].fields, "note"),
+            Some(&text("updated"))
+        );
+        assert!(images.plans[1].rows.is_empty());
+    }
+
+    #[test]
+    fn columnar_delete_stages_before_images_over_base_and_staged_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        // Seed committed base row ("base1", "initial").
+        let seed_resp = core.execute_plan(
+            &make_default_task(),
+            &columnar_insert_row("base1", "initial", 81),
+        );
+        assert_eq!(seed_resp.status, Status::Ok, "{:?}", seed_resp.error_code);
+
+        // Plan 0 deletes committed base row (slot.before == None -> base_pk lookup).
+        // Plan 1 inserts a fresh staged row, Plan 2 deletes it (slot.before == Some(Put)).
+        // Plan 3 matches nothing -> empty rows.
+        let images = stage_on(
+            &mut core,
+            &[
+                columnar_delete(Some("base1")),
+                columnar_insert_row("staged1", "from_stage", 82),
+                columnar_delete(Some("staged1")),
+                columnar_delete(Some("ghost")),
+            ],
+        );
+        assert_eq!(images.plans.len(), 4);
+        assert_eq!(images.plans[0].rows.len(), 1);
+        assert_eq!(
+            field(&images.plans[0].rows[0].fields, "id"),
+            Some(&text("base1"))
+        );
+        assert_eq!(
+            field(&images.plans[0].rows[0].fields, "note"),
+            Some(&text("initial"))
+        );
+        assert_eq!(images.plans[2].rows.len(), 1);
+        assert_eq!(
+            field(&images.plans[2].rows[0].fields, "id"),
+            Some(&text("staged1"))
+        );
+        assert_eq!(
+            field(&images.plans[2].rows[0].fields, "note"),
+            Some(&text("from_stage"))
+        );
+        assert!(images.plans[3].rows.is_empty());
     }
 }

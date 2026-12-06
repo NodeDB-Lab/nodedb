@@ -480,6 +480,8 @@ mod tests {
                 system_from: None,
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 system_time: current,
+                returning: None,
+                rls_filters: Vec::new(),
             }),
             PhysicalPlan::Query(QueryOp::FacetCounts {
                 collection: collection(),

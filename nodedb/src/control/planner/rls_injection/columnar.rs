@@ -45,17 +45,23 @@ pub(super) fn inject_columnar(ctx: &RlsCtx<'_>, op: &mut ColumnarOp) -> crate::R
         }
 
         // Ship the predicate: the image exists only after the handler scans
-        // the row (update's post-image, delete's pre-image).
+        // the row (update's post-image, delete's pre-image). Also ship any
+        // read policy so `RETURNING` sees only rows a SELECT can read.
         ColumnarOp::Update {
             collection,
             rls_write_check,
+            rls_filters,
             ..
         }
         | ColumnarOp::Delete {
             collection,
             rls_write_check,
+            rls_filters,
             ..
-        } => ctx.set_write_check(collection, rls_write_check),
+        } => {
+            ctx.set_write_check(collection, rls_write_check)?;
+            ctx.set_post_filters(collection, rls_filters)
+        }
 
         // No injection: already decided while the writing identity was
         // live; the check slot already carries `DecidedEarlierInRequest`.
@@ -205,6 +211,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         })
     }
 
@@ -419,6 +427,8 @@ mod tests {
             system_from: None,
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
         });
         assert!(inject(&mut delete, &store).is_ok());
         assert!(write_check(&delete).has_predicate());
@@ -490,7 +500,8 @@ mod tests {
         assert_eq!(normalized, before, "nothing else may change");
     }
 
-    /// A read policy alone must not start rejecting or gating writes.
+    /// A read policy alone must not start rejecting or gating writes, while still
+    /// populating `rls_filters` on `Update` and `Delete` for `RETURNING`.
     #[test]
     fn a_read_policy_alone_leaves_the_columnar_write_gate_empty() {
         let store = store_with_read_policy("events");
@@ -501,6 +512,29 @@ mod tests {
         let mut update = columnar_update("events");
         assert!(inject(&mut update, &store).is_ok());
         assert!(!write_check(&update).has_predicate());
+        assert!(
+            matches!(&update, PhysicalPlan::Columnar(ColumnarOp::Update { rls_filters, .. }) if !rls_filters.is_empty()),
+            "read policy must populate rls_filters on ColumnarOp::Update"
+        );
+
+        let mut delete = PhysicalPlan::Columnar(ColumnarOp::Delete {
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "events",
+            ),
+            filters: Vec::new(),
+            system_from: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            system_time: nodedb_types::SystemTimeScope::Current,
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        assert!(inject(&mut delete, &store).is_ok());
+        assert!(!write_check(&delete).has_predicate());
+        assert!(
+            matches!(&delete, PhysicalPlan::Columnar(ColumnarOp::Delete { rls_filters, .. }) if !rls_filters.is_empty()),
+            "read policy must populate rls_filters on ColumnarOp::Delete"
+        );
     }
 
     /// A spatial write carries geometry and a surrogate, not the row body the

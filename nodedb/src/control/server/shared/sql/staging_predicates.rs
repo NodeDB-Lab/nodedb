@@ -276,6 +276,20 @@ pub fn stages_returning(plan: &PhysicalPlan) -> bool {
                 returning: Some(_),
                 ..
             }
+        ) | PhysicalPlan::Columnar(
+            ColumnarOp::Update {
+                returning: Some(_),
+                ..
+            } | ColumnarOp::Delete {
+                returning: Some(_),
+                ..
+            } | ColumnarOp::ResolvedUpdate {
+                returning: Some(_),
+                ..
+            } | ColumnarOp::ResolvedDelete {
+                returning: Some(_),
+                ..
+            }
         )
     )
 }
@@ -539,6 +553,33 @@ mod tests {
                 .tag_kind(&[]),
             StagedTagKind::Delete
         );
+        assert!(stages_returning(&bulk_update));
+        assert!(stages_returning(&bulk_delete));
+
+        let col_update = PhysicalPlan::Columnar(ColumnarOp::Update {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+            filters: Vec::new(),
+            updates: Vec::new(),
+            system_from: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            system_time: nodedb_types::SystemTimeScope::Current,
+            returning: ret(),
+            rls_filters: Vec::new(),
+        });
+        assert!(is_stageable_write(&col_update));
+        assert!(stages_returning(&col_update));
+
+        let col_delete = PhysicalPlan::Columnar(ColumnarOp::Delete {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
+            filters: Vec::new(),
+            system_from: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+            system_time: nodedb_types::SystemTimeScope::Current,
+            returning: ret(),
+            rls_filters: Vec::new(),
+        });
+        assert!(is_stageable_write(&col_delete));
+        assert!(stages_returning(&col_delete));
     }
 
     #[test]

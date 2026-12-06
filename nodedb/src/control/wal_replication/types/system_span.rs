@@ -251,6 +251,8 @@ mod tests {
             filters: Vec::new(),
             is_update: false,
             updates: Vec::new(),
+            returning: None,
+            rls_filters: Vec::new(),
         };
         assert_eq!(delete.system_ordinal_span(), Some(1));
         let resolved = ReplicatedWrite::ColumnarBulkDmlResolved {
@@ -258,6 +260,8 @@ mod tests {
             is_update: false,
             rows: Vec::new(),
             provenance: None,
+            returning: None,
+            rls_filters: Vec::new(),
         };
         assert_eq!(resolved.system_ordinal_span(), Some(1));
     }

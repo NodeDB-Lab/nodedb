@@ -26,6 +26,13 @@ fn classify_columnar(op: &ColumnarOp) -> (PlanKind, Option<&'static str>) {
         // Reports `{"accepted": n}`.
         ColumnarOp::Insert { .. } => (PlanKind::DmlResult("INSERT"), None),
 
+        ColumnarOp::Update {
+            returning: Some(_), ..
+        } => (PlanKind::ReturningRows, Some("UPDATE")),
+        ColumnarOp::Delete {
+            returning: Some(_), ..
+        } => (PlanKind::ReturningRows, Some("DELETE")),
+
         // Reports `{"affected": n}`.
         ColumnarOp::Update { .. } => (PlanKind::DmlResult("UPDATE"), None),
         ColumnarOp::Delete { .. } => (PlanKind::DmlResult("DELETE"), None),
@@ -82,5 +89,59 @@ pub(super) fn describe_spatial(op: &SpatialOp) -> PlanKind {
         // Replication-apply plans (sync inbound, WAL dispatch, Raft apply).
         // A client statement never lowers to them, so they answer no client.
         SpatialOp::Insert { .. } | SpatialOp::Delete { .. } => PlanKind::Execution,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_physical::physical_plan::{ColumnarOp, ReturningColumns, ReturningSpec};
+    use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, SystemTimeScope};
+
+    use super::*;
+
+    fn ret() -> Option<ReturningSpec> {
+        Some(ReturningSpec {
+            columns: ReturningColumns::Star,
+            precommit: None,
+        })
+    }
+
+    #[test]
+    fn columnar_update_and_delete_classify_returning_rows_when_slotted() {
+        let collection = QualifiedCollection::new(DatabaseId::DEFAULT, "metrics");
+        for (returning, expected_kind, expected_verb) in [
+            (ret(), PlanKind::ReturningRows, Some("UPDATE")),
+            (None, PlanKind::DmlResult("UPDATE"), None),
+        ] {
+            let op = ColumnarOp::Update {
+                collection: collection.clone(),
+                filters: Vec::new(),
+                updates: Vec::new(),
+                system_from: None,
+                rls_write_check: RlsWriteCheck::NoPolicyApplies,
+                system_time: SystemTimeScope::Current,
+                returning,
+                rls_filters: Vec::new(),
+            };
+            assert_eq!(describe_columnar(&op), expected_kind);
+            assert_eq!(returning_verb_columnar(&op), expected_verb);
+        }
+
+        for (returning, expected_kind, expected_verb) in [
+            (ret(), PlanKind::ReturningRows, Some("DELETE")),
+            (None, PlanKind::DmlResult("DELETE"), None),
+        ] {
+            let op = ColumnarOp::Delete {
+                collection: collection.clone(),
+                filters: Vec::new(),
+                system_from: None,
+                rls_write_check: RlsWriteCheck::NoPolicyApplies,
+                system_time: SystemTimeScope::Current,
+                returning,
+                rls_filters: Vec::new(),
+            };
+            assert_eq!(describe_columnar(&op), expected_kind);
+            assert_eq!(returning_verb_columnar(&op), expected_verb);
+        }
     }
 }

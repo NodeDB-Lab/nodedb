@@ -53,8 +53,9 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
 use nodedb_types::{RowIdentity, Surrogate, value_to_pk_string};
 
+use super::stage_returning::StageReturning;
 use crate::bridge::envelope::{ErrorCode, Response};
-use crate::bridge::scan_filter::ScanFilter;
+use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_assignments::ColumnarAssignments;
 use crate::data::executor::handlers::columnar_read::block_predicates::block_predicates;
@@ -64,7 +65,6 @@ use crate::data::executor::handlers::columnar_resolve::CurrentColumnarRow;
 use crate::data::executor::handlers::transaction::overlay::{
     ColumnarMatchedRow, ColumnarOverlayMergeParams,
 };
-use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 
@@ -105,6 +105,7 @@ pub(in crate::data::executor) struct StageColumnarDeleteParams<'a> {
     /// The cut BASE is matched at: `None` for the current rows, `Some` for
     /// the block's snapshot ordinal.
     pub system_as_of: Option<i64>,
+    pub returning: Option<StageReturning<'a>>,
 }
 
 /// Routing identity + payload for one staged columnar predicate `UPDATE`.
@@ -122,13 +123,14 @@ pub(in crate::data::executor) struct StageColumnarUpdateParams<'a> {
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
     /// See `StageColumnarDeleteParams::system_as_of`.
     pub system_as_of: Option<i64>,
+    pub returning: Option<StageReturning<'a>>,
 }
 
 impl CoreLoop {
     /// Stage a columnar predicate `DELETE` at statement time: resolve the
     /// current BASE ∪ OVERLAY matching set and tombstone each affected
-    /// surrogate. Returns `{"affected": N}` in the same shape
-    /// `execute_columnar_delete` returns for the autocommit path.
+    /// surrogate. Returns `{"affected": N}` or `StagedReturningReply` when
+    /// `returning` is `Some`.
     pub(in crate::data::executor) fn stage_columnar_delete(
         &mut self,
         params: StageColumnarDeleteParams<'_>,
@@ -141,6 +143,7 @@ impl CoreLoop {
             filter_bytes,
             rls_write_check,
             system_as_of,
+            returning,
         } = params;
 
         let coll_key = (
@@ -148,6 +151,13 @@ impl CoreLoop {
             TenantId::new(tid),
             collection.to_string(),
         );
+
+        if self.is_empty_registered_columnar(&coll_key) {
+            if let Err(e) = decode_scan_filters(filter_bytes, "columnar DELETE filter") {
+                return self.response_error(task, e);
+            }
+            return self.stage_columnar_dml_outcome(task, 0, returning, None, &[]);
+        }
 
         let schema = match self.columnar_engine_schema(task, tid, txn_id, collection) {
             Ok(s) => s,
@@ -184,6 +194,11 @@ impl CoreLoop {
         }
 
         let affected = affected_rows.len();
+        let pre_images: Vec<Vec<Value>> = if returning.is_some() {
+            affected_rows.iter().map(|(_, r)| r.clone()).collect()
+        } else {
+            Vec::new()
+        };
         for (surrogate, row) in affected_rows {
             if let Err(e) =
                 self.stage_note_columnar_base_row(txn_id, &coll_key, &schema, surrogate, &row)
@@ -200,14 +215,13 @@ impl CoreLoop {
             }
         }
 
-        self.stage_columnar_dml_response(task, affected)
+        self.stage_columnar_dml_outcome(task, affected, returning, Some(&schema), &pre_images)
     }
 
     /// Stage a columnar predicate `UPDATE` at statement time: resolve the
     /// current BASE ∪ OVERLAY matching set, apply the SET-list to each match,
-    /// and record the new body as a staged `Put`. Returns `{"affected": N}` in
-    /// the same shape `execute_columnar_update` returns for the autocommit
-    /// path.
+    /// and record the new body as a staged `Put`. Returns `{"affected": N}` or
+    /// `StagedReturningReply` when `returning` is `Some`.
     pub(in crate::data::executor) fn stage_columnar_update(
         &mut self,
         params: StageColumnarUpdateParams<'_>,
@@ -221,6 +235,7 @@ impl CoreLoop {
             updates,
             rls_write_check,
             system_as_of,
+            returning,
         } = params;
 
         let coll_key = (
@@ -228,6 +243,13 @@ impl CoreLoop {
             TenantId::new(tid),
             collection.to_string(),
         );
+
+        if self.is_empty_registered_columnar(&coll_key) {
+            if let Err(e) = decode_scan_filters(filter_bytes, "columnar UPDATE filter") {
+                return self.response_error(task, e);
+            }
+            return self.stage_columnar_dml_outcome(task, 0, returning, None, &[]);
+        }
 
         // Column-name -> index resolution needs the schema; the resolver
         // already validates the engine + PK requirement and clones the schema,
@@ -324,6 +346,11 @@ impl CoreLoop {
                 return self.response_error(task, e);
             }
         }
+        let post_images: Vec<Vec<Value>> = if returning.is_some() {
+            new_rows.iter().map(|(_, r)| r.clone()).collect()
+        } else {
+            Vec::new()
+        };
         for (surrogate, new_row) in new_rows {
             let identity = columnar_row_identity(&schema, &new_row, surrogate);
             let body = match nodedb_types::value_to_msgpack(&Value::Array(new_row)) {
@@ -342,7 +369,7 @@ impl CoreLoop {
             }
         }
 
-        self.stage_columnar_dml_response(task, affected)
+        self.stage_columnar_dml_outcome(task, affected, returning, Some(&schema), &post_images)
     }
 
     /// Resolve the CURRENT in-transaction matching set for a columnar
@@ -457,18 +484,5 @@ impl CoreLoop {
             .into_iter()
             .filter_map(|(surrogate, row, _)| surrogate.map(|s| (s.0, row)))
             .collect())
-    }
-
-    /// Encode the shared `{"affected": N}` payload columnar predicate DML
-    /// returns (matching `execute_columnar_delete` / `execute_columnar_update`).
-    pub(super) fn stage_columnar_dml_response(
-        &self,
-        task: &ExecutionTask,
-        affected: usize,
-    ) -> Response {
-        match response_codec::encode_json_as_msgpack(&serde_json::json!({ "affected": affected })) {
-            Ok(payload) => self.response_with_payload(task, payload),
-            Err(e) => self.response_error(task, ErrorCode::from(e)),
-        }
     }
 }

@@ -134,12 +134,19 @@ pub(super) fn spatial_delete(
 /// position and applies the predicate deterministically (Raft log order ⇒
 /// identical prior state ⇒ identical matching set), exactly like the
 /// Document `BulkDml` sibling.
-pub(super) fn bulk_delete(collection: &str, filters: &[u8]) -> ReplicatedWrite {
+pub(super) fn bulk_delete(
+    collection: &str,
+    filters: &[u8],
+    returning: Option<Vec<u8>>,
+    rls_filters: &[u8],
+) -> ReplicatedWrite {
     ReplicatedWrite::ColumnarBulkDml {
         collection: collection.to_owned(),
         filters: filters.to_vec(),
         is_update: false,
         updates: Vec::new(),
+        returning,
+        rls_filters: rls_filters.to_vec(),
     }
 }
 
@@ -147,12 +154,16 @@ pub(super) fn bulk_update(
     collection: &str,
     filters: &[u8],
     updates: &[(String, nodedb_physical::physical_plan::UpdateValue)],
+    returning: Option<Vec<u8>>,
+    rls_filters: &[u8],
 ) -> ReplicatedWrite {
     ReplicatedWrite::ColumnarBulkDml {
         collection: collection.to_owned(),
         filters: filters.to_vec(),
         is_update: true,
         updates: updates.to_vec(),
+        returning,
+        rls_filters: rls_filters.to_vec(),
     }
 }
 
@@ -163,6 +174,8 @@ pub(super) fn bulk_update(
 pub(super) fn bulk_resolved_update(
     collection: &str,
     rows: &[(nodedb_types::Value, Vec<nodedb_types::Value>)],
+    returning: Option<Vec<u8>>,
+    rls_filters: &[u8],
 ) -> crate::Result<ReplicatedWrite> {
     Ok(ReplicatedWrite::ColumnarBulkDmlResolved {
         collection: collection.to_owned(),
@@ -180,6 +193,8 @@ pub(super) fn bulk_resolved_update(
             })
             .collect::<crate::Result<_>>()?,
         provenance: None,
+        returning,
+        rls_filters: rls_filters.to_vec(),
     })
 }
 
@@ -190,6 +205,8 @@ pub(super) fn bulk_resolved_delete(
     collection: &str,
     pks: &[nodedb_types::Value],
     provenance: Option<Vec<u8>>,
+    returning: Option<Vec<u8>>,
+    rls_filters: &[u8],
 ) -> crate::Result<ReplicatedWrite> {
     Ok(ReplicatedWrite::ColumnarBulkDmlResolved {
         collection: collection.to_owned(),
@@ -204,6 +221,8 @@ pub(super) fn bulk_resolved_delete(
             })
             .collect::<crate::Result<_>>()?,
         provenance,
+        returning,
+        rls_filters: rls_filters.to_vec(),
     })
 }
 

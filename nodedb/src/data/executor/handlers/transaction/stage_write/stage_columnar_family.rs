@@ -56,6 +56,8 @@ impl CoreLoop {
                 system_from: _,
                 rls_write_check,
                 system_time,
+                returning,
+                rls_filters,
             } => match write_match_cut(system_time, "a columnar predicate DELETE") {
                 Ok(system_as_of) => self.stage_columnar_delete(StageColumnarDeleteParams {
                     task,
@@ -65,6 +67,7 @@ impl CoreLoop {
                     filter_bytes: filters,
                     rls_write_check,
                     system_as_of,
+                    returning: super::stage_returning::StageReturning::of(returning, rls_filters),
                 }),
                 Err(e) => self.response_error(task, e),
             },
@@ -75,6 +78,8 @@ impl CoreLoop {
                 system_from: _,
                 rls_write_check,
                 system_time,
+                returning,
+                rls_filters,
             } => match write_match_cut(system_time, "a columnar predicate UPDATE") {
                 Ok(system_as_of) => self.stage_columnar_update(StageColumnarUpdateParams {
                     task,
@@ -85,6 +90,7 @@ impl CoreLoop {
                     updates,
                     rls_write_check,
                     system_as_of,
+                    returning: super::stage_returning::StageReturning::of(returning, rls_filters),
                 }),
                 Err(e) => self.response_error(task, e),
             },
@@ -95,6 +101,8 @@ impl CoreLoop {
                 rows,
                 system_from: _,
                 rls_write_check,
+                returning,
+                rls_filters,
             } => self.stage_columnar_resolved_update(StageColumnarResolvedUpdateParams {
                 task,
                 tid,
@@ -102,6 +110,7 @@ impl CoreLoop {
                 collection: collection.as_str(),
                 rows,
                 rls_write_check,
+                returning: super::stage_returning::StageReturning::of(returning, rls_filters),
             }),
             ColumnarOp::ResolvedDelete {
                 collection,
@@ -111,12 +120,15 @@ impl CoreLoop {
                 // Sync frames dispatch outside any transaction, so a staged
                 // delete carries no frame provenance.
                 provenance: _,
+                returning,
+                rls_filters,
             } => self.stage_columnar_resolved_delete(StageColumnarResolvedDeleteParams {
                 task,
                 tid,
                 txn_id,
                 collection: collection.as_str(),
                 pks,
+                returning: super::stage_returning::StageReturning::of(returning, rls_filters),
             }),
             // An overlay marker hides every base row; COMMIT replays the
             // live truncate.

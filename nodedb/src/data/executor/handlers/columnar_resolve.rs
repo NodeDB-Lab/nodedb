@@ -200,12 +200,13 @@ impl CoreLoop {
 
     /// Match current rows against `filter_predicates` and decide each matched
     /// row's pre-image, the image a DELETE removes, against
-    /// `rls_write_check`. Mutates nothing. Returns matched row keys in match
-    /// order. Each key has the shape [`ColumnarKeyColumns::key_of`] gives.
-    pub(in crate::data::executor) fn resolve_columnar_delete_rows(
+    /// `rls_write_check`. Mutates nothing. Returns `(primary_key, pre_image)`
+    /// pairs in match order. Each key has the shape
+    /// [`ColumnarKeyColumns::key_of`] gives.
+    pub(in crate::data::executor) fn resolve_columnar_delete_with_images(
         &self,
         params: ResolveDeleteRowsParams<'_>,
-    ) -> crate::Result<Vec<Value>> {
+    ) -> crate::Result<Vec<(Value, Vec<Value>)>> {
         let ResolveDeleteRowsParams {
             key,
             schema,
@@ -215,7 +216,7 @@ impl CoreLoop {
             tid,
             collection,
         } = params;
-        let mut pks = Vec::new();
+        let mut matched = Vec::new();
         let crs = self.crs_context();
         let predicates = block_predicates(schema, filter_predicates, &[]);
         self.for_each_current_columnar_row(key, &predicates, "columnar_dml_resolve", |row| {
@@ -224,10 +225,20 @@ impl CoreLoop {
                 return Ok(());
             }
             admit_columnar_row(rls_write_check, &row, schema, tid, collection, &crs)?;
-            pks.push(key_columns.key_of(&row, collection)?);
+            let pk = key_columns.key_of(&row, collection)?;
+            matched.push((pk, row));
             Ok(())
         })?;
-        Ok(pks)
+        Ok(matched)
+    }
+
+    /// Key-only view of [`Self::resolve_columnar_delete_with_images`].
+    pub(in crate::data::executor) fn resolve_columnar_delete_rows(
+        &self,
+        params: ResolveDeleteRowsParams<'_>,
+    ) -> crate::Result<Vec<Value>> {
+        self.resolve_columnar_delete_with_images(params)
+            .map(|rows| rows.into_iter().map(|(pk, _)| pk).collect())
     }
 }
 

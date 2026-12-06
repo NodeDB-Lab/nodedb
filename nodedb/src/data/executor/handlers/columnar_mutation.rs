@@ -7,7 +7,8 @@
 //! the R-tree cascade for spatial collections, is shared with the
 //! resolved-row-set handlers through `columnar_mutation_apply.rs`.
 
-use nodedb_physical::physical_plan::UpdateValue;
+use nodedb_physical::physical_plan::{ReturningSpec, UpdateValue};
+use nodedb_types::Value;
 use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -29,6 +30,8 @@ pub(in crate::data::executor) struct ColumnarDml<'a> {
     /// The system time the statement stamps, when the caller carries one.
     pub system_from: Option<i64>,
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
+    pub returning: Option<&'a ReturningSpec>,
+    pub rls_filters: &'a [u8],
 }
 
 impl CoreLoop {
@@ -53,6 +56,8 @@ impl CoreLoop {
             filter_bytes,
             system_from,
             rls_write_check,
+            returning,
+            rls_filters,
         } = dml;
         debug!(core = self.core_id, %collection, "columnar update");
 
@@ -64,6 +69,12 @@ impl CoreLoop {
         let engine = match self.columnar_engines.get(&key) {
             Some(e) => e,
             None => {
+                if self.doc_configs.contains_key(&key) {
+                    if let Err(e) = decode_scan_filters(filter_bytes, "columnar UPDATE filter") {
+                        return self.response_error(task, e);
+                    }
+                    return self.columnar_dml_response(task, 0, returning, rls_filters, None, &[]);
+                }
                 return self.response_error(
                     task,
                     ErrorCode::Internal {
@@ -166,16 +177,20 @@ impl CoreLoop {
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar update complete");
-        let result = serde_json::json!({ "affected": affected });
-        match super::super::response_codec::encode_json_as_msgpack(&result) {
-            Ok(payload) => self.response_with_payload(task, payload),
-            Err(e) => self.response_error(task, ErrorCode::from(e)),
-        }
+        self.columnar_dml_response(
+            task,
+            affected,
+            returning,
+            rls_filters,
+            Some(&schema),
+            &outcome.post_images,
+        )
     }
 
     /// Handle columnar DELETE: match the current rows, flushed and in the
     /// memtable, and delete each match.
-    /// Returns `{"affected": N}` as JSON payload.
+    /// Returns `{"affected": N}` as JSON payload, or a `RowsPayload` when
+    /// `dml.returning` is `Some`.
     ///
     /// A bitemporal collection closes each matched key with a tombstone
     /// version stamped at `system_from` (see `ColumnarDeleteMode::Close`) and
@@ -198,6 +213,8 @@ impl CoreLoop {
             filter_bytes,
             system_from,
             rls_write_check,
+            returning,
+            rls_filters,
         } = dml;
         debug!(core = self.core_id, %collection, "columnar delete");
 
@@ -209,6 +226,12 @@ impl CoreLoop {
         let engine = match self.columnar_engines.get(&key) {
             Some(e) => e,
             None => {
+                if self.doc_configs.contains_key(&key) {
+                    if let Err(e) = decode_scan_filters(filter_bytes, "columnar DELETE filter") {
+                        return self.response_error(task, e);
+                    }
+                    return self.columnar_dml_response(task, 0, returning, rls_filters, None, &[]);
+                }
                 return self.response_error(
                     task,
                     ErrorCode::Internal {
@@ -236,7 +259,7 @@ impl CoreLoop {
         // rejection removes nothing at all rather than leaving the rows ahead
         // of it already tombstoned. Shared with `execute_columnar_resolve_dml`,
         // which reports this same selection instead of applying it.
-        let pk_values = match self.resolve_columnar_delete_rows(ResolveDeleteRowsParams {
+        let matched = match self.resolve_columnar_delete_with_images(ResolveDeleteRowsParams {
             key: &key,
             schema: &schema,
             key_columns: &key_columns,
@@ -245,8 +268,14 @@ impl CoreLoop {
             tid: task.request.tenant_id.as_u64(),
             collection,
         }) {
-            Ok(pks) => pks,
+            Ok(rows) => rows,
             Err(e) => return self.response_error(task, e),
+        };
+        let pk_values: Vec<Value> = matched.iter().map(|(pk, _)| pk.clone()).collect();
+        let pre_images: Vec<Vec<Value>> = if returning.is_some() {
+            matched.into_iter().map(|(_, row)| row).collect()
+        } else {
+            Vec::new()
         };
 
         // Undo capture (only on the durable COMMIT-replay path): the location
@@ -282,10 +311,216 @@ impl CoreLoop {
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar delete complete");
-        let result = serde_json::json!({ "affected": affected });
-        match super::super::response_codec::encode_json_as_msgpack(&result) {
-            Ok(payload) => self.response_with_payload(task, payload),
-            Err(e) => self.response_error(task, ErrorCode::from(e)),
+        self.columnar_dml_response(
+            task,
+            affected,
+            returning,
+            rls_filters,
+            Some(&schema),
+            &pre_images,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::envelope::Status;
+    use crate::bridge::scan_filter::ScanFilter;
+    use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+    use crate::data::executor::handlers::columnar_write::ColumnarInsertParams;
+    use crate::data::executor::handlers::document::config::CollectionConfig;
+    use crate::data::executor::response_codec::RowsPayload;
+    use nodedb_physical::physical_plan::{
+        ColumnarInsertIntent, ReturningColumns, ReturningItem, ReturningSpec,
+    };
+    use nodedb_query::scan_filter::FilterOp;
+    use nodedb_types::RlsWriteCheck;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+
+    const COLLECTION: &str = "items_m";
+
+    fn seed(core: &mut CoreLoop, task: &ExecutionTask, vals: &[(i64, i64)]) {
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("v", ColumnType::Int64),
+        ])
+        .expect("schema");
+        let schema_bytes = zerompk::to_msgpack_vec(&schema).expect("schema bytes");
+        let rows: Vec<Value> = vals
+            .iter()
+            .map(|(id, v)| {
+                Value::Object(std::collections::HashMap::from([
+                    ("id".to_string(), Value::Integer(*id)),
+                    ("v".to_string(), Value::Integer(*v)),
+                ]))
+            })
+            .collect();
+        let payload = nodedb_types::value_to_msgpack(&Value::Array(rows)).expect("payload");
+        let resp = core.execute_columnar_insert(
+            task,
+            ColumnarInsertParams {
+                collection: COLLECTION,
+                payload: &payload,
+                format: "msgpack",
+                intent: ColumnarInsertIntent::Insert,
+                on_conflict_updates: &[],
+                surrogates: &[],
+                schema_bytes: &schema_bytes,
+                provenance: None,
+                system_from: None,
+                restored_versions: &[],
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                returning: None,
+                rls_filters: &[],
+                spatial_undo: None,
+            },
+        );
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+    }
+
+    fn eq_filter(field: &str, value: Value) -> Vec<u8> {
+        zerompk::to_msgpack_vec(&vec![ScanFilter {
+            field: field.to_string(),
+            op: FilterOp::Eq,
+            value,
+            clauses: Vec::new(),
+            expr: None,
+        }])
+        .expect("encode filter")
+    }
+
+    fn ret_star() -> ReturningSpec {
+        ReturningSpec {
+            columns: ReturningColumns::Star,
+            precommit: None,
         }
+    }
+
+    fn ret_cols(names: &[&str]) -> ReturningSpec {
+        ReturningSpec {
+            columns: ReturningColumns::Named(
+                names
+                    .iter()
+                    .map(|name| ReturningItem::Column {
+                        name: (*name).to_string(),
+                        alias: None,
+                    })
+                    .collect(),
+            ),
+            precommit: None,
+        }
+    }
+
+    #[test]
+    fn update_and_delete_returning_emit_post_and_pre_images_and_honor_rls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        seed(&mut core, &task, &[(1, 10), (2, 20), (3, 30)]);
+
+        let check = RlsWriteCheck::NoPolicyApplies;
+        let ret = ret_star();
+        let updates = vec![(
+            "v".to_string(),
+            UpdateValue::Literal(nodedb_types::value_to_msgpack(&Value::Integer(99)).expect("v")),
+        )];
+        let upd_filter = eq_filter("id", Value::Integer(1));
+        let upd_resp = core.execute_columnar_update(
+            &task,
+            ColumnarDml {
+                collection: COLLECTION,
+                filter_bytes: &upd_filter,
+                system_from: None,
+                rls_write_check: &check,
+                returning: Some(&ret),
+                rls_filters: &[],
+            },
+            &updates,
+            None,
+        );
+        assert_eq!(upd_resp.status, Status::Ok, "{:?}", upd_resp.error_code);
+        let upd_rows: RowsPayload =
+            zerompk::from_msgpack(upd_resp.payload.as_bytes()).expect("rows");
+        assert_eq!(upd_rows.columns, vec!["id", "v"]);
+        assert_eq!(upd_rows.rows.len(), 1);
+        assert_eq!(upd_rows.rows[0][0].0, Value::Integer(1));
+        assert_eq!(upd_rows.rows[0][1].0, Value::Integer(99));
+
+        // DELETE matching id=2 and id=3 with RLS read filter showing only id=3.
+        let rls = eq_filter("id", Value::Integer(3));
+        let del_named = ret_cols(&["id", "v"]);
+        let del_resp = core.execute_columnar_delete(
+            &task,
+            ColumnarDml {
+                collection: COLLECTION,
+                filter_bytes: &[],
+                system_from: None,
+                rls_write_check: &check,
+                returning: Some(&del_named),
+                rls_filters: &rls,
+            },
+            None,
+        );
+        assert_eq!(del_resp.status, Status::Ok, "{:?}", del_resp.error_code);
+        let del_rows: RowsPayload =
+            zerompk::from_msgpack(del_resp.payload.as_bytes()).expect("rows");
+        assert_eq!(del_rows.columns, vec!["id", "v"]);
+        assert_eq!(del_rows.rows.len(), 1);
+        assert_eq!(del_rows.rows[0][0].0, Value::Integer(3));
+        assert_eq!(del_rows.rows[0][1].0, Value::Integer(30));
+
+        // No-match returns empty rows with named columns intact.
+        let none_resp = core.execute_columnar_delete(
+            &task,
+            ColumnarDml {
+                collection: COLLECTION,
+                filter_bytes: &[],
+                system_from: None,
+                rls_write_check: &check,
+                returning: Some(&del_named),
+                rls_filters: &[],
+            },
+            None,
+        );
+        assert_eq!(none_resp.status, Status::Ok, "{:?}", none_resp.error_code);
+        let none_rows: RowsPayload =
+            zerompk::from_msgpack(none_resp.payload.as_bytes()).expect("rows");
+        assert_eq!(none_rows.columns, vec!["id", "v"]);
+        assert!(none_rows.rows.is_empty());
+    }
+
+    #[test]
+    fn registered_empty_collection_returns_zero_rows_without_engine() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let key = (
+            task.request.database_id,
+            task.request.tenant_id,
+            "empty_col".to_string(),
+        );
+        core.doc_configs
+            .insert(key, CollectionConfig::new("empty_col"));
+
+        let check = RlsWriteCheck::NoPolicyApplies;
+        let ret = ret_cols(&["id"]);
+        let resp = core.execute_columnar_update(
+            &task,
+            ColumnarDml {
+                collection: "empty_col",
+                filter_bytes: &[],
+                system_from: None,
+                rls_write_check: &check,
+                returning: Some(&ret),
+                rls_filters: &[],
+            },
+            &[],
+            None,
+        );
+        assert_eq!(resp.status, Status::Ok, "{:?}", resp.error_code);
+        let rows: RowsPayload = zerompk::from_msgpack(resp.payload.as_bytes()).expect("rows");
+        assert_eq!(rows.columns, vec!["id"]);
+        assert!(rows.rows.is_empty());
     }
 }

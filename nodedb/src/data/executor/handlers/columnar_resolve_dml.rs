@@ -53,6 +53,16 @@ impl CoreLoop {
         let engine = match self.columnar_engines.get(&key) {
             Some(e) => e,
             None => {
+                if self.doc_configs.contains_key(&key) {
+                    if let Err(e) = decode_scan_filters(filters, "columnar DML filter") {
+                        return self.response_error(task, e);
+                    }
+                    let empty = Vec::<nodedb_types::Value>::new();
+                    return match response_codec::encode(&empty) {
+                        Ok(bytes) => self.response_with_payload(task, bytes),
+                        Err(e) => self.response_error(task, e),
+                    };
+                }
                 return self.response_error(
                     task,
                     ErrorCode::Internal {

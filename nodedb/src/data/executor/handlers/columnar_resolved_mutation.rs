@@ -26,6 +26,7 @@
 //! committed log prefix, so leader and followers reach the same verdict.
 
 use nodedb_columnar::pk_index::encode_pk;
+use nodedb_physical::physical_plan::ReturningSpec;
 use nodedb_types::Value;
 use tracing::debug;
 
@@ -35,6 +36,28 @@ use crate::data::executor::handlers::columnar_mutation_apply::ColumnarDeleteMode
 use crate::data::executor::handlers::columnar_write::coerce_columnar_row;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::task::ExecutionTask;
+
+/// Parameters for [`CoreLoop::execute_columnar_resolved_update`].
+pub(in crate::data::executor) struct ColumnarResolvedUpdate<'a> {
+    pub collection: &'a str,
+    pub rows: &'a [(Value, Vec<Value>)],
+    pub system_from: Option<i64>,
+    pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
+    pub returning: Option<&'a ReturningSpec>,
+    pub rls_filters: &'a [u8],
+}
+
+/// Parameters for [`CoreLoop::execute_columnar_resolved_delete`].
+///
+/// Carries no `rls_write_check`: a delete has no post-image to decide, and the
+/// Control Plane already decided the pre-image while resolving the row set.
+pub(in crate::data::executor) struct ColumnarResolvedDelete<'a> {
+    pub collection: &'a str,
+    pub pks: &'a [Value],
+    pub system_from: Option<i64>,
+    pub returning: Option<&'a ReturningSpec>,
+    pub rls_filters: &'a [u8],
+}
 
 impl CoreLoop {
     /// Handle `ColumnarOp::ResolvedUpdate`: apply exactly the shipped
@@ -47,12 +70,17 @@ impl CoreLoop {
     pub(in crate::data::executor) fn execute_columnar_resolved_update(
         &mut self,
         task: &ExecutionTask,
-        collection: &str,
-        rows: &[(Value, Vec<Value>)],
-        system_from: Option<i64>,
-        rls_write_check: &nodedb_types::RlsWriteCheck,
+        dml: ColumnarResolvedUpdate<'_>,
         undo_log: Option<&mut Vec<UndoEntry>>,
     ) -> Response {
+        let ColumnarResolvedUpdate {
+            collection,
+            rows,
+            system_from,
+            rls_write_check,
+            returning,
+            rls_filters,
+        } = dml;
         debug!(core = self.core_id, %collection, "columnar resolved update");
 
         let key = (
@@ -63,6 +91,19 @@ impl CoreLoop {
         let engine = match self.columnar_engines.get(&key) {
             Some(e) => e,
             None => {
+                if self.doc_configs.contains_key(&key) {
+                    if rows.is_empty() {
+                        return self.columnar_dml_response(
+                            task,
+                            0,
+                            returning,
+                            rls_filters,
+                            None,
+                            &[],
+                        );
+                    }
+                    return self.response_error(task, ErrorCode::OllpRetryRequired);
+                }
                 return self.response_error(
                     task,
                     ErrorCode::Internal {
@@ -164,30 +205,34 @@ impl CoreLoop {
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar resolved update complete");
-        let result = serde_json::json!({ "affected": affected });
-        match super::super::response_codec::encode_json_as_msgpack(&result) {
-            Ok(payload) => self.response_with_payload(task, payload),
-            Err(e) => self.response_error(task, ErrorCode::from(e)),
-        }
+        self.columnar_dml_response(
+            task,
+            affected,
+            returning,
+            rls_filters,
+            Some(&schema),
+            &outcome.post_images,
+        )
     }
 
     /// Handle `ColumnarOp::ResolvedDelete`: remove exactly the shipped PKs,
     /// no filter scan.
     ///
-    /// No per-row `admit_columnar_row` call here: a delete has no post-image
-    /// to decide, and the Control Plane already decided the pre-image while
-    /// resolving the row set (`rls_write_check` carries the verdict, not a
-    /// predicate). Undo capture mirrors `execute_columnar_delete` exactly,
-    /// and so does the close of a bitemporal key at `system_from`.
+    /// Undo capture mirrors `execute_columnar_delete` exactly, and so does the
+    /// close of a bitemporal key at `system_from`.
     pub(in crate::data::executor) fn execute_columnar_resolved_delete(
         &mut self,
         task: &ExecutionTask,
-        collection: &str,
-        pks: &[Value],
-        system_from: Option<i64>,
-        _rls_write_check: &nodedb_types::RlsWriteCheck,
+        dml: ColumnarResolvedDelete<'_>,
         undo_log: Option<&mut Vec<UndoEntry>>,
     ) -> Response {
+        let ColumnarResolvedDelete {
+            collection,
+            pks,
+            system_from,
+            returning,
+            rls_filters,
+        } = dml;
         debug!(core = self.core_id, %collection, "columnar resolved delete");
 
         let key = (
@@ -198,6 +243,19 @@ impl CoreLoop {
         let engine = match self.columnar_engines.get(&key) {
             Some(e) => e,
             None => {
+                if self.doc_configs.contains_key(&key) {
+                    if pks.is_empty() {
+                        return self.columnar_dml_response(
+                            task,
+                            0,
+                            returning,
+                            rls_filters,
+                            None,
+                            &[],
+                        );
+                    }
+                    return self.response_error(task, ErrorCode::OllpRetryRequired);
+                }
                 return self.response_error(
                     task,
                     ErrorCode::Internal {
@@ -225,6 +283,22 @@ impl CoreLoop {
             }
         }
 
+        // Read pre-images before tombstoning so RETURNING observes the removed rows.
+        let pre_images = if returning.is_some() {
+            let mut out = Vec::with_capacity(pks.len());
+            for pk in pks {
+                let row = match self.read_columnar_row_by_pk(&key, &encode_pk(pk)) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => return self.response_error(task, ErrorCode::OllpRetryRequired),
+                    Err(e) => return self.response_error(task, e),
+                };
+                out.push(row);
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
         let mut undo_log = undo_log;
         let outcome = match self.apply_columnar_delete_pks(
             &key,
@@ -249,11 +323,14 @@ impl CoreLoop {
         }
 
         debug!(core = self.core_id, %collection, affected, "columnar resolved delete complete");
-        let result = serde_json::json!({ "affected": affected });
-        match super::super::response_codec::encode_json_as_msgpack(&result) {
-            Ok(payload) => self.response_with_payload(task, payload),
-            Err(e) => self.response_error(task, ErrorCode::from(e)),
-        }
+        self.columnar_dml_response(
+            task,
+            affected,
+            returning,
+            rls_filters,
+            Some(&schema),
+            &pre_images,
+        )
     }
 }
 
@@ -447,10 +524,14 @@ mod tests {
         ];
         let resp = h.core.execute_columnar_resolved_update(
             &task,
-            COLLECTION,
-            &rows,
-            None,
-            &RlsWriteCheck::decided_earlier_in_request(),
+            ColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &rows,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: &[],
+            },
             None,
         );
         assert_eq!(resp.status, crate::bridge::envelope::Status::Ok);
@@ -469,10 +550,13 @@ mod tests {
         let pks = vec![Value::Integer(2)];
         let resp = h.core.execute_columnar_resolved_delete(
             &task,
-            COLLECTION,
-            &pks,
-            None,
-            &RlsWriteCheck::decided_earlier_in_request(),
+            ColumnarResolvedDelete {
+                collection: COLLECTION,
+                pks: &pks,
+                system_from: None,
+                returning: None,
+                rls_filters: &[],
+            },
             None,
         );
         assert_eq!(resp.status, crate::bridge::envelope::Status::Ok);
@@ -496,10 +580,14 @@ mod tests {
         ];
         let resp = h.core.execute_columnar_resolved_update(
             &task,
-            COLLECTION,
-            &rows,
-            None,
-            &RlsWriteCheck::decided_earlier_in_request(),
+            ColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &rows,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: &[],
+            },
             None,
         );
         assert_eq!(
@@ -526,10 +614,13 @@ mod tests {
         let pks = vec![Value::Integer(1), Value::Integer(99)];
         let resp = h.core.execute_columnar_resolved_delete(
             &task,
-            COLLECTION,
-            &pks,
-            None,
-            &RlsWriteCheck::decided_earlier_in_request(),
+            ColumnarResolvedDelete {
+                collection: COLLECTION,
+                pks: &pks,
+                system_from: None,
+                returning: None,
+                rls_filters: &[],
+            },
             None,
         );
         assert_eq!(
@@ -562,10 +653,14 @@ mod tests {
         let rows = vec![(Value::Integer(1), resolved_row(&h.core, 1, 999))];
         let resp = h.core.execute_columnar_resolved_update(
             &task,
-            COLLECTION,
-            &rows,
-            None,
-            &RlsWriteCheck::Predicate(owner_policy),
+            ColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &rows,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::Predicate(owner_policy),
+                returning: None,
+                rls_filters: &[],
+            },
             None,
         );
         assert_eq!(
@@ -675,10 +770,14 @@ mod tests {
         ];
         let resp = h.core.execute_columnar_resolved_update(
             &task,
-            COLLECTION,
-            &rows,
-            None,
-            &RlsWriteCheck::decided_earlier_in_request(),
+            ColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &rows,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: &[],
+            },
             None,
         );
         assert!(is_out_of_range(&resp), "{:?}", resp.error_code);
@@ -709,6 +808,8 @@ mod tests {
                 filter_bytes: &[],
                 system_from: None,
                 rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: None,
+                rls_filters: &[],
             },
             &updates,
             None,
@@ -718,5 +819,55 @@ mod tests {
         let mut ids = scan_ids(&mut h.core);
         ids.sort();
         assert_eq!(ids, vec![(1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn resolved_update_and_delete_returning_emit_post_and_pre_images() {
+        use crate::data::executor::response_codec::RowsPayload;
+        use nodedb_physical::physical_plan::{ReturningColumns, ReturningSpec};
+
+        let mut h = make_core();
+        let task = task_for(&h);
+        insert_rows(&mut h.core, &task, vec![row(1, 10), row(2, 20)]);
+
+        let spec = ReturningSpec {
+            columns: ReturningColumns::Star,
+            precommit: None,
+        };
+        let rows = vec![(Value::Integer(1), resolved_row(&h.core, 1, 777))];
+        let upd = h.core.execute_columnar_resolved_update(
+            &task,
+            ColumnarResolvedUpdate {
+                collection: COLLECTION,
+                rows: &rows,
+                system_from: None,
+                rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
+                returning: Some(&spec),
+                rls_filters: &[],
+            },
+            None,
+        );
+        assert_eq!(upd.status, crate::bridge::envelope::Status::Ok);
+        let upd_payload: RowsPayload = zerompk::from_msgpack(upd.payload.as_bytes()).expect("rows");
+        assert_eq!(upd_payload.rows.len(), 1);
+        assert_eq!(upd_payload.rows[0][0].0, Value::Integer(1));
+        assert_eq!(upd_payload.rows[0][1].0, Value::Integer(777));
+
+        let del = h.core.execute_columnar_resolved_delete(
+            &task,
+            ColumnarResolvedDelete {
+                collection: COLLECTION,
+                pks: &[Value::Integer(2)],
+                system_from: None,
+                returning: Some(&spec),
+                rls_filters: &[],
+            },
+            None,
+        );
+        assert_eq!(del.status, crate::bridge::envelope::Status::Ok);
+        let del_payload: RowsPayload = zerompk::from_msgpack(del.payload.as_bytes()).expect("rows");
+        assert_eq!(del_payload.rows.len(), 1);
+        assert_eq!(del_payload.rows[0][0].0, Value::Integer(2));
+        assert_eq!(del_payload.rows[0][1].0, Value::Integer(20));
     }
 }

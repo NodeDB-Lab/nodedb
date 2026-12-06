@@ -113,6 +113,8 @@ impl ColumnarDeleteDispatcher for SharedStateColumnarDeleteDispatcher<'_> {
                 // resolve `$auth.*` against.
                 rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
                 provenance: Some(provenance),
+                returning: None,
+                rls_filters: Vec::new(),
             },
             // An erasing truncate requires `Admin`, which the task-set
             // authorization below checks against `required_permission`.

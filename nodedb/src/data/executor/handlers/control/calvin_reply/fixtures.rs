@@ -135,14 +135,18 @@ pub(super) fn vector_insert() -> PhysicalPlan {
 /// A columnar insert of the row `{id: c1, note: noted}`, with
 /// `RETURNING note`.
 pub(super) fn columnar_insert() -> PhysicalPlan {
+    columnar_insert_row("c1", "noted", 81)
+}
+
+pub(super) fn columnar_insert_row(id: &str, note: &str, surrogate: u32) -> PhysicalPlan {
     let schema = ColumnarSchema::new(vec![
         ColumnDef::required("id", ColumnType::String).with_primary_key(),
         ColumnDef::nullable("note", ColumnType::String),
     ])
     .expect("valid columnar schema");
     let row = Value::Object(std::collections::HashMap::from([
-        ("id".to_string(), text("c1")),
-        ("note".to_string(), text("noted")),
+        ("id".to_string(), text(id)),
+        ("note".to_string(), text(note)),
     ]));
     PhysicalPlan::Columnar(ColumnarOp::Insert {
         collection: coll("metrics_col"),
@@ -151,7 +155,7 @@ pub(super) fn columnar_insert() -> PhysicalPlan {
         format: "msgpack".to_string(),
         intent: ColumnarInsertIntent::Insert,
         on_conflict_updates: Vec::new(),
-        surrogates: vec![Surrogate::new(81)],
+        surrogates: vec![Surrogate::new(surrogate)],
         schema_bytes: zerompk::to_msgpack_vec(&schema).expect("encode schema"),
         provenance: None,
         wal_lsn: None,
@@ -159,6 +163,51 @@ pub(super) fn columnar_insert() -> PhysicalPlan {
         restored_versions: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         returning: returning(&["note"]),
+        rls_filters: Vec::new(),
+    })
+}
+
+fn id_filter_bytes(id: Option<&str>) -> Vec<u8> {
+    let Some(id) = id else {
+        return Vec::new();
+    };
+    zerompk::to_msgpack_vec(&vec![nodedb_query::scan_filter::ScanFilter {
+        field: "id".to_string(),
+        op: nodedb_query::scan_filter::FilterOp::Eq,
+        value: text(id),
+        clauses: Vec::new(),
+        expr: None,
+    }])
+    .expect("encode filter")
+}
+
+/// A columnar update setting `note = new_note` on rows matching `id_filter`,
+/// with `RETURNING id, note`.
+pub(super) fn columnar_update(id_filter: Option<&str>, new_note: &str) -> PhysicalPlan {
+    PhysicalPlan::Columnar(ColumnarOp::Update {
+        collection: coll("metrics_col"),
+        filters: id_filter_bytes(id_filter),
+        updates: vec![(
+            "note".to_string(),
+            UpdateValue::Literal(nodedb_types::value_to_msgpack(&text(new_note)).expect("literal")),
+        )],
+        system_from: None,
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        system_time: nodedb_types::SystemTimeScope::Current,
+        returning: returning(&["id", "note"]),
+        rls_filters: Vec::new(),
+    })
+}
+
+/// A columnar delete of rows matching `id_filter`, with `RETURNING id, note`.
+pub(super) fn columnar_delete(id_filter: Option<&str>) -> PhysicalPlan {
+    PhysicalPlan::Columnar(ColumnarOp::Delete {
+        collection: coll("metrics_col"),
+        filters: id_filter_bytes(id_filter),
+        system_from: None,
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        system_time: nodedb_types::SystemTimeScope::Current,
+        returning: returning(&["id", "note"]),
         rls_filters: Vec::new(),
     })
 }

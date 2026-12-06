@@ -8,6 +8,9 @@ use nodedb_physical::physical_plan::ColumnarOp;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_mutation::ColumnarDml;
 use crate::data::executor::handlers::columnar_read::ColumnarScanParams;
+use crate::data::executor::handlers::columnar_resolved_mutation::{
+    ColumnarResolvedDelete, ColumnarResolvedUpdate,
+};
 use crate::data::executor::handlers::columnar_truncate::TruncateHistory;
 use crate::data::executor::handlers::write_match_cut::autocommit_match_cut;
 use crate::data::executor::task::ExecutionTask;
@@ -93,6 +96,8 @@ impl CoreLoop {
                 system_from,
                 rls_write_check,
                 system_time,
+                returning,
+                rls_filters,
             } => {
                 if let Err(e) = autocommit_match_cut(system_time, "a columnar predicate UPDATE") {
                     return self.response_error(task, e);
@@ -110,6 +115,8 @@ impl CoreLoop {
                         filter_bytes: filters,
                         system_from: *system_from,
                         rls_write_check,
+                        returning: returning.as_ref(),
+                        rls_filters,
                     },
                     updates,
                     None,
@@ -122,6 +129,8 @@ impl CoreLoop {
                 system_from,
                 rls_write_check,
                 system_time,
+                returning,
+                rls_filters,
             } => {
                 if let Err(e) = autocommit_match_cut(system_time, "a columnar predicate DELETE") {
                     return self.response_error(task, e);
@@ -133,6 +142,8 @@ impl CoreLoop {
                         filter_bytes: filters,
                         system_from: *system_from,
                         rls_write_check,
+                        returning: returning.as_ref(),
+                        rls_filters,
                     },
                     None,
                 )
@@ -156,6 +167,8 @@ impl CoreLoop {
                 rows,
                 system_from,
                 rls_write_check,
+                returning,
+                rls_filters,
             } => {
                 if matches!(task.request.admission, Admission::Admitted)
                     && let Some(r) =
@@ -165,10 +178,14 @@ impl CoreLoop {
                 }
                 self.execute_columnar_resolved_update(
                     task,
-                    collection.as_str(),
-                    rows,
-                    *system_from,
-                    rls_write_check,
+                    ColumnarResolvedUpdate {
+                        collection: collection.as_str(),
+                        rows,
+                        system_from: *system_from,
+                        rls_write_check,
+                        returning: returning.as_ref(),
+                        rls_filters,
+                    },
                     None,
                 )
             }
@@ -177,8 +194,10 @@ impl CoreLoop {
                 collection,
                 pks,
                 system_from,
-                rls_write_check,
+                rls_write_check: _,
                 provenance,
+                returning,
+                rls_filters,
             } => match provenance {
                 Some(prov) => self.execute_columnar_sync_delete(
                     task,
@@ -189,10 +208,13 @@ impl CoreLoop {
                 ),
                 None => self.execute_columnar_resolved_delete(
                     task,
-                    collection.as_str(),
-                    pks,
-                    *system_from,
-                    rls_write_check,
+                    ColumnarResolvedDelete {
+                        collection: collection.as_str(),
+                        pks,
+                        system_from: *system_from,
+                        returning: returning.as_ref(),
+                        rls_filters,
+                    },
                     None,
                 ),
             },

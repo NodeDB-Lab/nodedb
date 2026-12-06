@@ -58,7 +58,13 @@ macro_rules! match_returning_slot {
                 | KvOp::Delete { $c, $r, .. }
                 | KvOp::PredicateDelete { $c, $r, .. },
             )
-            | PhysicalPlan::Columnar(ColumnarOp::Insert { $c, $r, .. })
+            | PhysicalPlan::Columnar(
+                ColumnarOp::Insert { $c, $r, .. }
+                | ColumnarOp::Update { $c, $r, .. }
+                | ColumnarOp::Delete { $c, $r, .. }
+                | ColumnarOp::ResolvedUpdate { $c, $r, .. }
+                | ColumnarOp::ResolvedDelete { $c, $r, .. },
+            )
             | PhysicalPlan::Timeseries(TimeseriesOp::Ingest { $c, $r, .. })
             | PhysicalPlan::Vector(
                 VectorOp::DirectUpsert { $c, $r, .. }
@@ -183,10 +189,6 @@ macro_rules! match_returning_slot {
             )
             | PhysicalPlan::Columnar(
                 ColumnarOp::Scan { .. }
-                | ColumnarOp::Update { .. }
-                | ColumnarOp::Delete { .. }
-                | ColumnarOp::ResolvedUpdate { .. }
-                | ColumnarOp::ResolvedDelete { .. }
                 | ColumnarOp::ResolveDml { .. }
                 | ColumnarOp::MaterializeScan { .. }
                 | ColumnarOp::Truncate { .. },
@@ -398,5 +400,59 @@ mod tests {
     #[test]
     fn an_empty_slot_names_nothing() {
         assert!(insert(None).returning_target().is_none());
+    }
+
+    #[test]
+    fn columnar_update_and_delete_variants_expose_returning_slot() {
+        let spec = ReturningSpec {
+            columns: ReturningColumns::Star,
+            precommit: None,
+        };
+        let collection = QualifiedCollection::new(DatabaseId::DEFAULT, "metrics");
+        let plans = [
+            PhysicalPlan::Columnar(ColumnarOp::Update {
+                collection: collection.clone(),
+                filters: Vec::new(),
+                updates: Vec::new(),
+                system_from: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                system_time: nodedb_types::SystemTimeScope::Current,
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Columnar(ColumnarOp::Delete {
+                collection: collection.clone(),
+                filters: Vec::new(),
+                system_from: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                system_time: nodedb_types::SystemTimeScope::Current,
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
+                collection: collection.clone(),
+                rows: Vec::new(),
+                system_from: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
+                collection: collection.clone(),
+                pks: Vec::new(),
+                system_from: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                provenance: None,
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+        ];
+        for mut plan in plans {
+            assert!(plan.returning_target().is_none());
+            *plan.returning_slot_mut().expect("columnar dml slot") = Some(spec.clone());
+            let (found_coll, found_spec) = plan.returning_target().expect("slot attached");
+            assert_eq!(found_coll.as_str(), "metrics");
+            assert_eq!(found_spec, &spec);
+        }
     }
 }
