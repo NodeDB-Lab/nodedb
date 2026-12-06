@@ -174,6 +174,7 @@ mod tests {
             rls_filters: Vec::new(),
             edge_predicate: Vec::new(),
             with_properties: false,
+            with_weights: false,
             scope: nodedb_physical::physical_plan::GraphReadScope::default(),
         })
     }

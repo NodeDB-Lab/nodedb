@@ -3,15 +3,18 @@
 //! Bitemporal write paths on `EdgeStore`:
 //! `put_edge_versioned`, `soft_delete_edge`, `gdpr_erase_edge`.
 
+use std::ops::ControlFlow;
+
 use redb::{ReadableDatabase, ReadableTable, WriteTransaction};
 
 use super::keys::{
-    EdgeRef, GDPR_ERASURE_SENTINEL, TOMBSTONE_SENTINEL, edge_version_prefix, is_sentinel,
-    parse_versioned_edge_key, versioned_edge_key,
+    EdgeRef, GDPR_ERASURE_SENTINEL, TOMBSTONE_SENTINEL, is_sentinel, versioned_edge_key_with_id,
 };
 use super::payload::EdgeValuePayload;
 use super::revert::{EdgeCountChange, EdgeVersionWrite};
-use super::visibility::{read_visibility, visible_version, write_visibility};
+use super::visibility::{
+    for_each_edge_version_rev, read_visibility, visible_version, write_visibility,
+};
 use crate::engine::graph::edge_store::home_bytes::EdgeStorageDelta;
 use crate::engine::graph::edge_store::stats::table::{GRAPH_STATS, SummaryRow, summary_key};
 use crate::engine::graph::edge_store::stats::update::{
@@ -219,9 +222,6 @@ impl EdgeStore {
         system_from: i64,
         now_valid_ms: i64,
     ) -> crate::Result<bool> {
-        let prefix = edge_version_prefix(edge.collection, edge.src, edge.label, edge.dst);
-        let upper =
-            versioned_edge_key(edge.collection, edge.src, edge.label, edge.dst, system_from)?;
         let d = edge.db.as_u64();
         let t = edge.tid.as_u64();
 
@@ -234,33 +234,24 @@ impl EdgeStore {
                 .open_table(EDGES)
                 .map_err(|e| redb_err("open edges", e))?;
             let mut visibility = read_visibility(&read_txn)?;
-            let range = table
-                .range((d, t, prefix.as_str())..=(d, t, upper.as_str()))
-                .map_err(|e| redb_err("close referrer range", e))?;
-            let mut found: Option<EdgeValuePayload> = None;
-            for entry in range.rev() {
-                let (k, v) = entry.map_err(|e| redb_err("close referrer iter", e))?;
-                let (kd, kt, composite) = k.value();
-                if kd != d || kt != t || !composite.starts_with(&prefix) {
-                    break;
-                }
-                let Some((_, _, _, _, sys)) = parse_versioned_edge_key(composite) else {
-                    continue;
-                };
-                if visibility.hidden(d, t, edge.collection, composite, sys, system_from)? {
-                    continue;
-                }
-                let bytes = v.value();
-                if is_sentinel(bytes) {
-                    return Ok(false);
-                }
-                let payload = EdgeValuePayload::decode(bytes)?;
-                if payload.valid_from_ms <= now_valid_ms && now_valid_ms < payload.valid_until_ms {
-                    found = Some(payload);
-                    break;
-                }
-            }
-            match found {
+            let found =
+                for_each_edge_version_rev(&table, &edge, system_from, |composite, sys, bytes| {
+                    if visibility.hidden(d, t, edge.collection, composite, sys, system_from)? {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    if is_sentinel(bytes) {
+                        return Ok(ControlFlow::Break(None));
+                    }
+                    let payload = EdgeValuePayload::decode(bytes)?;
+                    if payload.valid_from_ms <= now_valid_ms
+                        && now_valid_ms < payload.valid_until_ms
+                    {
+                        Ok(ControlFlow::Break(Some(payload)))
+                    } else {
+                        Ok(ControlFlow::Continue(()))
+                    }
+                })?;
+            match found.flatten() {
                 Some(p) => p,
                 None => return Ok(false),
             }
@@ -374,8 +365,22 @@ pub(in crate::engine::graph::edge_store) fn write_version_in(
 ) -> crate::Result<EdgeVersionWrite> {
     let system_from = stamp.system_from;
     let mut written = EdgeVersionWrite::at(system_from);
-    let fwd = versioned_edge_key(edge.collection, edge.src, edge.label, edge.dst, system_from)?;
-    let rev = versioned_edge_key(edge.collection, edge.dst, edge.label, edge.src, system_from)?;
+    let fwd = versioned_edge_key_with_id(
+        edge.collection,
+        edge.src,
+        edge.label,
+        edge.dst,
+        edge.edge_id,
+        system_from,
+    )?;
+    let rev = versioned_edge_key_with_id(
+        edge.collection,
+        edge.dst,
+        edge.label,
+        edge.src,
+        edge.edge_id,
+        system_from,
+    )?;
     let reverse: &[u8] = if is_sentinel(value) { value } else { &[] };
     let d = edge.db.as_u64();
     let t = edge.tid.as_u64();
@@ -461,6 +466,7 @@ mod tests {
     use nodedb_types::{DatabaseId, TenantId};
 
     use super::*;
+    use crate::engine::graph::edge_store::temporal::keys::versioned_edge_key;
 
     const T: TenantId = TenantId::new(1);
     const DB: DatabaseId = DatabaseId::DEFAULT;

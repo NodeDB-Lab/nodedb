@@ -50,6 +50,13 @@ impl CoreLoop {
         if let Err(error) = check_batch_collections(task, edges) {
             return self.response_error(task, error);
         }
+        for edge in edges {
+            if let Err(refusal) =
+                crate::data::executor::row_image_limit::check_edge_id(&edge.edge_id)
+            {
+                return self.response_error(task, refusal);
+            }
+        }
         let database_id = task.request.database_id.as_u64();
         // Each edge's tombstone, at the ordinal decided here, journalled after
         // apply. A tombstone that fails after earlier ones landed takes every
@@ -67,6 +74,7 @@ impl CoreLoop {
                 src_id: &edge.src_id,
                 label: &edge.label,
                 dst_id: &edge.dst_id,
+                edge_id: &edge.edge_id,
             };
             let csr_prior = self.capture_edge_csr(&target);
             let stamp = match self.graph_write_stamp() {
@@ -86,7 +94,8 @@ impl CoreLoop {
                     &edge.src_id,
                     &edge.label,
                     &edge.dst_id,
-                ),
+                )
+                .with_id(&edge.edge_id),
                 stamp,
                 owns_logical_edge_stats(task, &edge.src_id),
             ) {
@@ -107,7 +116,7 @@ impl CoreLoop {
             if let Err(e) = self.mirror_edge_csr(
                 database_id,
                 tid,
-                (&edge.src_id, &edge.label, &edge.dst_id),
+                (&edge.src_id, &edge.label, &edge.dst_id, &edge.edge_id),
                 edge.collection.as_str(),
                 current.as_deref(),
             ) {
@@ -123,6 +132,7 @@ impl CoreLoop {
                     src_id: edge.src_id.clone(),
                     label: edge.label.clone(),
                     dst_id: edge.dst_id.clone(),
+                    edge_id: edge.edge_id.clone(),
                     src_surrogate: edge.src_surrogate.as_u32(),
                     dst_surrogate: edge.dst_surrogate.as_u32(),
                     system_from: Some(ord),
@@ -139,6 +149,7 @@ impl CoreLoop {
                 &edge.src_id,
                 &edge.label,
                 &edge.dst_id,
+                &edge.edge_id,
             ) {
                 return self.refuse_edge_batch(task, landed, e.into());
             }
@@ -161,6 +172,7 @@ impl CoreLoop {
                     src_id: &edge.src_id,
                     label: &edge.label,
                     dst_id: &edge.dst_id,
+                    edge_id: &edge.edge_id,
                     src_surrogate: edge.src_surrogate,
                     dst_surrogate: edge.dst_surrogate,
                     op: crate::event::WriteOp::Delete,

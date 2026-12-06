@@ -196,6 +196,9 @@ pub(super) struct ExecutionState<'a> {
     /// each row where the edge is bound. `None` captures nothing: a query
     /// that reads no relationship property, and a `NOT EXISTS` sub-pattern.
     pub edge_capture: Option<super::edge_props::EdgeCapture<'a>>,
+    /// Whether the active multi-triple chain tracks traversed physical 5-tuples
+    /// for TRAIL relationship uniqueness.
+    pub track_trail: bool,
 }
 
 impl<'a> ExecutionState<'a> {
@@ -210,6 +213,7 @@ impl<'a> ExecutionState<'a> {
             varlen_caps,
             collection_filter: super::expansion::CollectionFilter::Unscoped,
             edge_capture: None,
+            track_trail: false,
         }
     }
 

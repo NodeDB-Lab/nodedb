@@ -8,7 +8,7 @@
 //! statement is a parse error, so a misspelled keyword never falls back to
 //! the clause default. A clause given twice is a parse error.
 
-use super::super::graph_types::{GraphDirection, GraphProperties};
+use super::super::graph_types::{GraphDirection, GraphEdgeId, GraphProperties};
 use super::tokenizer::Tok;
 use crate::error::SqlError;
 use crate::types_expr::SqlValue;
@@ -134,8 +134,35 @@ impl<'t, 'a> Cursor<'t, 'a> {
 
     pub(super) fn f64(&mut self, clause: &str) -> Result<f64, SqlError> {
         let text = self.number_text(clause, "a number")?;
-        text.parse()
-            .map_err(|_| parse_error(format!("{clause} must be a number — found '{text}'")))
+        let value: f64 = text
+            .parse()
+            .map_err(|_| parse_error(format!("{clause} must be a number — found '{text}'")))?;
+        if !value.is_finite() {
+            return Err(parse_error(format!(
+                "{clause} must be a finite number — found '{text}'"
+            )));
+        }
+        Ok(value)
+    }
+
+    /// An `ID` clause value on `GRAPH INSERT EDGE`: bare `AUTO` (unique
+    /// generated ID) or an explicit key (`'...'`, `"..."`, or a bare word).
+    pub(super) fn edge_id_spec(&mut self) -> Result<GraphEdgeId, SqlError> {
+        let spec = match self.peek() {
+            Some(Tok::Word(word)) if word.eq_ignore_ascii_case("AUTO") => GraphEdgeId::Auto,
+            Some(Tok::Quoted(text) | Tok::Ident(text)) => {
+                GraphEdgeId::Explicit(text.clone().into_owned())
+            }
+            Some(Tok::Word(word)) => GraphEdgeId::Explicit((*word).to_string()),
+            other => {
+                return Err(parse_error(format!(
+                    "ID needs AUTO or a string value — found {}",
+                    describe_opt(other)
+                )));
+            }
+        };
+        self.advance();
+        Ok(spec)
     }
 
     /// The value of a `VALID_TIME` or `UNTIL` clause: a quoted string, a

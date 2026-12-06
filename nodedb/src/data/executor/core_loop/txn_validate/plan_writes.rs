@@ -22,13 +22,14 @@ fn kv(collection: &str, key: &[u8]) -> TxnWrite {
     row(collection, KeyRepr::KvKey(Box::from(key)))
 }
 
-fn edge(collection: &str, src: &str, label: &str, dst: &str) -> TxnWrite {
+fn edge(collection: &str, src: &str, label: &str, dst: &str, edge_id: &str) -> TxnWrite {
     row(
         collection,
         KeyRepr::Edge {
             src: Box::from(src),
             label: Box::from(label),
             dst: Box::from(dst),
+            edge_id: Box::from(edge_id),
         },
     )
 }
@@ -127,6 +128,7 @@ fn graph_writes(op: &GraphOp, out: &mut Vec<TxnWrite>) {
         src_id,
         label,
         dst_id,
+        edge_id,
         ..
     }
     | GraphOp::EdgeDelete {
@@ -134,17 +136,22 @@ fn graph_writes(op: &GraphOp, out: &mut Vec<TxnWrite>) {
         src_id,
         label,
         dst_id,
+        edge_id,
         ..
     } = op
     {
-        out.push(edge(collection.as_str(), src_id, label, dst_id));
+        out.push(edge(collection.as_str(), src_id, label, dst_id, edge_id));
     }
     if let GraphOp::EdgePutBatch { edges } | GraphOp::EdgeDeleteBatch { edges } = op {
-        out.extend(
-            edges
-                .iter()
-                .map(|e| edge(e.collection.as_str(), &e.src_id, &e.label, &e.dst_id)),
-        );
+        out.extend(edges.iter().map(|e| {
+            edge(
+                e.collection.as_str(),
+                &e.src_id,
+                &e.label,
+                &e.dst_id,
+                &e.edge_id,
+            )
+        }));
     }
 }
 

@@ -13,6 +13,7 @@ pub(in crate::data::executor) struct GraphEdgeEvent<'a> {
     pub src_id: &'a str,
     pub label: &'a str,
     pub dst_id: &'a str,
+    pub edge_id: &'a str,
     /// The endpoints' bound identities, from the plan.
     pub src_surrogate: nodedb_types::Surrogate,
     pub dst_surrogate: nodedb_types::Surrogate,

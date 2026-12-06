@@ -300,6 +300,7 @@ mod tests {
             src_id: "a".into(),
             label: "L".into(),
             dst_id: "b".into(),
+            edge_id: String::new(),
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
@@ -315,6 +316,7 @@ mod tests {
                 src_id: "a".into(),
                 label: "L".into(),
                 dst_id: "b".into(),
+                edge_id: String::new(),
                 properties: Vec::new(),
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),
@@ -351,6 +353,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 edge_predicate: Vec::new(),
                 with_properties: false,
+                with_weights: false,
                 scope: nodedb_physical::physical_plan::GraphReadScope::default(),
             }),
             PhysicalPlan::Graph(GraphOp::Path {

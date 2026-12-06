@@ -103,12 +103,16 @@ impl CoreLoop {
                 src_id,
                 label,
                 dst_id,
+                edge_id,
                 properties,
                 src_surrogate,
                 dst_surrogate,
                 valid_from_ms,
                 valid_until_ms,
             } => {
+                if let Err(e) = crate::data::executor::row_image_limit::check_edge_id(edge_id) {
+                    return self.response_error(task, e);
+                }
                 if let Err(e) = crate::data::executor::row_image_limit::check_edge(
                     collection.as_str(),
                     src_id,
@@ -120,11 +124,12 @@ impl CoreLoop {
                 }
                 let coll_key = graph_coll_key(task, tid, collection.as_str());
                 let staged = self
-                    .tag_staged_edge(txn_id, &coll_key, src_id, label, dst_id)
+                    .tag_staged_edge(txn_id, &coll_key, src_id, label, dst_id, edge_id)
                     .and_then(|()| {
-                        self.graph_txn_overlay_mut(txn_id).stage_edge_put_bound(
+                        self.graph_txn_overlay_mut(txn_id)
+                            .stage_edge_put_bound_with_id(
                             coll_key,
-                            (src_id, label, dst_id),
+                            (src_id, label, dst_id, edge_id),
                             (*src_surrogate, *dst_surrogate),
                             properties.clone(),
                             crate::data::executor::handlers::transaction::overlay::EdgeValidTime {
@@ -144,15 +149,19 @@ impl CoreLoop {
                 src_id,
                 label,
                 dst_id,
+                edge_id,
                 ..
             } => {
+                if let Err(e) = crate::data::executor::row_image_limit::check_edge_id(edge_id) {
+                    return self.response_error(task, e);
+                }
                 let coll_key = graph_coll_key(task, tid, collection.as_str());
                 match self.stage_one_edge_delete(
                     task,
                     tid,
                     txn_id,
                     coll_key,
-                    (collection.as_str(), src_id, label, dst_id),
+                    (collection.as_str(), src_id, label, dst_id, edge_id),
                 ) {
                     Ok(existed) => self.stage_count_response(task, usize::from(existed)),
                     Err(e) => self.response_error(task, e),
@@ -264,6 +273,11 @@ impl CoreLoop {
         txn_id: TxnId,
         edges: &[BatchEdge],
     ) -> Response {
+        for edge in edges {
+            if let Err(e) = crate::data::executor::row_image_limit::check_edge_id(&edge.edge_id) {
+                return self.response_error(task, e);
+            }
+        }
         // One edge over the row image limit refuses the batch before any edge
         // stages.
         if let Some(e) = edges.iter().find_map(|edge| {
@@ -281,12 +295,19 @@ impl CoreLoop {
         for edge in edges {
             let coll_key = graph_coll_key(task, tid, edge.collection.as_str());
             let staged = self
-                .tag_staged_edge(txn_id, &coll_key, &edge.src_id, &edge.label, &edge.dst_id)
+                .tag_staged_edge(
+                    txn_id,
+                    &coll_key,
+                    &edge.src_id,
+                    &edge.label,
+                    &edge.dst_id,
+                    &edge.edge_id,
+                )
                 .and_then(|()| {
                     let overlay: &mut GraphTxnOverlay = self.graph_txn_overlay_mut(txn_id);
-                    overlay.stage_edge_put_bound(
+                    overlay.stage_edge_put_bound_with_id(
                         coll_key,
-                        (&edge.src_id, &edge.label, &edge.dst_id),
+                        (&edge.src_id, &edge.label, &edge.dst_id, &edge.edge_id),
                         (edge.src_surrogate, edge.dst_surrogate),
                         edge.properties.clone(),
                         crate::data::executor::handlers::transaction::overlay::EdgeValidTime {
@@ -309,6 +330,11 @@ impl CoreLoop {
         txn_id: TxnId,
         edges: &[BatchEdge],
     ) -> Response {
+        for edge in edges {
+            if let Err(e) = crate::data::executor::row_image_limit::check_edge_id(&edge.edge_id) {
+                return self.response_error(task, e);
+            }
+        }
         let mut removed: usize = 0;
         for edge in edges {
             let coll_key = graph_coll_key(task, tid, edge.collection.as_str());
@@ -322,6 +348,7 @@ impl CoreLoop {
                     &edge.src_id,
                     &edge.label,
                     &edge.dst_id,
+                    &edge.edge_id,
                 ),
             ) {
                 Ok(true) => removed += 1,
@@ -342,23 +369,25 @@ impl CoreLoop {
         tid: u64,
         txn_id: TxnId,
         coll_key: GraphCollKey,
-        (collection, src, label, dst): (&str, &str, &str, &str),
+        (collection, src, label, dst, edge_id): (&str, &str, &str, &str, &str),
     ) -> crate::Result<bool> {
-        self.tag_staged_edge(txn_id, &coll_key, src, label, dst)?;
+        self.tag_staged_edge(txn_id, &coll_key, src, label, dst, edge_id)?;
         let overlay: &mut GraphTxnOverlay = self.graph_txn_overlay_mut(txn_id);
-        let staged_presence = overlay.staged_edge_presence(&coll_key, src, label, dst)?;
-        overlay.stage_edge_delete(coll_key, src, label, dst)?;
+        let staged_presence =
+            overlay.staged_edge_presence_with_id(&coll_key, src, label, dst, edge_id)?;
+        overlay.stage_edge_delete_with_id(coll_key, src, label, dst, edge_id)?;
         match staged_presence {
             Some(existed) => Ok(existed),
             None => Ok(self
                 .edge_store
-                .get_edge(
+                .get_edge_with_id(
                     task.request.database_id.as_u64(),
                     TenantId::new(tid),
                     collection,
                     src,
                     label,
                     dst,
+                    edge_id,
                 )?
                 .is_some()),
         }
@@ -393,7 +422,7 @@ impl CoreLoop {
 
     /// Tag a staged edge for the transaction's row sources, before the
     /// graph overlay stages it. The edge's write event names it by its
-    /// `(src, label, dst)` row id in its collection.
+    /// `(src, label, dst, edge_id)` row id in its collection.
     fn tag_staged_edge(
         &mut self,
         txn_id: TxnId,
@@ -401,14 +430,17 @@ impl CoreLoop {
         src: &str,
         label: &str,
         dst: &str,
+        edge_id: &str,
     ) -> crate::Result<()> {
         let was_staged = match self.graph_txn_overlays.get(&txn_id) {
             Some(overlay) => overlay
-                .staged_edge_presence(coll_key, src, label, dst)?
+                .staged_edge_presence_with_id(coll_key, src, label, dst, edge_id)?
                 .is_some(),
             None => false,
         };
-        let row = RowIdentity::from_user_key(crate::event::graph_cdc::edge_row_id(src, label, dst));
+        let row = RowIdentity::from_user_key(crate::event::graph_cdc::edge_row_id_with_id(
+            src, label, dst, edge_id,
+        ));
         self.txn_overlay_mut(txn_id)
             .note_row(coll_key.clone(), row, was_staged)
     }
@@ -572,6 +604,7 @@ mod tests {
             src_id: "a".into(),
             label: "KNOWS".into(),
             dst_id: dst.into(),
+            edge_id: String::new(),
             properties: Vec::new(),
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),
@@ -610,6 +643,7 @@ mod tests {
                 src_id: "a".into(),
                 label: "KNOWS".into(),
                 dst_id: "b".into(),
+                edge_id: String::new(),
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,

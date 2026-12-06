@@ -37,15 +37,22 @@ impl CoreLoop {
         node_id: &str,
         expected: &[BatchEdge],
     ) -> crate::Result<bool> {
-        let live: BTreeSet<(String, String, String)> = self
+        let live: BTreeSet<(String, String, String, String)> = self
             .edge_store
             .live_edges_of_node(database_id, TenantId::new(tid), collection, node_id)?
             .into_iter()
             .collect();
-        let planned: BTreeSet<(String, String, String)> = expected
+        let planned: BTreeSet<(String, String, String, String)> = expected
             .iter()
             .filter(|edge| edge.collection.as_str() == collection)
-            .map(|edge| (edge.src_id.clone(), edge.label.clone(), edge.dst_id.clone()))
+            .map(|edge| {
+                (
+                    edge.src_id.clone(),
+                    edge.label.clone(),
+                    edge.dst_id.clone(),
+                    edge.edge_id.clone(),
+                )
+            })
             .collect();
         Ok(live == planned && planned.len() == expected.len())
     }
@@ -236,6 +243,7 @@ mod tests {
             src_id: src.into(),
             label: "L".into(),
             dst_id: dst.into(),
+            edge_id: String::new(),
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),
             valid_from_ms: None,
@@ -323,6 +331,7 @@ mod tests {
                 src_id: src,
                 label: "L",
                 dst_id: dst,
+                edge_id: "",
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),
                 rls_write_check: &check,
@@ -455,7 +464,7 @@ mod tests {
             .live_edges_of_node(db, TenantId::new(TID), "g", "alice")
             .expect("live edges")
             .into_iter()
-            .map(|(src, _, dst)| batch_edge(&src, &dst))
+            .map(|(src, _, dst, _eid)| batch_edge(&src, &dst))
             .collect();
         assert_eq!(second_read.len(), 2);
         let held = core.execute_node_edge_guard(&task_on(home), TID, "g", "alice", &second_read);

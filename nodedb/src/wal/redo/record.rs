@@ -236,6 +236,9 @@ pub struct EdgePutRedo {
     pub src_id: String,
     pub label: String,
     pub dst_id: String,
+    #[serde(default)]
+    #[msgpack(default)]
+    pub edge_id: String,
     pub properties: Vec<u8>,
     pub src_surrogate: u32,
     pub dst_surrogate: u32,
@@ -275,6 +278,9 @@ pub struct EdgeDeleteRedo {
     pub src_id: String,
     pub label: String,
     pub dst_id: String,
+    #[serde(default)]
+    #[msgpack(default)]
+    pub edge_id: String,
     pub src_surrogate: u32,
     pub dst_surrogate: u32,
     /// Frozen bitemporal `system_from` ordinal for deterministic cross-replica

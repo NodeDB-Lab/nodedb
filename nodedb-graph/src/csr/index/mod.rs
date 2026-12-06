@@ -14,10 +14,19 @@
 pub mod interning;
 pub mod label_filter;
 pub mod lookup;
+pub mod lookup_eid;
+#[cfg(test)]
+mod lookup_tests;
 pub mod mutation;
+#[cfg(test)]
+mod parallel_tests;
 pub mod restore;
+#[cfg(test)]
+mod restore_tests;
 pub mod scoped;
 pub mod types;
+#[cfg(test)]
+mod types_tests;
 
 pub use label_filter::LabelFilter;
 pub use types::CsrIndex;

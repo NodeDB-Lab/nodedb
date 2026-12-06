@@ -1230,6 +1230,7 @@ mod tests {
                 src_id: "alice".into(),
                 label: "KNOWS".into(),
                 dst_id: "bob".into(),
+                edge_id: String::new(),
                 properties: Vec::new(),
                 src_surrogate: 31,
                 dst_surrogate: 32,

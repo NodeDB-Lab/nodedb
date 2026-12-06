@@ -54,8 +54,9 @@ where
 /// one test serves every table keyed by either. A key that does not parse
 /// names no home and stays.
 fn homed_by(key: EdgeKey<'_>, removes: &impl Fn(RecordHomes) -> bool) -> bool {
-    parse_versioned_edge_key(key.2)
-        .is_some_and(|(_, src, _, dst, _)| removes(RecordHomes::of(HomedRecord::Edge { src, dst })))
+    parse_versioned_edge_key(key.2).is_some_and(|(_, src, _, dst, _, _)| {
+        removes(RecordHomes::of(HomedRecord::Edge { src, dst }))
+    })
 }
 
 impl EdgeStore {

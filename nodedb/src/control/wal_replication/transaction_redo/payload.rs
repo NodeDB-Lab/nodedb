@@ -453,6 +453,7 @@ mod tests {
             src_id: "alice".into(),
             label: "follows".into(),
             dst_id: "bob".into(),
+            edge_id: String::new(),
             properties: Vec::new(),
             src_surrogate: nodedb_types::Surrogate::new(1),
             dst_surrogate: nodedb_types::Surrogate::new(2),

@@ -32,15 +32,15 @@ use crate::control::server::surrogate_exchange::assign_surrogates_routed;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, RecordHomes, TenantId, TraceId, TxnId, VShardId};
 
-/// One graph edge as `(src, label, dst)`.
-pub type EdgeTriple = (String, String, String);
+/// One graph edge as `(src, label, dst, edge_id)`.
+pub type EdgeTuple = (String, String, String, String);
 
 /// The live edges of one collection incident on one node, as the recon read
 /// them. `edges` is sorted and holds no duplicates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeIncidentEdges {
     pub node: String,
-    pub edges: Vec<EdgeTriple>,
+    pub edges: Vec<EdgeTuple>,
 }
 
 /// Run the dependent write's reconnaissance: the predicate scan, and for a
@@ -122,10 +122,10 @@ pub(super) async fn read_node_incident_edges(
             });
             let payload =
                 read_on_key_owner(state, tenant_id, database_id, node, plan, txn_id, true).await?;
-            for (label, other) in decode_neighbors(payload.as_bytes())? {
+            for (label, other, edge_id) in decode_neighbors(payload.as_bytes())? {
                 edges.insert(match direction {
-                    Direction::In => (other, label, node.clone()),
-                    Direction::Out | Direction::Both => (node.clone(), label, other),
+                    Direction::In => (other, label, node.clone(), edge_id),
+                    Direction::Out | Direction::Both => (node.clone(), label, other, edge_id),
                 });
             }
         }
@@ -137,8 +137,8 @@ pub(super) async fn read_node_incident_edges(
     Ok(out)
 }
 
-/// Decode a neighbors payload, a msgpack array of `{label, node}` maps.
-fn decode_neighbors(payload: &[u8]) -> crate::Result<Vec<(String, String)>> {
+/// Decode a neighbors payload, a msgpack array of `{label, node[, id]}` maps.
+fn decode_neighbors(payload: &[u8]) -> crate::Result<Vec<(String, String, String)>> {
     if payload.is_empty() {
         return Ok(Vec::new());
     }
@@ -162,14 +162,19 @@ fn decode_neighbors(payload: &[u8]) -> crate::Result<Vec<(String, String)>> {
             fields.get("label").and_then(Value::as_str),
             fields.get("node").and_then(Value::as_str),
         ) {
-            out.push((label.to_string(), node.to_string()));
+            let edge_id = fields
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            out.push((label.to_string(), node.to_string(), edge_id));
         }
     }
     Ok(out)
 }
 
-/// The `(src, label, dst)` of every `EdgeDelete` among `tasks`.
-pub(super) fn planned_edge_deletes(tasks: &[PhysicalTask]) -> BTreeSet<EdgeTriple> {
+/// The `(src, label, dst, edge_id)` of every `EdgeDelete` among `tasks`.
+pub(super) fn planned_edge_deletes(tasks: &[PhysicalTask]) -> BTreeSet<EdgeTuple> {
     tasks
         .iter()
         .filter_map(|task| match &task.plan {
@@ -177,8 +182,14 @@ pub(super) fn planned_edge_deletes(tasks: &[PhysicalTask]) -> BTreeSet<EdgeTripl
                 src_id,
                 label,
                 dst_id,
+                edge_id,
                 ..
-            }) => Some((src_id.clone(), label.clone(), dst_id.clone())),
+            }) => Some((
+                src_id.clone(),
+                label.clone(),
+                dst_id.clone(),
+                edge_id.clone(),
+            )),
             _ => None,
         })
         .collect()
@@ -195,7 +206,7 @@ pub(super) struct NodeDeletePlan<'a> {
     /// the edges a session transaction staged itself.
     pub deleted: &'a [NodeIncidentEdges],
     /// Edges another task of the transaction already deletes.
-    pub already_deleted: &'a BTreeSet<EdgeTriple>,
+    pub already_deleted: &'a BTreeSet<EdgeTuple>,
 }
 
 /// Build the node-delete tasks of `plan`: one `NodeEdgeGuard` per guarded
@@ -218,7 +229,7 @@ pub(super) async fn node_delete_tasks(
         .iter()
         .chain(plan.deleted)
         .flat_map(|node| node.edges.iter())
-        .flat_map(|(src, _, dst)| [src.as_str(), dst.as_str()])
+        .flat_map(|(src, _, dst, _)| [src.as_str(), dst.as_str()])
         .collect();
     let endpoints: Vec<&str> = endpoints.into_iter().collect();
     let key = nodedb_types::CollectionKey::from_qualified_str(database_id, plan.collection)?;
@@ -252,10 +263,10 @@ fn build_node_delete_tasks(
 
     let qualified = QualifiedCollection::from_stored(database_id, collection.to_string())?;
     let mut deletes = Vec::new();
-    let mut deleted: BTreeSet<&EdgeTriple> = BTreeSet::new();
+    let mut deleted: BTreeSet<&EdgeTuple> = BTreeSet::new();
     for node in to_delete {
         for edge in &node.edges {
-            let (src, label, dst) = edge;
+            let (src, label, dst, edge_id) = edge;
             // An edge between two deleted nodes, or one an edge document's
             // own delete already covers, is deleted once.
             if already_deleted.contains(edge) || !deleted.insert(edge) {
@@ -271,6 +282,7 @@ fn build_node_delete_tasks(
                     src_id: src.clone(),
                     label: label.clone(),
                     dst_id: dst.clone(),
+                    edge_id: edge_id.clone(),
                     src_surrogate,
                     dst_surrogate,
                     // The node's own delete is what removes the edge, and the
@@ -286,12 +298,13 @@ fn build_node_delete_tasks(
     let mut guards = Vec::with_capacity(guarded.len());
     for node in guarded {
         let mut expected = Vec::with_capacity(node.edges.len());
-        for (src, label, dst) in &node.edges {
+        for (src, label, dst, edge_id) in &node.edges {
             expected.push(BatchEdge {
                 collection: qualified.clone(),
                 src_id: src.clone(),
                 label: label.clone(),
                 dst_id: dst.clone(),
+                edge_id: edge_id.clone(),
                 src_surrogate: surrogate_of(src)?,
                 dst_surrogate: surrogate_of(dst)?,
                 valid_from_ms: None,
@@ -319,8 +332,13 @@ fn build_node_delete_tasks(
 mod tests {
     use super::*;
 
-    fn triple(src: &str, dst: &str) -> EdgeTriple {
-        (src.to_string(), "KNOWS".to_string(), dst.to_string())
+    fn triple(src: &str, dst: &str) -> EdgeTuple {
+        (
+            src.to_string(),
+            "KNOWS".to_string(),
+            dst.to_string(),
+            String::new(),
+        )
     }
 
     /// A node on another key vShard than `node`.
@@ -475,8 +493,8 @@ mod tests {
         assert_eq!(
             decode_neighbors(&payload).expect("decode"),
             vec![
-                ("KNOWS".to_string(), "bob".to_string()),
-                ("LIKES".to_string(), "carol".to_string()),
+                ("KNOWS".to_string(), "bob".to_string(), String::new()),
+                ("LIKES".to_string(), "carol".to_string(), String::new()),
             ]
         );
         assert!(decode_neighbors(&[]).expect("empty").is_empty());
@@ -505,6 +523,7 @@ mod tests {
                 src_id: "a".to_string(),
                 label: "L".to_string(),
                 dst_id: "b".to_string(),
+                edge_id: String::new(),
                 src_surrogate: nodedb_types::Surrogate::new(1),
                 dst_surrogate: nodedb_types::Surrogate::new(2),
                 rls_write_check: nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
@@ -518,7 +537,12 @@ mod tests {
         ];
         assert_eq!(
             planned_edge_deletes(&tasks),
-            BTreeSet::from([("a".to_string(), "L".to_string(), "b".to_string())])
+            BTreeSet::from([(
+                "a".to_string(),
+                "L".to_string(),
+                "b".to_string(),
+                String::new()
+            )])
         );
     }
 }

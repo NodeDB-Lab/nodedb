@@ -33,7 +33,9 @@ fn fold_version(
     tenant_id: u64,
     composite: &str,
 ) {
-    let Some((collection, src, _label, dst, sys_from)) = parse_versioned_edge_key(composite) else {
+    let Some((collection, src, _label, dst, _edge_id, sys_from)) =
+        parse_versioned_edge_key(composite)
+    else {
         return;
     };
     for node in [src, dst] {

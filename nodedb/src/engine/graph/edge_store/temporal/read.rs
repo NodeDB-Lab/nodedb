@@ -2,14 +2,15 @@
 
 //! Ceiling resolver — reverse range scan with optional valid-time filter.
 
-use super::keys::{
-    EdgeRef, edge_version_prefix, is_gdpr_erasure, is_tombstone, parse_versioned_edge_key,
-    versioned_edge_key,
-};
+use std::ops::ControlFlow;
+
+use super::keys::{EdgeRef, is_gdpr_erasure, is_tombstone};
 use super::payload::EdgeValuePayload;
-use super::visibility::{ReadVisibility, StoreKey, read_visibility, visible_version};
+use super::visibility::{
+    ReadVisibility, StoreKey, for_each_edge_version_rev, read_visibility, visible_version,
+};
 use crate::engine::graph::edge_store::store::{EDGES, EdgeStore, redb_err};
-use redb::{ReadOnlyTable, ReadableDatabase, ReadableTable};
+use redb::{ReadOnlyTable, ReadableDatabase};
 
 /// Current-state edge properties under one read transaction, for many
 /// lookups. A traversal hop opens one and reads every crossed edge through it.
@@ -49,7 +50,7 @@ impl EdgePropertyReader {
 
 impl EdgeStore {
     /// Resolve the Ceiling: the latest version of
-    /// `(collection, src, label, dst)` whose `system_from ≤ system_as_of`.
+    /// `(collection, src, label, dst, edge_id)` whose `system_from ≤ system_as_of`.
     ///
     /// Returns `Ok(None)` if no version exists at or before the cutoff, or if
     /// the latest qualifying version is a tombstone/GDPR erasure.
@@ -68,14 +69,6 @@ impl EdgeStore {
                 detail: format!("ceiling_resolve_edge: negative system_as_of={system_as_of}"),
             });
         }
-        let prefix = edge_version_prefix(edge.collection, edge.src, edge.label, edge.dst);
-        let upper = versioned_edge_key(
-            edge.collection,
-            edge.src,
-            edge.label,
-            edge.dst,
-            system_as_of,
-        )?;
         let d = edge.db.as_u64();
         let t = edge.tid.as_u64();
 
@@ -88,51 +81,33 @@ impl EdgeStore {
             .map_err(|e| redb_err("open edges", e))?;
         let mut visibility = read_visibility(&read_txn)?;
 
-        // Inclusive upper — the exact key at system_as_of is a valid ceiling.
-        let range = table
-            .range((d, t, prefix.as_str())..=(d, t, upper.as_str()))
-            .map_err(|e| redb_err("ceiling range", e))?;
-
-        // Walk newest-first by reversing the iterator.
-        for entry in range.rev() {
-            let (k, v) = entry.map_err(|e| redb_err("ceiling iter", e))?;
-            let (kd, kt, composite) = k.value();
-            if kd != d || kt != t || !composite.starts_with(&prefix) {
-                break;
-            }
-            let Some((_, _, _, _, sys)) = parse_versioned_edge_key(composite) else {
-                continue;
-            };
-            // A version a TRUNCATE hides is skipped: the edge resolves to its
-            // newest version the cut leaves visible.
-            if visibility.hidden(d, t, edge.collection, composite, sys, system_as_of)? {
-                continue;
-            }
-            let bytes = v.value();
-            if is_tombstone(bytes) || is_gdpr_erasure(bytes) {
-                return Ok(None);
-            }
-            let payload = EdgeValuePayload::decode(bytes)?;
-            match valid_at_ms {
-                Some(vt) if !(payload.valid_from_ms <= vt && vt < payload.valid_until_ms) => {
-                    // This system-time version didn't assert the fact at `vt` —
-                    // scan older versions.
-                    continue;
+        let resolved =
+            for_each_edge_version_rev(&table, &edge, system_as_of, |composite, sys, bytes| {
+                // A version a TRUNCATE hides is skipped: the edge resolves to its
+                // newest version the cut leaves visible.
+                if visibility.hidden(d, t, edge.collection, composite, sys, system_as_of)? {
+                    return Ok(ControlFlow::Continue(()));
                 }
-                _ => return Ok(Some(payload.properties)),
-            }
-        }
-        Ok(None)
+                if is_tombstone(bytes) || is_gdpr_erasure(bytes) {
+                    return Ok(ControlFlow::Break(None));
+                }
+                let payload = EdgeValuePayload::decode(bytes)?;
+                match valid_at_ms {
+                    Some(vt) if !(payload.valid_from_ms <= vt && vt < payload.valid_until_ms) => {
+                        // This system-time version didn't assert the fact at `vt` —
+                        // scan older versions.
+                        Ok(ControlFlow::Continue(()))
+                    }
+                    _ => Ok(ControlFlow::Break(Some(payload.properties))),
+                }
+            })?;
+        Ok(resolved.flatten())
     }
 
     /// The `system_from` of the newest stored version of
-    /// `(collection, src, label, dst)`, tombstones included, or `None` when
+    /// `(collection, src, label, dst, edge_id)`, tombstones included, or `None` when
     /// the edge has no version.
     pub fn latest_version_ordinal(&self, edge: EdgeRef<'_>) -> crate::Result<Option<i64>> {
-        let prefix = edge_version_prefix(edge.collection, edge.src, edge.label, edge.dst);
-        let upper = versioned_edge_key(edge.collection, edge.src, edge.label, edge.dst, i64::MAX)?;
-        let d = edge.db.as_u64();
-        let t = edge.tid.as_u64();
         let read_txn = self
             .db
             .begin_read()
@@ -140,21 +115,13 @@ impl EdgeStore {
         let table = read_txn
             .open_table(EDGES)
             .map_err(|e| redb_err("open edges", e))?;
-        let mut range = table
-            .range((d, t, prefix.as_str())..=(d, t, upper.as_str()))
-            .map_err(|e| redb_err("latest version range", e))?;
-        match range.next_back() {
-            Some(entry) => {
-                let (k, _) = entry.map_err(|e| redb_err("latest version iter", e))?;
-                let (_, _, composite) = k.value();
-                Ok(parse_versioned_edge_key(composite).map(|(_, _, _, _, sys)| sys))
-            }
-            None => Ok(None),
-        }
+        for_each_edge_version_rev(&table, &edge, i64::MAX, |_composite, sys, _bytes| {
+            Ok(ControlFlow::Break(sys))
+        })
     }
 
     /// The `system_from` of the newest stored version of
-    /// `(collection, src, label, dst)` that another write applied: a version
+    /// `(collection, src, label, dst, edge_id)` that another write applied: a version
     /// applied at `applied` is skipped, tombstones included. `None` when no
     /// other write stored a version.
     ///
@@ -167,8 +134,6 @@ impl EdgeStore {
         edge: EdgeRef<'_>,
         applied: i64,
     ) -> crate::Result<Option<i64>> {
-        let prefix = edge_version_prefix(edge.collection, edge.src, edge.label, edge.dst);
-        let upper = versioned_edge_key(edge.collection, edge.src, edge.label, edge.dst, i64::MAX)?;
         let d = edge.db.as_u64();
         let t = edge.tid.as_u64();
         let read_txn = self
@@ -179,20 +144,12 @@ impl EdgeStore {
             .open_table(EDGES)
             .map_err(|e| redb_err("open edges", e))?;
         let visibility = read_visibility(&read_txn)?;
-        let range = table
-            .range((d, t, prefix.as_str())..=(d, t, upper.as_str()))
-            .map_err(|e| redb_err("latest version range", e))?;
-        for entry in range.rev() {
-            let (k, _) = entry.map_err(|e| redb_err("latest version iter", e))?;
-            let composite = k.value().2;
-            let Some((_, _, _, _, sys)) = parse_versioned_edge_key(composite) else {
-                continue;
-            };
+        for_each_edge_version_rev(&table, &edge, i64::MAX, |composite, sys, _bytes| {
             if visibility.applied_at(d, t, composite, sys)? != applied {
-                return Ok(Some(sys));
+                return Ok(ControlFlow::Break(sys));
             }
-        }
-        Ok(None)
+            Ok(ControlFlow::Continue(()))
+        })
     }
 }
 

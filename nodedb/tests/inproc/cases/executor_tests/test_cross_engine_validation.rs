@@ -86,6 +86,7 @@ fn cross_model_query_vector_graph_relational() {
                 src_id: format!("p{i}"),
                 label: "CITES".into(),
                 dst_id: format!("p{}", i + 1),
+                edge_id: String::new(),
                 properties: vec![],
                 src_surrogate: doc_surrogate(&format!("p{i}")),
                 dst_surrogate: doc_surrogate(&format!("p{}", i + 1)),

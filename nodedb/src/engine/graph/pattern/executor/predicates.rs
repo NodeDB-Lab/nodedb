@@ -86,7 +86,11 @@ pub(super) fn is_node_property_predicate(
             .iter()
             .any(|part| is_node_property_predicate(part, edge_vars)),
         WherePredicate::Not(inner) => is_node_property_predicate(inner, edge_vars),
-        WherePredicate::NotExists { .. } => false,
+        WherePredicate::NotExists { .. }
+        | WherePredicate::Id { .. }
+        | WherePredicate::IdNullComparison { .. }
+        | WherePredicate::IdIsNull { .. }
+        | WherePredicate::IdInList { .. } => false,
     }
 }
 
@@ -161,17 +165,10 @@ pub(super) fn project_columns(
         let mut projected = BindingRow::new();
         for col in columns {
             let key = col.alias.as_deref().unwrap_or(&col.expr);
-            let value = match col.expr.split_once('.') {
-                Some((binding, field)) => tail.property(row, binding, field)?,
-                None => row.get(&col.expr).cloned(),
-            };
+            let value = tail.eval_expr(row, &col.expr)?;
             projected.insert(key.to_string(), value.unwrap_or(Value::Null));
         }
         out.push(projected);
     }
     Ok(out)
 }
-
-#[cfg(test)]
-#[path = "predicates_tests.rs"]
-mod tests;

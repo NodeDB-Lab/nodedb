@@ -274,6 +274,8 @@ pub(super) struct NamedNeighbor {
     pub label: String,
     /// The node at the edge's other end.
     pub other: String,
+    /// Parallel-edge identifier (`""` for default simple edges).
+    pub edge_id: String,
     /// `true` when the expanded node is the edge's source, `false` when it
     /// is the destination.
     pub outgoing: bool,
@@ -282,8 +284,8 @@ pub(super) struct NamedNeighbor {
     pub collection: Option<String>,
 }
 
-/// [`merge_neighbors_named`] with each edge's orientation and, for a durable
-/// edge, its collection.
+/// [`merge_neighbors_named`] with each edge's orientation, parallel edge id, and,
+/// for a durable edge, its collection.
 pub(super) fn merge_neighbors_oriented(
     csr: &CsrIndex,
     src_name: &str,
@@ -320,28 +322,32 @@ pub(super) fn merge_neighbors_oriented(
     };
     durable_in.retain(|n| direction.in_pass_keeps(n.other.as_str(), src_name));
 
-    let has = |rows: &[NamedNeighbor], label: &str, other: &str| {
-        rows.iter()
-            .any(|n| n.label.as_str() == label && n.other.as_str() == other)
+    let has = |rows: &[NamedNeighbor], label: &str, other: &str, eid: &str| {
+        rows.iter().any(|n| {
+            n.label.as_str() == label && n.other.as_str() == other && n.edge_id.as_str() == eid
+        })
     };
-    let staged_edge = |label: &str, other: &str, outgoing: bool| NamedNeighbor {
+    let staged_edge = |label: &str, other: &str, eid: &str, outgoing: bool| NamedNeighbor {
         label: label.to_string(),
         other: other.to_string(),
+        edge_id: eid.to_string(),
         outgoing,
         collection: None,
     };
     let mut staged: Vec<NamedNeighbor> = Vec::new();
     if want_out {
-        for (label, dst) in overlay.out_neighbors(src_name, label_filter.as_slice()) {
-            if !has(&durable_out, label, dst) {
-                staged.push(staged_edge(label, dst, true));
+        for (label, dst, eid, _) in overlay.out_neighbors_with_id(src_name, label_filter.as_slice())
+        {
+            if !has(&durable_out, label, dst, eid) {
+                staged.push(staged_edge(label, dst, eid, true));
             }
         }
     }
     if want_in {
-        for (label, src) in overlay.in_neighbors(src_name, label_filter.as_slice()) {
-            if direction.in_pass_keeps(src, src_name) && !has(&durable_in, label, src) {
-                staged.push(staged_edge(label, src, false));
+        for (label, src, eid, _) in overlay.in_neighbors_with_id(src_name, label_filter.as_slice())
+        {
+            if direction.in_pass_keeps(src, src_name) && !has(&durable_in, label, src, eid) {
+                staged.push(staged_edge(label, src, eid, false));
             }
         }
     }
@@ -355,7 +361,7 @@ pub(super) fn merge_neighbors_oriented(
 /// Durable CSR neighbours of `id` in one direction, with any
 /// staged-tombstoned edge removed. Split out from [`merge_neighbors_named`]
 /// so out- and in-edges are each collected under a single known direction,
-/// keeping the tombstone lookup's `(src, label, dst)` orientation
+/// keeping the tombstone lookup's `(src, label, dst, edge_id)` orientation
 /// unambiguous.
 fn durable_named(
     csr: &CsrIndex,
@@ -372,15 +378,17 @@ fn durable_named(
     {
         let label = csr.label_name(neighbor.label).to_string();
         let other = csr.node_name_raw(neighbor.other).to_string();
+        let edge_id = csr.edge_id_name(neighbor.edge_id).to_string();
         let tombstoned = if neighbor.outgoing {
-            overlay.is_tombstoned(src_name, &label, &other)
+            overlay.is_edge_tombstoned(src_name, &label, &other, &edge_id)
         } else {
-            overlay.is_tombstoned(&other, &label, src_name)
+            overlay.is_edge_tombstoned(&other, &label, src_name, &edge_id)
         };
         if !tombstoned {
             v.push(NamedNeighbor {
                 label,
                 other,
+                edge_id,
                 outgoing: neighbor.outgoing,
                 collection: csr.collection_name(neighbor.collection).map(str::to_string),
             });
@@ -417,297 +425,5 @@ pub(super) fn record_boundary_resumes(
                 depth: *depth,
             });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::graph::test_support::test_scoped_memory;
-
-    fn pattern(label: &str, min: usize, max: usize) -> VarLenPattern<'_> {
-        VarLenPattern {
-            label_filter: Some(label),
-            direction: Direction::Out,
-            min_hops: min,
-            max_hops: max,
-            want_path: false,
-            collection_filter: CollectionFilter::Unscoped,
-        }
-    }
-
-    fn name_set(exp: &VarLenExpansion, csr: &CsrIndex) -> std::collections::HashSet<String> {
-        exp.named_results
-            .iter()
-            .map(|(b, _)| match b {
-                NameOrId::Id(id) => csr.node_name_raw(*id).to_string(),
-                NameOrId::Name(n) => n.clone(),
-            })
-            .collect()
-    }
-
-    /// A staged edge is traversed by the name-keyed expansion, reaching a
-    /// staged-only node (no durable CSR id) that the durable BFS could not.
-    #[test]
-    fn staged_edge_traversed_by_name() {
-        let mut csr = CsrIndex::new(test_scoped_memory());
-        csr.add_edge("a", "R", "b").unwrap();
-        let mut ov = GraphOverlayDelta::new();
-        // b -> c staged: c has no durable id.
-        ov.stage_edge("b", "R", "c");
-
-        let src = csr.node_id_raw("a").unwrap();
-        let exp = expand_named(&csr, src, &pattern("R", 1, 3), VarLenCaps::default(), &ov);
-
-        let names = name_set(&exp, &csr);
-        assert!(names.contains("b"), "durable hop a->b must be reached");
-        assert!(
-            names.contains("c"),
-            "staged hop b->c must be reached through name-keyed BFS; got {names:?}"
-        );
-        // `c` is staged-only, so it is carried by name, not id.
-        assert!(
-            exp.named_results
-                .iter()
-                .any(|(b, _)| *b == NameOrId::Name("c".to_string())),
-            "staged-only node c must be a Name variant"
-        );
-    }
-
-    /// First-round ∪ resumed equals the uncapped-with-overlay ground truth: a
-    /// low results cap truncates the name-keyed BFS, and resuming from the
-    /// cursor recovers exactly the missing destinations.
-    #[test]
-    fn named_resume_union_equals_uncapped() {
-        let mut csr = CsrIndex::new(test_scoped_memory());
-        for i in 0..3 {
-            csr.add_edge(&format!("n{i}"), "R", &format!("n{}", i + 1))
-                .unwrap();
-        }
-        // Staged tail: n3 -> n4 -> n5 (n4, n5 staged-only).
-        let mut ov = GraphOverlayDelta::new();
-        ov.stage_edge("n3", "R", "n4");
-        ov.stage_edge("n4", "R", "n5");
-
-        let src = csr.node_id_raw("n0").unwrap();
-        let pat = pattern("R", 1, 6);
-
-        let uncapped = expand_named(&csr, src, &pat, VarLenCaps::default(), &ov);
-        assert!(uncapped.cursor.is_none());
-        let full = name_set(&uncapped, &csr);
-
-        let caps = VarLenCaps {
-            max_results: 2,
-            max_frontier: usize::MAX,
-        };
-        let first = expand_named(&csr, src, &pat, caps, &ov);
-        let mut union = name_set(&first, &csr);
-        let mut next = first.cursor;
-        while let Some(c) = next {
-            let resumed = resume_named(&csr, &c, &pat, caps, &ov);
-            union.extend(name_set(&resumed, &csr));
-            next = resumed.cursor;
-        }
-
-        assert_eq!(
-            union, full,
-            "first-round ∪ resumed must equal uncapped-with-overlay set"
-        );
-        assert!(
-            full.contains("n5"),
-            "staged tail must be reachable uncapped"
-        );
-    }
-
-    /// A foreign core that owns none of the resume frontier's names (neither
-    /// durably nor as a staged endpoint) yields no results.
-    #[test]
-    fn named_resume_foreign_core_skips_unowned() {
-        // This core owns nothing referenced by the cursor: empty CSR, and the
-        // only staged endpoints belong to an unrelated local edge.
-        let csr = CsrIndex::new(test_scoped_memory());
-        let mut ov = GraphOverlayDelta::new();
-        ov.stage_edge("local_only", "R", "x");
-
-        let cursor = VarLenCursor {
-            frontier: vec![
-                ("foreign_a".to_string(), "s->foreign_a".to_string()),
-                ("foreign_b".to_string(), "s->foreign_b".to_string()),
-            ],
-            depth: 2,
-        };
-        let resumed = resume_named(
-            &csr,
-            &cursor,
-            &pattern("R", 1, 6),
-            VarLenCaps::default(),
-            &ov,
-        );
-        assert!(
-            resumed.named_results.is_empty(),
-            "unowned frontier names must yield no results; got {:?}",
-            resumed.named_results
-        );
-        assert!(resumed.boundary.is_empty());
-    }
-
-    /// Boundary capture: a frontier node with zero local out-degree is recorded
-    /// in `boundary` (not dropped) and, when `is_remote_node` marks it remote,
-    /// surfaces as a resume via [`record_boundary_resumes`].
-    #[test]
-    fn boundary_node_captured_and_recorded() {
-        let mut csr = CsrIndex::new(test_scoped_memory());
-        csr.add_edge("a", "R", "b").unwrap();
-        // Non-empty overlay (forces the name-keyed path) that does NOT give `b`
-        // any out-edge, so `b` is a genuine zero-out-degree boundary node.
-        let mut ov = GraphOverlayDelta::new();
-        ov.stage_edge("unrelated_src", "R", "unrelated_dst");
-
-        let src = csr.node_id_raw("a").unwrap();
-        let exp = expand_named(&csr, src, &pattern("R", 1, 4), VarLenCaps::default(), &ov);
-        assert!(
-            exp.boundary.iter().any(|(n, _, _)| n == "b"),
-            "zero-out-degree node b must be captured in boundary; got {:?}",
-            exp.boundary
-        );
-
-        // is_remote_node marks b remote → a resume is recorded.
-        let pred = |n: &str| n == "b";
-        let mut state = ExecutionState::new(Some(&pred), VarLenCaps::default());
-        let mut source_row = BindingRow::new();
-        source_row.insert("a".to_string(), nodedb_types::Value::String("a".into()));
-        record_boundary_resumes(&mut state, 0, &source_row, &exp.boundary);
-        assert!(
-            state.truncated(),
-            "remote boundary node must record a resume"
-        );
-    }
-
-    /// A boundary node is NOT captured when it has a staged local out-edge: the
-    /// merged out-degree is non-zero, so the BFS continues locally.
-    #[test]
-    fn boundary_not_captured_with_staged_out_edge() {
-        let mut csr = CsrIndex::new(test_scoped_memory());
-        csr.add_edge("a", "R", "b").unwrap();
-        let mut ov = GraphOverlayDelta::new();
-        // b has a staged out-edge, so it is NOT a boundary node.
-        ov.stage_edge("b", "R", "c");
-
-        let src = csr.node_id_raw("a").unwrap();
-        let exp = expand_named(&csr, src, &pattern("R", 1, 4), VarLenCaps::default(), &ov);
-        assert!(
-            !exp.boundary.iter().any(|(n, _, _)| n == "b"),
-            "b has a staged out-edge and must not be a boundary node; got {:?}",
-            exp.boundary
-        );
-        // c is a boundary node (staged-only leaf, no further edges).
-        assert!(exp.boundary.iter().any(|(n, _, _)| n == "c"));
-    }
-
-    /// Free-ranging two-anchor correctness at the driver level: two independent
-    /// sources each expand their own staged tails without cross-contamination.
-    #[test]
-    fn two_anchor_named_expansion() {
-        let mut csr = CsrIndex::new(test_scoped_memory());
-        csr.add_edge("a", "R", "b").unwrap();
-        csr.add_edge("p", "R", "q").unwrap();
-        let mut ov = GraphOverlayDelta::new();
-        ov.stage_edge("b", "R", "c");
-        ov.stage_edge("q", "R", "r");
-
-        let a = csr.node_id_raw("a").unwrap();
-        let p = csr.node_id_raw("p").unwrap();
-        let pat = pattern("R", 1, 3);
-
-        let from_a = name_set(
-            &expand_named(&csr, a, &pat, VarLenCaps::default(), &ov),
-            &csr,
-        );
-        let from_p = name_set(
-            &expand_named(&csr, p, &pat, VarLenCaps::default(), &ov),
-            &csr,
-        );
-
-        assert_eq!(
-            from_a,
-            ["b", "c"]
-                .into_iter()
-                .map(String::from)
-                .collect::<HashSet<String>>(),
-            "anchor a reaches only its own tail"
-        );
-        assert_eq!(
-            from_p,
-            ["q", "r"]
-                .into_iter()
-                .map(String::from)
-                .collect::<HashSet<String>>(),
-            "anchor p reaches only its own tail"
-        );
-    }
-
-    fn merged(
-        csr: &CsrIndex,
-        ov: &GraphOverlayDelta,
-        node: &str,
-        direction: Direction,
-    ) -> Vec<(String, String)> {
-        let mut rows = merge_neighbors_named(
-            csr,
-            node,
-            csr.node_id_raw(node),
-            Some("R"),
-            direction,
-            CollectionFilter::Unscoped,
-            ov,
-        );
-        rows.sort();
-        rows
-    }
-
-    fn row(node: &str) -> (String, String) {
-        ("R".to_string(), node.to_string())
-    }
-
-    /// A self-loop is one edge. An undirected hop returns a durable and a
-    /// staged self-loop once each. A staged reverse edge beside a durable
-    /// forward edge is a second physical edge and stays a second row.
-    #[test]
-    fn both_merges_a_self_loop_once_and_keeps_a_staged_reverse_edge() {
-        let mut csr = CsrIndex::new(test_scoped_memory());
-        csr.add_edge("a", "R", "a").unwrap();
-        csr.add_edge("a", "R", "b").unwrap();
-        let mut ov = GraphOverlayDelta::new();
-        ov.stage_edge("s", "R", "s");
-        ov.stage_edge("b", "R", "a");
-        ov.stage_edge("a", "R", "a");
-
-        assert_eq!(
-            merged(&csr, &ov, "a", Direction::Both),
-            vec![row("a"), row("b"), row("b")]
-        );
-        assert_eq!(merged(&csr, &ov, "s", Direction::Both), vec![row("s")]);
-        assert_eq!(
-            merged(&csr, &ov, "a", Direction::In),
-            vec![row("a"), row("b")]
-        );
-
-        let a = csr.node_id_raw("a").unwrap();
-        let mut durable: Vec<u32> = expansion::collect_neighbors(
-            &csr,
-            a,
-            Some("R"),
-            Direction::Both,
-            CollectionFilter::Unscoped,
-        )
-        .into_iter()
-        .map(|(_, other)| other)
-        .collect();
-        durable.sort_unstable();
-        assert_eq!(durable, vec![a, csr.node_id_raw("b").unwrap()]);
-
-        let mut gone = GraphOverlayDelta::new();
-        gone.stage_tombstone("a", "R", "a");
-        assert_eq!(merged(&csr, &gone, "a", Direction::Both), vec![row("b")]);
     }
 }

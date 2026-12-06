@@ -69,6 +69,7 @@ pub(crate) async fn graph_nodes_present(
             // Presence is a node's existence, whatever its edges carry.
             edge_predicate: &[],
             with_properties: false,
+            with_weights: false,
             txn_id: scope.txn_id,
             read_scope: scope.read_scope,
         },

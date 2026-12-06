@@ -26,9 +26,10 @@ use std::collections::HashMap;
 use nodedb_types::TenantId;
 
 use crate::engine::graph::edge_store::store::{EDGES, EdgeStore, redb_err};
-use crate::engine::graph::edge_store::temporal::keys::{is_sentinel, parse_versioned_edge_key};
+use crate::engine::graph::edge_store::temporal::keys::parse_versioned_edge_key;
 use crate::engine::graph::edge_store::temporal::visibility::{ReadVisibility, read_visibility};
 
+use super::accum::CollectionAccum;
 use super::table::{CollectionStats, GRAPH_STATS, LabelRow, SummaryRow, label_prefix, summary_key};
 
 impl EdgeStore {
@@ -250,24 +251,15 @@ impl EdgeStore {
         for entry in range {
             let (k, v) = entry.map_err(|e| redb_err("tenant_stats_hist iter", e))?;
             let (_kd, _kt, composite) = k.value();
-            let Some((coll, src, label, dst, sys)) = parse_versioned_edge_key(composite) else {
+            let Some((coll, src, label, dst, edge_id, sys)) = parse_versioned_edge_key(composite)
+            else {
                 continue;
             };
             if sys > as_of || visibility.hidden(db, t, coll, composite, sys, as_of)? {
                 continue;
             }
-            let bytes = v.value();
             let accum = per_coll.entry(coll.to_string()).or_default();
-            let base = format!("{src}\x00{label}\x00{dst}");
-            let entry = accum.bases.entry(base).or_default();
-            // Keep the latest version at or before as_of.
-            if sys > entry.latest_sys {
-                entry.latest_sys = sys;
-                entry.is_sentinel = is_sentinel(bytes);
-                entry.label = label.to_string();
-                entry.src = src.to_string();
-                entry.dst = dst.to_string();
-            }
+            accum.record(src, label, dst, edge_id, sys, v.value());
         }
 
         let mut result = Vec::with_capacity(per_coll.len());
@@ -346,16 +338,7 @@ fn materialise_collection_stats(
     prefix: &str,
     as_of: i64,
 ) -> crate::Result<CollectionStats> {
-    // Per-base-key: track (latest_sys, is_sentinel, label, src, dst).
-    struct BaseEntry {
-        latest_sys: i64,
-        is_sentinel: bool,
-        label: String,
-        src: String,
-        dst: String,
-    }
-
-    let mut bases: HashMap<String, BaseEntry> = HashMap::new();
+    let mut accum = CollectionAccum::default();
 
     let range = edges
         .range((db, t, prefix)..)
@@ -367,112 +350,14 @@ fn materialise_collection_stats(
         if kd != db || kt != t || !composite.starts_with(prefix) {
             break;
         }
-        let Some((_c, src, label, dst, sys)) = parse_versioned_edge_key(composite) else {
+        let Some((_c, src, label, dst, edge_id, sys)) = parse_versioned_edge_key(composite) else {
             continue;
         };
         if sys > as_of || visibility.hidden(db, t, collection, composite, sys, as_of)? {
             continue;
         }
-        let base = format!("{src}\x00{label}\x00{dst}");
-        let e = bases.entry(base).or_insert_with(|| BaseEntry {
-            latest_sys: i64::MIN,
-            is_sentinel: true,
-            label: label.to_string(),
-            src: src.to_string(),
-            dst: dst.to_string(),
-        });
-        if sys > e.latest_sys {
-            e.latest_sys = sys;
-            e.is_sentinel = is_sentinel(v.value());
-            e.label = label.to_string();
-            e.src = src.to_string();
-            e.dst = dst.to_string();
-        }
+        accum.record(src, label, dst, edge_id, sys, v.value());
     }
 
-    let mut edge_count = 0u64;
-    let mut label_counts: HashMap<String, u64> = HashMap::new();
-    let mut node_refs: HashMap<String, u32> = HashMap::new();
-    let mut logical_edges = Vec::new();
-
-    for entry in bases.values() {
-        if entry.is_sentinel {
-            continue;
-        }
-        edge_count += 1;
-        logical_edges.push((entry.src.clone(), entry.label.clone(), entry.dst.clone()));
-        *label_counts.entry(entry.label.clone()).or_insert(0) += 1;
-        *node_refs.entry(entry.src.clone()).or_insert(0) += 1;
-        if entry.src != entry.dst {
-            *node_refs.entry(entry.dst.clone()).or_insert(0) += 1;
-        }
-    }
-
-    let distinct_node_count = node_refs.len() as u64;
-    let distinct_label_count = label_counts.len() as u64;
-    let mut labels: Vec<(String, u64)> = label_counts.into_iter().collect();
-    labels.sort_by(|a, b| a.0.cmp(&b.0));
-
-    Ok(CollectionStats {
-        collection: collection.to_string(),
-        edge_count,
-        distinct_node_count,
-        distinct_label_count,
-        labels,
-        logical_edges,
-        exact_scan: true,
-    })
-}
-
-// ── per-collection accumulator used by tenant_stats_historical ────────────────
-
-#[derive(Default)]
-struct CollectionAccum {
-    bases: HashMap<String, BaseVersionEntry>,
-}
-
-#[derive(Default)]
-struct BaseVersionEntry {
-    latest_sys: i64,
-    is_sentinel: bool,
-    label: String,
-    src: String,
-    dst: String,
-}
-
-impl CollectionAccum {
-    fn into_collection_stats(self, collection: String) -> CollectionStats {
-        let mut edge_count = 0u64;
-        let mut label_counts: HashMap<String, u64> = HashMap::new();
-        let mut node_refs: HashMap<String, u32> = HashMap::new();
-        let mut logical_edges = Vec::new();
-
-        for entry in self.bases.values() {
-            if entry.is_sentinel {
-                continue;
-            }
-            edge_count += 1;
-            logical_edges.push((entry.src.clone(), entry.label.clone(), entry.dst.clone()));
-            *label_counts.entry(entry.label.clone()).or_insert(0) += 1;
-            *node_refs.entry(entry.src.clone()).or_insert(0) += 1;
-            if entry.src != entry.dst {
-                *node_refs.entry(entry.dst.clone()).or_insert(0) += 1;
-            }
-        }
-
-        let distinct_node_count = node_refs.len() as u64;
-        let distinct_label_count = label_counts.len() as u64;
-        let mut labels: Vec<(String, u64)> = label_counts.into_iter().collect();
-        labels.sort_by(|a, b| a.0.cmp(&b.0));
-
-        CollectionStats {
-            collection,
-            edge_count,
-            distinct_node_count,
-            distinct_label_count,
-            labels,
-            logical_edges,
-            exact_scan: true,
-        }
-    }
+    Ok(accum.into_collection_stats(collection.to_string()))
 }

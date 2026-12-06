@@ -59,6 +59,27 @@ pub trait NodeDbGraph: NodeDbMarker {
         properties: Option<Document>,
     ) -> NodeDbResult<EdgeId>;
 
+    /// Insert a directed parallel edge `from` → `to` with label `edge_type`
+    /// and explicit identifier `edge_id` into `collection`.
+    async fn graph_insert_edge_with_id(
+        &self,
+        collection: &str,
+        from: &NodeId,
+        to: &NodeId,
+        edge_type: &str,
+        edge_id: &str,
+        properties: Option<Document>,
+    ) -> NodeDbResult<EdgeId> {
+        let id = EdgeId::try_with_id(from.clone(), to.clone(), edge_type, edge_id)
+            .map_err(|e| nodedb_types::error::NodeDbError::bad_request(e.to_string()))?;
+        let mut write = EdgeWrite::new(from.clone(), to.clone(), edge_type).with_id(edge_id);
+        if let Some(doc) = properties {
+            write.properties = doc.fields;
+        }
+        self.graph_insert_edges(collection, &[write]).await?;
+        Ok(id)
+    }
+
     /// Delete a graph edge by ID from `collection`.
     ///
     /// On Lite: marks deleted + CRDT tombstone.

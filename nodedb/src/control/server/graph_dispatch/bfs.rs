@@ -121,6 +121,7 @@ pub async fn cross_core_bfs_with_options(
                 linearizable,
                 edge_predicate: &[],
                 with_properties: false,
+                with_weights: false,
                 txn_id,
                 read_scope,
             },

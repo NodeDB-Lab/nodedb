@@ -29,12 +29,28 @@ use super::shortest_path::{CrossCoreShortestPathParams, cross_core_shortest_path
 use super::traverse_subgraph::{CrossCoreTraverseSubgraphParams, SubgraphWalk, walk_subgraph};
 
 /// One subgraph edge, in the Data Plane's `Subgraph` response shape.
-#[derive(zerompk::ToMessagePack)]
-#[msgpack(map)]
 struct SubgraphEdgeWire<'a> {
     src: &'a str,
     label: &'a str,
     dst: &'a str,
+    id: Option<&'a str>,
+}
+
+impl zerompk::ToMessagePack for SubgraphEdgeWire<'_> {
+    fn write<W: zerompk::Write>(&self, writer: &mut W) -> zerompk::Result<()> {
+        writer.write_map_len(3usize + self.id.is_some() as usize)?;
+        writer.write_string("src")?;
+        writer.write_string(self.src)?;
+        writer.write_string("label")?;
+        writer.write_string(self.label)?;
+        writer.write_string("dst")?;
+        writer.write_string(self.dst)?;
+        if let Some(id) = self.id {
+            writer.write_string("id")?;
+            writer.write_string(id)?;
+        }
+        Ok(())
+    }
 }
 
 /// Run `plan` through the walk coordinators when it is a `Hop`, `Path` or
@@ -220,6 +236,7 @@ async fn subgraph(
             src: edge.src.as_str(),
             label: edge.label.as_str(),
             dst: edge.dst.as_str(),
+            id: (!edge.id.is_empty()).then_some(edge.id.as_str()),
         })
         .collect();
     let payload = zerompk::to_msgpack_vec(&wire).map_err(|e| crate::Error::Codec {

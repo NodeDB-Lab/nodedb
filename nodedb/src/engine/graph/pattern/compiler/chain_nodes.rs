@@ -39,7 +39,11 @@ fn name_predicate(predicate: &mut WherePredicate, next: &mut usize) {
         | WherePredicate::Comparison { .. }
         | WherePredicate::NullComparison { .. }
         | WherePredicate::IsNull { .. }
-        | WherePredicate::InList { .. } => {}
+        | WherePredicate::InList { .. }
+        | WherePredicate::Id { .. }
+        | WherePredicate::IdNullComparison { .. }
+        | WherePredicate::IdIsNull { .. }
+        | WherePredicate::IdInList { .. } => {}
     }
 }
 

@@ -30,7 +30,7 @@
 use super::super::ast::{NodeBinding, PatternTriple};
 use super::core::bind_unnamed_parts;
 use super::edge_props::CrossedEdge;
-use super::row::{Bound, bind_text, lookup};
+use super::row::{Bound, bind_edge_id, bind_text, lookup, record_trail_edge, trail_contains_edge};
 use super::types::{BindingRow, ExecutionState, UnresolvedExpansion};
 use super::varlen_named::{merge_neighbors_named, merge_neighbors_oriented};
 use crate::engine::graph::csr::{CsrIndex, GraphOverlayDelta};
@@ -120,6 +120,18 @@ pub(super) fn expand_triple_overlay(
         }
         for neighbor in neighbors {
             let (label, dst_name) = (&neighbor.label, &neighbor.other);
+            let edge_id = neighbor.edge_id.as_str();
+            let (src, dst) = if neighbor.outgoing {
+                (src_name.as_str(), dst_name.as_str())
+            } else {
+                (dst_name.as_str(), src_name.as_str())
+            };
+            let coll_key = neighbor.collection.as_deref().unwrap_or("");
+            if state.track_trail
+                && trail_contains_edge(input_row, coll_key, src, label, dst, edge_id)
+            {
+                continue;
+            }
             if !dst_compatible(&triple.dst, csr, input_row, dst_name) {
                 continue;
             }
@@ -133,25 +145,25 @@ pub(super) fn expand_triple_overlay(
                 src_name,
                 dst_name,
                 Some(label),
+                Some(edge_id),
             );
             if let Some(ref edge_name) = triple.edge.name {
                 row.insert(
                     edge_name.clone(),
                     nodedb_types::Value::String(format!("{src_name}|{label}|{dst_name}")),
                 );
-                // The physical edge runs from the source of the crossing.
-                let (src, dst) = if neighbor.outgoing {
-                    (src_name.as_str(), dst_name.as_str())
-                } else {
-                    (dst_name.as_str(), src_name.as_str())
-                };
+                bind_edge_id(&mut row, edge_name, edge_id);
                 let crossed = CrossedEdge {
                     collection: neighbor.collection.as_deref(),
                     src,
                     label,
                     dst,
+                    edge_id,
                 };
                 state.capture_edge(&mut row, edge_name, crossed)?;
+            }
+            if state.track_trail {
+                record_trail_edge(&mut row, coll_key, src, label, dst, edge_id);
             }
             results.push(row);
         }

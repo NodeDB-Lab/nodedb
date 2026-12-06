@@ -19,16 +19,19 @@ use crate::csr::index::LabelFilter;
 
 /// Staged, not-yet-durable graph edges and deletes for one traversal scope.
 ///
-/// `out_edges`/`in_edges` mirror each other: [`Self::stage_edge`] inserts into
-/// both so out- and in-neighbour lookups are each O(1) on the node string.
+/// `out_edges`/`in_edges` mirror each other: [`Self::stage_edge`] (and
+/// [`Self::stage_edge_with_id`]) inserts into both so out- and in-neighbour
+/// lookups are each O(1) on the node string.
 #[derive(Debug, Default, Clone)]
 pub struct GraphOverlayDelta {
-    /// Staged out-edges keyed by source node: `src -> [(label, dst)]`.
-    out_edges: HashMap<String, Vec<(String, String)>>,
-    /// Staged in-edges keyed by destination node: `dst -> [(label, src)]`.
-    in_edges: HashMap<String, Vec<(String, String)>>,
-    /// Staged deleted edges as `(src, label, dst)`.
-    tombstones: HashSet<(String, String, String)>,
+    /// Staged out-edges keyed by source node: `src -> [(label, dst, edge_id, weight)]`.
+    out_edges: HashMap<String, Vec<(String, String, String, f64)>>,
+    /// Staged in-edges keyed by destination node: `dst -> [(label, src, edge_id, weight)]`.
+    in_edges: HashMap<String, Vec<(String, String, String, f64)>>,
+    /// Staged deleted edges as `(src, label, dst, edge_id)`.
+    tombstones: HashSet<(String, String, String, String)>,
+    /// True when any staged edge carries weight != 1.0.
+    has_weights: bool,
 }
 
 impl GraphOverlayDelta {
@@ -37,29 +40,61 @@ impl GraphOverlayDelta {
         Self::default()
     }
 
-    /// Record a staged edge `src -[label]-> dst`, indexing it for both
-    /// out-neighbour (`src`) and in-neighbour (`dst`) lookups.
+    /// Record a staged simple edge `src -[label]-> dst` (`edge_id = ""`, `weight = 1.0`).
     pub fn stage_edge(&mut self, src: &str, label: &str, dst: &str) {
-        self.out_edges
-            .entry(src.to_string())
-            .or_default()
-            .push((label.to_string(), dst.to_string()));
-        self.in_edges
-            .entry(dst.to_string())
-            .or_default()
-            .push((label.to_string(), src.to_string()));
+        self.stage_edge_with_id(src, label, dst, "", 1.0);
     }
 
-    /// Record a staged deletion of `src -[label]-> dst`.
+    /// Record a staged edge `src -[label, edge_id]-> dst` with `weight`.
+    pub fn stage_edge_with_id(
+        &mut self,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+        weight: f64,
+    ) {
+        if weight != 1.0 {
+            self.has_weights = true;
+        }
+        self.out_edges.entry(src.to_string()).or_default().push((
+            label.to_string(),
+            dst.to_string(),
+            edge_id.to_string(),
+            weight,
+        ));
+        self.in_edges.entry(dst.to_string()).or_default().push((
+            label.to_string(),
+            src.to_string(),
+            edge_id.to_string(),
+            weight,
+        ));
+    }
+
+    /// Record a staged deletion of `src -[label]-> dst` (`edge_id = ""`).
     pub fn stage_tombstone(&mut self, src: &str, label: &str, dst: &str) {
-        self.tombstones
-            .insert((src.to_string(), label.to_string(), dst.to_string()));
+        self.stage_tombstone_with_id(src, label, dst, "");
+    }
+
+    /// Record a staged deletion of `(src, label, dst, edge_id)`.
+    pub fn stage_tombstone_with_id(&mut self, src: &str, label: &str, dst: &str, edge_id: &str) {
+        self.tombstones.insert((
+            src.to_string(),
+            label.to_string(),
+            dst.to_string(),
+            edge_id.to_string(),
+        ));
     }
 
     /// True when there is no staged state at all — the caller then takes the
     /// durable-only fast path.
     pub fn is_empty(&self) -> bool {
         self.out_edges.is_empty() && self.in_edges.is_empty() && self.tombstones.is_empty()
+    }
+
+    /// True when any staged edge carries a non-default (`!= 1.0`) weight.
+    pub fn has_weights(&self) -> bool {
+        self.has_weights
     }
 
     /// Staged out-neighbours of `src` as `(label, dst)`. `label_filter` empty
@@ -73,8 +108,8 @@ impl GraphOverlayDelta {
         self.out_edges.get(src).into_iter().flat_map(move |edges| {
             edges
                 .iter()
-                .filter(move |(label, _)| LabelFilter::keeps_name(label_filter, label))
-                .map(|(label, dst)| (label.as_str(), dst.as_str()))
+                .filter(move |(label, _, _, _)| LabelFilter::keeps_name(label_filter, label))
+                .map(|(label, dst, _, _)| (label.as_str(), dst.as_str()))
         })
     }
 
@@ -89,19 +124,41 @@ impl GraphOverlayDelta {
         self.in_edges.get(dst).into_iter().flat_map(move |edges| {
             edges
                 .iter()
-                .filter(move |(label, _)| LabelFilter::keeps_name(label_filter, label))
-                .map(|(label, src)| (label.as_str(), src.as_str()))
+                .filter(move |(label, _, _, _)| LabelFilter::keeps_name(label_filter, label))
+                .map(|(label, src, _, _)| (label.as_str(), src.as_str()))
+        })
+    }
+
+    /// Staged out-neighbours of `src` as `(label, dst, edge_id, weight)`.
+    pub fn out_neighbors_with_id<'a>(
+        &'a self,
+        src: &str,
+        label_filter: &'a [&'a str],
+    ) -> impl Iterator<Item = (&'a str, &'a str, &'a str, f64)> {
+        self.out_edges.get(src).into_iter().flat_map(move |edges| {
+            edges
+                .iter()
+                .filter(move |(label, _, _, _)| LabelFilter::keeps_name(label_filter, label))
+                .map(|(label, dst, eid, w)| (label.as_str(), dst.as_str(), eid.as_str(), *w))
+        })
+    }
+
+    /// Staged in-neighbours of `dst` as `(label, src, edge_id, weight)`.
+    pub fn in_neighbors_with_id<'a>(
+        &'a self,
+        dst: &str,
+        label_filter: &'a [&'a str],
+    ) -> impl Iterator<Item = (&'a str, &'a str, &'a str, f64)> {
+        self.in_edges.get(dst).into_iter().flat_map(move |edges| {
+            edges
+                .iter()
+                .filter(move |(label, _, _, _)| LabelFilter::keeps_name(label_filter, label))
+                .map(|(label, src, eid, w)| (label.as_str(), src.as_str(), eid.as_str(), *w))
         })
     }
 
     /// Every node name that appears as an endpoint of a staged edge (as a
     /// source in `out_edges` or a destination in `in_edges`).
-    ///
-    /// A node created purely by an in-transaction edge write has no durable CSR
-    /// id, so a pattern engine that enumerates free-ranging MATCH anchors from
-    /// the CSR alone would never admit it. This lets such staged-only nodes be
-    /// offered as candidate anchors. Names may repeat (a node that is both a
-    /// staged source and a staged destination); callers dedup as needed.
     pub fn staged_endpoint_names(&self) -> impl Iterator<Item = &str> {
         self.out_edges
             .keys()
@@ -114,10 +171,19 @@ impl GraphOverlayDelta {
         self.out_edges.contains_key(node) || self.in_edges.contains_key(node)
     }
 
-    /// True when `src -[label]-> dst` has been staged-deleted.
+    /// True when simple edge `(src, label, dst, "")` has been staged-deleted.
     pub fn is_tombstoned(&self, src: &str, label: &str, dst: &str) -> bool {
-        self.tombstones
-            .contains(&(src.to_string(), label.to_string(), dst.to_string()))
+        self.is_edge_tombstoned(src, label, dst, "")
+    }
+
+    /// True when `(src, label, dst, edge_id)` has been staged-deleted.
+    pub fn is_edge_tombstoned(&self, src: &str, label: &str, dst: &str, edge_id: &str) -> bool {
+        self.tombstones.contains(&(
+            src.to_string(),
+            label.to_string(),
+            dst.to_string(),
+            edge_id.to_string(),
+        ))
     }
 }
 

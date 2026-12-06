@@ -17,6 +17,7 @@ pub(super) struct EdgePutFields<'a> {
     pub(super) src_id: &'a str,
     pub(super) label: &'a str,
     pub(super) dst_id: &'a str,
+    pub(super) edge_id: &'a str,
     pub(super) properties: &'a [u8],
     pub(super) src_surrogate: u32,
     pub(super) dst_surrogate: u32,
@@ -33,6 +34,7 @@ pub(super) fn edge_put(database_id: DatabaseId, f: EdgePutFields) -> crate::Resu
         src_id: f.src_id.to_owned(),
         label: f.label.to_owned(),
         dst_id: f.dst_id.to_owned(),
+        edge_id: f.edge_id.to_owned(),
         properties: f.properties.to_vec(),
         src_surrogate: nodedb_types::Surrogate::new(f.src_surrogate),
         dst_surrogate: nodedb_types::Surrogate::new(f.dst_surrogate),
@@ -41,12 +43,14 @@ pub(super) fn edge_put(database_id: DatabaseId, f: EdgePutFields) -> crate::Resu
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn edge_delete(
     database_id: DatabaseId,
     collection: &str,
     src_id: &str,
     label: &str,
     dst_id: &str,
+    edge_id: &str,
     src_surrogate: u32,
     dst_surrogate: u32,
 ) -> crate::Result<PhysicalPlan> {
@@ -58,6 +62,7 @@ pub(super) fn edge_delete(
         src_id: src_id.to_owned(),
         label: label.to_owned(),
         dst_id: dst_id.to_owned(),
+        edge_id: edge_id.to_owned(),
         src_surrogate: nodedb_types::Surrogate::new(src_surrogate),
         dst_surrogate: nodedb_types::Surrogate::new(dst_surrogate),
         // No predicate here: this node is a follower applying an
@@ -99,6 +104,7 @@ fn batch_edges(
                 src_id: e.src_id.clone(),
                 label: e.label.clone(),
                 dst_id: e.dst_id.clone(),
+                edge_id: e.edge_id.clone(),
                 src_surrogate: nodedb_types::Surrogate::new(e.src_surrogate),
                 dst_surrogate: nodedb_types::Surrogate::new(e.dst_surrogate),
                 valid_from_ms: e.valid_from_ms,
@@ -161,6 +167,7 @@ mod tests {
             src_id: "alice".into(),
             label: "knows".into(),
             dst_id: "bob".into(),
+            edge_id: String::new(),
             properties: vec![],
             src_surrogate: nodedb_types::Surrogate::new(11),
             dst_surrogate: nodedb_types::Surrogate::new(22),
@@ -228,6 +235,7 @@ mod tests {
             src_id: "alice".into(),
             label: "knows".into(),
             dst_id: "bob".into(),
+            edge_id: String::new(),
             src_surrogate: nodedb_types::Surrogate::new(11),
             dst_surrogate: nodedb_types::Surrogate::new(22),
             valid_from_ms: None,

@@ -309,6 +309,7 @@ mod tests {
                 src_id: "alice",
                 label: "KNOWS",
                 dst_id: "bob",
+                edge_id: "",
                 properties: b"p1",
                 src_surrogate: nodedb_types::Surrogate::new(1),
                 dst_surrogate: nodedb_types::Surrogate::new(2),

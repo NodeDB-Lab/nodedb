@@ -90,10 +90,15 @@ pub(crate) fn traverse_bfs_overlay(
                 };
                 csr.record_access(node_id);
                 if want_out {
-                    for (lid, dst) in csr.dense_iter_out(node_id) {
+                    for (lid, dst, eid) in csr.dense_iter_out_with_id(node_id) {
                         let dst_name = &csr.id_to_node[dst as usize];
                         if labels.keeps(lid)
-                            && !overlay.is_tombstoned(node, csr.label_name(lid), dst_name)
+                            && !overlay.is_edge_tombstoned(
+                                node,
+                                csr.label_name(lid),
+                                dst_name,
+                                csr.edge_id_name(eid),
+                            )
                             && in_bitmap(dst)
                             && !visited.contains(dst_name)
                         {
@@ -102,10 +107,15 @@ pub(crate) fn traverse_bfs_overlay(
                     }
                 }
                 if want_in {
-                    for (lid, src) in csr.dense_iter_in(node_id) {
+                    for (lid, src, eid) in csr.dense_iter_in_with_id(node_id) {
                         let src_name = &csr.id_to_node[src as usize];
                         if labels.keeps(lid)
-                            && !overlay.is_tombstoned(src_name, csr.label_name(lid), node)
+                            && !overlay.is_edge_tombstoned(
+                                src_name,
+                                csr.label_name(lid),
+                                node,
+                                csr.edge_id_name(eid),
+                            )
                             && in_bitmap(src)
                             && !visited.contains(src_name)
                         {
@@ -157,6 +167,31 @@ pub(crate) fn subgraph_overlay(
     params: OverlaySubgraphParams<'_>,
     overlay: &GraphOverlayDelta,
 ) -> Vec<(String, String, String)> {
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    subgraph_overlay_core(partition, params, overlay, |(s, l, d, _eid)| {
+        let edge = (s, l, d);
+        seen.insert(edge.clone()).then_some(edge)
+    })
+}
+
+/// String-keyed subgraph materialization preserving parallel edge IDs.
+pub(crate) fn subgraph_with_ids_overlay(
+    partition: Option<&CsrIndex>,
+    params: OverlaySubgraphParams<'_>,
+    overlay: &GraphOverlayDelta,
+) -> Vec<(String, String, String, String)> {
+    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+    subgraph_overlay_core(partition, params, overlay, |edge| {
+        seen.insert(edge.clone()).then_some(edge)
+    })
+}
+
+fn subgraph_overlay_core<T>(
+    partition: Option<&CsrIndex>,
+    params: OverlaySubgraphParams<'_>,
+    overlay: &GraphOverlayDelta,
+    mut push_once: impl FnMut((String, String, String, String)) -> Option<T>,
+) -> Vec<T> {
     let OverlaySubgraphParams {
         start_nodes,
         label_filter,
@@ -165,10 +200,7 @@ pub(crate) fn subgraph_overlay(
         max_visited,
     } = params;
     let mut visited: HashSet<String> = HashSet::new();
-    let mut edges: Vec<(String, String, String)> = Vec::new();
-    // Each physical edge once: `Both` reaches an edge from both ends, and
-    // one triple can be stored under several collections.
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut edges: Vec<T> = Vec::new();
     let mut frontier = admit_starts(partition, overlay, start_nodes, &mut visited);
 
     let scope = OverlayEdgeScope {
@@ -186,7 +218,9 @@ pub(crate) fn subgraph_overlay(
         let mut candidates: Vec<String> = Vec::new();
         for node in &frontier {
             for (edge, neighbor) in overlay_node_edges(node, &scope) {
-                push_once(&mut edges, &mut seen, edge);
+                if let Some(pushed) = push_once(edge) {
+                    edges.push(pushed);
+                }
                 if !visited.contains(&neighbor) {
                     candidates.push(neighbor);
                 }
@@ -195,12 +229,12 @@ pub(crate) fn subgraph_overlay(
         frontier = admit_names(candidates, &mut visited, max_visited);
     }
 
-    // The last admitted level is never expanded. Its edges to admitted
-    // nodes, itself included, are still part of the subgraph.
     for node in &frontier {
         for (edge, neighbor) in overlay_node_edges(node, &scope) {
-            if visited.contains(&neighbor) {
-                push_once(&mut edges, &mut seen, edge);
+            if visited.contains(&neighbor)
+                && let Some(pushed) = push_once(edge)
+            {
+                edges.push(pushed);
             }
         }
     }
@@ -213,37 +247,55 @@ pub(crate) fn subgraph_overlay(
 fn overlay_node_edges(
     node: &str,
     scope: &OverlayEdgeScope<'_>,
-) -> Vec<((String, String, String), String)> {
+) -> Vec<((String, String, String, String), String)> {
     let mut out = Vec::new();
     if let Some((csr, labels)) = scope.partition.as_ref()
         && let Some(&node_id) = csr.node_to_id.get(node)
     {
         csr.record_access(node_id);
         if scope.want_out {
-            for (lid, dst) in csr.dense_iter_out(node_id) {
+            for (lid, dst, eid) in csr.dense_iter_out_with_id(node_id) {
                 if !labels.keeps(lid) {
                     continue;
                 }
                 let label = csr.label_name(lid);
                 let dst_name = &csr.id_to_node[dst as usize];
-                if !scope.overlay.is_tombstoned(node, label, dst_name) {
+                let edge_id = csr.edge_id_name(eid);
+                if !scope
+                    .overlay
+                    .is_edge_tombstoned(node, label, dst_name, edge_id)
+                {
                     out.push((
-                        (node.to_string(), label.to_string(), dst_name.clone()),
+                        (
+                            node.to_string(),
+                            label.to_string(),
+                            dst_name.clone(),
+                            edge_id.to_string(),
+                        ),
                         dst_name.clone(),
                     ));
                 }
             }
         }
         if scope.want_in {
-            for (lid, src) in csr.dense_iter_in(node_id) {
+            for (lid, src, eid) in csr.dense_iter_in_with_id(node_id) {
                 if !labels.keeps(lid) {
                     continue;
                 }
                 let label = csr.label_name(lid);
                 let src_name = &csr.id_to_node[src as usize];
-                if !scope.overlay.is_tombstoned(src_name, label, node) {
+                let edge_id = csr.edge_id_name(eid);
+                if !scope
+                    .overlay
+                    .is_edge_tombstoned(src_name, label, node, edge_id)
+                {
                     out.push((
-                        (src_name.clone(), label.to_string(), node.to_string()),
+                        (
+                            src_name.clone(),
+                            label.to_string(),
+                            node.to_string(),
+                            edge_id.to_string(),
+                        ),
                         src_name.clone(),
                     ));
                 }
@@ -251,17 +303,31 @@ fn overlay_node_edges(
         }
     }
     if scope.want_out {
-        for (label, dst) in scope.overlay.out_neighbors(node, scope.label_filter) {
+        for (label, dst, edge_id, _) in scope
+            .overlay
+            .out_neighbors_with_id(node, scope.label_filter)
+        {
             out.push((
-                (node.to_string(), label.to_string(), dst.to_string()),
+                (
+                    node.to_string(),
+                    label.to_string(),
+                    dst.to_string(),
+                    edge_id.to_string(),
+                ),
                 dst.to_string(),
             ));
         }
     }
     if scope.want_in {
-        for (label, src) in scope.overlay.in_neighbors(node, scope.label_filter) {
+        for (label, src, edge_id, _) in scope.overlay.in_neighbors_with_id(node, scope.label_filter)
+        {
             out.push((
-                (src.to_string(), label.to_string(), node.to_string()),
+                (
+                    src.to_string(),
+                    label.to_string(),
+                    node.to_string(),
+                    edge_id.to_string(),
+                ),
                 src.to_string(),
             ));
         }
@@ -277,17 +343,6 @@ struct OverlayEdgeScope<'a> {
     want_out: bool,
     want_in: bool,
     overlay: &'a GraphOverlayDelta,
-}
-
-/// Append `edge` unless `seen` already holds it.
-fn push_once(
-    edges: &mut Vec<(String, String, String)>,
-    seen: &mut HashSet<(String, String, String)>,
-    edge: (String, String, String),
-) {
-    if seen.insert(edge.clone()) {
-        edges.push(edge);
-    }
 }
 
 /// Admit `candidates` into `visited` in name order, until `visited` holds

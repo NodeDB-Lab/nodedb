@@ -135,6 +135,7 @@ pub(super) fn assert_bitmap_intersection(
             src_id: "n10".into(),
             label: "REACH".into(),
             dst_id: "n11".into(),
+            edge_id: String::new(),
             properties: vec![],
             src_surrogate: Surrogate::new(10),
             dst_surrogate: Surrogate::new(11),

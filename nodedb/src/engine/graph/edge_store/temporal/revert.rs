@@ -19,7 +19,7 @@ use crate::engine::graph::edge_store::store::{
     EDGES, EdgeStore, NODE_SURROGATES, REVERSE_EDGES, redb_err,
 };
 
-use super::keys::{EdgeRef, versioned_edge_key};
+use super::keys::{EdgeRef, versioned_edge_key_with_id};
 use super::visibility::EDGE_APPLIED;
 
 /// How one write changed the edge counters.
@@ -93,8 +93,22 @@ impl EdgeStore {
         written: &EdgeVersionWrite,
     ) -> crate::Result<()> {
         let sys = written.system_from;
-        let fwd = versioned_edge_key(edge.collection, edge.src, edge.label, edge.dst, sys)?;
-        let rev = versioned_edge_key(edge.collection, edge.dst, edge.label, edge.src, sys)?;
+        let fwd = versioned_edge_key_with_id(
+            edge.collection,
+            edge.src,
+            edge.label,
+            edge.dst,
+            edge.edge_id,
+            sys,
+        )?;
+        let rev = versioned_edge_key_with_id(
+            edge.collection,
+            edge.dst,
+            edge.label,
+            edge.src,
+            edge.edge_id,
+            sys,
+        )?;
         let d = edge.db.as_u64();
         let t = edge.tid.as_u64();
 

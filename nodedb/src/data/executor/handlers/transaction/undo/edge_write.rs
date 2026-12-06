@@ -24,6 +24,7 @@ pub(in crate::data::executor) struct EdgeWriteUndo {
     pub src_id: String,
     pub label: String,
     pub dst_id: String,
+    pub edge_id: String,
     /// The version the write added to the edge store.
     pub version: EdgeVersionWrite,
     /// The CSR state the write found.
@@ -49,6 +50,7 @@ pub(in crate::data::executor) struct EdgeTarget<'a> {
     pub src_id: &'a str,
     pub label: &'a str,
     pub dst_id: &'a str,
+    pub edge_id: &'a str,
 }
 
 impl EdgeTarget<'_> {
@@ -65,6 +67,7 @@ impl EdgeTarget<'_> {
             src_id: self.src_id.to_string(),
             label: self.label.to_string(),
             dst_id: self.dst_id.to_string(),
+            edge_id: self.edge_id.to_string(),
             version,
             csr,
         }
@@ -80,10 +83,11 @@ impl CoreLoop {
         let partition = self.csr_partition(target.database_id, target.tid);
         let mut prior = EdgeCsrPrior {
             weight: partition.and_then(|p| {
-                p.edge_weight_in_collection(
+                p.edge_weight_in_collection_with_id(
                     target.src_id,
                     target.label,
                     target.dst_id,
+                    target.edge_id,
                     target.collection,
                 )
             }),
@@ -120,6 +124,7 @@ impl CoreLoop {
             src_id,
             label,
             dst_id,
+            edge_id,
             version,
             csr,
         } = undo;
@@ -140,7 +145,8 @@ impl CoreLoop {
 
         self.edge_store
             .remove_edge_version(
-                EdgeRef::new(database, tenant, &collection, &src_id, &label, &dst_id),
+                EdgeRef::new(database, tenant, &collection, &src_id, &label, &dst_id)
+                    .with_id(&edge_id),
                 &version,
             )
             .map_err(|e| fail(format!("removing the version of {edge_name}"), e))?;
@@ -150,7 +156,14 @@ impl CoreLoop {
 
         let partition = self.csr_partition_mut(database_id, tid);
         partition
-            .restore_edge_in_collection(&src_id, &label, &dst_id, &collection, csr.weight)
+            .restore_edge_with_id_in_collection(
+                &src_id,
+                &label,
+                &dst_id,
+                &edge_id,
+                &collection,
+                csr.weight,
+            )
             .map_err(|e| fail(format!("restoring the CSR edge {edge_name}"), e.into()))?;
         for (node, prior) in &csr.surrogates {
             partition.restore_node_surrogate(&collection, node, *prior);
@@ -192,6 +205,7 @@ mod tests {
             src_id: src,
             label: "KNOWS",
             dst_id: dst,
+            edge_id: "",
         }
     }
 

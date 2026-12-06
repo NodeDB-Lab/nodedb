@@ -103,3 +103,4 @@ pub(super) const FID_VALID_UNTIL_MS: u16 = 94;
 pub(super) const FID_BM25_QUERY: u16 = 95;
 pub(super) const FID_BM25_FIELD: u16 = 96;
 pub(super) const FID_TEXT_K: u16 = 97;
+pub(super) const FID_EDGE_ID: u16 = 98;

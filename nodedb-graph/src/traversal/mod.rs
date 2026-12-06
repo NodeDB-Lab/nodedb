@@ -9,6 +9,9 @@
 
 pub mod bfs;
 pub mod shortest_path;
+#[cfg(test)]
+mod shortest_path_tests;
 pub mod subgraph;
+pub(crate) mod weighted_path;
 
 pub use nodedb_types::config::tuning::DEFAULT_MAX_VISITED;

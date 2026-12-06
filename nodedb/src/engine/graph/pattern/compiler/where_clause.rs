@@ -9,12 +9,12 @@
 //! 4. parenthesized groups `( ... )` and atomic predicates:
 //!    - `<target> IS [NOT] NULL`
 //!    - `<target> [NOT] IN (<lit>, ...)`
-//!    - `<target> <op> <lit>`
+//!    - `<target> <op> <lit>` or `id(<binding>) <op> id(<binding>)`
 
 use nodedb_sql::parser::preprocess::lex::{self, SqlSegment};
 use nodedb_types::Value;
 
-use super::super::ast::{ComparisonOp, WherePredicate};
+use super::super::ast::{ComparisonOp, WherePredicate, parse_id_call};
 use super::helpers::{
     bad, find_keyword_all, find_top_level_operator, is_word_byte, single_quoted,
     split_top_level_commas, split_top_level_keyword, top_level_mask,
@@ -156,11 +156,16 @@ fn try_parse_is_null(text: &str, mask: &[bool]) -> crate::Result<Option<WherePre
         if hits.len() > 1 || !text[hits[0].1..].trim().is_empty() {
             return Err(bad(format!("MATCH: invalid {kw} predicate '{text}'")));
         }
-        let (binding, field) = parse_lhs(text[..hits[0].0].trim())?;
-        return Ok(Some(WherePredicate::IsNull {
-            binding,
-            field,
-            negated,
+        return Ok(Some(match parse_target(text[..hits[0].0].trim())? {
+            LhsTarget::Id(binding) => WherePredicate::IdIsNull {
+                binding: binding.to_string(),
+                negated,
+            },
+            LhsTarget::Field(binding, field) => WherePredicate::IsNull {
+                binding,
+                field,
+                negated,
+            },
         }));
     }
     Ok(None)
@@ -183,7 +188,7 @@ fn try_parse_in_list(text: &str, mask: &[bool]) -> crate::Result<Option<WherePre
         return Ok(None);
     };
 
-    let (binding, field) = parse_lhs(text[..start].trim())?;
+    let target = parse_target(text[..start].trim())?;
     let rhs = text[end..].trim();
     let rhs_mask = top_level_mask(rhs);
     if !is_single_outer_group(rhs, &rhs_mask, '(', ')') {
@@ -195,23 +200,31 @@ fn try_parse_in_list(text: &str, mask: &[bool]) -> crate::Result<Option<WherePre
     if inner.is_empty() {
         return Err(bad("MATCH: IN (...) needs at least one value"));
     }
+    let coerce_words = matches!(target, LhsTarget::Field(_, _));
     let mut values = Vec::new();
     for item in split_top_level_commas(inner) {
         let item = item.trim();
         if item.is_empty() {
             return Err(bad(format!("MATCH: empty value in IN list '{rhs}'")));
         }
-        values.push(parse_in_literal(item)?);
+        values.push(parse_in_literal(item, coerce_words)?);
     }
-    Ok(Some(WherePredicate::InList {
-        binding,
-        field,
-        values,
-        negated,
+    Ok(Some(match target {
+        LhsTarget::Id(binding) => WherePredicate::IdInList {
+            binding: binding.to_string(),
+            values,
+            negated,
+        },
+        LhsTarget::Field(binding, field) => WherePredicate::InList {
+            binding,
+            field,
+            values,
+            negated,
+        },
     }))
 }
 
-fn parse_in_literal(item: &str) -> crate::Result<Value> {
+fn parse_in_literal(item: &str, coerce_words: bool) -> crate::Result<Value> {
     if item.starts_with('\'') {
         return single_quoted(item).map(Value::String).ok_or_else(|| {
             bad(format!(
@@ -238,7 +251,11 @@ fn parse_in_literal(item: &str) -> crate::Result<Value> {
     if item.eq_ignore_ascii_case("NULL") {
         return Ok(Value::Null);
     }
-    Ok(coerce_word_literal(item))
+    Ok(if coerce_words {
+        coerce_word_literal(item)
+    } else {
+        Value::String(item.to_string())
+    })
 }
 
 fn coerce_word_literal(raw: &str) -> Value {
@@ -273,18 +290,32 @@ fn parse_not_exists(rest: &str) -> crate::Result<WherePredicate> {
     Ok(WherePredicate::NotExists { sub_pattern })
 }
 
+enum LhsTarget<'a> {
+    Id(&'a str),
+    Field(String, String),
+}
+
+fn parse_target(lhs: &str) -> crate::Result<LhsTarget<'_>> {
+    if let Some(binding) = parse_id_call(lhs) {
+        return Ok(LhsTarget::Id(binding));
+    }
+    let (binding, field) = parse_lhs(lhs)?;
+    Ok(LhsTarget::Field(binding, field))
+}
+
 fn parse_lhs(lhs: &str) -> crate::Result<(String, String)> {
     let is_name = |s: &str| !s.is_empty() && s.bytes().all(is_word_byte);
     match lhs.split_once('.') {
         Some((b, f)) if is_name(b) && is_name(f) => Ok((b.to_string(), f.to_string())),
         None if is_name(lhs) => Ok((lhs.to_string(), String::new())),
         _ => Err(bad(format!(
-            "MATCH: WHERE left side must be <binding> or <binding>.<field>, found '{lhs}'"
+            "MATCH: WHERE left side must be <binding>, <binding>.<field>, or id(<binding>), \
+             found '{lhs}'"
         ))),
     }
 }
 
-/// Parse a comparison predicate: `a.name = 'Alice'`, `a.age > 25`, `a = 'n0'`.
+/// Parse a comparison predicate: `a.name = 'Alice'`, `a.age > 25`, `id(r) = 'e1'`.
 fn parse_comparison_predicate(text: &str) -> crate::Result<WherePredicate> {
     let (pos, op_str) = find_top_level_operator(text).ok_or_else(|| {
         bad(format!(
@@ -302,38 +333,58 @@ fn parse_comparison_predicate(text: &str) -> crate::Result<WherePredicate> {
     };
     let lhs = text[..pos].trim();
     let rhs = text[pos + op_str.len()..].trim();
-    let (binding, field) = parse_lhs(lhs)?;
-
-    if rhs.starts_with('\'') {
-        let value = single_quoted(rhs).ok_or_else(|| {
-            bad(format!(
-                "MATCH: WHERE value must be one literal or word, found '{rhs}'"
-            ))
-        })?;
-        return Ok(make_value_cmp(binding, field, op, value));
+    match parse_target(lhs)? {
+        LhsTarget::Id(binding) => {
+            if rhs.eq_ignore_ascii_case("NULL") {
+                return Ok(WherePredicate::IdNullComparison {
+                    binding: binding.to_string(),
+                    op,
+                });
+            }
+            let (value, rhs_is_id) = parse_id_rhs(rhs)?;
+            Ok(WherePredicate::Id {
+                binding: binding.to_string(),
+                op,
+                value,
+                rhs_is_id,
+            })
+        }
+        LhsTarget::Field(binding, field) => {
+            if rhs.eq_ignore_ascii_case("NULL") {
+                return Ok(WherePredicate::NullComparison { binding, field, op });
+            }
+            let value = parse_rhs_literal(rhs)?;
+            Ok(make_value_cmp(binding, field, op, value))
+        }
     }
-    if let Some(rest) = rhs.strip_prefix('"') {
-        let value = rest
-            .strip_suffix('"')
+}
+
+fn parse_rhs_literal(rhs: &str) -> crate::Result<String> {
+    let literal = if rhs.starts_with('\'') {
+        single_quoted(rhs)
+    } else if let Some(rest) = rhs.strip_prefix('"') {
+        rest.strip_suffix('"')
             .filter(|inner| !inner.contains('"'))
             .map(str::to_string)
-            .ok_or_else(|| {
-                bad(format!(
-                    "MATCH: WHERE value must be one literal or word, found '{rhs}'"
-                ))
-            })?;
-        return Ok(make_value_cmp(binding, field, op, value));
-    }
-
-    if rhs.is_empty() || rhs.contains(char::is_whitespace) || rhs.contains(['(', ')', ',']) {
-        return Err(bad(format!(
+    } else {
+        (!rhs.is_empty() && !rhs.contains(char::is_whitespace) && !rhs.contains(['(', ')', ',']))
+            .then(|| rhs.to_string())
+    };
+    literal.ok_or_else(|| {
+        bad(format!(
             "MATCH: WHERE value must be one literal or word, found '{rhs}'"
-        )));
+        ))
+    })
+}
+
+fn parse_id_rhs(rhs: &str) -> crate::Result<(String, bool)> {
+    if !rhs.starts_with('\'')
+        && !rhs.starts_with('"')
+        && let Some(other) = parse_id_call(rhs)
+    {
+        return Ok((other.to_string(), true));
     }
-    if rhs.eq_ignore_ascii_case("NULL") {
-        return Ok(WherePredicate::NullComparison { binding, field, op });
-    }
-    Ok(make_value_cmp(binding, field, op, rhs.to_string()))
+    Ok((parse_rhs_literal(rhs)?, false))
 }
 
 fn make_value_cmp(

@@ -62,7 +62,7 @@ impl<'a> StoredRecord<'a> {
 
     /// The edge a versioned edge key names, or `None` for a malformed key.
     pub fn from_edge_key(key: &'a str) -> Option<Self> {
-        parse_versioned_edge_key(key).map(|(collection, src, _, dst, _)| Self::Edge {
+        parse_versioned_edge_key(key).map(|(collection, src, _, dst, _, _)| Self::Edge {
             collection,
             src,
             dst,

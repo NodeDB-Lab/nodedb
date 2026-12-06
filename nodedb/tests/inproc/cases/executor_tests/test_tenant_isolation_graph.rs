@@ -26,6 +26,7 @@ fn graph_neighbors_isolated() {
                 src_id: format!("node_{i}"),
                 label: "FOLLOWS".into(),
                 dst_id: format!("node_{}", i + 1),
+                edge_id: String::new(),
                 properties: vec![],
                 src_surrogate: doc_surrogate(&format!("node_{i}")),
                 dst_surrogate: doc_surrogate(&format!("node_{}", i + 1)),

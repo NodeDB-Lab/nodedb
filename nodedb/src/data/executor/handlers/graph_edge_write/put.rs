@@ -47,14 +47,18 @@ impl CoreLoop {
             src_id,
             label,
             dst_id,
+            edge_id,
             properties,
             src_surrogate,
             dst_surrogate,
             valid_from_ms,
             valid_until_ms,
         } = params;
-        debug!(core = self.core_id, tid, %collection, %src_id, %label, %dst_id, "edge put");
+        debug!(core = self.core_id, tid, %collection, %src_id, %label, %dst_id, %edge_id, "edge put");
         let database_id = task.request.database_id.as_u64();
+        if let Err(refusal) = crate::data::executor::row_image_limit::check_edge_id(edge_id) {
+            return self.response_error(task, refusal);
+        }
         // Both endpoints carry the surrogate their coordinator bound.
         for surrogate in [src_surrogate, dst_surrogate] {
             if let Some(refusal) =
@@ -123,6 +127,7 @@ impl CoreLoop {
             src_id,
             label,
             dst_id,
+            edge_id,
         };
         // The CSR state a reversal puts back: a transaction rollback, or the
         // reversal of a version the CSR refuses below.
@@ -137,6 +142,7 @@ impl CoreLoop {
                 label,
                 dst_id,
             )
+            .with_id(edge_id)
             .with_surrogates(src_surrogate, dst_surrogate),
             properties,
             stamp,
@@ -161,7 +167,7 @@ impl CoreLoop {
                 let csr_result = self.mirror_edge_csr(
                     database_id,
                     tid,
-                    (src_id, label, dst_id),
+                    (src_id, label, dst_id, edge_id),
                     collection,
                     current.as_deref(),
                 );
@@ -179,8 +185,8 @@ impl CoreLoop {
                         partition.set_node_surrogate(collection, dst_id, dst_surrogate);
                         self.checkpoint_coordinator.mark_dirty("sparse", 1);
                         self.count_edge_written(task, src_id);
-                        if let Err(e) =
-                            self.note_edge_write(task, tid, collection, src_id, label, dst_id)
+                        if let Err(e) = self
+                            .note_edge_write(task, tid, collection, src_id, label, dst_id, edge_id)
                         {
                             return self.response_error(task, e);
                         }
@@ -194,6 +200,7 @@ impl CoreLoop {
                                 src_id,
                                 label,
                                 dst_id,
+                                edge_id,
                                 src_surrogate,
                                 dst_surrogate,
                                 op: crate::event::WriteOp::Insert,
@@ -209,6 +216,7 @@ impl CoreLoop {
                                 src_id: src_id.to_string(),
                                 label: label.to_string(),
                                 dst_id: dst_id.to_string(),
+                                edge_id: edge_id.to_string(),
                                 properties: properties.to_vec(),
                                 src_surrogate: src_surrogate.as_u32(),
                                 dst_surrogate: dst_surrogate.as_u32(),
@@ -260,6 +268,7 @@ mod tests {
                 src_id: "a",
                 label: "KNOWS",
                 dst_id: "b",
+                edge_id: "",
                 properties: b"w=1",
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),
@@ -304,6 +313,7 @@ mod tests {
             src_id: "a",
             label: "KNOWS",
             dst_id: "b",
+            edge_id: "",
         };
         let csr_prior = h.core.capture_edge_csr(&target);
         let version = h
@@ -358,6 +368,7 @@ mod tests {
                 src_id: "a",
                 label: "KNOWS",
                 dst_id: "b",
+                edge_id: "",
                 properties: b"w=1",
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::ZERO,
@@ -401,6 +412,7 @@ mod tests {
                 src_id: "a",
                 label: "KNOWS",
                 dst_id: "b",
+                edge_id: "",
                 properties: &properties,
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),

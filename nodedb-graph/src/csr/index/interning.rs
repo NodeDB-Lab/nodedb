@@ -35,6 +35,8 @@ impl CsrIndex {
                 self.buffer_in.push(Vec::new());
                 self.buffer_out_weights.push(Vec::new());
                 self.buffer_in_weights.push(Vec::new());
+                self.buffer_out_edge_ids.push(Vec::new());
+                self.buffer_in_edge_ids.push(Vec::new());
                 self.buffer_out_collections.push(Vec::new());
                 self.buffer_in_collections.push(Vec::new());
                 self.node_label_bits.push(0);
@@ -100,6 +102,67 @@ impl CsrIndex {
         self.id_to_collection
             .get(collection_id as usize)
             .map(String::as_str)
+    }
+
+    /// Enable parallel edge-ID arrays and backfill existing dense/buffer slots with `0` (`""`).
+    pub(crate) fn enable_edge_ids(&mut self) {
+        self.has_edge_ids = true;
+        if !self.out_targets.is_empty() {
+            self.out_edge_ids = Some(vec![0u32; self.out_targets.len()].into());
+        }
+        if !self.in_targets.is_empty() {
+            self.in_edge_ids = Some(vec![0u32; self.in_targets.len()].into());
+        }
+        for (buf, ebuf) in self
+            .buffer_out
+            .iter()
+            .zip(self.buffer_out_edge_ids.iter_mut())
+        {
+            if ebuf.len() < buf.len() {
+                ebuf.resize(buf.len(), 0);
+            }
+        }
+        for (buf, ebuf) in self
+            .buffer_in
+            .iter()
+            .zip(self.buffer_in_edge_ids.iter_mut())
+        {
+            if ebuf.len() < buf.len() {
+                ebuf.resize(buf.len(), 0);
+            }
+        }
+    }
+
+    /// Intern `edge_id` into `id_to_edge_id`. `""` always resolves to `0`.
+    pub(crate) fn ensure_edge_id(&mut self, edge_id: &str) -> u32 {
+        if edge_id.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.edge_id_to_id.get(edge_id) {
+            return id;
+        }
+        let id = self.id_to_edge_id.len() as u32;
+        self.edge_id_to_id.insert(edge_id.to_string(), id);
+        self.id_to_edge_id.push(edge_id.to_string());
+        id
+    }
+
+    /// Look up the interned edge-id index, `Some(0)` for `""`, `None` if never interned.
+    pub fn edge_id_index(&self, edge_id: &str) -> Option<u32> {
+        if edge_id.is_empty() {
+            Some(0)
+        } else if !self.has_edge_ids {
+            None
+        } else {
+            self.edge_id_to_id.get(edge_id).copied()
+        }
+    }
+
+    /// Edge identifier string for an interned edge-id index (`""` for index `0`).
+    pub fn edge_id_name(&self, edge_id_idx: u32) -> &str {
+        self.id_to_edge_id
+            .get(edge_id_idx as usize)
+            .map_or("", String::as_str)
     }
 
     // ── Surrogate methods ──

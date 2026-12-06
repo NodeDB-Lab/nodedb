@@ -57,6 +57,30 @@ pub(super) fn edge_properties<'r>(row: &'r BindingRow, var: &str) -> Option<&'r 
     row.get(&edge_properties_key(var))
 }
 
+/// The prefix of a hidden edge-id key.
+const EDGE_ID_PREFIX: &str = "\u{0}edge-id:";
+
+/// The hidden key carrying edge variable `var`'s parallel-edge identifier.
+pub(super) fn edge_id_key(var: &str) -> String {
+    format!("{EDGE_ID_PREFIX}{var}")
+}
+
+/// Record a non-empty `edge_id` on `row` for bound edge variable `var`.
+/// Default `""` edges omit the key so single-edge rows keep zero overhead.
+pub(super) fn bind_edge_id(row: &mut BindingRow, var: &str, edge_id: &str) {
+    if !edge_id.is_empty() {
+        row.insert(edge_id_key(var), Value::String(edge_id.to_string()));
+    }
+}
+
+/// The explicit parallel-edge id `row` carries for edge variable `var`.
+pub(super) fn edge_id<'r>(row: &'r BindingRow, var: &str) -> Option<&'r str> {
+    match row.get(&edge_id_key(var)) {
+        Some(Value::String(id)) => Some(id.as_str()),
+        _ => None,
+    }
+}
+
 /// The prefix every hidden key opens with.
 const HIDDEN_PREFIX: char = '\u{0}';
 
@@ -75,12 +99,71 @@ const ANONYMOUS_PREFIX: &str = "\u{0}anonymous:";
 /// before projection.
 const MATCH_IDENTITY_KEY: &str = "\u{0}match";
 
+/// The hidden key holding the crossed physical edges `(collection, src, label, dst, edge_id)`
+/// of an in-progress multi-triple chain for TRAIL deduplication.
+const TRAIL_KEY: &str = "\u{0}trail";
+
+/// True when `row` has already crossed `(collection, src, label, dst, edge_id)`
+/// in the current pattern chain.
+pub(super) fn trail_contains_edge(
+    row: &BindingRow,
+    collection: &str,
+    src: &str,
+    label: &str,
+    dst: &str,
+    edge_id: &str,
+) -> bool {
+    let Some(Value::Array(items)) = row.get(TRAIL_KEY) else {
+        return false;
+    };
+    items.iter().any(|item| match item {
+        Value::Array(parts) if parts.len() == 5 => {
+            parts[0].as_str() == Some(collection)
+                && parts[1].as_str() == Some(src)
+                && parts[2].as_str() == Some(label)
+                && parts[3].as_str() == Some(dst)
+                && parts[4].as_str() == Some(edge_id)
+        }
+        _ => false,
+    })
+}
+
+/// Append `(collection, src, label, dst, edge_id)` to `row`'s TRAIL state.
+pub(super) fn record_trail_edge(
+    row: &mut BindingRow,
+    collection: &str,
+    src: &str,
+    label: &str,
+    dst: &str,
+    edge_id: &str,
+) {
+    let entry = Value::Array(vec![
+        Value::String(collection.to_string()),
+        Value::String(src.to_string()),
+        Value::String(label.to_string()),
+        Value::String(dst.to_string()),
+        Value::String(edge_id.to_string()),
+    ]);
+    match row.get_mut(TRAIL_KEY) {
+        Some(Value::Array(items)) => items.push(entry),
+        _ => {
+            row.insert(TRAIL_KEY.to_string(), Value::Array(vec![entry]));
+        }
+    }
+}
+
+/// Remove the transient TRAIL state once a pattern chain has finished.
+pub(super) fn clear_trail(row: &mut BindingRow) {
+    row.remove(TRAIL_KEY);
+}
+
 /// What an unnamed part of a pattern triple matched.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Unnamed {
     Source,
     Destination,
     Edge,
+    EdgeId,
 }
 
 impl Unnamed {
@@ -89,6 +172,7 @@ impl Unnamed {
             Unnamed::Source => "src",
             Unnamed::Destination => "dst",
             Unnamed::Edge => "edge",
+            Unnamed::EdgeId => "eid",
         }
     }
 }
@@ -107,14 +191,15 @@ pub(super) fn bind_unnamed(row: &mut BindingRow, triple_idx: usize, part: Unname
     );
 }
 
-/// The entries of `row` that identify its match: every binding and unnamed
-/// slot, and none of the property or ORDER BY keys that ride along.
+/// The entries of `row` that identify its match: every binding, edge-id, and
+/// unnamed slot, and none of the property, ORDER BY, or transient trail keys.
 pub(super) fn match_bindings(row: &BindingRow) -> BindingRow {
     row.iter()
         .filter(|(key, _)| {
             !key.starts_with(EDGE_PROPERTIES_PREFIX)
                 && !key.starts_with(ORDER_KEY_PREFIX)
                 && key.as_str() != MATCH_IDENTITY_KEY
+                && key.as_str() != TRAIL_KEY
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
@@ -305,6 +390,23 @@ mod tests {
         let mut row = bindings(&[("a", "x")]);
         row.insert(edge_properties_key("r"), Value::Object(Default::default()));
         row.insert(order_key(0), Value::Integer(1));
+        record_trail_edge(&mut row, "col", "a", "L", "b", "p1");
         assert_eq!(match_bindings(&row), bindings(&[("a", "x")]));
+    }
+
+    #[test]
+    fn parallel_edge_ids_stay_distinct_in_match_identity_and_trail() {
+        let mut r1 = bindings(&[("a", "x"), ("r", "x|L|y"), ("b", "y")]);
+        bind_edge_id(&mut r1, "r", "p1");
+        let mut r2 = bindings(&[("a", "x"), ("r", "x|L|y"), ("b", "y")]);
+        bind_edge_id(&mut r2, "r", "p2");
+        assert_ne!(match_bindings(&r1), match_bindings(&r2));
+        record_trail_edge(&mut r1, "col", "x", "L", "y", "p1");
+        assert!(trail_contains_edge(&r1, "col", "x", "L", "y", "p1"));
+        assert!(!trail_contains_edge(&r1, "col", "x", "L", "y", "p2"));
+        clear_trail(&mut r1);
+        assert!(!trail_contains_edge(&r1, "col", "x", "L", "y", "p1"));
+        strip_hidden(&mut r1);
+        assert!(edge_id(&r1, "r").is_none());
     }
 }

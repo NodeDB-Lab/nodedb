@@ -148,6 +148,7 @@ fn an_edge_at_the_limit_fits_one_part_at_the_wal_limit() {
         src_id: "s".repeat(MAX_ROW_IMAGE_BYTES),
         label: "l".repeat(MAX_ROW_IMAGE_BYTES),
         dst_id: "d".repeat(MAX_ROW_IMAGE_BYTES),
+        edge_id: "e".repeat(nodedb_types::id::ID_MAX_LEN),
         properties: image(MAX_ROW_IMAGE_BYTES),
         src_surrogate: 1,
         dst_surrogate: 2,

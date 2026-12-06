@@ -143,6 +143,7 @@ fn edge_put(src: (&str, u32), dst: (&str, u32)) -> PhysicalPlan {
         src_id: src.0.to_string(),
         label: "KNOWS".to_string(),
         dst_id: dst.0.to_string(),
+        edge_id: String::new(),
         properties: Vec::new(),
         src_surrogate: Surrogate::new(src.1),
         dst_surrogate: Surrogate::new(dst.1),

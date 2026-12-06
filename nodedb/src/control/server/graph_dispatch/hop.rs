@@ -106,6 +106,8 @@ pub(super) struct NeighborHopParams<'a> {
     /// Each row carries the crossed edge's property object. Requires
     /// `collection`.
     pub with_properties: bool,
+    /// Each row carries non-default numeric weight (`!= 1.0`).
+    pub with_weights: bool,
     /// The session's transaction. Its staged edge writes merge into the hop.
     pub txn_id: Option<TxnId>,
     /// The bitemporal cut the hop reads. Every hop of a walk carries the
@@ -130,6 +132,7 @@ pub(super) async fn execute_neighbor_hop(
         linearizable,
         edge_predicate,
         with_properties,
+        with_weights,
         txn_id,
         read_scope,
     } = params;
@@ -158,6 +161,7 @@ pub(super) async fn execute_neighbor_hop(
         linearizable,
         edge_predicate,
         with_properties,
+        with_weights,
         txn_id,
         read_scope,
     };
@@ -293,6 +297,8 @@ struct ExpandScope<'a> {
     edge_predicate: &'a [MetadataFilter],
     /// Each row carries the crossed edge's property object.
     with_properties: bool,
+    /// Each row carries non-default numeric weight (`!= 1.0`).
+    with_weights: bool,
     /// The session's transaction, whose staged edge writes merge in.
     txn_id: Option<TxnId>,
     /// The bitemporal cut the hop reads.
@@ -311,6 +317,7 @@ impl ExpandScope<'_> {
             rls_filters: Vec::new(),
             edge_predicate: self.edge_predicate.to_vec(),
             with_properties: self.with_properties,
+            with_weights: self.with_weights,
             scope: self.read_scope,
         })
     }

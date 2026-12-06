@@ -189,7 +189,7 @@ pub struct CollectionStats {
     /// Logical edge identities populated only by exact scans. They let the
     /// Control Plane union dual-home physical replicas exactly; ownership-aware
     /// live snapshots use source-owned persistent counters and leave this empty.
-    pub logical_edges: Vec<(String, String, String)>,
+    pub logical_edges: Vec<(String, String, String, String)>,
     /// True when this result came from an exact physical-edge scan. A live
     /// broadcast that observes one scan-marked core repeats the broadcast in
     /// exact mode on every core. Scan-marked and ownership-aware summaries are

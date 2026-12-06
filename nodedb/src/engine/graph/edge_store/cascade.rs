@@ -12,7 +12,7 @@ use nodedb_types::TenantId;
 
 impl EdgeStore {
     /// Every live edge of `collection` with `node` as source or destination,
-    /// as `(src, label, dst)` in sorted order. A node delete's guard compares
+    /// as `(src, label, dst, edge_id)` in sorted order. A node delete's guard compares
     /// it against the edges the planner read with a current-state
     /// `TemporalNeighbors`, which reads through [`EdgeStore::node_edges_as_of`]
     /// too.
@@ -22,7 +22,7 @@ impl EdgeStore {
         tid: TenantId,
         collection: &str,
         node: &str,
-    ) -> crate::Result<Vec<(String, String, String)>> {
+    ) -> crate::Result<Vec<(String, String, String, String)>> {
         self.node_edges_as_of(
             NeighborsAsOfParams {
                 db,
@@ -38,22 +38,22 @@ impl EdgeStore {
     }
 
     /// The edges of `params.node` in `direction` that are visible at the
-    /// cutoffs of `params`, as `(src, label, dst)` in sorted order. A
+    /// cutoffs of `params`, as `(src, label, dst, edge_id)` in sorted order. A
     /// self-loop appears once.
     pub fn node_edges_as_of(
         &self,
         params: NeighborsAsOfParams<'_>,
         direction: Direction,
-    ) -> crate::Result<Vec<(String, String, String)>> {
+    ) -> crate::Result<Vec<(String, String, String, String)>> {
         let mut edges = std::collections::BTreeSet::new();
         if matches!(direction, Direction::Out | Direction::Both) {
             for edge in self.neighbors_out_as_of(params)? {
-                edges.insert((edge.src_id, edge.label, edge.dst_id));
+                edges.insert((edge.src_id, edge.label, edge.dst_id, edge.edge_id));
             }
         }
         if matches!(direction, Direction::In | Direction::Both) {
             for edge in self.neighbors_in_as_of(params)? {
-                edges.insert((edge.src_id, edge.label, edge.dst_id));
+                edges.insert((edge.src_id, edge.label, edge.dst_id, edge.edge_id));
             }
         }
         Ok(edges.into_iter().collect())
@@ -91,8 +91,13 @@ mod tests {
         ord
     }
 
-    fn edge(src: &str, dst: &str) -> (String, String, String) {
-        (src.to_string(), "KNOWS".to_string(), dst.to_string())
+    fn edge(src: &str, dst: &str) -> (String, String, String, String) {
+        (
+            src.to_string(),
+            "KNOWS".to_string(),
+            dst.to_string(),
+            String::new(),
+        )
     }
 
     /// A node's live edges are the edges of its own collection that name it

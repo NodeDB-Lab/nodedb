@@ -24,6 +24,7 @@ pub(crate) enum CsrWriteOp {
         label: String,
         dst: String,
         collection: String,
+        edge_id: String,
         weight: f64,
         force_weights: bool,
     },
@@ -32,6 +33,7 @@ pub(crate) enum CsrWriteOp {
         label: String,
         dst: String,
         collection: String,
+        edge_id: String,
         weight: f64,
     },
     RemoveEdge {
@@ -39,6 +41,7 @@ pub(crate) enum CsrWriteOp {
         label: String,
         dst: String,
         collection: String,
+        edge_id: String,
     },
     RemoveNodeEdges {
         node: String,
@@ -102,6 +105,7 @@ impl CsrWriteOp {
                 label,
                 dst,
                 collection,
+                edge_id,
                 ..
             }
             | Self::PutEdge {
@@ -109,6 +113,7 @@ impl CsrWriteOp {
                 label,
                 dst,
                 collection,
+                edge_id,
                 ..
             }
             | Self::RemoveEdge {
@@ -116,7 +121,8 @@ impl CsrWriteOp {
                 label,
                 dst,
                 collection,
-            } => src.len() + label.len() + dst.len() + collection.len(),
+                edge_id,
+            } => src.len() + label.len() + dst.len() + collection.len() + edge_id.len(),
             Self::RemoveNodeEdges { node } | Self::WithdrawNewestNode { node } => node.len(),
             Self::SetNodeSurrogate {
                 collection, node, ..
@@ -228,6 +234,7 @@ impl CsrIndex {
                 label,
                 dst,
                 collection,
+                edge_id,
                 weight,
                 force_weights,
             } => OpOutcome::of(&self.apply_add_edge(
@@ -235,6 +242,7 @@ impl CsrIndex {
                 label,
                 dst,
                 collection,
+                edge_id,
                 *weight,
                 *force_weights,
             )),
@@ -243,15 +251,17 @@ impl CsrIndex {
                 label,
                 dst,
                 collection,
+                edge_id,
                 weight,
-            } => OpOutcome::of(&self.apply_put_edge(src, label, dst, collection, *weight)),
+            } => OpOutcome::of(&self.apply_put_edge(src, label, dst, collection, edge_id, *weight)),
             CsrWriteOp::RemoveEdge {
                 src,
                 label,
                 dst,
                 collection,
+                edge_id,
             } => {
-                self.apply_remove_edge(src, label, dst, collection);
+                self.apply_remove_edge(src, label, dst, collection, edge_id);
                 OpOutcome::Applied
             }
             CsrWriteOp::RemoveNodeEdges { node } => {

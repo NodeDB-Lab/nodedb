@@ -1,25 +1,17 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! `cross_core_shortest_path` — the bidirectional search of one core's
-//! `CsrIndex::shortest_path`, run hop by hop across every topology (single
-//! core, single-node multi-core, clustered), so `GRAPH PATH FROM 'src' TO
-//! 'dst'` answers the same path everywhere.
+//! `cross_core_shortest_path` — bidirectional BFS over every topology (single
+//! core, single-node multi-core, clustered), falling back to wave-batched
+//! Dijkstra ([`super::shortest_path_weighted`]) when any traversed edge
+//! carries a non-unit weight (`weight != 1.0`).
 //!
-//! Each step expands one forward level (outgoing edges of the forward
-//! frontier) and then one backward level (incoming edges of the backward
-//! frontier) through [`super::hop::execute_neighbor_hop`]: every frontier node
-//! expands at the node that owns its key vShard, and every crossed edge comes
-//! back as a `(frontier node, label, neighbour)` triple. A level relaxes its
-//! edges in `(neighbour, frontier node)` name order: a new node's parent is
-//! the smallest-named frontier node reaching it, and the search stops at the
-//! first node both sides reached. The visit cap is checked before each step.
-//! One core does all of this in the same order, so a capped search answers
-//! the same path here as there.
-//!
-//! Round `k` meets on a path of `2k - 1` edges (forward level) or `2k` edges
-//! (backward level), so the first meeting is a shortest path, and
-//! `max_depth.div_ceil(2)` rounds reach every path of at most `max_depth`
-//! edges. A meeting on a longer path answers no path.
+//! When all edges have unit weight `1.0`, each round expands one forward level
+//! and one backward level through [`super::hop::execute_neighbor_hop`],
+//! relaxing edges in `(neighbour, frontier node)` name order and checking the
+//! visit cap before each round — matching `CsrIndex::shortest_path_dense`.
+//! When any hop returns an edge with `weight != 1.0`, the search delegates to
+//! bounded weighted Dijkstra so parallel weighted edges and multi-hop weighted
+//! shortcuts produce the exact minimum-weight path.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -33,9 +25,9 @@ use crate::types::{DatabaseId, TenantId, TxnId};
 use super::bfs::{walk_visit_cap, whole_hop};
 use super::helpers::{encode_path, ok_response};
 use super::hop::{NeighborHopParams, execute_neighbor_hop};
-use super::neighbor_rows::NeighborRow;
 use super::presence::{PresenceScope, graph_nodes_present};
 use super::shard_reads::ShardReadLog;
+use super::shortest_path_weighted::{WeightedPathSearch, weighted_cross_core_shortest_path};
 use nodedb_physical::physical_plan::GraphReadScope;
 use nodedb_types::filter::MetadataFilter;
 
@@ -68,15 +60,15 @@ pub struct CrossCoreShortestPathParams {
     pub read_scope: GraphReadScope,
 }
 
-/// Node → the node it was reached from. An endpoint maps to itself.
+/// Node -> the node it was reached from. An endpoint maps to itself.
 type Parents = HashMap<String, String>;
 
 /// Cross-core / cross-shard shortest-path orchestration.
 ///
 /// Returns a JSON array `[src, hop_1, ..., dst]`, `[src]` when `src == dst`,
 /// or an empty array when no path is found or either endpoint is absent from
-/// the graph. `GRAPH PATH` is directed: the
-/// forward side follows outgoing edges, the backward side incoming ones.
+/// the graph. `GRAPH PATH` is directed: the forward side follows outgoing
+/// edges, the backward side incoming ones.
 pub async fn cross_core_shortest_path(
     shared: &SharedState,
     params: CrossCoreShortestPathParams,
@@ -96,9 +88,6 @@ pub async fn cross_core_shortest_path(
         read_scope,
     } = params;
     let whole = whole_hop();
-    // One core finds no path when either endpoint is absent from its graph,
-    // before it compares them. The presence read spans every collection, so it
-    // joins the read-set unscoped.
     let mut presence_reads = ShardReadLog::new();
     let present = graph_nodes_present(
         shared,
@@ -122,14 +111,19 @@ pub async fn cross_core_shortest_path(
     if src == dst {
         return Ok(ok_response(encode_path(&[src])?));
     }
-    let mut reads = ShardReadLog::new();
     let cap = walk_visit_cap(shared, &options);
+    if max_depth == 0 || cap == 0 {
+        return Ok(ok_response(encode_path::<String>(&[])?));
+    }
+
+    let mut reads = ShardReadLog::new();
     let mut fwd: Parents = HashMap::from([(src.clone(), src.clone())]);
     let mut bwd: Parents = HashMap::from([(dst.clone(), dst.clone())]);
-    let mut fwd_frontier = vec![src];
-    let mut bwd_frontier = vec![dst];
+    let mut fwd_frontier = vec![src.clone()];
+    let mut bwd_frontier = vec![dst.clone()];
     let mut path: Vec<String> = Vec::new();
     let mut met = false;
+    let mut saw_non_unit_weight = false;
 
     for _round in 0..max_depth.div_ceil(2) {
         if fwd.len() + bwd.len() >= cap {
@@ -158,13 +152,21 @@ pub async fn cross_core_shortest_path(
                         linearizable,
                         edge_predicate: &edge_predicate,
                         with_properties: false,
+                        with_weights: true,
                         txn_id,
                         read_scope,
                     },
                 )
                 .await?;
                 reads.merge(hop.reads);
-                hop.rows.into_iter().map(NeighborRow::into_triple).collect()
+                if hop.rows.iter().any(|row| row.edge_weight() != 1.0) {
+                    saw_non_unit_weight = true;
+                    break;
+                }
+                hop.rows
+                    .into_iter()
+                    .map(|row| (row.src, row.label, row.node))
+                    .collect()
             };
             let (this, other) = if forward {
                 (&mut fwd, &bwd)
@@ -183,9 +185,32 @@ pub async fn cross_core_shortest_path(
                 bwd_frontier = next;
             }
         }
-        if met || (fwd_frontier.is_empty() && bwd_frontier.is_empty()) {
+        if saw_non_unit_weight || met || (fwd_frontier.is_empty() && bwd_frontier.is_empty()) {
             break;
         }
+    }
+
+    if saw_non_unit_weight {
+        path = weighted_cross_core_shortest_path(
+            shared,
+            WeightedPathSearch {
+                tenant_id,
+                database_id,
+                collection: collection.as_deref(),
+                src: &src,
+                dst: &dst,
+                edge_labels: &edge_labels,
+                max_depth,
+                cap,
+                whole: &whole,
+                linearizable,
+                edge_predicate: &edge_predicate,
+                txn_id,
+                read_scope,
+            },
+            &mut reads,
+        )
+        .await?;
     }
 
     // Every vShard the walk expanded joins the transaction read-set.

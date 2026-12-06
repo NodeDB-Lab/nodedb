@@ -40,6 +40,7 @@ async fn seed_star(server: &TestServer, collection: &str, leaf_prefix: &str, cou
                     src_id: "root".to_string(),
                     label: "l".to_string(),
                     dst_id: format!("{leaf_prefix}{index}"),
+                    edge_id: String::new(),
                     src_surrogate: nodedb_test_support::kv_rows::kv_row_surrogate(b"root"),
                     dst_surrogate: nodedb_test_support::kv_rows::kv_row_surrogate(
                         format!("{leaf_prefix}{index}").as_bytes(),

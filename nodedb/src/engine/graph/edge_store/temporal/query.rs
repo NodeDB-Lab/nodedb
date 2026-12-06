@@ -64,10 +64,10 @@ impl EdgeStore {
             .open_table(EDGES)
             .map_err(|e| redb_err("open edges", e))?;
 
-        // Enumerate distinct `(label, dst)` bases with a qualifying version
+        // Enumerate distinct `(label, dst, edge_id)` bases with a qualifying version
         // at or below the cutoff. Latest-wins is enforced by the Ceiling
         // resolver below, so we only need the set of candidate bases here.
-        let mut bases: HashMap<(String, String), ()> = HashMap::new();
+        let mut bases: HashMap<(String, String, String), ()> = HashMap::new();
         let range = table
             .range((db, t, prefix.as_str())..)
             .map_err(|e| redb_err("range", e))?;
@@ -77,21 +77,26 @@ impl EdgeStore {
             if kd != db || kt != t || !composite.starts_with(&prefix) {
                 break;
             }
-            let Some((_coll, _src, label, dst, sys)) = parse_versioned_edge_key(composite) else {
+            let Some((_coll, _src, label, dst, edge_id, sys)) = parse_versioned_edge_key(composite)
+            else {
                 continue;
             };
             if sys > cutoff {
                 continue;
             }
-            bases.insert((label.to_string(), dst.to_string()), ());
+            bases.insert(
+                (label.to_string(), dst.to_string(), edge_id.to_string()),
+                (),
+            );
         }
         drop(table);
         drop(read_txn);
 
         let mut edges = Vec::with_capacity(bases.len());
-        for ((label, dst), _) in bases {
+        for ((label, dst, edge_id), _) in bases {
             let Some(props) = self.ceiling_resolve_edge(
-                EdgeRef::new(DatabaseId::new(db), tid, collection, src, &label, &dst),
+                EdgeRef::new(DatabaseId::new(db), tid, collection, src, &label, &dst)
+                    .with_id(&edge_id),
                 cutoff,
                 valid_at_ms,
             )?
@@ -103,6 +108,7 @@ impl EdgeStore {
                 src_id: src.to_string(),
                 label,
                 dst_id: dst,
+                edge_id,
                 properties: props,
             });
         }
@@ -134,10 +140,10 @@ impl EdgeStore {
             .open_table(REVERSE_EDGES)
             .map_err(|e| redb_err("open reverse", e))?;
 
-        // Distinct `(label, logical_src)` bases with a version at or below the
+        // Distinct `(label, logical_src, edge_id)` bases with a version at or below the
         // cutoff. The forward Ceiling below decides each one: it skips the
         // versions a TRUNCATE hides.
-        let mut bases: HashMap<(String, String), ()> = HashMap::new();
+        let mut bases: HashMap<(String, String, String), ()> = HashMap::new();
         let range = table
             .range((db, t, prefix.as_str())..)
             .map_err(|e| redb_err("range", e))?;
@@ -147,7 +153,7 @@ impl EdgeStore {
             if kd != db || kt != t || !composite.starts_with(&prefix) {
                 break;
             }
-            let Some((_coll, _rev_dst, rev_label, rev_src, sys)) =
+            let Some((_coll, _rev_dst, rev_label, rev_src, edge_id, sys)) =
                 parse_versioned_edge_key(composite)
             else {
                 continue;
@@ -155,15 +161,23 @@ impl EdgeStore {
             if sys > cutoff {
                 continue;
             }
-            bases.insert((rev_label.to_string(), rev_src.to_string()), ());
+            bases.insert(
+                (
+                    rev_label.to_string(),
+                    rev_src.to_string(),
+                    edge_id.to_string(),
+                ),
+                (),
+            );
         }
         drop(table);
         drop(read_txn);
 
         let mut edges = Vec::with_capacity(bases.len());
-        for ((label, src_id), _) in bases {
+        for ((label, src_id, edge_id), _) in bases {
             let Some(props) = self.ceiling_resolve_edge(
-                EdgeRef::new(DatabaseId::new(db), tid, collection, &src_id, &label, dst),
+                EdgeRef::new(DatabaseId::new(db), tid, collection, &src_id, &label, dst)
+                    .with_id(&edge_id),
                 cutoff,
                 valid_at_ms,
             )?
@@ -175,6 +189,7 @@ impl EdgeStore {
                 src_id,
                 label,
                 dst_id: dst.to_string(),
+                edge_id,
                 properties: props,
             });
         }

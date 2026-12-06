@@ -209,7 +209,7 @@ fn aggregate_by_collection(entries: Vec<CollectionStats>) -> Vec<CollectionStats
     let mut label_acc: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let mut historical_edges: BTreeMap<
         String,
-        std::collections::BTreeSet<(String, String, String)>,
+        std::collections::BTreeSet<(String, String, String, String)>,
     > = BTreeMap::new();
     let mut by_name: BTreeMap<String, CollectionStats> = BTreeMap::new();
 
@@ -242,7 +242,7 @@ fn aggregate_by_collection(entries: Vec<CollectionStats>) -> Vec<CollectionStats
         } else {
             let mut nodes = std::collections::BTreeSet::new();
             let mut labels = BTreeMap::<String, u64>::new();
-            for (src, label, dst) in &exact_edges {
+            for (src, label, dst, _edge_id) in &exact_edges {
                 nodes.insert(src);
                 nodes.insert(dst);
                 *labels.entry(label.clone()).or_default() += 1;
@@ -344,4 +344,25 @@ fn encode_verbose_response(rows: Vec<CollectionStats>) -> Vec<DdlResult> {
         column_types,
         data_rows,
     ))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_edges_across_cores_deduplicate_per_edge_id() {
+        let mut s1 = CollectionStats::zero("edges".into());
+        s1.logical_edges = vec![
+            ("a".into(), "BUYS".into(), "b".into(), "p-1".into()),
+            ("a".into(), "BUYS".into(), "b".into(), "p-2".into()),
+        ];
+        let mut s2 = CollectionStats::zero("edges".into());
+        s2.logical_edges = vec![("a".into(), "BUYS".into(), "b".into(), "p-1".into())];
+        let agg = aggregate_by_collection(vec![s1, s2]);
+        assert_eq!(agg.len(), 1);
+        assert_eq!(agg[0].edge_count, 2);
+        assert_eq!(agg[0].distinct_node_count, 2);
+        assert_eq!(agg[0].labels, vec![("BUYS".to_string(), 2)]);
+    }
 }

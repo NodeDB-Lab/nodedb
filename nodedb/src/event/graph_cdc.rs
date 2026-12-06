@@ -41,13 +41,28 @@ pub(crate) const GRAPH_LABEL_STREAM: &str = "__graph_node_labels__";
 /// WAL-replay reconstruction (Event Plane), so the two produce byte-identical
 /// `row_id`s and the Event-Plane watermark can dedup replayed events against
 /// forward events.
+#[cfg(test)]
 pub(crate) fn edge_row_id(src: &str, label: &str, dst: &str) -> String {
-    let mut id = String::with_capacity(src.len() + label.len() + dst.len() + 2);
+    edge_row_id_with_id(src, label, dst, "")
+}
+
+/// Compose the stable CDC `row_id` for a possibly parallel edge `(src, label, dst, edge_id)`.
+pub(crate) fn edge_row_id_with_id(src: &str, label: &str, dst: &str, edge_id: &str) -> String {
+    let extra = if edge_id.is_empty() {
+        0
+    } else {
+        1 + edge_id.len()
+    };
+    let mut id = String::with_capacity(src.len() + label.len() + dst.len() + 2 + extra);
     id.push_str(src);
     id.push(EDGE_ID_SEP);
     id.push_str(label);
     id.push(EDGE_ID_SEP);
     id.push_str(dst);
+    if !edge_id.is_empty() {
+        id.push(EDGE_ID_SEP);
+        id.push_str(edge_id);
+    }
     id
 }
 

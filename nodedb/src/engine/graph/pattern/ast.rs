@@ -192,6 +192,23 @@ pub enum WherePredicate {
     Not(Box<WherePredicate>),
     /// `WHERE NOT EXISTS { MATCH (a)-[:BLOCKED]->(b) }`
     NotExists { sub_pattern: MatchClause },
+    /// `WHERE id(r) = 'purchase-001'` or `WHERE id(r1) <> id(r2)`.
+    Id {
+        binding: String,
+        op: ComparisonOp,
+        value: String,
+        rhs_is_id: bool,
+    },
+    /// `WHERE id(r) = NULL` / `WHERE id(r) <> NULL`.
+    IdNullComparison { binding: String, op: ComparisonOp },
+    /// `WHERE id(r) IS NULL` / `WHERE id(r) IS NOT NULL`.
+    IdIsNull { binding: String, negated: bool },
+    /// `WHERE id(r) IN ('a', NULL)` / `WHERE id(r) NOT IN ('a', NULL)`.
+    IdInList {
+        binding: String,
+        values: Vec<Value>,
+        negated: bool,
+    },
 }
 
 impl WherePredicate {
@@ -214,6 +231,45 @@ impl WherePredicate {
                 }
             }
             Self::Not(inner) => inner.collect_property_accesses(out),
+            Self::Equals { .. }
+            | Self::Comparison { .. }
+            | Self::NullComparison { .. }
+            | Self::IsNull { .. }
+            | Self::InList { .. }
+            | Self::NotExists { .. }
+            | Self::Id { .. }
+            | Self::IdNullComparison { .. }
+            | Self::IdIsNull { .. }
+            | Self::IdInList { .. } => {}
+        }
+    }
+
+    /// Append every binding variable referenced inside an `id(<var>)` call
+    /// anywhere in this predicate tree.
+    pub fn collect_id_calls<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::Id {
+                binding,
+                value,
+                rhs_is_id,
+                ..
+            } => {
+                out.push(binding.as_str());
+                if *rhs_is_id {
+                    out.push(value.as_str());
+                }
+            }
+            Self::IdNullComparison { binding, .. }
+            | Self::IdIsNull { binding, .. }
+            | Self::IdInList { binding, .. } => {
+                out.push(binding.as_str());
+            }
+            Self::And(parts) | Self::Or(parts) => {
+                for part in parts {
+                    part.collect_id_calls(out);
+                }
+            }
+            Self::Not(inner) => inner.collect_id_calls(out),
             Self::Equals { .. }
             | Self::Comparison { .. }
             | Self::NullComparison { .. }
@@ -278,6 +334,26 @@ pub fn is_compiler_name(name: &str) -> bool {
     name.starts_with(COMPILER_NAME_PREFIX)
 }
 
+/// Parse an `id(<var>)` expression (case-insensitive `id`, single identifier
+/// inside parentheses). Returns `None` for any other expression.
+pub fn parse_id_call(expr: &str) -> Option<&str> {
+    let trimmed = expr.trim();
+    let prefix = trimmed.get(..2)?;
+    if !prefix.eq_ignore_ascii_case("id") {
+        return None;
+    }
+    let after_name = trimmed[2..].trim_start();
+    let inner = after_name.strip_prefix('(')?.strip_suffix(')')?.trim();
+    if inner.is_empty()
+        || !inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80)
+    {
+        return None;
+    }
+    Some(inner)
+}
+
 impl MatchQuery {
     /// Get all unique node variable names the query binds. A node the
     /// compiler named for the query is not one of them.
@@ -316,6 +392,35 @@ impl MatchQuery {
         }
         for predicate in &self.where_predicates {
             predicate.collect_property_accesses(&mut out);
+        }
+        out
+    }
+
+    /// The edge variables referenced by `id(<var>)` in RETURN, ORDER BY, or WHERE.
+    pub fn id_call_edge_vars(&self) -> std::collections::HashSet<String> {
+        let edges = self.bound_edge_names();
+        let mut out = std::collections::HashSet::new();
+        let mut maybe_push = |var: &str| {
+            if edges.iter().any(|e| e == var) {
+                out.insert(var.to_string());
+            }
+        };
+        for col in &self.return_columns {
+            if let Some(var) = parse_id_call(&col.expr) {
+                maybe_push(var);
+            }
+        }
+        for col in &self.order_by {
+            if let Some(var) = parse_id_call(&col.expr) {
+                maybe_push(var);
+            }
+        }
+        let mut where_ids = Vec::new();
+        for predicate in &self.where_predicates {
+            predicate.collect_id_calls(&mut where_ids);
+        }
+        for var in where_ids {
+            maybe_push(var);
         }
         out
     }
@@ -370,7 +475,3 @@ impl MatchQuery {
         names
     }
 }
-
-#[cfg(test)]
-#[path = "ast_tests.rs"]
-mod tests;

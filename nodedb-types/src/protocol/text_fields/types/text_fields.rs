@@ -95,6 +95,9 @@ pub struct TextFields {
     pub to_node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_type: Option<String>,
+    /// Optional parallel edge identifier (`""` when omitted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_id: Option<String>,
     /// An `EdgePut`'s property object, every value typed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub properties: Option<crate::value::Value>,

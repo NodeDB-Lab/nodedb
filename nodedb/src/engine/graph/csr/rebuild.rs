@@ -39,8 +39,8 @@ pub fn rebuild_sharded_from_store_as_of(
 
     // First pass: materialize every (database, tenant, node) so isolated
     // endpoints get stable node ids before edge insertion.
-    // EdgeRecord is (DatabaseId, TenantId, collection, src, label, dst, props).
-    for (db, tid, _collection, src, _label, dst, _props) in &all_edges {
+    // EdgeRecord is (DatabaseId, TenantId, collection, src, label, dst, edge_id, props).
+    for (db, tid, _collection, src, _label, dst, _edge_id, _props) in &all_edges {
         let memory = ScopedMemory::new(Arc::clone(&governor), *db, *tid, EngineId::Graph);
         let partition = sharded.get_or_create(*db, *tid, memory);
         partition
@@ -60,11 +60,11 @@ pub fn rebuild_sharded_from_store_as_of(
     // per-tenant partition (nodes are shared), but each edge carries its
     // collection id so collection-scoped MATCH / RAG reads never cross
     // collection boundaries.
-    for (db, tid, collection, src, label, dst, props) in &all_edges {
+    for (db, tid, collection, src, label, dst, edge_id, props) in &all_edges {
         let memory = ScopedMemory::new(Arc::clone(&governor), *db, *tid, EngineId::Graph);
         let partition = sharded.get_or_create(*db, *tid, memory);
         partition
-            .insert_record_edge(src, label, dst, collection, props)
+            .insert_record_edge_with_id(src, label, dst, edge_id, collection, props)
             .map_err(|e| crate::Error::Internal {
                 detail: format!("CSR rebuild: {e}"),
             })?;

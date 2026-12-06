@@ -19,12 +19,20 @@ use crate::data::executor::handlers::spill::tiered::ScanBounds;
 use crate::data::executor::handlers::spill::tiered::map::encode_key;
 use crate::types::{DatabaseId, TenantId};
 
-/// The MessagePack header of a three-element array: the first byte of every
-/// encoded edge key.
-const EDGE_KEY_HEADER: u8 = 0x93;
+/// Staged edge tuple returned by `edges_for_*_with_id`: `(label, peer, edge_id, props)`.
+pub type StagedEdgeWithId = (String, String, String, Vec<u8>);
 
-fn edge_key(src: &str, label: &str, dst: &str) -> EdgeKey {
-    (src.to_string(), label.to_string(), dst.to_string())
+/// The MessagePack header of a four-element array: the first byte of every
+/// encoded edge key `(src, label, dst, edge_id)`.
+const EDGE_KEY_HEADER: u8 = 0x94;
+
+fn edge_key(src: &str, label: &str, dst: &str, edge_id: &str) -> EdgeKey {
+    (
+        src.to_string(),
+        label.to_string(),
+        dst.to_string(),
+        edge_id.to_string(),
+    )
 }
 
 /// The encoded-key prefix every out-edge of `src` shares.
@@ -35,9 +43,7 @@ fn src_prefix(src: &str) -> crate::Result<Vec<u8>> {
 }
 
 impl GraphTxnOverlay {
-    /// Stage an edge put (`(src, label, dst)` -> `properties`) with the
-    /// apply's default valid time. Clears any pending tombstone for the same
-    /// edge.
+    /// Stage a default edge put (`(src, label, dst, "")` -> `properties`).
     pub fn stage_edge_put(
         &mut self,
         coll_key: GraphCollKey,
@@ -46,15 +52,33 @@ impl GraphTxnOverlay {
         dst: &str,
         properties: Vec<u8>,
     ) -> crate::Result<()> {
-        self.stage_edge_put_valid(
+        self.stage_edge_put_valid_with_id(
             coll_key,
-            (src, label, dst),
+            (src, label, dst, ""),
             properties,
             EdgeValidTime::default(),
         )
     }
 
-    /// Stage an edge put with its valid time and endpoint surrogate bindings.
+    /// Stage an edge put (`(src, label, dst, edge_id)` -> `properties`).
+    pub fn stage_edge_put_with_id(
+        &mut self,
+        coll_key: GraphCollKey,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+        properties: Vec<u8>,
+    ) -> crate::Result<()> {
+        self.stage_edge_put_valid_with_id(
+            coll_key,
+            (src, label, dst, edge_id),
+            properties,
+            EdgeValidTime::default(),
+        )
+    }
+
+    /// Stage a default edge put with its valid time and endpoint surrogates.
     pub fn stage_edge_put_bound(
         &mut self,
         coll_key: GraphCollKey,
@@ -63,9 +87,27 @@ impl GraphTxnOverlay {
         properties: Vec<u8>,
         valid: EdgeValidTime,
     ) -> crate::Result<()> {
+        self.stage_edge_put_bound_with_id(
+            coll_key,
+            (edge.0, edge.1, edge.2, ""),
+            surrogates,
+            properties,
+            valid,
+        )
+    }
+
+    /// Stage an edge put with its parallel `edge_id`, valid time, and endpoint surrogates.
+    pub fn stage_edge_put_bound_with_id(
+        &mut self,
+        coll_key: GraphCollKey,
+        edge: (&str, &str, &str, &str),
+        surrogates: (Surrogate, Surrogate),
+        properties: Vec<u8>,
+        valid: EdgeValidTime,
+    ) -> crate::Result<()> {
         self.stage_node_binding(&coll_key, edge.0, surrogates.0)?;
         self.stage_node_binding(&coll_key, edge.2, surrogates.1)?;
-        self.stage_edge_put_valid(coll_key, edge, properties, valid)
+        self.stage_edge_put_valid_with_id(coll_key, edge, properties, valid)
     }
 
     /// True when `coll_key` holds at least one staged live edge put.
@@ -89,8 +131,7 @@ impl GraphTxnOverlay {
             .is_some_and(|overlay| !overlay.edges.is_empty())
     }
 
-    /// Stage an edge put with the valid time its statement named. Clears
-    /// any pending tombstone for the same edge.
+    /// Stage a default edge put with the valid time its statement named.
     pub fn stage_edge_put_valid(
         &mut self,
         coll_key: GraphCollKey,
@@ -98,7 +139,19 @@ impl GraphTxnOverlay {
         properties: Vec<u8>,
         valid: EdgeValidTime,
     ) -> crate::Result<()> {
-        let key = edge_key(src, label, dst);
+        self.stage_edge_put_valid_with_id(coll_key, (src, label, dst, ""), properties, valid)
+    }
+
+    /// Stage an edge put `(src, label, dst, edge_id)` with valid time. Clears
+    /// any pending tombstone for the same edge.
+    pub fn stage_edge_put_valid_with_id(
+        &mut self,
+        coll_key: GraphCollKey,
+        (src, label, dst, edge_id): (&str, &str, &str, &str),
+        properties: Vec<u8>,
+        valid: EdgeValidTime,
+    ) -> crate::Result<()> {
+        let key = edge_key(src, label, dst, edge_id);
         let seq = self.record_edge_undo(&coll_key, &key)?;
         self.collections.entry(coll_key).or_default().edges.insert(
             key,
@@ -108,8 +161,7 @@ impl GraphTxnOverlay {
         self.spill_past_threshold()
     }
 
-    /// The valid time the staged put of `(src, label, dst)` named. The
-    /// default when no staged put names one.
+    /// The valid time the staged put of `(src, label, dst, "")` named.
     pub fn staged_edge_valid_time(
         &self,
         coll_key: &GraphCollKey,
@@ -117,13 +169,27 @@ impl GraphTxnOverlay {
         label: &str,
         dst: &str,
     ) -> crate::Result<EdgeValidTime> {
-        Ok(match self.slot(coll_key, src, label, dst)?.as_deref() {
-            Some(EdgeSlot::Put { valid, .. }) => *valid,
-            Some(EdgeSlot::Tombstone) | None => EdgeValidTime::default(),
-        })
+        self.staged_edge_valid_time_with_id(coll_key, src, label, dst, "")
     }
 
-    /// Stage an edge delete (tombstone). Clears any pending put for the same
+    /// The valid time the staged put of `(src, label, dst, edge_id)` named.
+    pub fn staged_edge_valid_time_with_id(
+        &self,
+        coll_key: &GraphCollKey,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+    ) -> crate::Result<EdgeValidTime> {
+        Ok(
+            match self.slot(coll_key, src, label, dst, edge_id)?.as_deref() {
+                Some(EdgeSlot::Put { valid, .. }) => *valid,
+                Some(EdgeSlot::Tombstone) | None => EdgeValidTime::default(),
+            },
+        )
+    }
+
+    /// Stage a default edge delete (tombstone). Clears any pending put for the same
     /// edge.
     pub fn stage_edge_delete(
         &mut self,
@@ -132,7 +198,20 @@ impl GraphTxnOverlay {
         label: &str,
         dst: &str,
     ) -> crate::Result<()> {
-        let key = edge_key(src, label, dst);
+        self.stage_edge_delete_with_id(coll_key, src, label, dst, "")
+    }
+
+    /// Stage an edge delete (tombstone) for `(src, label, dst, edge_id)`. Clears
+    /// any pending put for the same edge.
+    pub fn stage_edge_delete_with_id(
+        &mut self,
+        coll_key: GraphCollKey,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+    ) -> crate::Result<()> {
+        let key = edge_key(src, label, dst, edge_id);
         let seq = self.record_edge_undo(&coll_key, &key)?;
         self.collections
             .entry(coll_key)
@@ -149,6 +228,7 @@ impl GraphTxnOverlay {
         src: &str,
         label: &str,
         dst: &str,
+        edge_id: &str,
     ) -> crate::Result<Option<Cow<'_, EdgeSlot>>> {
         self.guard()?;
         let Some(overlay) = self.collections.get(coll_key) else {
@@ -156,13 +236,11 @@ impl GraphTxnOverlay {
         };
         overlay
             .edges
-            .get(&EdgeRef(src, label, dst), self.space.reader())
+            .get(&EdgeRef(src, label, dst, edge_id), self.space.reader())
     }
 
-    /// Whether `(src, label, dst)` is currently staged in this transaction's
-    /// own overlay: `Some(true)` when staged as a put, `Some(false)` when
-    /// staged as a tombstone, `None` when this transaction has not touched
-    /// the edge. The caller then resolves it against BASE state.
+    /// Whether `(src, label, dst, "")` is currently staged in this transaction's
+    /// own overlay.
     pub fn staged_edge_presence(
         &self,
         coll_key: &GraphCollKey,
@@ -170,12 +248,25 @@ impl GraphTxnOverlay {
         label: &str,
         dst: &str,
     ) -> crate::Result<Option<bool>> {
+        self.staged_edge_presence_with_id(coll_key, src, label, dst, "")
+    }
+
+    /// Whether `(src, label, dst, edge_id)` is currently staged in this
+    /// transaction's own overlay.
+    pub fn staged_edge_presence_with_id(
+        &self,
+        coll_key: &GraphCollKey,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+    ) -> crate::Result<Option<bool>> {
         Ok(self
-            .slot(coll_key, src, label, dst)?
+            .slot(coll_key, src, label, dst, edge_id)?
             .map(|slot| matches!(*slot, EdgeSlot::Put { .. })))
     }
 
-    /// The staged put properties of `(src, label, dst)`, when one is staged.
+    /// The staged put properties of `(src, label, dst, "")`.
     pub fn staged_edge_properties(
         &self,
         coll_key: &GraphCollKey,
@@ -183,13 +274,27 @@ impl GraphTxnOverlay {
         label: &str,
         dst: &str,
     ) -> crate::Result<Option<Vec<u8>>> {
-        Ok(match self.slot(coll_key, src, label, dst)?.as_deref() {
-            Some(EdgeSlot::Put { properties, .. }) => Some(properties.clone()),
-            Some(EdgeSlot::Tombstone) | None => None,
-        })
+        self.staged_edge_properties_with_id(coll_key, src, label, dst, "")
     }
 
-    /// True if `(src, label, dst)` has been staged-deleted in this
+    /// The staged put properties of `(src, label, dst, edge_id)`, when one is staged.
+    pub fn staged_edge_properties_with_id(
+        &self,
+        coll_key: &GraphCollKey,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+    ) -> crate::Result<Option<Vec<u8>>> {
+        Ok(
+            match self.slot(coll_key, src, label, dst, edge_id)?.as_deref() {
+                Some(EdgeSlot::Put { properties, .. }) => Some(properties.clone()),
+                Some(EdgeSlot::Tombstone) | None => None,
+            },
+        )
+    }
+
+    /// True if `(src, label, dst, "")` has been staged-deleted in this
     /// transaction.
     pub fn is_edge_tombstoned(
         &self,
@@ -198,8 +303,21 @@ impl GraphTxnOverlay {
         label: &str,
         dst: &str,
     ) -> crate::Result<bool> {
+        self.is_edge_tombstoned_with_id(coll_key, src, label, dst, "")
+    }
+
+    /// True if `(src, label, dst, edge_id)` has been staged-deleted in this
+    /// transaction.
+    pub fn is_edge_tombstoned_with_id(
+        &self,
+        coll_key: &GraphCollKey,
+        src: &str,
+        label: &str,
+        dst: &str,
+        edge_id: &str,
+    ) -> crate::Result<bool> {
         Ok(matches!(
-            self.slot(coll_key, src, label, dst)?.as_deref(),
+            self.slot(coll_key, src, label, dst, edge_id)?.as_deref(),
             Some(EdgeSlot::Tombstone)
         ))
     }
@@ -231,16 +349,29 @@ impl GraphTxnOverlay {
         coll_key: &GraphCollKey,
         src_id: &str,
     ) -> crate::Result<Vec<(String, String, Vec<u8>)>> {
+        Ok(self
+            .edges_for_src_with_id(coll_key, src_id)?
+            .into_iter()
+            .map(|(l, d, _eid, props)| (l, d, props))
+            .collect())
+    }
+
+    /// Staged OUT-edges of `src_id` in `coll_key`: `(label, dst, edge_id, props)`.
+    pub fn edges_for_src_with_id(
+        &self,
+        coll_key: &GraphCollKey,
+        src_id: &str,
+    ) -> crate::Result<Vec<StagedEdgeWithId>> {
         let bounds = ScanBounds {
             after: None,
             prefix: Some(src_prefix(src_id)?),
         };
-        self.scan_edges(coll_key, bounds, |(s, l, d), slot| {
+        self.scan_edges(coll_key, bounds, |(s, l, d, eid), slot| {
             if s != src_id {
                 return None;
             }
             match slot.into_owned() {
-                EdgeSlot::Put { properties, .. } => Some((l, d, properties)),
+                EdgeSlot::Put { properties, .. } => Some((l, d, eid, properties)),
                 EdgeSlot::Tombstone => None,
             }
         })
@@ -252,12 +383,25 @@ impl GraphTxnOverlay {
         coll_key: &GraphCollKey,
         dst_id: &str,
     ) -> crate::Result<Vec<(String, String, Vec<u8>)>> {
-        self.scan_edges(coll_key, ScanBounds::default(), |(s, l, d), slot| {
+        Ok(self
+            .edges_for_dst_with_id(coll_key, dst_id)?
+            .into_iter()
+            .map(|(l, s, _eid, props)| (l, s, props))
+            .collect())
+    }
+
+    /// Staged IN-edges of `dst_id` in `coll_key`: `(label, src, edge_id, props)`.
+    pub fn edges_for_dst_with_id(
+        &self,
+        coll_key: &GraphCollKey,
+        dst_id: &str,
+    ) -> crate::Result<Vec<StagedEdgeWithId>> {
+        self.scan_edges(coll_key, ScanBounds::default(), |(s, l, d, eid), slot| {
             if d != dst_id {
                 return None;
             }
             match slot.into_owned() {
-                EdgeSlot::Put { properties, .. } => Some((l, s, properties)),
+                EdgeSlot::Put { properties, .. } => Some((l, s, eid, properties)),
                 EdgeSlot::Tombstone => None,
             }
         })
@@ -274,46 +418,49 @@ impl GraphTxnOverlay {
             .filter(move |(db, t, _)| *db == database_id && *t == tenant)
     }
 
-    /// Staged OUT-edges of `src_id` across every collection of the tenant.
-    pub fn edges_for_src_any_collection(
+    /// Staged OUT-edges of `src_id` across every collection of the tenant:
+    /// `(label, dst, edge_id, props)`.
+    pub fn edges_for_src_any_collection_with_id(
         &self,
         database_id: DatabaseId,
         tenant: TenantId,
         src_id: &str,
-    ) -> crate::Result<Vec<(String, String, Vec<u8>)>> {
+    ) -> crate::Result<Vec<StagedEdgeWithId>> {
         let mut out = Vec::new();
         for coll_key in self.tenant_collections(database_id, tenant) {
-            out.extend(self.edges_for_src(coll_key, src_id)?);
+            out.extend(self.edges_for_src_with_id(coll_key, src_id)?);
         }
         Ok(out)
     }
 
-    /// Staged IN-edges of `dst_id` across every collection of the tenant.
-    pub fn edges_for_dst_any_collection(
+    /// Staged IN-edges of `dst_id` across every collection of the tenant:
+    /// `(label, src, edge_id, props)`.
+    pub fn edges_for_dst_any_collection_with_id(
         &self,
         database_id: DatabaseId,
         tenant: TenantId,
         dst_id: &str,
-    ) -> crate::Result<Vec<(String, String, Vec<u8>)>> {
+    ) -> crate::Result<Vec<StagedEdgeWithId>> {
         let mut out = Vec::new();
         for coll_key in self.tenant_collections(database_id, tenant) {
-            out.extend(self.edges_for_dst(coll_key, dst_id)?);
+            out.extend(self.edges_for_dst_with_id(coll_key, dst_id)?);
         }
         Ok(out)
     }
 
-    /// Whether `(src, label, dst)` is staged-deleted in any collection of
+    /// Whether `(src, label, dst, edge_id)` is staged-deleted in any collection of
     /// the tenant.
-    pub fn is_edge_tombstoned_any_collection(
+    pub fn is_edge_tombstoned_any_collection_with_id(
         &self,
         database_id: DatabaseId,
         tenant: TenantId,
         src: &str,
         label: &str,
         dst: &str,
+        edge_id: &str,
     ) -> crate::Result<bool> {
         for coll_key in self.tenant_collections(database_id, tenant) {
-            if self.is_edge_tombstoned(coll_key, src, label, dst)? {
+            if self.is_edge_tombstoned_with_id(coll_key, src, label, dst, edge_id)? {
                 return Ok(true);
             }
         }
@@ -325,7 +472,7 @@ impl GraphTxnOverlay {
         &self,
         database_id: DatabaseId,
         tenant: TenantId,
-    ) -> crate::Result<Vec<(String, String, String)>> {
+    ) -> crate::Result<Vec<(String, String, String, String)>> {
         let mut out = Vec::new();
         for coll_key in self.tenant_collections(database_id, tenant) {
             out.extend(
@@ -366,7 +513,7 @@ impl GraphTxnOverlay {
         &self,
         database_id: DatabaseId,
         tenant: TenantId,
-    ) -> crate::Result<Vec<(String, String, String)>> {
+    ) -> crate::Result<Vec<(String, String, String, String)>> {
         let mut out = Vec::new();
         for coll_key in self.tenant_collections(database_id, tenant) {
             out.extend(self.staged_tombstones_for_collection(coll_key)?);
@@ -392,21 +539,29 @@ impl GraphTxnOverlay {
             .map(Err)
             .into_iter()
             .chain(scan.into_iter().flatten().map(|item| {
-                item.map(|((src, label, dst), slot)| match slot.into_owned() {
-                    EdgeSlot::Put { properties, valid } => StagedEdge::Put {
-                        src,
-                        label,
-                        dst,
-                        properties,
-                        valid,
+                item.map(
+                    |((src, label, dst, edge_id), slot)| match slot.into_owned() {
+                        EdgeSlot::Put { properties, valid } => StagedEdge::Put {
+                            src,
+                            label,
+                            dst,
+                            edge_id,
+                            properties,
+                            valid,
+                        },
+                        EdgeSlot::Tombstone => StagedEdge::Tombstone {
+                            src,
+                            label,
+                            dst,
+                            edge_id,
+                        },
                     },
-                    EdgeSlot::Tombstone => StagedEdge::Tombstone { src, label, dst },
-                })
+                )
             }))
     }
 
-    /// Every staged edge put of one collection: `(src, label, dst, props,
-    /// valid time)`.
+    /// Every staged edge put of one collection: `(src, label, dst, edge_id,
+    /// props, valid time)`.
     pub fn staged_edges_for_collection(
         &self,
         coll_key: &GraphCollKey,
@@ -414,18 +569,18 @@ impl GraphTxnOverlay {
         self.scan_edges(
             coll_key,
             ScanBounds::default(),
-            |(s, l, d), slot| match slot.into_owned() {
-                EdgeSlot::Put { properties, valid } => Some((s, l, d, properties, valid)),
+            |(s, l, d, eid), slot| match slot.into_owned() {
+                EdgeSlot::Put { properties, valid } => Some((s, l, d, eid, properties, valid)),
                 EdgeSlot::Tombstone => None,
             },
         )
     }
 
-    /// Every staged edge tombstone of one collection: `(src, label, dst)`.
+    /// Every staged edge tombstone of one collection: `(src, label, dst, edge_id)`.
     pub fn staged_tombstones_for_collection(
         &self,
         coll_key: &GraphCollKey,
-    ) -> crate::Result<Vec<(String, String, String)>> {
+    ) -> crate::Result<Vec<(String, String, String, String)>> {
         self.scan_edges(coll_key, ScanBounds::default(), |key, slot| {
             matches!(*slot, EdgeSlot::Tombstone).then_some(key)
         })

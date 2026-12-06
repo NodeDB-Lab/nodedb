@@ -66,6 +66,8 @@ pub(in crate::data::executor) struct GraphNeighborsMultiArgs<'a> {
     pub edge_predicate: &'a [nodedb_types::filter::MetadataFilter],
     /// Each row carries the crossed edge's property object.
     pub with_properties: bool,
+    /// Each row carries the crossed edge's numeric weight (`None` if `1.0`).
+    pub with_weights: bool,
     /// The bitemporal cut the hop reads.
     pub scope: &'a GraphReadScope,
 }
@@ -82,10 +84,10 @@ pub(in crate::data::executor) struct GraphNeighborsArgs<'a> {
     pub scope: &'a GraphReadScope,
 }
 
-/// One `NeighborsMulti` row: `(frontier node, label, neighbour, properties)`.
+/// One `NeighborsMulti` row: `(frontier node, label, neighbour, edge_id, properties, weight)`.
 /// `properties` is the crossed edge's stored property image when the hop
-/// returns properties.
-type NeighborRow = (String, String, String, Option<Vec<u8>>);
+/// returns properties; `weight` is set when `with_weights` was asked and `!= 1.0`.
+type NeighborRow = (String, String, String, String, Option<Vec<u8>>, Option<f64>);
 
 /// The error for a `NeighborsMulti` hop whose rows outgrow its `max_results`.
 ///
@@ -227,9 +229,9 @@ impl CoreLoop {
         };
         let durable_of = |pass: Direction| match (partition, collection) {
             (Some(partition), Some(collection)) => {
-                partition.neighbors_in_collection(node_id, &labels, pass, collection)
+                partition.neighbors_in_collection_with_ids(node_id, &labels, pass, collection)
             }
-            (Some(partition), None) => partition.neighbors(node_id, &labels, pass),
+            (Some(partition), None) => partition.neighbors_with_ids(node_id, &labels, pass),
             (None, _) => Vec::new(),
         };
         // Read-your-own-writes: fold staged edge writes of the same
@@ -258,9 +260,10 @@ impl CoreLoop {
         let result: Vec<_> = neighbors
             .iter()
             .map(
-                |(label, node)| super::super::response_codec::NeighborEntry {
+                |(label, node, eid)| super::super::response_codec::NeighborEntry {
                     label: label.as_str(),
                     node: node.as_str(),
+                    id: (!eid.is_empty()).then_some(eid.as_str()),
                 },
             )
             .collect();
@@ -291,6 +294,7 @@ impl CoreLoop {
             max_results = args.max_results,
             predicate_terms = args.edge_predicate.len(),
             with_properties = args.with_properties,
+            with_weights = args.with_weights,
             "graph neighbors multi"
         );
         let rows = match self.collect_neighbor_rows(task, tid, &args) {
@@ -299,12 +303,14 @@ impl CoreLoop {
         };
         let entries: Vec<super::super::response_codec::NeighborMultiEntry> = rows
             .iter()
-            .map(|(src, label, node, properties)| {
+            .map(|(src, label, node, eid, properties, weight)| {
                 super::super::response_codec::NeighborMultiEntry {
                     src: src.as_str(),
                     label: label.as_str(),
                     node: node.as_str(),
+                    id: (!eid.is_empty()).then_some(eid.as_str()),
                     properties: properties.as_deref(),
+                    weight: *weight,
                 }
             })
             .collect();
@@ -364,12 +370,15 @@ impl CoreLoop {
         )?;
         let mut out: Vec<NeighborRow> = Vec::with_capacity(args.node_ids.len().min(cap) * 4);
         let partition = self.csr_view(database_id.as_u64(), tid, args.collection, args.scope)?;
-        let durable = |node: &str, direction| match (partition, args.collection) {
-            (Some(partition), Some(collection)) => {
-                partition.neighbors_in_collection(node, &labels, direction, collection)
-            }
-            (Some(partition), None) => partition.neighbors(node, &labels, direction),
-            (None, _) => Vec::new(),
+        let durable = |node: &str, direction| match partition {
+            Some(partition) => partition.neighbor_rows_with_weights(
+                node,
+                &labels,
+                direction,
+                args.collection,
+                args.with_weights,
+            ),
+            None => Vec::new(),
         };
         let oriented = edge_properties.is_some() || overlay.is_some();
         let passes = match graph_edge_predicate::hop_passes(args.direction, oriented) {
@@ -382,11 +391,12 @@ impl CoreLoop {
                     .iter()
                     .filter(|node| self.owns_graph_node(node))
                 {
-                    for (label, node) in durable(raw_src, args.direction) {
+                    for (label, node, eid, w) in durable(raw_src, args.direction) {
                         if out.len() >= cap {
                             return Err(neighbor_rows_over_cap(cap));
                         }
-                        out.push((raw_src.clone(), label, node, None));
+                        let weight = (args.with_weights && w != 1.0).then_some(w);
+                        out.push((raw_src.clone(), label, node, eid, None, weight));
                     }
                 }
                 return Ok(out);
@@ -415,10 +425,10 @@ impl CoreLoop {
                     )?,
                     None => durable_rows
                         .into_iter()
-                        .map(|(label, node)| (label, node, None))
+                        .map(|(label, node, eid, w)| (label, node, eid, w, None))
                         .collect(),
                 };
-                for (label, node, staged) in neighbors {
+                for (label, node, eid, w, staged) in neighbors {
                     if !pass.keeps_row(args.direction, raw_src, &node) {
                         continue;
                     }
@@ -426,7 +436,7 @@ impl CoreLoop {
                         None => None,
                         Some(hop) => {
                             let (src, dst) = pass.endpoints(raw_src, &node);
-                            match hop.cross(src, &label, dst, staged.as_deref())? {
+                            match hop.cross(src, &label, dst, &eid, staged.as_deref())? {
                                 graph_edge_predicate::EdgeCrossing::Rejected => continue,
                                 graph_edge_predicate::EdgeCrossing::Admitted(properties) => {
                                     properties
@@ -437,7 +447,8 @@ impl CoreLoop {
                     if out.len() >= cap {
                         return Err(neighbor_rows_over_cap(cap));
                     }
-                    out.push((raw_src.clone(), label, node, properties));
+                    let weight = (args.with_weights && w != 1.0).then_some(w);
+                    out.push((raw_src.clone(), label, node, eid, properties, weight));
                 }
             }
         }
@@ -542,6 +553,7 @@ mod tests {
                     src_id: "a",
                     label: "KNOWS",
                     dst_id: dst,
+                    edge_id: "",
                     properties: &properties,
                     src_surrogate: Surrogate::new(1),
                     dst_surrogate: Surrogate::new(surrogate),
@@ -570,6 +582,7 @@ mod tests {
                 collection,
                 edge_predicate: &[],
                 with_properties: collection.is_some(),
+                with_weights: false,
                 scope: &GraphReadScope::default(),
             },
         )
@@ -597,6 +610,7 @@ mod tests {
                 src_id: &home,
                 label: "KNOWS",
                 dst_id: &peer,
+                edge_id: "",
                 properties: &[],
                 src_surrogate: Surrogate::new(1),
                 dst_surrogate: Surrogate::new(2),

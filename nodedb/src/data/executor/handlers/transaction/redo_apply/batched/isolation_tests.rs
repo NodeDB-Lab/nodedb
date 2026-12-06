@@ -129,6 +129,7 @@ pub(super) fn edge_put(name: &str) -> PhysicalPlan {
         src_id: "alice".into(),
         label: "follows".into(),
         dst_id: "bob".into(),
+        edge_id: String::new(),
         properties: Vec::new(),
         src_surrogate: Surrogate::new(31_002),
         dst_surrogate: Surrogate::new(31_003),

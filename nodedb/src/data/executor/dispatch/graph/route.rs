@@ -31,6 +31,7 @@ impl CoreLoop {
                 src_id,
                 label,
                 dst_id,
+                edge_id,
                 properties,
                 src_surrogate,
                 dst_surrogate,
@@ -44,6 +45,7 @@ impl CoreLoop {
                     src_id,
                     label,
                     dst_id,
+                    edge_id,
                     properties,
                     src_surrogate: *src_surrogate,
                     dst_surrogate: *dst_surrogate,
@@ -59,6 +61,7 @@ impl CoreLoop {
                 src_id,
                 label,
                 dst_id,
+                edge_id,
                 src_surrogate,
                 dst_surrogate,
                 rls_write_check,
@@ -70,6 +73,7 @@ impl CoreLoop {
                     src_id,
                     label,
                     dst_id,
+                    edge_id,
                     src_surrogate: *src_surrogate,
                     dst_surrogate: *dst_surrogate,
                     rls_write_check,
@@ -148,6 +152,7 @@ impl CoreLoop {
                 rls_filters: _,
                 edge_predicate,
                 with_properties,
+                with_weights,
                 scope,
             } => {
                 let collection = collection.as_ref().map(|c| c.as_str());
@@ -165,6 +170,7 @@ impl CoreLoop {
                         collection,
                         edge_predicate,
                         with_properties: *with_properties,
+                        with_weights: *with_weights,
                         scope,
                     },
                 )

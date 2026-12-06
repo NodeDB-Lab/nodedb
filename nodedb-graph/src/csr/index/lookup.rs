@@ -187,22 +187,46 @@ impl CsrIndex {
         })
     }
 
-    /// Check if a specific `(src, label, dst, collection)` edge exists in the
-    /// dense CSR. Edge identity is collection-aware: the same triple under two
-    /// collections is two distinct edges, so dedup / re-insert must key on the
-    /// collection too.
-    pub(crate) fn dense_has_edge(&self, src: u32, label: u32, dst: u32, collection: u32) -> bool {
-        for (lid, target, coll) in self.dense_out_edges(src) {
-            if lid == label && target == dst && coll == collection {
+    /// Check if a specific `(src, label, dst, collection, edge_id)` edge exists
+    /// in the dense CSR.
+    pub(crate) fn dense_has_edge(
+        &self,
+        src: u32,
+        label: u32,
+        dst: u32,
+        collection: u32,
+        edge_id: u32,
+    ) -> bool {
+        for (lid, target, coll, eid) in self.dense_out_edges_eid(src) {
+            if lid == label && target == dst && coll == collection && eid == edge_id {
                 return true;
             }
         }
         false
     }
 
-    /// Iterate dense outbound edges for a node as `(label, dst, collection)`
+    #[inline]
+    pub(crate) fn dense_out_edge_id(&self, idx: usize) -> u32 {
+        self.out_edge_ids
+            .as_ref()
+            .and_then(|ids| ids.get(idx).copied())
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn dense_in_edge_id(&self, idx: usize) -> u32 {
+        self.in_edge_ids
+            .as_ref()
+            .and_then(|ids| ids.get(idx).copied())
+            .unwrap_or(0)
+    }
+
+    /// Iterate dense outbound edges for a node as `(label, dst, collection, edge_id)`
     /// (raw u32, no tag check, no deletion filter).
-    pub(crate) fn dense_out_edges(&self, node: u32) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+    pub(crate) fn dense_out_edges_eid(
+        &self,
+        node: u32,
+    ) -> impl Iterator<Item = (u32, u32, u32, u32)> + '_ {
         let range = self
             .out_offsets
             .get(node as usize..)
@@ -213,13 +237,17 @@ impl CsrIndex {
                 self.out_labels[i],
                 self.out_targets[i],
                 self.out_collections.get(i).copied().unwrap_or(0),
+                self.dense_out_edge_id(i),
             )
         })
     }
 
-    /// Iterate dense inbound edges for a node as `(label, src, collection)`
+    /// Iterate dense inbound edges for a node as `(label, src, collection, edge_id)`
     /// (raw u32, no tag check, no deletion filter).
-    pub(crate) fn dense_in_edges(&self, node: u32) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+    pub(crate) fn dense_in_edges_eid(
+        &self,
+        node: u32,
+    ) -> impl Iterator<Item = (u32, u32, u32, u32)> + '_ {
         let range = self
             .in_offsets
             .get(node as usize..)
@@ -230,76 +258,33 @@ impl CsrIndex {
                 self.in_labels[i],
                 self.in_targets[i],
                 self.in_collections.get(i).copied().unwrap_or(0),
+                self.dense_in_edge_id(i),
             )
         })
     }
 
     /// Raw u32 iteration over outbound edges (dense + buffer - deleted),
-    /// yielding `(label, dst)`. The deletion filter is collection-aware: only
-    /// the `(node, label, dst, collection)` copy that was deleted is hidden.
-    /// Crate-internal: used by label-dispatching helpers and algorithms
-    /// that already hold a validated partition borrow.
+    /// yielding `(label, dst)`.
     pub(crate) fn dense_iter_out(&self, node: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
         let dense = self
-            .dense_out_edges(node)
-            .filter(move |&(lid, dst, coll)| !self.deleted_edges.contains(&(node, lid, dst, coll)))
-            .map(|(lid, dst, _coll)| (lid, dst));
+            .dense_out_edges_eid(node)
+            .filter(move |&(lid, dst, coll, eid)| {
+                !self.deleted_edges.contains(&(node, lid, dst, coll, eid))
+            })
+            .map(|(lid, dst, _coll, _eid)| (lid, dst));
         dense.chain(self.buffer_out_iter(node))
     }
 
     /// Raw u32 iteration over inbound edges (dense + buffer - deleted),
-    /// yielding `(label, src)`. Collection-aware deletion filter.
+    /// yielding `(label, src)`.
     pub(crate) fn dense_iter_in(&self, node: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
         let dense = self
-            .dense_in_edges(node)
-            .filter(move |&(lid, src, coll)| !self.deleted_edges.contains(&(src, lid, node, coll)))
-            .map(|(lid, src, _coll)| (lid, src));
+            .dense_in_edges_eid(node)
+            .filter(move |&(lid, src, coll, eid)| {
+                !self.deleted_edges.contains(&(src, lid, node, coll, eid))
+            })
+            .map(|(lid, src, _coll, _eid)| (lid, src));
         dense.chain(self.buffer_in_iter(node))
-    }
-
-    /// Collection-tagged iteration over live outbound edges (dense + buffer -
-    /// deleted), yielding `(label, dst, collection)`. Used by node-edge removal
-    /// so each edge is tombstoned under its own collection identity.
-    pub(crate) fn dense_iter_out_coll(&self, node: u32) -> Vec<(u32, u32, u32)> {
-        let mut out: Vec<(u32, u32, u32)> = self
-            .dense_out_edges(node)
-            .filter(|&(lid, dst, coll)| !self.deleted_edges.contains(&(node, lid, dst, coll)))
-            .collect();
-        let idx = node as usize;
-        if idx < self.buffer_out.len() {
-            for (k, &(lid, dst)) in self.buffer_out[idx].iter().enumerate() {
-                let coll = self
-                    .buffer_out_collections
-                    .get(idx)
-                    .and_then(|c| c.get(k))
-                    .copied()
-                    .unwrap_or(0);
-                out.push((lid, dst, coll));
-            }
-        }
-        out
-    }
-
-    /// Collection-tagged iteration over live inbound edges (see
-    /// [`Self::dense_iter_out_coll`]), yielding `(label, src, collection)`.
-    pub(crate) fn dense_iter_in_coll(&self, node: u32) -> Vec<(u32, u32, u32)> {
-        let mut out: Vec<(u32, u32, u32)> = self
-            .dense_in_edges(node)
-            .filter(|&(lid, src, coll)| !self.deleted_edges.contains(&(src, lid, node, coll)))
-            .collect();
-        let idx = node as usize;
-        if idx < self.buffer_in.len() {
-            for (k, &(lid, src)) in self.buffer_in[idx].iter().enumerate() {
-                let coll = self
-                    .buffer_in_collections
-                    .get(idx)
-                    .and_then(|c| c.get(k))
-                    .copied()
-                    .unwrap_or(0);
-                out.push((lid, src, coll));
-            }
-        }
-        out
     }
 
     /// Buffer-only iteration over outbound edges for a node.
@@ -397,66 +382,5 @@ impl CsrIndex {
     /// Raw dense index lookup by name. In-partition algorithm use only.
     pub fn node_id_raw(&self, name: &str) -> Option<u32> {
         self.node_to_id.get(name).copied()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    // Live adjacency iteration across dense and buffered edges.
-
-    use super::CsrIndex;
-    use crate::test_support::test_memory;
-
-    fn names(csr: &CsrIndex, node: &str) -> Vec<(String, String)> {
-        csr.iter_out_edges(csr.node_id(node).unwrap())
-            .map(|(label, target)| (csr.label_name(label).into(), csr.node_name(target).into()))
-            .collect()
-    }
-
-    #[test]
-    fn live_iterators_preserve_dense_then_buffer_order() {
-        let mut csr = CsrIndex::new(test_memory());
-        csr.add_edge("a", "FIRST", "b").unwrap();
-        assert_eq!(names(&csr, "a"), vec![("FIRST".into(), "b".into())]);
-        csr.compact().unwrap();
-        assert_eq!(names(&csr, "a"), vec![("FIRST".into(), "b".into())]);
-        csr.add_edge("a", "SECOND", "c").unwrap();
-        assert_eq!(
-            names(&csr, "a"),
-            vec![("FIRST".into(), "b".into()), ("SECOND".into(), "c".into())]
-        );
-        let a = csr.node_id_raw("a").unwrap();
-        assert_eq!(csr.iter_out_edges_raw(a).count(), 2);
-        for target in ["b", "c"] {
-            let tagged = csr.node_id(target).unwrap();
-            let inbound: Vec<_> = csr
-                .iter_in_edges(tagged)
-                .map(|(_, source)| csr.node_name(source))
-                .collect();
-            assert_eq!(inbound, vec!["a"]);
-            assert_eq!(
-                csr.iter_in_edges_raw(csr.node_id_raw(target).unwrap())
-                    .count(),
-                1
-            );
-        }
-        assert_eq!(csr.iter_out_edges_raw(u32::MAX).count(), 0);
-        assert_eq!(csr.iter_in_edges_raw(u32::MAX).count(), 0);
-    }
-
-    #[test]
-    fn collection_tombstones_remove_only_the_matching_copy() {
-        let mut csr = CsrIndex::new(test_memory());
-        csr.add_edge_in_collection("a", "LINK", "b", "first")
-            .unwrap();
-        csr.add_edge_in_collection("a", "LINK", "b", "second")
-            .unwrap();
-        csr.compact().unwrap();
-        csr.remove_edge_in_collection("a", "LINK", "b", "first");
-        csr.add_edge("a", "STAGED", "c").unwrap();
-        csr.remove_edge("a", "STAGED", "c");
-        assert_eq!(names(&csr, "a"), vec![("LINK".into(), "b".into())]);
-        assert_eq!(csr.iter_in_edges(csr.node_id("b").unwrap()).count(), 1);
-        assert_eq!(csr.iter_in_edges(csr.node_id("c").unwrap()).count(), 0);
     }
 }

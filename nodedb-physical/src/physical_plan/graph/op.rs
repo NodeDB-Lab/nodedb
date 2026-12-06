@@ -33,6 +33,8 @@ pub enum GraphOp {
         src_id: String,
         label: String,
         dst_id: String,
+        /// Parallel edge identifier (`""` for the default simple edge).
+        edge_id: String,
         properties: Vec<u8>,
         src_surrogate: Surrogate,
         dst_surrogate: Surrogate,
@@ -43,7 +45,7 @@ pub enum GraphOp {
         valid_until_ms: Option<i64>,
     },
 
-    /// Batched edge insert: many `(collection, src, label, dst)` tuples.
+    /// Batched edge insert: many `(collection, src, label, dst, edge_id)` tuples.
     /// Every edge in the batch must target the same collection — the
     /// batch is a unit of work, not a cross-collection scatter.
     EdgePutBatch { edges: Vec<BatchEdge> },
@@ -59,6 +61,8 @@ pub enum GraphOp {
         src_id: String,
         label: String,
         dst_id: String,
+        /// Parallel edge identifier (`""` for the default simple edge).
+        edge_id: String,
         src_surrogate: Surrogate,
         dst_surrogate: Surrogate,
         /// Write predicate, or the reason none is attached. The plan carries
@@ -141,6 +145,9 @@ pub enum GraphOp {
         /// Each row carries the crossed edge's property object at `scope`.
         /// Requires `collection`.
         with_properties: bool,
+        /// Each row carries the crossed edge's numeric `"weight"` (`None`
+        /// when `1.0`). Zero property-map overhead for unweighted reads.
+        with_weights: bool,
         /// The bitemporal cut the read sees. `AllVersions` is refused.
         scope: GraphReadScope,
     },

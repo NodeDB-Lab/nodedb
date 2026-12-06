@@ -65,6 +65,7 @@ pub fn edge_put(coll: &str, src: &str, dst: &str) -> PhysicalPlan {
         src_id: src.into(),
         label: "REL".into(),
         dst_id: dst.into(),
+        edge_id: String::new(),
         properties: Vec::new(),
         src_surrogate: nodedb_test_support::kv_rows::kv_row_surrogate(src.as_bytes()),
         dst_surrogate: nodedb_test_support::kv_rows::kv_row_surrogate(dst.as_bytes()),

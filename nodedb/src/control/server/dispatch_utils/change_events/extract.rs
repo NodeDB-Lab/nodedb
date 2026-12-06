@@ -677,6 +677,7 @@ mod tests {
             src_id: "alice".into(),
             label: "FOLLOWS".into(),
             dst_id: "bob".into(),
+            edge_id: String::new(),
             properties: Vec::new(),
             src_surrogate: Surrogate::new(1),
             dst_surrogate: Surrogate::new(2),

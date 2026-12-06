@@ -24,6 +24,7 @@ enum SpooledRowId {
         src: String,
         label: String,
         dst: String,
+        edge_id: String,
         src_surrogate: u32,
         dst_surrogate: u32,
     },
@@ -39,6 +40,7 @@ impl SpooledRowId {
                 src: edge.src().to_string(),
                 label: edge.label().to_string(),
                 dst: edge.dst().to_string(),
+                edge_id: edge.edge_id().to_string(),
                 src_surrogate: edge.src_surrogate().as_u32(),
                 dst_surrogate: edge.dst_surrogate().as_u32(),
             },
@@ -54,9 +56,10 @@ impl SpooledRowId {
                 src,
                 label,
                 dst,
+                edge_id,
                 src_surrogate,
                 dst_surrogate,
-            } => RowId::edge(
+            } => RowId::edge_with_id(
                 EdgeEndpoints {
                     src,
                     src_surrogate: Surrogate::new(src_surrogate),
@@ -64,6 +67,7 @@ impl SpooledRowId {
                     dst_surrogate: Surrogate::new(dst_surrogate),
                 },
                 label,
+                edge_id,
             ),
             Self::Heartbeat => RowId::Heartbeat,
         }
@@ -177,7 +181,9 @@ impl SpooledEvent {
 pub(in crate::data::executor) fn held_event_weight(event: &WriteEvent) -> usize {
     let text = |value: &Option<Arc<str>>| value.as_deref().map_or(0, str::len);
     let row = match &event.row_id {
-        RowId::Edge(edge) => edge.src().len() + edge.label().len() + edge.dst().len(),
+        RowId::Edge(edge) => {
+            edge.src().len() + edge.label().len() + edge.dst().len() + edge.edge_id().len()
+        }
         RowId::Row(_) | RowId::Batch | RowId::Heartbeat => 0,
     };
     std::mem::size_of::<WriteEvent>()

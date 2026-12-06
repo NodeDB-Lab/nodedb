@@ -98,7 +98,7 @@ impl CsrSnapshot {
 
         // First pass: intern every endpoint so isolated vertices still land
         // in the snapshot (CSR rebuild parity).
-        for (rec_db, rec_tid, _coll, src, _label, dst, _props) in &records {
+        for (rec_db, rec_tid, _coll, src, _label, dst, _edge_id, _props) in &records {
             if *rec_db != db || *rec_tid != tid {
                 continue;
             }
@@ -111,15 +111,15 @@ impl CsrSnapshot {
         }
 
         // Second pass: insert edges with weight extraction.
-        for (rec_db, rec_tid, _coll, src, label, dst, props) in &records {
+        for (rec_db, rec_tid, _coll, src, label, dst, edge_id, props) in &records {
             if *rec_db != db || *rec_tid != tid {
                 continue;
             }
             let weight = extract_weight_from_properties(props);
             let res = if weight != 1.0 {
-                csr.add_edge_weighted(src, label, dst, weight)
+                csr.add_edge_weighted_with_id(src, label, dst, edge_id, weight)
             } else {
-                csr.add_edge(src, label, dst)
+                csr.add_edge_with_id(src, label, dst, edge_id)
             };
             res.map_err(|e| crate::Error::Internal {
                 detail: format!("CsrSnapshot::from_edge_store_as_of: {e}"),
