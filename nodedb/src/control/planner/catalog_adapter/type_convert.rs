@@ -180,10 +180,22 @@ pub(crate) fn convert_collection_type(
                     key_placed = true;
                 }
             }
-            let pk = if profile.is_timeseries() {
+            let pk = if !keyed {
                 None
             } else {
-                Some(pk_name.into())
+                match stored.declared_primary_key.as_slice() {
+                    [] => Some(pk_name.into()),
+                    [single] => columns
+                        .iter()
+                        .find(|c| c.is_primary_key && c.name.eq_ignore_ascii_case(single))
+                        .map(|c| c.name.clone())
+                        .or_else(|| Some(single.clone())),
+                    // A composite key has no single primary-key column: every
+                    // key column carries `is_primary_key = true` on `columns`,
+                    // while single-column point-lookup rewrites (`PointGet`,
+                    // `extract_point_keys`) must not key on one column alone.
+                    [_, _, ..] => None,
+                }
             };
             (engine, columns, pk)
         }

@@ -8,6 +8,7 @@
 use nodedb_types::DatabaseId;
 use serde_json::{Map, Value as JsonValue};
 
+use crate::control::security::catalog::StoredCollection;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
@@ -15,12 +16,13 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 
-/// Push a `(field, type, nullable)` row into `rows`.
+/// Push a `(field, type, nullable, primary_key)` row into `rows`.
 fn push_describe_row(
     rows: &mut Vec<Map<String, JsonValue>>,
     field: &str,
     ty: &str,
     nullable: &str,
+    primary_key: bool,
 ) {
     let mut row = Map::new();
     row.insert("field".to_string(), JsonValue::String(field.to_string()));
@@ -29,6 +31,7 @@ fn push_describe_row(
         "nullable".to_string(),
         JsonValue::String(nullable.to_string()),
     );
+    row.insert("primary_key".to_string(), JsonValue::Bool(primary_key));
     rows.push(row);
 }
 
@@ -75,30 +78,66 @@ pub fn describe_collection(
     };
 
     let columns = ColumnSpec::names(DESCRIBE_COLLECTION_COLUMNS);
+    let rows = describe_collection_rows(&coll);
+    Ok(vec![DdlResult::Rows(ShapedRows::from_json_rows(
+        columns,
+        ColumnSpec::types(DESCRIBE_COLLECTION_COLUMNS),
+        rows,
+    ))])
+}
+
+/// Build the `DESCRIBE <collection>` rows for `coll`.
+///
+/// The planner's column conversion is the single source of truth for which
+/// columns exist (including an implicit generated `id` on schemaless documents
+/// and keyless columnar/spatial collections) and which column(s) form the
+/// primary key.
+fn describe_collection_rows(coll: &StoredCollection) -> Vec<Map<String, JsonValue>> {
+    let (_, plan_columns, _) =
+        crate::control::planner::catalog_adapter::convert_collection_type(coll);
+    let pk_names: Vec<&str> = plan_columns
+        .iter()
+        .filter(|c| c.is_primary_key)
+        .map(|c| c.name.as_str())
+        .collect();
+    let is_pk = |name: &str| pk_names.iter().any(|pk| pk.eq_ignore_ascii_case(name));
+
     let mut rows = Vec::new();
 
-    // Synthesize the implicit 'id' field only when the collection does not
-    // already declare one — a strict collection created with an explicit
-    // `id ... PRIMARY KEY` stores `id` in `coll.fields`, so emitting the
-    // synthetic row too would list `id` twice with contradictory nullability.
+    // Emit the implicit `id` row only when the collection has no declared `id`
+    // field AND the engine actually generates an implicit `id` column (such
+    // as schemaless documents without a declared PK or keyless
+    // columnar/spatial collections). Engines without an implicit `id` (`kv`,
+    // `timeseries`, `document_strict` with another key or `_rowid`, keyed
+    // `columnar`/`spatial`, schemaless with a declared non-`id` key) must not
+    // advertise a phantom `id` column.
     let declares_id = coll
         .fields
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("id"));
-    if !declares_id {
-        push_describe_row(&mut rows, "id", "TEXT", "false");
+    let has_implicit_id = !declares_id
+        && plan_columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case("id"));
+    if has_implicit_id {
+        push_describe_row(&mut rows, "id", "TEXT", "false", is_pk("id"));
     }
+
     if coll.fields.is_empty() {
-        push_describe_row(&mut rows, "document", "JSON", "true");
+        if coll.collection_type.is_schemaless() {
+            push_describe_row(&mut rows, "document", "JSON", "true", false);
+        }
     } else {
         for (field_name, field_type) in &coll.fields {
+            let primary_key = is_pk(field_name);
             let upper = field_type.to_uppercase();
-            let nullable = if upper.contains("PRIMARY KEY") || upper.contains("NOT NULL") {
-                "false"
-            } else {
-                "true"
-            };
-            push_describe_row(&mut rows, field_name, field_type, nullable);
+            let nullable =
+                if primary_key || upper.contains("PRIMARY KEY") || upper.contains("NOT NULL") {
+                    "false"
+                } else {
+                    "true"
+                };
+            push_describe_row(&mut rows, field_name, field_type, nullable, primary_key);
         }
     }
 
@@ -110,11 +149,11 @@ pub fn describe_collection(
     } else {
         coll.collection_type.as_str()
     };
-    push_describe_row(&mut rows, "__storage", engine, "false");
+    push_describe_row(&mut rows, "__storage", engine, "false", false);
 
     // Timeseries-specific info: show collection_type and config.
     if coll.collection_type.is_timeseries() {
-        push_describe_row(&mut rows, "__collection_type", "timeseries", "false");
+        push_describe_row(&mut rows, "__collection_type", "timeseries", "false", false);
 
         if let Some(config) = coll.get_timeseries_config() {
             for (key, value) in config.as_object().into_iter().flatten() {
@@ -122,7 +161,7 @@ pub fn describe_collection(
                     serde_json::Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                push_describe_row(&mut rows, &format!("__ts_{key}"), &val_str, "config");
+                push_describe_row(&mut rows, &format!("__ts_{key}"), &val_str, "config", false);
             }
         }
     }
@@ -135,6 +174,7 @@ pub fn describe_collection(
                 "__kv_key",
                 &format!("{} ({})", pk.name, pk.declared_type_name()),
                 "false",
+                false,
             );
         }
         if let Some(ttl) = &kv_config.ttl {
@@ -147,37 +187,11 @@ pub fn describe_collection(
                 }
                 _ => "UNKNOWN TTL POLICY".to_string(),
             };
-            push_describe_row(&mut rows, "__kv_ttl", &ttl_str, "false");
+            push_describe_row(&mut rows, "__kv_ttl", &ttl_str, "false", false);
         }
     }
 
-    mark_primary_key(&mut rows, &coll);
-    Ok(vec![DdlResult::Rows(ShapedRows::from_json_rows(
-        columns,
-        ColumnSpec::types(DESCRIBE_COLLECTION_COLUMNS),
-        rows,
-    ))])
-}
-
-/// Set each row's `primary_key` cell: whether the row's field is the
-/// collection's key column.
-///
-/// The key column is the one the SQL planner keys the collection by. A
-/// schemaless collection's key is its declared primary key, else `id`. A
-/// client reads it here to name the key in the SQL it generates.
-fn mark_primary_key(
-    rows: &mut [Map<String, JsonValue>],
-    coll: &crate::control::security::catalog::StoredCollection,
-) {
-    let (_, _, primary_key) =
-        crate::control::planner::catalog_adapter::convert_collection_type(coll);
-    for row in rows.iter_mut() {
-        let is_key = match (row.get("field"), primary_key.as_deref()) {
-            (Some(JsonValue::String(field)), Some(key)) => field.eq_ignore_ascii_case(key),
-            _ => false,
-        };
-        row.insert("primary_key".to_string(), JsonValue::Bool(is_key));
-    }
+    rows
 }
 
 /// SHOW COLLECTIONS
@@ -270,4 +284,622 @@ pub fn show_collections(
         column_types,
         rows,
     ))])
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+    use nodedb_types::{CollectionType, PrimaryEngine, VectorPrimaryConfig};
+
+    use super::*;
+
+    fn rows_summary(rows: &[Map<String, JsonValue>]) -> Vec<(String, String, String, bool)> {
+        rows.iter()
+            .map(|r| {
+                let field = r
+                    .get("field")
+                    .and_then(JsonValue::as_str)
+                    .expect("field str")
+                    .to_string();
+                let ty = r
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .expect("type str")
+                    .to_string();
+                let nullable = r
+                    .get("nullable")
+                    .and_then(JsonValue::as_str)
+                    .expect("nullable str")
+                    .to_string();
+                let pk = r
+                    .get("primary_key")
+                    .and_then(JsonValue::as_bool)
+                    .expect("primary_key bool");
+                (field, ty, nullable, pk)
+            })
+            .collect()
+    }
+
+    fn fields(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect()
+    }
+
+    fn make_coll(
+        name: &str,
+        collection_type: CollectionType,
+        declared_pk: &[&str],
+        cols: &[(&str, &str)],
+    ) -> StoredCollection {
+        let mut c = StoredCollection::new(1, name, "owner");
+        c.collection_type = collection_type;
+        c.declared_primary_key = declared_pk.iter().map(|s| s.to_string()).collect();
+        c.fields = fields(cols);
+        c
+    }
+
+    #[test]
+    fn kv_never_emits_phantom_id_and_flags_declared_key() {
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("key", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("value", ColumnType::String),
+        ])
+        .expect("valid kv schema");
+        let coll = make_coll(
+            "kvp",
+            CollectionType::kv(schema),
+            &["key"],
+            &[("key", "TEXT PRIMARY KEY"), ("value", "TEXT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&coll)),
+            vec![
+                (
+                    "key".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                ("value".into(), "TEXT".into(), "true".into(), false),
+                ("__storage".into(), "kv".into(), "false".into(), false),
+                (
+                    "__kv_key".into(),
+                    "key (TEXT)".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+
+        let id_pk_schema = StrictSchema::new(vec![
+            ColumnDef::required("id", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("value", ColumnType::String),
+        ])
+        .expect("valid kv id pk schema");
+        let id_pk = make_coll(
+            "kvi",
+            CollectionType::kv(id_pk_schema),
+            &["id"],
+            &[("id", "TEXT PRIMARY KEY"), ("value", "TEXT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&id_pk)),
+            vec![
+                ("id".into(), "TEXT PRIMARY KEY".into(), "false".into(), true),
+                ("value".into(), "TEXT".into(), "true".into(), false),
+                ("__storage".into(), "kv".into(), "false".into(), false),
+                ("__kv_key".into(), "id (TEXT)".into(), "false".into(), false),
+            ]
+        );
+
+        let non_pk_id_schema = StrictSchema::new(vec![
+            ColumnDef::required("k", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("id", ColumnType::String),
+            ColumnDef::nullable("value", ColumnType::String),
+        ])
+        .expect("valid kv schema with non-key id");
+        let non_pk_id = make_coll(
+            "kvid",
+            CollectionType::kv(non_pk_id_schema),
+            &["k"],
+            &[("k", "TEXT PRIMARY KEY"), ("id", "TEXT"), ("value", "TEXT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&non_pk_id)),
+            vec![
+                ("k".into(), "TEXT PRIMARY KEY".into(), "false".into(), true),
+                ("id".into(), "TEXT".into(), "true".into(), false),
+                ("value".into(), "TEXT".into(), "true".into(), false),
+                ("__storage".into(), "kv".into(), "false".into(), false),
+                ("__kv_key".into(), "k (TEXT)".into(), "false".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn timeseries_never_emits_phantom_id_and_flags_no_primary_key() {
+        let ts = make_coll(
+            "ts",
+            CollectionType::timeseries("timestamp", "1h"),
+            &[],
+            &[
+                ("timestamp", "TIMESTAMP TIME_KEY"),
+                ("host", "TEXT"),
+                ("cpu", "FLOAT"),
+            ],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&ts)),
+            vec![
+                (
+                    "timestamp".into(),
+                    "TIMESTAMP TIME_KEY".into(),
+                    "true".into(),
+                    false
+                ),
+                ("host".into(), "TEXT".into(), "true".into(), false),
+                ("cpu".into(), "FLOAT".into(), "true".into(), false),
+                (
+                    "__storage".into(),
+                    "timeseries".into(),
+                    "false".into(),
+                    false
+                ),
+                (
+                    "__collection_type".into(),
+                    "timeseries".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+
+        let ts_with_id = make_coll(
+            "ts_id",
+            CollectionType::timeseries("timestamp", "1h"),
+            &[],
+            &[
+                ("timestamp", "TIMESTAMP TIME_KEY NOT NULL"),
+                ("id", "TEXT"),
+                ("cpu", "FLOAT"),
+            ],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&ts_with_id)),
+            vec![
+                (
+                    "timestamp".into(),
+                    "TIMESTAMP TIME_KEY NOT NULL".into(),
+                    "false".into(),
+                    false
+                ),
+                ("id".into(), "TEXT".into(), "true".into(), false),
+                ("cpu".into(), "FLOAT".into(), "true".into(), false),
+                (
+                    "__storage".into(),
+                    "timeseries".into(),
+                    "false".into(),
+                    false
+                ),
+                (
+                    "__collection_type".into(),
+                    "timeseries".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn document_strict_handles_alt_key_keyless_and_real_id() {
+        let alt_schema = StrictSchema::new(vec![
+            ColumnDef::required("code", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("v", ColumnType::Int64),
+        ])
+        .expect("alt pk schema");
+        let alt = make_coll(
+            "sk",
+            CollectionType::strict(alt_schema),
+            &["code"],
+            &[("code", "TEXT PRIMARY KEY"), ("v", "INT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&alt)),
+            vec![
+                (
+                    "code".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                ("v".into(), "INT".into(), "true".into(), false),
+                (
+                    "__storage".into(),
+                    "document_strict".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+
+        let keyless_schema = StrictSchema::new(vec![
+            ColumnDef::required("_rowid", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("a", ColumnType::Int64),
+            ColumnDef::nullable("b", ColumnType::String),
+        ])
+        .expect("keyless strict schema");
+        let keyless = make_coll(
+            "sn",
+            CollectionType::strict(keyless_schema),
+            &[],
+            &[("a", "INT"), ("b", "TEXT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&keyless)),
+            vec![
+                ("a".into(), "INT".into(), "true".into(), false),
+                ("b".into(), "TEXT".into(), "true".into(), false),
+                (
+                    "__storage".into(),
+                    "document_strict".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+
+        let non_key_id_schema = StrictSchema::new(vec![
+            ColumnDef::required("code", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("id", ColumnType::String),
+            ColumnDef::nullable("v", ColumnType::Int64),
+        ])
+        .expect("non-key id strict schema");
+        let non_key_id = make_coll(
+            "sid",
+            CollectionType::strict(non_key_id_schema),
+            &["code"],
+            &[("code", "TEXT PRIMARY KEY"), ("id", "TEXT"), ("v", "INT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&non_key_id)),
+            vec![
+                (
+                    "code".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                ("id".into(), "TEXT".into(), "true".into(), false),
+                ("v".into(), "INT".into(), "true".into(), false),
+                (
+                    "__storage".into(),
+                    "document_strict".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+
+        // Simulated ALTER COLUMN TYPE stripping `PRIMARY KEY` from `coll.fields`
+        // while keeping `primary_key = true` in StrictSchema.
+        let id_pk_schema = StrictSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("v", ColumnType::Int64),
+        ])
+        .expect("id pk schema");
+        let id_pk = make_coll(
+            "si",
+            CollectionType::strict(id_pk_schema),
+            &["id"],
+            &[("id", "BIGINT"), ("v", "INT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&id_pk)),
+            vec![
+                ("id".into(), "BIGINT".into(), "false".into(), true),
+                ("v".into(), "INT".into(), "true".into(), false),
+                (
+                    "__storage".into(),
+                    "document_strict".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn columnar_and_spatial_follow_declared_or_implicit_keys() {
+        let ck = make_coll(
+            "ck",
+            CollectionType::columnar(),
+            &["code"],
+            &[("code", "TEXT PRIMARY KEY"), ("v", "INT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&ck)),
+            vec![
+                (
+                    "code".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                ("v".into(), "INT".into(), "true".into(), false),
+                ("__storage".into(), "columnar".into(), "false".into(), false),
+            ]
+        );
+
+        let cid = make_coll(
+            "cid",
+            CollectionType::columnar(),
+            &["code"],
+            &[("code", "TEXT PRIMARY KEY"), ("id", "TEXT"), ("v", "INT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&cid)),
+            vec![
+                (
+                    "code".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                ("id".into(), "TEXT".into(), "true".into(), false),
+                ("v".into(), "INT".into(), "true".into(), false),
+                ("__storage".into(), "columnar".into(), "false".into(), false),
+            ]
+        );
+
+        let kc = make_coll(
+            "kc",
+            CollectionType::columnar(),
+            &[],
+            &[("a", "INT"), ("b", "TEXT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&kc)),
+            vec![
+                ("id".into(), "TEXT".into(), "false".into(), true),
+                ("a".into(), "INT".into(), "true".into(), false),
+                ("b".into(), "TEXT".into(), "true".into(), false),
+                ("__storage".into(), "columnar".into(), "false".into(), false),
+            ]
+        );
+
+        let explicit_keyless_id = make_coll(
+            "kid",
+            CollectionType::columnar(),
+            &[],
+            &[("id", "INT"), ("v", "INT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&explicit_keyless_id)),
+            vec![
+                ("id".into(), "INT".into(), "false".into(), true),
+                ("v".into(), "INT".into(), "true".into(), false),
+                ("__storage".into(), "columnar".into(), "false".into(), false),
+            ]
+        );
+
+        let empty_col = make_coll("kempty", CollectionType::columnar(), &[], &[]);
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&empty_col)),
+            vec![
+                ("id".into(), "TEXT".into(), "false".into(), true),
+                ("__storage".into(), "columnar".into(), "false".into(), false),
+            ]
+        );
+
+        let comp = make_coll(
+            "comp",
+            CollectionType::columnar(),
+            &["region", "code"],
+            &[
+                ("region", "TEXT PRIMARY KEY"),
+                ("code", "INT PRIMARY KEY"),
+                ("id", "TEXT"),
+                ("x", "INT"),
+            ],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&comp)),
+            vec![
+                (
+                    "region".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                (
+                    "code".into(),
+                    "INT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                ("id".into(), "TEXT".into(), "true".into(), false),
+                ("x".into(), "INT".into(), "true".into(), false),
+                ("__storage".into(), "columnar".into(), "false".into(), false),
+            ]
+        );
+
+        let sp = make_coll(
+            "sp",
+            CollectionType::spatial("geom"),
+            &["code"],
+            &[
+                ("code", "TEXT PRIMARY KEY"),
+                ("geom", "GEOMETRY SPATIAL_INDEX"),
+                ("name", "VARCHAR"),
+            ],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&sp)),
+            vec![
+                (
+                    "code".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                (
+                    "geom".into(),
+                    "GEOMETRY SPATIAL_INDEX".into(),
+                    "true".into(),
+                    false
+                ),
+                ("name".into(), "VARCHAR".into(), "true".into(), false),
+                ("__storage".into(), "spatial".into(), "false".into(), false),
+            ]
+        );
+
+        let spid = make_coll(
+            "spid",
+            CollectionType::spatial("geom"),
+            &["code"],
+            &[
+                ("code", "TEXT PRIMARY KEY"),
+                ("id", "TEXT"),
+                ("geom", "GEOMETRY SPATIAL_INDEX"),
+            ],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&spid)),
+            vec![
+                (
+                    "code".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                ("id".into(), "TEXT".into(), "true".into(), false),
+                (
+                    "geom".into(),
+                    "GEOMETRY SPATIAL_INDEX".into(),
+                    "true".into(),
+                    false
+                ),
+                ("__storage".into(), "spatial".into(), "false".into(), false),
+            ]
+        );
+
+        let ks = make_coll(
+            "ks",
+            CollectionType::spatial("geom"),
+            &[],
+            &[("geom", "GEOMETRY SPATIAL_INDEX"), ("name", "VARCHAR")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&ks)),
+            vec![
+                ("id".into(), "TEXT".into(), "false".into(), true),
+                (
+                    "geom".into(),
+                    "GEOMETRY SPATIAL_INDEX".into(),
+                    "true".into(),
+                    false
+                ),
+                ("name".into(), "VARCHAR".into(), "true".into(), false),
+                ("__storage".into(), "spatial".into(), "false".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn schemaless_and_vector_primary_handle_implicit_and_declared_keys() {
+        let bare = make_coll("bare", CollectionType::document(), &[], &[]);
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&bare)),
+            vec![
+                ("id".into(), "TEXT".into(), "false".into(), true),
+                ("document".into(), "JSON".into(), "true".into(), false),
+                (
+                    "__storage".into(),
+                    "document_schemaless".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+
+        let advisory_no_id = make_coll(
+            "adv",
+            CollectionType::document(),
+            &[],
+            &[("a", "INT"), ("b", "TEXT")],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&advisory_no_id)),
+            vec![
+                ("id".into(), "TEXT".into(), "false".into(), true),
+                ("a".into(), "INT".into(), "true".into(), false),
+                ("b".into(), "TEXT".into(), "true".into(), false),
+                (
+                    "__storage".into(),
+                    "document_schemaless".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+
+        let alt_pk = make_coll(
+            "sl_sku",
+            CollectionType::document(),
+            &["sku"],
+            &[
+                ("sku", "TEXT PRIMARY KEY"),
+                ("id", "TEXT"),
+                ("name", "TEXT"),
+            ],
+        );
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&alt_pk)),
+            vec![
+                (
+                    "sku".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                ("id".into(), "TEXT".into(), "true".into(), false),
+                ("name".into(), "TEXT".into(), "true".into(), false),
+                (
+                    "__storage".into(),
+                    "document_schemaless".into(),
+                    "false".into(),
+                    false
+                ),
+            ]
+        );
+
+        let mut vec_alt = make_coll(
+            "vp",
+            CollectionType::document(),
+            &["sku"],
+            &[("sku", "TEXT PRIMARY KEY"), ("vec", "VECTOR(3)")],
+        );
+        vec_alt.primary = PrimaryEngine::Vector;
+        vec_alt.vector_primary = Some(VectorPrimaryConfig {
+            vector_field: "vec".to_string(),
+            dim: 3,
+            ..Default::default()
+        });
+        assert_eq!(
+            rows_summary(&describe_collection_rows(&vec_alt)),
+            vec![
+                (
+                    "sku".into(),
+                    "TEXT PRIMARY KEY".into(),
+                    "false".into(),
+                    true
+                ),
+                ("vec".into(), "VECTOR(3)".into(), "true".into(), false),
+                ("__storage".into(), "vector".into(), "false".into(), false),
+            ]
+        );
+    }
 }
