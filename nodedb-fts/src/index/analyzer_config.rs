@@ -10,7 +10,6 @@
 //!
 //! Applied automatically at both index time and query time.
 
-use crate::analyzer::language::stemmer::{LanguageAnalyzer, NoStemAnalyzer};
 use crate::analyzer::pipeline::{TextAnalyzer, analyze};
 use crate::analyzer::standard::StandardAnalyzer;
 use crate::backend::FtsBackend;
@@ -162,25 +161,12 @@ impl<B: FtsBackend> FtsIndex<B> {
 /// was already checked. The two must stay in step: every arm below has a
 /// matching arm there.
 pub fn analyzer_exists(name: &str) -> bool {
-    name == "standard"
-        || LanguageAnalyzer::new(name).is_some()
-        || NoStemAnalyzer::new(name).is_some()
+    crate::analyzer::registry::build_analyzer(name).is_some()
 }
 
 /// Resolve an analyzer name to a `Box<dyn TextAnalyzer>`.
 fn resolve_analyzer(name: &str) -> Box<dyn TextAnalyzer> {
-    match name {
-        "standard" => Box::new(StandardAnalyzer),
-        _ => {
-            if let Some(a) = LanguageAnalyzer::new(name) {
-                Box::new(a)
-            } else if let Some(a) = NoStemAnalyzer::new(name) {
-                Box::new(a)
-            } else {
-                Box::new(StandardAnalyzer)
-            }
-        }
-    }
+    crate::analyzer::registry::build_analyzer(name).unwrap_or_else(|| Box::new(StandardAnalyzer))
 }
 
 #[cfg(test)]
@@ -243,5 +229,60 @@ mod tests {
                 .as_deref(),
             Some("fr")
         );
+    }
+
+    #[test]
+    fn arabic_hamza_stop_words_are_filtered() {
+        let idx = FtsIndex::new(MemoryBackend::new(), test_governor());
+        idx.set_collection_analyzer(DB, T, "col", "arabic").unwrap();
+
+        let tokens = idx
+            .analyze_for_collection(DB, T, "col", "أن إلى إن كتاب")
+            .unwrap();
+        assert!(!tokens.iter().any(|t| t == "ان" || t == "الى"));
+        assert!(!tokens.is_empty(), "content token must survive: {tokens:?}");
+    }
+
+    #[test]
+    fn analyzer_exists_and_resolves_builtin_and_ngram_specs() {
+        for valid in [
+            "standard",
+            "simple",
+            "keyword",
+            "cjk_bigram",
+            "cjk",
+            "ngram",
+            "edge_ngram",
+            "ngram:2:4",
+            "edge_ngram:2:5",
+            "arabic",
+            "hindi",
+        ] {
+            assert!(
+                super::analyzer_exists(valid),
+                "expected valid analyzer: {valid}"
+            );
+        }
+        for invalid in [
+            "unknown",
+            "ngram:5:2",
+            "ngram:0:3",
+            "ngram:a:b",
+            "ngram:2:3:4",
+            "edge_ngram:4:2",
+            "edge_ngram:",
+        ] {
+            assert!(
+                !super::analyzer_exists(invalid),
+                "expected invalid analyzer: {invalid}"
+            );
+        }
+
+        let idx = FtsIndex::new(MemoryBackend::new(), test_governor());
+        idx.set_collection_analyzer(DB, T, "col", "ngram:2:3")
+            .unwrap();
+        let tokens = idx.analyze_for_collection(DB, T, "col", "rust").unwrap();
+        assert!(tokens.contains(&"ru".to_string()));
+        assert!(tokens.contains(&"rus".to_string()));
     }
 }

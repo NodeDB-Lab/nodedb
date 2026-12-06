@@ -25,6 +25,50 @@ impl TextAnalyzer for CjkBigramAnalyzer {
     }
 }
 
+/// Parse `<min>:<max>` bounds for parameterized `ngram:` / `edge_ngram:` names.
+///
+/// Requires exactly two positive integers with `1 <= min <= max`.
+fn parse_ngram_bounds(rest: &str) -> Option<(usize, usize)> {
+    let (min_s, max_s) = rest.split_once(':')?;
+    if max_s.contains(':') {
+        return None;
+    }
+    let min: usize = min_s.parse().ok()?;
+    let max: usize = max_s.parse().ok()?;
+    (min >= 1 && min <= max).then_some((min, max))
+}
+
+/// Build an analyzer by name, or `None` when `analyzer_name` is unknown or
+/// malformed.
+///
+/// Shared by [`AnalyzerRegistry::set_analyzer`], `analyzer_exists`, and
+/// `resolve_analyzer` so DDL validation and runtime execution never diverge.
+pub(crate) fn build_analyzer(analyzer_name: &str) -> Option<Box<dyn TextAnalyzer>> {
+    match analyzer_name {
+        "standard" => Some(Box::new(StandardAnalyzer)),
+        "simple" => Some(Box::new(SimpleAnalyzer)),
+        "keyword" => Some(Box::new(KeywordAnalyzer)),
+        "cjk_bigram" | "cjk" => Some(Box::new(CjkBigramAnalyzer)),
+        "ngram" => Some(Box::new(NgramAnalyzer::new(3, 4))),
+        "edge_ngram" => Some(Box::new(EdgeNgramAnalyzer::new(2, 5))),
+        name if name.starts_with("ngram:") => {
+            let (min, max) = parse_ngram_bounds(&name["ngram:".len()..])?;
+            Some(Box::new(NgramAnalyzer::new(min, max)))
+        }
+        name if name.starts_with("edge_ngram:") => {
+            let (min, max) = parse_ngram_bounds(&name["edge_ngram:".len()..])?;
+            Some(Box::new(EdgeNgramAnalyzer::new(min, max)))
+        }
+        lang => {
+            if let Some(a) = LanguageAnalyzer::new(lang) {
+                Some(Box::new(a))
+            } else {
+                NoStemAnalyzer::new(lang).map(|a| Box::new(a) as Box<dyn TextAnalyzer>)
+            }
+        }
+    }
+}
+
 /// Registry of named text analyzers and synonym maps per collection.
 ///
 /// Collections can configure their analyzer via:
@@ -54,36 +98,8 @@ impl AnalyzerRegistry {
     ///
     /// N-gram analyzers accept optional parameters: "ngram:2:4" (min:max).
     pub fn set_analyzer(&mut self, collection: &str, analyzer_name: &str) -> bool {
-        let analyzer: Box<dyn TextAnalyzer> = match analyzer_name {
-            "standard" => Box::new(StandardAnalyzer),
-            "simple" => Box::new(SimpleAnalyzer),
-            "keyword" => Box::new(KeywordAnalyzer),
-            "cjk_bigram" | "cjk" => Box::new(CjkBigramAnalyzer),
-            "ngram" => Box::new(NgramAnalyzer::new(3, 4)),
-            "edge_ngram" => Box::new(EdgeNgramAnalyzer::new(2, 5)),
-            name if name.starts_with("ngram:") => {
-                let parts: Vec<&str> = name.splitn(3, ':').collect();
-                let min = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
-                let max = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
-                Box::new(NgramAnalyzer::new(min, max))
-            }
-            name if name.starts_with("edge_ngram:") => {
-                let parts: Vec<&str> = name.splitn(3, ':').collect();
-                let min = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(2);
-                let max = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
-                Box::new(EdgeNgramAnalyzer::new(min, max))
-            }
-            lang => {
-                // Try Snowball-supported language first.
-                if let Some(a) = LanguageAnalyzer::new(lang) {
-                    Box::new(a)
-                } else if let Some(a) = NoStemAnalyzer::new(lang) {
-                    // No-stemmer fallback for Hindi, Hebrew, CJK, etc.
-                    Box::new(a)
-                } else {
-                    return false;
-                }
-            }
+        let Some(analyzer) = build_analyzer(analyzer_name) else {
+            return false;
         };
         self.overrides.insert(collection.to_string(), analyzer);
         true
