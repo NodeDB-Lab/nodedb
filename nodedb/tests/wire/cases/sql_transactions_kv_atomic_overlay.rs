@@ -55,7 +55,7 @@ async fn incr_in_tx_returns_computed_value_and_chains() {
         .query_text("SELECT KV_INCR('c', 'ctr', 3)")
         .await
         .unwrap();
-    assert_eq!(json_of(&rows)["value"], 8);
+    assert_eq!(rows, vec!["8".to_string()]);
 
     // In-tx read-your-own-writes: a no-op (+0) INCR must observe the staged
     // value (see module doc for why this replaces a `SELECT n FROM c`
@@ -65,8 +65,8 @@ async fn incr_in_tx_returns_computed_value_and_chains() {
         .await
         .unwrap();
     assert_eq!(
-        json_of(&peek)["value"],
-        8,
+        peek,
+        vec!["8".to_string()],
         "in-tx read must observe the staged INCR"
     );
 
@@ -77,8 +77,8 @@ async fn incr_in_tx_returns_computed_value_and_chains() {
         .await
         .unwrap();
     assert_eq!(
-        json_of(&rows2)["value"],
-        10,
+        rows2,
+        vec!["10".to_string()],
         "second in-tx INCR must chain off the first staged value"
     );
 
@@ -95,8 +95,8 @@ async fn incr_in_tx_returns_computed_value_and_chains() {
         .await
         .unwrap();
     assert_eq!(
-        json_of(&committed)["value"],
-        10,
+        committed,
+        vec!["10".to_string()],
         "COMMIT must persist the chained INCR"
     );
     assert_eq!(
@@ -119,7 +119,7 @@ async fn autocommit_incr_is_read_back_by_a_point_select() {
         .query_text("SELECT KV_INCR('c', 'ctr', 3)")
         .await
         .unwrap();
-    assert_eq!(json_of(&rows)["value"], 8);
+    assert_eq!(rows, vec!["8".to_string()]);
     assert_eq!(
         n_of(&server, "ctr").await,
         vec!["8".to_string()],
@@ -142,7 +142,7 @@ async fn incr_in_tx_rollback_reverts_to_base_value() {
         .query_text("SELECT KV_INCR('c', 'ctr', 100)")
         .await
         .unwrap();
-    assert_eq!(json_of(&rows)["value"], 105);
+    assert_eq!(rows, vec!["105".to_string()]);
     server.exec("ROLLBACK").await.unwrap();
 
     let after = server
@@ -150,8 +150,8 @@ async fn incr_in_tx_rollback_reverts_to_base_value() {
         .await
         .unwrap();
     assert_eq!(
-        json_of(&after)["value"],
-        5,
+        after,
+        vec!["5".to_string()],
         "ROLLBACK must discard the staged INCR"
     );
     assert_eq!(
@@ -171,14 +171,14 @@ async fn incr_on_absent_key_in_tx_creates_it_from_zero() {
         .query_text("SELECT KV_INCR('c', 'fresh', 7)")
         .await
         .unwrap();
-    assert_eq!(json_of(&rows)["value"], 7);
+    assert_eq!(rows, vec!["7".to_string()]);
     server.exec("COMMIT").await.unwrap();
 
     let after = server
         .query_text("SELECT KV_INCR('c', 'fresh', 0)")
         .await
         .unwrap();
-    assert_eq!(json_of(&after)["value"], 7);
+    assert_eq!(after, vec!["7".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

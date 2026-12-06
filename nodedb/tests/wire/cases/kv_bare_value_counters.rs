@@ -187,7 +187,7 @@ async fn sql_kv_incr_on_a_single_value_row_counts_from_the_stored_number() {
         .query_text(&format!("SELECT KV_INCR('{COLLECTION}', 'k', 1)"))
         .await
         .unwrap();
-    assert_eq!(json_of(&rows)["value"], 6);
+    assert_eq!(rows, vec!["6".to_string()]);
     assert_eq!(value_of(&server, "k").await, "6");
 
     let mut resp = server.resp_session("kvcount_sql_user", COLLECTION).await;
@@ -250,4 +250,42 @@ async fn sql_kv_incr_faults_answer_data_exception_sqlstates() {
         )
         .await;
     assert_eq!(value_of(&server, "max").await, i64::MAX.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kv_incr_and_decr_return_scalar_integers_across_pgwire_and_http() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE COLLECTION kvc_scalar (key TEXT PRIMARY KEY) WITH (engine='kv')")
+        .await
+        .unwrap();
+
+    for (sql, expected) in [
+        ("SELECT KV_INCR('kvc_scalar', 'p', 10)", "10"),
+        ("SELECT KV_INCR('kvc_scalar', 'p', 5)", "15"),
+        ("SELECT KV_INCR('kvc_scalar', 'p', 0)", "15"),
+        ("SELECT KV_INCR('kvc_scalar', 'p', -3)", "12"),
+        ("SELECT KV_DECR('kvc_scalar', 'p', 2)", "10"),
+    ] {
+        let rows = server.query_text(sql).await.unwrap();
+        assert_eq!(rows, vec![expected.to_string()], "{sql}");
+    }
+
+    let (status, body) = server
+        .http_query("SELECT KV_INCR('kvc_scalar', 'p', 1)")
+        .await;
+    assert_eq!(status, 200, "http body: {body}");
+    let json: serde_json::Value = serde_json::from_str(&body).expect("http json");
+    assert_eq!(json["rows"][0]["kv_incr"], serde_json::json!(11), "{body}");
+
+    let (status_decr, body_decr) = server
+        .http_query("SELECT KV_DECR('kvc_scalar', 'p', 3)")
+        .await;
+    assert_eq!(status_decr, 200, "http body: {body_decr}");
+    let json_decr: serde_json::Value = serde_json::from_str(&body_decr).expect("http json");
+    assert_eq!(
+        json_decr["rows"][0]["kv_decr"],
+        serde_json::json!(8),
+        "{body_decr}"
+    );
 }

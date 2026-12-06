@@ -74,7 +74,7 @@ async fn affected(client: &tokio_postgres::Client, sql: &str) -> u64 {
         .unwrap_or_else(|| panic!("{sql}: no CommandComplete"))
 }
 
-/// The JSON text column a `SELECT KV_*(...)` returns.
+/// The column a `SELECT KV_*(...)` returns, read as JSON.
 async fn kv_result(client: &tokio_postgres::Client, sql: &str) -> serde_json::Value {
     let msgs = client
         .simple_query(sql)
@@ -181,12 +181,12 @@ async fn forwarded_staged_writes_answer_from_the_owning_core() {
     let chained = kv_result(client, &format!("SELECT KV_INCR('{kv}', 'ctr', 2)")).await;
     client.simple_query("ROLLBACK").await.expect("ROLLBACK");
     assert_eq!(
-        incr["value"], 8,
+        incr, 8,
         "node {}: a forwarded KV_INCR must count from the owning core's row",
         cluster.nodes[coord].node_id
     );
     assert_eq!(
-        chained["value"], 10,
+        chained, 10,
         "node {}: a second forwarded KV_INCR must chain off the first staged value",
         cluster.nodes[coord].node_id
     );

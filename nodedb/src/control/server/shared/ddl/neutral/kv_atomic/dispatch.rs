@@ -5,6 +5,7 @@
 //! directory (`handlers` here, and the sibling `kv_sorted_index`,
 //! `weighted_pick`, `rate_gate`, `transfer` modules).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value as JsonValue};
@@ -33,8 +34,9 @@ pub(crate) struct KvAtomicDispatch<'a> {
 }
 
 /// Dispatch a KvOp through the protocol-neutral in-transaction staging gate
-/// and return the JSON response as a single text-column row keyed by the
-/// lower-cased function name.
+/// and return one column keyed by the lower-cased function name. `KV_INCR`
+/// and `KV_DECR` answer one `INT8` column. The other functions answer the JSON
+/// response as one text column.
 ///
 /// Outside a transaction block the gate answers `Autocommit`, and the op takes
 /// the durable route every planned autocommit write takes: proposed through
@@ -147,14 +149,56 @@ pub(crate) async fn dispatch_and_respond(
         Err(StagingGateError::Rejected { code }) => return Err(refusal_to_ddl(code.as_ref())),
     };
 
-    let payload_text = crate::data::executor::response_codec::decode_payload_to_json(&payload);
+    Ok(vec![shape_atomic_result(
+        state,
+        &gate,
+        collections,
+        func_name,
+        &payload,
+    )?])
+}
+
+fn shape_atomic_result(
+    state: &SharedState,
+    gate: &CollectionReadGate<'_>,
+    collections: &[&str],
+    func_name: &str,
+    payload: &[u8],
+) -> Result<DdlResult, DdlError> {
+    let col_name = func_name.to_lowercase();
+    if matches!(func_name, "KV_INCR" | "KV_DECR") {
+        let parsed =
+            crate::data::executor::response_codec::decode_payload_value(payload).map_err(|e| {
+                DdlError::internal(format!("{func_name}: invalid counter reply payload: {e}"))
+            })?;
+        let value = match &parsed {
+            nodedb_types::Value::Object(fields) => match fields.get("value") {
+                Some(nodedb_types::Value::Integer(value)) => Some(*value),
+                _ => None,
+            },
+            _ => None,
+        }
+        .ok_or_else(|| {
+            DdlError::internal(format!(
+                "{func_name}: counter reply payload missing integer 'value': {parsed:?}"
+            ))
+        })?;
+        let mut row = BTreeMap::new();
+        row.insert(col_name.clone(), nodedb_types::Value::Integer(value));
+        return Ok(DdlResult::Rows(ShapedRows::from_rows(
+            vec![col_name],
+            vec![DdlColType::Int8],
+            vec![row],
+        )));
+    }
+    // The reply text is a client-facing value, so only this arm renders JSON.
+    let payload_text = crate::data::executor::response_codec::decode_payload_to_json(payload);
     let payload_text = if let [collection] = collections {
-        redact_atomic_reply_json(state, &gate, collection, func_name, payload_text)
+        redact_atomic_reply_json(state, gate, collection, func_name, payload_text)
     } else {
         payload_text
     };
-    let col_name = func_name.to_lowercase();
-    Ok(vec![single_text_col(&col_name, payload_text)])
+    Ok(single_text_col(&col_name, payload_text))
 }
 
 /// Apply column redaction to the stored value field returned inside `KV_GETSET`
@@ -269,10 +313,10 @@ pub(crate) fn error_to_ddl(error: &crate::Error) -> DdlError {
 }
 
 /// The column of `SELECT KV_INCR(...)`: the function name in lower case.
-pub(crate) const KV_INCR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_incr", DdlColType::Text)];
+pub(crate) const KV_INCR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_incr", DdlColType::Int8)];
 
 /// The column of `SELECT KV_DECR(...)`: the function name in lower case.
-pub(crate) const KV_DECR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_decr", DdlColType::Text)];
+pub(crate) const KV_DECR_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("kv_decr", DdlColType::Int8)];
 
 /// The column of `SELECT KV_INCR_FLOAT(...)`: the function name in lower case.
 pub(crate) const KV_INCR_FLOAT_COLUMNS: &[ColumnSpec] =
@@ -446,42 +490,5 @@ pub(crate) fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ttl_arrow_with_spaces_parses_as_seconds() {
-        let a = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
-        assert_eq!(
-            parse_optional_ttl(&a(&["TTL => 86400"])).unwrap(),
-            86_400_000
-        );
-        assert_eq!(parse_optional_ttl(&a(&["TTL=>5"])).unwrap(), 5_000);
-        assert_eq!(parse_optional_ttl(&a(&["TTL", "=>", "7"])).unwrap(), 7_000);
-    }
-
-    /// A string literal names the object verbatim. A bare name lowercases
-    /// and a double-quoted name keeps its case.
-    #[test]
-    fn name_arg_reads_literals_verbatim_and_names_by_the_identifier_rule() {
-        assert_eq!(name_arg(" 'Counters' ").unwrap(), "Counters");
-        assert_eq!(name_arg("Counters").unwrap(), "counters");
-        assert_eq!(name_arg("\"Counters\"").unwrap(), "Counters");
-        assert!(name_arg("bad-name").is_err());
-    }
-
-    /// The dispatcher names its column after the function. The declared lists
-    /// carry the same names for Describe.
-    #[test]
-    fn declared_columns_are_the_lower_case_function_names() {
-        assert_eq!(KV_INCR_COLUMNS[0].name, "KV_INCR".to_lowercase());
-        assert_eq!(KV_DECR_COLUMNS[0].name, "KV_DECR".to_lowercase());
-        assert_eq!(
-            KV_INCR_FLOAT_COLUMNS[0].name,
-            "KV_INCR_FLOAT".to_lowercase()
-        );
-        assert_eq!(KV_CAS_COLUMNS[0].name, "KV_CAS".to_lowercase());
-        assert_eq!(KV_GETSET_COLUMNS[0].name, "KV_GETSET".to_lowercase());
-        assert_eq!(TRANSFER_COLUMNS[0].name, "TRANSFER".to_lowercase());
-    }
-}
+#[path = "dispatch_tests.rs"]
+mod tests;

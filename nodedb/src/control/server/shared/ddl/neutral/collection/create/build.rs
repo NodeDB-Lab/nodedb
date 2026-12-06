@@ -214,7 +214,10 @@ pub async fn build_and_persist(
             bitemporal_flag,
             variant.default_strict,
         )
-        .map_err(|e| err("42601", e.to_string()))?;
+        .map_err(|e| match e {
+            nodedb_sql::SqlError::Unsupported { .. } => err("0A000", e.to_string()),
+            e => err("42601", e.to_string()),
+        })?;
     declare_hash_chain_columns(
         &mut collection_type,
         flags.iter().any(|f| f == "HASH_CHAIN"),
