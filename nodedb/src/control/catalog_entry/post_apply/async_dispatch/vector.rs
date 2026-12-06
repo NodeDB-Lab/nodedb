@@ -22,9 +22,11 @@
 //! materialized index therefore lands in the catalog row and reaches the cores
 //! at the next boot seed, which runs against unmaterialized state.
 //!
-//! Nothing here can propagate a failure: the catalog row is already
-//! committed. Every failed stage files a `Capture` instead, because a node
-//! silently missing an index is the defect this module exists to stop.
+//! The catalog row is already committed, so a core that refuses the change is
+//! not an error to the caller. Every failed stage files a `Capture` instead,
+//! because a node silently missing an index is the defect this module exists
+//! to stop. The one error is a shutdown that ends a core wait early: the
+//! applier then keeps the owed post-apply marker.
 
 use std::sync::Arc;
 
@@ -34,12 +36,13 @@ use crate::bridge::envelope::PhysicalPlan;
 use crate::control::server::dispatch_utils::{MintedRecords, RecordOwner, SentRecords};
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, Lsn, TenantId};
-use nodedb_physical::physical_plan::VectorOp;
 use nodedb_types::StoredVectorIndexParams;
 
 use super::core_fanout::{
     CoreFanout, DISPATCH_TIMEOUT, FanoutAnswers, fan_out, send_to_every_core,
 };
+use super::detached::until_shutdown;
+use super::vector_plans::{drop_index_plan, rebuild_plan, set_params_plan};
 
 /// The longest a parameter install waits for its cores to answer: the
 /// `SetParams` dispatch deadline, then the reshape's. Its record's window
@@ -80,55 +83,6 @@ enum PutStage {
     },
 }
 
-/// Build the `SetParams` plan the boot seed and the CREATE handler both
-/// reproduce, so runtime and restart install identical parameters.
-fn set_params_plan(entry: &StoredVectorIndexParams) -> PhysicalPlan {
-    PhysicalPlan::Vector(VectorOp::SetParams {
-        collection: nodedb_types::QualifiedCollection::new(
-            DatabaseId::new(entry.database_id),
-            &entry.collection,
-        ),
-        field_name: entry.field_name.clone(),
-        dim: entry.dim,
-        m: entry.m,
-        ef_construction: entry.ef_construction,
-        metric: entry.metric.clone(),
-        index_type: entry.index_type.clone(),
-        pq_m: entry.pq_m,
-        ivf_cells: entry.ivf_cells,
-        ivf_nprobe: entry.ivf_nprobe,
-    })
-}
-
-/// Build the in-place reshape plan for a core whose index already
-/// materialized, so it converges on the same graph shape a fresh core builds
-/// from `SetParams`.
-///
-/// `m0` is derived as `2 * m`, the ratio every other install path applies.
-fn rebuild_plan(entry: &StoredVectorIndexParams) -> PhysicalPlan {
-    PhysicalPlan::Vector(VectorOp::Rebuild {
-        collection: nodedb_types::QualifiedCollection::new(
-            DatabaseId::new(entry.database_id),
-            &entry.collection,
-        ),
-        field_name: entry.field_name.clone(),
-        m: entry.m,
-        m0: entry.m * 2,
-        ef_construction: entry.ef_construction,
-    })
-}
-
-/// Build the `DropIndex` plan for one index.
-fn drop_index_plan(database_id: u64, collection: &str, field_name: &str) -> PhysicalPlan {
-    PhysicalPlan::Vector(VectorOp::DropIndex {
-        collection: nodedb_types::QualifiedCollection::new(
-            DatabaseId::new(database_id),
-            collection,
-        ),
-        field_name: field_name.to_string(),
-    })
-}
-
 /// Install one vector index's build parameters on this node: append the redo
 /// record, then bring every core to the committed parameters.
 ///
@@ -138,20 +92,44 @@ fn drop_index_plan(database_id: u64, collection: &str, field_name: &str) -> Phys
 /// dispatch deadline passed. Cores still working then are waited for by the
 /// task.
 ///
-/// The single-node DDL handlers call this directly, where no applier runs and
-/// the post-apply lane never fires.
-pub async fn put_async(entry: StoredVectorIndexParams, shared: Arc<SharedState>) {
+/// # Errors
+///
+/// The node shut down before the cores answered, or the install task ended.
+/// The applier then keeps the owed post-apply marker, and boot delivers the
+/// entry again.
+pub async fn put_async(
+    entry: StoredVectorIndexParams,
+    shared: Arc<SharedState>,
+) -> crate::Result<()> {
     let (ready_tx, ready_rx) = oneshot::channel();
     tokio::spawn(install_params(entry, shared, ready_tx));
-    if ready_rx.await.is_err() {
-        tracing::error!("the vector index install task ended before it reported");
+    ready_rx
+        .await
+        .unwrap_or_else(|_| Err(unreported("install")))
+}
+
+/// The error for a task that ended without reporting.
+fn unreported(what: &str) -> crate::Error {
+    crate::Error::Internal {
+        detail: format!("the vector index {what} task ended before it reported"),
+    }
+}
+
+/// The error for a wait that shutdown ended before the caller could move on.
+fn shut_down(what: &str, target: &IndexTarget<'_>) -> crate::Error {
+    crate::Error::Internal {
+        detail: format!(
+            "the node shut down before every core answered the vector index {what} on \
+             '{}' field '{}'",
+            target.collection, target.field_name
+        ),
     }
 }
 
 async fn install_params(
     entry: StoredVectorIndexParams,
     shared: Arc<SharedState>,
-    ready: oneshot::Sender<()>,
+    ready: oneshot::Sender<crate::Result<()>>,
 ) {
     let target = IndexTarget::of(&entry);
     let plan = set_params_plan(&entry);
@@ -168,32 +146,57 @@ async fn install_params(
     // answers, and an aborted task holds it.
     let sent = send_to_every_core(&shared, &fanout(&target), &plan);
     let minted = SentRecords::sent(minted);
-    let set_params = sent.answers(&fanout(&target)).await;
-    let stage = if set_params.pending.is_empty() {
+    // Both dispatch deadlines run under the shutdown race. A shutdown drops
+    // the window, which holds its records.
+    let first = async {
+        let set_params = sent.answers(&fanout(&target)).await;
+        if !set_params.pending.is_empty() {
+            return Err(PutStage::SetParams(set_params));
+        }
         let refused = set_params.refused;
         if refused.is_empty() {
-            minted.settle();
-            // The caller can be gone. The install completes either way.
-            let _ = ready.send(());
-            return;
+            return Ok((refused, Vec::new()));
         }
         // Every refused core already holds a materialized index, which only
         // the in-place reshape reaches. A core that took `SetParams` answers
         // this with `NotFound` and stays on the parameters it accepted.
         let rebuild = fan_out(&shared, &fanout(&target), &rebuild_plan(&entry)).await;
         if rebuild.pending.is_empty() {
-            close_put(&target, refused, rebuild.refused, minted);
-            let _ = ready.send(());
+            Ok((refused, rebuild.refused))
+        } else {
+            Err(PutStage::Rebuild { refused, rebuild })
+        }
+    };
+    let stage = match until_shutdown(shared.shutdown.subscribe(), first).await {
+        None => {
+            // The caller can be gone.
+            let _ = ready.send(Err(shut_down("install", &target)));
             return;
         }
-        PutStage::Rebuild { refused, rebuild }
-    } else {
-        PutStage::SetParams(set_params)
+        Some(Ok((refused, reshaped))) => {
+            close_put(&target, refused, reshaped, minted);
+            // The caller can be gone. The install completes either way.
+            let _ = ready.send(Ok(()));
+            return;
+        }
+        Some(Err(stage)) => stage,
     };
     // Cores outlived the dispatch deadline. The caller moves on while this
     // task waits for their final answers.
-    let _ = ready.send(());
-    finish_put(&shared, &entry, stage, minted).await;
+    let _ = ready.send(Ok(()));
+    let reshape_unsent = matches!(stage, PutStage::SetParams(_));
+    let rest = finish_put(&shared, &entry, stage, minted);
+    let ended = until_shutdown(shared.shutdown.subscribe(), rest).await;
+    if ended.is_none() && reshape_unsent {
+        // The owed marker is already cleared, and boot restores a
+        // checkpointed index with its old parameters.
+        let error = crate::Error::Internal {
+            detail: "shutdown ended the SetParams wait: a core that refused it keeps its \
+                     old graph shape until the index is rebuilt"
+                .to_string(),
+        };
+        report(&error, "set_params_shutdown", &target);
+    }
 }
 
 /// Resolve a handed-off parameter install once every core answered.
@@ -250,13 +253,17 @@ fn close_put(
 ///
 /// Runs in a task the caller does not own, and returns once every core
 /// answered or the dispatch deadline passed, as [`put_async`] does.
+///
+/// # Errors
+///
+/// As [`put_async`]. The drop record is durable before any such error.
 pub async fn delete_async(
     database_id: u64,
     tenant_id: u64,
     collection: String,
     field_name: String,
     shared: Arc<SharedState>,
-) {
+) -> crate::Result<()> {
     let (ready_tx, ready_rx) = oneshot::channel();
     tokio::spawn(drop_index(
         IndexName {
@@ -268,9 +275,7 @@ pub async fn delete_async(
         shared,
         ready_tx,
     ));
-    if ready_rx.await.is_err() {
-        tracing::error!("the vector index drop task ended before it reported");
-    }
+    ready_rx.await.unwrap_or_else(|_| Err(unreported("drop")))
 }
 
 /// An owned index name, for the task that drops the index.
@@ -281,7 +286,11 @@ struct IndexName {
     field_name: String,
 }
 
-async fn drop_index(name: IndexName, shared: Arc<SharedState>, ready: oneshot::Sender<()>) {
+async fn drop_index(
+    name: IndexName,
+    shared: Arc<SharedState>,
+    ready: oneshot::Sender<crate::Result<()>>,
+) {
     let target = IndexTarget {
         database_id: name.database_id,
         tenant_id: name.tenant_id,
@@ -314,12 +323,21 @@ async fn drop_index(name: IndexName, shared: Arc<SharedState>, ready: oneshot::S
     // answers, and an aborted task holds it.
     let sent = send_to_every_core(&shared, &fanout(&target), &plan);
     let minted = SentRecords::sent(minted);
-    let answers = sent.answers(&fanout(&target)).await;
+    let answered = fanout(&target);
+    let first = sent.answers(&answered);
+    let Some(answers) = until_shutdown(shared.shutdown.subscribe(), first).await else {
+        let _ = ready.send(Err(shut_down("drop", &target)));
+        return;
+    };
     // Cores still working past the deadline answer later. The caller moves
     // on while this task waits for their final answers.
-    let _ = ready.send(());
-    let refused = answers.into_final_refusals().await;
-    close_drop(&target, refused, minted);
+    let _ = ready.send(Ok(()));
+    // Shutdown ends the wait, and the dropped window holds its record.
+    let rest = async {
+        let refused = answers.into_final_refusals().await;
+        close_drop(&target, refused, minted);
+    };
+    until_shutdown(shared.shutdown.subscribe(), rest).await;
 }
 
 /// Close a drop's window from the cores that did not drop the index.
@@ -383,111 +401,4 @@ fn report(error: &crate::Error, stage: &'static str, target: &IndexTarget<'_>) {
         target.collection,
         target.field_name,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stored() -> StoredVectorIndexParams {
-        StoredVectorIndexParams {
-            database_id: 7,
-            tenant_id: 3,
-            collection: "documents".to_string(),
-            field_name: "embedding".to_string(),
-            dim: 384,
-            metric: "l2".to_string(),
-            m: 32,
-            ef_construction: 400,
-            index_type: "hnsw_pq".to_string(),
-            pq_m: 8,
-            ivf_cells: 64,
-            ivf_nprobe: 16,
-            modification_hlc: nodedb_types::Hlc::ZERO,
-        }
-    }
-
-    /// Every build parameter the catalog row carries reaches the plan. A field
-    /// dropped here is a follower index built with a different shape than the
-    /// node that ran the statement.
-    #[test]
-    fn set_params_plan_carries_every_stored_parameter() {
-        let entry = stored();
-        let PhysicalPlan::Vector(VectorOp::SetParams {
-            collection,
-            field_name,
-            dim,
-            m,
-            ef_construction,
-            metric,
-            index_type,
-            pq_m,
-            ivf_cells,
-            ivf_nprobe,
-        }) = set_params_plan(&entry)
-        else {
-            panic!("set_params_plan must build a VectorOp::SetParams");
-        };
-        assert_eq!(collection.as_str(), "7/documents");
-        assert_eq!(field_name, "embedding");
-        assert_eq!(dim, 384);
-        assert_eq!(m, 32);
-        assert_eq!(ef_construction, 400);
-        assert_eq!(metric, "l2");
-        assert_eq!(index_type, "hnsw_pq");
-        assert_eq!(pq_m, 8);
-        assert_eq!(ivf_cells, 64);
-        assert_eq!(ivf_nprobe, 16);
-    }
-
-    /// The reshape plan carries the committed HNSW shape, with `m0` at the
-    /// `2 * m` ratio every other install path applies. A core reshaped to a
-    /// different ratio diverges from one that seeds from the same row at boot.
-    #[test]
-    fn rebuild_plan_carries_the_committed_hnsw_shape() {
-        let entry = stored();
-        let PhysicalPlan::Vector(VectorOp::Rebuild {
-            collection,
-            field_name,
-            m,
-            m0,
-            ef_construction,
-        }) = rebuild_plan(&entry)
-        else {
-            panic!("rebuild_plan must build a VectorOp::Rebuild");
-        };
-        assert_eq!(collection.as_str(), "7/documents");
-        assert_eq!(field_name, "embedding");
-        assert_eq!(m, 32);
-        assert_eq!(m0, 64);
-        assert_eq!(ef_construction, 400);
-    }
-
-    /// The drop plan targets the same `(database, collection, field)` the
-    /// create plan installed, so it removes what the create built.
-    #[test]
-    fn drop_index_plan_targets_the_created_index() {
-        let entry = stored();
-        let PhysicalPlan::Vector(VectorOp::DropIndex {
-            collection,
-            field_name,
-        }) = drop_index_plan(entry.database_id, &entry.collection, &entry.field_name)
-        else {
-            panic!("drop_index_plan must build a VectorOp::DropIndex");
-        };
-        assert_eq!(collection.as_str(), "7/documents");
-        assert_eq!(field_name, "embedding");
-    }
-
-    /// An unnamed vector field keys on the empty string, matching
-    /// `CoreLoop::vector_index_key`'s default-field slot.
-    #[test]
-    fn an_unnamed_field_keeps_the_empty_field_slot() {
-        let PhysicalPlan::Vector(VectorOp::DropIndex { field_name, .. }) =
-            drop_index_plan(DatabaseId::DEFAULT.as_u64(), "documents", "")
-        else {
-            panic!("drop_index_plan must build a VectorOp::DropIndex");
-        };
-        assert!(field_name.is_empty());
-    }
 }

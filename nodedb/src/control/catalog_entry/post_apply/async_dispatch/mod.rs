@@ -25,6 +25,9 @@ pub mod collection;
 pub mod continuous_aggregate;
 mod core_fanout;
 pub mod crdt_compact;
+pub(super) mod detached;
+#[cfg(test)]
+mod detached_tests;
 mod dispatcher;
 pub mod materialized_view;
 pub mod move_tenant;
@@ -32,5 +35,6 @@ pub mod spatial_ref_sys;
 pub mod synonym_group;
 pub mod text_index;
 pub mod vector;
+mod vector_plans;
 
 pub use dispatcher::run_post_apply_async_side_effects;
