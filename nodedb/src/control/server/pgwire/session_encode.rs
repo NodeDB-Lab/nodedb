@@ -17,3 +17,14 @@ pub fn status_byte(state: &TransactionState) -> u8 {
         TransactionState::Failed => b'E',
     }
 }
+
+/// PostgreSQL `ReadyForQuery` status enum for a session transaction state.
+pub fn transaction_status(
+    state: TransactionState,
+) -> pgwire::messages::response::TransactionStatus {
+    match state {
+        TransactionState::Idle => pgwire::messages::response::TransactionStatus::Idle,
+        TransactionState::InBlock => pgwire::messages::response::TransactionStatus::Transaction,
+        TransactionState::Failed => pgwire::messages::response::TransactionStatus::Error,
+    }
+}
