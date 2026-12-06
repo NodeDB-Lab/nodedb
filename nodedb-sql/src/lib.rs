@@ -208,6 +208,10 @@ impl SqlCatalog for SessionTrackingCatalog<'_> {
         self.inner.crs_context()
     }
 
+    fn is_describing(&self) -> bool {
+        self.inner.is_describing()
+    }
+
     fn session_context(&self) -> SessionEvalContext {
         self.inner.session_context()
     }
