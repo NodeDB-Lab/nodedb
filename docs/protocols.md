@@ -52,7 +52,7 @@ SELECT * FROM users WHERE age > 30;
 
 ```rust
 // Rust SDK — dispatches a native VectorSearch opcode; no SQL parsing
-client.vector_search("articles", &query_vector, 10, None).await?;
+client.vector_search("articles", &query_vector, 10, None, None).await?;
 
 // Equivalent SQL (goes through DataFusion):
 // SEARCH articles USING VECTOR(embedding, ARRAY[0.1, ...], 10);
@@ -62,11 +62,11 @@ Both paths produce the same `PhysicalPlan` and execute on the same Data Plane. S
 
 ```rust
 // SQL mode — flexible, any query, fast development
-let rows = client.sql("SELECT * FROM users WHERE age > 30 ORDER BY name").await?;
+let result = client.execute_sql("SELECT * FROM users WHERE age > 30 ORDER BY name", &[]).await?;
 
 // Native mode — typed methods, skip SQL parsing, maximum throughput
-let user = client.get("users", "u1").await?;
-client.put("users", "u1", &doc).await?;
+let user = client.document_get("users", "u1").await?;
+client.document_put("users", doc).await?;
 ```
 
 Use SQL for complex queries, ad-hoc exploration, and rapid prototyping. Use native methods for hot-path CRUD, vector search, and high-throughput ingest where parsing overhead matters.
@@ -296,7 +296,7 @@ The native protocol defines a distinct opcode per operation across all engines (
 - `SpatialScan` (0x19) — Spatial range query
 - `DocumentGet`, `DocumentUpdate`, `DocumentBulkInsert` — Document operations
 
-The full opcode set is defined by the protocol specification. SDKs expose these via typed methods (`client.get()`, `client.vector_search()`, etc.); direct opcode construction is rarely needed.
+The full opcode set is defined by the protocol specification. SDKs expose these via typed methods (`client.document_get()`, `client.vector_search()`, etc.); direct opcode construction is rarely needed.
 
 ## TLS
 

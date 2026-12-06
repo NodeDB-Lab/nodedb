@@ -136,7 +136,7 @@ Description=NodeDB
 After=network.target
 
 [Service]
-Type=simple
+Type=notify
 User=nodedb
 Group=nodedb
 ExecStart=/usr/local/bin/nodedb --config /etc/nodedb/nodedb.toml
@@ -167,10 +167,7 @@ cargo install cargo-nextest --locked  # one-time
 cargo nextest run --all-features
 ```
 
-Requires Rust 1.94+ and Linux (the Data Plane uses io_uring). The build produces two binaries:
-
-- `target/release/nodedb` — the database server
-- `target/release/ndb` — the terminal client
+Requires Rust 1.96+ and Linux (the Data Plane uses io_uring). The build produces the server binary at `target/release/nodedb`. Install the `ndb` terminal client separately from [nodedb-cli](https://github.com/NodeDB-Lab/nodedb-cli).
 
 ## Start the Server (from source)
 
@@ -734,7 +731,7 @@ An env override still wins over an expanded value for the same field.
 ### With the `ndb` CLI
 
 ```bash
-./target/release/ndb -w
+ndb -w
 ```
 
 `ndb` connects to `127.0.0.1:6433` as user `nodedb`. The server runs in password mode by default, and `ndb` sends no password unless given `-w`, which prompts for it. Set `NDB_PASSWORD` to skip the prompt. `NDB_USER` and `NDB_DATABASE` set the user and database.
@@ -757,11 +754,11 @@ The `nodedb-client` crate connects over the NDB protocol (port 6433). One connec
 
 ```rust
 // SQL — same as psql/HTTP, full query support
-let rows = client.sql("SELECT * FROM users WHERE age > 30").await?;
+let result = client.execute_sql("SELECT * FROM users WHERE age > 30", &[]).await?;
 
 // Native — typed methods, skip SQL parsing for hot paths
-let user = client.get("users", "u1").await?;
-client.put("users", "u1", &doc).await?;
+let user = client.document_get("users", "u1").await?;
+client.document_put("users", doc).await?;
 ```
 
 Use SQL for complex queries and rapid prototyping. Use native methods for high-throughput CRUD and ingest where parsing overhead matters. The same dual-mode access is available via `nodedb-lite-ffi` (iOS/Android) and `nodedb-lite-wasm` (WASM/browser).
