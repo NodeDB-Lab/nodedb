@@ -22,6 +22,9 @@ pub(super) fn is_dsl_statement(sql: &str) -> bool {
     if is_transaction_control_sql(sql) {
         return true;
     }
+    if nodedb_sql::classify_discard(sql).is_some() {
+        return true;
+    }
     let upper = sql.trim().to_uppercase();
     // `SEARCH ... USING VECTOR(...)` is preprocessor-rewritten into canonical
     // SELECT and goes through plan_sql like any other SELECT. Only the FUSION
@@ -152,6 +155,10 @@ mod tests {
     #[test]
     fn transaction_control_routes_through_execute_sql() {
         for sql in [
+            "COMMIT AND CHAIN",
+            "END AND CHAIN",
+            "ROLLBACK AND CHAIN",
+            "ABORT AND CHAIN",
             "BEGIN",
             "begin;",
             "START TRANSACTION",
@@ -179,6 +186,23 @@ mod tests {
             assert!(
                 is_transaction_control_sql(sql),
                 "{sql} must pass the aborted-block Parse gate"
+            );
+        }
+        for sql in [
+            "DISCARD ALL",
+            "/* c */ DISCARD  ALL;",
+            "discard plans",
+            "DISCARD SEQUENCES",
+            "DISCARD TEMP",
+            "discard temporary",
+        ] {
+            assert!(
+                is_dsl_statement(sql),
+                "{sql} must route through execute_sql"
+            );
+            assert!(
+                !is_transaction_control_sql(sql),
+                "{sql} must remain blocked by the aborted-block Parse gate"
             );
         }
         assert!(!is_dsl_statement("SELECT 1"));

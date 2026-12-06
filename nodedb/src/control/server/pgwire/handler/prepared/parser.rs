@@ -128,6 +128,7 @@ impl NodeDbQueryParser {
         sql: &str,
         identity: &crate::control::security::identity::AuthenticatedIdentity,
         database_id: crate::types::DatabaseId,
+        client_encoding: &str,
         emitter: &ArcAuditEmitter,
     ) -> PgWireResult<Result<(), crate::Error>> {
         // Parse and Execute preserve RETURNING in the SQL AST.
@@ -135,6 +136,7 @@ impl NodeDbQueryParser {
         let sql_for_planning = substitute_placeholders_with_null(sql_without_on_deny);
         let query_ctx =
             crate::control::planner::context::QueryContext::for_state_with_lease(&self.state);
+        query_ctx.set_client_encoding(client_encoding);
         // Parse plans against this selected database, including RLS
         // variables — `for_database` stamps `database_id` through the single
         // lockstep path and runs scope-grant enrichment.
@@ -197,19 +199,22 @@ impl NodeDbQueryParser {
     /// what a name resolves to.
     fn build_catalog(
         &self,
-        tenant_id: u64,
+        identity: &crate::control::security::identity::AuthenticatedIdentity,
         database_id: crate::types::DatabaseId,
+        client_encoding: &str,
     ) -> crate::control::planner::catalog_adapter::OriginCatalog {
         // Describe plans the statement without executing it: sequence
         // functions resolve to their type, and no counter advances.
         crate::control::planner::catalog_adapter::OriginCatalog::new(
             Arc::clone(&self.state.credentials),
             self.state.array_catalog.clone(),
-            tenant_id,
+            identity.tenant_id.as_u64(),
             database_id,
             Some(Arc::clone(&self.state.retention_policy_registry)),
         )
         .with_sequence_registry(Arc::clone(&self.state.sequence_registry))
+        .with_session_users(&identity.username, &identity.username)
+        .with_client_encoding(client_encoding)
         .describing()
     }
 
@@ -347,7 +352,7 @@ impl QueryParser for NodeDbQueryParser {
 
         // Transaction control has no plan and no parameters. Execute routes
         // it to the session handlers in `execute_sql`.
-        if is_transaction_control_sql(sql) {
+        if is_transaction_control_sql(sql) || nodedb_sql::classify_discard(sql).is_some() {
             return Ok(Some(ParsedStatement {
                 sql: sql.to_owned(),
                 param_types: Vec::new(),
@@ -371,8 +376,12 @@ impl QueryParser for NodeDbQueryParser {
         // A DSL or NodeDB DDL statement has no plan at Parse: Execute routes
         // it to its own dispatcher. Any other statement plans at Execute as it
         // plans here, so a parse-analysis error reports now, as in PostgreSQL.
+        let client_encoding = self
+            .sessions
+            .get_parameter(self.session_id, "client_encoding")
+            .unwrap_or_else(|| "UTF8".to_owned());
         let can_infer_schema = match self
-            .authorize_plannable_sql(sql, &identity, database_id, &emitter)
+            .authorize_plannable_sql(sql, &identity, database_id, &client_encoding, &emitter)
             .await?
         {
             Ok(()) => true,
@@ -393,7 +402,7 @@ impl QueryParser for NodeDbQueryParser {
         // planning. The unplannable branch still needs it: inference resolves
         // `WHERE col = $1` from the catalog whether or not the statement as a
         // whole can be planned.
-        let catalog = self.build_catalog(identity.tenant_id.as_u64(), database_id);
+        let catalog = self.build_catalog(&identity, database_id, &client_encoding);
         let (param_types, result_columns) = if can_infer_schema {
             self.try_infer_types(sql, types, &catalog, database_id, identity.tenant_id)
         } else {

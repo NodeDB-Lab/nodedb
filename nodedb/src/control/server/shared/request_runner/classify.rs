@@ -88,26 +88,22 @@ pub(crate) fn statement_opens_implicit_txn(sql: &str) -> bool {
 
 /// Whether `sql` resets session state (`USE DATABASE` or `DISCARD ALL`).
 pub(crate) fn is_session_reset_statement(sql: &str) -> bool {
+    if is_discard_all(sql) {
+        return true;
+    }
     let words = unquoted_words(sql);
     matches!(
         (
             words.first().map(String::as_str),
             words.get(1).map(String::as_str)
         ),
-        (Some("USE"), Some("DATABASE")) | (Some("DISCARD"), Some("ALL"))
+        (Some("USE"), Some("DATABASE"))
     )
 }
 
 /// Whether `sql` is `DISCARD ALL`.
 pub(crate) fn is_discard_all(sql: &str) -> bool {
-    let words = unquoted_words(sql);
-    matches!(
-        (
-            words.first().map(String::as_str),
-            words.get(1).map(String::as_str)
-        ),
-        (Some("DISCARD"), Some("ALL"))
-    )
+    nodedb_sql::classify_discard(sql) == Some(nodedb_sql::DiscardTarget::All)
 }
 
 /// Whether `sql` looks like a pure DML write with no `SELECT` read clause
@@ -176,6 +172,16 @@ mod tests {
         assert!(statement_opens_implicit_txn(
             "WITH cte AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM cte"
         ));
+    }
+
+    #[test]
+    fn discard_classification_handles_comments_and_spacing() {
+        assert!(is_discard_all("DISCARD ALL"));
+        assert!(is_discard_all("/* reset */ discard\n  all ;"));
+        assert!(is_session_reset_statement("/* x */ DISCARD  ALL"));
+        assert!(is_session_reset_statement("/* x */ USE DATABASE d2"));
+        assert!(!is_discard_all("DISCARD PLANS"));
+        assert!(!is_session_reset_statement("DISCARD PLANS"));
     }
 
     #[test]

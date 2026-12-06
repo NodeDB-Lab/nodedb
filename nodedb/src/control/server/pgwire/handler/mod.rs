@@ -8,6 +8,7 @@ mod core;
 mod current_setting;
 mod cursor_cmds;
 mod cursor_query;
+mod discard;
 mod dispatch;
 mod dispatch_clone_read;
 mod facet;

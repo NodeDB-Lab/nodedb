@@ -18,7 +18,9 @@ use nodedb_sql::txn_control::{TxnControl, classify as classify_txn_control};
 use super::sql_admin::{handle_explain, handle_set_sql, handle_show_sql, is_session_show};
 use super::sql_planned::execute_planned;
 use super::streaming::SqlOutcome;
-use super::transaction::{handle_begin, handle_commit, handle_rollback};
+use super::transaction::{
+    handle_begin, handle_commit, handle_commit_chain, handle_rollback, handle_rollback_chain,
+};
 use super::transaction_savepoint::{
     handle_release_savepoint, handle_rollback_to_savepoint, handle_savepoint,
 };
@@ -137,17 +139,8 @@ async fn handle_sql_inner(
         // string stored over the parameter.
         return resp(handle_reset(ctx, seq, rest.trim()));
     }
-    if upper == "DISCARD ALL" {
-        // Recreate only disposable session state. The authenticated database
-        // binding belongs to the connection and must survive the reset.
-        let database_id = ctx.sessions.get_current_database(ctx.peer_addr);
-        ctx.sessions.remove(ctx.peer_addr);
-        ctx.sessions.ensure_session(*ctx.peer_addr);
-        if let Some(database_id) = database_id {
-            ctx.sessions
-                .set_current_database(ctx.peer_addr, database_id);
-        }
-        return resp(NativeResponse::status_row(seq, "DISCARD ALL"));
+    if let Some(target) = nodedb_sql::classify_discard(sql_trimmed) {
+        return resp(handle_discard(ctx, seq, target));
     }
 
     // Every statement that can inspect or mutate database state must pass the
@@ -207,6 +200,34 @@ async fn handle_sql_inner(
     outcome
 }
 
+/// Run one `DISCARD` statement against the connection's session store.
+pub(super) fn handle_discard(
+    ctx: &DispatchCtx<'_>,
+    seq: u64,
+    target: nodedb_sql::DiscardTarget,
+) -> NativeResponse {
+    match target {
+        nodedb_sql::DiscardTarget::All => {
+            if ctx.sessions.transaction_state(ctx.peer_addr) != TransactionState::Idle {
+                ctx.sessions.fail_transaction(ctx.peer_addr);
+                return error_to_native(
+                    seq,
+                    &crate::Error::NotInTransactionBlock {
+                        statement: "DISCARD ALL".to_owned(),
+                    },
+                );
+            }
+            ctx.sessions
+                .unlisten_all_channels(ctx.peer_addr, &ctx.state.notify_bus);
+            ctx.sessions.reset_session(ctx.peer_addr);
+        }
+        nodedb_sql::DiscardTarget::Plans => ctx.sessions.clear_plan_cache(ctx.peer_addr),
+        nodedb_sql::DiscardTarget::Sequences => ctx.sessions.clear_sequence_values(ctx.peer_addr),
+        nodedb_sql::DiscardTarget::Temp => ctx.sessions.clear_temp_tables(ctx.peer_addr),
+    }
+    NativeResponse::status_row(seq, target.command_tag())
+}
+
 /// Run one classified transaction-control statement.
 pub(super) async fn handle_txn_control(
     ctx: &DispatchCtx<'_>,
@@ -216,7 +237,9 @@ pub(super) async fn handle_txn_control(
     match control {
         TxnControl::Begin(modes) => handle_begin(ctx, seq, &modes),
         TxnControl::Commit => handle_commit(ctx, seq).await,
+        TxnControl::CommitChain => handle_commit_chain(ctx, seq).await,
         TxnControl::Rollback => handle_rollback(ctx, seq).await,
+        TxnControl::RollbackChain => handle_rollback_chain(ctx, seq).await,
         TxnControl::Savepoint(name) => handle_savepoint(ctx, seq, &name).await,
         TxnControl::Release(name) => handle_release_savepoint(ctx, seq, &name),
         TxnControl::RollbackTo(name) => handle_rollback_to_savepoint(ctx, seq, &name).await,

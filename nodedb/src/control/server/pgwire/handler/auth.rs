@@ -108,6 +108,7 @@ pub(super) fn resolve_session_identity<C: ClientInfo>(
     // transaction can reclaim its Data-Plane staging overlays. DISCARD ALL
     // reconstructs Trust's base authenticated identity after it has released
     // any overlays.
+    sessions.set_base_tenant_id(*session_id, authenticated_identity.tenant_id);
     sessions.set_identity(*session_id, identity.clone());
 
     Ok(identity)
