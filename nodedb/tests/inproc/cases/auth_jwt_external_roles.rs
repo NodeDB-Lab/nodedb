@@ -37,15 +37,15 @@ fn signed_jwt_fixture(roles: &[&str], is_superuser: bool) -> (String, String) {
     use rsa::signature::{SignatureEncoding, Signer};
     use rsa::traits::PublicKeyParts;
 
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let private_key =
-        rsa::RsaPrivateKey::new(&mut rng, 1024).expect("RSA fixture key generation must succeed");
-    let public_key = rsa::RsaPublicKey::from(&private_key);
+        rsa::PrivateKey::new(&mut rng, 1024).expect("RSA fixture key generation must succeed");
+    let public_key = rsa::PublicKey::from(&private_key);
     let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     let jwks = format!(
         r#"{{"keys":[{{"kty":"RSA","kid":"external-role-boundary","alg":"RS256","use":"sig","n":"{}","e":"{}"}}]}}"#,
-        encode(&public_key.n().to_bytes_be()),
-        encode(&public_key.e().to_bytes_be()),
+        encode(&public_key.n().as_ref().to_be_bytes_trimmed_vartime()),
+        encode(&public_key.e().to_be_bytes_trimmed_vartime()),
     );
     let roles = roles
         .iter()
@@ -65,7 +65,7 @@ fn signed_jwt_fixture(roles: &[&str], is_superuser: bool) -> (String, String) {
         .as_bytes(),
     );
     let signing_input = format!("{header}.{payload}");
-    let signing_key = SigningKey::<sha2::Sha256>::new(private_key);
+    let signing_key = SigningKey::<sha2_011::Sha256>::new(private_key);
     let signature: rsa::pkcs1v15::Signature = signing_key.sign(signing_input.as_bytes());
 
     (
