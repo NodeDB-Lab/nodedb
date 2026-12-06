@@ -125,6 +125,7 @@ mod install_snapshot_multi_core;
 mod install_snapshot_multi_core_fault;
 mod kafka_sink_single_owner;
 mod kv_atomic_autocommit_replicates;
+mod kv_resolved_write_from_non_leader;
 mod kv_ttl_reap_converges;
 mod learner_cleanup;
 mod linearizable_read_leadership;

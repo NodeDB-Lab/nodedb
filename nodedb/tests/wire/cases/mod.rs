@@ -356,6 +356,7 @@ mod reindex_concurrent;
 mod request_of_mixed_verbs;
 mod resp_auth_admission;
 mod resp_auth_lockout;
+mod resp_governed_write;
 mod resp_scan_redacted_primary_key;
 mod restart_after_soft_drop;
 mod restart_refused_write_not_resurrected;
