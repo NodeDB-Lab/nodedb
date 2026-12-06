@@ -109,39 +109,43 @@ mod tests {
     #[test]
     fn columnar_update_and_delete_classify_returning_rows_when_slotted() {
         let collection = QualifiedCollection::new(DatabaseId::DEFAULT, "metrics");
-        for (returning, expected_kind, expected_verb) in [
-            (ret(), PlanKind::ReturningRows, Some("UPDATE")),
-            (None, PlanKind::DmlResult("UPDATE"), None),
-        ] {
-            let op = ColumnarOp::Update {
-                collection: collection.clone(),
-                filters: Vec::new(),
-                updates: Vec::new(),
-                system_from: None,
-                rls_write_check: RlsWriteCheck::NoPolicyApplies,
-                system_time: SystemTimeScope::Current,
-                returning,
-                rls_filters: Vec::new(),
-            };
-            assert_eq!(describe_columnar(&op), expected_kind);
-            assert_eq!(returning_verb_columnar(&op), expected_verb);
-        }
+        let make_update = |returning| ColumnarOp::Update {
+            collection: collection.clone(),
+            filters: Vec::new(),
+            updates: Vec::new(),
+            system_from: None,
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            system_time: SystemTimeScope::Current,
+            returning,
+            rls_filters: Vec::new(),
+        };
+        let op = make_update(ret());
+        assert!(matches!(describe_columnar(&op), PlanKind::ReturningRows));
+        assert_eq!(returning_verb_columnar(&op), Some("UPDATE"));
+        let op = make_update(None);
+        assert!(matches!(
+            describe_columnar(&op),
+            PlanKind::DmlResult("UPDATE")
+        ));
+        assert_eq!(returning_verb_columnar(&op), None);
 
-        for (returning, expected_kind, expected_verb) in [
-            (ret(), PlanKind::ReturningRows, Some("DELETE")),
-            (None, PlanKind::DmlResult("DELETE"), None),
-        ] {
-            let op = ColumnarOp::Delete {
-                collection: collection.clone(),
-                filters: Vec::new(),
-                system_from: None,
-                rls_write_check: RlsWriteCheck::NoPolicyApplies,
-                system_time: SystemTimeScope::Current,
-                returning,
-                rls_filters: Vec::new(),
-            };
-            assert_eq!(describe_columnar(&op), expected_kind);
-            assert_eq!(returning_verb_columnar(&op), expected_verb);
-        }
+        let make_delete = |returning| ColumnarOp::Delete {
+            collection: collection.clone(),
+            filters: Vec::new(),
+            system_from: None,
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            system_time: SystemTimeScope::Current,
+            returning,
+            rls_filters: Vec::new(),
+        };
+        let op = make_delete(ret());
+        assert!(matches!(describe_columnar(&op), PlanKind::ReturningRows));
+        assert_eq!(returning_verb_columnar(&op), Some("DELETE"));
+        let op = make_delete(None);
+        assert!(matches!(
+            describe_columnar(&op),
+            PlanKind::DmlResult("DELETE")
+        ));
+        assert_eq!(returning_verb_columnar(&op), None);
     }
 }

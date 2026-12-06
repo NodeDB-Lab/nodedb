@@ -329,8 +329,8 @@ mod tests {
     use crate::bridge::scan_filter::ScanFilter;
     use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
     use crate::data::executor::handlers::columnar_write::ColumnarInsertParams;
-    use crate::data::executor::handlers::document::config::CollectionConfig;
     use crate::data::executor::response_codec::RowsPayload;
+    use crate::engine::document::store::CollectionConfig;
     use nodedb_physical::physical_plan::{
         ColumnarInsertIntent, ReturningColumns, ReturningItem, ReturningSpec,
     };
