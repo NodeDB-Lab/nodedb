@@ -2,7 +2,7 @@
 
 //! Rekey the evaluated entries of one SELECT list beside a star.
 
-use nodedb_sql::types::{Projection, SortKey, SqlExpr, WindowSpec};
+use nodedb_sql::types::{JoinType, Projection, SortKey, SqlExpr, SqlPlan, WindowSpec};
 
 use super::key::{computed_display_name, computed_row_key};
 
@@ -152,6 +152,34 @@ pub(super) fn rekey_lateral_inner(projection: &mut [Projection]) -> RowKeys {
         keys.push((old, key));
     }
     keys
+}
+
+/// Whether `side` is the inner `Scan` of an equi-correlated LATERAL hash join.
+///
+/// Only that shape reads every stored field of `side` while exposing
+/// `side`'s `projection` under LATERAL aliases (`rekey_lateral_inner` /
+/// `lateral_inner_tail`). Subquery joins (`Semi`, `Anti*`, `Scalar*`) and
+/// bounded, sorted, distinct, or windowed scans emit their own `projection`.
+pub(in crate::control::planner) fn is_lateral_hash_inner(
+    join_type: JoinType,
+    side: &SqlPlan,
+) -> bool {
+    matches!(join_type, JoinType::Inner | JoinType::Left)
+        && matches!(
+            side,
+            SqlPlan::Scan {
+                alias: Some(_),
+                projection,
+                sort_keys,
+                limit: None,
+                offset: 0,
+                distinct: false,
+                window_functions,
+                ..
+            } if !projection.is_empty()
+                && sort_keys.is_empty()
+                && window_functions.is_empty()
+        )
 }
 
 #[cfg(test)]

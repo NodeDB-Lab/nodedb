@@ -13,16 +13,50 @@ use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 use super::super::convert::{ConvertContext, convert_one, db_qualified};
 use super::super::expr::{sql_expr_to_bridge_expr, sql_expr_to_bridge_expr_qualified};
 
+/// Whether `plan` is a plain current-state user-collection scan with no
+/// tail clauses, so a `HashJoin` can scan it directly by collection name.
+///
+/// A scan carrying `LIMIT`, `OFFSET`, `ORDER BY`, `DISTINCT`, window
+/// functions, computed projections, temporal scope, provider source, or a
+/// transaction-snapshot read must be converted and embedded as a child plan so
+/// those clauses run before the join matches rows.
+fn is_plain_by_name_scan(plan: &SqlPlan, ctx: &ConvertContext) -> bool {
+    let SqlPlan::Scan {
+        projection,
+        sort_keys,
+        limit,
+        offset,
+        distinct,
+        window_functions,
+        temporal,
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    !plan_is_provider(plan)
+        && !temporal.is_temporal()
+        && !ctx.reads_txn_snapshot
+        && limit.is_none()
+        && *offset == 0
+        && sort_keys.is_empty()
+        && !*distinct
+        && window_functions.is_empty()
+        && !super::plan::has_computed_projection(projection)
+}
+
 /// Convert a join-side sub-plan to an optional embedded `PhysicalPlan`.
 ///
-/// Plain `Scan` and `PointGet` sides are handled via `left_collection` /
+/// Plain `Scan` (current-state, no limit/offset/sort/distinct/windows/computed
+/// projections) and `PointGet` sides are handled via `left_collection` /
 /// `right_collection` on the parent `HashJoin`, so they return `None` here.
 ///
-/// For any other sub-plan (a nested join, an aggregate, etc.) we convert it
-/// to a physical plan. If the result is a sharded source it is wrapped in
-/// `Exchange{Broadcast}` so the coordinator gathers it to the coordinator
-/// and embeds it as the inline build-side input.  Constant / catalog
-/// `ProviderScan` inputs are embedded directly without Exchange.
+/// For any other sub-plan (a bounded/sorted/distinct/windowed/computed scan, a
+/// nested join, an aggregate, etc.) we convert it to a physical plan. If the
+/// result is a sharded source or collection-homed it is wrapped in
+/// `Exchange{Broadcast}` so the coordinator gathers it and embeds it as the
+/// inline input. Constant / catalog `ProviderScan` inputs are embedded directly
+/// without Exchange.
 pub(in crate::control::planner::sql_plan_convert) fn inline_join_side(
     plan: &SqlPlan,
     tenant_id: TenantId,
@@ -39,17 +73,7 @@ pub(in crate::control::planner::sql_plan_convert) fn inline_join_side(
     if matches!(plan, SqlPlan::PointGet { .. }) {
         return Ok(None);
     }
-    // Plain current-state user-collection scan side: handled via the parent
-    // HashJoin's `left_collection` / `right_collection` by name. Catalog
-    // scans fall through to conversion so we embed their ProviderScan. A scan
-    // under `FOR SYSTEM_TIME` / `FOR VALID_TIME`, or inside a transaction
-    // block that reads its snapshot, is converted and embedded too, since
-    // only the engine scan carries the system-time scope.
-    if let SqlPlan::Scan { temporal, .. } = plan
-        && !plan_is_provider(plan)
-        && !temporal.is_temporal()
-        && !ctx.reads_txn_snapshot
-    {
+    if is_plain_by_name_scan(plan, ctx) {
         return Ok(None);
     }
 
@@ -108,12 +132,9 @@ pub(in crate::control::planner::sql_plan_convert) fn join_side_collection(
 ) -> String {
     let database_id = ctx.database_id;
     // An input-sourced join side carries no routing collection; its rows come
-    // from `left_input` / `right_input`. A temporal scan side, and every scan
-    // side of a transaction snapshot read, is embedded (see
-    // `inline_join_side`), so it names no collection either.
-    if let SqlPlan::Scan { temporal, .. } = plan
-        && (temporal.is_temporal() || ctx.reads_txn_snapshot)
-    {
+    // from `left_input` / `right_input`. Any scan side that `inline_join_side`
+    // converts and embeds names no collection here either.
+    if matches!(plan, SqlPlan::Scan { .. }) && !is_plain_by_name_scan(plan, ctx) {
         return String::new();
     }
     match extract_collection_name(plan) {

@@ -49,6 +49,25 @@ pub(super) fn plan_exists_subquery(
         temporal,
     )?;
 
+    // A correlated EXISTS evaluates per outer row. A global OFFSET cannot skip
+    // rows per correlation group without per-group ranking; FETCH cannot bound
+    // per outer row either. A positive LIMIT with no OFFSET tests at least one
+    // match per group, which gives the same result with no global LIMIT (leaving
+    // a global LIMIT 1 would drop matches for every other outer row). LIMIT 0
+    // always matches zero rows globally and per group.
+    let drop_positive_limit = if body.is_correlated() {
+        super::correlated_side::refuse_fetch(subquery, SubqueryForm::Exists)?;
+        let (limit, offset) = super::correlated_side::query_bounds(subquery)?;
+        if offset > 0 {
+            return Err(SqlError::FeatureNotSupported {
+                detail: "OFFSET inside EXISTS that reads the outer query is not supported".into(),
+            });
+        }
+        limit.is_some_and(|n| n >= 1)
+    } else {
+        false
+    };
+
     // EXISTS discards the projected values. The conversion still runs so a
     // column the inner SELECT list names but no relation declares is rejected.
     let nested = body.local_scope.clone().nested_in(outer.clone());
@@ -58,6 +77,7 @@ pub(super) fn plan_exists_subquery(
         subquery,
         select,
         body.local_conjuncts,
+        drop_positive_limit,
         catalog,
         functions,
         temporal,
@@ -83,6 +103,7 @@ fn plan_local_query(
     subquery: &ast::Query,
     select: &ast::Select,
     local_conjuncts: Vec<ast::Expr>,
+    drop_positive_limit: bool,
     catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
     temporal: crate::TemporalScope,
@@ -99,5 +120,8 @@ fn plan_local_query(
 
     let mut inner_query = subquery.clone();
     *inner_query.body = SetExpr::Select(Box::new(inner_select));
+    if drop_positive_limit {
+        inner_query.limit_clause = None;
+    }
     plan_query(&inner_query, catalog, functions, temporal)
 }

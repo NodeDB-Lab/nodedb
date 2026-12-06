@@ -147,8 +147,14 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
         tenant_id,
         ctx,
     } = p;
+    let right_tail = super::join_side::lateral_inner_tail(*join_type, right);
+    let right_for_scan = super::join_side::lateral_inner_scan_all_fields(*join_type, right);
     let mut left_collection = super::super::aggregate::join_side_collection(left, p.ctx);
-    let mut right_collection = super::super::aggregate::join_side_collection(right, p.ctx);
+    let mut right_collection = if right_tail.is_some() {
+        String::new()
+    } else {
+        super::super::aggregate::join_side_collection(&right_for_scan, p.ctx)
+    };
     // RAW (non-db-qualified) names for the cost-model stats lookup: `ANALYZE`
     // keys its persisted column stats by the bare collection name, so the
     // shuffle cost model must look them up by the same raw name (not the
@@ -194,22 +200,16 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
     };
     // A LATERAL inner side that evaluates entries joins through a tail that
     // adds each entry's value to the stored row.
-    let right_tail = super::join_side::lateral_inner_tail(right);
     let right_input = match &right_tail {
         Some(tail) => Some(super::join_side::embedded_side(tail, tenant_id, ctx)?),
         None if super::join_side::reads_lateral_rows(right) => {
             Some(super::join_side::embedded_side(right, tenant_id, ctx)?)
         }
-        None => super::super::aggregate::inline_join_side(right, tenant_id, ctx)?,
+        None => super::super::aggregate::inline_join_side(&right_for_scan, tenant_id, ctx)?,
     };
-    // An embedded side reads its rows from its input and names no routing
-    // collection, as an embedded temporal side does.
-    if right_tail.is_some() {
-        right_collection.clear();
-    }
 
     let mut left_scan_filters = side_scan_filters(left, left_input.is_some())?;
-    let mut right_scan_filters = side_scan_filters(right, right_input.is_some())?;
+    let mut right_scan_filters = side_scan_filters(&right_for_scan, right_input.is_some())?;
 
     // RIGHT JOIN → swap sides and convert to LEFT JOIN.
     let mut on_keys = on.to_vec();
@@ -242,18 +242,19 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
     // Analyze join children for selective-predicate bitmap pushdown.
     // The analysis runs on the *original* (pre-swap) children since it inspects
     // SqlPlan shape. After the RIGHT→LEFT swap, we swap the resulting hints too.
-    let bitmap_hints = nodedb_sql::planner::bitmap_emit::hashjoin::analyze_join_sides(left, right);
+    let bitmap_hints =
+        nodedb_sql::planner::bitmap_emit::hashjoin::analyze_join_sides(left, &right_for_scan);
     let (mut raw_left_bm, mut raw_right_bm) = (bitmap_hints.left, bitmap_hints.right);
-    // A side the coordinator materializes reads its rows from its embedded
-    // plan, so no index bitmap narrows it.
-    if super::join_side::reads_lateral_rows(left) {
-        raw_left_bm = None;
-    }
-    if right_tail.is_some() || super::join_side::reads_lateral_rows(right) {
-        raw_right_bm = None;
-    }
     if join_type.as_str() == "right" {
         std::mem::swap(&mut raw_left_bm, &mut raw_right_bm);
+    }
+    // A side with an embedded input reads its rows from that plan, so no index
+    // bitmap narrows it.
+    if left_input.is_some() {
+        raw_left_bm = None;
+    }
+    if right_input.is_some() {
+        raw_right_bm = None;
     }
     let db_id = p.ctx.database_id;
     let left_bitmap = raw_left_bm.and_then(|h| bitmap_hint_to_plan(&h, db_id));
@@ -540,5 +541,524 @@ mod tests {
         assert!(!shuffle_supports_join_tail(&[], &[1], &[], &[]));
         assert!(!shuffle_supports_join_tail(&[], &[], &[1], &[]));
         assert!(!shuffle_supports_join_tail(&[], &[], &[], &[1]));
+    }
+
+    fn scan_for_engine(collection: &str, engine: EngineType) -> SqlPlan {
+        SqlPlan::Scan {
+            collection: collection.to_string(),
+            alias: Some(collection.to_string()),
+            engine,
+            filters: Vec::new(),
+            projection: vec![nodedb_sql::types::Projection::Column("id".into())],
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            window_functions: Vec::new(),
+            temporal: nodedb_sql::TemporalScope::default(),
+        }
+    }
+
+    fn unwrap_hash_join(plan: &PhysicalPlan) -> &QueryOp {
+        let mut cur = plan;
+        if let PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp { child, .. })) = cur {
+            cur = child.as_ref();
+        }
+        match cur {
+            PhysicalPlan::Query(op @ QueryOp::HashJoin { .. }) => op,
+            other => panic!("expected HashJoin (possibly under Exchange), got {other:?}"),
+        }
+    }
+
+    fn unwrap_broadcast(plan: &PhysicalPlan) -> &PhysicalPlan {
+        match plan {
+            PhysicalPlan::Query(QueryOp::Exchange(ExchangeOp {
+                child,
+                mode: ExchangeMode::Broadcast,
+            })) => child.as_ref(),
+            other => panic!("expected Exchange::Broadcast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_in_subquery_scan_keeps_by_name_join_side() {
+        for engine in [
+            EngineType::DocumentStrict,
+            EngineType::DocumentSchemaless,
+            EngineType::Columnar,
+            EngineType::KeyValue,
+        ] {
+            let join = SqlPlan::Join {
+                left: Box::new(scan_for_engine("outer_t", engine)),
+                right: Box::new(scan_for_engine("inner_t", engine)),
+                on: vec![("id".into(), "id".into())],
+                join_type: JoinType::Semi,
+                condition: None,
+                limit: None,
+                projection: Vec::new(),
+                filters: Vec::new(),
+            };
+            let tasks = convert_one(&join, TenantId::new(1), &context()).expect("converts");
+            let QueryOp::HashJoin {
+                left_collection,
+                right_collection,
+                left_input,
+                right_input,
+                ..
+            } = unwrap_hash_join(&tasks[0].plan)
+            else {
+                unreachable!()
+            };
+            assert!(left_input.is_none(), "{engine:?}");
+            assert!(right_input.is_none(), "{engine:?}");
+            assert_eq!(left_collection.as_str(), "outer_t", "{engine:?}");
+            assert_eq!(right_collection.as_str(), "inner_t", "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_sorted_distinct_and_computed_scan_sides_embed_into_hash_join() {
+        use nodedb_sql::types::{
+            CompareOp, Filter, FilterExpr, Projection, SortKey, SqlExpr, SqlValue, WindowSpec,
+        };
+        let n_col = SqlExpr::Column {
+            table: None,
+            name: "n".into(),
+        };
+        let sort_key = SortKey {
+            expr: n_col.clone(),
+            ascending: false,
+            nulls_first: false,
+        };
+        let eq_filter = Filter {
+            expr: FilterExpr::Comparison {
+                field: "tag".into(),
+                op: CompareOp::Eq,
+                value: SqlValue::String("x".into()),
+            },
+        };
+        let window_spec = WindowSpec {
+            function: "row_number".into(),
+            args: Vec::new(),
+            partition_by: Vec::new(),
+            order_by: vec![sort_key.clone()],
+            alias: "rn".into(),
+            frame: Default::default(),
+        };
+
+        for engine in [
+            EngineType::DocumentStrict,
+            EngineType::DocumentSchemaless,
+            EngineType::Columnar,
+            EngineType::KeyValue,
+        ] {
+            // 1. LIMIT 1 + single equality filter (verifies right_bitmap cleared too).
+            let mut right_limited = scan_for_engine("w", engine);
+            if let SqlPlan::Scan {
+                filters,
+                limit,
+                sort_keys,
+                ..
+            } = &mut right_limited
+            {
+                *filters = vec![eq_filter.clone()];
+                *limit = Some(1);
+                *sort_keys = vec![sort_key.clone()];
+            }
+            let join = SqlPlan::Join {
+                left: Box::new(scan_for_engine("w", EngineType::DocumentStrict)),
+                right: Box::new(right_limited),
+                on: vec![("id".into(), "id".into())],
+                join_type: JoinType::AntiNullAware,
+                condition: None,
+                limit: None,
+                projection: Vec::new(),
+                filters: Vec::new(),
+            };
+            let tasks = convert_one(&join, TenantId::new(1), &context()).expect("converts");
+            let QueryOp::HashJoin {
+                left_collection,
+                right_collection,
+                left_input,
+                right_input,
+                right_bitmap,
+                right_scan_filters,
+                ..
+            } = unwrap_hash_join(&tasks[0].plan)
+            else {
+                unreachable!()
+            };
+            assert!(left_input.is_none());
+            assert_eq!(left_collection.as_str(), "w");
+            assert!(
+                right_collection.as_str().is_empty(),
+                "{engine:?}: embedded side names no collection"
+            );
+            assert!(
+                right_bitmap.is_none(),
+                "{engine:?}: embedded side carries no bitmap hint"
+            );
+            assert!(right_scan_filters.is_empty());
+            let embedded = unwrap_broadcast(
+                right_input
+                    .as_deref()
+                    .expect("limited Scan must embed right_input"),
+            );
+            match embedded {
+                PhysicalPlan::Document(DocumentOp::Scan {
+                    limit: 1,
+                    sort_keys,
+                    ..
+                }) => assert_eq!(sort_keys.len(), 1),
+                PhysicalPlan::Columnar(ColumnarOp::Scan {
+                    limit: 1,
+                    sort_keys,
+                    ..
+                }) => assert_eq!(sort_keys.len(), 1),
+                PhysicalPlan::Kv(KvOp::Scan {
+                    count: 1,
+                    sort_keys,
+                    ..
+                }) => assert_eq!(sort_keys.len(), 1),
+                other => panic!("{engine:?}: unexpected embedded plan {other:?}"),
+            }
+
+            // 2. OFFSET > 0 + DISTINCT + LIMIT 0 + window + aliased projection.
+            for kind in ["limit_zero", "offset_distinct", "window", "computed"] {
+                let mut side = scan_for_engine("w", engine);
+                if let SqlPlan::Scan {
+                    limit,
+                    offset,
+                    distinct,
+                    window_functions,
+                    projection,
+                    ..
+                } = &mut side
+                {
+                    match kind {
+                        "limit_zero" => *limit = Some(0),
+                        "offset_distinct" => {
+                            *offset = 2;
+                            *distinct = true;
+                        }
+                        "window" => *window_functions = vec![window_spec.clone()],
+                        "computed" => {
+                            *projection = vec![Projection::Computed {
+                                expr: n_col.clone(),
+                                alias: "x".into(),
+                            }];
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let join = SqlPlan::Join {
+                    left: Box::new(scan_for_engine("outer_t", engine)),
+                    right: Box::new(side),
+                    on: vec![("id".into(), "id".into())],
+                    join_type: JoinType::Semi,
+                    condition: None,
+                    limit: None,
+                    projection: Vec::new(),
+                    filters: Vec::new(),
+                };
+                let tasks = convert_one(&join, TenantId::new(1), &context()).expect("converts");
+                let QueryOp::HashJoin {
+                    right_collection,
+                    right_input,
+                    ..
+                } = unwrap_hash_join(&tasks[0].plan)
+                else {
+                    unreachable!()
+                };
+                assert!(right_collection.as_str().is_empty(), "{engine:?}/{kind}");
+                assert!(right_input.is_some(), "{engine:?}/{kind}");
+            }
+        }
+
+        // Verify Columnar/KV OFFSET+DISTINCT routes through embedded PostProcess.
+        for engine in [EngineType::Columnar, EngineType::KeyValue] {
+            let mut side = scan_for_engine("w", engine);
+            if let SqlPlan::Scan {
+                offset,
+                distinct,
+                limit,
+                ..
+            } = &mut side
+            {
+                *offset = 2;
+                *distinct = true;
+                *limit = Some(1);
+            }
+            let join = SqlPlan::Join {
+                left: Box::new(scan_for_engine("outer_t", EngineType::DocumentStrict)),
+                right: Box::new(side),
+                on: vec![("id".into(), "id".into())],
+                join_type: JoinType::Semi,
+                condition: None,
+                limit: None,
+                projection: Vec::new(),
+                filters: Vec::new(),
+            };
+            let tasks = convert_one(&join, TenantId::new(1), &context()).expect("converts");
+            let QueryOp::HashJoin { right_input, .. } = unwrap_hash_join(&tasks[0].plan) else {
+                unreachable!()
+            };
+            let embedded = unwrap_broadcast(right_input.as_deref().expect("embedded"));
+            assert!(
+                matches!(
+                    embedded,
+                    PhysicalPlan::Query(QueryOp::PostProcess {
+                        offset: 2,
+                        distinct: true,
+                        limit: Some(1),
+                        ..
+                    })
+                ),
+                "{engine:?}: expected PostProcess, got {embedded:?}"
+            );
+        }
+
+        // Left side with LIMIT also embeds cleanly and clears left_collection + left_bitmap.
+        let mut left_limited = scan_for_engine("outer_t", EngineType::DocumentStrict);
+        if let SqlPlan::Scan { filters, limit, .. } = &mut left_limited {
+            *filters = vec![eq_filter];
+            *limit = Some(2);
+        }
+        let join = SqlPlan::Join {
+            left: Box::new(left_limited),
+            right: Box::new(scan_for_engine("w", EngineType::DocumentStrict)),
+            on: vec![("id".into(), "id".into())],
+            join_type: JoinType::Inner,
+            condition: None,
+            limit: None,
+            projection: Vec::new(),
+            filters: Vec::new(),
+        };
+        let tasks = convert_one(&join, TenantId::new(1), &context()).expect("converts");
+        let QueryOp::HashJoin {
+            left_collection,
+            left_input,
+            left_bitmap,
+            left_scan_filters,
+            ..
+        } = unwrap_hash_join(&tasks[0].plan)
+        else {
+            unreachable!()
+        };
+        assert!(left_collection.as_str().is_empty());
+        assert!(left_input.is_some());
+        assert!(left_bitmap.is_none());
+        assert!(left_scan_filters.is_empty());
+    }
+
+    #[test]
+    fn semi_join_with_aliased_column_or_distinct_computed_preserves_projection() {
+        use nodedb_sql::types::{BinaryOp, Projection, SortKey, SqlExpr, SqlValue};
+
+        let n_col = SqlExpr::Column {
+            table: None,
+            name: "n".into(),
+        };
+        let n_plus_one = SqlExpr::BinaryOp {
+            left: Box::new(n_col.clone()),
+            op: BinaryOp::Add,
+            right: Box::new(SqlExpr::Literal(SqlValue::Int(1))),
+        };
+        let id_as_k = Projection::Computed {
+            expr: SqlExpr::Column {
+                table: None,
+                name: "id".into(),
+            },
+            alias: "k".into(),
+        };
+
+        for engine in [
+            EngineType::DocumentStrict,
+            EngineType::DocumentSchemaless,
+            EngineType::Columnar,
+            EngineType::KeyValue,
+        ] {
+            for limited in [true, false] {
+                let mut right = scan_for_engine("w", engine);
+                if let SqlPlan::Scan {
+                    alias,
+                    projection,
+                    sort_keys,
+                    limit,
+                    ..
+                } = &mut right
+                {
+                    *alias = None;
+                    *projection = vec![id_as_k.clone()];
+                    if limited {
+                        *limit = Some(1);
+                        *sort_keys = vec![SortKey {
+                            expr: n_col.clone(),
+                            ascending: false,
+                            nulls_first: false,
+                        }];
+                    }
+                }
+                let join = SqlPlan::Join {
+                    left: Box::new(scan_for_engine("w", EngineType::DocumentStrict)),
+                    right: Box::new(right),
+                    on: vec![("id".into(), "k".into())],
+                    join_type: JoinType::Semi,
+                    condition: None,
+                    limit: None,
+                    projection: Vec::new(),
+                    filters: Vec::new(),
+                };
+                let tasks = convert_one(&join, TenantId::new(1), &context()).expect("converts");
+                let QueryOp::HashJoin {
+                    on,
+                    right_collection,
+                    right_input,
+                    ..
+                } = unwrap_hash_join(&tasks[0].plan)
+                else {
+                    unreachable!()
+                };
+                assert_eq!(on, [("id".to_string(), "k".to_string())], "{engine:?}");
+                assert!(right_collection.as_str().is_empty(), "{engine:?}");
+                let embedded = unwrap_broadcast(right_input.as_deref().expect("embedded"));
+                match embedded {
+                    PhysicalPlan::Document(DocumentOp::Scan {
+                        projection,
+                        computed_columns,
+                        ..
+                    }) => {
+                        assert!(projection.is_empty());
+                        assert!(!computed_columns.is_empty());
+                    }
+                    PhysicalPlan::Columnar(ColumnarOp::Scan {
+                        computed_columns, ..
+                    })
+                    | PhysicalPlan::Kv(KvOp::Scan {
+                        computed_columns, ..
+                    }) => assert!(!computed_columns.is_empty()),
+                    other => panic!("{engine:?}: unexpected embedded plan {other:?}"),
+                }
+            }
+
+            let mut distinct_right = scan_for_engine("w", engine);
+            if let SqlPlan::Scan {
+                alias,
+                projection,
+                sort_keys,
+                distinct,
+                offset,
+                limit,
+                ..
+            } = &mut distinct_right
+            {
+                *alias = None;
+                *projection = vec![Projection::Computed {
+                    expr: n_plus_one.clone(),
+                    alias: "v".into(),
+                }];
+                *sort_keys = vec![SortKey {
+                    expr: n_plus_one.clone(),
+                    ascending: true,
+                    nulls_first: false,
+                }];
+                *distinct = true;
+                *offset = 1;
+                *limit = Some(1);
+            }
+            let join = SqlPlan::Join {
+                left: Box::new(scan_for_engine("w", EngineType::DocumentStrict)),
+                right: Box::new(distinct_right),
+                on: vec![("n".into(), "v".into())],
+                join_type: JoinType::Semi,
+                condition: None,
+                limit: None,
+                projection: Vec::new(),
+                filters: Vec::new(),
+            };
+            let tasks = convert_one(&join, TenantId::new(1), &context()).expect("converts");
+            let QueryOp::HashJoin { right_input, .. } = unwrap_hash_join(&tasks[0].plan) else {
+                unreachable!()
+            };
+            let embedded = unwrap_broadcast(right_input.as_deref().expect("embedded"));
+            match (engine, embedded) {
+                (
+                    EngineType::DocumentStrict | EngineType::DocumentSchemaless,
+                    PhysicalPlan::Document(DocumentOp::Scan {
+                        distinct: true,
+                        offset: 1,
+                        limit: 1,
+                        computed_columns,
+                        ..
+                    }),
+                ) => assert!(!computed_columns.is_empty()),
+                (
+                    EngineType::Columnar | EngineType::KeyValue,
+                    PhysicalPlan::Query(QueryOp::PostProcess {
+                        projection,
+                        distinct: true,
+                        offset: 1,
+                        limit: Some(1),
+                        computed_columns,
+                        ..
+                    }),
+                ) => {
+                    assert_eq!(projection, ["v".to_string()]);
+                    assert!(!computed_columns.is_empty());
+                }
+                other => panic!("{engine:?}: unexpected plan {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn lateral_hash_join_with_column_alias_keeps_all_stored_fields() {
+        use nodedb_sql::types::{Projection, SqlExpr};
+
+        let mut join = lateral_join(ValidTime::Any);
+        if let SqlPlan::Join { right, .. } = &mut join
+            && let SqlPlan::Scan { projection, .. } = right.as_mut()
+        {
+            *projection = vec![Projection::Computed {
+                expr: SqlExpr::Column {
+                    table: None,
+                    name: "amount".into(),
+                },
+                alias: "a".into(),
+            }];
+        }
+
+        // Plain current-state scan stays by-name on the right side.
+        let tasks = convert_one(&join, TenantId::new(1), &context()).expect("converts");
+        let QueryOp::HashJoin {
+            right_collection,
+            right_input,
+            ..
+        } = unwrap_hash_join(&tasks[0].plan)
+        else {
+            unreachable!()
+        };
+        assert!(right_input.is_none());
+        assert_eq!(right_collection.as_str(), "inner_side");
+
+        // Under a transaction snapshot the embedded scan keeps every field.
+        let mut txn_ctx = context();
+        txn_ctx.reads_txn_snapshot = true;
+        let tasks = convert_one(&join, TenantId::new(1), &txn_ctx).expect("converts");
+        let QueryOp::HashJoin { right_input, .. } = unwrap_hash_join(&tasks[0].plan) else {
+            unreachable!()
+        };
+        let embedded = unwrap_broadcast(right_input.as_deref().expect("embedded"));
+        match embedded {
+            PhysicalPlan::Document(DocumentOp::Scan {
+                projection,
+                computed_columns,
+                ..
+            }) => {
+                assert!(projection.is_empty());
+                assert!(computed_columns.is_empty());
+            }
+            other => panic!("expected whole-row DocumentOp::Scan, got {other:?}"),
+        }
     }
 }
