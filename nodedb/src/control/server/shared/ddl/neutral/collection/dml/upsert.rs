@@ -152,7 +152,8 @@ async fn upsert_parsed(
     // EngineRules → sql_plan_convert. Multi-batch writes outside an open block
     // run in an implicit transaction so every batch commits or rolls back
     // together; multi-batch RETURNING is refused before any write runs.
-    let mut statements = fields_to_upsert_sqls(&parsed.coll_name, &rows);
+    let mut statements = fields_to_upsert_sqls(&parsed.coll_name, &rows)
+        .map_err(|error| DdlError::from_sql_error(error, tenant_id))?;
     if statements.len() > 1 && parsed.returning_clause.is_some() {
         return Err(ddl_err(
             "0A000",
@@ -268,7 +269,7 @@ mod tests {
         .expect("parses");
         let rows: Vec<HashMap<String, nodedb_types::Value>> =
             parsed.rows.into_iter().map(|r| r.fields).collect();
-        let sqls = super::fields_to_upsert_sqls("t", &rows);
+        let sqls = super::fields_to_upsert_sqls("t", &rows).expect("renders");
         assert_eq!(sqls.len(), 2);
         assert!(
             !sqls[0].contains("\"y\"") && !sqls[0].contains("NULL"),

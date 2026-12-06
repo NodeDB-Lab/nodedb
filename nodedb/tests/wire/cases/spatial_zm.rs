@@ -332,3 +332,77 @@ async fn st_3ddwithin_filters_through_the_index() {
     .await;
     assert!((d - 50.0).abs() < 1e-9, "{d}");
 }
+
+/// `UPSERT` writes a geometry into a spatial collection, on the first write
+/// and over an existing row.
+#[tokio::test]
+async fn upsert_writes_a_geometry_into_a_spatial_collection() {
+    let srv = TestServer::start().await;
+    srv.exec(
+        "CREATE COLLECTION ups_point (id TEXT PRIMARY KEY, location GEOMETRY SPATIAL_INDEX) \
+         WITH (engine='spatial')",
+    )
+    .await
+    .unwrap();
+    for (call, wkt) in [
+        ("ST_MakePoint(4, 4)", "POINT(4 4)"),
+        ("ST_MakePoint(5, 6)", "POINT(5 6)"),
+    ] {
+        srv.exec(&format!(
+            "UPSERT INTO ups_point (id, location) VALUES ('4', {call})"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("upsert {call}: {e}"));
+        let back = scalar(
+            &srv,
+            "SELECT ST_AsText(location) FROM ups_point WHERE id = '4'",
+        )
+        .await;
+        assert_eq!(back, wkt);
+    }
+}
+
+/// `UPSERT` keeps a geometry's SRID, Z and M in each engine.
+#[tokio::test]
+async fn upsert_keeps_geometry_srid_z_and_m() {
+    let srv = TestServer::start().await;
+    let ddl = [
+        (
+            "ups_doc",
+            "CREATE COLLECTION ups_doc WITH (engine='document_schemaless')",
+        ),
+        (
+            "ups_strict",
+            "CREATE COLLECTION ups_strict (id TEXT PRIMARY KEY, loc GEOMETRY) \
+             WITH (engine='document_strict')",
+        ),
+        (
+            "ups_columnar",
+            "CREATE COLLECTION ups_columnar (id TEXT PRIMARY KEY, loc GEOMETRY) \
+             WITH (engine='columnar')",
+        ),
+        (
+            "ups_spatial",
+            "CREATE COLLECTION ups_spatial (id TEXT PRIMARY KEY, loc GEOMETRY SPATIAL_INDEX) \
+             WITH (engine='spatial')",
+        ),
+    ];
+    for (name, create) in ddl {
+        srv.exec(create).await.unwrap();
+        srv.exec(&format!(
+            "UPSERT INTO {name} (id, loc) VALUES \
+             ('p', ST_GeomFromText('POINT ZM (1 2 3 4)', 32648))"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{name}: upsert: {e}"));
+        let back = scalar(
+            &srv,
+            &format!("SELECT ST_AsEWKT(loc) FROM {name} WHERE id = 'p'"),
+        )
+        .await;
+        assert_eq!(
+            back, "SRID=32648;POINT ZM (1 2 3 4)",
+            "{name} must keep the SRID, Z and M"
+        );
+    }
+}
