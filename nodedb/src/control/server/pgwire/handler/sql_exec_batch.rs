@@ -75,15 +75,17 @@ impl NodeDbPgHandler {
         stmt: &str,
         requested: &Format,
     ) -> PgWireResult<Vec<Response>> {
+        // Re-read any mid-batch SET TENANT or DISCARD ALL change to tenant_id.
+        let identity = self.sessions.effective_identity(session_id, identity);
         // Each statement runs under its own `statement_timeout`, as in
         // PostgreSQL 13+. A `SET statement_timeout` bounds the rest.
         let _statement_scope = self.enter_statement_deadline(session_id);
         // Each statement's DDL proposals carry that statement's own text.
-        let _audit = AuditScope::statement(identity, stmt);
+        let _audit = AuditScope::statement(&identity, stmt);
         if let Some(binding) = self.sessions.binding(session_id) {
             binding.set_statement_text(stmt);
         }
-        self.execute_single_sql(identity, session_id, stmt, requested)
+        self.execute_single_sql(&identity, session_id, stmt, requested)
             .await
     }
 
@@ -142,11 +144,12 @@ impl NodeDbPgHandler {
                 Err(error) => {
                     if opened_implicit {
                         pending_shard_reads::record_pending(&self.sessions, session_id);
+                        let effective = self.sessions.effective_identity(session_id, identity);
                         let dp = super::transaction_cmds::PgwireTxnDp { handler: self };
                         let _ = lifecycle::run_rollback(
                             &self.sessions,
                             session_id,
-                            identity,
+                            &effective,
                             &self.state,
                             &dp,
                         )
@@ -157,11 +160,12 @@ impl NodeDbPgHandler {
             }
         }
 
-        if opened_implicit
-            && self.sessions.transaction_state(session_id) != TransactionState::Idle
-            && let Err(commit_err) = self.commit_implicit_block(identity, session_id).await
+        if opened_implicit && self.sessions.transaction_state(session_id) != TransactionState::Idle
         {
-            return (all, Err(commit_err));
+            let effective = self.sessions.effective_identity(session_id, identity);
+            if let Err(commit_err) = self.commit_implicit_block(&effective, session_id).await {
+                return (all, Err(commit_err));
+            }
         }
         (all, Ok(()))
     }

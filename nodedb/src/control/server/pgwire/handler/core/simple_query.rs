@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::SinkExt;
+use futures::future::{Either, select};
 use futures::sink::Sink;
-use pgwire::api::query::SimpleQueryHandler;
+use pgwire::api::copy::{send_copy_both_response, send_copy_in_response, send_copy_out_response};
+use pgwire::api::query::{
+    SimpleQueryHandler, send_execution_response, send_query_response, send_ready_for_query,
+};
 use pgwire::api::results::Response;
-use pgwire::api::{ClientInfo, ClientPortalStore};
+use pgwire::api::store::PortalStore;
+use pgwire::api::{ClientInfo, ClientPortalStore, ConnectionHandle, PgWireConnectionState};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
+use pgwire::messages::response::EmptyQueryResponse;
+use pgwire::messages::simplequery::Query;
 
 use super::NodeDbPgHandler;
 use crate::control::server::pgwire::handler::in_flight::InFlightGuard;
@@ -17,13 +25,115 @@ use crate::control::server::pgwire::types::wire_type::TEXT_RESULTS;
 use crate::control::server::shared::session::TransactionState;
 use nodedb_sql::txn_control::{TxnControl, classify as classify_txn_control};
 
+impl NodeDbPgHandler {
+    async fn run_simple_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<bool>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if !matches!(client.state(), PgWireConnectionState::ReadyForQuery) {
+            return Err(PgWireError::NotReadyForQuery);
+        }
+
+        client.set_state(PgWireConnectionState::QueryInProgress);
+        let query_string = query.query;
+
+        if query_string.chars().all(|c| c == ';' || c.is_whitespace()) {
+            client
+                .feed(PgWireBackendMessage::EmptyQueryResponse(
+                    EmptyQueryResponse::new(),
+                ))
+                .await?;
+            return Ok(false);
+        }
+
+        let cancel_rx = match client.session_extensions().get::<Arc<ConnectionHandle>>() {
+            Some(handle) => Some(handle.start_query().await),
+            None => None,
+        };
+        let resp = if let Some(cancel_rx) = cancel_rx {
+            match select(self.do_query(client, &query_string), cancel_rx).await {
+                Either::Left((result, _)) => result,
+                Either::Right(_) => Err(PgWireError::QueryCanceled),
+            }
+        } else {
+            self.do_query(client, &query_string).await
+        }?;
+
+        for r in resp {
+            match r {
+                Response::EmptyQuery => {
+                    client
+                        .feed(PgWireBackendMessage::EmptyQueryResponse(
+                            EmptyQueryResponse::new(),
+                        ))
+                        .await?;
+                }
+                Response::Query(results) => {
+                    send_query_response(client, results, true).await?;
+                }
+                Response::Execution(tag)
+                | Response::TransactionStart(tag)
+                | Response::TransactionEnd(tag) => {
+                    send_execution_response(client, tag).await?;
+                }
+                Response::Error(e) => {
+                    client
+                        .feed(PgWireBackendMessage::ErrorResponse((*e).into()))
+                        .await?;
+                }
+                Response::CopyIn(result) => {
+                    send_copy_in_response(client, result).await?;
+                    client.set_state(PgWireConnectionState::CopyInProgress(false));
+                }
+                Response::CopyOut(result) => {
+                    send_copy_out_response(client, result).await?;
+                }
+                Response::CopyBoth(result) => {
+                    send_copy_both_response(client, result).await?;
+                    client.set_state(PgWireConnectionState::CopyInProgress(false));
+                }
+            }
+        }
+
+        Ok(matches!(
+            client.state(),
+            PgWireConnectionState::CopyInProgress(_)
+        ))
+    }
+}
+
 // ── SimpleQueryHandler ──────────────────────────────────────────────
 
 #[async_trait]
 impl SimpleQueryHandler for NodeDbPgHandler {
+    async fn on_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let outcome = self.run_simple_query(client, query).await;
+        self.apply_pending_wire_portal_clear(client);
+        if outcome.is_err() {
+            self.sessions.fail_transaction(self.session_id);
+        }
+        self.sync_client_txn_status(client);
+        let is_copy_in = outcome?;
+        if !is_copy_in {
+            client.set_state(PgWireConnectionState::ReadyForQuery);
+            send_ready_for_query(client, client.transaction_status()).await?;
+        }
+        Ok(())
+    }
+
     async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {

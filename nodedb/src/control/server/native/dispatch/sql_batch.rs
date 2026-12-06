@@ -168,15 +168,8 @@ async fn execute_one_session_stmt(
     if let Some(rest) = nodedb_types::strip_prefix_ascii_case_insensitive(sql_trimmed, "RESET ") {
         return handle_reset(ctx, seq, rest.trim());
     }
-    if upper == "DISCARD ALL" {
-        let database_id = ctx.sessions.get_current_database(ctx.peer_addr);
-        ctx.sessions.remove(ctx.peer_addr);
-        ctx.sessions.ensure_session(*ctx.peer_addr);
-        if let Some(database_id) = database_id {
-            ctx.sessions
-                .set_current_database(ctx.peer_addr, database_id);
-        }
-        return NativeResponse::status_row(seq, "DISCARD ALL");
+    if let Some(target) = nodedb_sql::classify_discard(sql_trimmed) {
+        return super::sql::handle_discard(ctx, seq, target);
     }
 
     let database_id = ctx.database_id();
@@ -252,7 +245,7 @@ fn is_native_session_stmt(sql: &str) -> bool {
     let upper = trimmed.to_uppercase();
     upper.starts_with("SET ")
         || upper.starts_with("RESET ")
-        || upper == "DISCARD ALL"
+        || nodedb_sql::classify_discard(trimmed).is_some()
         || (upper.starts_with("EXPLAIN ") && !upper.starts_with("EXPLAIN TIERS "))
         || (upper.starts_with("SHOW ") && is_session_show(&upper))
 }

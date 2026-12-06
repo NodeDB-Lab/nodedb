@@ -21,6 +21,7 @@ mod ddl_flush;
 mod ddl_reversal;
 pub mod ddl_rollback;
 pub mod deadline;
+mod discard;
 pub mod ephemeral_sequence;
 pub mod expand_pages;
 pub mod expander_stage;

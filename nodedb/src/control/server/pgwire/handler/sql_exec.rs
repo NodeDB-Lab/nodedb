@@ -16,8 +16,7 @@ use pgwire::api::portal::Format;
 use pgwire::api::results::{DataRowEncoder, QueryResponse, Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
-use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity};
-use crate::control::security::session_identity::stored_user_identity;
+use crate::control::security::identity::AuthenticatedIdentity;
 
 use super::super::types::text_field;
 use super::connection_admin;
@@ -36,8 +35,6 @@ impl NodeDbPgHandler {
         sql: &str,
         requested: &Format,
     ) -> PgWireResult<Vec<Response>> {
-        use super::super::types::error_to_sqlstate;
-
         let sql_trimmed = sql.trim();
         let upper = sql_trimmed.to_ascii_uppercase();
 
@@ -51,16 +48,39 @@ impl NodeDbPgHandler {
 
         if let Some(control) = classify_txn_control(sql_trimmed) {
             return match control {
-                TxnControl::Begin(modes) => self.handle_begin(session_id, &modes),
-                TxnControl::Commit => self.handle_commit(identity, session_id).await,
-                TxnControl::Rollback => self.handle_rollback(identity, session_id).await,
-                TxnControl::Savepoint(name) => {
-                    self.handle_savepoint(identity, session_id, &name).await
+                TxnControl::Begin(modes) => {
+                    let result = self.handle_begin(session_id, &modes);
+                    if result.is_err() {
+                        self.sessions.fail_transaction(session_id);
+                    }
+                    result
                 }
-                TxnControl::Release(name) => self.handle_release_savepoint(session_id, &name),
+                TxnControl::Commit => self.handle_commit(identity, session_id).await,
+                TxnControl::CommitChain => self.handle_commit_chain(identity, session_id).await,
+                TxnControl::Rollback => self.handle_rollback(identity, session_id).await,
+                TxnControl::RollbackChain => self.handle_rollback_chain(identity, session_id).await,
+                TxnControl::Savepoint(name) => {
+                    let result = self.handle_savepoint(identity, session_id, &name).await;
+                    if result.is_err() {
+                        self.sessions.fail_transaction(session_id);
+                    }
+                    result
+                }
+                TxnControl::Release(name) => {
+                    let result = self.handle_release_savepoint(session_id, &name);
+                    if result.is_err() {
+                        self.sessions.fail_transaction(session_id);
+                    }
+                    result
+                }
                 TxnControl::RollbackTo(name) => {
-                    self.handle_rollback_to_savepoint(identity, session_id, &name)
-                        .await
+                    let result = self
+                        .handle_rollback_to_savepoint(identity, session_id, &name)
+                        .await;
+                    if result.is_err() {
+                        self.sessions.fail_transaction(session_id);
+                    }
+                    result
                 }
             };
         }
@@ -74,8 +94,27 @@ impl NodeDbPgHandler {
             )));
         }
 
+        let result = self
+            .execute_non_txn_sql(identity, session_id, sql_trimmed, &upper, requested)
+            .await;
+        if result.is_err() {
+            self.sessions.fail_transaction(session_id);
+        }
+        result
+    }
+
+    async fn execute_non_txn_sql(
+        &self,
+        identity: &AuthenticatedIdentity,
+        session_id: SessionId,
+        sql_trimmed: &str,
+        upper: &str,
+        requested: &Format,
+    ) -> PgWireResult<Vec<Response>> {
+        use super::super::types::error_to_sqlstate;
+
         if let Some(result) =
-            self.try_handle_deferred_offset(identity, session_id, sql_trimmed, &upper)
+            self.try_handle_deferred_offset(identity, session_id, sql_trimmed, upper)
         {
             return result;
         }
@@ -133,11 +172,11 @@ impl NodeDbPgHandler {
         }
 
         if upper.starts_with("FETCH ") {
-            return self.handle_fetch(session_id, sql_trimmed, &upper);
+            return self.handle_fetch(session_id, sql_trimmed, upper);
         }
 
         if upper.starts_with("MOVE ") && !upper.starts_with("MOVE TENANT ") {
-            return self.handle_move(session_id, &upper);
+            return self.handle_move(session_id, upper);
         }
 
         if upper.starts_with("CLOSE ") {
@@ -240,43 +279,8 @@ impl NodeDbPgHandler {
             return Ok(vec![Response::Execution(Tag::new("RESET"))]);
         }
 
-        if upper == "DISCARD ALL" {
-            // Reset all mutable session state while retaining the identity
-            // established at authentication. First release any transaction
-            // staging overlays; dropping the session entry alone would lose
-            // their vShard/transaction identifiers and leak the overlays.
-            if self.sessions.transaction_state(session_id) != TransactionState::Idle {
-                self.handle_rollback(identity, session_id).await?;
-            }
-
-            // Rebuild the durable Trust identity only after overlay cleanup;
-            // while a transaction is active the session retains its effective
-            // identity so teardown targets the correct tenant's staging overlays.
-            let authenticated_identity =
-                if matches!(&self.auth_mode, crate::config::auth::AuthMode::Trust) {
-                    Some(
-                        stored_user_identity(&self.state, &identity.username, AuthMethod::Trust)
-                            .filter(|current_identity| current_identity.user_id == identity.user_id)
-                            .ok_or_else(|| {
-                                PgWireError::UserError(Box::new(ErrorInfo::new(
-                                    "FATAL".to_owned(),
-                                    "28000".to_owned(),
-                                    format!(
-                                        "trust auth: user '{}' does not exist",
-                                        identity.username
-                                    ),
-                                )))
-                            })?,
-                    )
-                } else {
-                    None
-                };
-            self.sessions.reset_session(session_id);
-            if let Some(authenticated_identity) = authenticated_identity {
-                self.sessions
-                    .set_identity(session_id, authenticated_identity);
-            }
-            return Ok(vec![Response::Execution(Tag::new("DISCARD ALL"))]);
+        if let Some(target) = nodedb_sql::classify_discard(sql_trimmed) {
+            return self.handle_discard(identity, session_id, target);
         }
 
         // ── Prepared statements ───────────────────────────────────────
@@ -389,7 +393,7 @@ impl NodeDbPgHandler {
         };
 
         if let Some(rewritten) =
-            super::super::system_functions::rewrite_purge_collection(sql_trimmed, &upper)
+            super::super::system_functions::rewrite_purge_collection(sql_trimmed, upper)
             && let Some(result) = crate::control::server::shared::ddl::dispatch(
                 &self.state,
                 identity,
@@ -446,14 +450,7 @@ impl NodeDbPgHandler {
         })?;
 
         let _request = self.state.tenant_request_guard(tenant_id);
-        let result = self
-            .execute_planned_sql(identity, sql_trimmed, tenant_id, session_id, requested)
-            .await;
-
-        if result.is_err() {
-            self.sessions.fail_transaction(session_id);
-        }
-
-        result
+        self.execute_planned_sql(identity, sql_trimmed, tenant_id, session_id, requested)
+            .await
     }
 }

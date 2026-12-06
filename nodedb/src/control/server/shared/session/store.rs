@@ -61,20 +61,6 @@ impl SessionStore {
             .or_insert_with(SessionEntry::legacy);
     }
 
-    /// Reset mutable state while preserving immutable typed-connection metadata.
-    ///
-    /// The admission permit carries over: it is connection capacity, not
-    /// session state, and the connection stays open across the reset. Dropping
-    /// it here frees the database and tenant slots of a live connection and
-    /// lets `DISCARD ALL` walk past `max_connections`.
-    pub fn reset_session(&self, id: impl Into<SessionId>) {
-        self.write_session(id, |session| {
-            let admission_permit = session.admission_permit.take();
-            *session = ConnSession::new();
-            session.admission_permit = admission_permit;
-        });
-    }
-
     /// Park a connection's scoped admission permit on its session.
     ///
     /// Returns `false` when no session is registered under `id`; the permit is

@@ -2,7 +2,7 @@
 
 //! Per-connection session state types.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -126,6 +126,8 @@ pub struct ConnSession {
     ///
     /// Mutable only via `USE DATABASE <name>`, which issues a full session reset.
     pub current_database: Option<DatabaseId>,
+    /// Authenticated tenant from connection login, preserved across `SET TENANT` and `DISCARD ALL`.
+    pub base_tenant_id: Option<TenantId>,
     /// Per-session tenant override applied only to superuser connections.
     ///
     /// `None` means queries route to the identity-bound tenant
@@ -242,6 +244,10 @@ pub struct ConnSession {
     /// SQL-level prepared statements: PREPARE name(types) AS query.
     /// Separate from pgwire wire-level prepared statements (managed by pgwire crate).
     pub prepared_stmts: super::prepared_cache::PreparedStatementCache,
+    /// Names of pgwire extended-protocol statements stored in `PortalStore` for this session.
+    pub wire_statements: HashSet<String>,
+    /// Set by `DISCARD ALL` so the pgwire outer loop clears portals and `wire_statements`.
+    pub pending_wire_portal_clear: bool,
     /// Temporary tables: per-session, auto-dropped on disconnect.
     pub temp_tables: super::temp_tables::TempTableRegistry,
     /// Per-session plan cache for prepared statement execution.
@@ -329,6 +335,7 @@ impl ConnSession {
             parameters: default_parameters(),
             tx_state: TransactionState::Idle,
             current_database: None,
+            base_tenant_id: None,
             effective_tenant_id: None,
             identity: None,
             tx_buffer: Vec::new(),
@@ -354,6 +361,8 @@ impl ConnSession {
             pending_publishes: Vec::new(),
             pending_notices: Vec::new(),
             prepared_stmts: super::prepared_cache::PreparedStatementCache::new(256),
+            wire_statements: HashSet::new(),
+            pending_wire_portal_clear: false,
             temp_tables: super::temp_tables::TempTableRegistry::new(),
             plan_cache: crate::control::server::shared::session::plan_cache::PlanCache::new(128),
             pending_sequence_reservations: Vec::new(),
