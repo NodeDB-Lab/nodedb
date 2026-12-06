@@ -22,12 +22,7 @@ pub(crate) fn try_document_index_lookup(
     engine: EngineType,
 ) -> Option<SqlPlan> {
     // Window functions force a full scan because `IndexedFetch` evaluates none.
-    // Plain DISTINCT also forces a full scan because `IndexedFetch` neither
-    // deduplicates projected values nor projects before OFFSET/LIMIT. A
-    // computed SELECT list moves DISTINCT, OFFSET, and LIMIT onto the
-    // wrapping `Subquery` tail, which does evaluate them after computing items.
-    let tail = computed_tail::needs_computed_tail(&params.projection);
-    if !params.window_functions.is_empty() || (params.distinct && !tail) {
+    if !params.window_functions.is_empty() {
         return None;
     }
     // A computed SELECT item runs in a tail over the fetched rows, so a sort
@@ -69,10 +64,11 @@ pub(crate) fn try_document_index_lookup(
         }
     }
 
-    // The indexed fetch evaluates no expression. A computed SELECT item
-    // runs in a tail over the fetched rows, and the tail takes the
-    // DISTINCT and row bound, which apply to the computed output.
-    let tail = computed_tail::needs_computed_tail(&params.projection);
+    // The indexed fetch evaluates neither expressions nor DISTINCT. When the
+    // query has a computed SELECT item or DISTINCT, a wrapping `Subquery` tail
+    // runs over the fetched rows and applies DISTINCT, OFFSET, and LIMIT.
+    let computed = computed_tail::needs_computed_tail(&params.projection);
+    let tail = computed || params.distinct;
     let bounds = computed_tail::TailBounds {
         distinct: params.distinct,
         limit: params.limit,
@@ -90,16 +86,31 @@ pub(crate) fn try_document_index_lookup(
         sort_keys: params.sort_keys.clone(),
         limit: if tail { None } else { params.limit },
         offset: if tail { 0 } else { params.offset },
-        distinct: !tail && params.distinct,
+        distinct: false,
         window_functions: params.window_functions.clone(),
         case_insensitive: idx.case_insensitive,
         temporal: params.temporal,
     });
-    Some(computed_tail::with_computed_tail(
-        lookup,
-        &params.projection,
-        bounds,
-    ))
+    if computed {
+        Some(computed_tail::with_computed_tail(
+            lookup,
+            &params.projection,
+            bounds,
+        ))
+    } else if params.distinct {
+        Some(SqlPlan::Subquery {
+            input: Box::new(lookup),
+            filters: Vec::new(),
+            projection: params.projection.clone(),
+            window_functions: Vec::new(),
+            sort_keys: Vec::new(),
+            offset: bounds.offset,
+            distinct: true,
+            limit: bounds.limit,
+        })
+    } else {
+        Some(lookup)
+    }
 }
 
 /// An equality conjunct that a `Ready` secondary index answers.
@@ -436,14 +447,19 @@ mod tests {
             Some(SqlPlan::DocumentIndexLookup(_))
         ));
 
-        // Plain SELECT DISTINCT declines index lookup so Scan deduplicates before LIMIT.
-        assert!(
+        // Plain SELECT DISTINCT keeps the index lookup and moves DISTINCT + LIMIT onto the tail.
+        assert!(matches!(
             try_document_index_lookup(
                 &params(true, vec![Projection::Column("cat".into())]),
                 EngineType::DocumentStrict,
-            )
-            .is_none()
-        );
+            ),
+            Some(SqlPlan::Subquery {
+                input,
+                distinct: true,
+                limit: Some(2),
+                ..
+            }) if matches!(*input, SqlPlan::DocumentIndexLookup(ref plan) if !plan.distinct && plan.limit.is_none() && plan.offset == 0)
+        ));
 
         // Computed projection routes DISTINCT + LIMIT onto the wrapping Subquery tail.
         let computed = Projection::Computed {
