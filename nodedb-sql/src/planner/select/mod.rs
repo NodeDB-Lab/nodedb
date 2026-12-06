@@ -37,6 +37,7 @@ pub(crate) use cte_catalog::CteCatalog;
 pub(crate) use derived_output::rekey_join_output;
 pub use entry::{plan_query, plan_statement_query};
 pub(crate) use grouped_scalars::{GroupedScalars, plan_grouped_scalars};
+pub(crate) use helpers::convert_where_to_filters_with_catalog;
 pub use helpers::{
     convert_projection, convert_where_to_filters, extract_float, extract_func_args,
     extract_string_literal, qualified_name,

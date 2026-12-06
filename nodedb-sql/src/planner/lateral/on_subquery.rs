@@ -19,7 +19,7 @@ use sqlparser::ast;
 use super::predicate_walk::{conjuncts, holds_subquery};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::select::{convert_where_to_filters, wrap_subquery_joins_filtered};
+use crate::planner::select::{convert_where_to_filters_with_catalog, wrap_subquery_joins_filtered};
 use crate::planner::subquery::scalar::{scalar_side_body, scalar_value_key, working_side_body};
 use crate::planner::subquery::scalar_correlated::scalar_present_key;
 use crate::planner::subquery::{SubqueryExtraction, SubqueryJoin, extract_subqueries};
@@ -87,7 +87,7 @@ impl OnSubqueryScope<'_> {
             self.temporal,
         )?;
         let filters = match &remaining_where {
-            Some(expr) => convert_where_to_filters(expr, &where_scope)?,
+            Some(expr) => convert_where_to_filters_with_catalog(expr, &where_scope, self.catalog)?,
             None => Vec::new(),
         };
         Ok((joins, filters))

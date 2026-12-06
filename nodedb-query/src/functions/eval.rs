@@ -8,10 +8,12 @@ use nodedb_types::Value;
 use crate::expr::EvalError;
 
 use super::{
-    array, conditional, datetime, fts, id, json, math, string, system, text_chunk, types, vector,
+    array, conditional, datetime, fts, id, json, math, string,
+    system::{self, SessionEvalContext},
+    text_chunk, types, vector,
 };
 
-/// Evaluate a scalar function call.
+/// Evaluate a scalar function call using default session metadata.
 ///
 /// A `NULL` argument gives `Ok(Value::Null)` (SQL NULL propagation). These
 /// calls fail instead:
@@ -29,6 +31,16 @@ use super::{
 ///
 /// Geo functions resolve SRIDs through `crs`.
 pub fn eval_function(name: &str, args: &[Value], crs: &CrsContext<'_>) -> Result<Value, EvalError> {
+    eval_function_with_session(name, args, crs, &SessionEvalContext::default())
+}
+
+/// Evaluate a scalar function call with explicit session metadata.
+pub fn eval_function_with_session(
+    name: &str,
+    args: &[Value],
+    crs: &CrsContext<'_>,
+    session: &SessionEvalContext,
+) -> Result<Value, EvalError> {
     if let Some(r) = string::try_eval(name, args) {
         return r;
     }
@@ -56,7 +68,7 @@ pub fn eval_function(name: &str, args: &[Value], crs: &CrsContext<'_>) -> Result
     if let Some(r) = fts::try_eval_fts(name, args) {
         return r;
     }
-    if let Some(r) = system::try_eval(name, args) {
+    if let Some(r) = system::try_eval_with_session(name, args, session) {
         return r;
     }
     if let Some(r) = vector::try_eval(name, args) {

@@ -17,6 +17,7 @@ pub mod aggregate_walk;
 pub mod catalog;
 pub mod coerce;
 pub mod ddl_ast;
+pub mod discard;
 pub mod dsl_bind;
 pub mod engine_rules;
 pub mod error;
@@ -48,7 +49,9 @@ pub use visitor::dispatch;
 pub use visitor::plan_visitor::args::*;
 
 pub use catalog::{SqlCatalog, SqlCatalogError};
+pub use discard::{DiscardTarget, classify_discard};
 pub use error::{Result, SqlError};
+pub use nodedb_query::functions::SessionEvalContext;
 pub use params::ParamValue;
 pub use placeholder_types::{InferredParamType, infer_placeholder_types};
 pub use planner::returning::resolve_returning_items;
@@ -91,15 +94,149 @@ use parser::array_stmt::{ArrayStatement, try_parse_array_statement};
 use parser::preprocess;
 use parser::statement::{StatementKind, classify as classify_statement, parse_sql};
 
+/// Output of SQL planning: compiled physical-ready plans plus batch-wide cache eligibility.
+#[derive(Debug, Clone)]
+pub struct PlannedBatch {
+    pub plans: Vec<SqlPlan>,
+    pub cache_eligibility: PlanCacheEligibility,
+}
+
+/// Catalog wrapper tracking whether any expression in the current planning
+/// call substituted session state (`current_user`, `current_database()`, etc.).
+struct SessionTrackingCatalog<'a> {
+    inner: &'a dyn SqlCatalog,
+    used_session: std::cell::Cell<bool>,
+}
+
+impl<'a> SessionTrackingCatalog<'a> {
+    fn new(inner: &'a dyn SqlCatalog) -> Self {
+        Self {
+            inner,
+            used_session: std::cell::Cell::new(false),
+        }
+    }
+}
+
+impl SqlCatalog for SessionTrackingCatalog<'_> {
+    fn supports_materialized_relation_column_aliases(&self) -> bool {
+        self.inner.supports_materialized_relation_column_aliases()
+    }
+
+    fn get_collection(
+        &self,
+        database_id: nodedb_types::DatabaseId,
+        name: &str,
+    ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+        self.inner.get_collection(database_id, name)
+    }
+
+    fn resolve_relation(
+        &self,
+        database_id: nodedb_types::DatabaseId,
+        name: &str,
+    ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+        self.inner.resolve_relation(database_id, name)
+    }
+
+    fn timeseries_time_key(
+        &self,
+        database_id: nodedb_types::DatabaseId,
+        name: &str,
+    ) -> std::result::Result<Option<String>, SqlCatalogError> {
+        self.inner.timeseries_time_key(database_id, name)
+    }
+
+    fn is_statement_relation(&self, name: &str) -> bool {
+        self.inner.is_statement_relation(name)
+    }
+
+    fn statement_relation_star(&self, name: &str) -> Option<Vec<ColumnInfo>> {
+        self.inner.statement_relation_star(name)
+    }
+
+    fn lookup_array(&self, name: &str) -> Option<crate::catalog::ArrayCatalogView> {
+        self.inner.lookup_array(name)
+    }
+
+    fn array_exists(&self, name: &str) -> bool {
+        self.inner.array_exists(name)
+    }
+
+    fn resolve_regclass(
+        &self,
+        database_id: nodedb_types::DatabaseId,
+        tenant_id: u64,
+        name: &str,
+    ) -> Option<i64> {
+        self.inner.resolve_regclass(database_id, tenant_id, name)
+    }
+
+    fn resolve_regtype(&self, name: &str) -> Option<i64> {
+        self.inner.resolve_regtype(name)
+    }
+
+    fn sequence_nextval(
+        &self,
+        database_id: nodedb_types::DatabaseId,
+        tenant_id: u64,
+        name: &str,
+    ) -> Result<i64> {
+        self.inner.sequence_nextval(database_id, tenant_id, name)
+    }
+
+    fn sequence_currval(
+        &self,
+        database_id: nodedb_types::DatabaseId,
+        tenant_id: u64,
+        name: &str,
+    ) -> Result<i64> {
+        self.inner.sequence_currval(database_id, tenant_id, name)
+    }
+
+    fn sequence_setval(
+        &self,
+        database_id: nodedb_types::DatabaseId,
+        tenant_id: u64,
+        name: &str,
+        value: i64,
+    ) -> Result<i64> {
+        self.inner
+            .sequence_setval(database_id, tenant_id, name, value)
+    }
+
+    fn crs_context(&self) -> nodedb_crs::CrsContext<'_> {
+        self.inner.crs_context()
+    }
+
+    fn session_context(&self) -> SessionEvalContext {
+        self.inner.session_context()
+    }
+
+    fn mark_session_dependent(&self) {
+        self.used_session.set(true);
+        self.inner.mark_session_dependent();
+    }
+}
+
 /// Plan one or more SQL statements against the given catalog.
 ///
 /// Handles NodeDB-specific syntax (UPSERT, `{ }` object literals) via
 /// pre-processing before handing to sqlparser.
 pub fn plan_sql(sql: &str, catalog: &dyn SqlCatalog) -> Result<Vec<SqlPlan>> {
+    plan_sql_with_eligibility(sql, catalog).map(|batch| batch.plans)
+}
+
+/// Plan one or more SQL statements and report whether the resulting plans are
+/// safe to cache across sessions (`PlanCacheEligibility`).
+pub fn plan_sql_with_eligibility(sql: &str, catalog: &dyn SqlCatalog) -> Result<PlannedBatch> {
     // Array DDL/DML uses non-standard syntax that sqlparser-rs cannot
     // accept. Intercept it before the standard preprocess pipeline.
     if let Some(stmt) = try_parse_array_statement(sql)? {
-        return plan_array_statement(stmt, catalog);
+        let plans = plan_array_statement(stmt, catalog)?;
+        return Ok(PlannedBatch {
+            cache_eligibility: combine_plan_eligibility(&plans, false),
+            plans,
+        });
     }
     // Refused before the parser: such a text does not parse, and the caller
     // must learn it is unsupported rather than read a syntax error.
@@ -116,7 +253,7 @@ pub fn plan_sql(sql: &str, catalog: &dyn SqlCatalog) -> Result<Vec<SqlPlan>> {
 
     let statements = parse_sql(effective_sql)?;
     refuse_rewritten_batch(preprocessed.is_some(), statements.len())?;
-    plan_statements(&statements, is_upsert, temporal, catalog)
+    plan_statements_with_eligibility(&statements, is_upsert, temporal, catalog)
 }
 
 /// Plan SQL with bound parameters (prepared statement execution).
@@ -181,43 +318,64 @@ fn plan_statements(
     temporal: TemporalScope,
     catalog: &dyn SqlCatalog,
 ) -> Result<Vec<SqlPlan>> {
+    plan_statements_with_eligibility(statements, is_upsert, temporal, catalog).map(|b| b.plans)
+}
+
+fn plan_statements_with_eligibility(
+    statements: &[sqlparser::ast::Statement],
+    is_upsert: bool,
+    temporal: TemporalScope,
+    catalog: &dyn SqlCatalog,
+) -> Result<PlannedBatch> {
+    let tracking = SessionTrackingCatalog::new(catalog);
+    let session = tracking.session_context();
+    let crs = tracking.crs_context();
     let functions = FunctionRegistry::new();
     let mut plans = Vec::new();
 
     for stmt in statements {
         match classify_statement(stmt) {
             StatementKind::Select(query) => {
-                let plan =
-                    planner::select::plan_statement_query(query, catalog, &functions, temporal)?;
-                let plan = optimizer::optimize(plan, catalog)?;
+                let mut plan =
+                    planner::select::plan_statement_query(query, &tracking, &functions, temporal)?;
+                if planner::session_substitute::resolve_session_in_plan_mut(
+                    &mut plan, &session, &crs,
+                ) {
+                    tracking.mark_session_dependent();
+                }
+                let plan = optimizer::optimize(plan, &tracking)?;
                 plans.push(plan);
             }
             StatementKind::Insert(ins) => {
                 let mut dml_plans = if is_upsert {
                     valid_time::refuse_temporal_clause("UPSERT", &ins.table.to_string(), temporal)?;
-                    planner::dml::plan_upsert(ins, catalog)?
+                    planner::dml::plan_upsert(ins, &tracking)?
                 } else {
-                    planner::dml::plan_insert(ins, catalog, &functions, temporal)?
+                    planner::dml::plan_insert(ins, &tracking, &functions, temporal)?
                 };
+                resolve_session_in_dml_plans(&mut dml_plans, &tracking, &session, &crs);
                 plans.append(&mut dml_plans);
             }
             StatementKind::Update(stmt) => {
                 valid_time::refuse_temporal_clause_on(stmt, temporal)?;
-                let mut update_plans = planner::dml::plan_update(stmt, catalog)?;
+                let mut update_plans = planner::dml::plan_update(stmt, &tracking)?;
+                resolve_session_in_dml_plans(&mut update_plans, &tracking, &session, &crs);
                 plans.append(&mut update_plans);
             }
             StatementKind::Delete(stmt) => {
                 valid_time::refuse_temporal_clause_on(stmt, temporal)?;
-                let mut delete_plans = planner::dml::plan_delete(stmt, catalog)?;
+                let mut delete_plans = planner::dml::plan_delete(stmt, &tracking)?;
+                resolve_session_in_dml_plans(&mut delete_plans, &tracking, &session, &crs);
                 plans.append(&mut delete_plans);
             }
             StatementKind::Truncate(stmt) => {
-                let mut trunc_plans = planner::dml::plan_truncate_stmt(stmt, catalog)?;
+                let mut trunc_plans = planner::dml::plan_truncate_stmt(stmt, &tracking)?;
                 plans.append(&mut trunc_plans);
             }
             StatementKind::Merge(stmt) => {
                 valid_time::refuse_temporal_clause_on(stmt, temporal)?;
-                let mut merge_plans = planner::merge::plan_merge(stmt, catalog)?;
+                let mut merge_plans = planner::merge::plan_merge(stmt, &tracking)?;
+                resolve_session_in_dml_plans(&mut merge_plans, &tracking, &session, &crs);
                 plans.append(&mut merge_plans);
             }
             StatementKind::CreateIndex(ci) => {
@@ -237,7 +395,38 @@ fn plan_statements(
     for plan in &plans {
         planner::search_scope::refuse_row_scoped_search_functions(plan, &functions)?;
     }
-    Ok(plans)
+    let cache_eligibility = combine_plan_eligibility(&plans, tracking.used_session.get());
+    Ok(PlannedBatch {
+        plans,
+        cache_eligibility,
+    })
+}
+
+fn resolve_session_in_dml_plans(
+    plans: &mut [SqlPlan],
+    tracking: &SessionTrackingCatalog<'_>,
+    session: &SessionEvalContext,
+    crs: &nodedb_crs::CrsContext<'_>,
+) {
+    for plan in plans {
+        if planner::session_substitute::resolve_session_in_plan_mut(plan, session, crs) {
+            tracking.mark_session_dependent();
+        }
+    }
+}
+
+fn combine_plan_eligibility(plans: &[SqlPlan], used_session: bool) -> PlanCacheEligibility {
+    if used_session {
+        return PlanCacheEligibility::DataDependent;
+    }
+    if plans
+        .iter()
+        .any(|plan| plan.cache_eligibility() == PlanCacheEligibility::DataDependent)
+    {
+        PlanCacheEligibility::DataDependent
+    } else {
+        PlanCacheEligibility::Cacheable
+    }
 }
 
 /// Plan one parsed array statement.

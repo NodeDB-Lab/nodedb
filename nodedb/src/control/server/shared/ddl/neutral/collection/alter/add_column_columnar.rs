@@ -25,6 +25,7 @@ use crate::control::planner::sql_plan_convert::dml::{
     DEFAULT_IDENTITY_COLUMN, build_columnar_schema,
 };
 use crate::control::security::catalog::StoredCollection;
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
 use crate::engine::timeseries::declared_type::declares_symbol;
@@ -38,6 +39,7 @@ use super::support::err;
 /// collection `coll` of profile `profile`.
 pub(super) fn add_columnar_column(
     state: &SharedState,
+    identity: &AuthenticatedIdentity,
     coll: StoredCollection,
     profile: &ColumnarProfile,
     column: ColumnDef,
@@ -45,7 +47,7 @@ pub(super) fn add_columnar_column(
 ) -> Result<StoredCollection, DdlError> {
     refuse_unaddable(&coll, profile, &column)?;
 
-    let backfill = evaluate_backfill(state, &coll, &column, declared_type)?
+    let backfill = evaluate_backfill(state, identity, &coll, &column, declared_type)?
         .filter(|value| *value != nodedb_types::Value::Null);
     if backfill.is_some() {
         refuse_backfilled(profile, &column, declared_type)?;

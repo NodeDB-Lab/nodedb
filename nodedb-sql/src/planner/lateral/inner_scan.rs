@@ -139,7 +139,11 @@ pub(super) fn build_inner_scan(args: InnerScanArgs<'_>) -> Result<InnerScan> {
     })?
     .nested_in(outer_scope.clone());
     let filters = match &residual_where {
-        Some(expr) => crate::planner::select::convert_where_to_filters(expr, &inner_scope)?,
+        Some(expr) => crate::planner::select::convert_where_to_filters_with_catalog(
+            expr,
+            &inner_scope,
+            catalog,
+        )?,
         None => Vec::new(),
     };
     // The inner SELECT list names the columns `x.*` lists. A join or loop

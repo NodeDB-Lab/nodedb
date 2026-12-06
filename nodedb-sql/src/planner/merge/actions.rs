@@ -19,11 +19,11 @@ use sqlparser::ast::{
 };
 
 use super::super::assignment_fold::fold_write_constant;
-use super::super::ast_helpers::strip_and_convert_filters;
+use super::super::ast_helpers::strip_and_convert_filters_with_catalog;
 use super::super::declared_type_coerce::coerce_assignments_to_declared_types;
 use super::super::dml_helpers::{
     check_declared_float_ranges_in_assignments, check_declared_int_ranges_in_assignments,
-    coerce_and_check_rows, convert_assignment_value_expr, is_default_keyword,
+    coerce_and_check_rows, convert_assignment_value_expr_with_catalog, is_default_keyword,
     resolve_assignment_default,
 };
 use crate::catalog::SqlCatalog;
@@ -69,7 +69,9 @@ fn convert_one_clause(
     };
 
     let extra_predicate = match &clause.predicate {
-        Some(expr) => strip_and_convert_filters(vec![expr.clone()], target_ref, scope)?,
+        Some(expr) => {
+            strip_and_convert_filters_with_catalog(vec![expr.clone()], target_ref, scope, catalog)?
+        }
         None => Vec::new(),
     };
 
@@ -121,11 +123,12 @@ pub(super) fn convert_merge_action(
                     let val = if is_default_keyword(&a.value) {
                         resolve_assignment_default(&col, &target.columns, catalog)?.0
                     } else {
-                        convert_assignment_value_expr(
+                        convert_assignment_value_expr_with_catalog(
                             &a.value,
                             &ColumnScope::Relations(scope),
-                            &crs,
+                            catalog,
                         )?
+                        .0
                     };
                     Ok((col, val))
                 })
@@ -199,7 +202,12 @@ pub(super) fn convert_merge_action(
                         let col = columns.get(i).map(String::as_str).unwrap_or("");
                         Ok(resolve_assignment_default(col, &target.columns, catalog)?.0)
                     } else {
-                        convert_assignment_value_expr(e, &ColumnScope::Relations(scope), &crs)
+                        Ok(convert_assignment_value_expr_with_catalog(
+                            e,
+                            &ColumnScope::Relations(scope),
+                            catalog,
+                        )?
+                        .0)
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;

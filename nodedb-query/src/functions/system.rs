@@ -6,21 +6,152 @@ use super::shared::{req_int_arg, req_text_arg};
 use crate::expr::EvalError;
 use nodedb_types::Value;
 
-/// Evaluate a system scalar function; returns `None` if `name` is not handled.
-pub(crate) fn try_eval(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
+/// Per-session runtime metadata used when evaluating SQL session functions.
+///
+/// Defaults match historical fallback values (`"nodedb"`, `"default"`,
+/// `"UTF8"`) for stateless expression tests that construct no live session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEvalContext {
+    /// Effective active role / username (`current_user`, `current_role`, `user`).
+    pub current_user: String,
+    /// Connection-authenticated username (`session_user`).
+    pub session_user: String,
+    /// Bound database name (`current_catalog`, `current_database()`).
+    pub current_database: String,
+    /// Session client character encoding (`pg_client_encoding()`).
+    pub client_encoding: String,
+}
+
+impl Default for SessionEvalContext {
+    fn default() -> Self {
+        Self {
+            current_user: "nodedb".to_owned(),
+            session_user: "nodedb".to_owned(),
+            current_database: "default".to_owned(),
+            client_encoding: "UTF8".to_owned(),
+        }
+    }
+}
+
+impl SessionEvalContext {
+    /// Set `current_user` (`current_user`, `current_role`, `user`).
+    #[must_use]
+    pub fn with_current_user(mut self, user: impl Into<String>) -> Self {
+        self.current_user = user.into();
+        self
+    }
+
+    /// Set `session_user`.
+    #[must_use]
+    pub fn with_session_user(mut self, user: impl Into<String>) -> Self {
+        self.session_user = user.into();
+        self
+    }
+
+    /// Set `current_database` (`current_catalog`, `current_database()`).
+    #[must_use]
+    pub fn with_current_database(mut self, database: impl Into<String>) -> Self {
+        self.current_database = database.into();
+        self
+    }
+
+    /// Set `client_encoding` (`pg_client_encoding()`).
+    #[must_use]
+    pub fn with_client_encoding(mut self, encoding: impl Into<String>) -> Self {
+        self.client_encoding = encoding.into();
+        self
+    }
+}
+
+/// Evaluate a system scalar function using an explicit session context.
+///
+/// Returns `None` if `name` is not handled by this module.
+pub(crate) fn try_eval_with_session(
+    name: &str,
+    args: &[Value],
+    session: &SessionEvalContext,
+) -> Option<Result<Value, EvalError>> {
     match name {
         "version" => Some(Ok(Value::String(nodedb_types::pg_compat::version_string()))),
-        "current_user" | "session_user" | "current_role" | "user" => {
-            Some(Ok(Value::String("nodedb".into())))
+        "current_user" | "current_role" | "user" => {
+            Some(Ok(Value::String(session.current_user.clone())))
         }
-        "current_catalog" => Some(Ok(Value::String("default".into()))),
+        "session_user" => Some(Ok(Value::String(session.session_user.clone()))),
+        "current_catalog" | "current_database" => {
+            Some(Ok(Value::String(session.current_database.clone())))
+        }
         "current_schema" => Some(Ok(Value::String("public".into()))),
+        "pg_client_encoding" => Some(Ok(Value::String(session.client_encoding.clone()))),
+        "pg_encoding_to_char" => Some(pg_encoding_to_char(args)),
         "format_type" => Some(format_type(args)),
         "pg_get_expr" => Some(pg_get_expr(args)),
         // NodeDB does not persist per-column comments yet.
         "col_description" => Some(col_description(args)),
         _ => None,
     }
+}
+
+/// Evaluate a system scalar function with default session metadata.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn try_eval(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
+    try_eval_with_session(name, args, &SessionEvalContext::default())
+}
+
+/// Map a PostgreSQL `pg_enc` integer encoding ID to its canonical name.
+///
+/// Matches PostgreSQL's `pg_encoding_to_char(integer)`: returns `""` for
+/// unknown IDs and `NULL` when given `NULL`.
+fn pg_encoding_to_char(args: &[Value]) -> Result<Value, EvalError> {
+    let Some(id) = req_int_arg(args, 0, "pg_encoding_to_char")? else {
+        return Ok(Value::Null);
+    };
+    let name = match id {
+        0 => "SQL_ASCII",
+        1 => "EUC_JP",
+        2 => "EUC_CN",
+        3 => "EUC_KR",
+        4 => "EUC_TW",
+        5 => "EUC_JIS_2004",
+        6 => "UTF8",
+        7 => "MULE_INTERNAL",
+        8 => "LATIN1",
+        9 => "LATIN2",
+        10 => "LATIN3",
+        11 => "LATIN4",
+        12 => "LATIN5",
+        13 => "LATIN6",
+        14 => "LATIN7",
+        15 => "LATIN8",
+        16 => "LATIN9",
+        17 => "LATIN10",
+        18 => "WIN1256",
+        19 => "WIN1258",
+        20 => "WIN866",
+        21 => "WIN874",
+        22 => "KOI8R",
+        23 => "WIN1251",
+        24 => "WIN1252",
+        25 => "ISO_8859_5",
+        26 => "ISO_8859_6",
+        27 => "ISO_8859_7",
+        28 => "ISO_8859_8",
+        29 => "WIN1250",
+        30 => "WIN1253",
+        31 => "WIN1254",
+        32 => "WIN1255",
+        33 => "WIN1257",
+        34 => "KOI8U",
+        35 => "SJIS",
+        36 => "BIG5",
+        37 => "GBK",
+        38 => "UHC",
+        39 => "GB18030",
+        40 => "JOHAB",
+        41 => "SHIFT_JIS_2004",
+        _ => "",
+    };
+    Ok(Value::String(name.into()))
 }
 
 fn format_type(args: &[Value]) -> Result<Value, EvalError> {
@@ -117,5 +248,83 @@ mod tests {
             try_eval("current_schema", &[]),
             Some(Ok(Value::String("public".into())))
         );
+        assert_eq!(
+            try_eval("current_database", &[]),
+            Some(Ok(Value::String("default".into())))
+        );
+        assert_eq!(
+            try_eval("pg_client_encoding", &[]),
+            Some(Ok(Value::String("UTF8".into())))
+        );
+    }
+
+    #[test]
+    fn session_functions_reflect_session_context() {
+        let session = SessionEvalContext::default()
+            .with_current_user("u2")
+            .with_session_user("login_user")
+            .with_current_database("d2")
+            .with_client_encoding("LATIN1");
+
+        for name in ["current_user", "current_role", "user"] {
+            assert_eq!(
+                try_eval_with_session(name, &[], &session),
+                Some(Ok(Value::String("u2".into())))
+            );
+        }
+        assert_eq!(
+            try_eval_with_session("session_user", &[], &session),
+            Some(Ok(Value::String("login_user".into())))
+        );
+        for name in ["current_catalog", "current_database"] {
+            assert_eq!(
+                try_eval_with_session(name, &[], &session),
+                Some(Ok(Value::String("d2".into())))
+            );
+        }
+        assert_eq!(
+            try_eval_with_session("pg_client_encoding", &[], &session),
+            Some(Ok(Value::String("LATIN1".into())))
+        );
+    }
+
+    #[test]
+    fn pg_encoding_to_char_maps_ids() {
+        assert_eq!(
+            try_eval("pg_encoding_to_char", &[Value::Integer(0)]),
+            Some(Ok(Value::String("SQL_ASCII".into())))
+        );
+        assert_eq!(
+            try_eval("pg_encoding_to_char", &[Value::Integer(6)]),
+            Some(Ok(Value::String("UTF8".into())))
+        );
+        assert_eq!(
+            try_eval("pg_encoding_to_char", &[Value::Integer(8)]),
+            Some(Ok(Value::String("LATIN1".into())))
+        );
+        assert_eq!(
+            try_eval("pg_encoding_to_char", &[Value::Integer(41)]),
+            Some(Ok(Value::String("SHIFT_JIS_2004".into())))
+        );
+        assert_eq!(
+            try_eval("pg_encoding_to_char", &[Value::Integer(-1)]),
+            Some(Ok(Value::String(String::new())))
+        );
+        assert_eq!(
+            try_eval("pg_encoding_to_char", &[Value::Integer(999)]),
+            Some(Ok(Value::String(String::new())))
+        );
+        assert_eq!(
+            try_eval("pg_encoding_to_char", &[Value::Null]),
+            Some(Ok(Value::Null))
+        );
+        assert!(matches!(
+            try_eval("pg_encoding_to_char", &[Value::String("utf8".into())]),
+            Some(Err(EvalError::ArgumentType {
+                function: "pg_encoding_to_char",
+                position: 1,
+                ..
+            }))
+        ));
     }
 }

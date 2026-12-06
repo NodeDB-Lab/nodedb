@@ -8,7 +8,7 @@ use nodedb_types::DatabaseId;
 use sqlparser::ast::{self, Visit, Visitor};
 
 use super::super::ast_helpers::{
-    flatten_and_expr, qualified_ident_pair, strip_and_convert_filters,
+    flatten_and_expr, qualified_ident_pair, strip_and_convert_filters_with_catalog,
 };
 use super::super::declared_type_coerce::coerce_assignments_to_declared_types;
 use super::super::dml_helpers::{
@@ -190,6 +190,7 @@ pub(super) fn plan_update_from(
             target: &target_scope,
             source: &source_scope,
         },
+        catalog,
     )?;
 
     // Plan the source as a scan carrying its own conjuncts, so the join map
@@ -271,6 +272,7 @@ fn extract_join_predicate(
     expr: &ast::Expr,
     refs: JoinRefs<'_>,
     scopes: SplitScopes<'_>,
+    catalog: &dyn SqlCatalog,
 ) -> Result<JoinSplit> {
     let JoinRefs {
         target_ref,
@@ -322,8 +324,18 @@ fn extract_join_predicate(
     // Strip the table qualifier so `uf_target.score` becomes `score` —
     // documents store bare field names. Each side's conjuncts then read that
     // side's row alone, so they convert against that side's scope.
-    let target_filters = strip_and_convert_filters(target_conjuncts, target_ref, scopes.target)?;
-    let source_filters = strip_and_convert_filters(source_conjuncts, source_ref, scopes.source)?;
+    let target_filters = strip_and_convert_filters_with_catalog(
+        target_conjuncts,
+        target_ref,
+        scopes.target,
+        catalog,
+    )?;
+    let source_filters = strip_and_convert_filters_with_catalog(
+        source_conjuncts,
+        source_ref,
+        scopes.source,
+        catalog,
+    )?;
 
     Ok(JoinSplit {
         target_col,

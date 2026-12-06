@@ -8,8 +8,9 @@ use nodedb_types::DatabaseId;
 use sqlparser::ast;
 
 use super::super::dml_helpers::{
-    coerce_and_check_rows, convert_assignment_value_expr, convert_value_cells, is_default_keyword,
-    materialize_defaults_in_rows, resolve_assignment_default,
+    coerce_and_check_rows, convert_assignment_value_expr_with_catalog,
+    convert_value_cells_with_session, is_default_keyword, materialize_defaults_in_rows,
+    resolve_assignment_default,
 };
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::{
@@ -173,14 +174,11 @@ pub(super) fn classify_on_conflict(
                 let (expr, col_volatile) = if is_default_keyword(&a.value) {
                     resolve_assignment_default(&name, columns, catalog)?
                 } else {
-                    (
-                        convert_assignment_value_expr(
-                            &a.value,
-                            &ColumnScope::Relations(scope),
-                            &catalog.crs_context(),
-                        )?,
-                        false,
-                    )
+                    convert_assignment_value_expr_with_catalog(
+                        &a.value,
+                        &ColumnScope::Relations(scope),
+                        catalog,
+                    )?
                 };
                 volatile |= col_volatile;
                 pairs.push((name, expr));
@@ -278,7 +276,16 @@ pub(super) fn typed_rows(
     catalog: &dyn SqlCatalog,
 ) -> Result<TypedRows> {
     let describing = catalog.is_describing();
-    let mut rows = convert_value_cells(columns, rows_ast, &catalog.crs_context(), describing)?;
+    let (mut rows, values_volatile) = convert_value_cells_with_session(
+        columns,
+        rows_ast,
+        &catalog.crs_context(),
+        &catalog.session_context(),
+        describing,
+    )?;
+    if values_volatile {
+        catalog.mark_session_dependent();
+    }
     for (column, _) in rows.iter().flatten() {
         crate::valid_time::check_write_column(&info.name, info.bitemporal, column)?;
     }
@@ -287,7 +294,7 @@ pub(super) fn typed_rows(
     coerce_and_check_rows(info, &mut rows, describing)?;
     Ok(TypedRows {
         rows,
-        volatile_defaults,
+        volatile_defaults: volatile_defaults || values_volatile,
         valid_time,
     })
 }

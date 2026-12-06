@@ -34,6 +34,12 @@ impl NodeDbPgHandler {
         if let Some(mode) = self.sessions.get_parameter(session_id, "rounding_mode") {
             query_ctx.set_rounding_mode(&mode);
         }
+        let client_encoding = self
+            .sessions
+            .get_parameter(session_id, "client_encoding")
+            .unwrap_or_else(|| "UTF8".to_owned());
+        query_ctx.set_client_encoding(&client_encoding);
+        query_ctx.set_session_sequences(self.sessions.sequence_values(session_id));
         query_ctx.set_read_only_transaction(self.sessions.is_read_only_transaction(session_id));
         // A cursor declared inside a transaction block reads the block's
         // snapshot.

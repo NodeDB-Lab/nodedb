@@ -20,4 +20,5 @@ mod text_chunk;
 mod types;
 mod vector;
 
-pub use eval::eval_function;
+pub use eval::{eval_function, eval_function_with_session};
+pub use system::SessionEvalContext;

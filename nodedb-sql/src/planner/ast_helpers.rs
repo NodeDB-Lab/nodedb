@@ -8,7 +8,7 @@ use sqlparser::ast::{self, Visit, VisitMut, Visitor, VisitorMut};
 
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
-use crate::planner::select::convert_where_to_filters;
+use crate::planner::select::{convert_where_to_filters, convert_where_to_filters_with_catalog};
 use crate::resolver::columns::ResolvedTable;
 use crate::resolver::expr::convert::identifier::is_zero_arg_keyword_function;
 use crate::types::Filter;
@@ -270,6 +270,25 @@ pub fn strip_and_convert_filters(
         .collect();
     let rebuilt = rebuild_and_expr(stripped);
     convert_where_to_filters(&rebuilt, scope)
+}
+
+/// Strip `qualifier.` from all compound identifiers and resolve session
+/// functions through `catalog` before converting to `Vec<Filter>`.
+pub(crate) fn strip_and_convert_filters_with_catalog(
+    conjuncts: Vec<ast::Expr>,
+    qualifier: &str,
+    scope: &crate::resolver::columns::TableScope,
+    catalog: &dyn crate::catalog::SqlCatalog,
+) -> Result<Vec<Filter>> {
+    if conjuncts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stripped: Vec<ast::Expr> = conjuncts
+        .into_iter()
+        .map(|c| strip_table_qualifier(&c, qualifier))
+        .collect();
+    let rebuilt = rebuild_and_expr(stripped);
+    convert_where_to_filters_with_catalog(&rebuilt, scope, catalog)
 }
 
 #[cfg(test)]

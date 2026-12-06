@@ -7,7 +7,7 @@ use sqlparser::ast::{self, Select};
 use super::array_from::try_plan_array_from;
 use super::derived_from::try_plan_derived_from;
 use super::grouped_scalars::{GroupedScalars, plan_grouped_scalars};
-use super::helpers::{convert_projection, convert_where_to_filters};
+use super::helpers::{convert_projection, convert_where_to_filters_with_catalog};
 use super::query_tail::QueryTail;
 use super::subquery_wrap::{wrap_subquery_joins, wrap_where_and_select_joins};
 use super::where_search::{SearchBodyClauses, refuse_dropped_clauses, try_extract_where_search};
@@ -183,13 +183,9 @@ pub(super) fn plan_select(
             // SELECT target list is threaded through so the search plan
             // self-describes its output columns.
             let where_projection = convert_projection(&select.projection, &item_scope)?;
-            if let Some(plan) = try_extract_where_search(
-                expr,
-                table,
-                functions,
-                &where_projection,
-                &catalog.crs_context(),
-            )? {
+            if let Some(plan) =
+                try_extract_where_search(expr, table, catalog, functions, &where_projection)?
+            {
                 let mut plan = plan;
                 super::relation_leaf::refuse_leaf_over_statement_relation(&plan, catalog)?;
                 plan.set_search_temporal(temporal);
@@ -210,7 +206,7 @@ pub(super) fn plan_select(
                 return Ok(PlannedSelect { plan, scope });
             }
             cached_projection = Some(where_projection);
-            convert_where_to_filters(expr, &where_scope)?
+            convert_where_to_filters_with_catalog(expr, &where_scope, catalog)?
         }
         None => Vec::new(),
     };

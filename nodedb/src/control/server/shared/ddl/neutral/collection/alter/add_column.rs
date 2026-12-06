@@ -119,14 +119,14 @@ pub(super) async fn alter_table_add_column(
     // Exhaustive, so a new collection type is a compile error here.
     let updated = match coll.collection_type.clone() {
         CollectionType::Document(DocumentMode::Strict(_)) => {
-            add_strict_column(state, coll, column, &declared_type)?
+            add_strict_column(state, identity, coll, column, &declared_type)?
         }
         CollectionType::Document(DocumentMode::Schemaless) => {
             add_schemaless_column(coll, &column, &declared_type)?
         }
         CollectionType::KeyValue(config) => add_kv_column(coll, config, column)?,
         CollectionType::Columnar(profile) => {
-            add_columnar_column(state, coll, &profile, column, &declared_type)?
+            add_columnar_column(state, identity, coll, &profile, column, &declared_type)?
         }
     };
 

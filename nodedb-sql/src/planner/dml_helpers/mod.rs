@@ -27,8 +27,8 @@ mod vector_primary_dml;
 mod vector_primary_insert;
 
 pub(crate) use ast_extract::check_plain_table_factor;
-pub use ast_extract::extract_point_keys;
 pub(super) use ast_extract::extract_table_name_from_table_with_joins;
+pub use ast_extract::{extract_point_keys, extract_point_keys_with_session};
 pub(super) use declared_defaults::{materialize_defaults_in_rows, resolve_assignment_default};
 pub(super) use insert_columns::resolve_insert_columns;
 pub(super) use insert_select_bind::{
@@ -43,10 +43,11 @@ pub(super) use range_check::{
     check_declared_int_ranges, check_declared_int_ranges_in_assignments, coerce_and_check_rows,
 };
 pub(crate) use value_convert::ValuesCell;
-pub use value_convert::parse_values_cell;
 pub(super) use value_convert::{
-    convert_assignment_value_expr, convert_value_cells, is_default_keyword,
+    convert_assignment_value_expr_with_catalog, convert_value_cells_with_session,
+    is_default_keyword,
 };
+pub use value_convert::{parse_values_cell, parse_values_cell_with_session};
 pub(super) use vector_primary_dml::{
     VectorPrimaryUpdateParams, build_vector_primary_delete_plan,
     build_vector_primary_truncate_plan, build_vector_primary_update_plan, is_vector_primary,

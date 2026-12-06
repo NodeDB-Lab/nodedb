@@ -164,6 +164,13 @@ pub(super) fn plan_select_query(
         };
     }
     refuse_leaf_over_statement_relation(&plan, catalog)?;
+    if crate::planner::session_substitute::resolve_session_in_plan_mut(
+        &mut plan,
+        &catalog.session_context(),
+        &catalog.crs_context(),
+    ) {
+        catalog.mark_session_dependent();
+    }
     apply_vector_pk_prefilter(&mut plan, catalog)?;
     apply_vector_index_prefilter(&mut plan, catalog)?;
     apply_vector_payload(

@@ -777,4 +777,16 @@ mod tests {
             vec![from_col_array(SqlDataType::Int64, Some(IntWidth::I32))]
         );
     }
+
+    #[test]
+    fn pg_encoding_to_char_infers_int4_placeholder() {
+        assert_eq!(
+            infer("SELECT pg_encoding_to_char($1)"),
+            vec![from_col(SqlDataType::Int64, Some(IntWidth::I32))]
+        );
+        assert_eq!(
+            infer("SELECT pg_encoding_to_char($1::BIGINT)"),
+            vec![from_col(SqlDataType::Int64, Some(IntWidth::I64))]
+        );
+    }
 }

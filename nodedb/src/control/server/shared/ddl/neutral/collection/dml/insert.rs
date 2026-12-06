@@ -17,8 +17,11 @@ use super::indexed_vector_fields::indexed_vector_fields;
 use super::insert_row::prepare_insert_row;
 use super::insert_vectors::{RowVectorCtx, insert_row_vectors};
 use super::parse::ParsedInsert;
+#[cfg(test)]
+use super::parse::parse_write_statement;
 use super::parse::{
-    authorize_write_target, parse_write_statement, plan_and_dispatch, rows_to_insert_sqls,
+    authorize_write_target, parse_write_statement_with_encoding, plan_and_dispatch,
+    rows_to_insert_sqls,
 };
 use super::triggers::{
     fire_before_triggers, fire_instead_triggers, fire_sync_after_statement_triggers,
@@ -35,7 +38,18 @@ pub async fn insert_document(
     sql: &str,
     txn_ctx: &DmlTxnCtx<'_>,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
-    let parsed = match parse_write_statement(state, identity, database_id, sql, "INSERT INTO ")? {
+    let client_encoding = txn_ctx
+        .sessions
+        .get_parameter(txn_ctx.session_id, "client_encoding")
+        .unwrap_or_else(|| "UTF8".to_owned());
+    let parsed = match parse_write_statement_with_encoding(
+        state,
+        identity,
+        database_id,
+        sql,
+        "INSERT INTO ",
+        &client_encoding,
+    )? {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
     };

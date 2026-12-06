@@ -155,6 +155,16 @@ pub(super) fn misc_functions() -> Vec<FunctionMeta> {
         )
         .volatile(),
         m(
+            "current_database",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
             "current_schema",
             Scalar,
             0,
@@ -162,6 +172,25 @@ pub(super) fn misc_functions() -> Vec<FunctionMeta> {
             no_trigger(),
             Some(ColumnType::String),
             arg_types::NO_ARGS,
+        ),
+        m(
+            "pg_client_encoding",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
+            "pg_encoding_to_char",
+            Scalar,
+            1,
+            1,
+            no_trigger(),
+            Some(ColumnType::String),
+            arg_types::PG_CATALOG_1_ARGS,
         ),
         m(
             "format_type",

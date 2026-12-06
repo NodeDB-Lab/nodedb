@@ -44,6 +44,13 @@ pub fn resolve_returning_ast(
     .allowing_cp_functions();
     let projection = convert_projection(items, &scope)?;
     let mut projection: Vec<_> = projection.into_iter().map(to_cp_computed).collect();
+    if super::session_substitute::resolve_projections(
+        &mut projection,
+        &catalog.session_context(),
+        &catalog.crs_context(),
+    ) {
+        catalog.mark_session_dependent();
+    }
     super::catalog_plan_shapes::validate_projection(&projection, catalog, DatabaseId::DEFAULT, 0)?;
     super::catalog_plan_shapes::fold_projection(&mut projection, catalog, DatabaseId::DEFAULT, 0);
     Ok(projection)

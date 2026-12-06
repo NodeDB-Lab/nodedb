@@ -91,6 +91,11 @@ pub fn apply_planning_session_overrides(
     let read_only_transaction = sessions.is_read_only_transaction(session_id);
     query_ctx.set_read_only_transaction(read_only_transaction);
 
+    let client_encoding = sessions
+        .get_parameter(session_id, "client_encoding")
+        .unwrap_or_else(|| "UTF8".to_owned());
+    query_ctx.set_client_encoding(&client_encoding);
+
     // Distributed shuffle-join override (`SET nodedb.force_shuffle_join = on`
     // and, optionally, `SET nodedb.shuffle_num_parts = N`).
     let force_shuffle_join = sessions

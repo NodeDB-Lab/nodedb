@@ -118,13 +118,19 @@ fn fold_where(
             volatile: false,
         });
     }
-    let predicate = crate::resolver::expr::convert_expr(selection, &ColumnScope::Relations(scope))?;
+    let mut predicate =
+        crate::resolver::expr::convert_expr(selection, &ColumnScope::Relations(scope))?;
     let volatile = crate::types::plan::expr_is_volatile(&predicate);
+    let crs = catalog.crs_context();
+    let session = catalog.session_context();
+    if crate::planner::session_substitute::resolve_session_expr(&mut predicate, &session, &crs) {
+        catalog.mark_session_dependent();
+    }
     let folded = crate::planner::const_fold::fold_constant_scoped(
         &predicate,
         functions,
         crate::planner::const_fold::FoldScope::Once,
-        &catalog.crs_context(),
+        &crs,
     )?;
     let keeps_row = match folded {
         // A predicate the folder cannot reduce filters the row at run time.

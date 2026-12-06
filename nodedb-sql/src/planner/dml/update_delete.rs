@@ -9,14 +9,15 @@ use super::super::dml_helpers::{
     VectorPrimaryUpdateParams, build_vector_primary_delete_plan,
     build_vector_primary_truncate_plan, build_vector_primary_update_plan,
     check_declared_float_ranges_in_assignments, check_declared_int_ranges_in_assignments,
-    convert_assignment_value_expr, extract_point_keys, extract_table_name_from_table_with_joins,
-    is_default_keyword, is_vector_primary, refuse_implicit_key_column, resolve_assignment_default,
+    convert_assignment_value_expr_with_catalog, extract_point_keys_with_session,
+    extract_table_name_from_table_with_joins, is_default_keyword, is_vector_primary,
+    refuse_implicit_key_column, resolve_assignment_default,
 };
 use super::subquery_select::{expr_contains_subquery, plan_dml_selection_query};
 use crate::engine_rules::{self, DeleteParams, TruncateParams, UpdateParams};
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::{SCHEMA_QUALIFIED_MSG, normalize_object_name_checked};
-use crate::planner::ast_helpers::strip_and_convert_filters;
+use crate::planner::ast_helpers::strip_and_convert_filters_with_catalog;
 use crate::planner::declared_type_coerce::coerce_assignments_to_declared_types;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
@@ -158,14 +159,26 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
                 catalog,
             )?),
         ),
-        Some(expr) => (
-            strip_and_convert_filters(vec![expr.clone()], where_ref, &target_scope)?,
-            extract_point_keys(Some(expr), &info, &catalog.crs_context()),
-            None,
-        ),
+        Some(expr) => {
+            let filters = strip_and_convert_filters_with_catalog(
+                vec![expr.clone()],
+                where_ref,
+                &target_scope,
+                catalog,
+            )?;
+            let (target_keys, keys_used_session) = extract_point_keys_with_session(
+                Some(expr),
+                &info,
+                &catalog.crs_context(),
+                &catalog.session_context(),
+            );
+            if keys_used_session {
+                catalog.mark_session_dependent();
+            }
+            (filters, target_keys, None)
+        }
         None => (Vec::new(), Vec::new(), None),
     };
-
     // Vector-primary collection: the row lives in the HNSW index and its
     // payload sidecar, never in the document store the engine rules target.
     if is_vector_primary(&info)
@@ -244,14 +257,11 @@ pub(super) fn convert_assignments(
         let (val, col_volatile) = if is_default_keyword(&a.value) {
             resolve_assignment_default(&col, declared_columns, catalog)?
         } else {
-            (
-                convert_assignment_value_expr(
-                    &a.value,
-                    &ColumnScope::Relations(value_scope),
-                    &catalog.crs_context(),
-                )?,
-                false,
-            )
+            convert_assignment_value_expr_with_catalog(
+                &a.value,
+                &ColumnScope::Relations(value_scope),
+                catalog,
+            )?
         };
         volatile |= col_volatile;
         out.push((col, val));
@@ -377,14 +387,26 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
                 catalog,
             )?),
         ),
-        Some(expr) => (
-            strip_and_convert_filters(vec![expr.clone()], where_ref, &target_scope)?,
-            extract_point_keys(Some(expr), &info, &catalog.crs_context()),
-            None,
-        ),
+        Some(expr) => {
+            let filters = strip_and_convert_filters_with_catalog(
+                vec![expr.clone()],
+                where_ref,
+                &target_scope,
+                catalog,
+            )?;
+            let (target_keys, keys_used_session) = extract_point_keys_with_session(
+                Some(expr),
+                &info,
+                &catalog.crs_context(),
+                &catalog.session_context(),
+            );
+            if keys_used_session {
+                catalog.mark_session_dependent();
+            }
+            (filters, target_keys, None)
+        }
         None => (Vec::new(), Vec::new(), None),
     };
-
     // Vector-primary collection: see `plan_update`.
     if is_vector_primary(&info)
         && let Some(ref vpc) = info.vector_primary

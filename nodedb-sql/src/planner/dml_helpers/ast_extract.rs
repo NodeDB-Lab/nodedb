@@ -4,9 +4,10 @@
 //! name out of a join tree, and pulling primary-key point-lookup keys out of
 //! a `WHERE` clause.
 
+use nodedb_query::functions::SessionEvalContext;
 use sqlparser::ast;
 
-use super::value_convert::expr_to_sql_value;
+use super::value_convert::expr_to_sql_value_with_session;
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
 use crate::planner::compare_type::coerce_column_literal;
@@ -83,14 +84,25 @@ pub fn extract_point_keys(
     info: &CollectionInfo,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> Vec<SqlValue> {
+    extract_point_keys_with_session(selection, info, crs, &SessionEvalContext::default()).0
+}
+
+/// Like [`extract_point_keys`], also resolving session functions against
+/// `session` and reporting whether any session value contributed to the keys.
+pub fn extract_point_keys_with_session(
+    selection: Option<&ast::Expr>,
+    info: &CollectionInfo,
+    crs: &nodedb_crs::CrsContext<'_>,
+    session: &SessionEvalContext,
+) -> (Vec<SqlValue>, bool) {
     let pk = match &info.primary_key {
         Some(pk) => pk.clone(),
-        None => return Vec::new(),
+        None => return (Vec::new(), false),
     };
 
     let expr = match selection {
         Some(e) => e,
-        None => return Vec::new(),
+        None => return (Vec::new(), false),
     };
 
     let key_column = info
@@ -101,15 +113,17 @@ pub fn extract_point_keys(
         name: &pk,
         column: key_column,
         crs,
+        session,
     };
     let mut keys = Vec::new();
+    let mut used_session = false;
     // The keys stand for the WHERE only when they cover every row it matches.
     // A disjunct that is no key equality (`id = 'd' OR v < 2`) matches rows no
     // key names, so the statement takes the predicate path.
-    if collect_pk_equalities(expr, &key, &mut keys) {
-        keys
+    if collect_pk_equalities(expr, &key, &mut keys, &mut used_session) {
+        (keys, used_session)
     } else {
-        Vec::new()
+        (Vec::new(), false)
     }
 }
 
@@ -121,18 +135,22 @@ struct PointKey<'a, 'c> {
     /// written.
     column: Option<&'a ColumnInfo>,
     crs: &'a nodedb_crs::CrsContext<'c>,
+    session: &'a SessionEvalContext,
 }
 
 impl PointKey<'_, '_> {
     /// The key a literal expression names, coerced by the key column's
     /// read-side rule. `None` when the expression is no literal or the rule
     /// refuses it.
-    fn literal(&self, expr: &ast::Expr) -> Option<SqlValue> {
-        let value = expr_to_sql_value(expr, self.crs).ok()?;
-        match self.column {
-            Some(column) => coerce_column_literal(column, "=", value).ok(),
-            None => Some(value),
-        }
+    fn literal(&self, expr: &ast::Expr, used_session: &mut bool) -> Option<SqlValue> {
+        let (value, used) =
+            expr_to_sql_value_with_session(expr, self.crs, self.session, false).ok()?;
+        let coerced = match self.column {
+            Some(column) => coerce_column_literal(column, "=", value).ok()?,
+            None => value,
+        };
+        *used_session |= used;
+        Some(coerced)
     }
 }
 
@@ -143,9 +161,10 @@ fn collect_pk_equalities(
     expr: &ast::Expr,
     key: &PointKey<'_, '_>,
     keys: &mut Vec<SqlValue>,
+    used_session: &mut bool,
 ) -> bool {
     match expr {
-        ast::Expr::Nested(inner) => collect_pk_equalities(inner, key, keys),
+        ast::Expr::Nested(inner) => collect_pk_equalities(inner, key, keys, used_session),
         ast::Expr::BinaryOp {
             left,
             op: ast::BinaryOperator::Eq,
@@ -158,7 +177,7 @@ fn collect_pk_equalities(
             } else {
                 return false;
             };
-            match key.literal(value) {
+            match key.literal(value, used_session) {
                 Some(SqlValue::Null) => true,
                 Some(v) => {
                     keys.push(v);
@@ -171,19 +190,25 @@ fn collect_pk_equalities(
             left,
             op: ast::BinaryOperator::Or,
             right,
-        } => collect_pk_equalities(left, key, keys) && collect_pk_equalities(right, key, keys),
+        } => {
+            collect_pk_equalities(left, key, keys, used_session)
+                && collect_pk_equalities(right, key, keys, used_session)
+        }
         ast::Expr::InList {
             expr: inner,
             list,
             negated: false,
-        } if is_column(inner, key.name) => list.iter().all(|item| match key.literal(item) {
-            Some(SqlValue::Null) => true,
-            Some(v) => {
-                keys.push(v);
-                true
-            }
-            None => false,
-        }),
+        } if is_column(inner, key.name) => {
+            list.iter()
+                .all(|item| match key.literal(item, used_session) {
+                    Some(SqlValue::Null) => true,
+                    Some(v) => {
+                        keys.push(v);
+                        true
+                    }
+                    None => false,
+                })
+        }
         _ => false,
     }
 }

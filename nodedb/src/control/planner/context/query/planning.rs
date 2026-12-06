@@ -78,6 +78,7 @@ impl QueryContext {
         sql: &str,
         tenant_id: crate::types::TenantId,
         database_id: crate::types::DatabaseId,
+        sec: &PlanSecurityContext<'_>,
         purpose: PlanningPurpose,
     ) -> crate::Result<(
         Vec<nodedb_sql::types::SqlPlan>,
@@ -119,10 +120,14 @@ impl QueryContext {
                 .with_session_sequences(self.session_sequences())
                 .with_read_only_transaction(
                     purpose != PlanningPurpose::Metadata && self.read_only_transaction(),
-                ),
+                )
+                .with_session_users(&sec.auth.username, &sec.identity.username)
+                .with_client_encoding(self.client_encoding()),
         );
-        let plans = nodedb_sql::plan_sql(sql, catalog.as_ref())
+        let planned = nodedb_sql::plan_sql_with_eligibility(sql, catalog.as_ref())
             .map_err(|e| map_plan_error(e, tenant_id))?;
+        let plans = planned.plans;
+        let sql_eligibility = planned.cache_eligibility;
         // Fold catalog-dependent cast expressions (::regclass, ::regtype) to
         // constant OID literals at plan time, before crossing the bridge.
         // The data-plane evaluator is pure and has no catalog access.
@@ -151,8 +156,8 @@ impl QueryContext {
         let version_set = catalog.take_recorded_versions();
         let (output_schema, _returning) =
             resolve_returning_and_output_schema(&plans, catalog.as_ref(), database_id, tenant_id)?;
-        let cache_eligibility =
-            crate::control::planner::sql_plan_convert::batch_cache_eligibility(&plans);
+        let cache_eligibility = sql_eligibility
+            .combine(crate::control::planner::sql_plan_convert::batch_cache_eligibility(&plans));
         Ok((plans, output_schema, version_set, cache_eligibility))
     }
 
@@ -262,7 +267,7 @@ impl QueryContext {
         nodedb_sql::types::PlanCacheEligibility,
     )> {
         let (mut plans, output_schema, mut version_set, mut cache_eligibility) =
-            self.plan_logical_sql_for_purpose(sql, tenant_id, database_id, purpose)?;
+            self.plan_logical_sql_for_purpose(sql, tenant_id, database_id, sec, purpose)?;
         let mut tasks = if purpose == PlanningPurpose::Metadata {
             let mut selection_tasks = self
                 .extract_metadata_dml_selections(&mut plans, database_id, tenant_id)
@@ -337,7 +342,9 @@ impl QueryContext {
             inputs
                 .build_adapter(tenant_id.as_u64(), database_id)
                 .with_session_sequences(self.session_sequences())
-                .with_read_only_transaction(self.read_only_transaction()),
+                .with_read_only_transaction(self.read_only_transaction())
+                .with_session_users(&sec.auth.username, &sec.identity.username)
+                .with_client_encoding(self.client_encoding()),
         );
         let raw_plans = nodedb_sql::plan_sql_with_params(sql, params, catalog.as_ref())
             .map_err(|error| map_plan_error(error, tenant_id))?;

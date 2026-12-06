@@ -112,6 +112,8 @@ pub struct QueryContext {
     /// Whether the calling session is in a `READ ONLY` transaction (or
     /// `default_transaction_read_only = on`).
     pub(super) read_only_transaction: std::sync::atomic::AtomicBool,
+    /// Calling connection's active `client_encoding` parameter (`"UTF8"` by default).
+    pub(super) client_encoding: std::sync::Mutex<String>,
 }
 
 impl QueryContext {
@@ -163,6 +165,7 @@ impl QueryContext {
             txn_snapshot: std::sync::Mutex::new(None),
             txn_id: std::sync::Mutex::new(None),
             read_only_transaction: std::sync::atomic::AtomicBool::new(false),
+            client_encoding: std::sync::Mutex::new("UTF8".to_owned()),
         }
     }
 
@@ -205,6 +208,7 @@ impl QueryContext {
             txn_snapshot: std::sync::Mutex::new(None),
             txn_id: std::sync::Mutex::new(None),
             read_only_transaction: std::sync::atomic::AtomicBool::new(false),
+            client_encoding: std::sync::Mutex::new("UTF8".to_owned()),
         }
     }
 }
@@ -267,6 +271,24 @@ impl QueryContext {
         &self,
     ) -> Option<Arc<crate::control::sequence::SessionSequenceValues>> {
         self.session_sequences
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Update the calling connection's `client_encoding` for the next plan call.
+    pub fn set_client_encoding(&self, encoding: &str) {
+        let mut slot = self
+            .client_encoding
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        slot.clear();
+        slot.push_str(encoding);
+    }
+
+    /// Read the active `client_encoding` parameter bound to this context.
+    pub(super) fn client_encoding(&self) -> String {
+        self.client_encoding
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()

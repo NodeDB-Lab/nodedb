@@ -21,6 +21,21 @@ impl SqlCatalog for OriginCatalog {
         crate::control::crs_context::catalog_crs_context(self.credentials.catalog())
     }
 
+    fn session_context(&self) -> nodedb_sql::SessionEvalContext {
+        let current_database = self
+            .credentials
+            .catalog()
+            .get_database_name_by_id(self.database_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "default".to_owned());
+        nodedb_sql::SessionEvalContext::default()
+            .with_current_user(&self.current_user)
+            .with_session_user(&self.session_user)
+            .with_current_database(current_database)
+            .with_client_encoding(&self.client_encoding)
+    }
+
     /// Resolve any relation name to planner metadata. Catalog tables
     /// (pg_class, information_schema.*, _system.*, etc.) are returned
     /// directly from the static schema registry without a catalog round-trip.

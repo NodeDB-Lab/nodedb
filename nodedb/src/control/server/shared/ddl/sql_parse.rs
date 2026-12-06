@@ -18,13 +18,24 @@ pub(crate) use super::sql_split::{split_value_tuples, split_values};
 /// `INSERT` path gives them. Text that spells no value of its type is
 /// refused with the planner's error. A cell the rule cannot read as a
 /// constant falls back to the forms below, and finally to its own text.
+#[cfg(test)]
 pub(crate) fn parse_sql_value(
     val: &str,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<nodedb_types::Value, nodedb_sql::SqlError> {
+    parse_sql_value_with_session(val, crs, &nodedb_sql::SessionEvalContext::default())
+}
+
+/// Parse one `VALUES` cell to a typed value, resolving session scalar
+/// functions against `session`.
+pub(crate) fn parse_sql_value_with_session(
+    val: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+    session: &nodedb_sql::SessionEvalContext,
+) -> Result<nodedb_types::Value, nodedb_sql::SqlError> {
     let trimmed = val.trim();
-    match nodedb_sql::planner::dml_helpers::parse_values_cell(trimmed, crs) {
-        Ok(value) => return Ok(sql_value_to_ndb_value(value)),
+    match nodedb_sql::planner::dml_helpers::parse_values_cell_with_session(trimmed, crs, session) {
+        Ok((value, _)) => return Ok(sql_value_to_ndb_value(value)),
         Err(error) if is_data_error(&error) => return Err(error),
         Err(_) => {}
     }
@@ -42,7 +53,7 @@ pub(crate) fn parse_sql_value(
                 Ok(items) => Some(
                     items
                         .into_iter()
-                        .map(|item| parse_sql_value(item, crs))
+                        .map(|item| parse_sql_value_with_session(item, crs, session))
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
                 Err(_) => None,
@@ -77,7 +88,7 @@ pub(crate) fn parse_sql_value(
     // zero-arg function. Route through the shared evaluator so the
     // UPSERT fast-path stays aligned with the SQL planner's VALUES path.
     // Unknown names fall through to the cell's text.
-    if let Some(v) = try_eval_scalar_function(trimmed, crs) {
+    if let Some(v) = try_eval_scalar_function(trimmed, crs, session) {
         return Ok(v);
     }
     Ok(nodedb_types::Value::String(trimmed.to_string()))
@@ -108,6 +119,7 @@ fn is_data_error(error: &nodedb_sql::SqlError) -> bool {
 fn try_eval_scalar_function(
     s: &str,
     crs: &nodedb_crs::CrsContext<'_>,
+    session: &nodedb_sql::SessionEvalContext,
 ) -> Option<nodedb_types::Value> {
     // Bare identifier: SQL treats `current_timestamp`, `current_date`,
     // etc. as zero-arg function references without parentheses.
@@ -126,7 +138,7 @@ fn try_eval_scalar_function(
             // with an empty argument list, so folding the
             // `Result` to `Value::Null` on error is unreachable in practice,
             // not a silent swallow.
-            let val = nodedb_query::functions::eval_function(&name, &[], crs)
+            let val = nodedb_query::functions::eval_function_with_session(&name, &[], crs, session)
                 .unwrap_or(nodedb_types::Value::Null);
             if !matches!(val, nodedb_types::Value::Null) {
                 return Some(val);
@@ -159,7 +171,8 @@ fn try_eval_scalar_function(
     // A DDL constant expression has no FROM clause, so no identifier is
     // checkable against a relation here.
     let scope = nodedb_sql::resolver::ColumnScope::Unchecked;
-    let sql_expr = nodedb_sql::resolver::expr::convert_expr(&ast_expr, &scope).ok()?;
+    let mut sql_expr = nodedb_sql::resolver::expr::convert_expr(&ast_expr, &scope).ok()?;
+    nodedb_sql::planner::session_substitute::resolve_session_expr(&mut sql_expr, session, crs);
     let folded = nodedb_sql::planner::const_fold::fold_constant_default(&sql_expr, crs).ok()??;
     Some(sql_value_to_ndb_value(folded))
 }
@@ -497,6 +510,53 @@ mod tests {
         assert_eq!(
             extract_clause(&upper, original, "TYPE", &["TYPE", "DEFAULT", "ASSERT"]),
             Some("ﬀﬀ".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_sql_value_with_session_resolves_session_functions() {
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        let session = nodedb_sql::SessionEvalContext::default()
+            .with_current_user("u2")
+            .with_session_user("alice")
+            .with_current_database("d2")
+            .with_client_encoding("LATIN1");
+
+        assert_eq!(
+            super::parse_sql_value_with_session("current_user", &crs, &session),
+            Ok(nodedb_types::Value::String("u2".into()))
+        );
+        assert_eq!(
+            super::parse_sql_value_with_session("session_user", &crs, &session),
+            Ok(nodedb_types::Value::String("alice".into()))
+        );
+        assert_eq!(
+            super::parse_sql_value_with_session("current_role", &crs, &session),
+            Ok(nodedb_types::Value::String("u2".into()))
+        );
+        assert_eq!(
+            super::parse_sql_value_with_session("user", &crs, &session),
+            Ok(nodedb_types::Value::String("u2".into()))
+        );
+        assert_eq!(
+            super::parse_sql_value_with_session("current_catalog", &crs, &session),
+            Ok(nodedb_types::Value::String("d2".into()))
+        );
+        assert_eq!(
+            super::parse_sql_value_with_session("current_database()", &crs, &session),
+            Ok(nodedb_types::Value::String("d2".into()))
+        );
+        assert_eq!(
+            super::parse_sql_value_with_session("pg_client_encoding()", &crs, &session),
+            Ok(nodedb_types::Value::String("LATIN1".into()))
+        );
+        assert_eq!(
+            super::parse_sql_value_with_session("pg_encoding_to_char(6)", &crs, &session),
+            Ok(nodedb_types::Value::String("UTF8".into()))
+        );
+        assert_eq!(
+            super::parse_sql_value_with_session("upper(current_user)", &crs, &session),
+            Ok(nodedb_types::Value::String("U2".into()))
         );
     }
 }

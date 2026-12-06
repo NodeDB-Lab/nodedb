@@ -13,6 +13,7 @@
 use nodedb_types::columnar::{ColumnDef, StrictSchema};
 
 use crate::control::security::catalog::StoredCollection;
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::state::SharedState;
 
@@ -31,12 +32,13 @@ use super::support::err;
 /// refused with `0A000`.
 pub(super) fn add_strict_column(
     state: &SharedState,
+    identity: &AuthenticatedIdentity,
     coll: StoredCollection,
     mut column: ColumnDef,
     declared_type: &str,
 ) -> Result<StoredCollection, DdlError> {
     let mut schema = stored_strict_schema(&coll)?;
-    let backfill = evaluate_backfill(state, &coll, &column, declared_type)?;
+    let backfill = evaluate_backfill(state, identity, &coll, &column, declared_type)?;
     column.backfill = encode_backfill(&coll, &column.name, backfill.as_ref())?;
     let column_name = column.name.clone();
     append_versioned(&mut schema, column)?;

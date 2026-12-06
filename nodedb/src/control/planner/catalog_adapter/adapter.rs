@@ -69,6 +69,12 @@ pub struct OriginCatalog {
     /// Executing inside a `READ ONLY` transaction: mutating sequence functions
     /// (`nextval`, `setval`) refuse with SQLSTATE `25006`.
     pub(super) read_only_transaction: bool,
+    /// Effective active role / username (`current_user`, `current_role`, `user`).
+    pub(super) current_user: String,
+    /// Connection-authenticated username (`session_user`).
+    pub(super) session_user: String,
+    /// Session client encoding (`pg_client_encoding()`).
+    pub(super) client_encoding: String,
 }
 
 impl OriginCatalog {
@@ -103,6 +109,9 @@ impl OriginCatalog {
             session_sequences: None,
             describing: false,
             read_only_transaction: false,
+            current_user: "nodedb".to_owned(),
+            session_user: "nodedb".to_owned(),
+            client_encoding: "UTF8".to_owned(),
         }
     }
 
@@ -131,6 +140,9 @@ impl OriginCatalog {
             session_sequences: None,
             describing: false,
             read_only_transaction: false,
+            current_user: "nodedb".to_owned(),
+            session_user: "nodedb".to_owned(),
+            client_encoding: "UTF8".to_owned(),
         }
     }
 
@@ -165,6 +177,23 @@ impl OriginCatalog {
     /// Mark whether the active transaction is `READ ONLY`.
     pub fn with_read_only_transaction(mut self, read_only: bool) -> Self {
         self.read_only_transaction = read_only;
+        self
+    }
+
+    /// Bind the caller's effective username and connection-authenticated login.
+    pub fn with_session_users(
+        mut self,
+        current_user: impl Into<String>,
+        session_user: impl Into<String>,
+    ) -> Self {
+        self.current_user = current_user.into();
+        self.session_user = session_user.into();
+        self
+    }
+
+    /// Bind the calling connection's `client_encoding` value.
+    pub fn with_client_encoding(mut self, encoding: impl Into<String>) -> Self {
+        self.client_encoding = encoding.into();
         self
     }
 
