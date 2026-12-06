@@ -254,6 +254,7 @@ async fn run_inner(
         if is_extended_query {
             handlers.query.abort_transaction_block();
         }
+        handlers.query.sync_client_txn_status(&mut socket);
 
         let mut error = error;
         if std::panic::catch_unwind(AssertUnwindSafe(|| {
