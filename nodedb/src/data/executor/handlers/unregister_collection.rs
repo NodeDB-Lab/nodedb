@@ -245,9 +245,9 @@ impl CoreLoop {
                 retry_reclaim("edge_store.purge_collection", tid_raw, collection, || {
                     self.edge_store.purge_collection(db_raw, tid, collection)
                 })?;
-            // The CSR in-memory index is collection-agnostic. Stale edges
-            // will be absent from the next CSR rebuild (which reads from
-            // EdgeStore).
+            // Remove all in-memory CSR edges, deleted-edge tombstones, and
+            // surrogate bindings for `collection` on this core, plus cached
+            // historical CSR views.
             self.csr.drop_collection(db, tid, collection);
             self.historical_csr
                 .invalidate_collection(db, tid, collection);
@@ -255,6 +255,9 @@ impl CoreLoop {
         } else {
             0
         };
+        if let Some(collections) = self.deleted_nodes.get_mut(&(db, tid)) {
+            collections.remove(collection);
+        }
 
         // ── In-memory, tuple-keyed state (reclaimable today) ─────────────────
 
@@ -596,5 +599,52 @@ mod tests {
                 .contains_key(&(database, tenant, "other\0count(*)".to_string())),
             "collection-scoped clear must preserve another collection's cache"
         );
+    }
+
+    #[test]
+    fn clear_collection_evicts_csr_edges_surrogates_and_deleted_nodes() {
+        use crate::engine::graph::edge_store::EdgeRef;
+
+        let (mut core, _dir) = open_core();
+        let database = DatabaseId::DEFAULT;
+        let tenant = TenantId::new(1);
+        let db = database.as_u64();
+        let tid = tenant.as_u64();
+
+        for coll in ["g", "other"] {
+            core.edge_store
+                .put_edge_versioned(
+                    EdgeRef::new(database, tenant, coll, "a", "k", "b"),
+                    b"{}",
+                    1,
+                    0,
+                    i64::MAX,
+                )
+                .expect("put edge");
+            core.csr_partition_mut(db, tid)
+                .add_edge_in_collection("a", "k", "b", coll)
+                .expect("add csr edge");
+        }
+        core.csr_partition_mut(db, tid)
+            .compact()
+            .expect("compact csr");
+        core.mark_node_deleted(db, tid, "g", "a");
+        core.mark_node_deleted(db, tid, "other", "a");
+
+        core.clear_collection_all_engines(database, tenant, "g", CollectionClear::Drop, true, true)
+            .expect("clear collection g");
+
+        let part = core.csr_partition(db, tid).expect("partition exists");
+        assert_eq!(part.collection_id("g"), None);
+        assert!(
+            part.neighbors_in_collection("a", &[], nodedb_graph::Direction::Out, "g")
+                .is_empty()
+        );
+        assert_eq!(
+            part.neighbors_in_collection("a", &[], nodedb_graph::Direction::Out, "other"),
+            vec![("k".to_string(), "b".to_string())]
+        );
+        assert!(!core.is_node_deleted(db, tid, "g", "a"));
+        assert!(core.is_node_deleted(db, tid, "other", "a"));
     }
 }
