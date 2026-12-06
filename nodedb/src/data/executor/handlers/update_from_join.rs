@@ -320,7 +320,6 @@ impl CoreLoop {
 #[cfg(test)]
 mod tests {
     use nodedb_physical::physical_plan::{ReturningColumns, ReturningItem, ReturningSpec};
-    use nodedb_types::Value;
 
     use crate::bridge::envelope::Status;
     use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
@@ -395,8 +394,8 @@ mod tests {
             },
         );
         assert_eq!(plain.status, Status::Ok, "{plain:?}");
-        let affected: Value =
+        let affected: std::collections::HashMap<String, i64> =
             zerompk::from_msgpack(plain.payload.as_bytes()).expect("affected map");
-        assert_eq!(affected.get("affected"), Some(&Value::Integer(0)));
+        assert_eq!(affected.get("affected"), Some(&0));
     }
 }

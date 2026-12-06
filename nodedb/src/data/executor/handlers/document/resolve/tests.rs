@@ -283,7 +283,6 @@ fn resolved_late_refusal_restores_source_target_history_indexes_and_publication(
 #[test]
 fn resolve_point_update_matched_nothing_returns_empty_returning_payload() {
     use nodedb_physical::physical_plan::{ReturningColumns, ReturningItem, ReturningSpec};
-    use nodedb_types::Value;
 
     let directory = tempfile::tempdir().expect("directory");
     let (core, _requests, _responses) = make_core_with_dir(directory.path());
@@ -347,6 +346,7 @@ fn resolve_point_update_matched_nothing_returns_empty_returning_payload() {
         )
         .expect("resolve plain point update");
     assert!(plain.mutations.is_empty());
-    let decoded: Value = zerompk::from_msgpack(&plain.response_payload).expect("affected map");
-    assert_eq!(decoded.get("affected"), Some(&Value::Integer(0)));
+    let decoded: std::collections::HashMap<String, i64> =
+        zerompk::from_msgpack(&plain.response_payload).expect("affected map");
+    assert_eq!(decoded.get("affected"), Some(&0));
 }

@@ -687,7 +687,6 @@ mod tests {
     #[test]
     fn point_update_matched_nothing_with_returning_answers_empty_rows_payload() {
         use nodedb_physical::physical_plan::{ReturningColumns, ReturningItem, ReturningSpec};
-        use nodedb_types::Value;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut core, _req, _resp) = make_core_with_dir(dir.path());
@@ -748,8 +747,8 @@ mod tests {
             },
         );
         assert_eq!(plain.status, Status::Ok, "{plain:?}");
-        let affected: Value =
+        let affected: std::collections::HashMap<String, i64> =
             zerompk::from_msgpack(plain.payload.as_bytes()).expect("affected map");
-        assert_eq!(affected.get("affected"), Some(&Value::Integer(0)));
+        assert_eq!(affected.get("affected"), Some(&0));
     }
 }
