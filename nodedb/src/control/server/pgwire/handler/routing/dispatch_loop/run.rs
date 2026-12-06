@@ -467,6 +467,7 @@ impl NodeDbPgHandler {
             StatementTail {
                 returning_rows,
                 returning_verb,
+                projection,
                 statement_tag,
                 result_formats,
                 session_id,

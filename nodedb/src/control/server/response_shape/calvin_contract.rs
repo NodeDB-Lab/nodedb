@@ -67,10 +67,10 @@ fn reply_sets(reply: &CalvinFrozenReply) -> crate::Result<Vec<ShapedRows>> {
 
 /// The empty result set of `plan`'s list: one column per named item. A star
 /// names its columns only from rows, so it adds none.
-fn no_rows(plan: Option<&PhysicalPlan>) -> ShapedRows {
+pub(super) fn no_rows(plan: Option<&PhysicalPlan>) -> ShapedRows {
     let columns: Vec<String> = plan
         .and_then(PhysicalPlan::returning_target)
-        .and_then(|(_, spec)| spec.precommit.as_ref())
+        .and_then(|(_, spec)| spec.precommit.as_ref().or(Some(&spec.columns)))
         .map(|columns| match columns {
             ReturningColumns::Named(items) => items
                 .iter()

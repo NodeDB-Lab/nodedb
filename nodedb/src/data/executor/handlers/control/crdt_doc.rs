@@ -318,7 +318,7 @@ impl CoreLoop {
         debug!(core = self.core_id, %collection, %document_id, "crdt doc delete");
         // An unbound key names no stored row: the delete matches nothing.
         let Some(surrogate) = surrogate else {
-            return self.point_delete_matched_nothing(task, returning, rls_filters);
+            return self.point_dml_matched_nothing(task, returning, rls_filters);
         };
         if let Some(refusal) = crate::data::executor::handlers::unbound_surrogate::refuse_unbound(
             "crdt", collection, surrogate,

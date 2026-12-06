@@ -24,7 +24,9 @@
 //! collection fits only with no column, cell or byte limit.
 
 use nodedb_cluster::calvin::types::AnnouncedColumn;
-use nodedb_physical::physical_plan::{DocumentOp, KvOp, PhysicalPlan};
+use nodedb_physical::physical_plan::{
+    DocumentOp, KvOp, PhysicalPlan, VectorOp, VectorWriteTargets,
+};
 use nodedb_physical::physical_task::PhysicalTask;
 use nodedb_types::config::tuning::NetworkTuning;
 
@@ -98,8 +100,24 @@ fn writes_at_most_one_row(plan: &PhysicalPlan) -> bool {
                 | KvOp::InsertOnConflictUpdate { .. }
                 | KvOp::Put { .. }
                 | KvOp::FieldSet { .. },
+        ) | PhysicalPlan::Vector(
+            VectorOp::DirectInsert { .. }
+                | VectorOp::DirectInsertIfAbsent { .. }
+                | VectorOp::DirectUpsert { .. },
         )
     ) || matches!(plan, PhysicalPlan::Kv(KvOp::Delete { keys, .. }) if keys.len() <= 1)
+        || matches!(
+            plan,
+            PhysicalPlan::Vector(
+                VectorOp::DirectUpdate {
+                    targets: VectorWriteTargets::Surrogates(surrogates),
+                    ..
+                } | VectorOp::DirectDelete {
+                    targets: VectorWriteTargets::Surrogates(surrogates),
+                    ..
+                }
+            ) if surrogates.len() <= 1
+        )
 }
 
 #[cfg(test)]
@@ -530,6 +548,85 @@ mod tests {
         assert!(!can_fail(
             &batch_insert(stored_only),
             &NetworkTuning::default()
+        ));
+    }
+
+    fn vector_update(
+        targets: VectorWriteTargets,
+        returning: Option<ReturningSpec>,
+    ) -> PhysicalPlan {
+        PhysicalPlan::Vector(VectorOp::DirectUpdate {
+            collection: collection(),
+            field: "emb".into(),
+            targets,
+            new_vector: None,
+            payload_patch: Vec::new(),
+            quantization: Default::default(),
+            storage_dtype: Default::default(),
+            payload_indexes: Vec::new(),
+            returning,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        })
+    }
+
+    fn vector_delete(
+        targets: VectorWriteTargets,
+        returning: Option<ReturningSpec>,
+    ) -> PhysicalPlan {
+        PhysicalPlan::Vector(VectorOp::DirectDelete {
+            collection: collection(),
+            field: "emb".into(),
+            targets,
+            returning,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        })
+    }
+
+    #[test]
+    fn vector_point_write_with_column_returning_cannot_fail() {
+        let cols = spec(vec![column("id"), column("n")]);
+        for targets in [
+            VectorWriteTargets::Surrogates(Vec::new()),
+            VectorWriteTargets::Surrogates(vec![Surrogate::new(7)]),
+        ] {
+            assert!(!can_fail(
+                &vector_update(targets.clone(), cols.clone()),
+                &unbounded()
+            ));
+            assert!(!can_fail(
+                &vector_delete(targets, cols.clone()),
+                &unbounded()
+            ));
+        }
+    }
+
+    #[test]
+    fn vector_predicate_multi_point_or_computed_returning_can_fail() {
+        let cols = spec(vec![column("id")]);
+        assert!(can_fail(
+            &vector_update(VectorWriteTargets::Predicate(Vec::new()), cols.clone()),
+            &unbounded()
+        ));
+        assert!(can_fail(
+            &vector_delete(
+                VectorWriteTargets::Surrogates(vec![Surrogate::new(1), Surrogate::new(2)]),
+                cols,
+            ),
+            &unbounded()
+        ));
+        let divide = SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::Literal(Value::Integer(1))),
+            op: BinaryOp::Div,
+            right: Box::new(SqlExpr::Column("n".into())),
+        };
+        assert!(can_fail(
+            &vector_update(
+                VectorWriteTargets::Surrogates(Vec::new()),
+                spec(vec![computed("q", divide)]),
+            ),
+            &unbounded()
         ));
     }
 }

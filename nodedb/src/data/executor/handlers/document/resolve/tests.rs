@@ -279,3 +279,74 @@ fn resolved_late_refusal_restores_source_target_history_indexes_and_publication(
     let capture = WriteSetCapture::from_bytes(&captures[0].1).expect("capture");
     assert!(capture.entries.is_empty());
 }
+
+#[test]
+fn resolve_point_update_matched_nothing_returns_empty_returning_payload() {
+    use nodedb_physical::physical_plan::{ReturningColumns, ReturningItem, ReturningSpec};
+    use nodedb_types::Value;
+
+    let directory = tempfile::tempdir().expect("directory");
+    let (core, _requests, _responses) = make_core_with_dir(directory.path());
+    let task = make_default_task();
+    let returning = ReturningSpec {
+        columns: ReturningColumns::Named(vec![
+            ReturningItem::Column {
+                name: "id".into(),
+                alias: None,
+            },
+            ReturningItem::Column {
+                name: "n".into(),
+                alias: None,
+            },
+        ]),
+        precommit: None,
+    };
+
+    for surrogate in [None, Some(Surrogate::new(999))] {
+        let outcome = core
+            .resolve_point_update(
+                &task,
+                super::point::ResolvePointUpdate {
+                    tid: 1,
+                    collection: "items",
+                    document_id: "missing",
+                    surrogate,
+                    updates: &[],
+                    returning: Some(&returning),
+                    rls_filters: &[],
+                    rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                    resolved_sum_targets: &[],
+                    declared_primary_key: None,
+                    valid_time: Default::default(),
+                },
+            )
+            .expect("resolve point update");
+        assert!(outcome.mutations.is_empty());
+        let reply: crate::data::executor::response_codec::ReturningRowsReply =
+            zerompk::from_msgpack(&outcome.response_payload).expect("RowsPayload");
+        assert_eq!(reply.columns, ["id", "n"]);
+        assert!(reply.rows.is_empty());
+    }
+
+    let plain = core
+        .resolve_point_update(
+            &task,
+            super::point::ResolvePointUpdate {
+                tid: 1,
+                collection: "items",
+                document_id: "missing",
+                surrogate: None,
+                updates: &[],
+                returning: None,
+                rls_filters: &[],
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                resolved_sum_targets: &[],
+                declared_primary_key: None,
+                valid_time: Default::default(),
+            },
+        )
+        .expect("resolve plain point update");
+    assert!(plain.mutations.is_empty());
+    let decoded: Value = zerompk::from_msgpack(&plain.response_payload).expect("affected map");
+    assert_eq!(decoded.get("affected"), Some(&Value::Integer(0)));
+}

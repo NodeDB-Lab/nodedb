@@ -60,7 +60,7 @@ impl CoreLoop {
         debug!(core = self.core_id, %collection, %document_id, "point delete");
         // A key unbound in this database names no row here.
         let Some(surrogate) = surrogate else {
-            return self.point_delete_matched_nothing(task, returning, rls_filters);
+            return self.point_dml_matched_nothing(task, returning, rls_filters);
         };
 
         let database_id = task.request.database_id.as_u64();
@@ -271,7 +271,7 @@ impl CoreLoop {
             }
         } else if returning.is_some() {
             // Row did not exist — return empty rows payload.
-            self.point_delete_matched_nothing(task, returning, rls_filters)
+            self.point_dml_matched_nothing(task, returning, rls_filters)
         } else {
             // No RETURNING: report the count the doc-store write actually
             // produced. `prior` is `None` when the row was already gone, which
@@ -284,9 +284,9 @@ impl CoreLoop {
         response
     }
 
-    /// The answer of a point delete that removed no row: an empty `RETURNING`
-    /// row set, or zero rows affected.
-    pub(in crate::data::executor) fn point_delete_matched_nothing(
+    /// The answer of a point update or delete that matched no row: an empty
+    /// `RETURNING` row set, or zero rows affected.
+    pub(in crate::data::executor) fn point_dml_matched_nothing(
         &mut self,
         task: &ExecutionTask,
         returning: Option<&ReturningSpec>,

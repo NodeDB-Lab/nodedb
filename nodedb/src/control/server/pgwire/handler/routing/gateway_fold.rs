@@ -15,13 +15,11 @@ use crate::control::server::response_shape::redaction::QueryRedaction;
 use crate::control::server::response_shape::request::MaterializedShapeRequest;
 use crate::control::server::response_shape::schema::OutputSchema;
 use crate::control::server::response_shape::types::{
-    FoldedTag, ShapedRows, StatementTag, TaskTagRole, payload_to_dml_outcome,
-    returning_command_verb_for_plans,
+    ShapedRows, StatementTag, TaskTagRole, payload_to_dml_outcome, returning_command_verb_for_plans,
 };
 use crate::control::server::shared::session::SessionId;
 use nodedb_physical::physical_task::PhysicalTask;
 
-use super::super::super::command_tag::push_folded_tag;
 use super::super::super::types::{dml_fold_error_to_pg, error_to_pg, shape_error_to_pg};
 use super::super::core::NodeDbPgHandler;
 use super::super::plan::PlanKind;
@@ -80,23 +78,18 @@ impl NodeDbPgHandler {
             returning_verb,
             statement_tag,
         } = fold;
-        if let Some(shaped) = returning_rows {
-            let (response, notice) = shape_encode::shaped_returning_query_response(
-                shaped,
-                shaping.result_formats,
-                returning_verb,
-            );
-            if let Some(n) = notice {
-                self.sessions.push_notice(shaping.session_id, n);
-            }
-            responses.push(response);
-        }
-        // A statement never carries both RETURNING rows and a trailing `OK`
-        // from opaque/derived tasks.
-        let tag = statement_tag.finish();
-        if !(returning_verb.is_some() && matches!(tag, Some(FoldedTag::Opaque))) {
-            push_folded_tag(&mut responses, tag);
-        }
+        shape_encode::push_statement_tail(
+            &mut responses,
+            shape_encode::ReturningTail {
+                rows: returning_rows,
+                verb: returning_verb,
+                projection: shaping.projection,
+                tag: statement_tag.finish(),
+                result_formats: shaping.result_formats,
+                session_id: shaping.session_id,
+                sessions: &self.sessions,
+            },
+        );
         responses
     }
 

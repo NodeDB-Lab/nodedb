@@ -13,8 +13,8 @@ use crate::data::executor::core_loop::valid_time::ValidTimeRow;
 use nodedb_types::{RlsWriteCheck, Surrogate};
 
 use super::context::{
-    ResolveResult, ResolvedPut, affected_payload, delete_mutation, put_mutation,
-    resolved_response_payload, row_key_of,
+    ResolveResult, ResolvedPut, delete_mutation, put_mutation, resolved_response_payload,
+    row_key_of,
 };
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
@@ -61,7 +61,8 @@ impl CoreLoop {
     /// Resolve a `PointUpdate` to the one row write it would apply.
     ///
     /// A row that is already gone resolves to no mutation and the
-    /// `{"affected": 0}` reply the live handler returns for the same input.
+    /// empty `RETURNING` row set or `{"affected": 0}` reply the live handler
+    /// returns for the same input.
     pub(super) fn resolve_point_update(
         &self,
         task: &ExecutionTask,
@@ -80,14 +81,20 @@ impl CoreLoop {
             declared_primary_key,
             valid_time,
         } = args;
-        // An unbound key names no row: `{"affected": 0}`, as for a gone row.
+        let ctx = self.doc_resolve_ctx(task, tid, collection);
+        // An unbound key names no row: empty `RETURNING` rows or `{"affected": 0}`.
         let Some(surrogate) = surrogate else {
             return Ok(DocumentResolveOutcome {
                 mutations: Vec::new(),
-                response_payload: affected_payload(0),
+                response_payload: resolved_response_payload(
+                    returning,
+                    rls_filters,
+                    &ctx,
+                    &[],
+                    &self.crs_context(),
+                )?,
             });
         };
-        let ctx = self.doc_resolve_ctx(task, tid, collection);
         let row_key = row_key_of(surrogate);
         let row_identity = StorageKey::for_surrogate(surrogate).to_identity();
         let document_identity = RowIdentity::from_user_key(document_id);
@@ -110,11 +117,18 @@ impl CoreLoop {
             )?;
         }
 
-        // A gone row reports `{"affected": 0}`, same as `execute_point_update`.
+        // A gone row answers empty `RETURNING` rows or `{"affected": 0}`, same
+        // as `execute_point_update`.
         let Some(current_bytes) = self.doc_resolve_read(&ctx, collection, &row_key)? else {
             return Ok(DocumentResolveOutcome {
                 mutations: Vec::new(),
-                response_payload: affected_payload(0),
+                response_payload: resolved_response_payload(
+                    returning,
+                    rls_filters,
+                    &ctx,
+                    &[],
+                    &self.crs_context(),
+                )?,
             });
         };
 

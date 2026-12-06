@@ -19,7 +19,7 @@ use crate::control::sequence::SessionSequenceAccess;
 use crate::control::server::response_shape::calvin_fold::{
     CalvinBatchFold, CalvinFoldCtx, CalvinFoldError, fold_calvin_batch,
 };
-use crate::control::server::response_shape::types::{FoldedTag, returning_command_verb_for_plans};
+use crate::control::server::response_shape::types::returning_command_verb_for_plans;
 use crate::control::server::shared::calvin_metered_rows::calvin_metered_rows;
 use crate::control::server::shared::metering::{PlanMeteringInfo, meter_dispatch};
 use crate::control::server::shared::quota_admission::admit_quota_for_tasks;
@@ -28,7 +28,6 @@ use crate::control::server::shared::session::{SessionId, TransactionState};
 use crate::types::{DatabaseId, TenantId};
 use nodedb_physical::physical_task::PhysicalTask;
 
-use super::super::super::command_tag::push_folded_tag;
 use super::super::super::types::{
     dml_fold_error_to_pg, error_to_pg, error_to_sqlstate, sqlstate_error,
 };
@@ -320,27 +319,23 @@ impl NodeDbPgHandler {
         let mut responses: Vec<Response> = Vec::with_capacity(2);
         // The statement answers one result set, as the per-task loop folds
         // its tasks' rows.
-        let mut has_rows = false;
-        if let Some(shaped) = CalvinBatchFold::one_result_set(fold.rows) {
-            let shaped =
-                crate::control::server::response_shape::frozen_answer::apply_announced_projection(
-                    shaped, projection,
-                );
-            has_rows = true;
-            let (response, notice) = super::super::shape_encode::shaped_returning_query_response(
-                shaped,
+        let rows = CalvinBatchFold::one_result_set(fold.rows).map(|shaped| {
+            crate::control::server::response_shape::frozen_answer::apply_announced_projection(
+                shaped, projection,
+            )
+        });
+        super::super::shape_encode::push_statement_tail(
+            &mut responses,
+            super::super::shape_encode::ReturningTail {
+                rows,
+                verb: returning_verb,
+                projection,
+                tag: fold.tag,
                 result_formats,
-                returning_verb,
-            );
-            if let Some(notice) = notice {
-                self.sessions.push_notice(session_id, notice);
-            }
-            responses.push(response);
-        }
-        if !((has_rows || returning_verb.is_some()) && matches!(fold.tag, Some(FoldedTag::Opaque)))
-        {
-            push_folded_tag(&mut responses, fold.tag);
-        }
+                session_id,
+                sessions: &self.sessions,
+            },
+        );
         Ok(responses)
     }
 }

@@ -98,6 +98,21 @@ pub(crate) fn apply_announced_projection(
         return shaped;
     };
     if schema.is_star {
+        if shaped.rows.is_empty() && !schema.star.spans.is_empty() {
+            let cols = if schema.star.expanded {
+                super::compose::star::expanded_star_columns(schema, &shaped.rows)
+            } else {
+                super::compose::star::row_star_columns(
+                    schema,
+                    &shaped.rows,
+                    OutputSchema::identity_column(Some(schema)),
+                )
+            };
+            let mut answered =
+                ShapedRows::from_rows(cols.display_names, cols.column_types, Vec::new());
+            answered.notice = shaped.notice;
+            return answered;
+        }
         for (idx, col) in shaped.columns.iter().enumerate() {
             if let Some(declared) = schema
                 .columns
@@ -109,6 +124,17 @@ pub(crate) fn apply_announced_projection(
             }
         }
         return shaped;
+    }
+    if shaped.rows.is_empty() && !schema.columns.is_empty() {
+        let columns = schema
+            .columns
+            .iter()
+            .map(|column| column.display_name.clone())
+            .collect();
+        let types = schema.columns.iter().map(|column| column.ty).collect();
+        let mut answered = ShapedRows::from_rows(columns, types, Vec::new());
+        answered.notice = shaped.notice;
+        return answered;
     }
     if schema.columns.len() != shaped.columns.len() {
         return shaped;
@@ -182,5 +208,59 @@ mod tests {
         assert_eq!(answered.columns, ["next"]);
         assert_eq!(answered.column_types, [DdlColType::Int8]);
         assert_eq!(answered.rows[0]["next"], Value::Integer(4));
+    }
+
+    #[test]
+    fn empty_returning_star_adopts_strict_and_described_columns() {
+        use super::super::schema::OutputColumn;
+        use super::super::star_layout::{StarLayout, StarReach, StarSpan};
+        use super::super::types::DdlColType;
+
+        let empty = ShapedRows::from_rows(Vec::new(), Vec::new(), Vec::new());
+        let cols = vec![
+            OutputColumn {
+                display_name: "id".into(),
+                lookup_key: "id".into(),
+                ty: DdlColType::Text,
+            },
+            OutputColumn {
+                display_name: "n".into(),
+                lookup_key: "n".into(),
+                ty: DdlColType::Int8,
+            },
+        ];
+
+        // Simple query on a strict collection (`is_star: true, expanded: true`).
+        let strict_star = OutputSchema {
+            columns: cols.clone(),
+            is_star: true,
+            star: StarLayout {
+                spans: vec![StarSpan {
+                    columns: 0..2,
+                    reach: StarReach::WholeRow,
+                }],
+                expanded: true,
+                computed_keys: Vec::new(),
+            },
+            cp_computed: Vec::new(),
+            declared_key: None,
+        };
+        let simple = apply_announced_projection(empty.clone(), Some(&strict_star));
+        assert_eq!(simple.columns, ["id", "n"]);
+        assert_eq!(simple.column_types, [DdlColType::Text, DdlColType::Int8]);
+        assert!(simple.rows.is_empty());
+
+        // Extended query where Describe fixed the column list (`is_star: false`).
+        let described = OutputSchema {
+            columns: cols,
+            is_star: false,
+            star: Default::default(),
+            cp_computed: Vec::new(),
+            declared_key: None,
+        };
+        let extended = apply_announced_projection(empty, Some(&described));
+        assert_eq!(extended.columns, ["id", "n"]);
+        assert_eq!(extended.column_types, [DdlColType::Text, DdlColType::Int8]);
+        assert!(extended.rows.is_empty());
     }
 }

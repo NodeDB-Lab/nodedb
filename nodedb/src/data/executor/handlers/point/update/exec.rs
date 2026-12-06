@@ -76,7 +76,7 @@ impl CoreLoop {
         } = params;
         // A key unbound in this database names no row here.
         let Some(surrogate) = surrogate else {
-            return self.point_update_matched_nothing(task);
+            return self.point_dml_matched_nothing(task, returning, rls_filters);
         };
         let storage_key = StorageKey::for_surrogate(surrogate);
         let document_identity = RowIdentity::from_user_key(document_id);
@@ -310,17 +310,9 @@ impl CoreLoop {
                 response.watermark_lsn = self.watermark;
                 response
             }
-            Ok(None) => self.point_update_matched_nothing(task),
+            Ok(None) => self.point_dml_matched_nothing(task, returning, rls_filters),
             Err(e) => self.response_error(task, e),
         }
-    }
-
-    /// The answer of a point update that matched no row: zero rows affected.
-    fn point_update_matched_nothing(&mut self, task: &ExecutionTask) -> Response {
-        let mut payload = Vec::with_capacity(16);
-        nodedb_query::msgpack_scan::write_map_header(&mut payload, 1);
-        nodedb_query::msgpack_scan::write_kv_i64(&mut payload, "affected", 0);
-        self.response_with_payload(task, payload)
     }
 }
 
@@ -690,5 +682,74 @@ mod tests {
             Status::Ok,
             "draft -> active is declared"
         );
+    }
+
+    #[test]
+    fn point_update_matched_nothing_with_returning_answers_empty_rows_payload() {
+        use nodedb_physical::physical_plan::{ReturningColumns, ReturningItem, ReturningSpec};
+        use nodedb_types::Value;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let returning = ReturningSpec {
+            columns: ReturningColumns::Named(vec![
+                ReturningItem::Column {
+                    name: "id".into(),
+                    alias: None,
+                },
+                ReturningItem::Column {
+                    name: "n".into(),
+                    alias: None,
+                },
+            ]),
+            precommit: None,
+        };
+        let updates = vec![("n".to_string(), UpdateValue::Literal(Vec::new()))];
+
+        for surrogate in [None, Some(Surrogate(999))] {
+            let response = core.execute_point_update(
+                &task,
+                PointUpdateParams {
+                    tid: TID,
+                    collection: SOURCE,
+                    document_id: "missing",
+                    surrogate,
+                    updates: &updates,
+                    returning: Some(&returning),
+                    rls_filters: &[],
+                    rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                    resolved_sum_targets: &[],
+                    declared_primary_key: None,
+                    valid_time: Default::default(),
+                },
+            );
+            assert_eq!(response.status, Status::Ok, "{response:?}");
+            let reply: crate::data::executor::response_codec::ReturningRowsReply =
+                zerompk::from_msgpack(response.payload.as_bytes()).expect("RowsPayload");
+            assert_eq!(reply.columns, ["id", "n"]);
+            assert!(reply.rows.is_empty());
+        }
+
+        let plain = core.execute_point_update(
+            &task,
+            PointUpdateParams {
+                tid: TID,
+                collection: SOURCE,
+                document_id: "missing",
+                surrogate: None,
+                updates: &updates,
+                returning: None,
+                rls_filters: &[],
+                rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                resolved_sum_targets: &[],
+                declared_primary_key: None,
+                valid_time: Default::default(),
+            },
+        );
+        assert_eq!(plain.status, Status::Ok, "{plain:?}");
+        let affected: Value =
+            zerompk::from_msgpack(plain.payload.as_bytes()).expect("affected map");
+        assert_eq!(affected.get("affected"), Some(&Value::Integer(0)));
     }
 }
