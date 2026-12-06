@@ -34,8 +34,15 @@ pub(crate) fn refuse_temporal_clause_on(
     stmt: &sqlparser::ast::Statement,
     temporal: TemporalScope,
 ) -> Result<()> {
-    use sqlparser::ast::{FromTable, Statement};
+    use sqlparser::ast::{FromTable, SetExpr, Statement};
     match stmt {
+        Statement::Query(query) => match query.body.as_ref() {
+            SetExpr::Insert(inner)
+            | SetExpr::Update(inner)
+            | SetExpr::Delete(inner)
+            | SetExpr::Merge(inner) => refuse_temporal_clause_on(inner, temporal),
+            _ => Ok(()),
+        },
         Statement::Update(update) => {
             refuse_temporal_clause("UPDATE", &update.table.to_string(), temporal)
         }

@@ -14,6 +14,7 @@ pub mod statement;
 mod subquery;
 mod subquery_bind;
 mod subquery_match;
+mod with_ast;
 
 pub use enforce::enforce_check_constraints;
 pub use request::{RequestChecks, enforce_request_checks};

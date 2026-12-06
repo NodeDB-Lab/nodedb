@@ -58,6 +58,7 @@ pub(super) fn lower_row_source(
         collection,
         engine: EngineType::DocumentSchemaless | EngineType::DocumentStrict,
         filters,
+        projection,
         sort_keys,
         limit,
         offset,
@@ -66,6 +67,14 @@ pub(super) fn lower_row_source(
         temporal,
         ..
     } = source
+        && (!maps.stored.is_empty()
+            || !projection.iter().any(|p| {
+                matches!(
+                    p,
+                    nodedb_sql::types::Projection::Computed { .. }
+                        | nodedb_sql::types::Projection::CpComputed { .. }
+                )
+            }))
         && paged_writer != Some(collection.as_str())
         && sort_keys.is_empty()
         && !*distinct
@@ -426,5 +435,48 @@ mod tests {
             err,
             crate::Error::RejectedConstraint { ref constraint, .. } if constraint == "not_null"
         ));
+    }
+
+    #[test]
+    fn computed_projection_with_empty_stored_map_lowers_to_query_source() {
+        let source = SqlPlan::Scan {
+            collection: "src".into(),
+            alias: None,
+            engine: EngineType::DocumentSchemaless,
+            filters: Vec::new(),
+            projection: vec![nodedb_sql::types::Projection::Computed {
+                expr: SqlExpr::BinaryOp {
+                    left: Box::new(SqlExpr::Column {
+                        table: None,
+                        name: "n".into(),
+                    }),
+                    op: nodedb_sql::types::BinaryOp::Mul,
+                    right: Box::new(SqlExpr::Literal(SqlValue::Int(2))),
+                },
+                alias: "v".into(),
+            }],
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            window_functions: Vec::new(),
+            temporal: nodedb_sql::TemporalScope::default(),
+        };
+        let output = [("v".to_string(), "v".to_string())];
+        let row_source = super::lower_row_source(
+            &source,
+            ColumnMaps {
+                stored: &[],
+                output: &output,
+            },
+            None,
+            TenantId::new(1),
+            &ctx(),
+        )
+        .expect("lowers");
+        assert!(
+            matches!(row_source, RowSource::Query(_)),
+            "computed CTE projection must lower to RowSource::Query, got {row_source:?}"
+        );
     }
 }

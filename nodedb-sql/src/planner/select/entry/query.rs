@@ -190,10 +190,66 @@ fn plan_query_at(
             temporal,
             statement_output,
         ),
+        SetExpr::Update(inner_stmt) if statement_output => {
+            refuse_dml_outer_query_clauses(query, "UPDATE")?;
+            crate::valid_time::refuse_temporal_clause_on(inner_stmt, temporal)?;
+            let plans = crate::planner::dml::plan_update(inner_stmt, catalog)?;
+            single_dml_plan(plans, "UPDATE")
+        }
+        SetExpr::Delete(inner_stmt) if statement_output => {
+            refuse_dml_outer_query_clauses(query, "DELETE")?;
+            crate::valid_time::refuse_temporal_clause_on(inner_stmt, temporal)?;
+            let plans = crate::planner::dml::plan_delete(inner_stmt, catalog)?;
+            single_dml_plan(plans, "DELETE")
+        }
+        SetExpr::Merge(inner_stmt) if statement_output => {
+            refuse_dml_outer_query_clauses(query, "MERGE")?;
+            crate::valid_time::refuse_temporal_clause_on(inner_stmt, temporal)?;
+            let plans = crate::planner::merge::plan_merge(inner_stmt, catalog)?;
+            single_dml_plan(plans, "MERGE")
+        }
+        SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Insert(_) | SetExpr::Merge(_) => {
+            Err(SqlError::Unsupported {
+                detail: "data-modifying statement (INSERT/UPDATE/DELETE/MERGE) is not allowed in \
+                         a subquery or CTE"
+                    .into(),
+            })
+        }
         _ => Err(SqlError::Unsupported {
             detail: format!("query body type: {}", query.body),
         }),
     }
+}
+
+fn refuse_dml_outer_query_clauses(query: &Query, statement: &str) -> Result<()> {
+    if query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+        || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || !query.pipe_operators.is_empty()
+    {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "outer query clauses (ORDER BY / LIMIT / FOR / FETCH) are not supported on WITH ... {statement}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn single_dml_plan(mut plans: Vec<SqlPlan>, statement: &str) -> Result<SqlPlan> {
+    if plans.len() == 1
+        && let Some(plan) = plans.pop()
+    {
+        return Ok(plan);
+    }
+    Err(SqlError::Unsupported {
+        detail: format!(
+            "WITH ... {statement} must produce a single plan, got {}",
+            plans.len()
+        ),
+    })
 }
 
 #[cfg(test)]

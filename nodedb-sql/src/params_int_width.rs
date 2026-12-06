@@ -92,6 +92,12 @@ pub(crate) fn type_output_items(items: &mut [SelectItem], params: &[ParamValue])
 /// The RETURNING items of a DML `statement`.
 pub(crate) fn returning_items(statement: &mut Statement) -> Option<&mut Vec<SelectItem>> {
     match statement {
+        Statement::Query(query) => match query.body.as_mut() {
+            sqlparser::ast::SetExpr::Insert(inner)
+            | sqlparser::ast::SetExpr::Update(inner)
+            | sqlparser::ast::SetExpr::Delete(inner) => returning_items(inner),
+            _ => None,
+        },
         Statement::Insert(insert) => insert.returning.as_mut(),
         Statement::Update(update) => update.returning.as_mut(),
         Statement::Delete(delete) => delete.returning.as_mut(),
@@ -348,6 +354,13 @@ mod tests {
                 &[ParamValue::Int32(7)]
             )
             .contains("RETURNING CAST(7 AS INTEGER) AS tag")
+        );
+        assert!(
+            bound(
+                "WITH s AS (SELECT id FROM t LIMIT 1) UPDATE t SET n = 1 FROM s WHERE t.id = s.id RETURNING $1 AS tag",
+                &[ParamValue::Int64(9)]
+            )
+            .contains("RETURNING CAST(9 AS BIGINT) AS tag")
         );
     }
 
