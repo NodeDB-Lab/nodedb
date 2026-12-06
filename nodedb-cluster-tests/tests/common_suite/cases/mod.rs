@@ -88,6 +88,7 @@ mod cluster_spatial_ref_sys;
 mod cluster_surrogate_replication;
 mod column_stats_cross_node;
 mod columnar_bitemporal_cut_cluster;
+mod columnar_governed_dml_on_non_replica;
 mod committed_publish_failover;
 mod committed_publish_metadata_lag;
 mod constraint_delivery;

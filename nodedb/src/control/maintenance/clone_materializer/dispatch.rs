@@ -47,7 +47,8 @@ pub(crate) async fn dispatch_to_owner(
 /// Dispatch a `PhysicalPlan` to the Data Plane and await the response.
 ///
 /// A write bypasses routing and replication: it reaches only this node's copy
-/// of the shard. A read runs where the owning group serves it. Materializer
+/// of the shard. A read runs where the owning group serves it. A columnar
+/// resolve pass (`ResolveDml`) writes nothing and runs as a read. Materializer
 /// scans and writes use [`dispatch_to_owner`].
 ///
 /// `txn_id` stamps the request with the transaction whose staging overlay
@@ -65,30 +66,6 @@ pub(crate) async fn dispatch_local(
     let vshard_id =
         nodedb_types::CollectionKey::from_qualified_str(database_id, collection_qualified)?
             .vshard();
-    dispatch_local_on_vshard(state, tenant_id, database_id, vshard_id, plan, txn_id).await
-}
-
-/// Run a read-only resolve pass that carries a `Write` grant (columnar DML's
-/// `ResolveDml`) on this node's cores. `MERGE` and `UPDATE ... FROM` resolve
-/// through `DocumentOp::ResolveWrite`, a read, which [`dispatch_local`] routes
-/// to the owner.
-///
-/// The gateway carries such a plan as a write, so the pass cannot be sent
-/// to the owner. It runs here only when this node replicates the collection's
-/// home group, confirmed, and is refused with `NotLeader` otherwise
-/// (`dispatch_utils::prepare_local_pass`).
-pub(crate) async fn dispatch_resolve_pass(
-    state: &SharedState,
-    tenant_id: TenantId,
-    database_id: DatabaseId,
-    collection_qualified: &str,
-    plan: PhysicalPlan,
-    txn_id: Option<TxnId>,
-) -> crate::Result<Response> {
-    let vshard_id =
-        nodedb_types::CollectionKey::from_qualified_str(database_id, collection_qualified)?
-            .vshard();
-    crate::control::server::dispatch_utils::prepare_local_pass(state, vshard_id, txn_id).await?;
     dispatch_local_on_vshard(state, tenant_id, database_id, vshard_id, plan, txn_id).await
 }
 

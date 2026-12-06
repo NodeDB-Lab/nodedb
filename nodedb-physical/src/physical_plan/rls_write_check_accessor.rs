@@ -38,9 +38,6 @@ impl PhysicalPlan {
             | PhysicalPlan::Columnar(ColumnarOp::ResolvedDelete {
                 rls_write_check, ..
             })
-            | PhysicalPlan::Columnar(ColumnarOp::ResolveDml {
-                rls_write_check, ..
-            })
             | PhysicalPlan::Timeseries(TimeseriesOp::Ingest {
                 rls_write_check, ..
             })
@@ -168,6 +165,11 @@ impl PhysicalPlan {
 
             // And on the vector-primary side.
             PhysicalPlan::Vector(VectorOp::ResolveDirectWrite(_)) => None,
+
+            // Read-only: reports the rows a governed columnar UPDATE/DELETE
+            // writes. Its check is copied from that decided op, and the
+            // Data Plane handler reads the field itself.
+            PhysicalPlan::Columnar(ColumnarOp::ResolveDml { .. }) => None,
 
             // Not write-class: no `rls_write_check` field at all.
             PhysicalPlan::Vector(_)

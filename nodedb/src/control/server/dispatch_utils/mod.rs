@@ -29,7 +29,7 @@ pub(crate) use durable_write::{
 pub(crate) use minted::{MintedRecords, RecordOwner, SentRecords};
 pub(crate) use owner_read::{
     OwnedRead, OwnedReadScope, ReadPlacement, not_found_response, ok_payload_response,
-    owner_response, prepare_local_pass, read_placement, route_owned_read,
+    owner_response, read_placement, route_owned_read,
 };
 pub(crate) use submit_write::{
     ChangeFeedOwner, PendingWrite, SubmitOutcome, SubmitWrite, WalDurability, WriteOrdering,

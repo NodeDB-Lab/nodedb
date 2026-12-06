@@ -19,6 +19,7 @@ pub mod lowered_plan;
 pub mod outcome;
 pub mod plan_cache;
 pub mod read_leg;
+mod resolved_write;
 pub mod retry;
 pub mod route;
 pub mod router;
