@@ -256,7 +256,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
 
 /// Whether `projection` computes or renames any column rather than reading
 /// stored columns verbatim.
-fn has_computed_projection(projection: &[Projection]) -> bool {
+pub(super) fn has_computed_projection(projection: &[Projection]) -> bool {
     projection.iter().any(|p| {
         matches!(
             p,

@@ -21,12 +21,13 @@ pub(crate) fn try_document_index_lookup(
     params: &ScanParams,
     engine: EngineType,
 ) -> Option<SqlPlan> {
-    // Window functions still force a full scan because the IndexedFetch
-    // handler does not evaluate window aggregates. The handler orders the
-    // matched rows itself. DISTINCT is safe on the index path: the handler
-    // emits each matched doc exactly once and any further dedup is a
-    // cheap Control-Plane pass on the scan-shaped response.
-    if !params.window_functions.is_empty() {
+    // Window functions force a full scan because `IndexedFetch` evaluates none.
+    // Plain DISTINCT also forces a full scan because `IndexedFetch` neither
+    // deduplicates projected values nor projects before OFFSET/LIMIT. A
+    // computed SELECT list moves DISTINCT, OFFSET, and LIMIT onto the
+    // wrapping `Subquery` tail, which does evaluate them after computing items.
+    let tail = computed_tail::needs_computed_tail(&params.projection);
+    if !params.window_functions.is_empty() || (params.distinct && !tail) {
         return None;
     }
     // A computed SELECT item runs in a tail over the fetched rows, so a sort
@@ -400,5 +401,65 @@ mod tests {
         assert_eq!(hit.value, SqlValue::String("vip".into()));
         assert!(hit.residual.is_some());
         assert!(hit.others.is_empty());
+    }
+
+    #[test]
+    fn distinct_without_computed_tail_declines_index_lookup() {
+        let params = |distinct: bool, projection: Vec<Projection>| ScanParams {
+            collection: "docs".into(),
+            alias: None,
+            filters: vec![Filter {
+                expr: FilterExpr::Comparison {
+                    field: "tag".into(),
+                    op: CompareOp::Eq,
+                    value: SqlValue::String("vip".into()),
+                },
+            }],
+            projection,
+            sort_keys: Vec::new(),
+            limit: Some(2),
+            offset: 0,
+            distinct,
+            window_functions: Vec::new(),
+            indexes: vec![ready_index("tag")],
+            temporal: crate::temporal::TemporalScope::default(),
+            bitemporal: false,
+            has_auto_tier: false,
+        };
+
+        // Plain SELECT without DISTINCT uses index lookup.
+        assert!(matches!(
+            try_document_index_lookup(
+                &params(false, vec![Projection::Column("cat".into())]),
+                EngineType::DocumentStrict,
+            ),
+            Some(SqlPlan::DocumentIndexLookup(_))
+        ));
+
+        // Plain SELECT DISTINCT declines index lookup so Scan deduplicates before LIMIT.
+        assert!(
+            try_document_index_lookup(
+                &params(true, vec![Projection::Column("cat".into())]),
+                EngineType::DocumentStrict,
+            )
+            .is_none()
+        );
+
+        // Computed projection routes DISTINCT + LIMIT onto the wrapping Subquery tail.
+        let computed = Projection::Computed {
+            expr: SqlExpr::Column {
+                table: None,
+                name: "cat".into(),
+            },
+            alias: "c".into(),
+        };
+        assert!(matches!(
+            try_document_index_lookup(&params(true, vec![computed]), EngineType::DocumentStrict,),
+            Some(SqlPlan::Subquery {
+                distinct: true,
+                limit: Some(2),
+                ..
+            })
+        ));
     }
 }

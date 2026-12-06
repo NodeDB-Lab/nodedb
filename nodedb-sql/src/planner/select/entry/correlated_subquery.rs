@@ -294,3 +294,126 @@ fn an_outer_only_conjunct_filters_the_join_chain_below_the_scalar_join() {
     assert_eq!(chain_filters.len(), 1, "{chain_filters:?}");
     assert!(!format!("{chain_filters:?}").contains("scalar_value"));
 }
+
+/// Uncorrelated `IN` and `NOT IN` preserve `ORDER BY`, `LIMIT`, `OFFSET`, and
+/// `DISTINCT` on the build-side scan plan (including for self-subqueries and
+/// `NOT IN` with null-aware anti join).
+#[test]
+fn uncorrelated_in_and_not_in_preserve_subquery_bounds_sort_and_distinct() {
+    let plan = plan_select_sql(
+        "SELECT id FROM orders WHERE id IN \
+         (SELECT id FROM orders WHERE amount > 1 ORDER BY amount DESC LIMIT 1 OFFSET 2)",
+    );
+    let (join_type, on, _, right) = root_join(&plan);
+    assert_eq!(join_type, JoinType::Semi);
+    assert_eq!(on, [pair("id", "id")]);
+    let SqlPlan::Scan {
+        collection,
+        limit,
+        offset,
+        sort_keys,
+        distinct,
+        filters,
+        ..
+    } = right
+    else {
+        panic!("expected right side to be a Scan, got {right:?}");
+    };
+    assert_eq!(collection, "orders");
+    assert_eq!(*limit, Some(1));
+    assert_eq!(*offset, 2);
+    assert_eq!(sort_keys.len(), 1);
+    assert!(!sort_keys[0].ascending);
+    assert!(!distinct);
+    assert_eq!(filters.len(), 1);
+
+    let not_in = plan_select_sql(
+        "SELECT id FROM products WHERE category NOT IN \
+         (SELECT DISTINCT category FROM orders ORDER BY category LIMIT 1)",
+    );
+    let (join_type, on, _, right) = root_join(&not_in);
+    assert_eq!(join_type, JoinType::AntiNullAware);
+    assert_eq!(on, [pair("category", "category")]);
+    let SqlPlan::Scan {
+        limit,
+        offset,
+        sort_keys,
+        distinct,
+        ..
+    } = right
+    else {
+        panic!("expected right side to be a Scan, got {right:?}");
+    };
+    assert_eq!(*limit, Some(1));
+    assert_eq!(*offset, 0);
+    assert_eq!(sort_keys.len(), 1);
+    assert!(*distinct);
+
+    // `DISTINCT` over an indexed predicate falls back to `Scan` rather than
+    // dropping deduplication on `DocumentIndexLookup`.
+    let indexed_distinct = plan_select_sql(
+        "SELECT id FROM docs WHERE id IN \
+         (SELECT DISTINCT tag FROM tagged_embeddings WHERE tag = 'x' LIMIT 1)",
+    );
+    let (_, _, _, right) = root_join(&indexed_distinct);
+    assert!(
+        matches!(
+            right,
+            SqlPlan::Scan {
+                distinct: true,
+                limit: Some(1),
+                ..
+            }
+        ),
+        "expected Scan fallback with distinct+limit, got {right:?}"
+    );
+}
+
+/// Uncorrelated `EXISTS` preserves `LIMIT` / `OFFSET` (such as `LIMIT 0` or
+/// `OFFSET 3`), while correlated `EXISTS` strips a positive `LIMIT` (to avoid
+/// dropping other outer groups), keeps `LIMIT 0`, and refuses `OFFSET > 0`.
+#[test]
+fn exists_handles_correlated_and_uncorrelated_bounds() {
+    let uncorr = plan_select_sql(
+        "SELECT id FROM users WHERE EXISTS (SELECT 1 FROM orders ORDER BY amount LIMIT 0 OFFSET 3)",
+    );
+    let (join_type, on, _, right) = root_join(&uncorr);
+    assert_eq!(join_type, JoinType::Semi);
+    assert!(on.is_empty());
+    assert!(
+        matches!(
+            right,
+            SqlPlan::Scan {
+                limit: Some(0),
+                offset: 3,
+                ..
+            }
+        ),
+        "uncorrelated EXISTS must keep LIMIT 0 and OFFSET 3, got {right:?}"
+    );
+
+    let corr_pos = plan_select_sql(
+        "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = u.id LIMIT 1)",
+    );
+    let (join_type, on, _, right) = root_join(&corr_pos);
+    assert_eq!(join_type, JoinType::Semi);
+    assert_eq!(on, [pair("id", "cust_id")]);
+    assert!(
+        matches!(right, SqlPlan::Scan { limit: None, .. }),
+        "correlated EXISTS with positive LIMIT must not bound globally, got {right:?}"
+    );
+
+    let corr_zero = plan_select_sql(
+        "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = u.id LIMIT 0)",
+    );
+    let (_, _, _, right) = root_join(&corr_zero);
+    assert!(
+        matches!(right, SqlPlan::Scan { limit: Some(0), .. }),
+        "correlated EXISTS with LIMIT 0 must keep LIMIT 0, got {right:?}"
+    );
+
+    let corr_offset = refusal(
+        "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = u.id OFFSET 1)",
+    );
+    assert!(corr_offset.contains("OFFSET"), "{corr_offset}");
+}
