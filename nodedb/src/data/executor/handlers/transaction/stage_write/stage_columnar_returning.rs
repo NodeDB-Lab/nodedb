@@ -97,8 +97,8 @@ mod tests {
 
     use crate::bridge::envelope::Status;
     use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
-    use crate::data::executor::handlers::document::config::CollectionConfig;
     use crate::data::executor::response_codec::{RowsPayload, StagedReturningReply};
+    use crate::engine::document::store::CollectionConfig;
     use crate::types::{TenantId, TxnId};
 
     const TID: u64 = 1;

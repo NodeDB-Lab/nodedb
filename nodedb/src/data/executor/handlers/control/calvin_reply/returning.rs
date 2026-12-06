@@ -444,6 +444,7 @@ mod tests {
         doc_delete, doc_insert, kv_delete, kv_put, kv_put_at, text, ts_ingest, vector_insert,
     };
     use crate::bridge::envelope::Status;
+    use crate::data::executor::core_loop::CoreLoop;
     use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
     use crate::data::executor::handlers::control::calvin::{CalvinExecCtx, CalvinSnapshot};
     use crate::data::executor::response_codec::{StagedPlanImages, StagedReturningImages};

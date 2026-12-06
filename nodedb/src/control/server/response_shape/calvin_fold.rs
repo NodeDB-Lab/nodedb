@@ -534,7 +534,7 @@ mod tests {
         ]);
         let bulk_update = PhysicalPlan::Document(DocumentOp::BulkUpdate {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "items"),
-            filter_bytes: Vec::new(),
+            filters: Vec::new(),
             updates: Vec::new(),
             returning: Some(ReturningSpec {
                 columns: named.clone(),

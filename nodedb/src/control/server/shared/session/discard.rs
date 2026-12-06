@@ -160,7 +160,7 @@ mod tests {
         let (state, _dir) = test_state();
         state
             .credentials
-            .create_user("alice", "pw", TenantId::new(1), vec![Role::Admin])
+            .create_user("alice", "pw", TenantId::new(1), vec![Role::Superuser])
             .expect("create user");
         let mut ident = trust_identity(&state, "alice").expect("identity");
         ident.auth_method = AuthMethod::ScramSha256;
@@ -198,7 +198,7 @@ mod tests {
                 "alice",
                 TenantId::new(99),
                 AuthMethod::ScramSha256,
-                vec![Role::Admin],
+                vec![Role::Superuser],
                 Some(db_id),
                 DatabaseSet::All,
             ),

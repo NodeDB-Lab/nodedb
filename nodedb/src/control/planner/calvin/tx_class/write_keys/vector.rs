@@ -114,13 +114,13 @@ pub(super) fn add_keys(keys: &mut WriteKeys, op: &VectorOp) -> crate::Result<()>
 
 #[cfg(test)]
 mod tests {
+    use nodedb_cluster::calvin::types::EngineKeySet;
     use nodedb_physical::physical_plan::{PhysicalPlan, VectorOp, VectorWriteTargets};
     use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
-    use nodedb_types::{
-        DatabaseId, EngineKeySet, QualifiedCollection, RlsWriteCheck, Surrogate, TenantId, VShardId,
-    };
+    use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Surrogate, TenantId};
 
     use crate::control::planner::calvin::tx_class::build_single_vshard_tx_class;
+    use crate::types::VShardId;
 
     use super::super::plan::add_plan_write_keys;
     use super::super::set::WriteKeys;
