@@ -13,7 +13,7 @@
 
 use nodedb_physical::physical_plan::PhysicalPlan;
 
-use super::calvin_contract::contract_rows;
+use super::calvin_contract::{contract_rows, no_rows};
 pub use super::calvin_tag::calvin_tag_for_plan;
 use super::types::{
     DmlFoldError, DmlOutcome, FoldedTag, PlanKind, ShapedRows, StatementTag, TaskTagRole,
@@ -93,10 +93,9 @@ pub fn fold_calvin_batch(
 ) -> Result<CalvinBatchFold, CalvinFoldError> {
     let mut rows: Option<Vec<ShapedRows>> = None;
     let mut tag = StatementTag::for_request(plans.iter().copied());
-    let rows_answer = apply_resp.is_some()
-        && plans
-            .iter()
-            .any(|plan| matches!(describe_plan(plan), PlanKind::ReturningRows));
+    let rows_answer = plans
+        .iter()
+        .any(|plan| matches!(describe_plan(plan), PlanKind::ReturningRows));
     let mut total_read = false;
     for plan in plans {
         let role = tag.role_of(plan);
@@ -109,10 +108,12 @@ pub fn fold_calvin_batch(
             tag.fold_opaque();
             continue;
         }
-        // The first RETURNING task answered every plan's rows.
-        let returns_rows =
-            apply_resp.is_some() && matches!(describe_plan(plan), PlanKind::ReturningRows);
-        if returns_rows && rows.is_some() {
+        // When an applied response exists, the first RETURNING task decodes
+        // every plan's frozen rows from the single union payload. Without one
+        // (an OLLP no-op before consensus), each RETURNING plan produces its
+        // own empty contract set.
+        let returns_rows = matches!(describe_plan(plan), PlanKind::ReturningRows);
+        if returns_rows && rows.is_some() && apply_resp.is_some() {
             continue;
         }
         // A later task folds no count, so it raises no second notice for the
@@ -125,8 +126,8 @@ pub fn fold_calvin_batch(
             continue;
         }
         match calvin_task_outcome(plan, apply_resp, ctx).map_err(CalvinFoldError::Shape)? {
-            CalvinTaskOutcome::Rows(shaped) => {
-                rows.get_or_insert(shaped);
+            CalvinTaskOutcome::Rows(mut shaped) => {
+                rows.get_or_insert_with(Vec::new).append(&mut shaped);
             }
             CalvinTaskOutcome::Dml(outcome) => {
                 let outcome = if reads_total && total_read {
@@ -166,19 +167,28 @@ pub fn calvin_task_outcome(
     ctx: &CalvinFoldCtx<'_>,
 ) -> crate::Result<CalvinTaskOutcome> {
     let plan_kind = describe_plan(plan);
-    if let (PlanKind::ReturningRows, Some(resp)) = (plan_kind, apply_resp) {
-        // Every participant froze its rows under the contract (see
-        // `super::calvin_contract`). A plan with no contract has no frozen
-        // rows, and evaluating its list here draws its sequences again.
-        if !plan_carries_returning_contract(plan) {
-            return Err(crate::Error::Internal {
-                detail: "calvin RETURNING: a plan carries no RETURNING contract, so no \
-                         participant froze its rows"
-                    .into(),
-            });
+    match (plan_kind, apply_resp) {
+        (PlanKind::ReturningRows, Some(resp)) => {
+            // Every participant froze its rows under the contract (see
+            // `super::calvin_contract`). A plan with no contract has no frozen
+            // rows, and evaluating its list here draws its sequences again.
+            if !plan_carries_returning_contract(plan) {
+                return Err(crate::Error::Internal {
+                    detail: "calvin RETURNING: a plan carries no RETURNING contract, so no \
+                             participant froze its rows"
+                        .into(),
+                });
+            }
+            return contract_rows(Some(plan), resp.payload.as_bytes(), ctx)
+                .map(CalvinTaskOutcome::Rows);
         }
-        return contract_rows(Some(plan), resp.payload.as_bytes(), ctx)
-            .map(CalvinTaskOutcome::Rows);
+        // A dependent predicate write that matched zero rows never entered
+        // consensus and produced no applied payload; answer its RETURNING
+        // contract with zero rows.
+        (PlanKind::ReturningRows, None) => {
+            return Ok(CalvinTaskOutcome::Rows(vec![no_rows(Some(plan))]));
+        }
+        _ => {}
     }
 
     // Plain write: surface its ACTUAL affected count from the payload. Every
@@ -505,6 +515,47 @@ mod tests {
 
         let fold = fold_calvin_batch(&[&insert, &delta], Some(&resp), &ctx).expect("fold");
         assert_eq!(fold.rows.len(), 1);
+        assert_eq!(fold.tag, None);
+    }
+
+    #[test]
+    fn empty_predicate_update_returning_without_applied_reply_keeps_rows_and_columns() {
+        use nodedb_physical::physical_plan::{ReturningColumns, ReturningItem, ReturningSpec};
+
+        let named = ReturningColumns::Named(vec![
+            ReturningItem::Column {
+                name: "id".into(),
+                alias: None,
+            },
+            ReturningItem::Column {
+                name: "n".into(),
+                alias: None,
+            },
+        ]);
+        let bulk_update = PhysicalPlan::Document(DocumentOp::BulkUpdate {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "items"),
+            filter_bytes: Vec::new(),
+            updates: Vec::new(),
+            returning: Some(ReturningSpec {
+                columns: named.clone(),
+                precommit: Some(named),
+            }),
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+            ollp_predicted_surrogates: None,
+            ollp_predicted_edges: None,
+            declared_primary_key: None,
+            system_time: Default::default(),
+            valid_time: Default::default(),
+        });
+        let access = CountingAccess::default();
+        let ctx = CalvinFoldCtx { session: &access };
+
+        let fold = fold_calvin_batch(&[&bulk_update], None, &ctx).expect("fold 0-row predicate");
+        assert_eq!(fold.rows.len(), 1);
+        assert_eq!(fold.rows[0].columns, ["id", "n"]);
+        assert!(fold.rows[0].rows.is_empty());
         assert_eq!(fold.tag, None);
     }
 }

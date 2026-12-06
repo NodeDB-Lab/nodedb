@@ -17,8 +17,12 @@ use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse
 use pgwire::error::PgWireResult;
 use pgwire::messages::data::DataRow;
 
+use crate::control::server::pgwire::command_tag::push_folded_tag;
 use crate::control::server::pgwire::types::wire_type::result_fields;
-use crate::control::server::response_shape::types::{DdlColType, ShapedRow, ShapedRows};
+use crate::control::server::response_shape::frozen_answer::apply_announced_projection;
+use crate::control::server::response_shape::schema::OutputSchema;
+use crate::control::server::response_shape::types::{DdlColType, FoldedTag, ShapedRow, ShapedRows};
+use crate::control::server::shared::session::{SessionId, SessionStore};
 
 use super::cell::encode_cell;
 
@@ -111,6 +115,64 @@ pub(in crate::control::server::pgwire) fn shaped_returning_query_response(
         );
     }
     (response, notice)
+}
+
+/// Inputs to [`push_statement_tail`] — the one shared pgwire statement tail
+/// rendered by local dispatch, gateway folding, and Calvin dispatch.
+pub(in crate::control::server::pgwire) struct ReturningTail<'a> {
+    pub rows: Option<ShapedRows>,
+    pub verb: Option<&'static str>,
+    pub projection: Option<&'a OutputSchema>,
+    pub tag: Option<FoldedTag>,
+    pub result_formats: &'a Format,
+    pub session_id: SessionId,
+    pub sessions: &'a SessionStore,
+}
+
+/// Emit the statement's folded `RETURNING` result set and command tag onto
+/// `responses`. A `RETURNING` statement without an explicit DML tag always
+/// answers with a `Response::Query` (even on zero rows with no rows payload)
+/// so pgwire emits `CommandComplete` rather than `EmptyQueryResponse`.
+pub(in crate::control::server::pgwire) fn push_statement_tail(
+    responses: &mut Vec<Response>,
+    tail: ReturningTail<'_>,
+) {
+    let ReturningTail {
+        rows,
+        verb,
+        projection,
+        tag,
+        result_formats,
+        session_id,
+        sessions,
+    } = tail;
+    let has_rows = if let Some(shaped) = rows {
+        let (response, notice) = shaped_returning_query_response(shaped, result_formats, verb);
+        if let Some(n) = notice {
+            sessions.push_notice(session_id, n);
+        }
+        responses.push(response);
+        true
+    } else {
+        false
+    };
+    let tag_is_opaque = matches!(tag, Some(FoldedTag::Opaque));
+    let tag_is_dml = matches!(tag, Some(FoldedTag::Dml(_)));
+    if !has_rows
+        && let Some(verb) = verb
+        && !tag_is_dml
+    {
+        let empty = apply_announced_projection(
+            ShapedRows::from_rows(Vec::new(), Vec::new(), Vec::new()),
+            projection,
+        );
+        let (response, _) = shaped_returning_query_response(empty, result_formats, Some(verb));
+        responses.push(response);
+        return;
+    }
+    if !((has_rows || verb.is_some()) && tag_is_opaque) {
+        push_folded_tag(responses, tag);
+    }
 }
 
 #[cfg(test)]
@@ -545,5 +607,56 @@ mod tests {
             Some("550e8400-e29b-41d4-a716-446655440000")
         );
         assert_eq!(field_text(&rows[0], 4).as_deref(), Some("{0.5,1.25}"));
+    }
+
+    #[tokio::test]
+    async fn returning_statement_tail_never_drops_query_response_when_empty() {
+        use super::{ReturningTail, push_statement_tail};
+        use crate::control::server::response_shape::schema::OutputColumn;
+
+        let sessions = crate::control::server::shared::session::SessionStore::new();
+        let session_id = crate::control::server::shared::session::SessionId::LegacySocket(
+            ([127, 0, 0, 1], 0).into(),
+        );
+        let projection = crate::control::server::response_shape::schema::OutputSchema {
+            columns: vec![
+                OutputColumn {
+                    display_name: "id".into(),
+                    lookup_key: "id".into(),
+                    ty: DdlColType::Text,
+                },
+                OutputColumn {
+                    display_name: "n".into(),
+                    lookup_key: "n".into(),
+                    ty: DdlColType::Int8,
+                },
+            ],
+            is_star: false,
+            star: Default::default(),
+            cp_computed: Vec::new(),
+            declared_key: None,
+        };
+        for (verb, expected_tag) in [("UPDATE", "UPDATE"), ("DELETE", "DELETE")] {
+            let mut responses = Vec::new();
+            push_statement_tail(
+                &mut responses,
+                ReturningTail {
+                    rows: None,
+                    verb: Some(verb),
+                    projection: Some(&projection),
+                    tag: None,
+                    result_formats: &Format::UnifiedText,
+                    session_id,
+                    sessions: &sessions,
+                },
+            );
+            assert_eq!(responses.len(), 1);
+            let qr = query_of(responses.pop().expect("query response"));
+            assert_eq!(qr.command_tag(), expected_tag);
+            assert_eq!(qr.row_schema.len(), 2);
+            assert_eq!(qr.row_schema[0].name(), "id");
+            assert_eq!(qr.row_schema[1].name(), "n");
+            assert!(drain(qr).await.is_empty());
+        }
     }
 }
