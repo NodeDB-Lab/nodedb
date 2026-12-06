@@ -73,14 +73,14 @@ impl QueryContext {
     /// and fresh plans share the same lease-acquisition path.
     ///
     /// Each resolved write plan owns its complete response projection.
-    async fn plan_with_nodedb_sql_for_purpose(
+    fn plan_logical_sql_for_purpose(
         &self,
         sql: &str,
         tenant_id: crate::types::TenantId,
         database_id: crate::types::DatabaseId,
         purpose: PlanningPurpose,
     ) -> crate::Result<(
-        Vec<nodedb_physical::physical_task::PhysicalTask>,
+        Vec<nodedb_sql::types::SqlPlan>,
         OutputSchema,
         crate::control::planner::descriptor_set::DescriptorVersionSet,
         nodedb_sql::types::PlanCacheEligibility,
@@ -153,12 +153,7 @@ impl QueryContext {
             resolve_returning_and_output_schema(&plans, catalog.as_ref(), database_id, tenant_id)?;
         let cache_eligibility =
             crate::control::planner::sql_plan_convert::batch_cache_eligibility(&plans);
-        let tasks = self
-            .convert_prefetched(&plans, purpose, database_id, tenant_id)
-            .await?;
-        // Attached before the tasks leave: RLS injection, caching, expansion,
-        // and dispatch all read the plan after this point.
-        Ok((tasks, output_schema, version_set, cache_eligibility))
+        Ok((plans, output_schema, version_set, cache_eligibility))
     }
 
     /// Parse SQL, inject RLS predicates, convert to physical plan.
@@ -266,9 +261,27 @@ impl QueryContext {
         crate::control::planner::descriptor_set::DescriptorVersionSet,
         nodedb_sql::types::PlanCacheEligibility,
     )> {
-        let (mut tasks, output_schema, mut version_set, cache_eligibility) = self
-            .plan_with_nodedb_sql_for_purpose(sql, tenant_id, database_id, purpose)
-            .await?;
+        let (mut plans, output_schema, mut version_set, mut cache_eligibility) =
+            self.plan_logical_sql_for_purpose(sql, tenant_id, database_id, purpose)?;
+        let mut tasks = if purpose == PlanningPurpose::Metadata {
+            let mut selection_tasks = self
+                .extract_metadata_dml_selections(&mut plans, database_id, tenant_id)
+                .await?;
+            let mut write_tasks = self
+                .convert_prefetched(&plans, purpose, database_id, tenant_id)
+                .await?;
+            selection_tasks.append(&mut write_tasks);
+            selection_tasks
+        } else {
+            if self
+                .resolve_dml_selections(&mut plans, sec, database_id, tenant_id, &mut version_set)
+                .await?
+            {
+                cache_eligibility = nodedb_sql::types::PlanCacheEligibility::DataDependent;
+            }
+            self.convert_prefetched(&plans, purpose, database_id, tenant_id)
+                .await?
+        };
         self.apply_task_policy(&mut tasks, sec, tenant_id, &mut version_set)
             .await?;
         let cache_eligibility = self
@@ -329,7 +342,7 @@ impl QueryContext {
         let raw_plans = nodedb_sql::plan_sql_with_params(sql, params, catalog.as_ref())
             .map_err(|error| map_plan_error(error, tenant_id))?;
         // Each computed entry beside a star then writes under its own key.
-        let plans: Vec<_> = raw_plans
+        let mut plans: Vec<_> = raw_plans
             .into_iter()
             .map(|p| {
                 nodedb_sql::planner::catalog_fold::fold_catalog_exprs_in_plan(
@@ -351,10 +364,12 @@ impl QueryContext {
         }
         let (output_schema, _returning) =
             resolve_returning_and_output_schema(&plans, catalog.as_ref(), database_id, tenant_id)?;
+        let mut version_set = catalog.take_recorded_versions();
+        self.resolve_dml_selections(&mut plans, sec, database_id, tenant_id, &mut version_set)
+            .await?;
         let mut tasks = self
             .convert_prefetched(&plans, PlanningPurpose::Execute, database_id, tenant_id)
             .await?;
-        let mut version_set = catalog.take_recorded_versions();
         self.apply_task_policy(&mut tasks, sec, tenant_id, &mut version_set)
             .await?;
         // A parameterized plan never enters a plan cache, so its verdict

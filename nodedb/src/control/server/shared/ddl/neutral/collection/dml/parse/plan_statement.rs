@@ -88,6 +88,7 @@ pub(super) async fn plan_statement(
         ddl_err(sqlstate, message)
     })?;
     query_ctx.set_txn_snapshot(txn_snapshot);
+    query_ctx.set_txn_id(txn_ctx.sessions.tx_id(txn_ctx.session_id));
     let planned = match source {
         StatementSource::Sql { sql } => query_ctx
             .plan_sql_with_rls_and_versions(sql, tenant_id, database_id, &sec)

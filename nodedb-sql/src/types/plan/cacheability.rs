@@ -37,6 +37,27 @@ impl PlanCacheEligibility {
 }
 
 impl SqlPlan {
+    /// Whether this plan (or wrapped CTE outer plan) still holds an unresolved
+    /// DML selection subquery.
+    pub fn has_unresolved_dml_selection(&self) -> bool {
+        match self {
+            Self::Update {
+                selection_query, ..
+            }
+            | Self::Delete {
+                selection_query, ..
+            }
+            | Self::VectorPrimaryUpdate(VectorPrimaryUpdatePlan {
+                selection_query, ..
+            })
+            | Self::VectorPrimaryDelete(VectorPrimaryDeletePlan {
+                selection_query, ..
+            }) => selection_query.is_some(),
+            Self::Cte(CtePlan { outer, .. }) => outer.has_unresolved_dml_selection(),
+            _ => false,
+        }
+    }
+
     /// Classify dependencies that are not represented by descriptor versions.
     ///
     /// Document point operations resolve primary-key bytes to a surrogate while
@@ -112,6 +133,22 @@ impl SqlPlan {
             }
             | Self::VectorPrimaryUpdate(VectorPrimaryUpdatePlan {
                 volatile_defaults: true,
+                ..
+            }) => DataDependent,
+            Self::Update {
+                selection_query: Some(_),
+                ..
+            }
+            | Self::Delete {
+                selection_query: Some(_),
+                ..
+            }
+            | Self::VectorPrimaryUpdate(VectorPrimaryUpdatePlan {
+                selection_query: Some(_),
+                ..
+            })
+            | Self::VectorPrimaryDelete(VectorPrimaryDeletePlan {
+                selection_query: Some(_),
                 ..
             }) => DataDependent,
             Self::PointGet {
@@ -247,6 +284,7 @@ mod tests {
             target_keys,
             returning: None,
             volatile_defaults: false,
+            selection_query: None,
         }
     }
 
@@ -257,6 +295,7 @@ mod tests {
             engine,
             filters: Vec::new(),
             target_keys,
+            selection_query: None,
         }
     }
 

@@ -3,12 +3,13 @@
 //! Catalog folding within leaf read and write plans.
 
 use super::filter::fold_filter;
+use super::walk::walk_plan;
 use crate::catalog::SqlCatalog;
 use crate::planner::catalog_expr_fold::fold_expr;
 use crate::planner::catalog_plan_shapes::{fold_projection, fold_sort_keys, fold_windows};
 use crate::types::{
-    DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, RangeScanPlan,
-    RecursiveScanPlan, SqlExpr, SqlPlan, TextSearchPlan, VectorPrimaryDeletePlan,
+    DmlSelectionQuery, DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan,
+    RangeScanPlan, RecursiveScanPlan, SqlExpr, SqlPlan, TextSearchPlan, VectorPrimaryDeletePlan,
     VectorPrimaryUpdatePlan,
 };
 use nodedb_types::DatabaseId;
@@ -38,20 +39,31 @@ pub(super) fn fold_leaf(
             fold_sort_keys(sort_keys, catalog, database_id, tenant_id);
             fold_windows(window_functions, catalog, database_id, tenant_id);
         }
-        SqlPlan::Delete { filters, .. }
-        | SqlPlan::VectorPrimaryDelete(VectorPrimaryDeletePlan { filters, .. }) => {
+        SqlPlan::Delete {
+            filters,
+            selection_query,
+            ..
+        }
+        | SqlPlan::VectorPrimaryDelete(VectorPrimaryDeletePlan {
+            filters,
+            selection_query,
+            ..
+        }) => {
             for filter in filters {
                 fold_filter(filter, catalog, database_id, tenant_id);
             }
+            fold_selection_query(selection_query, catalog, database_id, tenant_id);
         }
         SqlPlan::Update {
             assignments,
             filters,
+            selection_query,
             ..
         }
         | SqlPlan::VectorPrimaryUpdate(VectorPrimaryUpdatePlan {
             assignments,
             filters,
+            selection_query,
             ..
         }) => {
             for (_, expr) in assignments {
@@ -61,6 +73,7 @@ pub(super) fn fold_leaf(
             for filter in filters {
                 fold_filter(filter, catalog, database_id, tenant_id);
             }
+            fold_selection_query(selection_query, catalog, database_id, tenant_id);
         }
         SqlPlan::VectorSearch {
             filters,
@@ -158,4 +171,23 @@ pub(super) fn fold_leaf(
         | SqlPlan::CreateIndex(_)
         | SqlPlan::DropIndex(_) => {}
     }
+}
+
+fn fold_selection_query(
+    selection_query: &mut Option<DmlSelectionQuery>,
+    catalog: &dyn SqlCatalog,
+    database_id: DatabaseId,
+    tenant_id: u64,
+) {
+    let Some(sel) = selection_query.as_mut() else {
+        return;
+    };
+    let dummy = SqlPlan::ConstantResult {
+        columns: Vec::new(),
+        values: Vec::new(),
+        cast_types: Vec::new(),
+        volatile: false,
+    };
+    let owned = std::mem::replace(sel.query.as_mut(), dummy);
+    *sel.query = walk_plan(owned, catalog, database_id, tenant_id);
 }

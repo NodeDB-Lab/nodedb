@@ -41,6 +41,7 @@ pub(crate) struct VectorPrimaryUpdateParams<'a> {
     pub returning: Option<crate::types::ResolvedReturning>,
     pub volatile_defaults: bool,
     pub describing: bool,
+    pub selection_query: Option<DmlSelectionQuery>,
 }
 
 /// Build a `SqlPlan::VectorPrimaryUpdate`.
@@ -62,6 +63,7 @@ pub(crate) fn build_vector_primary_update_plan(
         returning,
         volatile_defaults,
         describing,
+        selection_query,
     } = params;
     let mut new_vector: Option<Vec<f32>> = None;
     let mut payload_assignments = Vec::with_capacity(assignments.len());
@@ -95,6 +97,7 @@ pub(crate) fn build_vector_primary_update_plan(
             returning,
             primary_key: info.primary_key.clone(),
             volatile_defaults,
+            selection_query,
         },
     )])
 }
@@ -106,6 +109,7 @@ pub(crate) fn build_vector_primary_delete_plan(
     vpc: &nodedb_types::VectorPrimaryConfig,
     filters: Vec<Filter>,
     target_keys: Vec<SqlValue>,
+    selection_query: Option<DmlSelectionQuery>,
 ) -> Vec<SqlPlan> {
     vec![SqlPlan::VectorPrimaryDelete(VectorPrimaryDeletePlan {
         returning: None,
@@ -114,6 +118,7 @@ pub(crate) fn build_vector_primary_delete_plan(
         filters,
         target_keys,
         primary_key: info.primary_key.clone(),
+        selection_query,
     })]
 }
 

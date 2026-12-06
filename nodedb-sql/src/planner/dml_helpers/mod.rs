@@ -26,6 +26,7 @@ mod value_convert;
 mod vector_primary_dml;
 mod vector_primary_insert;
 
+pub(crate) use ast_extract::check_plain_table_factor;
 pub use ast_extract::extract_point_keys;
 pub(super) use ast_extract::extract_table_name_from_table_with_joins;
 pub(super) use declared_defaults::{materialize_defaults_in_rows, resolve_assignment_default};

@@ -38,4 +38,4 @@ pub use vector_primary::{
     VectorPrimaryDeletePlan, VectorPrimaryInsertPlan, VectorPrimaryTruncatePlan,
     VectorPrimaryUpdatePlan,
 };
-pub use writes::{InsertPlan, KvInsertPlan, UpsertPlan};
+pub use writes::{DmlSelectionQuery, InsertPlan, KvInsertPlan, UpsertPlan};

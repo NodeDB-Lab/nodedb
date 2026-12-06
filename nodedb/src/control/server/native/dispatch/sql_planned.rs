@@ -77,7 +77,10 @@ pub(super) async fn execute_planned(
     )
     .await
     {
-        Ok(snapshot) => ctx.query_ctx.set_txn_snapshot(snapshot),
+        Ok(snapshot) => {
+            ctx.query_ctx.set_txn_snapshot(snapshot);
+            ctx.query_ctx.set_txn_id(ctx.sessions.tx_id(ctx.peer_addr));
+        }
         Err(error) => return resp(error_to_native(seq, &error)),
     }
 

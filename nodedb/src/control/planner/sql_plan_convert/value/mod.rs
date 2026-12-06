@@ -12,9 +12,9 @@ pub(super) mod rows;
 pub(super) use assignments::{
     assignments_to_update_values, assignments_to_update_values_qualified,
 };
+pub(in crate::control::planner) use convert::sql_value_to_nodedb_value;
 pub(super) use convert::{
-    sql_value_to_bytes, sql_value_to_index_text, sql_value_to_msgpack, sql_value_to_nodedb_value,
-    sql_value_to_string,
+    sql_value_to_bytes, sql_value_to_index_text, sql_value_to_msgpack, sql_value_to_string,
 };
 pub(super) use document_body::document_row_body;
 pub(super) use msgpack_write::{

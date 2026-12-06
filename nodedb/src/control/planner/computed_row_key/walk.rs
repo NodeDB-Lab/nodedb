@@ -22,10 +22,10 @@
 
 use nodedb_sql::types::{
     CtePlan, DocumentIndexLookupPlan, LateralLoopPlan, LateralOnSubquery, LateralTopKPlan,
-    Projection, SqlPlan, TimeseriesScanPlan,
+    Projection, SqlPlan, TimeseriesScanPlan, VectorPrimaryDeletePlan, VectorPrimaryUpdatePlan,
 };
 
-use super::rekey::{RowKeys, rekey_lateral_inner};
+use super::rekey::{RowKeys, is_lateral_hash_inner, rekey_lateral_inner};
 use super::rename::{Renamer, Source};
 use super::sites::Sites;
 
@@ -152,14 +152,16 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
         // A join that keeps every merged field passes its sides' keys to a
         // tail over it.
         SqlPlan::Join {
+            join_type,
             left,
             right,
             projection,
             ..
         } => {
             let mut children = Children::default();
-            for side in [left, right] {
-                let side = side_of(side, definitions);
+            let right_is_lateral = is_lateral_hash_inner(*join_type, right);
+            for (side, lateral_inner) in [(left, false), (right, right_is_lateral)] {
+                let side = side_of(side, definitions, lateral_inner);
                 children.sources.extend(side.walked.sources);
                 if passes_rows(projection) {
                     children.passed.extend(side.walked.keys.iter().cloned());
@@ -247,6 +249,23 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
                 passed: left.keys,
             }
         }
+        SqlPlan::Update {
+            selection_query, ..
+        }
+        | SqlPlan::Delete {
+            selection_query, ..
+        }
+        | SqlPlan::VectorPrimaryDelete(VectorPrimaryDeletePlan {
+            selection_query, ..
+        })
+        | SqlPlan::VectorPrimaryUpdate(VectorPrimaryUpdatePlan {
+            selection_query, ..
+        }) => {
+            if let Some(sel) = selection_query.as_mut() {
+                walk(&mut sel.query, definitions);
+            }
+            Children::default()
+        }
         // A write reads its source by output name. The other plans read no
         // input whose rows carry an output under another key.
         SqlPlan::RangeScan(_)
@@ -263,9 +282,7 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
         | SqlPlan::KvInsert { .. }
         | SqlPlan::Upsert { .. }
         | SqlPlan::InsertSelect { .. }
-        | SqlPlan::Update { .. }
         | SqlPlan::UpdateFrom { .. }
-        | SqlPlan::Delete { .. }
         | SqlPlan::Truncate { .. }
         | SqlPlan::VectorPrimaryTruncate { .. }
         | SqlPlan::TimeseriesIngest { .. }
@@ -282,8 +299,6 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
         | SqlPlan::ArrayCompact { .. }
         | SqlPlan::Merge { .. }
         | SqlPlan::VectorPrimaryInsert { .. }
-        | SqlPlan::VectorPrimaryDelete { .. }
-        | SqlPlan::VectorPrimaryUpdate { .. }
         | SqlPlan::CreateIndex { .. }
         | SqlPlan::DropIndex { .. } => Children::default(),
     }
@@ -327,9 +342,9 @@ struct Side {
 }
 
 /// Walk one join side. A stored read qualifies its keys by its alias, else
-/// its collection name. A renamed LATERAL inner column reads its source, and
-/// an evaluated one writes under its own key.
-fn side_of(plan: &mut SqlPlan, definitions: &[Definition]) -> Side {
+/// its collection name. Only a LATERAL hash-join inner side rekeys its own
+/// SELECT list so its stored fields survive under their names.
+fn side_of(plan: &mut SqlPlan, definitions: &[Definition], lateral_inner: bool) -> Side {
     let mut walked = walk(plan, definitions);
     let qualifier = if let SqlPlan::Scan {
         collection,
@@ -338,7 +353,9 @@ fn side_of(plan: &mut SqlPlan, definitions: &[Definition]) -> Side {
         ..
     } = plan
     {
-        walked.keys.extend(rekey_lateral_inner(projection));
+        if lateral_inner {
+            walked.keys.extend(rekey_lateral_inner(projection));
+        }
         Some(alias.clone().unwrap_or_else(|| collection.clone()))
     } else if let SqlPlan::PointGet {
         collection, alias, ..
@@ -361,7 +378,7 @@ fn lateral_outer(
     outer_alias: Option<&str>,
     definitions: &[Definition],
 ) -> Children {
-    let side = side_of(outer, definitions);
+    let side = side_of(outer, definitions, false);
     let qualifier = outer_alias.map(str::to_string).or(side.qualifier);
     Children {
         inputs: vec![(qualifier, side.walked.keys)],
@@ -391,5 +408,163 @@ fn lateral_alias_of(plan: &SqlPlan) -> Option<String> {
         Some(lateral_alias.clone())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_sql::TemporalScope;
+    use nodedb_sql::types::{BinaryOp, EngineType, JoinType, SortKey, SqlExpr, SqlValue};
+
+    use super::super::key::computed_row_key;
+    use super::*;
+
+    fn bare_scan(
+        collection: &str,
+        alias: Option<&str>,
+        projection: Vec<Projection>,
+        limit: Option<usize>,
+    ) -> SqlPlan {
+        SqlPlan::Scan {
+            collection: collection.into(),
+            alias: alias.map(str::to_string),
+            engine: EngineType::DocumentStrict,
+            filters: Vec::new(),
+            projection,
+            sort_keys: Vec::new(),
+            limit,
+            offset: 0,
+            distinct: false,
+            window_functions: Vec::new(),
+            temporal: TemporalScope::default(),
+        }
+    }
+
+    fn col(table: Option<&str>, name: &str) -> SqlExpr {
+        SqlExpr::Column {
+            table: table.map(str::to_string),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn semi_and_anti_joins_keep_aliased_right_join_keys() {
+        for (join_type, alias, limit) in [
+            (JoinType::Semi, None, Some(1)),
+            (JoinType::Semi, Some("sub"), None),
+            (JoinType::AntiNullAware, None, Some(1)),
+        ] {
+            let mut right = bare_scan(
+                "w",
+                alias,
+                vec![Projection::Computed {
+                    expr: col(None, "id"),
+                    alias: "k".into(),
+                }],
+                limit,
+            );
+            if limit.is_some()
+                && let SqlPlan::Scan { sort_keys, .. } = &mut right
+            {
+                sort_keys.push(SortKey {
+                    expr: col(None, "n"),
+                    ascending: false,
+                    nulls_first: false,
+                });
+            }
+            let join = SqlPlan::Join {
+                left: Box::new(bare_scan("w", None, Vec::new(), None)),
+                right: Box::new(right),
+                on: vec![("id".into(), "k".into())],
+                join_type,
+                condition: None,
+                limit: None,
+                projection: vec![Projection::Column("id".into())],
+                filters: Vec::new(),
+            };
+            let rekeyed = rekey_statement_output(join);
+            let SqlPlan::Join { on, .. } = rekeyed else {
+                unreachable!()
+            };
+            assert_eq!(
+                on,
+                vec![("id".to_string(), "k".to_string())],
+                "{join_type:?} must keep right join key 'k' untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn lateral_hash_join_inner_still_rekeys_renamed_and_evaluated_entries() {
+        let right = bare_scan(
+            "orders",
+            Some("x"),
+            vec![
+                Projection::Column("cust_id".into()),
+                Projection::Computed {
+                    expr: col(None, "amount"),
+                    alias: "a".into(),
+                },
+                Projection::Computed {
+                    expr: SqlExpr::BinaryOp {
+                        left: Box::new(col(None, "amount")),
+                        op: BinaryOp::Mul,
+                        right: Box::new(SqlExpr::Literal(SqlValue::Int(2))),
+                    },
+                    alias: "dbl".into(),
+                },
+            ],
+            None,
+        );
+        let join = SqlPlan::Join {
+            left: Box::new(bare_scan("users", Some("u"), Vec::new(), None)),
+            right: Box::new(right),
+            on: vec![("u.id".into(), "cust_id".into())],
+            join_type: JoinType::Inner,
+            condition: None,
+            limit: None,
+            projection: vec![
+                Projection::Column("x.a".into()),
+                Projection::Column("x.dbl".into()),
+            ],
+            filters: Vec::new(),
+        };
+        let rekeyed = rekey_statement_output(join);
+        let expected_dbl_key = computed_row_key(2, "dbl");
+        let SqlPlan::Join {
+            right,
+            on,
+            projection,
+            ..
+        } = rekeyed
+        else {
+            unreachable!()
+        };
+        assert_eq!(on, vec![("u.id".to_string(), "cust_id".to_string())]);
+        let SqlPlan::Scan {
+            projection: inner_proj,
+            ..
+        } = right.as_ref()
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            &inner_proj[2],
+            Projection::Computed { alias, .. } if *alias == expected_dbl_key
+        ));
+        assert!(matches!(
+            &projection[0],
+            Projection::Computed {
+                expr: SqlExpr::Column { table: Some(t), name },
+                alias,
+            } if t == "x" && name == "amount" && alias == "a"
+        ));
+        assert!(matches!(
+            &projection[1],
+            Projection::Computed {
+                expr: SqlExpr::Column { table: Some(t), name },
+                alias,
+            } if t == "x" && *name == expected_dbl_key && alias == "dbl"
+        ));
     }
 }

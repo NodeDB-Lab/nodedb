@@ -11,6 +11,7 @@ pub(crate) mod shape;
 pub(crate) mod stage_pages;
 
 pub(crate) use context::SourceReadContext;
+pub(crate) use query::run_source_plan;
 pub(crate) use reader::SourceReader;
 pub(crate) use stage_pages::{
     ClassifyPageInput, StageSourceInput, can_stage_collection_dml_dp, dispatch_classify_page,

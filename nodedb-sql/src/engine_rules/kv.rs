@@ -87,6 +87,7 @@ impl EngineRules for KvRules {
             target_keys: p.target_keys,
             returning: p.returning,
             volatile_defaults: p.volatile_defaults,
+            selection_query: p.selection_query,
         }])
     }
 
@@ -107,6 +108,7 @@ impl EngineRules for KvRules {
             engine: EngineType::KeyValue,
             filters: p.filters,
             target_keys: p.target_keys,
+            selection_query: p.selection_query,
         }])
     }
 

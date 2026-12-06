@@ -4,6 +4,7 @@
 
 mod bulk_load;
 mod insert;
+mod subquery_select;
 mod target;
 mod update_delete;
 mod update_from;

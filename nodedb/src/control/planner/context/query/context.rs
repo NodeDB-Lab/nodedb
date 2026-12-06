@@ -105,6 +105,10 @@ pub struct QueryContext {
     /// call builds reads at it (`statement_cut`).
     pub(super) txn_snapshot:
         std::sync::Mutex<Option<crate::control::server::shared::session::TxnSnapshotCut>>,
+    /// The calling connection's active transaction id, set per request alongside
+    /// `txn_snapshot`. Used by DML subquery selection reads so they observe
+    /// staged writes inside open transaction blocks.
+    pub(super) txn_id: std::sync::Mutex<Option<crate::types::TxnId>>,
     /// Whether the calling session is in a `READ ONLY` transaction (or
     /// `default_transaction_read_only = on`).
     pub(super) read_only_transaction: std::sync::atomic::AtomicBool,
@@ -157,6 +161,7 @@ impl QueryContext {
             ),
             session_sequences: std::sync::Mutex::new(None),
             txn_snapshot: std::sync::Mutex::new(None),
+            txn_id: std::sync::Mutex::new(None),
             read_only_transaction: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -198,6 +203,7 @@ impl QueryContext {
             ),
             session_sequences: std::sync::Mutex::new(None),
             txn_snapshot: std::sync::Mutex::new(None),
+            txn_id: std::sync::Mutex::new(None),
             read_only_transaction: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -242,6 +248,18 @@ impl QueryContext {
         &self,
     ) -> Option<crate::control::server::shared::session::TxnSnapshotCut> {
         *self.txn_snapshot.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Bind the calling connection's active transaction id for the next plan
+    /// call: `Some` inside a transaction block, `None` outside one.
+    pub fn set_txn_id(&self, txn_id: Option<crate::types::TxnId>) {
+        let mut slot = self.txn_id.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = txn_id;
+    }
+
+    /// The transaction id bound for the current plan call.
+    pub(super) fn txn_id(&self) -> Option<crate::types::TxnId> {
+        *self.txn_id.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The `currval` map bound for the current plan call.

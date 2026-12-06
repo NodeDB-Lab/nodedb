@@ -68,7 +68,7 @@ pub(crate) async fn read_query_rows(
 }
 
 /// Resolve and dispatch the source plan, returning one merged response.
-async fn run_source_plan(
+pub(crate) async fn run_source_plan(
     ctx: &SourceReadContext<'_>,
     plan: PhysicalPlan,
 ) -> crate::Result<Response> {

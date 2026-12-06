@@ -125,8 +125,10 @@ impl<'a> StatementExecutor<'a> {
             let open = self.open_txn(&mut txn).await?;
             open.txn_ctx()?.txn_snapshot(self.state).await?
         };
+        let read_txn = self.read_txn().await?;
         let ctx = crate::control::planner::context::QueryContext::for_state(self.state);
         ctx.set_txn_snapshot(snapshot);
+        ctx.set_txn_id(read_txn);
         ctx.set_read_only_transaction(self.read_only);
         let ctx = &ctx;
         let bound_sql = &bound_sql;
@@ -146,7 +148,6 @@ impl<'a> StatementExecutor<'a> {
         // the planner emits neither, so every task takes the staging gate.
         // They read their source rows through the transaction this statement
         // stages into, so they see its earlier statements.
-        let read_txn = self.read_txn().await?;
         let (tasks, planned, lease_scope, sum_target_reads) =
             crate::control::server::shared::retry::retry_on_schema_change(
                 crate::control::server::shared::retry::DrainWait::of_statement(self.state),

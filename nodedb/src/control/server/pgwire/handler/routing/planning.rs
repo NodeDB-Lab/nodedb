@@ -174,6 +174,7 @@ impl NodeDbPgHandler {
         .await
         .map_err(StatementSetupError::from)?;
         self.query_ctx.set_txn_snapshot(txn_snapshot);
+        self.query_ctx.set_txn_id(self.sessions.tx_id(session_id));
 
         // Authoritative for both `PhysicalTask::database_id` and `$auth.database_id`.
         let database_id = scope.database_id();

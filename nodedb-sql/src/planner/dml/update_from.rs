@@ -61,7 +61,13 @@ pub(super) fn plan_update_from(
 
     // Reject subquery in FROM.
     let source_name = match &from_table.relation {
-        ast::TableFactor::Table { name, .. } => normalize_object_name_checked(name)?,
+        ast::TableFactor::Table { name, .. } => {
+            super::super::dml_helpers::check_plain_table_factor(
+                &from_table.relation,
+                "UPDATE ... FROM",
+            )?;
+            normalize_object_name_checked(name)?
+        }
         ast::TableFactor::Derived { .. } => {
             return Err(SqlError::Unsupported {
                 detail: "UPDATE ... FROM (subquery) is not supported; \
@@ -93,6 +99,11 @@ pub(super) fn plan_update_from(
     };
     let source_ref = source_alias.clone().unwrap_or_else(|| source_name.clone());
 
+    if catalog.is_statement_relation(&target_name) {
+        return Err(SqlError::Unsupported {
+            detail: format!("cannot update CTE or derived relation '{target_name}'"),
+        });
+    }
     // Validate that the target and source collections exist.
     let target_info = catalog
         .get_collection(DatabaseId::DEFAULT, &target_name)?

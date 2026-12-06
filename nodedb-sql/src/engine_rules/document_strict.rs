@@ -101,6 +101,7 @@ impl EngineRules for StrictRules {
             target_keys: p.target_keys,
             returning: p.returning,
             volatile_defaults: p.volatile_defaults,
+            selection_query: p.selection_query,
         }])
     }
 
@@ -125,6 +126,7 @@ impl EngineRules for StrictRules {
             engine: EngineType::DocumentStrict,
             filters: p.filters,
             target_keys: p.target_keys,
+            selection_query: p.selection_query,
         }])
     }
 
