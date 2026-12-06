@@ -9,7 +9,8 @@
 use core::ops::ControlFlow;
 
 use sqlparser::ast::{
-    ArrayElemTypeDef, DataType, Expr, LimitClause, Query, Statement, Value, ValueWithSpan, Visitor,
+    ArrayElemTypeDef, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, LimitClause,
+    ObjectNamePart, Query, Statement, Value, ValueWithSpan, Visitor,
 };
 
 use super::slots::{
@@ -77,6 +78,17 @@ impl Visitor for InferenceContext {
             && let Some(inferred) = cast_data_type_to_inferred(data_type)
         {
             self.record(index, inferred);
+        }
+        if let Expr::Function(func) = expr
+            && is_pg_encoding_to_char(&func.name.0)
+            && let FunctionArguments::List(list) = &func.args
+            && list.args.len() == 1
+            && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))) = list.args.first()
+        {
+            self.record_if_placeholder(
+                arg,
+                InferredParamType::from_cast(SqlDataType::Int64, "INTEGER"),
+            );
         }
         // Any other expression shape: not a form this pass infers. The walk
         // continues into it regardless — this hook only adds conclusions.
@@ -168,5 +180,21 @@ fn type_name_to_sql_data_type(type_name: &str) -> Option<SqlDataType> {
         // Unrecognised type name — the position stays unknown, which costs a
         // text-format round-trip and nothing else.
         _ => None,
+    }
+}
+
+fn is_pg_encoding_to_char(parts: &[ObjectNamePart]) -> bool {
+    let matches_name = |part: &ObjectNamePart, target: &str| {
+        matches!(
+            part,
+            ObjectNamePart::Identifier(ident) if ident.value.eq_ignore_ascii_case(target)
+        )
+    };
+    match parts {
+        [name] => matches_name(name, "pg_encoding_to_char"),
+        [schema, name] => {
+            matches_name(schema, "pg_catalog") && matches_name(name, "pg_encoding_to_char")
+        }
+        _ => false,
     }
 }

@@ -16,7 +16,7 @@ use sqlparser::ast;
 
 use super::entry_ann::parse_ann_options;
 use super::helpers::{
-    convert_where_to_filters, extract_column_name, extract_float, extract_float_array,
+    convert_where_to_filters_with_catalog, extract_column_name, extract_float, extract_float_array,
     extract_func_args, metric_from_func_name,
 };
 use super::text_call::{TextCall, resolve_text_call};
@@ -41,11 +41,11 @@ const DEFAULT_EF_SEARCH_MULTIPLIER: usize = 2;
 pub(super) fn try_extract_where_search(
     expr: &ast::Expr,
     table: &crate::resolver::columns::ResolvedTable,
+    catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
     projection: &[Projection],
-    crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<Option<SqlPlan>> {
-    try_extract_with_extra_filters(expr, table, functions, &[], projection, crs)
+    try_extract_with_extra_filters(expr, table, catalog, functions, &[], projection)
 }
 
 /// Internal entry that threads the sibling-AND predicates through to the
@@ -56,10 +56,10 @@ pub(super) fn try_extract_where_search(
 fn try_extract_with_extra_filters(
     expr: &ast::Expr,
     table: &crate::resolver::columns::ResolvedTable,
+    catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
     extra_filters: &[&ast::Expr],
     projection: &[Projection],
-    crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<Option<SqlPlan>> {
     match expr {
         ast::Expr::Function(func) => {
@@ -68,10 +68,10 @@ fn try_extract_with_extra_filters(
                 &name,
                 func,
                 table,
+                catalog,
                 functions,
                 extra_filters,
                 projection,
-                crs,
             )
         }
         // AND: recurse on each side, carrying the other side as a scan filter.
@@ -86,10 +86,10 @@ fn try_extract_with_extra_filters(
             if let Some(plan) = try_extract_with_extra_filters(
                 left,
                 table,
+                catalog,
                 functions,
                 &with_right,
                 projection,
-                crs,
             )? {
                 return Ok(Some(plan));
             }
@@ -97,16 +97,21 @@ fn try_extract_with_extra_filters(
             let mut with_left = extra_filters.to_vec();
             with_left.push(left.as_ref());
             if let Some(plan) = try_extract_with_extra_filters(
-                right, table, functions, &with_left, projection, crs,
+                right, table, catalog, functions, &with_left, projection,
             )? {
                 return Ok(Some(plan));
             }
             Ok(None)
         }
         // A parenthesised conjunction is the same conjunction.
-        ast::Expr::Nested(inner) => {
-            try_extract_with_extra_filters(inner, table, functions, extra_filters, projection, crs)
-        }
+        ast::Expr::Nested(inner) => try_extract_with_extra_filters(
+            inner,
+            table,
+            catalog,
+            functions,
+            extra_filters,
+            projection,
+        ),
         _ => Ok(None),
     }
 }
@@ -162,10 +167,10 @@ fn dispatch_trigger(
     name: &str,
     func: &ast::Function,
     table: &crate::resolver::columns::ResolvedTable,
+    catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
     extra_filters: &[&ast::Expr],
     projection: &[Projection],
-    crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<Option<SqlPlan>> {
     // Exhaustive match on `SearchTrigger`: when a new trigger is added,
     // this fails to compile until a WHERE-clause routing decision is made
@@ -173,17 +178,17 @@ fn dispatch_trigger(
     // silent fall-through on unhandled triggers.
     match functions.search_trigger(name) {
         SearchTrigger::TextMatch => {
-            plan_text_from_where(name, func, table, extra_filters, projection)
+            plan_text_from_where(name, func, table, catalog, extra_filters, projection)
         }
         SearchTrigger::SpatialDWithin
         | SearchTrigger::SpatialDWithin3D
         | SearchTrigger::SpatialContains
         | SearchTrigger::SpatialIntersects
         | SearchTrigger::SpatialWithin => {
-            plan_spatial_from_where(name, func, table, extra_filters, projection, crs)
+            plan_spatial_from_where(name, func, table, catalog, extra_filters, projection)
         }
         SearchTrigger::VectorSearch => {
-            plan_vector_from_where(name, func, table, extra_filters, projection)
+            plan_vector_from_where(name, func, table, catalog, extra_filters, projection)
         }
         SearchTrigger::MultiVectorSearch => {
             plan_multi_vector_from_where(func, table, extra_filters, projection)
@@ -220,6 +225,7 @@ fn dispatch_trigger(
 fn extra_filter_to_filters(
     extra: &[&ast::Expr],
     table: &crate::resolver::columns::ResolvedTable,
+    catalog: &dyn SqlCatalog,
 ) -> Result<Vec<Filter>> {
     if extra.is_empty() {
         return Ok(Vec::new());
@@ -227,7 +233,7 @@ fn extra_filter_to_filters(
     let scope = crate::resolver::columns::TableScope::single(table.clone())?;
     let mut filters = Vec::new();
     for e in extra {
-        filters.extend(convert_where_to_filters(e, &scope)?);
+        filters.extend(convert_where_to_filters_with_catalog(e, &scope, catalog)?);
     }
     Ok(filters)
 }
@@ -236,6 +242,7 @@ fn plan_text_from_where(
     name: &str,
     func: &ast::Function,
     table: &crate::resolver::columns::ResolvedTable,
+    catalog: &dyn SqlCatalog,
     extra_filters: &[&ast::Expr],
     projection: &[Projection],
 ) -> Result<Option<SqlPlan>> {
@@ -289,7 +296,7 @@ fn plan_text_from_where(
             mode: options.params.mode,
             top_k: None,
         },
-        filters: extra_filter_to_filters(extra_filters, table)?,
+        filters: extra_filter_to_filters(extra_filters, table, catalog)?,
         scores: Vec::new(),
         projection: projection.to_vec(),
         // The statement's `AS OF` is set where the search is planned.
@@ -301,6 +308,7 @@ fn plan_vector_from_where(
     name: &str,
     func: &ast::Function,
     table: &crate::resolver::columns::ResolvedTable,
+    catalog: &dyn SqlCatalog,
     extra_filters: &[&ast::Expr],
     projection: &[Projection],
 ) -> Result<Option<SqlPlan>> {
@@ -327,7 +335,7 @@ fn plan_vector_from_where(
         top_k: DEFAULT_TOP_K,
         ef_search,
         metric: metric_from_func_name(name),
-        filters: extra_filter_to_filters(extra_filters, table)?,
+        filters: extra_filter_to_filters(extra_filters, table, catalog)?,
         array_prefilter: None,
         index_prefilter: None,
         ann_options,
@@ -384,9 +392,9 @@ fn plan_spatial_from_where(
     name: &str,
     func: &ast::Function,
     table: &crate::resolver::columns::ResolvedTable,
+    catalog: &dyn SqlCatalog,
     extra_filters: &[&ast::Expr],
     projection: &[Projection],
-    crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<Option<SqlPlan>> {
     let predicate = match name {
         "st_dwithin" => SpatialPredicate::DWithin,
@@ -408,8 +416,9 @@ fn plan_spatial_from_where(
         field: "query geometry".into(),
         context: name.into(),
     })?;
+    let crs = catalog.crs_context();
     let geometry =
-        crate::planner::geometry_expr::resolve_geometry_expr(geom_arg, crs).map_err(|e| {
+        crate::planner::geometry_expr::resolve_geometry_expr(geom_arg, &crs).map_err(|e| {
             SqlError::InvalidFunction {
                 detail: format!("invalid geometry in {name}: {e}"),
             }
@@ -432,7 +441,7 @@ fn plan_spatial_from_where(
         predicate,
         query_geometry: geometry,
         distance_meters: distance,
-        attribute_filters: extra_filter_to_filters(extra_filters, table)?,
+        attribute_filters: extra_filter_to_filters(extra_filters, table, catalog)?,
         // No LIMIT reads every matching row; an explicit LIMIT overwrites
         // this in `apply_limit`.
         limit: usize::MAX,

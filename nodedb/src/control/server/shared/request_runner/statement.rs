@@ -227,6 +227,11 @@ fn configure_query_ctx(query_ctx: &QueryContext, req: &RunnerRequest<'_>, txn_ct
                 .sessions
                 .is_read_only_transaction(txn_ctx.session_id),
         );
+        let client_encoding = txn_ctx
+            .sessions
+            .get_parameter(txn_ctx.session_id, "client_encoding")
+            .unwrap_or_else(|| "UTF8".to_owned());
+        query_ctx.set_client_encoding(&client_encoding);
     }
     query_ctx.set_session_sequences(txn_ctx.sessions.sequence_values(txn_ctx.session_id));
 }

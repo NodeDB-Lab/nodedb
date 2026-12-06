@@ -47,6 +47,7 @@ pub mod search_scope;
 pub mod search_tail;
 pub mod select;
 pub mod sequence_substitute;
+pub mod session_substitute;
 
 pub use returning::resolve_returning_items;
 pub use select::qualified_name;

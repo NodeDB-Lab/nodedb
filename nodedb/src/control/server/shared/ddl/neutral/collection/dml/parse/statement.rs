@@ -9,7 +9,7 @@ use nodedb_sql::parser::preprocess::lex::{
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::DdlError;
 use crate::control::server::shared::ddl::sql_parse::{
-    parse_sql_value, resolve_name_token, split_value_tuples, split_values,
+    parse_sql_value_with_session, resolve_name_token, split_value_tuples, split_values,
 };
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
@@ -29,12 +29,27 @@ const RETURNING_KEYWORD: &str = "RETURNING";
 /// text is discarded by that rebuild — and the object-literal rewriter refuses
 /// input it cannot account for, so leaving it there would refuse a clause the
 /// pipeline can in fact carry.
+#[cfg(test)]
 pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_statement(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: DatabaseId,
     sql: &str,
     keyword: &str,
+) -> Option<Result<ParsedInsert, DdlError>> {
+    parse_write_statement_with_encoding(state, identity, database_id, sql, keyword, "UTF8")
+}
+
+/// Like [`parse_write_statement`], resolving session scalar functions
+/// (`current_user`, `current_database()`, `pg_client_encoding()`, etc.) against
+/// the caller identity, target database, and active `client_encoding`.
+pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_statement_with_encoding(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    sql: &str,
+    keyword: &str,
+    client_encoding: &str,
 ) -> Option<Result<ParsedInsert, DdlError>> {
     let verb = keyword.split_whitespace().next()?;
     let (sql, returning_clause) = split_returning(sql.trim_end());
@@ -72,15 +87,27 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_
         );
     }
 
+    let current_database = catalog
+        .get_database_name_by_id(database_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "default".to_owned());
+    let session = nodedb_sql::SessionEvalContext::default()
+        .with_current_user(&identity.username)
+        .with_session_user(&identity.username)
+        .with_current_database(current_database)
+        .with_client_encoding(client_encoding);
+
     let crs = crate::control::crs_context::crs_context_for(state);
     with_returning(
-        parse_values_form(
+        parse_values_form_with_session(
             sql,
             keyword,
             &coll_name,
             coll_type,
             &defaulted_cols,
             &crs,
+            &session,
             tenant_id,
         ),
         returning_clause,
@@ -267,6 +294,7 @@ fn with_returning(
 /// Any trailing `RETURNING` is already gone — [`parse_write_statement`] splits
 /// it off before either form is examined. Text after the last tuple is
 /// refused, so a `RETURNING upper(x)` left in place would fail the statement.
+#[cfg(test)]
 fn parse_values_form(
     sql: &str,
     keyword: &str,
@@ -274,6 +302,32 @@ fn parse_values_form(
     coll_type: Option<nodedb_types::CollectionType>,
     defaulted_cols: &[String],
     crs: &nodedb_crs::CrsContext<'_>,
+    tenant_id: crate::types::TenantId,
+) -> Option<Result<ParsedInsert, DdlError>> {
+    parse_values_form_with_session(
+        sql,
+        keyword,
+        coll_name,
+        coll_type,
+        defaulted_cols,
+        crs,
+        &nodedb_sql::SessionEvalContext::default(),
+        tenant_id,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal write-form parser carries parsed clause context"
+)]
+fn parse_values_form_with_session(
+    sql: &str,
+    keyword: &str,
+    coll_name: &str,
+    coll_type: Option<nodedb_types::CollectionType>,
+    defaulted_cols: &[String],
+    crs: &nodedb_crs::CrsContext<'_>,
+    session: &nodedb_sql::SessionEvalContext,
     tenant_id: crate::types::TenantId,
 ) -> Option<Result<ParsedInsert, DdlError>> {
     let first_open = match sql.find('(') {
@@ -304,7 +358,7 @@ fn parse_values_form(
     };
     let mut rows = Vec::with_capacity(tuples.len());
     for tuple in tuples {
-        match parse_row(&columns, tuple, defaulted_cols, crs, tenant_id) {
+        match parse_row(&columns, tuple, defaulted_cols, crs, session, tenant_id) {
             Ok(row) => rows.push(row),
             Err(error) => return Some(Err(error)),
         }
@@ -325,6 +379,7 @@ fn parse_row(
     tuple: &str,
     defaulted_cols: &[String],
     crs: &nodedb_crs::CrsContext<'_>,
+    session: &nodedb_sql::SessionEvalContext,
     tenant_id: crate::types::TenantId,
 ) -> Result<ParsedRow, DdlError> {
     let values: Vec<&str> = split_values(tuple).map_err(|detail| ddl_err("42601", detail))?;
@@ -350,14 +405,15 @@ fn parse_row(
             fields.insert(col.to_string(), nodedb_types::Value::Null);
             continue;
         }
+        let value = parse_sql_value_with_session(val, crs, session)
+            .map_err(|error| DdlError::from_sql_error(error, tenant_id))?;
         if col.eq_ignore_ascii_case("id")
             || col.eq_ignore_ascii_case("document_id")
             || col.eq_ignore_ascii_case("key")
         {
-            doc_id = val.trim_matches('\'').to_string();
+            doc_id = nodedb_types::row_identity::value_to_pk_string(&value)
+                .unwrap_or_else(|| val.trim_matches('\'').to_string());
         }
-        let value = parse_sql_value(val, crs)
-            .map_err(|error| DdlError::from_sql_error(error, tenant_id))?;
         fields.insert(col.to_string(), value);
     }
     if doc_id.is_empty() {
@@ -448,5 +504,43 @@ mod tests {
                 "{sql} must fail"
             );
         }
+    }
+
+    #[test]
+    fn values_form_resolves_session_functions_into_doc_id_and_fields() {
+        let sql = "INSERT INTO schemaless_t (id, who, db, enc) VALUES (current_user, current_role, current_database(), pg_client_encoding())";
+        let session = nodedb_sql::SessionEvalContext::default()
+            .with_current_user("u2")
+            .with_current_database("d2")
+            .with_client_encoding("LATIN1");
+        let parsed = parse_values_form_with_session(
+            sql,
+            "INSERT INTO ",
+            "schemaless_t",
+            None,
+            &[],
+            &nodedb_crs::CrsContext::builtin_only(),
+            &session,
+            crate::types::TenantId::new(1),
+        )
+        .expect("statement should be recognized")
+        .expect("statement should parse");
+        assert_eq!(parsed.rows[0].doc_id, "u2");
+        assert_eq!(
+            parsed.rows[0].fields.get("id"),
+            Some(&nodedb_types::Value::String("u2".into()))
+        );
+        assert_eq!(
+            parsed.rows[0].fields.get("who"),
+            Some(&nodedb_types::Value::String("u2".into()))
+        );
+        assert_eq!(
+            parsed.rows[0].fields.get("db"),
+            Some(&nodedb_types::Value::String("d2".into()))
+        );
+        assert_eq!(
+            parsed.rows[0].fields.get("enc"),
+            Some(&nodedb_types::Value::String("LATIN1".into()))
+        );
     }
 }

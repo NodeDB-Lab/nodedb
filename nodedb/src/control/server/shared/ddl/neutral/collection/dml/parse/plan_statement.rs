@@ -77,6 +77,11 @@ pub(super) async fn plan_statement(
     // A column DEFAULT that calls `nextval` draws per row in row order,
     // and records into this session's `currval` map, as the SQL form does.
     query_ctx.set_session_sequences(txn_ctx.sessions.sequence_values(txn_ctx.session_id));
+    let client_encoding = txn_ctx
+        .sessions
+        .get_parameter(txn_ctx.session_id, "client_encoding")
+        .unwrap_or_else(|| "UTF8".to_owned());
+    query_ctx.set_client_encoding(&client_encoding);
     // Inside an open block every read and every predicate match of the
     // statement reads the block's snapshot, as the SQL path's statements do.
     // A system transaction (a trigger or event action on its own private

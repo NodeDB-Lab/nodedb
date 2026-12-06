@@ -3,12 +3,15 @@
 use crate::types::query::EngineType;
 
 use super::SqlPlan;
-use super::expr_scan::projection_is_cp_computed;
 use super::variants::{
     CtePlan, DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, InsertPlan,
     KvInsertPlan, LateralLoopPlan, LateralTopKPlan, MergePlan, RangeScanPlan, RecursiveScanPlan,
     TextSearchPlan, TimeseriesIngestPlan, TimeseriesScanPlan, UpsertPlan, VectorPrimaryDeletePlan,
     VectorPrimaryInsertPlan, VectorPrimaryUpdatePlan,
+};
+use super::volatility_scan::{
+    aggregates_volatile, assignments_volatile, expr_is_volatile, filters_volatile,
+    merge_clauses_volatile, projection_volatile, sort_keys_volatile, windows_volatile,
 };
 
 /// Whether a logical plan may be lowered once and reused from the physical-plan cache.
@@ -27,7 +30,8 @@ impl PlanCacheEligibility {
         self == Self::Cacheable
     }
 
-    fn combine(self, other: Self) -> Self {
+    /// Combine two cache-eligibility verdicts (`DataDependent` dominates).
+    pub fn combine(self, other: Self) -> Self {
         if self == Self::DataDependent || other == Self::DataDependent {
             Self::DataDependent
         } else {
@@ -86,25 +90,203 @@ impl SqlPlan {
             // A Control-Plane-computed projection entry holds a sequence
             // accessor, which allocates per execution: the lowered tasks
             // must not replay one execution's rows for another.
-            Self::Scan { projection, .. }
-            | Self::PointGet { projection, .. }
-            | Self::DocumentIndexLookup(DocumentIndexLookupPlan { projection, .. })
-            | Self::RangeScan(RangeScanPlan { projection, .. })
-            | Self::Join { projection, .. }
-            | Self::TimeseriesScan(TimeseriesScanPlan { projection, .. })
-            | Self::VectorSearch { projection, .. }
-            | Self::MultiVectorSearch { projection, .. }
-            | Self::SparseSearch { projection, .. }
-            | Self::TextSearch(TextSearchPlan { projection, .. })
-            | Self::HybridSearch(HybridSearchPlan { projection, .. })
-            | Self::HybridSearchTriple(HybridSearchTriplePlan { projection, .. })
-            | Self::SpatialScan { projection, .. }
-            | Self::RecursiveScan(RecursiveScanPlan { projection, .. })
-            | Self::Subquery { projection, .. }
-            | Self::LateralTopK(LateralTopKPlan { projection, .. })
-            | Self::LateralLoop(LateralLoopPlan { projection, .. })
-                if projection_is_cp_computed(projection) =>
+            Self::Scan {
+                filters,
+                projection,
+                sort_keys,
+                window_functions,
+                ..
+            } if filters_volatile(filters)
+                || projection_volatile(projection)
+                || sort_keys_volatile(sort_keys)
+                || windows_volatile(window_functions) =>
             {
+                DataDependent
+            }
+            Self::PointGet { projection, .. }
+            | Self::RangeScan(RangeScanPlan { projection, .. })
+            | Self::MultiVectorSearch { projection, .. }
+                if projection_volatile(projection) =>
+            {
+                DataDependent
+            }
+            Self::DocumentIndexLookup(DocumentIndexLookupPlan {
+                filters,
+                projection,
+                sort_keys,
+                window_functions,
+                ..
+            }) if filters_volatile(filters)
+                || projection_volatile(projection)
+                || sort_keys_volatile(sort_keys)
+                || windows_volatile(window_functions) =>
+            {
+                DataDependent
+            }
+            Self::Join {
+                condition,
+                projection,
+                filters,
+                ..
+            } if condition.as_ref().is_some_and(expr_is_volatile)
+                || projection_volatile(projection)
+                || filters_volatile(filters) =>
+            {
+                DataDependent
+            }
+            Self::TimeseriesScan(TimeseriesScanPlan {
+                aggregates,
+                filters,
+                having,
+                projection,
+                sort_keys,
+                group_keys,
+                ..
+            }) if aggregates_volatile(aggregates)
+                || filters_volatile(filters)
+                || filters_volatile(having)
+                || projection_volatile(projection)
+                || sort_keys_volatile(sort_keys)
+                || group_keys.iter().any(expr_is_volatile) =>
+            {
+                DataDependent
+            }
+            Self::VectorSearch {
+                filters,
+                projection,
+                ..
+            }
+            | Self::SparseSearch {
+                filters,
+                projection,
+                ..
+            }
+            | Self::TextSearch(TextSearchPlan {
+                filters,
+                projection,
+                ..
+            })
+            | Self::HybridSearch(HybridSearchPlan {
+                filters,
+                projection,
+                ..
+            })
+            | Self::HybridSearchTriple(HybridSearchTriplePlan {
+                filters,
+                projection,
+                ..
+            }) if filters_volatile(filters) || projection_volatile(projection) => DataDependent,
+            Self::SpatialScan {
+                attribute_filters,
+                projection,
+                ..
+            } if filters_volatile(attribute_filters) || projection_volatile(projection) => {
+                DataDependent
+            }
+            Self::RecursiveScan(RecursiveScanPlan {
+                base_filters,
+                recursive_filters,
+                projection,
+                ..
+            }) if filters_volatile(base_filters)
+                || filters_volatile(recursive_filters)
+                || projection_volatile(projection) =>
+            {
+                DataDependent
+            }
+            Self::Subquery {
+                filters,
+                projection,
+                window_functions,
+                sort_keys,
+                ..
+            } if filters_volatile(filters)
+                || projection_volatile(projection)
+                || windows_volatile(window_functions)
+                || sort_keys_volatile(sort_keys) =>
+            {
+                DataDependent
+            }
+            Self::LateralTopK(LateralTopKPlan {
+                inner_projection,
+                inner_filters,
+                inner_order_by,
+                projection,
+                join_filters,
+                on_subqueries,
+                ..
+            }) if projection_volatile(inner_projection)
+                || filters_volatile(inner_filters)
+                || sort_keys_volatile(inner_order_by)
+                || projection_volatile(projection)
+                || filters_volatile(join_filters)
+                || on_subqueries.iter().any(|on| filters_volatile(&on.filters)) =>
+            {
+                DataDependent
+            }
+            Self::LateralLoop(LateralLoopPlan {
+                projection,
+                join_filters,
+                on_subqueries,
+                ..
+            }) if projection_volatile(projection)
+                || filters_volatile(join_filters)
+                || on_subqueries.iter().any(|on| filters_volatile(&on.filters)) =>
+            {
+                DataDependent
+            }
+            Self::Delete { filters, .. }
+            | Self::VectorPrimaryDelete(VectorPrimaryDeletePlan { filters, .. })
+                if filters_volatile(filters) =>
+            {
+                DataDependent
+            }
+            Self::Update {
+                assignments,
+                filters,
+                ..
+            }
+            | Self::VectorPrimaryUpdate(VectorPrimaryUpdatePlan {
+                assignments,
+                filters,
+                ..
+            }) if assignments_volatile(assignments) || filters_volatile(filters) => DataDependent,
+            Self::KvInsert(KvInsertPlan {
+                on_conflict_updates,
+                ..
+            })
+            | Self::Upsert(UpsertPlan {
+                on_conflict_updates,
+                ..
+            })
+            | Self::VectorPrimaryInsert(VectorPrimaryInsertPlan {
+                on_conflict_updates,
+                ..
+            }) if assignments_volatile(on_conflict_updates) => DataDependent,
+            Self::Aggregate {
+                group_by,
+                aggregates,
+                having,
+                sort_keys,
+                ..
+            } if group_by.iter().any(expr_is_volatile)
+                || aggregates_volatile(aggregates)
+                || filters_volatile(having)
+                || sort_keys_volatile(sort_keys) =>
+            {
+                DataDependent
+            }
+            Self::InsertSelect { column_map, .. } if assignments_volatile(column_map) => {
+                DataDependent
+            }
+            Self::UpdateFrom {
+                assignments,
+                target_filters,
+                ..
+            } if assignments_volatile(assignments) || filters_volatile(target_filters) => {
+                DataDependent
+            }
+            Self::Merge(MergePlan { clauses, .. }) if merge_clauses_volatile(clauses) => {
                 DataDependent
             }
             Self::Insert(InsertPlan {

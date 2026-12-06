@@ -14,8 +14,11 @@ use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::state::SharedState;
 
 use super::parse::ParsedInsert;
+#[cfg(test)]
+use super::parse::parse_write_statement;
 use super::parse::{
-    authorize_write_target, fields_to_upsert_sqls, parse_write_statement, plan_and_dispatch,
+    authorize_write_target, fields_to_upsert_sqls, parse_write_statement_with_encoding,
+    plan_and_dispatch,
 };
 use crate::control::trigger::statement_txn::{fires_joined_body, in_block, with_statement_txn};
 use crate::control::trigger::{DmlEvent, TriggerScope};
@@ -32,7 +35,18 @@ pub async fn upsert_document(
     sql: &str,
     txn_ctx: &DmlTxnCtx<'_>,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
-    let parsed = match parse_write_statement(state, identity, database_id, sql, "UPSERT INTO ")? {
+    let client_encoding = txn_ctx
+        .sessions
+        .get_parameter(txn_ctx.session_id, "client_encoding")
+        .unwrap_or_else(|| "UTF8".to_owned());
+    let parsed = match parse_write_statement_with_encoding(
+        state,
+        identity,
+        database_id,
+        sql,
+        "UPSERT INTO ",
+        &client_encoding,
+    )? {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
     };

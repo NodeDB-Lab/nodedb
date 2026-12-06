@@ -190,6 +190,28 @@ pub fn convert_where_to_filters(expr: &ast::Expr, scope: &TableScope) -> Result<
     }])
 }
 
+/// Convert a WHERE expression into filters, substituting session functions from
+/// `catalog` before canonicalizing operands (`'u2' = owner` -> `owner = 'u2'`).
+pub(crate) fn convert_where_to_filters_with_catalog(
+    expr: &ast::Expr,
+    scope: &TableScope,
+    catalog: &dyn SqlCatalog,
+) -> Result<Vec<Filter>> {
+    let mut sql_expr = convert_expr(expr, &ColumnScope::Relations(scope))?;
+    if crate::planner::session_substitute::resolve_session_expr(
+        &mut sql_expr,
+        &catalog.session_context(),
+        &catalog.crs_context(),
+    ) {
+        catalog.mark_session_dependent();
+    }
+    let mut sql_expr = canonicalize_predicate(sql_expr);
+    coerce_predicate_literals(&mut sql_expr, scope)?;
+    Ok(vec![Filter {
+        expr: FilterExpr::Expr(sql_expr),
+    }])
+}
+
 /// Canonicalize comparison operand order so a bare column always sits on the
 /// left of a comparison (`column <op> literal`), flipping the operator when a
 /// swap happens (`5 < id` → `id > 5`).

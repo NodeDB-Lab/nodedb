@@ -21,5 +21,7 @@ pub(in crate::control::server::shared::ddl::neutral::collection) use dispatch_wr
 pub(in crate::control::server::shared::ddl::neutral::collection) use encoding::fields_to_insert_sql;
 pub(super) use encoding::{fields_to_upsert_sqls, rows_to_insert_sqls};
 pub(in crate::control::server::shared::ddl::neutral::collection) use plan_statement::PlanBuilder;
+#[cfg(test)]
 pub(super) use statement::parse_write_statement;
+pub(super) use statement::parse_write_statement_with_encoding;
 pub(super) use types::{ParsedInsert, extract_vector_fields};

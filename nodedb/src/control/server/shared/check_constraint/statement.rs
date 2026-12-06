@@ -95,17 +95,30 @@ pub async fn enforce_statement_checks(
         return Ok(());
     }
 
+    let current_database = catalog
+        .get_database_name_by_id(database_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "default".to_owned());
+    let session = nodedb_sql::SessionEvalContext::default()
+        .with_current_user(&auth.username)
+        .with_session_user(&identity.username)
+        .with_current_database(current_database);
+    let crs = crate::control::crs_context::crs_context_for(state);
+
     let mut fields = if is_insert {
-        extract_insert_fields(sql).map_err(|e| DdlError::new("42601", e))?
+        extract_insert_fields_with_session(sql, Some((&crs, &session)))
+            .map_err(|e| DdlError::new("42601", e))?
     } else {
-        extract_update_fields(sql).map_err(|e| DdlError::new("42601", e))?
+        extract_update_fields_with_session(sql, Some((&crs, &session)))
+            .map_err(|e| DdlError::new("42601", e))?
     };
     if fields.is_empty() {
         return Ok(());
     }
 
     // For UPDATE: merge SET values over the current row for cross-field CHECK.
-    if !is_insert && let Some(doc_id) = extract_where_id(sql) {
+    if !is_insert && let Some(doc_id) = extract_where_id_with_session(sql, Some((&crs, &session))) {
         let old = crate::control::trigger::dml_hook::fetch_old_row(
             state,
             identity,
@@ -207,12 +220,18 @@ pub(super) fn extract_collection_from_sql(sql: &str) -> Option<(String, bool)> {
     }
 }
 
-/// Extract column/value pairs from `INSERT INTO x (col1, col2) VALUES (val1, val2)`.
 fn extract_insert_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Value>, String> {
+    extract_insert_fields_with_session(sql, None)
+}
+
+/// Extract column/value pairs from `INSERT INTO x (col1, col2) VALUES (val1, val2)`.
+fn extract_insert_fields_with_session(
+    sql: &str,
+    session_ctx: Option<(&nodedb_crs::CrsContext<'_>, &nodedb_sql::SessionEvalContext)>,
+) -> Result<HashMap<String, nodedb_types::Value>, String> {
     if let Some(fields) = extract_with_insert_fields(sql) {
         return Ok(fields);
     }
-
     let cols_start = sql.find('(').ok_or_else(|| {
         let preview: String = sql.chars().take(60).collect();
         format!("missing '(' in INSERT: {preview}")
@@ -258,7 +277,7 @@ fn extract_insert_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Valu
     for (i, col) in cols.iter().enumerate() {
         if let Some(val_str) = vals.get(i) {
             let col_name = col.trim_matches('"').trim_matches('`').to_lowercase();
-            let val = parse_sql_literal(val_str.trim());
+            let val = parse_check_value(val_str.trim(), session_ctx);
             fields.insert(col_name, val);
         }
     }
@@ -266,12 +285,18 @@ fn extract_insert_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Valu
     Ok(fields)
 }
 
-/// Extract column/value pairs from `UPDATE x SET col1 = val1, col2 = val2 WHERE ...`.
 fn extract_update_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Value>, String> {
+    extract_update_fields_with_session(sql, None)
+}
+
+/// Extract column/value pairs from `UPDATE x SET col1 = val1, col2 = val2 WHERE ...`.
+fn extract_update_fields_with_session(
+    sql: &str,
+    session_ctx: Option<(&nodedb_crs::CrsContext<'_>, &nodedb_sql::SessionEvalContext)>,
+) -> Result<HashMap<String, nodedb_types::Value>, String> {
     if let Some(fields) = extract_with_update_fields(sql) {
         return Ok(fields);
     }
-
     let set_pos = find_ascii_case_insensitive(sql, " SET ")
         .ok_or_else(|| "missing SET keyword in UPDATE".to_string())?
         + 5;
@@ -289,7 +314,7 @@ fn extract_update_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Valu
                 .trim_matches('`')
                 .to_lowercase();
             let val_str = assignment[eq_pos + 1..].trim();
-            let val = parse_sql_literal(val_str);
+            let val = parse_check_value(val_str, session_ctx);
             fields.insert(col, val);
         }
     }
@@ -297,10 +322,18 @@ fn extract_update_fields(sql: &str) -> Result<HashMap<String, nodedb_types::Valu
     Ok(fields)
 }
 
+#[cfg(test)]
+fn extract_where_id(sql: &str) -> Option<String> {
+    extract_where_id_with_session(sql, None)
+}
+
 /// Extract document ID from a `WHERE id = 'value'` clause.
 ///
 /// Only matches standalone `id` with word boundaries — `userid`, `order_id` etc. won't match.
-fn extract_where_id(sql: &str) -> Option<String> {
+fn extract_where_id_with_session(
+    sql: &str,
+    session_ctx: Option<(&nodedb_crs::CrsContext<'_>, &nodedb_sql::SessionEvalContext)>,
+) -> Option<String> {
     if let Some(where_id) = extract_with_where_id(sql) {
         return where_id;
     }
@@ -344,11 +377,50 @@ fn extract_where_id(sql: &str) -> Option<String> {
             let end = inner.find('"')?;
             return Some(inner[..end].to_string());
         }
-        let end = val_str
-            .find(|c: char| c.is_whitespace() || c == ';')
-            .unwrap_or(val_str.len());
-        return Some(val_str[..end].to_string());
+        let mut depth = 0i32;
+        let mut end = val_str.len();
+        for (i, ch) in val_str.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                ';' | ')' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                c if c.is_whitespace() && depth == 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let expr_str = &val_str[..end];
+        if let Some((crs, session)) = session_ctx
+            && let Ok(val) =
+                crate::control::server::shared::ddl::sql_parse::parse_sql_value_with_session(
+                    expr_str, crs, session,
+                )
+            && let Some(pk) = nodedb_types::row_identity::value_to_pk_string(&val)
+        {
+            return Some(pk);
+        }
+        return Some(expr_str.to_string());
     }
+}
+
+fn parse_check_value(
+    s: &str,
+    session_ctx: Option<(&nodedb_crs::CrsContext<'_>, &nodedb_sql::SessionEvalContext)>,
+) -> nodedb_types::Value {
+    if let Some((crs, session)) = session_ctx
+        && let Ok(val) =
+            crate::control::server::shared::ddl::sql_parse::parse_sql_value_with_session(
+                s, crs, session,
+            )
+    {
+        return val;
+    }
+    parse_sql_literal(s)
 }
 
 /// Split a string on commas, respecting parentheses and string quotes.

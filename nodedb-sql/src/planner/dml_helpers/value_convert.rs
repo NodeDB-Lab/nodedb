@@ -8,6 +8,7 @@
 //! drift between them.
 
 use nodedb_crs::CrsContext;
+use nodedb_query::functions::SessionEvalContext;
 use sqlparser::ast;
 
 use crate::error::{Result, SqlError};
@@ -36,35 +37,42 @@ pub(crate) fn is_default_keyword(expr: &ast::Expr) -> bool {
     )
 }
 
-pub(crate) fn convert_value_cells(
+pub(crate) type ValuesRows = Vec<Vec<(String, ValuesCell)>>;
+
+pub(crate) fn convert_value_cells_with_session(
     columns: &[String],
     rows: &[ast::Parens<Vec<ast::Expr>>],
     crs: &CrsContext<'_>,
+    session: &SessionEvalContext,
     describing: bool,
-) -> Result<Vec<Vec<(String, ValuesCell)>>> {
-    rows.iter()
-        .map(|row| {
-            row.iter()
-                .enumerate()
-                .map(|(i, expr)| {
-                    let col = columns.get(i).cloned().unwrap_or_else(|| format!("col{i}"));
-                    let cell = expr_to_values_cell(expr, crs, describing)?;
-                    Ok((col, cell))
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect()
+) -> Result<(ValuesRows, bool)> {
+    let mut used_session = false;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut cells = Vec::with_capacity(row.len());
+        for (i, expr) in row.iter().enumerate() {
+            let col = columns.get(i).cloned().unwrap_or_else(|| format!("col{i}"));
+            let (cell, cell_used) =
+                expr_to_values_cell_with_session(expr, crs, session, describing)?;
+            used_session |= cell_used;
+            cells.push((col, cell));
+        }
+        out.push(cells);
+    }
+    Ok((out, used_session))
 }
 
-pub(crate) fn expr_to_values_cell(
+pub(crate) fn expr_to_values_cell_with_session(
     expr: &ast::Expr,
     crs: &CrsContext<'_>,
+    session: &SessionEvalContext,
     describing: bool,
-) -> Result<ValuesCell> {
+) -> Result<(ValuesCell, bool)> {
     if is_default_keyword(expr) {
-        return Ok(ValuesCell::Default);
+        return Ok((ValuesCell::Default, false));
     }
-    expr_to_sql_value_for(expr, crs, describing).map(ValuesCell::Value)
+    expr_to_sql_value_with_session(expr, crs, session, describing)
+        .map(|(v, used)| (ValuesCell::Value(v), used))
 }
 
 /// One `VALUES` cell written as text, resolved by the `VALUES` cell rule:
@@ -73,6 +81,16 @@ pub(crate) fn expr_to_values_cell(
 /// constant expression folded. For a caller that splits `VALUES` text
 /// itself, such as a pre-write handler.
 pub fn parse_values_cell(text: &str, crs: &CrsContext<'_>) -> Result<SqlValue> {
+    parse_values_cell_with_session(text, crs, &SessionEvalContext::default()).map(|(v, _)| v)
+}
+
+/// Like [`parse_values_cell`], resolving session scalar functions against
+/// `session` and reporting whether any session function was evaluated.
+pub fn parse_values_cell_with_session(
+    text: &str,
+    crs: &CrsContext<'_>,
+    session: &SessionEvalContext,
+) -> Result<(SqlValue, bool)> {
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
     let mut parser = sqlparser::parser::Parser::new(&dialect)
         .try_with_sql(text)
@@ -87,24 +105,37 @@ pub fn parse_values_cell(text: &str, crs: &CrsContext<'_>) -> Result<SqlValue> {
             detail: format!("VALUES cell '{text}' has trailing text"),
         });
     }
-    expr_to_sql_value(&expr, crs)
+    expr_to_sql_value_with_session(&expr, crs, session, false)
 }
 
-/// Geo functions resolve SRIDs through `crs`.
+#[cfg(test)]
 pub(crate) fn expr_to_sql_value(expr: &ast::Expr, crs: &CrsContext<'_>) -> Result<SqlValue> {
     expr_to_sql_value_for(expr, crs, false)
 }
 
-/// Convert a `VALUES` expression into a `SqlValue`. During `Describe`
-/// (`describing = true`), geometry constructors fed `NULL` parameter
-/// placeholders resolve to `SqlValue::Null` instead of failing schema inference.
+#[cfg(test)]
 pub(crate) fn expr_to_sql_value_for(
     expr: &ast::Expr,
     crs: &CrsContext<'_>,
     describing: bool,
 ) -> Result<SqlValue> {
+    expr_to_sql_value_with_session(expr, crs, &SessionEvalContext::default(), describing)
+        .map(|(v, _)| v)
+}
+
+/// Convert a `VALUES` expression into a `SqlValue`. Geo functions resolve
+/// SRIDs through `crs`; session functions resolve against `session` and report
+/// `used_session = true`. During `Describe` (`describing = true`), geometry
+/// constructors and constant expressions fed `NULL` parameter placeholders
+/// resolve to `SqlValue::Null` instead of failing schema inference.
+pub(crate) fn expr_to_sql_value_with_session(
+    expr: &ast::Expr,
+    crs: &CrsContext<'_>,
+    session: &SessionEvalContext,
+    describing: bool,
+) -> Result<(SqlValue, bool)> {
     match expr {
-        ast::Expr::Value(v) => convert_value(&v.value),
+        ast::Expr::Value(v) => convert_value(&v.value).map(|val| (val, false)),
         // Array literals lower element-wise into `SqlValue::Array`; there is
         // no array-literal `SqlValue` the constant folder could produce.
         // Bare fractional literals inside `ARRAY[...]` become `Float` so
@@ -112,11 +143,14 @@ pub(crate) fn expr_to_sql_value_for(
         // than exact-decimal strings (`["0.1","0.2","0.3"]`), while explicit
         // `::NUMERIC`/`::DECIMAL` casts and top-level scalars keep `Decimal`.
         ast::Expr::Array(ast::Array { elem, .. }) => {
-            let vals = elem
-                .iter()
-                .map(|e| array_elem_to_sql_value_for(e, crs, describing))
-                .collect::<Result<_>>()?;
-            Ok(SqlValue::Array(vals))
+            let mut vals = Vec::with_capacity(elem.len());
+            let mut used_session = false;
+            for e in elem {
+                let (v, used) = array_elem_to_sql_value(e, crs, session, describing)?;
+                used_session |= used;
+                vals.push(v);
+            }
+            Ok((SqlValue::Array(vals), used_session))
         }
         // A geometry-producing call resolves through the geometry-expression
         // resolver, which turns a malformed geometry into an error rather
@@ -124,18 +158,20 @@ pub(crate) fn expr_to_sql_value_for(
         // `ST_GeomFromText('POINT(')` would lose the row's geometry silently.
         ast::Expr::Function(func) => {
             // A typed object, the form a nested object literal rewrites to.
-            if let Some(object) = super::object_value::object_value(func, crs, describing) {
+            if let Some(object) =
+                super::object_value::object_value_with_session(func, crs, session, describing)
+            {
                 return object;
             }
             match crate::planner::geometry_expr::fold_geometry_function(func, crs) {
-                Some(Ok(val)) => Ok(val),
+                Some(Ok(val)) => Ok((val, false)),
                 Some(Err(_)) if describing && function_args_contain_null(func) => {
-                    Ok(SqlValue::Null)
+                    Ok((SqlValue::Null, false))
                 }
                 Some(Err(e)) => Err(e),
                 // Non-geometry functions (`now()`, `date_add(...)`, registered
-                // scalars) fold through the shared pipeline below.
-                None => fold_constant_value(expr, crs, describing),
+                // scalars, session functions) fold through the shared pipeline.
+                None => fold_constant_value(expr, crs, session, describing),
             }
         }
         // Everything else — `::TYPE` / `CAST(... AS TYPE)` casts, arithmetic,
@@ -144,7 +180,7 @@ pub(crate) fn expr_to_sql_value_for(
         // uses, so the two surfaces never drift. Only genuinely row- or
         // runtime-dependent expressions (column refs, subqueries, unknown
         // functions) fail here.
-        _ => fold_constant_value(expr, crs, describing),
+        _ => fold_constant_value(expr, crs, session, describing),
     }
 }
 
@@ -172,37 +208,54 @@ fn expr_is_or_contains_null(expr: &ast::Expr) -> bool {
 }
 
 /// Lower an assignment RHS expression (`SET col = <expr>`), folding constant
-/// `ARRAY[...]` literals through [`expr_to_sql_value`] so `SET col = ARRAY[0.1, 0.2]`
-/// preserves float elements on schemaless updates just like `VALUES`.
-pub(crate) fn convert_assignment_value_expr(
+/// `ARRAY[...]` literals through [`expr_to_sql_value_with_session`] and resolving
+/// session functions against `catalog`. Returns `(expr, used_session)`.
+pub(crate) fn convert_assignment_value_expr_with_catalog(
     expr: &ast::Expr,
     scope: &crate::resolver::ColumnScope<'_>,
-    crs: &CrsContext<'_>,
-) -> Result<SqlExpr> {
+    catalog: &dyn crate::catalog::SqlCatalog,
+) -> Result<(SqlExpr, bool)> {
+    let crs = catalog.crs_context();
+    let session = catalog.session_context();
+    let describing = catalog.is_describing();
     if matches!(expr, ast::Expr::Array(_))
-        && let Ok(val) = expr_to_sql_value(expr, crs)
+        && let Ok((val, used_session)) =
+            expr_to_sql_value_with_session(expr, &crs, &session, describing)
     {
-        return Ok(SqlExpr::Literal(val));
+        if used_session {
+            catalog.mark_session_dependent();
+        }
+        return Ok((SqlExpr::Literal(val), used_session));
     }
-    crate::resolver::expr::convert_expr(expr, scope)
+    let mut sql_expr = crate::resolver::expr::convert_expr(expr, scope)?;
+    let used_session =
+        crate::planner::session_substitute::resolve_session_expr(&mut sql_expr, &session, &crs);
+    if used_session {
+        catalog.mark_session_dependent();
+    }
+    Ok((sql_expr, used_session))
 }
 
-fn array_elem_to_sql_value_for(
+fn array_elem_to_sql_value(
     expr: &ast::Expr,
     crs: &CrsContext<'_>,
+    session: &SessionEvalContext,
     describing: bool,
-) -> Result<SqlValue> {
+) -> Result<(SqlValue, bool)> {
     if let Some(f) = bare_fractional_float(expr) {
-        return Ok(SqlValue::Float(f));
+        return Ok((SqlValue::Float(f), false));
     }
     if let ast::Expr::Array(ast::Array { elem, .. }) = expr {
-        let vals = elem
-            .iter()
-            .map(|e| array_elem_to_sql_value_for(e, crs, describing))
-            .collect::<Result<_>>()?;
-        return Ok(SqlValue::Array(vals));
+        let mut vals = Vec::with_capacity(elem.len());
+        let mut used_session = false;
+        for e in elem {
+            let (v, used) = array_elem_to_sql_value(e, crs, session, describing)?;
+            used_session |= used;
+            vals.push(v);
+        }
+        return Ok((SqlValue::Array(vals), used_session));
     }
-    expr_to_sql_value_for(expr, crs, describing)
+    expr_to_sql_value_with_session(expr, crs, session, describing)
 }
 
 /// If `expr` is a bare fractional number literal (or unary `+/-` over one),
@@ -228,15 +281,18 @@ fn bare_fractional_float(expr: &ast::Expr) -> Option<f64> {
 fn fold_constant_value(
     expr: &ast::Expr,
     crs: &CrsContext<'_>,
+    session: &SessionEvalContext,
     describing: bool,
-) -> Result<SqlValue> {
-    let sql_expr =
+) -> Result<(SqlValue, bool)> {
+    let mut sql_expr =
         crate::resolver::expr::convert_expr(expr, &crate::resolver::ColumnScope::Unchecked)?;
+    let used_session =
+        crate::planner::session_substitute::resolve_session_expr(&mut sql_expr, session, crs);
     if let Some(value) = crate::planner::const_fold::fold_constant_default(&sql_expr, crs)? {
-        return Ok(value);
+        return Ok((value, used_session));
     }
     if describing && expr_uses_null_placeholder(&sql_expr, crs) {
-        return Ok(SqlValue::Null);
+        return Ok((SqlValue::Null, used_session));
     }
     Err(SqlError::Unsupported {
         detail: format!("value expression: {expr}"),

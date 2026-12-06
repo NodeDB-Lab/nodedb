@@ -9,7 +9,7 @@ use super::range_check::{
     check_declared_float_ranges, check_declared_float_ranges_in_assignments,
     check_declared_int_ranges, check_declared_int_ranges_in_assignments,
 };
-use super::value_convert::{ValuesCell, expr_to_values_cell};
+use super::value_convert::{ValuesCell, expr_to_values_cell_with_session};
 use crate::error::{Result, SqlError};
 use crate::planner::declared_type_coerce::{
     coerce_assignments_to_declared_types, coerce_row_to_declared_types,
@@ -87,11 +87,18 @@ pub(crate) fn build_kv_insert_plan(params: KvInsertParams<'_>) -> Result<Vec<Sql
     let mut volatile_defaults = on_conflict_volatile;
     let crs = catalog.crs_context();
     let describing = catalog.is_describing();
+    let session = catalog.session_context();
     for row_exprs in rows_ast {
         let mut cell_row: Vec<(String, ValuesCell)> = Vec::with_capacity(columns.len());
         for (i, col) in columns.iter().enumerate() {
             let Some(expr) = row_exprs.get(i) else { break };
-            cell_row.push((col.clone(), expr_to_values_cell(expr, &crs, describing)?));
+            let (cell, cell_volatile) =
+                expr_to_values_cell_with_session(expr, &crs, &session, describing)?;
+            if cell_volatile {
+                catalog.mark_session_dependent();
+            }
+            volatile_defaults |= cell_volatile;
+            cell_row.push((col.clone(), cell));
         }
         let (mut row, row_volatile) = materialize_cell_row(&compiled_defaults, cell_row, catalog)?;
         volatile_defaults |= row_volatile;

@@ -489,7 +489,7 @@ mod tests {
             ],
         );
 
-        // `nodedb_query::functions::system::try_eval`.
+        // `nodedb_query::functions::system::try_eval_with_session`.
         assert_all(
             "system",
             &[
@@ -499,7 +499,10 @@ mod tests {
                 "current_role",
                 "user",
                 "current_catalog",
+                "current_database",
                 "current_schema",
+                "pg_client_encoding",
+                "pg_encoding_to_char",
                 "format_type",
                 "pg_get_expr",
                 "col_description",

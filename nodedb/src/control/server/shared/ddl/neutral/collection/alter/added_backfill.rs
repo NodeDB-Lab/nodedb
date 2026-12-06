@@ -15,6 +15,7 @@ use nodedb_types::columnar::{ColumnBackfill, ColumnDef};
 
 use crate::control::planner::catalog_adapter::OriginCatalog;
 use crate::control::security::catalog::StoredCollection;
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::column_default::{
     DeclaredColumn, evaluate_added_column_backfill,
 };
@@ -31,6 +32,7 @@ use super::support::err;
 /// SQLSTATE the `CREATE` gate gives it.
 pub(super) fn evaluate_backfill(
     state: &SharedState,
+    identity: &AuthenticatedIdentity,
     coll: &StoredCollection,
     column: &ColumnDef,
     declared_type: &str,
@@ -44,7 +46,8 @@ pub(super) fn evaluate_backfill(
         coll.tenant_id,
         coll.database_id,
         Some(Arc::clone(&state.retention_policy_registry)),
-    );
+    )
+    .with_session_users(&identity.username, &identity.username);
     let value = evaluate_added_column_backfill(
         &DeclaredColumn {
             name: &column.name,

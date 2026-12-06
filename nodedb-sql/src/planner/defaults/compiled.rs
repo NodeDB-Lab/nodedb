@@ -106,6 +106,7 @@ impl CompiledDefault {
             DefaultKind::Expr(parsed) => crate::types::plan::expr_calls(parsed, &|name| {
                 crate::planner::const_fold::default_registry().is_volatile(name)
                     && !is_clock_function(name)
+                    && !crate::planner::session_substitute::is_session_function(name)
             }),
         }
     }
@@ -168,11 +169,17 @@ impl CompiledDefault {
         }
         // `Once`: a materialized DEFAULT serves this insert only, and an INSERT
         // plan carrying a volatile DEFAULT is never admitted to the plan cache.
+        let mut resolved = parsed.clone();
+        let crs = catalog.crs_context();
+        let session = catalog.session_context();
+        if crate::planner::session_substitute::resolve_session_expr(&mut resolved, &session, &crs) {
+            catalog.mark_session_dependent();
+        }
         let folded = crate::planner::const_fold::fold_constant_scoped(
-            parsed,
+            &resolved,
             crate::planner::const_fold::default_registry(),
             crate::planner::const_fold::FoldScope::Once,
-            &catalog.crs_context(),
+            &crs,
         )
         .map_err(|_| unevaluable(&self.column, &self.text))?
         .ok_or_else(|| unevaluable(&self.column, &self.text))?;

@@ -57,6 +57,14 @@ impl<C: SqlCatalog + ?Sized> SqlCatalog for CatalogRef<'_, C> {
     fn crs_context(&self) -> nodedb_crs::CrsContext<'_> {
         self.0.crs_context()
     }
+
+    fn session_context(&self) -> nodedb_sql::SessionEvalContext {
+        self.0.session_context()
+    }
+
+    fn mark_session_dependent(&self) {
+        self.0.mark_session_dependent();
+    }
 }
 
 /// A catalog that answers for each CTE definition name first.
@@ -171,6 +179,14 @@ impl SqlCatalog for CteTypesCatalog<'_> {
 
     fn crs_context(&self) -> nodedb_crs::CrsContext<'_> {
         self.inner.crs_context()
+    }
+
+    fn session_context(&self) -> nodedb_sql::SessionEvalContext {
+        self.inner.session_context()
+    }
+
+    fn mark_session_dependent(&self) {
+        self.inner.mark_session_dependent();
     }
 }
 

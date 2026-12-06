@@ -81,7 +81,11 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         crate::planner::select::convert_projection(items, &item_scope)?,
     );
     let filters = match &effective_where {
-        Some(expr) => crate::planner::select::convert_where_to_filters(expr, &where_scope)?,
+        Some(expr) => crate::planner::select::convert_where_to_filters_with_catalog(
+            expr,
+            &where_scope,
+            catalog,
+        )?,
         None => Vec::new(),
     };
     // A WHERE conjunct that reads no scalar subquery's value holds on the

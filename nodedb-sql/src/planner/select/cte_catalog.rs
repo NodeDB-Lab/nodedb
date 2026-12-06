@@ -110,6 +110,14 @@ impl SqlCatalog for CteCatalog<'_> {
         self.inner.crs_context()
     }
 
+    fn session_context(&self) -> nodedb_query::functions::SessionEvalContext {
+        self.inner.session_context()
+    }
+
+    fn mark_session_dependent(&self) {
+        self.inner.mark_session_dependent();
+    }
+
     fn lookup_array(&self, name: &str) -> Option<ArrayCatalogView> {
         self.inner.lookup_array(name)
     }

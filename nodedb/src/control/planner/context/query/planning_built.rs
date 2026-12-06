@@ -76,7 +76,9 @@ impl QueryContext {
             .catalog_inputs
             .build_adapter(tenant_id.as_u64(), database_id)
             .with_session_sequences(self.session_sequences())
-            .with_read_only_transaction(self.read_only_transaction());
+            .with_read_only_transaction(self.read_only_transaction())
+            .with_session_users(&sec.auth.username, &sec.identity.username)
+            .with_client_encoding(self.client_encoding());
         let plans = build(&catalog).map_err(|error| map_plan_error(error, tenant_id))?;
         let (output_schema, _) =
             resolve_returning_and_output_schema(&plans, &catalog, database_id, tenant_id)?;

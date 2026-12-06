@@ -8,40 +8,48 @@
 //! type. The keys are string literals. The result is [`SqlValue::Object`].
 
 use nodedb_crs::CrsContext;
+use nodedb_query::functions::SessionEvalContext;
 use sqlparser::ast;
 
 use crate::error::{Result, SqlError};
 use crate::types::SqlValue;
 
-use super::value_convert::expr_to_sql_value_for;
+use super::value_convert::expr_to_sql_value_with_session;
 
 /// The function name the object-literal rewrite emits.
 pub(crate) const OBJECT_FUNCTION: &str = "jsonb_build_object";
 
 /// The typed object `func` builds, or `None` when `func` is not
-/// `jsonb_build_object`.
-pub(super) fn object_value(
+/// `jsonb_build_object`. Returns `(object_value, used_session)`.
+pub(super) fn object_value_with_session(
     func: &ast::Function,
     crs: &CrsContext<'_>,
+    session: &SessionEvalContext,
     describing: bool,
-) -> Option<Result<SqlValue>> {
+) -> Option<Result<(SqlValue, bool)>> {
     let name = func.name.0.last()?.as_ident()?;
     if !name.value.eq_ignore_ascii_case(OBJECT_FUNCTION) {
         return None;
     }
-    Some(build(func, crs, describing))
+    Some(build(func, crs, session, describing))
 }
 
-fn build(func: &ast::Function, crs: &CrsContext<'_>, describing: bool) -> Result<SqlValue> {
+fn build(
+    func: &ast::Function,
+    crs: &CrsContext<'_>,
+    session: &SessionEvalContext,
+    describing: bool,
+) -> Result<(SqlValue, bool)> {
     let args = match &func.args {
         ast::FunctionArguments::List(list) => &list.args,
-        ast::FunctionArguments::None => return Ok(SqlValue::Object(Vec::new())),
+        ast::FunctionArguments::None => return Ok((SqlValue::Object(Vec::new()), false)),
         ast::FunctionArguments::Subquery(_) => return Err(malformed("a subquery argument")),
     };
     if args.len() % 2 != 0 {
         return Err(malformed("an odd number of arguments"));
     }
     let mut fields = Vec::with_capacity(args.len() / 2);
+    let mut used_session = false;
     for [key, value] in args.as_chunks::<2>().0 {
         let (key, value) = (unnamed(key)?, unnamed(value)?);
         let ast::Expr::Value(key) = key else {
@@ -50,9 +58,12 @@ fn build(func: &ast::Function, crs: &CrsContext<'_>, describing: bool) -> Result
         let ast::Value::SingleQuotedString(key) = &key.value else {
             return Err(malformed("a key that is not a string literal"));
         };
-        fields.push((key.clone(), expr_to_sql_value_for(value, crs, describing)?));
+        let (val, val_used_session) =
+            expr_to_sql_value_with_session(value, crs, session, describing)?;
+        used_session |= val_used_session;
+        fields.push((key.clone(), val));
     }
-    Ok(SqlValue::Object(fields))
+    Ok((SqlValue::Object(fields), used_session))
 }
 
 fn unnamed(arg: &ast::FunctionArg) -> Result<&ast::Expr> {
@@ -72,6 +83,7 @@ fn malformed(what: &str) -> SqlError {
 
 #[cfg(test)]
 mod tests {
+    use super::super::value_convert::expr_to_sql_value;
     use super::*;
     use crate::parser::statement::parse_sql;
 
@@ -91,7 +103,7 @@ mod tests {
             .first()
             .and_then(|row| row.iter().next())
             .expect("one cell");
-        expr_to_sql_value_for(cell, &CrsContext::builtin_only(), false)
+        expr_to_sql_value(cell, &CrsContext::builtin_only())
     }
 
     #[test]

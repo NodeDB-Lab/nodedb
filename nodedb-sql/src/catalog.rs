@@ -295,6 +295,17 @@ pub trait SqlCatalog {
     fn crs_context(&self) -> CrsContext<'_> {
         CrsContext::builtin_only()
     }
+
+    /// Session identity, database, and client encoding bound to this planning
+    /// invocation. Used by `current_user`, `session_user`, `current_role`,
+    /// `user`, `current_catalog`, `current_database()`, and `pg_client_encoding()`.
+    fn session_context(&self) -> nodedb_query::functions::SessionEvalContext {
+        nodedb_query::functions::SessionEvalContext::default()
+    }
+
+    /// Record that query planning substituted a session-dependent expression.
+    /// Scoped catalog wrappers use this to mark the batch `DataDependent`.
+    fn mark_session_dependent(&self) {}
 }
 
 /// The error a catalog with no sequence state returns for every accessor.
