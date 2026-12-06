@@ -86,7 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.ref || inputs.tag }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -119,15 +119,16 @@ jobs:
           )
           SET=$(printf '%s\n' "${PUBLISHABLE[@]}" | jq -R . | jq -s .)
 
-          # Edges "<dependency> <dependent>" over internal normal/build deps only
-          # (dev-deps are path-only and stripped on publish; including them could
-          # introduce cycles tsort can't order). tsort emits deps before dependents.
+          # Edges "<dependency> <dependent>" over internal normal, build, and dev
+          # deps so dev-dep targets (such as nodedb-crs before nodedb-types)
+          # publish before their dependents (verified acyclic). tsort emits
+          # deps before dependents.
           EDGES=$(jq -r --argjson P "$SET" '
             .packages[]
             | select(.name as $n | $P | index($n))
             | .name as $dependent
             | .dependencies[]
-            | select(.kind == null or .kind == "build")
+            | select(.kind == null or .kind == "build" or .kind == "dev")
             | select(.name as $d | $P | index($d))
             | "\(.name) \($dependent)"
           ' <<<"$META")
@@ -242,9 +243,55 @@ jobs:
       # manifest: `latest` is only ever built from images that have run.
       - name: Smoke-test pushed image
         run: |
-          docker run --rm --pull=always \
-            farhansyah/nodedb:${{ needs.validate-version.outputs.version }}-${{ matrix.label }} \
-            --version
+          set -euo pipefail
+          IMAGE="farhansyah/nodedb:${{ needs.validate-version.outputs.version }}-${{ matrix.label }}"
+          docker run --rm --pull=always "$IMAGE" --version
+
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+
+          CID=""
+          cleanup() {
+            if [ -n "$CID" ]; then
+              docker rm -f "$CID" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          CID=$(docker run -d \
+            -p 127.0.0.1:16432:6432 \
+            -p 127.0.0.1:16480:6480 \
+            -e NODEDB_SUPERUSER_PASSWORD=smoke \
+            -e NODEDB_DATA_PLANE_CORES=1 \
+            -e NODEDB_WAL_DIRECT_IO=false \
+            "$IMAGE")
+
+          ready=0
+          for _ in $(seq 1 45); do
+            if [ "$(docker inspect -f '{{.State.Running}}' "$CID")" != "true" ]; then
+              echo "Container exited unexpectedly:" >&2
+              docker logs "$CID" >&2 || true
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:16480/healthz >/dev/null 2>&1 \
+              && PGPASSWORD=smoke psql -h 127.0.0.1 -p 16432 -U nodedb -d default -v ON_ERROR_STOP=1 -c "SELECT 1;" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "Container failed HTTP/pgwire readiness check:" >&2
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+
+          docker exec "$CID" /usr/local/bin/nodedb healthcheck
+          curl -fsS http://127.0.0.1:16480/health/ready
+          PGPASSWORD=smoke psql -h 127.0.0.1 -p 16432 -U nodedb -d default -v ON_ERROR_STOP=1 -c "SELECT 1 AS ok;"
 
   docker-manifest:
     name: Docker manifest
@@ -282,7 +329,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.ref || inputs.tag }}
 
       - name: Download binary artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -332,7 +379,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.ref || inputs.tag }}
           fetch-depth: 0
 
       - name: Build changelog and post to Discord
