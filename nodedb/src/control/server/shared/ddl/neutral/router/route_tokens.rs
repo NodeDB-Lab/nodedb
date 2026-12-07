@@ -177,6 +177,74 @@ fn lex_text(text: &str, depth: &mut u32, out: &mut Vec<Token>) {
     }
 }
 
+/// Whether `sql` requests manual audit-log truncation or deletion.
+///
+/// Covers `TRUNCATE AUDIT[ _LOG]`, `DELETE AUDIT[ _LOG]`, `CLEAR AUDIT[ _LOG]`,
+/// and direct `DELETE [FROM] _system.audit_log` / `TRUNCATE [TABLE] _system.audit_log`
+/// across arbitrary comments, case, whitespace, and quoted `_system."audit_log"`.
+/// Unqualified user collections named `audit_log` referenced with `FROM` are left intact.
+pub(super) fn is_audit_log_truncation(sql: &str) -> bool {
+    if !mentions(sql, "AUDIT") {
+        return false;
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    'outer: for seg in segments(sql) {
+        match seg {
+            SqlSegment::LineComment(_) | SqlSegment::BlockComment(_) => {}
+            SqlSegment::SingleQuotedString(_) => return false,
+            SqlSegment::QuotedIdent(raw) => {
+                let unquoted = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(raw)
+                    .replace("\"\"", "\"");
+                parts.push(unquoted.to_ascii_lowercase());
+                if parts.len() == 5 {
+                    break 'outer;
+                }
+            }
+            SqlSegment::Text(text) => {
+                let bytes = text.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                        continue;
+                    }
+                    if bytes[i] == b'.' {
+                        parts.push(".".to_string());
+                        i += 1;
+                    } else if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                        let start = i;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                        {
+                            i += 1;
+                        }
+                        parts.push(text[start..i].to_ascii_lowercase());
+                    } else {
+                        break 'outer;
+                    }
+                    if parts.len() == 5 {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["truncate" | "delete" | "clear", "audit" | "audit_log", ..]
+            | ["truncate", "table", "_system", ".", "audit_log"]
+            | ["truncate", "_system", ".", "audit_log", ..]
+            | ["delete", "from", "_system", ".", "audit_log"]
+            | ["delete", "_system", ".", "audit_log", ..]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +293,44 @@ mod tests {
         let sql_body =
             RouteTokens::new("CREATE FUNCTION f(x INT) RETURNS INT AS SELECT language wasm FROM t");
         assert!(!sql_body.has_phrase_before(&["LANGUAGE", "WASM"], "AS"));
+    }
+
+    #[test]
+    fn matches_audit_truncation_forms_across_comments_and_spacing() {
+        for sql in [
+            "TRUNCATE AUDIT",
+            "TRUNCATE AUDIT LOG",
+            "TRUNCATE AUDIT_LOG",
+            "DELETE AUDIT",
+            "DELETE AUDIT LOG",
+            "CLEAR AUDIT",
+            "/* nested */  truncate   audit",
+            "-- line comment\n\tdelete\t  audit_log",
+            "DELETE FROM _system.audit_log",
+            "DELETE FROM \"_system\".\"audit_log\" WHERE seq > 0",
+            "TRUNCATE TABLE _system.audit_log",
+            "TRUNCATE _system.\"audit_log\"",
+        ] {
+            assert!(
+                is_audit_log_truncation(sql),
+                "expected audit truncation refusal for '{sql}'"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_user_collection_audit_log_and_audit_reads() {
+        for sql in [
+            "SELECT * FROM _system.audit_log",
+            "SHOW AUDIT LOG LIMIT 10",
+            "DELETE FROM audit_log WHERE id = '1'",
+            "INSERT INTO audit_log (id) VALUES ('1')",
+            "SELECT 'TRUNCATE AUDIT'",
+        ] {
+            assert!(
+                !is_audit_log_truncation(sql),
+                "must not block non-truncation '{sql}'"
+            );
+        }
     }
 }
