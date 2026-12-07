@@ -58,13 +58,18 @@ pub fn parse_live_select(sql: &str) -> Result<LiveSelectSpec> {
 
 fn strip_live_prefix(sql: &str) -> Result<&str> {
     let trimmed = sql.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 4 || !bytes[..4].eq_ignore_ascii_case(b"LIVE") {
+    if !trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"LIVE"))
+    {
         return Err(SqlError::Parse {
             detail: "expected LIVE SELECT * FROM <collection>".into(),
         });
     }
-    let after_live = &trimmed[4..];
+    let after_live = trimmed.get(4..).ok_or_else(|| SqlError::Parse {
+        detail: "expected LIVE SELECT * FROM <collection>".into(),
+    })?;
     if !after_live.starts_with(char::is_whitespace) {
         return Err(SqlError::Parse {
             detail: "expected whitespace after LIVE in LIVE SELECT".into(),
