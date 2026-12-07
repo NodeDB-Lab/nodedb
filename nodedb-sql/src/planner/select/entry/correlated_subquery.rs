@@ -349,8 +349,8 @@ fn uncorrelated_in_and_not_in_preserve_subquery_bounds_sort_and_distinct() {
     assert_eq!(sort_keys.len(), 1);
     assert!(*distinct);
 
-    // `DISTINCT` over an indexed predicate falls back to `Scan` rather than
-    // dropping deduplication on `DocumentIndexLookup`.
+    // `DISTINCT` over an indexed predicate wraps `DocumentIndexLookup` in a
+    // `Subquery` so deduplication and `LIMIT` run after the index fetch.
     let indexed_distinct = plan_select_sql(
         "SELECT id FROM docs WHERE id IN \
          (SELECT DISTINCT tag FROM tagged_embeddings WHERE tag = 'x' LIMIT 1)",
@@ -359,13 +359,14 @@ fn uncorrelated_in_and_not_in_preserve_subquery_bounds_sort_and_distinct() {
     assert!(
         matches!(
             right,
-            SqlPlan::Scan {
+            SqlPlan::Subquery {
+                input,
                 distinct: true,
                 limit: Some(1),
                 ..
-            }
+            } if matches!(input.as_ref(), SqlPlan::DocumentIndexLookup(_))
         ),
-        "expected Scan fallback with distinct+limit, got {right:?}"
+        "expected Subquery(DocumentIndexLookup) with distinct+limit, got {right:?}"
     );
 }
 
