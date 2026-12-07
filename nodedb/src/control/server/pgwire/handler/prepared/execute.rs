@@ -2,9 +2,9 @@
 
 //! Execute a prepared statement from an extended query portal.
 //!
-//! Binds parameter values from the portal into the SQL, then executes
-//! through the same `execute_sql` path as SimpleQuery — preserving
-//! all DDL dispatch, transaction handling, and permission checks.
+//! Binds parameter values from the portal into the SQL, re-validates live
+//! catalog metadata after DDL changes, and executes through the same planned
+//! pipeline as SimpleQuery.
 
 use std::fmt::Debug;
 
@@ -15,13 +15,19 @@ use pgwire::api::{ClientInfo, ClientPortalStore};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 
-use crate::control::server::response_shape::schema::{OutputColumn, OutputSchema};
+use crate::control::server::pgwire::types::error_to_pg;
+use crate::control::server::response_shape::schema::OutputSchema;
 use crate::control::server::shared::session::TransactionState;
 
 use super::super::core::NodeDbPgHandler;
 use super::super::routing::result_shaping::ResultShaping;
 use super::param_bind::convert_portal_params;
-use super::statement::ParsedStatement;
+use super::parser_schema::is_transaction_control_sql;
+use super::schema_refresh::{
+    AnalysisInput, analyze_statement, build_origin_catalog, check_result_compatibility,
+    compute_param_types, result_signature, should_report_analysis_error, stamps_changed,
+};
+use super::statement::{ParsedStatement, concrete_projection};
 use nodedb_sql::txn_control::classify as classify_txn_control;
 
 impl NodeDbPgHandler {
@@ -32,7 +38,7 @@ impl NodeDbPgHandler {
     /// plans and dispatches through the standard pipeline.
     pub(crate) async fn execute_prepared<C>(
         &self,
-        client: &mut C,
+        _client: &mut C,
         portal: &Portal<ParsedStatement>,
         _max_rows: usize,
     ) -> PgWireResult<Response>
@@ -42,21 +48,18 @@ impl NodeDbPgHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let session_id = self.session_id;
-        let identity = self.resolve_identity(client, &session_id)?;
+        let identity = self.resolve_identity(_client, &session_id)?;
         let stmt = &portal.statement.statement;
         if let Some(binding) = self.sessions.binding(session_id) {
             binding.set_statement_text(&stmt.sql);
         }
 
         // An aborted transaction block refuses every statement until it ends,
-        // the same gate Parse and the simple-query path apply. Transaction
-        // control passes: its session handlers in `execute_sql` end the block.
-        // The gate runs before backup COPY detection, admission and parameter
-        // conversion, so none of them runs in an aborted block.
+        // the same gate Parse and the simple-query path apply.
         if self.sessions.transaction_state(session_id) == TransactionState::Failed
             && classify_txn_control(&stmt.sql).is_none()
         {
-            return Err(crate::control::server::pgwire::types::error_to_pg(
+            return Err(error_to_pg(
                 &nodedb_types::NodeDbError::transaction_aborted().into(),
             ));
         }
@@ -64,39 +67,23 @@ impl NodeDbPgHandler {
         self.authorize_session_database(&identity, session_id)?;
         let tenant_id = identity.tenant_id;
 
-        // The extended-query path also runs DDL (a prepared `CREATE
-        // COLLECTION` binds parameters, then dispatches), so it installs the
-        // statement's audit context too. A credential statement installs its
-        // redacted text.
         let _audit_scope =
             crate::control::server::shared::session::audit_context::AuditScope::statement(
                 &identity, &stmt.sql,
             );
 
-        // Wire-streaming COPY shapes for backup/restore. Recognised before
-        // sqlparser-based execution because the shapes aren't standard COPY
-        // grammar. See `control::backup::detect`.
         if let Some(intent) = crate::control::backup::detect(&stmt.sql) {
             return self.intent_to_response(&identity, session_id, intent).await;
         }
 
-        // Convert pgwire binary parameters to typed ParamValues for AST/DSL
-        // binding. Done once, used by both the DSL path and the planned-SQL
-        // path below.
-        let params = convert_portal_params(
-            &portal.parameters,
-            &stmt.param_types,
-            &portal.parameter_format,
-        )?;
-
-        // DSL passthroughs (SEARCH, GRAPH, MATCH, UPSERT INTO, etc.) cannot be
-        // handled by the planned-SQL path because sqlparser doesn't parse the
-        // DSL grammar. Before dispatching, substitute `$N` placeholders in the
-        // SQL text via sqlparser's tokenizer (string/identifier/comment-aware).
-        // `BoundDslSql` is a newtype — the compiler refuses to pass a raw
-        // `&str` to a DSL execution path, so forgetting binding on a future
-        // DSL is a compile error, not a runtime silent-drop.
-        if stmt.is_dsl {
+        if is_transaction_control_sql(&stmt.sql)
+            || nodedb_sql::classify_discard(&stmt.sql).is_some()
+        {
+            let params = convert_portal_params(
+                &portal.parameters,
+                &stmt.param_types,
+                &portal.parameter_format,
+            )?;
             let bound = nodedb_sql::dsl_bind::bind_dsl(&stmt.sql, &params).map_err(|e| {
                 PgWireError::UserError(Box::new(ErrorInfo::new(
                     "ERROR".into(),
@@ -115,66 +102,99 @@ impl NodeDbPgHandler {
             return Ok(results.pop().unwrap_or(Response::EmptyQuery));
         }
 
-        // Request-admission gate: internal-service exemption, blacklist,
-        // account status, then rate limit. The DSL branch above already ran
-        // this (via `execute_sql` -> `execute_single_sql` -> `admit_statement`),
-        // so it must not run again here; every other statement on this
-        // extended-query (Bind/Execute) path reaches `execute_planned_sql_with_params`
-        // directly without going through `execute_sql` at all, so this is its
-        // only admission gate.
         let database_id = self
             .sessions
             .get_current_database(session_id)
             .unwrap_or(crate::types::DatabaseId::DEFAULT);
+
+        let param_types_for_bind = if let Some(stmt_desc) = stmt.statement_describe() {
+            stmt_desc.param_types
+        } else {
+            let client_encoding = self
+                .sessions
+                .get_parameter(session_id, "client_encoding")
+                .unwrap_or_else(|| "UTF8".to_owned());
+            let catalog =
+                build_origin_catalog(&self.state, &identity, database_id, &client_encoding);
+            compute_param_types(&stmt.sql, &portal.statement.parameter_types, &catalog)
+        };
+        let params = convert_portal_params(
+            &portal.parameters,
+            &param_types_for_bind,
+            &portal.parameter_format,
+        )?;
+
+        let live = analyze_statement(AnalysisInput {
+            state: &self.state,
+            sessions: &self.sessions,
+            session_id,
+            identity: &identity,
+            database_id,
+            sql: &stmt.sql,
+            client_types: &portal.statement.parameter_types,
+            bound_params: Some(&params),
+        })
+        .await?;
+
+        if stamps_changed(&stmt.collection_stamps, &live.collection_stamps) {
+            self.sessions.clear_plan_cache(session_id);
+        }
+
+        let live_sig = result_signature(&live);
+        if let Some(stmt_desc) = stmt.statement_describe() {
+            if let Some(error) = &live.plannable_error
+                && should_report_analysis_error(error, &stmt.sql, live.is_dsl)
+            {
+                return Err(error_to_pg(error));
+            }
+            check_result_compatibility(&stmt_desc.signature, &live_sig, stmt_desc.fixed_star)?;
+        }
+        if let Some(portal_desc) = stmt.portal_describe(portal) {
+            if let Some(error) = &live.plannable_error
+                && should_report_analysis_error(error, &stmt.sql, live.is_dsl)
+            {
+                return Err(error_to_pg(error));
+            }
+            check_result_compatibility(&portal_desc.signature, &live_sig, portal_desc.fixed_star)?;
+        }
+
+        if live.is_dsl {
+            let bound = nodedb_sql::dsl_bind::bind_dsl(&stmt.sql, &params).map_err(|e| {
+                PgWireError::UserError(Box::new(ErrorInfo::new(
+                    "ERROR".into(),
+                    "42601".into(),
+                    format!("DSL parameter bind: {e}"),
+                )))
+            })?;
+            let mut results = self
+                .execute_sql(
+                    &identity,
+                    session_id,
+                    bound.as_str(),
+                    &portal.result_column_format,
+                )
+                .await?;
+            return Ok(results.pop().unwrap_or(Response::EmptyQuery));
+        }
+
         self.admit_statement(&identity, session_id, database_id)
             .await?;
 
-        // When the statement declared typed result columns via Describe, the
-        // client expects DataRow messages with one field per declared column
-        // (the RowDescription was already sent by Describe). Build the
-        // projection from the declared result fields: each one reads the key
-        // the executor emits its value under and renders under its field
-        // name, as the planned output schema does on the simple-query path.
-        // The SELECT-read producer shapes and projects the response in one
-        // pass.
-        // When no result columns were declared, no projection is applied.
-        //
-        // DML RETURNING rows are shaped from a `RowsPayload` whose own column
-        // list comes from the STORED row, which for `RETURNING *` on a
-        // schemaless collection need not match the columns Describe already
-        // announced. The same projection therefore governs them: the shaper
-        // holds those rows to exactly the announced columns, so the DataRow
-        // field count equals the RowDescription column count by construction.
-        // The client's requested result formats (from the Bind message) travel
-        // to the encoder, which resolves each column's format from its type.
-        let projection: Option<OutputSchema> = if stmt.result_columns.is_empty() {
-            None
-        } else {
-            Some(OutputSchema {
-                columns: stmt
-                    .result_columns
-                    .iter()
-                    .map(|column| OutputColumn {
-                        display_name: column.name.clone(),
-                        lookup_key: column.lookup_key.clone(),
-                        // The column's type from Parse, so the encoder
-                        // renders the matching PostgreSQL form.
-                        ty: column.ty,
-                    })
-                    .collect(),
-                is_star: false,
-                star: Default::default(),
-                // The Describe-phase fields carry no expressions; the
-                // execute path merges the statement's own computed list in.
-                cp_computed: Vec::new(),
-                // The execute path takes the key from the statement's own plan.
-                declared_key: None,
-            })
-        };
+        // Honour concrete columns committed on Describe('P') / Describe('S')
+        // (`is_star: false` so DataRows match the wire RowDescription); otherwise
+        // preserve `live.output_schema` including `is_star: true` so schemaless
+        // stars derive every row field dynamically like simple protocol.
+        let projection: Option<OutputSchema> =
+            if let Some(portal_desc) = stmt.portal_describe(portal) {
+                concrete_projection(&portal_desc.result_columns, &live.output_schema)
+            } else if let Some(stmt_desc) = stmt.statement_describe() {
+                concrete_projection(&stmt_desc.result_columns, &live.output_schema)
+            } else if live.output_schema.is_star || !live.output_schema.columns.is_empty() {
+                Some(live.output_schema.clone())
+            } else {
+                None
+            };
 
-        // Execute through the planned SQL path with AST-level parameter binding.
-        // An error here aborts an open transaction block: the connection loop
-        // applies that rule to every failed extended-query message.
         let mut results = self
             .execute_planned_sql_with_params(
                 &identity,
