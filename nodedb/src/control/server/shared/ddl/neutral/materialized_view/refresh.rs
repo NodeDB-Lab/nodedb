@@ -27,14 +27,13 @@ use nodedb_types::{DatabaseId, Value};
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::pgwire::types::error_to_sqlstate;
-use crate::control::server::response_shape::project::push_row_bodies;
 use crate::control::server::response_shape::types::ShapedRow;
-use crate::control::server::shared::ddl::sqlstate::error_code_to_sqlstate;
 use crate::control::state::SharedState;
-use crate::data::executor::response_codec::decode_row_payload_value;
 use crate::types::TraceId;
 
 use super::super::super::result::{DdlError, DdlResult};
+pub(crate) use super::select_exec::execute_select_in_txn;
+use super::select_exec::{execute_select, require_ok_response};
 
 fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -131,86 +130,6 @@ pub async fn refresh_materialized_view(
         command: "REFRESH MATERIALIZED VIEW".to_string(),
         rows_affected: None,
     }])
-}
-
-/// Plan and execute a `SELECT` via the standard SQL pipeline, collect
-/// the result rows as typed row maps. Each task's payload decodes under the
-/// row shape its plan produces: wrapped scan rows (`{id, data: {...}}`)
-/// unwrap to the logical row map, and flat aggregate/join rows stay as
-/// they are. Plain and native rows decode alike.
-pub(crate) async fn execute_select(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    database_id: DatabaseId,
-    sql: &str,
-) -> Result<Vec<ShapedRow>, DdlError> {
-    execute_select_in_txn(state, identity, database_id, sql, None, None).await
-}
-
-/// Plan and execute a `SELECT` inside an optional transaction context,
-/// pinning `txn_snapshot` at plan time and stamping `txn_id` on every task so
-/// reads observe uncommitted staged writes (read-your-own-writes).
-pub(crate) async fn execute_select_in_txn(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    database_id: DatabaseId,
-    sql: &str,
-    txn_id: Option<crate::types::TxnId>,
-    txn_snapshot: Option<crate::control::server::shared::session::TxnSnapshotCut>,
-) -> Result<Vec<ShapedRow>, DdlError> {
-    let (tasks, _output_schema, _lease_scope) =
-        crate::control::server::shared::ddl::neutral::planning::plan_authorized_sql_with_snapshot(
-            state,
-            identity,
-            sql,
-            database_id,
-            txn_snapshot,
-        )
-        .await
-        .map_err(|error| {
-            DdlError::new(error.sqlstate, format!("plan '{sql}': {}", error.message))
-        })?;
-
-    let mut rows: Vec<ShapedRow> = Vec::new();
-    for mut task in tasks {
-        task.txn_id = txn_id;
-        let row_context = crate::bridge::envelope::describe_row_context(&task.plan);
-        let emitter =
-            crate::control::security::audit::ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
-        let response =
-            crate::control::server::shared::clone_write::intercept_authorize_and_dispatch(
-                crate::control::server::shared::clone_write::InterceptAndAuthorizeParams {
-                    state,
-                    task,
-                    identity,
-                    tenant_id: identity.tenant_id,
-                    permissions: &state.permissions,
-                    roles: &state.roles,
-                    emitter: &emitter,
-                },
-                TraceId::ZERO,
-            )
-            .await
-            .map_err(|e| {
-                let (_, code, message) = error_to_sqlstate(&e);
-                err(code, format!("dispatch: {message}"))
-            })?;
-        require_ok_response(&response)?;
-
-        let payload = response.payload.as_ref();
-        if payload.is_empty() {
-            continue;
-        }
-        let decoded = decode_row_payload_value(payload, row_context).map_err(|e| {
-            err(
-                sqlstate::INTERNAL_ERROR,
-                format!("decode scan payload: {e}"),
-            )
-        })?;
-
-        push_row_bodies(decoded, row_context, &mut rows);
-    }
-    Ok(rows)
 }
 
 /// Build `INSERT INTO <target> (col1, col2, ...) VALUES (lit1, lit2, ...)`
@@ -325,29 +244,6 @@ async fn dispatch_sql(
         require_ok_response(&response)?;
     }
     Ok(())
-}
-
-fn require_ok_response(response: &crate::bridge::envelope::Response) -> Result<(), DdlError> {
-    if response.status == crate::bridge::envelope::Status::Ok {
-        return Ok(());
-    }
-
-    match response.error_code.as_deref() {
-        Some(code) => {
-            let (_, sqlstate_code, message) = error_code_to_sqlstate(code);
-            Err(err(
-                sqlstate_code,
-                format!("data-plane refresh task failed: {message}"),
-            ))
-        }
-        None => {
-            let detail = String::from_utf8_lossy(response.payload.as_ref()).into_owned();
-            Err(err(
-                sqlstate::INTERNAL_ERROR,
-                format!("data-plane refresh task failed: {detail}"),
-            ))
-        }
-    }
 }
 
 fn parse_refresh_target(sql: &str) -> Result<String, DdlError> {
