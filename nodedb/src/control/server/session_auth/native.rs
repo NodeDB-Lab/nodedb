@@ -317,10 +317,12 @@ pub async fn authenticate(
 /// lockout, wrong password, unknown user) can be distinguished from any other
 /// by wall-clock timing.  When Argon2 already ran, `auth_start` is old enough
 /// that the sleep duration is effectively zero.
-async fn enforce_auth_floor(auth_start: std::time::Instant) {
+pub async fn enforce_auth_floor(auth_start: std::time::Instant) {
     let deadline = auth_start + AUTH_FLOOR;
-    let now = std::time::Instant::now();
-    if deadline > now {
-        tokio::time::sleep(deadline - now).await;
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining).await;
     }
 }
