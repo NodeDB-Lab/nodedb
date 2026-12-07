@@ -53,7 +53,7 @@ pub use boot_judge::{redo_boundary_missing, redo_event_source_unknown};
 pub use calvin_frozen::calvin_frozen_reply_store_failed;
 pub use catalog::{
     catalog_apply_orphan_row, consumer_group_offsets_retained, metadata_apply_wedged,
-    purge_log_prune_not_proposed, synonym_group_not_applied,
+    permission_tree_source_reload_failed, purge_log_prune_not_proposed, synonym_group_not_applied,
 };
 pub use change_feed::{change_journal_failed, change_journal_halted, change_run_rejected};
 pub use columnar::{

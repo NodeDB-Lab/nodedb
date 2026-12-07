@@ -166,3 +166,30 @@ pub fn purge_log_prune_not_proposed(err: &crate::Error) {
     .with_backtrace()
     .emit();
 }
+
+/// Report a permission-tree source collection whose scan failed during a
+/// permission cache reload and was isolated to keep healthy trees available.
+pub fn permission_tree_source_reload_failed(
+    err: &crate::Error,
+    database_id: u64,
+    tenant_id: u64,
+    collection: &str,
+    source_kind: &'static str,
+) {
+    let class = error_class(err);
+    let ctx = context::PermissionTreeSourceReloadFailed {
+        database_id,
+        tenant_id,
+        collection,
+        source_kind,
+        error_class: &class,
+    };
+    let _ = Capture::new(
+        EventKind::Error,
+        "permission_tree: failing source skipped during cache reload",
+    )
+    .error_chain(error_chain_of(err))
+    .domain(&ctx)
+    .with_backtrace()
+    .emit();
+}
