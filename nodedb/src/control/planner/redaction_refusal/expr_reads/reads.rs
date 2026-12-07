@@ -28,6 +28,8 @@ pub(super) enum Clause {
     Projection,
     Distinct,
     KeyLookup,
+    KeyCursor,
+    KeyPattern,
 }
 
 impl Clause {
@@ -45,6 +47,8 @@ impl Clause {
             Self::Projection => "projecting a renamed redacted column through a subquery",
             Self::Distinct => "DISTINCT over a redacted column",
             Self::KeyLookup => "a lookup by a redacted key column, whose hit or miss shows the key",
+            Self::KeyCursor => "a cursor over a redacted key column, which exposes key ordering",
+            Self::KeyPattern => "a pattern match over a redacted key column",
         }
     }
 }
@@ -68,6 +72,11 @@ pub(super) struct NodeReads {
     /// `true` when the node finds its row by primary-key value. A hit or a
     /// miss tells the caller whether a row with that key exists.
     pub(super) key_lookup: bool,
+    /// `true` when the node is a KV engine op whose row key also aliases `"key"`.
+    pub(super) kv_key_op: bool,
+    /// Clauses on this KV node that probe/order by the key column (`KeyCursor`,
+    /// `KeyPattern`) without naming a field explicitly.
+    pub(super) kv_key_reads: Vec<Clause>,
 }
 
 impl NodeReads {
@@ -77,6 +86,7 @@ impl NodeReads {
             && self.passthrough.is_empty()
             && self.every_column.is_none()
             && !self.key_lookup
+            && self.kv_key_reads.is_empty()
     }
 
     /// A `DISTINCT` compares the projected stored values. An empty

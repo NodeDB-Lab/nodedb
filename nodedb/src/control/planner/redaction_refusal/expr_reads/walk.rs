@@ -97,7 +97,10 @@ fn walk(
     }
     let sources = plan_source_collections(plan, ctx.database_id);
     if reads.key_lookup {
-        refuse_key_lookup(ctx, catalog, &sources)?;
+        refuse_key_clause(ctx, catalog, &sources, reads.kv_key_op, Clause::KeyLookup)?;
+    }
+    for &clause in &reads.kv_key_reads {
+        refuse_key_clause(ctx, catalog, &sources, true, clause)?;
     }
     let protected = |field: &str| -> Option<String> {
         if names_one_of(&renamed, field) {
@@ -110,6 +113,9 @@ fn walk(
     for (field, clause) in &reads.reads {
         if let Some(origin) = protected(field) {
             return Err(refusal(ctx, field, &origin, *clause));
+        }
+        if reads.kv_key_op {
+            refuse_kv_key_alias_read(ctx, catalog, &sources, field, *clause)?;
         }
     }
     if let Some(clause) = reads.every_column {
@@ -156,33 +162,85 @@ fn refusal(ctx: &RefusalCtx<'_>, field: &str, origin: &str, clause: Clause) -> c
     ))
 }
 
-/// Refuse a lookup by key when the key column of a source is redacted.
-///
-/// The key column is the collection's primary key, `id` when it declares
-/// none. A collection the catalog does not hold keys by `id`.
-fn refuse_key_lookup(
+/// Resolve a source's key-column candidates. KV operations expose `"key"`
+/// alongside any DDL-declared single primary key so rules on either name
+/// apply uniformly.
+fn key_columns_for_source(
+    ctx: &RefusalCtx<'_>,
+    catalog: &SystemCatalog,
+    stored: &str,
+    kv_key_op: bool,
+) -> crate::Result<Vec<String>> {
+    let bare = nodedb_types::CollectionKey::from_qualified_str(ctx.database_id, stored)?.name();
+    let stored_coll = catalog.get_collection(ctx.database_id, ctx.tenant_id, bare)?;
+    if kv_key_op {
+        let declared_pk = stored_coll.and_then(|collection| {
+            crate::control::planner::catalog_adapter::convert_collection_type(&collection)
+                .2
+                .or_else(|| collection.single_declared_key().map(str::to_owned))
+        });
+        return Ok(match declared_pk {
+            Some(pk) if pk != "key" => vec![pk, "key".to_string()],
+            _ => vec!["key".to_string()],
+        });
+    }
+    let key = stored_coll
+        .and_then(|collection| {
+            crate::control::planner::catalog_adapter::convert_collection_type(&collection).2
+        })
+        .unwrap_or_else(|| nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string());
+    Ok(vec![key])
+}
+
+/// Refuse `clause` when the key column of a source is redacted.
+fn refuse_key_clause(
     ctx: &RefusalCtx<'_>,
     catalog: &SystemCatalog,
     sources: &[(String, String)],
+    kv_key_op: bool,
+    clause: Clause,
 ) -> crate::Result<()> {
     for (_, stored) in sources {
         if stored.is_empty() || !ctx.collection_is_redacted(stored) {
             continue;
         }
-        let bare = nodedb_types::CollectionKey::from_qualified_str(ctx.database_id, stored)?.name();
-        let key = catalog
-            .get_collection(ctx.database_id, ctx.tenant_id, bare)?
-            .and_then(|collection| {
-                crate::control::planner::catalog_adapter::convert_collection_type(&collection).2
-            })
-            .unwrap_or_else(|| nodedb_types::DEFAULT_IDENTITY_COLUMN.to_string());
-        if ctx.field_is_redacted(stored, &key) {
-            return Err(refusal(
-                ctx,
-                &key,
-                &format!("'{stored}'"),
-                Clause::KeyLookup,
-            ));
+        let candidates = key_columns_for_source(ctx, catalog, stored, kv_key_op)?;
+        if let Some(key) = candidates
+            .into_iter()
+            .find(|key| ctx.field_is_redacted(stored, key))
+        {
+            return Err(refusal(ctx, &key, &format!("'{stored}'"), clause));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a KV predicate/sort read targeting `"key"` or the declared primary
+/// key when either alias is covered by a redaction rule.
+fn refuse_kv_key_alias_read(
+    ctx: &RefusalCtx<'_>,
+    catalog: &SystemCatalog,
+    sources: &[(String, String)],
+    field: &str,
+    clause: Clause,
+) -> crate::Result<()> {
+    let qualifier = field.split_once('.').map(|(q, _)| q);
+    let names_a_source = qualifier.is_some_and(|q| sources.iter().any(|(sq, _)| sq == q));
+    let column = field.rsplit_once('.').map_or(field, |(_, col)| col);
+    for (source_qualifier, stored) in sources {
+        if (names_a_source && qualifier != Some(source_qualifier.as_str()))
+            || stored.is_empty()
+            || !ctx.collection_is_redacted(stored)
+        {
+            continue;
+        }
+        let candidates = key_columns_for_source(ctx, catalog, stored, true)?;
+        if candidates.iter().any(|cand| cand == column)
+            && candidates
+                .iter()
+                .any(|cand| ctx.field_is_redacted(stored, cand))
+        {
+            return Err(refusal(ctx, field, &format!("'{stored}'"), clause));
         }
     }
     Ok(())
