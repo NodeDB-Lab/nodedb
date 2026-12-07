@@ -262,6 +262,20 @@ pub async fn try_dispatch(
     None
 }
 
+/// Whether `sql` is a router-owned write or bulk copy outside
+/// `ddl_ast::parse` (`COPY ... FROM`, object-literal `INSERT`/`UPSERT`,
+/// `UPSERT ... VALUES`).
+pub(super) fn is_router_write_or_copy(sql: &str, upper: &str) -> bool {
+    if !may_lead_with_write_or_copy(upper) {
+        return false;
+    }
+    let tokens = RouteTokens::new(sql);
+    is_copy_from(&tokens)
+        || is_object_literal_write(&tokens, "INSERT")
+        || is_upsert_values(&tokens)
+        || is_object_literal_write(&tokens, "UPSERT")
+}
+
 /// Whether a graph statement writes, and so waits for a sync mirror.
 fn graph_stmt_writes(stmt: &GraphStmt) -> bool {
     match stmt {

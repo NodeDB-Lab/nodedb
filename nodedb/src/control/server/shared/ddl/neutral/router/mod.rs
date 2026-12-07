@@ -6,6 +6,7 @@
 //! other statement returns `None` so the transitional pgwire delegation in the
 //! parent `super::super::dispatch` handles it.
 
+mod classify;
 mod describe_columns;
 mod dispatch;
 mod helpers;
@@ -26,5 +27,6 @@ mod typed_misc;
 mod typed_policy;
 mod typed_streamview;
 
+pub use classify::is_neutral_ddl_statement;
 pub use describe_columns::{describe_columns, describe_typed};
 pub use dispatch::try_dispatch;

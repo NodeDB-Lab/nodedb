@@ -7,10 +7,10 @@ use serde::Deserialize;
 
 use super::super::auth::{ApiError, AppState};
 
-mod graph_response;
 mod materialized;
 mod ndjson;
 mod ndjson_response;
+mod neutral_ddl_response;
 
 pub use materialized::query;
 pub use ndjson::query_ndjson;

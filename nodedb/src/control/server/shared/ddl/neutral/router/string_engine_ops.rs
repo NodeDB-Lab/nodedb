@@ -36,6 +36,204 @@ use super::read_only::{engine_ops_prefix_write, read_only_ddl_error};
 use super::route_tokens::{RouteTokens, mentions};
 use super::sync_wait::{confirmed, confirmed_unless_staged};
 
+#[derive(Clone, Copy)]
+enum Arm {
+    WeightedPick,
+    RateCheck,
+    RateRemaining,
+    RateReset,
+    Transfer,
+    TransferItem,
+    CreateSortedIndex,
+    DropSortedIndex,
+    Rank,
+    TopK,
+    SortedCount,
+    SortedRange,
+    KvIncr,
+    KvDecr,
+    KvIncrFloat,
+    KvCas,
+    KvGetSet,
+    CreateTimeseries,
+    AlterTimeseries,
+    RewritePartitions,
+    LastValues,
+    LastValue,
+    RefreshMaterializedView,
+    ShowMaterializedViews,
+    ShowContinuousAggregates,
+    ConvertCollection,
+    ShowRetentionPolicies,
+    SearchFusion,
+    CreateVectorIndex,
+    CreateFulltextIndex,
+    CreateSearchIndex,
+    CreateSparseIndex,
+    CreateSpatialIndex,
+    CrdtMerge,
+    CrdtState,
+    CrdtApply,
+    ChunkText,
+    ShowChanges,
+    EstimateCount,
+    DefineField,
+    DefineEvent,
+    RemoveEvent,
+    ExplainTiers,
+}
+
+fn classify(sql: &str, upper: &str) -> Option<Arm> {
+    if upper.starts_with("SELECT * FROM WEIGHTED_PICK(")
+        || upper.starts_with("SELECT * FROM WEIGHTED_PICK (")
+    {
+        return Some(Arm::WeightedPick);
+    }
+    if upper.starts_with("SELECT RATE_CHECK(") || upper.starts_with("SELECT RATE_CHECK (") {
+        return Some(Arm::RateCheck);
+    }
+    if upper.starts_with("SELECT RATE_REMAINING(") || upper.starts_with("SELECT RATE_REMAINING (") {
+        return Some(Arm::RateRemaining);
+    }
+    if upper.starts_with("SELECT RATE_RESET(") || upper.starts_with("SELECT RATE_RESET (") {
+        return Some(Arm::RateReset);
+    }
+    if upper.starts_with("SELECT TRANSFER(") || upper.starts_with("SELECT TRANSFER (") {
+        return Some(Arm::Transfer);
+    }
+    if upper.starts_with("SELECT TRANSFER_ITEM(") || upper.starts_with("SELECT TRANSFER_ITEM (") {
+        return Some(Arm::TransferItem);
+    }
+    if upper.starts_with("CREATE SORTED INDEX ") {
+        return Some(Arm::CreateSortedIndex);
+    }
+    if upper.starts_with("DROP SORTED INDEX ") {
+        return Some(Arm::DropSortedIndex);
+    }
+    if upper.starts_with("SELECT RANK(") || upper.starts_with("SELECT RANK (") {
+        return Some(Arm::Rank);
+    }
+    if upper.starts_with("SELECT TOPK(")
+        || upper.starts_with("SELECT TOPK (")
+        || upper.starts_with("SELECT * FROM TOPK(")
+        || upper.starts_with("SELECT * FROM TOPK (")
+    {
+        return Some(Arm::TopK);
+    }
+    if upper.starts_with("SELECT SORTED_COUNT(") || upper.starts_with("SELECT SORTED_COUNT (") {
+        return Some(Arm::SortedCount);
+    }
+    if is_sorted_index_range(sql) {
+        return Some(Arm::SortedRange);
+    }
+    if upper.starts_with("SELECT KV_INCR(") || upper.starts_with("SELECT KV_INCR (") {
+        return Some(Arm::KvIncr);
+    }
+    if upper.starts_with("SELECT KV_DECR(") || upper.starts_with("SELECT KV_DECR (") {
+        return Some(Arm::KvDecr);
+    }
+    if upper.starts_with("SELECT KV_INCR_FLOAT(") || upper.starts_with("SELECT KV_INCR_FLOAT (") {
+        return Some(Arm::KvIncrFloat);
+    }
+    if upper.starts_with("SELECT KV_CAS(") || upper.starts_with("SELECT KV_CAS (") {
+        return Some(Arm::KvCas);
+    }
+    if upper.starts_with("SELECT KV_GETSET(") || upper.starts_with("SELECT KV_GETSET (") {
+        return Some(Arm::KvGetSet);
+    }
+    if upper.starts_with("CREATE TIMESERIES ") {
+        return Some(Arm::CreateTimeseries);
+    }
+    if upper.starts_with("ALTER TIMESERIES ") {
+        return Some(Arm::AlterTimeseries);
+    }
+    if upper.starts_with("REWRITE PARTITIONS ") {
+        return Some(Arm::RewritePartitions);
+    }
+    if upper.starts_with("SELECT LAST_VALUES(") && extract_last_values_arg(sql).is_some() {
+        return Some(Arm::LastValues);
+    }
+    if upper.starts_with("SELECT LAST_VALUE(")
+        && !upper.starts_with("SELECT LAST_VALUES(")
+        && extract_last_value_args(sql).is_some()
+    {
+        return Some(Arm::LastValue);
+    }
+    if upper.starts_with("REFRESH MATERIALIZED VIEW") {
+        return Some(Arm::RefreshMaterializedView);
+    }
+    if upper.starts_with("SHOW MATERIALIZED VIEW") {
+        return Some(Arm::ShowMaterializedViews);
+    }
+    if upper.starts_with("SHOW CONTINUOUS AGGREGATE") {
+        return Some(Arm::ShowContinuousAggregates);
+    }
+    if is_convert_collection(sql) {
+        return Some(Arm::ConvertCollection);
+    }
+    if upper.starts_with("SHOW RETENTION POLIC") {
+        return Some(Arm::ShowRetentionPolicies);
+    }
+    if upper.starts_with("SEARCH ") && nodedb_sql::ddl_ast::parse_search_using_fusion(sql).is_some()
+    {
+        return Some(Arm::SearchFusion);
+    }
+    if upper.starts_with("CREATE VECTOR INDEX ") {
+        return Some(Arm::CreateVectorIndex);
+    }
+    if upper.starts_with("CREATE FULLTEXT INDEX ") {
+        return Some(Arm::CreateFulltextIndex);
+    }
+    if upper.starts_with("CREATE SEARCH INDEX ") {
+        return Some(Arm::CreateSearchIndex);
+    }
+    if upper.starts_with("CREATE SPARSE INDEX ") {
+        return Some(Arm::CreateSparseIndex);
+    }
+    if upper.starts_with("CREATE SPATIAL INDEX ") {
+        return Some(Arm::CreateSpatialIndex);
+    }
+    if upper.starts_with("CRDT MERGE ") {
+        return Some(Arm::CrdtMerge);
+    }
+    if upper.starts_with("SELECT CRDT_STATE(") || upper.starts_with("SELECT CRDT_STATE (") {
+        return Some(Arm::CrdtState);
+    }
+    if upper.starts_with("SELECT CRDT_APPLY(") || upper.starts_with("SELECT CRDT_APPLY (") {
+        return Some(Arm::CrdtApply);
+    }
+    if upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT(")
+        || upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT (")
+        || upper.starts_with("SELECT NDB_CHUNK_TEXT(")
+        || upper.starts_with("SELECT NDB_CHUNK_TEXT (")
+    {
+        return Some(Arm::ChunkText);
+    }
+    if upper.starts_with("SHOW CHANGES ") {
+        return Some(Arm::ShowChanges);
+    }
+    if upper.starts_with("SELECT ESTIMATE_COUNT(") || upper.starts_with("SELECT ESTIMATE_COUNT (") {
+        return Some(Arm::EstimateCount);
+    }
+    if upper.starts_with("DEFINE FIELD ") {
+        return Some(Arm::DefineField);
+    }
+    if upper.starts_with("DEFINE EVENT ") {
+        return Some(Arm::DefineEvent);
+    }
+    if upper.starts_with("REMOVE EVENT ") {
+        return Some(Arm::RemoveEvent);
+    }
+    if upper.starts_with("EXPLAIN TIERS ") {
+        return Some(Arm::ExplainTiers);
+    }
+    None
+}
+
+pub(super) fn recognizes(sql: &str, upper: &str) -> bool {
+    classify(sql, upper).is_some()
+}
+
 pub(super) async fn try_string(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -48,320 +246,154 @@ pub(super) async fn try_string(
     if read_only && let Some(cmd) = engine_ops_prefix_write(upper) {
         return Some(Err(read_only_ddl_error(cmd)));
     }
-    // Engine-ops SQL functions and DDL. None of these are dispatched from a
-    // typed AST arm — the router recognizes all of them by string prefix from
-    // the raw SQL, before the parse gate (these keywords do not appear in the
-    // DDL AST grammar, so `ddl_ast::parse` returns `None` for them). The three vector
-    // model / metadata forms (`ALTER COLLECTION … SET VECTOR METADATA ON`,
-    // `SHOW VECTOR MODELS`, `SELECT VECTOR_METADATA(…)`) are routed by the
-    // string-prefix arms above (alongside the vector-index lifecycle forms).
-    //
-    // `CREATE TIMESERIES` / `ALTER TIMESERIES` / `REWRITE PARTITIONS` are
-    // routed here. `SHOW PARTITIONS FOR <timeseries>` is routed with the
-    // consumer-group form `SHOW PARTITIONS ON <stream>` in the streaming
-    // arms, by the token after PARTITIONS.
-
-    // Weighted random selection — anchored to the statement prefix so a
-    // doc-object UPSERT body carrying the token never reaches this arm.
-    if upper.starts_with("SELECT * FROM WEIGHTED_PICK(")
-        || upper.starts_with("SELECT * FROM WEIGHTED_PICK (")
-    {
-        return Some(weighted_pick::weighted_pick(state, identity, database_id, sql).await);
-    }
-
-    // Rate gate / cooldown functions.
-    if upper.starts_with("SELECT RATE_CHECK(") || upper.starts_with("SELECT RATE_CHECK (") {
-        return Some(rate_gate::rate_check(state, identity, sql).await);
-    }
-    if upper.starts_with("SELECT RATE_REMAINING(") || upper.starts_with("SELECT RATE_REMAINING (") {
-        return Some(rate_gate::rate_remaining(state, identity, sql).await);
-    }
-    if upper.starts_with("SELECT RATE_RESET(") || upper.starts_with("SELECT RATE_RESET (") {
-        return Some(rate_gate::rate_reset(state, identity, sql).await);
-    }
-
-    // Atomic transfer functions.
-    if upper.starts_with("SELECT TRANSFER(") || upper.starts_with("SELECT TRANSFER (") {
-        let result = transfer::transfer(state, identity, database_id, sql, txn_ctx).await;
-        return Some(confirmed_unless_staged(state, database_id, txn_ctx, result).await);
-    }
-    if upper.starts_with("SELECT TRANSFER_ITEM(") || upper.starts_with("SELECT TRANSFER_ITEM (") {
-        let result = transfer::transfer_item(state, identity, database_id, sql, txn_ctx).await;
-        return Some(confirmed_unless_staged(state, database_id, txn_ctx, result).await);
-    }
-
-    // Sorted index DDL.
-    if upper.starts_with("CREATE SORTED INDEX ") {
-        return Some(kv_sorted_index::create_sorted_index(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("DROP SORTED INDEX ") {
-        return Some(kv_sorted_index::drop_sorted_index(state, identity, database_id, sql).await);
-    }
-
-    // Sorted index query functions, anchored to the statement prefix: a
-    // doc-object UPSERT body, string literal, or comment carrying the token
-    // can never reach these arms.
-    if upper.starts_with("SELECT RANK(") || upper.starts_with("SELECT RANK (") {
-        return Some(
-            kv_sorted_index::select_rank(state, identity, database_id, sql, txn_ctx).await,
-        );
-    }
-    if upper.starts_with("SELECT TOPK(")
-        || upper.starts_with("SELECT TOPK (")
-        || upper.starts_with("SELECT * FROM TOPK(")
-        || upper.starts_with("SELECT * FROM TOPK (")
-    {
-        return Some(
-            kv_sorted_index::select_topk(state, identity, database_id, sql, txn_ctx).await,
-        );
-    }
-    if upper.starts_with("SELECT SORTED_COUNT(") || upper.starts_with("SELECT SORTED_COUNT (") {
-        return Some(
-            kv_sorted_index::select_sorted_count(state, identity, database_id, sql, txn_ctx).await,
-        );
-    }
-    // RANGE as a sorted index function (check it's not a standard SQL RANGE).
-    if is_sorted_index_range(sql) {
-        return Some(
-            kv_sorted_index::select_range(state, identity, database_id, sql, txn_ctx).await,
-        );
-    }
-
-    // KV_INCR / KV_DECR / KV_INCR_FLOAT / KV_CAS / KV_GETSET — atomic KV operations.
-    if upper.starts_with("SELECT KV_INCR(") || upper.starts_with("SELECT KV_INCR (") {
-        let result = kv_atomic::kv_incr(state, identity, database_id, sql, false, txn_ctx).await;
-        return Some(confirmed_unless_staged(state, database_id, txn_ctx, result).await);
-    }
-    if upper.starts_with("SELECT KV_DECR(") || upper.starts_with("SELECT KV_DECR (") {
-        let result = kv_atomic::kv_incr(state, identity, database_id, sql, true, txn_ctx).await;
-        return Some(confirmed_unless_staged(state, database_id, txn_ctx, result).await);
-    }
-    if upper.starts_with("SELECT KV_INCR_FLOAT(") || upper.starts_with("SELECT KV_INCR_FLOAT (") {
-        let result = kv_atomic::kv_incr_float(state, identity, database_id, sql, txn_ctx).await;
-        return Some(confirmed_unless_staged(state, database_id, txn_ctx, result).await);
-    }
-    if upper.starts_with("SELECT KV_CAS(") || upper.starts_with("SELECT KV_CAS (") {
-        let result = kv_atomic::kv_cas(state, identity, database_id, sql, txn_ctx).await;
-        return Some(confirmed_unless_staged(state, database_id, txn_ctx, result).await);
-    }
-    if upper.starts_with("SELECT KV_GETSET(") || upper.starts_with("SELECT KV_GETSET (") {
-        let result = kv_atomic::kv_getset(state, identity, database_id, sql, txn_ctx).await;
-        return Some(confirmed_unless_staged(state, database_id, txn_ctx, result).await);
-    }
-
-    // Timeseries: CREATE TIMESERIES, ALTER TIMESERIES, REWRITE PARTITIONS.
-    if upper.starts_with("CREATE TIMESERIES ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(timeseries::create_timeseries(state, identity, &parts, database_id).await);
-    }
-    if upper.starts_with("ALTER TIMESERIES ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(timeseries::alter_timeseries(state, identity, database_id, &parts).await);
-    }
-    if upper.starts_with("REWRITE PARTITIONS ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(timeseries::rewrite_partitions(state, identity, database_id, &parts).await);
-    }
-
-    // Last-value cache queries.
-    if upper.starts_with("SELECT LAST_VALUES(") {
-        // SELECT LAST_VALUES('collection_name')
-        if let Some(collection) = extract_last_values_arg(sql) {
-            return Some(
-                last_value::query_last_values(state, identity, database_id, &collection, txn_ctx)
-                    .await,
-            );
+    let arm = classify(sql, upper)?;
+    Some(match arm {
+        Arm::WeightedPick => weighted_pick::weighted_pick(state, identity, database_id, sql).await,
+        Arm::RateCheck => rate_gate::rate_check(state, identity, sql).await,
+        Arm::RateRemaining => rate_gate::rate_remaining(state, identity, sql).await,
+        Arm::RateReset => rate_gate::rate_reset(state, identity, sql).await,
+        Arm::Transfer => {
+            let result = transfer::transfer(state, identity, database_id, sql, txn_ctx).await;
+            confirmed_unless_staged(state, database_id, txn_ctx, result).await
         }
-    }
-    if upper.starts_with("SELECT LAST_VALUE(") && !upper.starts_with("SELECT LAST_VALUES(") {
-        // SELECT LAST_VALUE('collection_name', series_id)
-        if let Some((collection, series_id)) = extract_last_value_args(sql) {
-            return Some(
-                last_value::query_last_value(
-                    state,
-                    identity,
-                    database_id,
-                    &collection,
-                    series_id,
-                    txn_ctx,
-                )
-                .await,
-            );
+        Arm::TransferItem => {
+            let result = transfer::transfer_item(state, identity, database_id, sql, txn_ctx).await;
+            confirmed_unless_staged(state, database_id, txn_ctx, result).await
         }
-    }
-
-    // Materialized views (HTAP). `REFRESH MATERIALIZED VIEW` parses into no typed
-    // AST variant, and `SHOW MATERIALIZED VIEWS` parses into a typed
-    // `StreamViewStmt::ShowMaterializedViews` but the router dispatches it from
-    // the raw token slice by string prefix, before the parse gate (the `SHOW
-    // MATERIALIZED VIEW` prefix, trailing-space-less, captures both the plural
-    // `SHOW MATERIALIZED VIEWS` and the bare-singular input). `CREATE` / `DROP MATERIALIZED VIEW` are
-    // handled in the typed match below (they parse into typed StreamView variants).
-    if upper.starts_with("REFRESH MATERIALIZED VIEW") {
-        return Some(
-            materialized_view::refresh_materialized_view(state, identity, database_id, sql).await,
-        );
-    }
-    if upper.starts_with("SHOW MATERIALIZED VIEW") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(materialized_view::show_materialized_views(
-            state,
-            identity,
-            database_id,
-            &parts,
-        ));
-    }
-
-    // Continuous aggregates (timeseries). `SHOW CONTINUOUS AGGREGATES [FOR
-    // <source>]` parses into a typed `StreamViewStmt::ShowContinuousAggregates`
-    // but the router dispatches it from the raw token slice by string prefix,
-    // before the parse gate (the `SHOW CONTINUOUS AGGREGATE` prefix,
-    // trailing-space-less, captures both the plural `SHOW CONTINUOUS
-    // AGGREGATES` and the bare-singular input). `CREATE` / `DROP CONTINUOUS AGGREGATE` are handled in the
-    // typed match below (they parse into typed StreamView variants).
-    if upper.starts_with("SHOW CONTINUOUS AGGREGATE") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(
-            continuous_agg::show_continuous_aggregates(state, identity, database_id, &parts).await,
-        );
-    }
-
-    // CONVERT COLLECTION between storage modes. `CONVERT [COLLECTION] <name>
-    // TO <target>` parses into no typed AST variant — the router dispatches it
-    // by its leading words from the raw SQL, before the parse gate.
-    if is_convert_collection(sql) {
-        if read_only {
-            return Some(Err(read_only_ddl_error("CONVERT COLLECTION")));
+        Arm::CreateSortedIndex => {
+            kv_sorted_index::create_sorted_index(state, identity, database_id, sql).await
         }
-        return Some(convert::convert_collection(state, identity, database_id, sql).await);
-    }
-
-    // Retention policies (timeseries). `SHOW RETENTION POLICIES` parses into a
-    // typed `PolicyStmt::ShowRetentionPolicies`, but the router dispatches it
-    // from the raw token slice by the `SHOW RETENTION POLIC` prefix, before the
-    // parse gate (trailing-space-less, captures both the plural `SHOW RETENTION
-    // POLICIES` and the singular `SHOW RETENTION POLICY ON <collection>`).
-    // `CREATE` / `ALTER` / `DROP RETENTION POLICY` are handled in
-    // the typed match below (they parse into typed Policy variants).
-    if upper.starts_with("SHOW RETENTION POLIC") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(retention_policy::show_retention_policy(
-            state,
-            identity,
-            database_id,
-            &parts,
-        ));
-    }
-
-    // DSL extensions (custom SQL-like surfaces). None of these are dispatched
-    // from a typed AST arm — the router recognizes all six by string
-    // prefix from the raw SQL, before the parse gate.
-    // `SEARCH ... USING FUSION` must precede the parse gate because it will
-    // otherwise parse into a typed graph statement and be captured by the graph
-    // dispatch below. `SEARCH ... USING VECTOR(...)` never reaches here — it is
-    // preprocessor-rewritten to a canonical `SELECT ... vector_distance(...)`.
-    // The statement is recognized from its tokens, so `USING FUSION` inside a
-    // string literal or a comment never routes here.
-    if upper.starts_with("SEARCH ")
-        && let Some(parsed) = nodedb_sql::ddl_ast::parse_search_using_fusion(sql)
-    {
-        return Some(match parsed {
+        Arm::DropSortedIndex => {
+            kv_sorted_index::drop_sorted_index(state, identity, database_id, sql).await
+        }
+        Arm::Rank => kv_sorted_index::select_rank(state, identity, database_id, sql, txn_ctx).await,
+        Arm::TopK => kv_sorted_index::select_topk(state, identity, database_id, sql, txn_ctx).await,
+        Arm::SortedCount => {
+            kv_sorted_index::select_sorted_count(state, identity, database_id, sql, txn_ctx).await
+        }
+        Arm::SortedRange => {
+            kv_sorted_index::select_range(state, identity, database_id, sql, txn_ctx).await
+        }
+        Arm::KvIncr => {
+            let result =
+                kv_atomic::kv_incr(state, identity, database_id, sql, false, txn_ctx).await;
+            confirmed_unless_staged(state, database_id, txn_ctx, result).await
+        }
+        Arm::KvDecr => {
+            let result = kv_atomic::kv_incr(state, identity, database_id, sql, true, txn_ctx).await;
+            confirmed_unless_staged(state, database_id, txn_ctx, result).await
+        }
+        Arm::KvIncrFloat => {
+            let result = kv_atomic::kv_incr_float(state, identity, database_id, sql, txn_ctx).await;
+            confirmed_unless_staged(state, database_id, txn_ctx, result).await
+        }
+        Arm::KvCas => {
+            let result = kv_atomic::kv_cas(state, identity, database_id, sql, txn_ctx).await;
+            confirmed_unless_staged(state, database_id, txn_ctx, result).await
+        }
+        Arm::KvGetSet => {
+            let result = kv_atomic::kv_getset(state, identity, database_id, sql, txn_ctx).await;
+            confirmed_unless_staged(state, database_id, txn_ctx, result).await
+        }
+        Arm::CreateTimeseries => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            timeseries::create_timeseries(state, identity, &parts, database_id).await
+        }
+        Arm::AlterTimeseries => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            timeseries::alter_timeseries(state, identity, database_id, &parts).await
+        }
+        Arm::RewritePartitions => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            timeseries::rewrite_partitions(state, identity, database_id, &parts).await
+        }
+        Arm::LastValues => {
+            let collection = extract_last_values_arg(sql)?;
+            last_value::query_last_values(state, identity, database_id, &collection, txn_ctx).await
+        }
+        Arm::LastValue => {
+            let (collection, series_id) = extract_last_value_args(sql)?;
+            last_value::query_last_value(
+                state,
+                identity,
+                database_id,
+                &collection,
+                series_id,
+                txn_ctx,
+            )
+            .await
+        }
+        Arm::RefreshMaterializedView => {
+            materialized_view::refresh_materialized_view(state, identity, database_id, sql).await
+        }
+        Arm::ShowMaterializedViews => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            materialized_view::show_materialized_views(state, identity, database_id, &parts)
+        }
+        Arm::ShowContinuousAggregates => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            continuous_agg::show_continuous_aggregates(state, identity, database_id, &parts).await
+        }
+        Arm::ConvertCollection => {
+            if read_only {
+                return Some(Err(read_only_ddl_error("CONVERT COLLECTION")));
+            }
+            convert::convert_collection(state, identity, database_id, sql).await
+        }
+        Arm::ShowRetentionPolicies => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            retention_policy::show_retention_policy(state, identity, database_id, &parts)
+        }
+        Arm::SearchFusion => match nodedb_sql::ddl_ast::parse_search_using_fusion(sql)? {
             Ok((collection, params)) => {
                 dsl::search_fusion(state, identity, database_id, collection, params, txn_ctx).await
             }
             Err(e) => Err(DdlError::from_sql_error(e, identity.tenant_id)),
-        });
-    }
-    if upper.starts_with("CREATE VECTOR INDEX ") {
-        return Some(dsl::create_vector_index(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("CREATE FULLTEXT INDEX ") {
-        return Some(dsl::create_fulltext_index(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("CREATE SEARCH INDEX ") {
-        return Some(dsl::create_search_index(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("CREATE SPARSE INDEX ") {
-        return Some(dsl::create_sparse_index(state, identity, database_id, sql).await);
-    }
-    // CREATE SPATIAL INDEX — string-recognized (no typed AST variant); the router
-    // dispatches it from the raw SQL, before the parse gate.
-    if upper.starts_with("CREATE SPATIAL INDEX ") {
-        return Some(spatial::create_spatial_index(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("CRDT MERGE ") {
-        if crdt_apply_forbidden_in_transaction(txn_ctx) {
-            return Some(Err(crdt_transaction_error()));
+        },
+        Arm::CreateVectorIndex => dsl::create_vector_index(state, identity, database_id, sql).await,
+        Arm::CreateFulltextIndex => {
+            dsl::create_fulltext_index(state, identity, database_id, sql).await
         }
-        if read_only {
-            return Some(Err(read_only_ddl_error("CRDT MERGE")));
+        Arm::CreateSearchIndex => dsl::create_search_index(state, identity, database_id, sql).await,
+        Arm::CreateSparseIndex => dsl::create_sparse_index(state, identity, database_id, sql).await,
+        Arm::CreateSpatialIndex => {
+            spatial::create_spatial_index(state, identity, database_id, sql).await
         }
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        let result = dsl::crdt_merge(state, identity, database_id, &parts).await;
-        return Some(confirmed(state, database_id, result).await);
-    }
-    // `SELECT crdt_state(...)` / `SELECT crdt_apply(...)` CRDT DSL functions —
-    // string-recognized (they parse into no typed DDL variant). The router
-    // recognizes both by prefix from the raw SQL, before the parse gate.
-    if upper.starts_with("SELECT CRDT_STATE(") || upper.starts_with("SELECT CRDT_STATE (") {
-        return Some(crdt_ops::crdt_state(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("SELECT CRDT_APPLY(") || upper.starts_with("SELECT CRDT_APPLY (") {
-        if crdt_apply_forbidden_in_transaction(txn_ctx) {
-            return Some(Err(crdt_transaction_error()));
+        Arm::CrdtMerge => {
+            if crdt_apply_forbidden_in_transaction(txn_ctx) {
+                return Some(Err(crdt_transaction_error()));
+            }
+            if read_only {
+                return Some(Err(read_only_ddl_error("CRDT MERGE")));
+            }
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            let result = dsl::crdt_merge(state, identity, database_id, &parts).await;
+            confirmed(state, database_id, result).await
         }
-        if read_only {
-            return Some(Err(read_only_ddl_error("crdt_apply()")));
+        Arm::CrdtState => crdt_ops::crdt_state(state, identity, database_id, sql).await,
+        Arm::CrdtApply => {
+            if crdt_apply_forbidden_in_transaction(txn_ctx) {
+                return Some(Err(crdt_transaction_error()));
+            }
+            if read_only {
+                return Some(Err(read_only_ddl_error("crdt_apply()")));
+            }
+            let result = crdt_ops::crdt_apply(state, identity, database_id, sql).await;
+            confirmed(state, database_id, result).await
         }
-        let result = crdt_ops::crdt_apply(state, identity, database_id, sql).await;
-        return Some(confirmed(state, database_id, result).await);
-    }
-
-    // `NDB_CHUNK_TEXT(...)` table-valued function, `SHOW CHANGES FOR …`
-    // change-stream query, and `SELECT ESTIMATE_COUNT(…)` — string-recognized
-    // (none parse into a typed DDL variant). Anchored to the statement prefix
-    // so a string literal or doc-object UPSERT body carrying the token never
-    // reaches this arm.
-    if upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT(")
-        || upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT (")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT(")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT (")
-    {
-        return Some(chunk_text::execute_chunk_text(sql));
-    }
-    if upper.starts_with("SHOW CHANGES ") {
-        return Some(show_changes::show_changes(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("SELECT ESTIMATE_COUNT(") || upper.starts_with("SELECT ESTIMATE_COUNT (") {
-        return Some(estimate_count::estimate_count(state, identity, database_id, sql).await);
-    }
-
-    // `DEFINE FIELD …` / `DEFINE EVENT …` / `REMOVE EVENT …` —
-    // string-recognized (no typed DDL variant), before the parse gate.
-    if upper.starts_with("DEFINE FIELD ") {
-        return Some(field_def::define_field(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("DEFINE EVENT ") {
-        return Some(field_def::define_event(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("REMOVE EVENT ") {
-        return Some(field_def::remove_event(state, identity, database_id, sql).await);
-    }
-
-    // `EXPLAIN TIERS ON <collection> [RANGE …]` — string-recognized (no typed
-    // DDL variant); the router dispatches it from the raw token slice, before
-    // the parse gate.
-    if upper.starts_with("EXPLAIN TIERS ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(explain_tiers::explain_tiers(
-            state,
-            identity,
-            database_id,
-            &parts,
-        ));
-    }
-
-    None
+        Arm::ChunkText => chunk_text::execute_chunk_text(sql),
+        Arm::ShowChanges => show_changes::show_changes(state, identity, database_id, sql).await,
+        Arm::EstimateCount => {
+            estimate_count::estimate_count(state, identity, database_id, sql).await
+        }
+        Arm::DefineField => field_def::define_field(state, identity, database_id, sql).await,
+        Arm::DefineEvent => field_def::define_event(state, identity, database_id, sql).await,
+        Arm::RemoveEvent => field_def::remove_event(state, identity, database_id, sql).await,
+        Arm::ExplainTiers => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            explain_tiers::explain_tiers(state, identity, database_id, &parts)
+        }
+    })
 }
 
 fn crdt_apply_forbidden_in_transaction(txn_ctx: &DmlTxnCtx<'_>) -> bool {

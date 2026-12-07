@@ -6,16 +6,65 @@
 //! statement and to count and neutralise its `$N` placeholders. Result-column
 //! types come from the planner's `OutputSchema`, never from here.
 
-/// Return true if `sql` starts with a DSL or DDL keyword that `plan_sql`
-/// cannot parse and must be routed through `execute_sql` at Execute time.
-///
-/// Mirrors the prefix checks in the protocol-neutral DDL router so the
-/// extended-query Parse handler can mark such statements as DSL passthroughs
-/// and route them through the DSL dispatcher at Execute time.
-///
-/// NodeDB-specific DDL (`CREATE COLLECTION`, `DROP COLLECTION`, etc.) is also
-/// included here because `execute_planned_sql_with_params` uses the standard
-/// SQL planner (sqlparser) which does not recognise NodeDB extensions.
+use nodedb_sql::parser::preprocess::lex::{SqlSegment, first_sql_word, second_sql_word, segments};
+
+/// Return true when `sql` is a pgwire session-control or shim command routed by
+/// `execute_sql` rather than the SQL planner.
+pub(super) fn is_session_control_statement(sql: &str) -> bool {
+    let Some(first) = first_sql_word(sql) else {
+        return false;
+    };
+    let upper = first.to_ascii_uppercase();
+    match upper.as_str() {
+        "LISTEN" | "NOTIFY" | "UNLISTEN" | "SET" | "RESET" | "PREPARE" | "EXECUTE"
+        | "DEALLOCATE" | "EXPLAIN" | "DECLARE" | "FETCH" | "CLOSE" | "KILL" | "LIVE" => true,
+        "MOVE" => !second_sql_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("TENANT")),
+        "USE" => second_sql_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("DATABASE")),
+        "SHOW" => second_sql_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("CONNECTIONS")),
+        "CREATE" => {
+            second_sql_word(sql).is_some_and(|w| {
+                w.eq_ignore_ascii_case("TEMP") || w.eq_ignore_ascii_case("TEMPORARY")
+            }) && third_sql_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("TABLE"))
+        }
+        "SELECT" => second_sql_word(sql).is_some_and(|w| {
+            w.eq_ignore_ascii_case("CURRENT_SETTING")
+                || w.eq_ignore_ascii_case("FACET_COUNTS")
+                || w.eq_ignore_ascii_case("SEARCH_WITH_FACETS")
+                || w.eq_ignore_ascii_case("_system.purge_collection")
+        }),
+        _ => false,
+    }
+}
+
+fn third_sql_word(sql: &str) -> Option<&str> {
+    let mut seen = 0u8;
+    for seg in segments(sql) {
+        if let SqlSegment::Text(t) = seg {
+            let mut remaining = t;
+            loop {
+                let trimmed = remaining.trim_start();
+                if trimmed.is_empty() {
+                    break;
+                }
+                let end = trimmed
+                    .find(|c: char| c.is_ascii_whitespace() || c == '(' || c == ';')
+                    .unwrap_or(trimmed.len());
+                if end == 0 {
+                    break;
+                }
+                seen += 1;
+                if seen == 3 {
+                    return Some(&trimmed[..end]);
+                }
+                remaining = &trimmed[end..];
+            }
+        }
+    }
+    None
+}
+
+/// Return true if `sql` must route through `execute_sql` at Execute time
+/// (transaction control, DISCARD, pgwire session control, or neutral DDL router).
 pub(super) fn is_dsl_statement(sql: &str) -> bool {
     // Transaction control has no plan: the session handlers in `execute_sql`
     // own it, including in an aborted block.
@@ -25,82 +74,10 @@ pub(super) fn is_dsl_statement(sql: &str) -> bool {
     if nodedb_sql::classify_discard(sql).is_some() {
         return true;
     }
-    let upper = sql.trim().to_uppercase();
-    // `SEARCH ... USING VECTOR(...)` is preprocessor-rewritten into canonical
-    // SELECT and goes through plan_sql like any other SELECT. Only the FUSION
-    // form (and other SEARCH variants without a SELECT lowering) is a DSL
-    // passthrough.
-    if upper.starts_with("SEARCH ") && upper.contains("USING VECTOR") {
-        return false;
-    }
-    // NodeDB DDL: `ddl_ast::parse` recognises these but `plan_sql` does not.
-    // Route through `execute_sql` so the DDL router handles them. The full
-    // parser tokenises and tries ~20 family dispatchers, so gate on the
-    // first keyword first — most Parse messages carry plain SELECT/INSERT.
-    let first_token = upper.split_whitespace().next().unwrap_or("");
-    let may_be_ddl = matches!(
-        first_token,
-        "CREATE"
-            | "DROP"
-            | "ALTER"
-            | "SHOW"
-            | "DESCRIBE"
-            | "GRANT"
-            | "REVOKE"
-            | "ANALYZE"
-            | "COPY"
-            | "BACKUP"
-            | "RESTORE"
-            | "UNDROP"
-            | "REINDEX"
-            | "REMOVE"
-            | "REBALANCE"
-            | "COMPACT"
-    );
-    if may_be_ddl && nodedb_sql::ddl_ast::parse(sql).is_some() {
+    if is_session_control_statement(sql) {
         return true;
     }
-    // Function, procedure, and aggregate DDL handled by the text-based DDL
-    // router but not recognised by nodedb_sql::ddl_ast::parse.
-    // Route through execute_sql so the DDL router intercepts them.
-    if may_be_ddl
-        && (upper.starts_with("CREATE OR REPLACE FUNCTION ")
-            || upper.starts_with("CREATE FUNCTION ")
-            || upper.starts_with("CREATE OR REPLACE AGGREGATE FUNCTION ")
-            || upper.starts_with("CREATE AGGREGATE FUNCTION ")
-            || upper.starts_with("CREATE OR REPLACE PROCEDURE ")
-            || upper.starts_with("CREATE PROCEDURE ")
-            || upper.starts_with("DROP FUNCTION ")
-            || upper.starts_with("DROP PROCEDURE ")
-            || upper.starts_with("ALTER FUNCTION ")
-            || upper.starts_with("CALL "))
-    {
-        return true;
-    }
-    // Introspection statements the router recognises by their text and whose
-    // columns it declares. Some have no typed variant, so the typed parse above
-    // does not see them.
-    if crate::control::server::shared::ddl::neutral::router::describe_columns(sql).is_some() {
-        return true;
-    }
-    upper.starts_with("SEARCH ")
-        || upper.starts_with("GRAPH ")
-        || upper.starts_with("MATCH ")
-        || upper.starts_with("OPTIONAL MATCH ")
-        || upper.starts_with("CRDT MERGE ")
-        || upper.starts_with("UPSERT INTO ")
-        || upper.starts_with("CREATE VECTOR INDEX ")
-        || upper.starts_with("CREATE FULLTEXT INDEX ")
-        || upper.starts_with("CREATE SEARCH INDEX ")
-        || upper.starts_with("CREATE SPARSE INDEX ")
-        // Kind-qualified index drops: recognized by the DDL router, rejected by
-        // the SQL parser, so they must bypass Parse-time schema inference the
-        // same way their CREATE counterparts do.
-        || upper.starts_with("DROP VECTOR INDEX ")
-        || upper.starts_with("DROP FULLTEXT INDEX ")
-        || upper.starts_with("DROP SEARCH INDEX ")
-        || upper.starts_with("DROP SPATIAL INDEX ")
-        || upper.starts_with("DROP SPARSE INDEX ")
+    crate::control::server::shared::ddl::neutral::router::is_neutral_ddl_statement(sql)
 }
 
 /// Return true if `sql` is transaction control. An aborted block admits a
@@ -222,5 +199,72 @@ mod tests {
         assert_eq!(count_placeholders("SELECT $99999999999999"), 0);
         assert_eq!(count_placeholders("SELECT $65536"), 0);
         assert_eq!(count_placeholders("SELECT $65535"), 65535);
+    }
+
+    #[test]
+    fn router_text_ddl_and_session_statements_classify_as_dsl() {
+        for sql in [
+            "CREATE ROLE analyst",
+            "ALTER USER alice WITH PASSWORD 'secret'",
+            "CREATE API KEY k1 FOR USER alice",
+            "CREATE SERVICE ACCOUNT bot_acct",
+            "CREATE TOPIC audit_events",
+            "PUBLISH TO audit_events '{\"ok\":true}'",
+            "REFRESH MATERIALIZED VIEW mv_orders",
+            "CREATE SORTED INDEX sidx ON items (score DESC) KEY id",
+            "CALL my_proc(1, 'x')",
+            "USE DATABASE analytics",
+            "LISTEN chan_a",
+            "NOTIFY chan_a, 'hi'",
+            "UNLISTEN chan_a",
+            "SET client_encoding = 'UTF8'",
+            "RESET client_encoding",
+            "PREPARE q AS SELECT 1",
+            "EXECUTE q",
+            "DEALLOCATE q",
+            "EXPLAIN SELECT 1",
+            "/* comment */ DECLARE cur CURSOR FOR SELECT 1",
+            "FETCH 1 FROM cur",
+            "CLOSE cur",
+            "LIVE SELECT * FROM items",
+            "KILL 42",
+            "SHOW CONNECTIONS",
+            "CREATE TEMPORARY TABLE tmp_items (id INT)",
+        ] {
+            assert!(is_dsl_statement(sql), "{sql} must be recognized");
+        }
+
+        for sql in [
+            "USE DATABASE analytics",
+            "LISTEN chan_a",
+            "NOTIFY chan_a",
+            "UNLISTEN *",
+            "SET work_mem = '64MB'",
+            "RESET ALL",
+            "PREPARE s1 AS SELECT 1",
+            "EXECUTE s1",
+            "DEALLOCATE ALL",
+            "EXPLAIN SELECT * FROM items",
+            "DECLARE c CURSOR FOR SELECT 1",
+            "FETCH NEXT FROM c",
+            "CLOSE ALL",
+            "LIVE SELECT * FROM items",
+            "KILL 7",
+        ] {
+            assert!(
+                is_session_control_statement(sql),
+                "{sql} must be classified as session control"
+            );
+        }
+
+        for sql in [
+            "SELECT 1",
+            "SELECT * FROM items WHERE note = 'SET x = 1'",
+            "SEARCH items USING VECTOR(emb, '[0.1, 0.2]') 'rust'",
+            "INSERT INTO items (id, val) VALUES ('a', 1)",
+            "BEGINNING",
+        ] {
+            assert!(!is_dsl_statement(sql), "{sql} must not be DSL passthrough");
+        }
     }
 }

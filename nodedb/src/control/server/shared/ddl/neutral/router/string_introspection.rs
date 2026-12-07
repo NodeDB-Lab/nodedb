@@ -26,6 +26,239 @@ use super::read_only::{introspection_prefix_write, read_only_ddl_error};
 /// Rows `SHOW TRIGGER DLQ` returns without an explicit LIMIT.
 const DEFAULT_DLQ_LIMIT: usize = 100;
 
+#[derive(Clone, Copy)]
+enum Arm {
+    AuditLogTruncation,
+    ShowUsers,
+    ShowTenants,
+    ShowRoles,
+    ShowSession,
+    ExportAudit,
+    ShowAuditInDatabase,
+    ShowAuditWhere,
+    ShowAuditLog,
+    ShowTriggerDlq,
+    RequeueTriggerDlq,
+    ShowGrants,
+    Impersonate,
+    StopImpersonation,
+    Delegate,
+    RevokeDelegation,
+    ShowDelegations,
+    ShowSessions,
+    KillSession,
+    KillUserSessions,
+    VerifyAuditChain,
+    ShowServerStats,
+    ShowStats,
+    ShowMetrics,
+    ShowMemory,
+    ExplainPermission,
+    ExplainScope,
+    AssertVisible,
+    DefineMeteringDimension,
+    ShowUsageForTenant,
+    ExportUsage,
+    ShowUsage,
+    ShowQuota,
+    DefineQuota,
+    DropQuota,
+    ShowQuotas,
+    OrgDdl,
+    ShowOrgs,
+    ShowOrgMembers,
+    DefineScope,
+    DropScope,
+    GrantScope,
+    RevokeScope,
+    AlterScope,
+    ShowMyScopes,
+    ShowScopesFor,
+    RenewScope,
+    ShowScopeGrants,
+    ShowScope,
+    DescribeCollection,
+    UndropCollection,
+    ShowCollections,
+    ShowIndexes,
+    DropIndex,
+}
+
+fn classify(sql: &str, upper: &str, database_id: DatabaseId) -> Option<Arm> {
+    if super::route_tokens::is_audit_log_truncation(sql) {
+        return Some(Arm::AuditLogTruncation);
+    }
+    if upper.starts_with("SHOW USERS") {
+        return Some(Arm::ShowUsers);
+    }
+    if upper == "SHOW TENANTS" {
+        return Some(Arm::ShowTenants);
+    }
+    if upper == "SHOW ROLES" || upper.starts_with("SHOW ROLES ") {
+        return Some(Arm::ShowRoles);
+    }
+    if upper.starts_with("SHOW SESSION") && !session_admin::matches_show_sessions(upper) {
+        return Some(Arm::ShowSession);
+    }
+    if upper.starts_with("EXPORT AUDIT") {
+        return Some(Arm::ExportAudit);
+    }
+    if upper.starts_with("SHOW AUDIT IN DATABASE") {
+        return Some(Arm::ShowAuditInDatabase);
+    }
+    if upper.starts_with("SHOW AUDIT WHERE") {
+        return Some(Arm::ShowAuditWhere);
+    }
+    if upper.starts_with("SHOW AUDIT LOG") || upper.starts_with("SHOW AUDIT_LOG") {
+        return Some(Arm::ShowAuditLog);
+    }
+    if upper.starts_with("SHOW TRIGGER DLQ") {
+        return Some(Arm::ShowTriggerDlq);
+    }
+    if upper.starts_with("REQUEUE TRIGGER DLQ") {
+        return Some(Arm::RequeueTriggerDlq);
+    }
+    if upper.starts_with("SHOW GRANTS") {
+        return Some(Arm::ShowGrants);
+    }
+    if upper.starts_with("IMPERSONATE AUTH USER ") {
+        return Some(Arm::Impersonate);
+    }
+    if upper.starts_with("STOP IMPERSONATION") {
+        return Some(Arm::StopImpersonation);
+    }
+    if upper.starts_with("DELEGATE AUTH USER ") {
+        return Some(Arm::Delegate);
+    }
+    if upper.starts_with("REVOKE DELEGATION ") {
+        return Some(Arm::RevokeDelegation);
+    }
+    if upper.starts_with("SHOW DELEGATIONS") {
+        return Some(Arm::ShowDelegations);
+    }
+    if session_admin::matches_show_sessions(upper) {
+        return Some(Arm::ShowSessions);
+    }
+    if upper.starts_with("KILL SESSION ") {
+        return Some(Arm::KillSession);
+    }
+    if upper.starts_with("KILL USER SESSIONS ") {
+        return Some(Arm::KillUserSessions);
+    }
+    if upper.starts_with("VERIFY AUDIT CHAIN") {
+        return Some(Arm::VerifyAuditChain);
+    }
+    if upper == "SHOW SERVER STATS" || upper.starts_with("SHOW SERVER STATS ") {
+        return Some(Arm::ShowServerStats);
+    }
+    if upper == "SHOW STATS" || upper.starts_with("SHOW STATS ") {
+        return Some(Arm::ShowStats);
+    }
+    if upper == "SHOW METRICS" || upper.starts_with("SHOW METRICS ") {
+        return Some(Arm::ShowMetrics);
+    }
+    if upper == "SHOW MEMORY" || upper.starts_with("SHOW MEMORY ") {
+        return Some(Arm::ShowMemory);
+    }
+    if upper.starts_with("EXPLAIN PERMISSION ") {
+        return Some(Arm::ExplainPermission);
+    }
+    if upper.starts_with("EXPLAIN SCOPE ") {
+        return Some(Arm::ExplainScope);
+    }
+    if upper.starts_with("SELECT NODEDB_ASSERT_VISIBLE(") {
+        return Some(Arm::AssertVisible);
+    }
+    if upper.starts_with("DEFINE METERING DIMENSION ") {
+        return Some(Arm::DefineMeteringDimension);
+    }
+    if upper.starts_with("SHOW USAGE FOR TENANT ") {
+        return Some(Arm::ShowUsageForTenant);
+    }
+    if upper.starts_with("EXPORT USAGE ") {
+        return Some(Arm::ExportUsage);
+    }
+    if upper == "SHOW USAGE" || upper == "SHOW USAGE;" || upper.starts_with("SHOW USAGE ") {
+        return Some(Arm::ShowUsage);
+    }
+    if upper == "SHOW QUOTA" || upper == "SHOW QUOTA;" || upper.starts_with("SHOW QUOTA ") {
+        return Some(Arm::ShowQuota);
+    }
+    if upper.starts_with("DEFINE QUOTA ") {
+        return Some(Arm::DefineQuota);
+    }
+    if upper.starts_with("DROP QUOTA ") {
+        return Some(Arm::DropQuota);
+    }
+    if upper.starts_with("SHOW QUOTAS") {
+        return Some(Arm::ShowQuotas);
+    }
+    if upper.starts_with("CREATE ORG ")
+        || upper.starts_with("ALTER ORG ")
+        || upper.starts_with("DROP ORG ")
+    {
+        return Some(Arm::OrgDdl);
+    }
+    if upper.starts_with("SHOW ORGS") {
+        return Some(Arm::ShowOrgs);
+    }
+    if upper.starts_with("SHOW MEMBERS OF ORG") {
+        return Some(Arm::ShowOrgMembers);
+    }
+    if upper.starts_with("DEFINE SCOPE ") {
+        return Some(Arm::DefineScope);
+    }
+    if upper.starts_with("DROP SCOPE ") {
+        return Some(Arm::DropScope);
+    }
+    if upper.starts_with("GRANT SCOPE ") {
+        return Some(Arm::GrantScope);
+    }
+    if upper.starts_with("REVOKE SCOPE ") {
+        return Some(Arm::RevokeScope);
+    }
+    if upper.starts_with("ALTER SCOPE ") {
+        return Some(Arm::AlterScope);
+    }
+    if upper.starts_with("SHOW MY SCOPES") {
+        return Some(Arm::ShowMyScopes);
+    }
+    if upper.starts_with("SHOW SCOPES FOR ") {
+        return Some(Arm::ShowScopesFor);
+    }
+    if upper.starts_with("RENEW SCOPE ") {
+        return Some(Arm::RenewScope);
+    }
+    if upper.starts_with("SHOW SCOPE GRANTS") {
+        return Some(Arm::ShowScopeGrants);
+    }
+    if upper.starts_with("SHOW SCOPE") {
+        return Some(Arm::ShowScope);
+    }
+    if (upper.starts_with("DESCRIBE ") && !upper.starts_with("DESCRIBE SEQUENCE"))
+        || upper.starts_with("\\D ")
+    {
+        return Some(Arm::DescribeCollection);
+    }
+    if upper.starts_with("UNDROP COLLECTION ") || upper.starts_with("UNDROP TABLE ") {
+        return Some(Arm::UndropCollection);
+    }
+    if upper == "SHOW COLLECTIONS" || upper.starts_with("SHOW COLLECTIONS") {
+        return Some(Arm::ShowCollections);
+    }
+    if upper.starts_with("SHOW INDEXES") || upper.starts_with("SHOW INDEX") {
+        return Some(Arm::ShowIndexes);
+    }
+    if parse_drop_index(sql, upper, database_id).is_some() {
+        return Some(Arm::DropIndex);
+    }
+    None
+}
+
+pub(super) fn recognizes(sql: &str, upper: &str) -> bool {
+    classify(sql, upper, DatabaseId::DEFAULT).is_some()
+}
+
 pub(super) async fn try_string(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -37,357 +270,102 @@ pub(super) async fn try_string(
     if read_only && let Some(cmd) = introspection_prefix_write(upper) {
         return Some(Err(read_only_ddl_error(cmd)));
     }
-    // Administrative introspection & audit: SHOW USERS, SHOW TENANTS, SHOW
-    // ROLES, SHOW SESSION, EXPORT AUDIT, SHOW AUDIT IN DATABASE / WHERE / LOG,
-    // SHOW GRANTS. `SHOW USERS`, `SHOW GRANTS`, and `SHOW AUDIT…` parse into
-    // typed AST variants (`AuthStmt::ShowUsers` / `ShowGrants`,
-    // `MiscStmt::ShowAuditLog`) and bare `SHOW TENANTS` into
-    // `DatabaseStmt::ShowTenants`, but the router dispatches all of them by
-    // prefix from the raw token slice, before the parse gate. `SHOW ROLES`,
-    // `SHOW SESSION`, and `EXPORT AUDIT` parse into no typed DDL variant.
-    // `SHOW SESSIONS` is excluded here (see the `session_admin::show_sessions`
-    // arm above, which is checked first) so the two never race.
-    //
-    // Audit-log truncation is rejected for every caller including superuser:
-    // entries are pruned only by the retention policy. Recognized before the
-    // parse gate across comment, case, whitespace, and `_system.audit_log`
-    // spellings so the message is uniform.
-    if super::route_tokens::is_audit_log_truncation(sql) {
-        return Some(Err(DdlError::new(
+    let arm = classify(sql, upper, database_id)?;
+    let parts: Vec<&str> = sql.split_whitespace().collect();
+    Some(match arm {
+        Arm::AuditLogTruncation => Err(DdlError::new(
             "42501",
             "audit log cannot be manually truncated. Entries are pruned automatically by the retention policy (audit_retention_days in config).",
-        )));
-    }
-    if upper.starts_with("SHOW USERS") {
-        return Some(inspect::show_users(state, identity));
-    }
-    // Exact-match only. Filtered forms (`SHOW TENANTS WITH NAME <name>`,
-    // `SHOW TENANT <ident>`) are parsed into typed variants and routed through
-    // the typed match below; a prefix match here will silently drop the filter
-    // and list every tenant.
-    if upper == "SHOW TENANTS" {
-        return Some(inspect::show_tenants(state, identity));
-    }
-    if upper == "SHOW ROLES" || upper.starts_with("SHOW ROLES ") {
-        return Some(inspect::show_roles(state, identity));
-    }
-    if upper.starts_with("SHOW SESSION") && !session_admin::matches_show_sessions(upper) {
-        return Some(inspect::show_session(identity));
-    }
-    if upper.starts_with("EXPORT AUDIT") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(inspect_audit::export_audit_log(state, identity, &parts));
-    }
-    if upper.starts_with("SHOW AUDIT IN DATABASE") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(inspect_audit::show_audit_in_database(
-            state, identity, &parts,
-        ));
-    }
-    if upper.starts_with("SHOW AUDIT WHERE") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(inspect_audit::show_audit_where(state, identity, &parts));
-    }
-    if upper.starts_with("SHOW AUDIT LOG") || upper.starts_with("SHOW AUDIT_LOG") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(inspect_audit::show_audit_log(state, identity, &parts));
-    }
-    // SHOW TRIGGER DLQ [LIMIT <n>] — dead-lettered trigger and event actions.
-    if upper.starts_with("SHOW TRIGGER DLQ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        let limit = match parts.get(3..5) {
-            Some([keyword, value]) if keyword.eq_ignore_ascii_case("LIMIT") => {
-                match value.parse::<usize>() {
-                    Ok(limit) => limit,
-                    Err(_) => {
-                        return Some(Err(DdlError::new(
-                            "42601",
-                            "syntax: SHOW TRIGGER DLQ [LIMIT <n>]",
-                        )));
+        )),
+        Arm::ShowUsers => inspect::show_users(state, identity),
+        Arm::ShowTenants => inspect::show_tenants(state, identity),
+        Arm::ShowRoles => inspect::show_roles(state, identity),
+        Arm::ShowSession => inspect::show_session(identity),
+        Arm::ExportAudit => inspect_audit::export_audit_log(state, identity, &parts),
+        Arm::ShowAuditInDatabase => inspect_audit::show_audit_in_database(state, identity, &parts),
+        Arm::ShowAuditWhere => inspect_audit::show_audit_where(state, identity, &parts),
+        Arm::ShowAuditLog => inspect_audit::show_audit_log(state, identity, &parts),
+        Arm::ShowTriggerDlq => {
+            let limit = match parts.get(3..5) {
+                Some([keyword, value]) if keyword.eq_ignore_ascii_case("LIMIT") => {
+                    match value.parse::<usize>() {
+                        Ok(limit) => limit,
+                        Err(_) => {
+                            return Some(Err(DdlError::new(
+                                "42601",
+                                "syntax: SHOW TRIGGER DLQ [LIMIT <n>]",
+                            )));
+                        }
                     }
                 }
-            }
-            _ => DEFAULT_DLQ_LIMIT,
-        };
-        return Some(inspect::show_trigger_dlq(state, identity, limit));
-    }
-    // REQUEUE TRIGGER DLQ <entry_id> — run one dead-lettered action again.
-    if upper.starts_with("REQUEUE TRIGGER DLQ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        let Some(entry_id) = parts.get(3).and_then(|id| id.parse::<u64>().ok()) else {
-            return Some(Err(DdlError::new(
-                "42601",
-                "syntax: REQUEUE TRIGGER DLQ <entry_id>",
-            )));
-        };
-        return Some(inspect::requeue_trigger_dlq(state, identity, entry_id));
-    }
-    if upper.starts_with("SHOW GRANTS") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(inspect::show_grants(state, identity, &parts));
-    }
-
-    // Impersonation & delegation: IMPERSONATE AUTH USER, STOP IMPERSONATION,
-    // DELEGATE AUTH USER, REVOKE DELEGATION, SHOW DELEGATIONS. None of these
-    // parse into any typed AST variant — the router dispatches all five by
-    // string prefix from the raw token slice, before the parse gate.
-    if upper.starts_with("IMPERSONATE AUTH USER ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(impersonation::impersonate(state, identity, &parts));
-    }
-    if upper.starts_with("STOP IMPERSONATION") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(impersonation::stop_impersonation(state, identity, &parts));
-    }
-    if upper.starts_with("DELEGATE AUTH USER ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(impersonation::delegate(state, identity, &parts));
-    }
-    if upper.starts_with("REVOKE DELEGATION ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(impersonation::revoke_delegation(state, identity, &parts));
-    }
-    if upper.starts_with("SHOW DELEGATIONS") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(impersonation::show_delegations(state, identity, &parts));
-    }
-
-    // Session management: SHOW SESSIONS, KILL SESSION, KILL USER SESSIONS,
-    // VERIFY AUDIT CHAIN. None of these parse into any typed AST variant —
-    // the router dispatches all four by string prefix from the raw token
-    // slice, before the parse gate. `SHOW SESSIONS` is matched here (before
-    // the observability `SHOW SESSION` prefix below); the
-    // `SHOW SESSION` guard below already excludes `SHOW SESSIONS` explicitly,
-    // so the two never race regardless of which is checked first.
-    if session_admin::matches_show_sessions(upper) {
-        return Some(session_admin::show_sessions(state, identity, sql));
-    }
-    if upper.starts_with("KILL SESSION ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(session_admin::kill_session(state, identity, &parts));
-    }
-    if upper.starts_with("KILL USER SESSIONS ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(session_admin::kill_user_sessions(state, identity, &parts));
-    }
-    if upper.starts_with("VERIFY AUDIT CHAIN") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(session_admin::verify_audit_chain(state, identity, &parts));
-    }
-
-    // Administrative observability: SHOW SERVER STATS / SHOW STATS / SHOW
-    // METRICS / SHOW MEMORY. None of these parse into a typed DDL AST variant —
-    // the router recognizes all four by the exact-or-trailing-space prefix
-    // from the raw SQL, before the parse gate. `SHOW SERVER STATS` and
-    // `SHOW STATS` share a handler, and `SHOW SERVER STATS` is checked first.
-    if upper == "SHOW SERVER STATS" || upper.starts_with("SHOW SERVER STATS ") {
-        return Some(observability::show_server_stats(state, identity));
-    }
-    if upper == "SHOW STATS" || upper.starts_with("SHOW STATS ") {
-        return Some(observability::show_server_stats(state, identity));
-    }
-    if upper == "SHOW METRICS" || upper.starts_with("SHOW METRICS ") {
-        return Some(observability::show_metrics(state, identity));
-    }
-    if upper == "SHOW MEMORY" || upper.starts_with("SHOW MEMORY ") {
-        return Some(observability::show_memory(state, identity));
-    }
-
-    // Permission / scope introspection: EXPLAIN PERMISSION / EXPLAIN SCOPE.
-    // Neither parses into a typed DDL AST variant — the router recognizes
-    // both by string prefix from the raw token slice, before the parse gate.
-    // The wire path reaches these full-`EXPLAIN …` statements through the
-    // DDL dispatch (native / http always; pgwire only for the non-`EXPLAIN `
-    // full-SQL dispatch). The `EXPLAIN <query>` handler strips the leading `EXPLAIN ` and never yields a
-    // `PERMISSION …` / `SCOPE …` prefix, so it is unaffected.
-    if upper.starts_with("EXPLAIN PERMISSION ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(explain_ddl::explain_permission(
-            state,
-            identity,
-            database_id,
-            &parts,
-        ));
-    }
-    if upper.starts_with("EXPLAIN SCOPE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(explain_ddl::explain_scope(state, identity, &parts));
-    }
-    // RLS visibility probe. `SELECT NODEDB_ASSERT_VISIBLE(...)` is recognized by
-    // its statement prefix, so a collection name in another statement never
-    // reaches it.
-    if upper.starts_with("SELECT NODEDB_ASSERT_VISIBLE(") {
-        return Some(explain_ddl::assert_visible(
-            state,
-            identity,
-            database_id,
-            sql,
-        ));
-    }
-
-    // Usage metering: DEFINE METERING DIMENSION, SHOW USAGE FOR TENANT, EXPORT
-    // USAGE, SHOW USAGE, SHOW QUOTA. None of these parse into a typed DDL AST
-    // variant — the router recognizes all five by string prefix from the raw
-    // token slice, before the parse gate. Guard ordering: SHOW USAGE FOR
-    // TENANT and EXPORT USAGE come before the broader SHOW USAGE.
-    if upper.starts_with("DEFINE METERING DIMENSION ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(metering_ddl::define_dimension(state, identity, &parts));
-    }
-    if upper.starts_with("SHOW USAGE FOR TENANT ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(metering_ddl::show_usage_for_tenant(state, identity, &parts));
-    }
-    if upper.starts_with("EXPORT USAGE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(metering_ddl::export_usage(state, identity, &parts));
-    }
-    if upper == "SHOW USAGE" || upper == "SHOW USAGE;" || upper.starts_with("SHOW USAGE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(metering_ddl::show_usage(state, identity, &parts));
-    }
-    if upper == "SHOW QUOTA" || upper == "SHOW QUOTA;" || upper.starts_with("SHOW QUOTA ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(metering_ddl::show_quota(state, identity, &parts));
-    }
-    // Per-scope token quotas. `SHOW QUOTAS` cannot collide with the
-    // `SHOW QUOTA ` prefix above: that guard requires a space where this one
-    // has an `S`.
-    if upper.starts_with("DEFINE QUOTA ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(quota_ddl::define_quota(state, identity, &parts).await);
-    }
-    if upper.starts_with("DROP QUOTA ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(quota_ddl::drop_quota(state, identity, &parts).await);
-    }
-    if upper.starts_with("SHOW QUOTAS") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(quota_ddl::show_quotas(state, identity, &parts));
-    }
-
-    // Organization management. None of `CREATE ORG`, `ALTER ORG`, `DROP ORG`,
-    // `SHOW ORGS`, or `SHOW MEMBERS OF ORG` parse into any typed AST variant —
-    // the router dispatches all of them by string prefix from the raw token
-    // slice, before the parse gate.
-    if upper.starts_with("CREATE ORG ")
-        || upper.starts_with("ALTER ORG ")
-        || upper.starts_with("DROP ORG ")
-    {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(org_ddl::handle_org(state, identity, &parts));
-    }
-    if upper.starts_with("SHOW ORGS") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(org_ddl::show_orgs(state, identity, &parts));
-    }
-    if upper.starts_with("SHOW MEMBERS OF ORG") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(org_ddl::show_members(state, identity, &parts));
-    }
-
-    // Scope management: DEFINE / DROP / GRANT / REVOKE / ALTER / RENEW SCOPE,
-    // SHOW MY SCOPES, SHOW SCOPES FOR, SHOW SCOPE GRANTS, SHOW SCOPE(S). None of
-    // these parse into any typed AST variant — `GRANT SCOPE` / `REVOKE SCOPE`
-    // are explicitly excluded from the typed grant parser (returning `None`),
-    // and the rest have no grammar at all — so the router
-    // dispatches all of them by string prefix from the raw token slice, before
-    // the parse gate. Guard ordering: `SHOW MY SCOPES` and `SHOW SCOPES FOR `
-    // are matched before the broader `SHOW SCOPE GRANTS` / `SHOW SCOPE` pair,
-    // and `SHOW SCOPE GRANTS` is checked before the `SHOW SCOPE` catch-all.
-    if upper.starts_with("DEFINE SCOPE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_ddl::define_scope(state, identity, &parts));
-    }
-    if upper.starts_with("DROP SCOPE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_ddl::drop_scope(state, identity, &parts));
-    }
-    if upper.starts_with("GRANT SCOPE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_ddl::grant_scope(state, identity, &parts).await);
-    }
-    if upper.starts_with("REVOKE SCOPE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_ddl::revoke_scope(state, identity, &parts).await);
-    }
-    if upper.starts_with("ALTER SCOPE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_query_ddl::alter_scope(state, identity, &parts));
-    }
-    if upper.starts_with("SHOW MY SCOPES") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_query_ddl::show_my_scopes(state, identity, &parts));
-    }
-    if upper.starts_with("SHOW SCOPES FOR ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_query_ddl::show_scopes_for(state, identity, &parts));
-    }
-    if upper.starts_with("RENEW SCOPE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_ddl::renew_scope(state, identity, &parts).await);
-    }
-    if upper.starts_with("SHOW SCOPE GRANTS") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_ddl::show_scope_grants(state, identity, &parts));
-    }
-    if upper.starts_with("SHOW SCOPE") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(scope_ddl::show_scopes(state, identity, &parts));
-    }
-
-    // Collection introspection: DESCRIBE <collection> / `\D <collection>`,
-    // UNDROP COLLECTION|TABLE, SHOW COLLECTIONS, SHOW INDEXES|INDEX. All four
-    // parse into typed `CollectionStmt` variants, but the router
-    // dispatches them by string prefix from the raw token slice, using
-    // `parts`-based name / filter extraction and the `\D` alias that the typed
-    // parser does not reproduce (`\D <coll>` never parses into
-    // `DescribeCollection`; bare `\D` parses into `ShowCollections`; the
-    // `SHOW INDEXES` typed `collection` field is `parts[2]`, not the handler's
-    // `parts[3]` filter). The string dispatch runs before the parse gate.
-    // `DESCRIBE SEQUENCE` is excluded so it falls through to the typed
-    // `DescribeSequence` arm (claimed by the sequence family).
-    if (upper.starts_with("DESCRIBE ") && !upper.starts_with("DESCRIBE SEQUENCE"))
-        || upper.starts_with("\\D ")
-    {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(collection::describe_collection(
-            state,
-            identity,
-            &parts,
-            database_id,
-        ));
-    }
-    if upper.starts_with("UNDROP COLLECTION ") || upper.starts_with("UNDROP TABLE ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(collection::undrop_collection(state, identity, &parts, database_id).await);
-    }
-    if upper == "SHOW COLLECTIONS" || upper.starts_with("SHOW COLLECTIONS") {
-        return Some(collection::show_collections(state, identity, database_id));
-    }
-    if upper.starts_with("SHOW INDEXES") || upper.starts_with("SHOW INDEX") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(collection::show_indexes(
-            state,
-            identity,
-            &parts,
-            database_id,
-        ));
-    }
-
-    // DROP [VECTOR|FULLTEXT|SPATIAL|SPARSE] INDEX [IF EXISTS] <name>.
-    // Recognized by prefix before the parse gate: only the unqualified form
-    // parses at all (into `CollectionStmt::DropIndex`), and the kind-qualified
-    // spellings the docs advertise are rejected by the SQL parser outright.
-    // Both are parsed here so every documented form reaches one handler.
-    if let Some(request) = parse_drop_index(sql, upper, database_id) {
-        if read_only {
-            return Some(Err(read_only_ddl_error("DROP INDEX")));
+                _ => DEFAULT_DLQ_LIMIT,
+            };
+            inspect::show_trigger_dlq(state, identity, limit)
         }
-        return Some(collection::drop_index(state, identity, &request).await);
-    }
-
-    None
+        Arm::RequeueTriggerDlq => {
+            let Some(entry_id) = parts.get(3).and_then(|id| id.parse::<u64>().ok()) else {
+                return Some(Err(DdlError::new(
+                    "42601",
+                    "syntax: REQUEUE TRIGGER DLQ <entry_id>",
+                )));
+            };
+            inspect::requeue_trigger_dlq(state, identity, entry_id)
+        }
+        Arm::ShowGrants => inspect::show_grants(state, identity, &parts),
+        Arm::Impersonate => impersonation::impersonate(state, identity, &parts),
+        Arm::StopImpersonation => impersonation::stop_impersonation(state, identity, &parts),
+        Arm::Delegate => impersonation::delegate(state, identity, &parts),
+        Arm::RevokeDelegation => impersonation::revoke_delegation(state, identity, &parts),
+        Arm::ShowDelegations => impersonation::show_delegations(state, identity, &parts),
+        Arm::ShowSessions => session_admin::show_sessions(state, identity, sql),
+        Arm::KillSession => session_admin::kill_session(state, identity, &parts),
+        Arm::KillUserSessions => session_admin::kill_user_sessions(state, identity, &parts),
+        Arm::VerifyAuditChain => session_admin::verify_audit_chain(state, identity, &parts),
+        Arm::ShowServerStats | Arm::ShowStats => observability::show_server_stats(state, identity),
+        Arm::ShowMetrics => observability::show_metrics(state, identity),
+        Arm::ShowMemory => observability::show_memory(state, identity),
+        Arm::ExplainPermission => {
+            explain_ddl::explain_permission(state, identity, database_id, &parts)
+        }
+        Arm::ExplainScope => explain_ddl::explain_scope(state, identity, &parts),
+        Arm::AssertVisible => explain_ddl::assert_visible(state, identity, database_id, sql),
+        Arm::DefineMeteringDimension => metering_ddl::define_dimension(state, identity, &parts),
+        Arm::ShowUsageForTenant => metering_ddl::show_usage_for_tenant(state, identity, &parts),
+        Arm::ExportUsage => metering_ddl::export_usage(state, identity, &parts),
+        Arm::ShowUsage => metering_ddl::show_usage(state, identity, &parts),
+        Arm::ShowQuota => metering_ddl::show_quota(state, identity, &parts),
+        Arm::DefineQuota => quota_ddl::define_quota(state, identity, &parts).await,
+        Arm::DropQuota => quota_ddl::drop_quota(state, identity, &parts).await,
+        Arm::ShowQuotas => quota_ddl::show_quotas(state, identity, &parts),
+        Arm::OrgDdl => org_ddl::handle_org(state, identity, &parts),
+        Arm::ShowOrgs => org_ddl::show_orgs(state, identity, &parts),
+        Arm::ShowOrgMembers => org_ddl::show_members(state, identity, &parts),
+        Arm::DefineScope => scope_ddl::define_scope(state, identity, &parts),
+        Arm::DropScope => scope_ddl::drop_scope(state, identity, &parts),
+        Arm::GrantScope => scope_ddl::grant_scope(state, identity, &parts).await,
+        Arm::RevokeScope => scope_ddl::revoke_scope(state, identity, &parts).await,
+        Arm::AlterScope => scope_query_ddl::alter_scope(state, identity, &parts),
+        Arm::ShowMyScopes => scope_query_ddl::show_my_scopes(state, identity, &parts),
+        Arm::ShowScopesFor => scope_query_ddl::show_scopes_for(state, identity, &parts),
+        Arm::RenewScope => scope_ddl::renew_scope(state, identity, &parts).await,
+        Arm::ShowScopeGrants => scope_ddl::show_scope_grants(state, identity, &parts),
+        Arm::ShowScope => scope_ddl::show_scopes(state, identity, &parts),
+        Arm::DescribeCollection => {
+            collection::describe_collection(state, identity, &parts, database_id)
+        }
+        Arm::UndropCollection => {
+            collection::undrop_collection(state, identity, &parts, database_id).await
+        }
+        Arm::ShowCollections => collection::show_collections(state, identity, database_id),
+        Arm::ShowIndexes => collection::show_indexes(state, identity, &parts, database_id),
+        Arm::DropIndex => {
+            let request = parse_drop_index(sql, upper, database_id)?;
+            if read_only {
+                return Some(Err(read_only_ddl_error("DROP INDEX")));
+            }
+            collection::drop_index(state, identity, &request).await
+        }
+    })
 }
 
 /// Parse `DROP [<KIND>] INDEX [IF EXISTS] <name>`, returning `None` when the

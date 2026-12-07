@@ -3,9 +3,9 @@
 //! A DDL statement's audit row names the user and the statement text on every
 //! client protocol, and a credential statement's text stays redacted.
 //!
-//! Native and `/v1/query` run the whole DDL router. NDJSON and WebSocket RPC
-//! run planned statements only, so `CREATE ARRAY` is their DDL. Their planner
-//! refuses `CREATE CREDENTIAL`, so no row and no secret can come from them.
+//! Native, `/v1/query`, NDJSON (`/v1/query/stream`), and WebSocket RPC all
+//! dispatch through the neutral DDL router as well as planned `CREATE ARRAY`
+//! statements. Every client protocol records user identity and redacted text.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -286,13 +286,10 @@ async fn ndjson_ddl_names_the_user_and_the_text() {
 
     let secret = "ndjson-token-3d77";
     let sql = format!("CREATE CREDENTIAL ndjson_cred (TYPE 'bearer', TOKEN '{secret}')");
-    let (_status, body) = http_post(&server, "/v1/query/stream", &sql).await;
-    assert!(body.contains("error"), "NDJSON runs no router DDL: {body}");
-    let all = all_audit_text(&server);
-    assert!(
-        !all.contains(secret),
-        "the audit log shows the secret: {all}"
-    );
+    let (status, body) = http_post(&server, "/v1/query/stream", &sql).await;
+    assert!((200..300).contains(&status), "{status}: {body}");
+    assert!(!body.contains("\"error\""), "{body}");
+    assert_credential_redacted(&server, "ndjson_cred", secret).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -307,13 +304,6 @@ async fn websocket_ddl_names_the_user_and_the_text() {
     let secret = "ws-token-61b0";
     let sql = format!("CREATE CREDENTIAL ws_cred (TYPE 'bearer', TOKEN '{secret}')");
     let answer = ws_rpc(&server, &sql).await;
-    assert!(
-        !answer["error"].is_null(),
-        "WebSocket RPC runs no router DDL: {answer}"
-    );
-    let all = all_audit_text(&server);
-    assert!(
-        !all.contains(secret),
-        "the audit log shows the secret: {all}"
-    );
+    assert!(answer["error"].is_null(), "{answer}");
+    assert_credential_redacted(&server, "ws_cred", secret).await;
 }
