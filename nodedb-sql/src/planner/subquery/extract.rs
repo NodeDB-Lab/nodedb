@@ -199,6 +199,37 @@ fn extract_recursive(
             Ok(None)
         }
 
+        // `<expr> <op> ANY|SOME|ALL (SELECT ...)` and `NOT (...)` wrapping
+        // one: rewrite as semi, anti, or scalar comparison join.
+        Expr::AnyOp { .. }
+        | Expr::AllOp { .. }
+        | Expr::UnaryOp {
+            op: ast::UnaryOperator::Not,
+            ..
+        } => {
+            let Some(quantified) = super::quantified::extract_quantified_subquery(expr)? else {
+                return Ok(Some(expr.clone()));
+            };
+            match super::quantified::plan_quantified_subquery(
+                super::quantified::QuantifiedQuery {
+                    quantified,
+                    outer,
+                    catalog,
+                    functions,
+                    temporal,
+                },
+                &mut out.in_count,
+            )? {
+                super::quantified::QuantifiedPlan::Joined(join) => {
+                    out.joins.push(*join);
+                    Ok(None)
+                }
+                super::quantified::QuantifiedPlan::Rewritten(comparison) => {
+                    extract_recursive(&comparison, out, outer, catalog, functions, temporal)
+                }
+            }
+        }
+
         // Nested parentheses.
         Expr::Nested(inner) => extract_recursive(inner, out, outer, catalog, functions, temporal),
 
