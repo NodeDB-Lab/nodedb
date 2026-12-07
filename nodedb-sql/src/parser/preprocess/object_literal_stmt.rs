@@ -33,8 +33,12 @@ pub(super) fn try_rewrite_object_literal(sql: &str) -> Result<Option<String>, Sq
     let Some(coll_end) = after_into.find(|c: char| c.is_whitespace()) else {
         return Ok(None);
     };
-    let coll_name = &after_into[..coll_end];
-    let rest = after_into[coll_end..].trim_start();
+    let Some(coll_name) = after_into.get(..coll_end) else {
+        return Ok(None);
+    };
+    let Some(rest) = after_into.get(coll_end..).map(str::trim_start) else {
+        return Ok(None);
+    };
 
     // Strip trailing semicolon before parsing.
     let obj_str = rest.trim_end_matches(';').trim_end();
@@ -63,14 +67,19 @@ fn split_trailing_returning(obj_str: &str) -> (&str, Option<&str>) {
     let Some(end) = object_literal_end(obj_str) else {
         return (obj_str, None);
     };
-    let rest = obj_str[end..].trim_start();
+    let Some(rest) = obj_str.get(end..).map(str::trim_start) else {
+        return (obj_str, None);
+    };
     let is_clause = nodedb_types::starts_with_ascii_case_insensitive(rest, KEYWORD)
-        && rest[KEYWORD.len()..]
-            .chars()
-            .next()
+        && rest
+            .get(KEYWORD.len()..)
+            .and_then(|tail| tail.chars().next())
             .is_some_and(|next| !(next.is_ascii_alphanumeric() || next == '_'));
     if is_clause {
-        (&obj_str[..end], Some(rest))
+        match obj_str.get(..end) {
+            Some(prefix) => (prefix, Some(rest)),
+            None => (obj_str, None),
+        }
     } else {
         (obj_str, None)
     }
