@@ -4,10 +4,54 @@
 //! the `WITH (crdt=...)` boolean, and `SIGNED_DELTAS` ⇒ CRDT + authenticated
 //! WAL.
 
+use nodedb_types::DatabaseId;
+
+use crate::control::security::catalog::StoredCollection;
+use crate::control::security::catalog::auth_types::object_type;
+use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::state::SharedState;
+
 use super::super::super::super::result::DdlError;
 
 pub(super) fn err(sqlstate: &str, message: String) -> DdlError {
     DdlError::new(sqlstate, message)
+}
+
+/// Require the caller to own the soft-dropped collection (or hold
+/// `Role::TenantAdmin` / superuser status) before a re-`CREATE` purges its
+/// still-recoverable storage. Applies in every `ddl_authorization` mode so even
+/// in `open` mode one user cannot destroy another user's dropped collection.
+pub(super) fn authorize_dropped_collection_replace(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    existing: &StoredCollection,
+    label: &str,
+) -> Result<(), DdlError> {
+    if identity.is_superuser || identity.has_role(&Role::TenantAdmin) {
+        return Ok(());
+    }
+    let registered_owner = state.permissions.get_owner(
+        object_type::COLLECTION,
+        database_id.as_u64(),
+        identity.tenant_id,
+        &existing.name,
+    );
+    let is_owner = registered_owner
+        .as_deref()
+        .unwrap_or(existing.owner.as_str())
+        == identity.username;
+    if is_owner {
+        return Ok(());
+    }
+    Err(err(
+        "42501",
+        format!(
+            "permission denied: only the dropped {label}'s owner, superuser, or tenant_admin can \
+             replace '{}'",
+            existing.name
+        ),
+    ))
 }
 
 /// Declare the hash-chain system columns on a strict `HASH_CHAIN` collection.
@@ -218,5 +262,89 @@ mod tests {
         assert!(!validate_name(""));
         assert!(!validate_name("events;"));
         assert!(!validate_name("orders;"));
+    }
+
+    #[test]
+    fn dropped_collection_replace_requires_owner_or_admin() {
+        use std::sync::Arc;
+
+        use crate::bridge::dispatch::Dispatcher;
+        use crate::control::security::catalog::StoredCollection;
+        use crate::control::security::identity::{
+            AuthMethod, AuthenticatedIdentity, DatabaseSet, Role,
+        };
+        use crate::control::state::SharedState;
+        use crate::types::{DatabaseId, TenantId};
+        use crate::wal::WalManager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("dropped-replace.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+
+        let tenant = TenantId::new(1);
+        let mut existing = StoredCollection::new(1, "dropped_docs", "alice");
+        existing.is_active = false;
+        let db_set = DatabaseSet::Some(smallvec::smallvec![DatabaseId::DEFAULT]);
+
+        let owner = AuthenticatedIdentity::new_regular(
+            10,
+            "alice",
+            tenant,
+            AuthMethod::Trust,
+            vec![Role::ReadWrite],
+            None,
+            db_set.clone(),
+        );
+        let stranger = AuthenticatedIdentity::new_regular(
+            11,
+            "bob",
+            tenant,
+            AuthMethod::Trust,
+            vec![Role::ReadWrite],
+            None,
+            db_set.clone(),
+        );
+        let admin = AuthenticatedIdentity::new_regular(
+            12,
+            "ta",
+            tenant,
+            AuthMethod::Trust,
+            vec![Role::TenantAdmin],
+            None,
+            db_set,
+        );
+
+        assert!(
+            super::authorize_dropped_collection_replace(
+                &state,
+                &owner,
+                DatabaseId::DEFAULT,
+                &existing,
+                "collection",
+            )
+            .is_ok()
+        );
+        let err = super::authorize_dropped_collection_replace(
+            &state,
+            &stranger,
+            DatabaseId::DEFAULT,
+            &existing,
+            "collection",
+        )
+        .expect_err("non-owner must be refused before purge");
+        assert_eq!(err.sqlstate, "42501");
+        assert!(
+            super::authorize_dropped_collection_replace(
+                &state,
+                &admin,
+                DatabaseId::DEFAULT,
+                &existing,
+                "collection",
+            )
+            .is_ok()
+        );
     }
 }
