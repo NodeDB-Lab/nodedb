@@ -121,6 +121,7 @@ fn provider_scan(rows: Vec<u8>) -> Box<PhysicalPlan> {
         rows,
         sources: Vec::new(),
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
         window_functions: Vec::new(),
@@ -141,6 +142,7 @@ fn document_scan(ctx: &mut super::helpers::TestCtx) -> Box<PhysicalPlan> {
         PhysicalPlan::Document(DocumentOp::Scan {
             collection: coll("typed_docs"),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             limit: 100,
             offset: 0,
             sort_keys: Vec::new(),

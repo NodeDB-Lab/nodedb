@@ -17,33 +17,6 @@ use crate::data::executor::handlers::columnar_read::flushed_segment::SegmentBloc
 use crate::engine::kv::KvScanParams;
 
 impl CoreLoop {
-    /// Keep the rows matching a MessagePack `Vec<ScanFilter>`.
-    ///
-    /// Empty `filter_bytes` keeps every row. A set that fails to deserialize is
-    /// an error, never an empty set: `context` names which set failed so the
-    /// caller's error says whether a policy or a query predicate was dropped.
-    pub(in crate::data::executor) fn retain_rows_matching(
-        &self,
-        docs: Vec<(String, Vec<u8>)>,
-        filter_bytes: &[u8],
-        context: &str,
-    ) -> crate::Result<Vec<(String, Vec<u8>)>> {
-        if filter_bytes.is_empty() {
-            return Ok(docs);
-        }
-
-        let filters = crate::bridge::scan_filter::decode_scan_filters(filter_bytes, context)?;
-
-        let crs = self.crs_context();
-        let mut kept = Vec::with_capacity(docs.len());
-        for (id, bytes) in docs {
-            if crate::bridge::scan_filter::ScanFilter::all_match_binary(&filters, &bytes, &crs)? {
-                kept.push((id, bytes));
-            }
-        }
-        Ok(kept)
-    }
-
     /// Whether a stored row passes the caller's row-level-security filters.
     ///
     /// `rls_filters` is the MessagePack `Vec<ScanFilter>` the planner injected;
@@ -75,9 +48,9 @@ impl CoreLoop {
                 format: "msgpack".into(),
                 detail: format!("KV raw body for an RLS check: {e}"),
             })?;
-            return Ok(ScanFilter::all_match_value(&filters, &presented, &crs)?);
+            return Ok(ScanFilter::rls_admits_value(&filters, &presented, &crs));
         }
-        Ok(ScanFilter::all_match_binary(&filters, row, &crs)?)
+        Ok(ScanFilter::rls_admits_binary(&filters, row, &crs))
     }
 
     /// Universal scan: reads from the correct engine for `collection` and

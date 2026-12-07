@@ -87,6 +87,7 @@ pub async fn resolve_shuffle_aggregate(
         group_by,
         aggregates,
         filters,
+        rls_filters,
         system_time,
         having,
         limit,
@@ -223,6 +224,7 @@ pub async fn resolve_shuffle_aggregate(
         group_by: group_by.clone(),
         aggregates: aggregates.clone(),
         filters: filters.clone(),
+        rls_filters: rls_filters.clone(),
         system_time,
     });
     let plan_bytes = plan_wire::encode(&producer_plan).map_err(|e| crate::Error::Internal {

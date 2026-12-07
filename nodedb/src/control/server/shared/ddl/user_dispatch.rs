@@ -768,6 +768,7 @@ mod tests {
         let plan = PhysicalPlan::Document(DocumentOp::Scan {
             collection: nodedb_types::QualifiedCollection::new(db, "docs"),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             limit: usize::MAX,
             offset: 0,
             sort_keys: Vec::new(),
@@ -795,11 +796,11 @@ mod tests {
         let CloneCheckedOutcome::Proceed(checked) = outcome else {
             panic!("expected Proceed capability");
         };
-        let PhysicalPlan::Document(DocumentOp::Scan { filters, .. }) = checked.plan() else {
+        let PhysicalPlan::Document(DocumentOp::Scan { rls_filters, .. }) = checked.plan() else {
             panic!("expected DocumentOp::Scan");
         };
         assert!(
-            !filters.is_empty(),
+            !rls_filters.is_empty(),
             "permission tree filter must be injected once by authorize_for_identity"
         );
     }

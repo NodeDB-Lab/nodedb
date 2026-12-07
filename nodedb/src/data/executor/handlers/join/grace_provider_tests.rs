@@ -43,6 +43,7 @@ fn bare_provider_plan(rows: Vec<u8>, spill_path: Option<String>) -> PhysicalPlan
         rows,
         sources: Vec::new(),
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
         window_functions: Vec::new(),

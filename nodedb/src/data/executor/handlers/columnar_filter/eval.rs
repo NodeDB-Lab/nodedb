@@ -27,7 +27,7 @@ pub(crate) fn eval_filters_sparse(
         if f.op == FilterOp::MatchAll {
             continue;
         }
-        if !f.clauses.is_empty() {
+        if !f.clauses.is_empty() || f.expr.is_some() {
             return None;
         }
 
@@ -126,8 +126,8 @@ pub(crate) fn eval_filters_bitmask(
         if f.op == FilterOp::MatchAll {
             continue;
         }
-        if !f.clauses.is_empty() {
-            return None; // OR clauses not supported in bitmask path
+        if !f.clauses.is_empty() || f.expr.is_some() {
+            return None; // OR clauses / expressions not supported in bitmask path
         }
 
         let (col_pos, col_type, col_data) = src.resolve_column(&f.field)?;

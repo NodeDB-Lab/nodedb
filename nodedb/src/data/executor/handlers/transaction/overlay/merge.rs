@@ -36,7 +36,7 @@ use nodedb_types::{StorageKey, Surrogate};
 
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::filter_match::matches_with_resolved_schema;
+use crate::data::executor::core_loop::filter_match::rls_then_where_with_resolved_schema;
 use crate::data::executor::handlers::transaction::overlay::Staged;
 use crate::engine::document::store::extract_index_values;
 use crate::types::{DatabaseId, TenantId, TxnId};
@@ -68,6 +68,7 @@ pub(in crate::data::executor) struct IndexOverlayMergeParams<'a> {
     pub value: &'a str,
     pub is_array: bool,
     pub case_insensitive: bool,
+    pub rls: &'a [ScanFilter],
     pub residual: &'a [ScanFilter],
     pub strict_schema: Option<&'a StrictSchema>,
 }
@@ -218,6 +219,7 @@ impl CoreLoop {
             value,
             is_array,
             case_insensitive,
+            rls,
             residual,
             strict_schema,
         } = params;
@@ -270,12 +272,13 @@ impl CoreLoop {
             self.identity_column(coll_key.0.as_u64(), coll_key.1.as_u64(), &coll_key.2);
         let crs = self.crs_context();
         let residual_matches = |row_key: &StorageKey, body: &[u8]| -> bool {
-            if residual.is_empty() {
+            if rls.is_empty() && residual.is_empty() {
                 return true;
             }
             held.check(|| {
-                matches_with_resolved_schema(
+                rls_then_where_with_resolved_schema(
                     strict_schema,
+                    rls,
                     residual,
                     row_key,
                     body,

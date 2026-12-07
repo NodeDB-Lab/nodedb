@@ -39,6 +39,7 @@ fn input_row_source(
         Some(PhysicalPlan::Query(QueryOp::ProviderScan {
             rows,
             filters,
+            rls_filters,
             projection,
             computed_columns,
             window_functions,
@@ -49,6 +50,7 @@ fn input_row_source(
             spill_path,
             ..
         })) if filters.is_empty()
+            && rls_filters.is_empty()
             && projection.is_empty()
             && computed_columns.is_empty()
             && window_functions.is_empty()

@@ -8,7 +8,7 @@
 //! timeseries row source.
 
 use crate::engine_rules::AggregateParams;
-use crate::types::{AggregateExpr, ColumnInfo, SqlDataType, SqlExpr};
+use crate::types::{AggregateExpr, ColumnInfo, Filter, FilterExpr, SqlDataType, SqlExpr};
 
 /// Aggregate functions the grouped timeseries scan accumulates.
 const NATIVE_FUNCTIONS: &[&str] = &["count", "sum", "avg", "min", "max", "ts_stddev"];
@@ -26,7 +26,11 @@ pub(super) struct NativeShape {
 pub(super) fn native_shape(p: &AggregateParams) -> Option<NativeShape> {
     // Grouping sets, input joins, and aggregates only HAVING names have no
     // grouped-scan form: its output carries every aggregate it computes.
-    if p.grouping_sets.is_some() || p.input_joins || p.hidden_aggregates {
+    if p.grouping_sets.is_some()
+        || p.input_joins
+        || p.hidden_aggregates
+        || p.filters.iter().any(has_expr_filter)
+    {
         return None;
     }
     let mut group_columns = Vec::with_capacity(p.group_by.len());
@@ -71,6 +75,20 @@ pub(super) fn native_shape(p: &AggregateParams) -> Option<NativeShape> {
             group_columns,
             bucket_interval_ms,
         })
+}
+
+/// Whether `filter` contains a general SQL expression that requires row-level evaluation.
+fn has_expr_filter(filter: &Filter) -> bool {
+    match &filter.expr {
+        FilterExpr::Expr(_) => true,
+        FilterExpr::And(items) | FilterExpr::Or(items) => items.iter().any(has_expr_filter),
+        FilterExpr::Not(inner) => has_expr_filter(inner),
+        FilterExpr::Comparison { .. }
+        | FilterExpr::InList { .. }
+        | FilterExpr::Between { .. }
+        | FilterExpr::IsNull { .. }
+        | FilterExpr::IsNotNull { .. } => false,
+    }
 }
 
 /// Whether the `time_bucket` call `key` buckets the collection's time key.

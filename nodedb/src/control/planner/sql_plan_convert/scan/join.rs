@@ -120,6 +120,7 @@ fn bitmap_hint_to_plan(hint: &BitmapHint, database_id: DatabaseId) -> Option<Box
         value: value_str,
         also: Vec::new(),
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         projection: Vec::new(),
         // The bitmap must hold every matching row, or the join drops rows
         // past the cut. The fetch is bounded by the scan byte budget alone.

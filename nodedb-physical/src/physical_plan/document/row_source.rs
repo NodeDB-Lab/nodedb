@@ -44,9 +44,12 @@ pub enum RowSource {
 )]
 pub struct DocumentPageSource {
     pub collection: QualifiedCollection,
-    /// Serialized `Vec<ScanFilter>`: the WHERE clause, ANDed with the
-    /// collection's read policy by the RLS pass.
+    /// Serialized `Vec<ScanFilter>`: the WHERE clause.
     pub filters: Vec<u8>,
+    /// Row-level security and permission-tree read filters (serialized
+    /// `Vec<ScanFilter>`), evaluated fail-closed before `filters`.
+    #[serde(default)]
+    pub rls_filters: Vec<u8>,
     /// `Current`, or the `AS OF SYSTEM TIME` cut every page reads at. Never
     /// `AllVersions`.
     pub system_time: nodedb_types::SystemTimeScope,
@@ -85,6 +88,7 @@ impl RowSource {
         RowSource::DocumentPages(DocumentPageSource {
             collection,
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             offset: 0,
             limit: None,

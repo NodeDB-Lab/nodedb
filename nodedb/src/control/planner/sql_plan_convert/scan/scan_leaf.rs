@@ -29,6 +29,7 @@ pub(super) fn kv_leaf(
         cursor: Vec::new(),
         count: limit.unwrap_or(usize::MAX),
         filters,
+        rls_filters: Vec::new(),
         // The clone-source merge keys tombstone suppression on the row key.
         // The response shaper projects by output schema. Computed columns
         // evaluate per row on the Data Plane.

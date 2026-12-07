@@ -41,7 +41,7 @@ pub(crate) async fn build_search(
     };
     // The metadata filter fills the residual-filter slot a SQL `WHERE`
     // fills, so it narrows the candidates before the top-k cut.
-    let rls_filters = match fields.filters.as_deref() {
+    let filters = match fields.filters.as_deref() {
         Some(bytes) => super::vector_filter::residual_filters(ctx, collection, bytes)?,
         None => Vec::new(),
     };
@@ -57,7 +57,8 @@ pub(crate) async fn build_search(
         metric: DistanceMetric::L2,
         filter_bitmap,
         field_name,
-        rls_filters,
+        rls_filters: Vec::new(),
+        filters,
         inline_prefilter_plan: None,
         // The native protocol carries primitive top_k / ef_search fields
         // directly; advanced ANN tuning (quantization, oversample, target
@@ -186,6 +187,7 @@ pub(crate) async fn build_multi_search(
         ef_search,
         filter_bitmap: None,
         rls_filters: Vec::new(),
+        filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
     }))
 }

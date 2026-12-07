@@ -49,31 +49,39 @@ impl CoreLoop {
             database_id: side.database_id,
             tenant_id: side.tenant_id,
             collection: side.collection,
-            filters: &[
-                FilterSet {
-                    bytes: side.rls_filters,
-                    context: "RLS filter (join side)",
-                },
-                FilterSet {
-                    bytes: side.scan_filters,
-                    context: "join side predicate",
-                },
-            ],
+            rls_filters: side.rls_filters,
+            filters: &[FilterSet {
+                bytes: side.scan_filters,
+                context: "join side predicate",
+            }],
             budget_bytes: side.budget_bytes,
             deadline: side.deadline,
         })
     }
 
-    /// Apply a join side's policy filters and its own `WHERE` predicates to
-    /// rows a sub-plan already produced.
+    /// Apply a join side's policy filters (fail-closed) and its own `WHERE`
+    /// predicates to rows a sub-plan already produced.
     fn retain_join_side_rows(
         &self,
         docs: Vec<(String, Vec<u8>)>,
         rls_filters: &[u8],
         scan_filters: &[u8],
     ) -> crate::Result<Vec<(String, Vec<u8>)>> {
-        let kept = self.retain_rows_matching(docs, rls_filters, "RLS filter (join side)")?;
-        self.retain_rows_matching(kept, scan_filters, "join side predicate")
+        use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
+
+        if rls_filters.is_empty() && scan_filters.is_empty() {
+            return Ok(docs);
+        }
+        let rls = decode_scan_filters(rls_filters, "RLS filter (join side)")?;
+        let scan = decode_scan_filters(scan_filters, "join side predicate")?;
+        let crs = self.crs_context();
+        let mut kept = Vec::with_capacity(docs.len());
+        for (id, bytes) in docs {
+            if ScanFilter::rls_then_where_binary(&rls, &scan, &bytes, &crs)? {
+                kept.push((id, bytes));
+            }
+        }
+        Ok(kept)
     }
 }
 

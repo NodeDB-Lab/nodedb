@@ -39,6 +39,7 @@ pub(in crate::data::executor) struct AccumulateGroupsParams<'a> {
     pub group_by: &'a [GroupKeySpec],
     pub aggregates: &'a [AggregateSpec],
     pub filters: &'a [u8],
+    pub rls_filters: &'a [u8],
     pub sub_group_by: &'a [String],
     pub sub_aggregates: &'a [AggregateSpec],
     /// Database this accumulation charges memory reservations against.
@@ -70,16 +71,19 @@ impl CoreLoop {
             group_by,
             aggregates,
             filters,
+            rls_filters,
             sub_group_by,
             sub_aggregates,
             database_id,
             tenant_id,
             deadline,
         } = params;
+        let rls_predicates =
+            crate::bridge::scan_filter::decode_scan_filters(rls_filters, "aggregate RLS filter")?;
         let filter_predicates =
             crate::bridge::scan_filter::decode_scan_filters(filters, "aggregate WHERE filter")?;
 
-        let use_field_index = filter_predicates.len() + group_by.len() >= 2;
+        let use_field_index = rls_predicates.len() + filter_predicates.len() + group_by.len() >= 2;
         let need_sub = !sub_group_by.is_empty() && !sub_aggregates.is_empty();
         // Sub-group keys are still plain column names; lift them to bare-column
         // specs so the sub-key uses the identical `build_group_key` encoding.
@@ -133,7 +137,8 @@ impl CoreLoop {
                 let (outer_key, outer_values) = if use_field_index {
                     let idx = msgpack_scan::FieldIndex::build(value, 0)
                         .unwrap_or_else(msgpack_scan::FieldIndex::empty);
-                    match ScanFilter::all_match_binary_indexed(
+                    match ScanFilter::rls_then_where_binary_indexed(
+                        &rls_predicates,
                         &filter_predicates,
                         value,
                         &idx,
@@ -155,7 +160,12 @@ impl CoreLoop {
                         }
                     }
                 } else {
-                    match ScanFilter::all_match_binary(&filter_predicates, value, &crs) {
+                    match ScanFilter::rls_then_where_binary(
+                        &rls_predicates,
+                        &filter_predicates,
+                        value,
+                        &crs,
+                    ) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(e) => {

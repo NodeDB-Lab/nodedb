@@ -44,6 +44,7 @@ pub(in crate::data::executor) struct PartialAggregateStateParams<'a> {
     pub group_by: &'a [GroupKeySpec],
     pub aggregates: &'a [AggregateSpec],
     pub filters: &'a [u8],
+    pub rls_filters: &'a [u8],
 }
 
 impl CoreLoop {
@@ -64,6 +65,7 @@ impl CoreLoop {
             group_by,
             aggregates,
             filters,
+            rls_filters,
         } = params;
         // The rows come from the input sub-plan when present, else from a
         // per-shard scan of the named collection. Both read exactly as
@@ -84,7 +86,7 @@ impl CoreLoop {
                 };
                 self.input_docs(task, &scan)
             }
-            None => self.scan_for_aggregate(task, tid, collection),
+            None => self.scan_for_aggregate(task, tid, collection, rls_filters),
         };
         let docs = match docs {
             Ok(docs) => docs,
@@ -99,6 +101,7 @@ impl CoreLoop {
                 group_by,
                 aggregates,
                 filters,
+                rls_filters,
                 sub_group_by: &[],
                 sub_aggregates: &[],
                 database_id: task.request.database_id,

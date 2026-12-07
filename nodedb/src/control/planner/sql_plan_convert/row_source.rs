@@ -92,6 +92,7 @@ pub(super) fn lower_row_source(
             return Ok(RowSource::DocumentPages(DocumentPageSource {
                 collection: nodedb_types::QualifiedCollection::new(ctx.database_id, collection),
                 filters: super::filter::serialize_filters(filters)?,
+                rls_filters: Vec::new(),
                 system_time,
                 offset: *offset,
                 limit: *limit,

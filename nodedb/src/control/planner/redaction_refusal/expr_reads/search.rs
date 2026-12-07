@@ -38,21 +38,21 @@ pub(super) fn text_reads(op: &TextOp, out: &mut NodeReads) -> crate::Result<()> 
 
 pub(super) fn vector_reads(op: &VectorOp, out: &mut NodeReads) -> crate::Result<()> {
     match op {
-        // The statement's `WHERE` conjuncts ride in `rls_filters`. The check
-        // runs before the read policy joins them there.
+        // The statement's `WHERE` conjuncts ride in `filters` (`rls_filters`
+        // holds only security-boundary predicates injected later).
         VectorOp::Search {
             field_name,
             payload_filters,
-            rls_filters,
+            filters,
             ..
         } => {
-            out.filter_bytes(rls_filters)?;
+            out.filter_bytes(filters)?;
             out.field(field_name, Clause::Sort);
             for atom in payload_filters {
                 out.field(atom.field(), Clause::Filter);
             }
         }
-        VectorOp::MultiSearch { rls_filters, .. } => out.filter_bytes(rls_filters)?,
+        VectorOp::MultiSearch { filters, .. } => out.filter_bytes(filters)?,
         // The sparse search's `WHERE` conjuncts ride in `filters`.
         VectorOp::SparseSearch {
             field_name,

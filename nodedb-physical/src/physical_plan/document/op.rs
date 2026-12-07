@@ -200,6 +200,10 @@ pub enum DocumentOp {
         sort_keys: Vec<crate::physical_plan::SortKeySpec>,
         /// Filter predicates serialized as JSON.
         filters: Vec<u8>,
+        /// Row-level security and permission-tree read filters (serialized
+        /// `Vec<ScanFilter>`), evaluated fail-closed before `filters`.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         distinct: bool,
         projection: Vec<String>,
         /// Serialized `Vec<ComputedColumn>`.
@@ -383,6 +387,10 @@ pub enum DocumentOp {
         also: Vec<IndexProbe>,
         /// Remaining post-filters (serialized `Vec<ScanFilter>`).
         filters: Vec<u8>,
+        /// Row-level security and permission-tree read filters (serialized
+        /// `Vec<ScanFilter>`), evaluated fail-closed before `filters`.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         /// Column names to include in each row (empty = all fields).
         projection: Vec<String>,
         limit: usize,

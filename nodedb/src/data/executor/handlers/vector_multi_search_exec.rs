@@ -37,6 +37,7 @@ impl CoreLoop {
             ef_search,
             filter_bitmap,
             rls_filters,
+            filters,
             system_time,
         } = params;
         debug!(core = self.core_id, %collection, top_k, "vector multi-search");
@@ -44,6 +45,37 @@ impl CoreLoop {
             Ok(cut) => cut,
             Err(e) => return self.response_error(task, e),
         };
+        let rls: Vec<nodedb_query::scan_filter::ScanFilter> = if rls_filters.is_empty() {
+            Vec::new()
+        } else {
+            match zerompk::from_msgpack(rls_filters) {
+                Ok(f) => f,
+                Err(e) => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!("vector multi-search rls filter decode: {e}"),
+                        },
+                    );
+                }
+            }
+        };
+        let residual: Vec<nodedb_query::scan_filter::ScanFilter> = if filters.is_empty() {
+            Vec::new()
+        } else {
+            match zerompk::from_msgpack(filters) {
+                Ok(f) => f,
+                Err(e) => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!("vector multi-search residual filter decode: {e}"),
+                        },
+                    );
+                }
+            }
+        };
+        let any_filter = !rls.is_empty() || !residual.is_empty();
 
         let database_id = task.request.database_id.as_u64();
         let db = nodedb_types::DatabaseId::new(database_id);
@@ -52,9 +84,9 @@ impl CoreLoop {
         // A named-field key looks like `"{collection}:{field_name}"` in the String part.
         let field_prefix = format!("{collection}:");
 
-        // Over-fetch when RLS is active so the CP-side post-filter has
-        // headroom to still return `top_k` after rejecting candidates.
-        let fetch_k = super::vector_search_window::first_window(top_k, !rls_filters.is_empty());
+        // Over-fetch when RLS or residual filters are active so post-filtering
+        // has headroom to return `top_k` after rejecting candidates.
+        let fetch_k = super::vector_search_window::first_window(top_k, any_filter);
 
         // Each searched field: its name, its collection, and its hits.
         let mut fields: Vec<FieldHits<'_>> = Vec::new();
@@ -110,7 +142,8 @@ impl CoreLoop {
         }
 
         // A historical read sees committed rows only, never staged ones.
-        if let Some(txn_id) = task.request.txn_id.filter(|_| cut.merge_overlay)
+        let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
+        if let Some(txn_id) = overlay_txn
             && let Err(e) = self.merge_multi_search_overlay(
                 MultiOverlay {
                     txn_id,
@@ -140,7 +173,7 @@ impl CoreLoop {
             return self.response_error(task, ErrorCode::NotFound);
         }
 
-        let attach = !rls_filters.is_empty();
+        let attach = any_filter;
         let hits: crate::Result<Vec<VectorSearchHit>> = if fields.len() == 1 {
             // Single field: its own ranking.
             fields
@@ -168,7 +201,8 @@ impl CoreLoop {
                         .collect()
                 })
                 .collect();
-            reciprocal_rank_fusion(&ranked_lists, None, top_k)
+            let rrf_k = if any_filter { fetch_k } else { top_k };
+            reciprocal_rank_fusion(&ranked_lists, None, rrf_k)
                 .into_iter()
                 .map(|f| {
                     let hit = VectorSearchHit {
@@ -181,10 +215,22 @@ impl CoreLoop {
                 })
                 .collect()
         };
-        let hits = match hits {
+        let mut hits = match hits {
             Ok(hits) => hits,
             Err(e) => return self.response_error(task, e),
         };
+        if any_filter
+            && overlay_txn.is_none()
+            && let Err(e) = super::vector_search_window::keep_passing(
+                &mut hits,
+                &rls,
+                &residual,
+                &self.crs_context(),
+                top_k,
+            )
+        {
+            return self.response_error(task, e);
+        }
         if let Some(ref m) = self.metrics {
             m.record_vector_search(0);
             m.record_query_by_engine("vector");

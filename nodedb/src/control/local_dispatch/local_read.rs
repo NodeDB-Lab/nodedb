@@ -36,6 +36,7 @@ impl LocalRead {
             LocalRead::DocumentScan { collection } => PhysicalPlan::Document(DocumentOp::Scan {
                 collection,
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 limit: usize::MAX,
                 offset: 0,
                 sort_keys: Vec::new(),

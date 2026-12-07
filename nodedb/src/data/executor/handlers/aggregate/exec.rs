@@ -28,6 +28,7 @@ pub(in crate::data::executor) struct AggregateExecInputs<'a> {
     pub group_by: &'a [GroupKeySpec],
     pub aggregates: &'a [AggregateSpec],
     pub filters: &'a [u8],
+    pub rls_filters: &'a [u8],
     pub having: &'a [u8],
     pub limit: usize,
     pub sub_group_by: &'a [String],
@@ -50,6 +51,7 @@ impl CoreLoop {
             group_by,
             aggregates,
             filters,
+            rls_filters,
             having,
             limit,
             sub_group_by,
@@ -101,6 +103,7 @@ impl CoreLoop {
                         group_by,
                         aggregates,
                         filters,
+                        rls_filters,
                         having,
                         limit,
                         grouping_sets,
@@ -117,6 +120,7 @@ impl CoreLoop {
                     group_by,
                     aggregates,
                     filters,
+                    rls_filters,
                     having,
                     limit,
                     sub_group_by,
@@ -128,7 +132,7 @@ impl CoreLoop {
 
         // ROLLUP / CUBE / GROUPING SETS: one scan, one pass per set.
         if !grouping_sets.is_empty() {
-            let docs = match self.scan_for_aggregate(task, tid, collection) {
+            let docs = match self.scan_for_aggregate(task, tid, collection, rls_filters) {
                 Ok(docs) => docs,
                 Err(resp) => return *resp,
             };
@@ -140,6 +144,7 @@ impl CoreLoop {
                     group_by,
                     aggregates,
                     filters,
+                    rls_filters,
                     having,
                     limit,
                     grouping_sets,
@@ -148,8 +153,8 @@ impl CoreLoop {
             );
         }
 
-        // Fast path: incremental aggregate cache.
-        if filters.is_empty() && having.is_empty() {
+        // Fast path: incremental aggregate cache (only when unfiltered + no RLS).
+        if rls_filters.is_empty() && filters.is_empty() && having.is_empty() {
             let cache_key = aggregate_cache_key(AggregateCacheKeyInputs {
                 database_id: task.request.database_id.as_u64(),
                 tid,
@@ -186,6 +191,7 @@ impl CoreLoop {
         // (expression-evaluating) path below.
         if group_by.len() == 1
             && group_by.iter().all(|s| s.field.is_some())
+            && rls_filters.is_empty()
             && filters.is_empty()
             && having.is_empty()
             && aggregates.len() == 1
@@ -230,7 +236,7 @@ impl CoreLoop {
         }
 
         // Streaming aggregation over a per-shard collection scan.
-        let docs = match self.scan_for_aggregate(task, tid, collection) {
+        let docs = match self.scan_for_aggregate(task, tid, collection, rls_filters) {
             Ok(docs) => docs,
             Err(resp) => return *resp,
         };
@@ -242,6 +248,7 @@ impl CoreLoop {
             group_by,
             aggregates,
             filters,
+            rls_filters,
             having,
             limit,
             sub_group_by,
@@ -305,6 +312,7 @@ mod tests {
                 filter_bitmap: None,
                 field_name: String::new(),
                 rls_filters: Vec::new(),
+                filters: Vec::new(),
                 inline_prefilter_plan: None,
                 ann_options: Default::default(),
                 skip_payload_fetch: false,
@@ -354,6 +362,7 @@ mod tests {
             group_by: &[],
             aggregates,
             filters: &[],
+            rls_filters: &[],
             having: &[],
             limit: usize::MAX,
             sub_group_by: &[],

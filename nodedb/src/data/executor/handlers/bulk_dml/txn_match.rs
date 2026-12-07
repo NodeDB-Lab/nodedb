@@ -83,11 +83,25 @@ impl CoreLoop {
         filters: &[ScanFilter],
         system_as_of: Option<i64>,
     ) -> crate::Result<Vec<(StorageKey, Vec<u8>)>> {
+        self.txn_matching_rows_with_rls(txn_id, coll_key, &[], filters, system_as_of)
+    }
+
+    /// Variant of [`Self::txn_matching_rows`] evaluating `rls` fail-closed
+    /// before user `filters`.
+    pub(in crate::data::executor) fn txn_matching_rows_with_rls(
+        &self,
+        txn_id: TxnId,
+        coll_key: &(DatabaseId, TenantId, String),
+        rls: &[ScanFilter],
+        filters: &[ScanFilter],
+        system_as_of: Option<i64>,
+    ) -> crate::Result<Vec<(StorageKey, Vec<u8>)>> {
         let (database_id, tenant, collection) = coll_key;
         let (database_id, tid) = (database_id.as_u64(), tenant.as_u64());
         let collection = collection.as_str();
         let crs = self.crs_context();
-        let raw_matches = self.strict_aware_matcher(database_id, tid, collection, filters, &crs);
+        let raw_matches =
+            self.strict_aware_rls_where_matcher(database_id, tid, collection, rls, filters, &crs);
         let held = HeldEvalError::default();
         let matches = |row_key: &StorageKey, body: &[u8]| held.check(|| raw_matches(row_key, body));
         let mut rows = self.rows_where_at(database_id, tid, collection, system_as_of, &matches)?;

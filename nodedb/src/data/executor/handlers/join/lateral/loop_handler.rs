@@ -25,6 +25,7 @@ pub struct LateralLoopParams<'a> {
     pub outer_alias: &'a str,
     pub inner_collection: &'a str,
     pub inner_filters: &'a [u8],
+    pub inner_rls_filters: &'a [u8],
     /// ORDER BY terms for each outer row's inner rows.
     pub inner_order_by: &'a [nodedb_physical::physical_plan::SortKeySpec],
     /// Maximum inner rows per outer row.
@@ -85,6 +86,9 @@ impl CoreLoop {
             Ok(filters) => filters,
             Err(e) => return self.response_error(p.task, e),
         };
+        if let Err(e) = decode_scan_filters(p.inner_rls_filters, "LATERAL inner RLS filter") {
+            return self.response_error(p.task, e);
+        }
 
         let inner_computed = match decode_inner_computed(p.inner_computed) {
             Ok(columns) => columns,
@@ -147,6 +151,7 @@ impl CoreLoop {
                         p.task.request.database_id,
                         p.inner_collection,
                         filter_bytes,
+                        p.inner_rls_filters.to_vec(),
                         order_by,
                         p.inner_limit,
                         p.inner_system_time,

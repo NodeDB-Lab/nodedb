@@ -30,6 +30,7 @@ impl CoreLoop {
             filter_bitmap,
             field_name,
             rls_filters,
+            filters,
             inline_prefilter_plan,
             ann_options,
             skip_payload_fetch,
@@ -40,14 +41,14 @@ impl CoreLoop {
             Ok(cut) => cut,
             Err(e) => return self.response_error(task, e),
         };
-        // RLS requires body fetch regardless of projection. If RLS filters are
-        // active, ignore the skip flag and record why at debug level.
-        let skip_payload_fetch = if skip_payload_fetch && !rls_filters.is_empty() {
+        let has_residual_bytes = !rls_filters.is_empty() || !filters.is_empty();
+        // RLS and residual WHERE require body fetch regardless of projection.
+        let skip_payload_fetch = if skip_payload_fetch && has_residual_bytes {
             debug!(
                 core = self.core_id,
                 %collection,
-                reason = "rls",
-                "skip_payload_fetch suppressed: RLS filters present"
+                reason = "rls_or_filter",
+                "skip_payload_fetch suppressed: RLS or WHERE filters present"
             );
             false
         } else {
@@ -107,6 +108,11 @@ impl CoreLoop {
             };
         // An index with no base rows still answers a transaction's own staged
         // rows: the merge ranks them over an empty base result.
+        let staged_top_k = if has_residual_bytes {
+            usize::MAX
+        } else {
+            top_k
+        };
         let staged_only = |core: &Self, txn_id| {
             core.search_overlay_only(
                 task,
@@ -118,7 +124,7 @@ impl CoreLoop {
                     field_name,
                     query_vector,
                     metric,
-                    top_k,
+                    top_k: staged_top_k,
                     filter_bitmap,
                     payload_filters,
                 },
@@ -166,16 +172,29 @@ impl CoreLoop {
             }
         }
 
-        // A residual filter starts from a wider window, and `rank_window`
-        // widens it until `top_k` candidates pass the filter. Rerank breadth
-        // is the collection's concern: `breadth.oversample` reaches it.
-        let fetch_k = super::vector_search_window::first_window(top_k, !rls_filters.is_empty());
-        // The Control Plane encoded these bytes. Bytes that do not decode
-        // fail the search: ranking without the filter cannot size the window.
-        let residual: Vec<nodedb_query::scan_filter::ScanFilter> = if rls_filters.is_empty() {
+        // A residual or RLS filter starts from a wider window, and `rank_window`
+        // widens it until `top_k` candidates pass. Rerank breadth is the
+        // collection's concern: `breadth.oversample` reaches it.
+        let fetch_k = super::vector_search_window::first_window(top_k, has_residual_bytes);
+        let rls: Vec<nodedb_query::scan_filter::ScanFilter> = if rls_filters.is_empty() {
             Vec::new()
         } else {
             match zerompk::from_msgpack(rls_filters) {
+                Ok(filters) => filters,
+                Err(e) => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!("vector search rls filter decode: {e}"),
+                        },
+                    );
+                }
+            }
+        };
+        let residual: Vec<nodedb_query::scan_filter::ScanFilter> = if filters.is_empty() {
+            Vec::new()
+        } else {
+            match zerompk::from_msgpack(filters) {
                 Ok(filters) => filters,
                 Err(e) => {
                     return self.response_error(
@@ -291,7 +310,7 @@ impl CoreLoop {
         // `skip_payload_fetch`) also attaches bodies: the response translator
         // flattens their fields into the hit for column projection. The
         // pure-vector fast path fetches no body.
-        let attach = !skip_payload_fetch || !rls_filters.is_empty();
+        let attach = !skip_payload_fetch || has_residual_bytes;
         let window_residual: std::borrow::Cow<'_, [nodedb_query::scan_filter::ScanFilter]> =
             if body_payload.is_empty() {
                 std::borrow::Cow::Borrowed(&residual)
@@ -301,8 +320,18 @@ impl CoreLoop {
         // Outside a transaction the filter drops candidates here, so they
         // carry only the fields it reads. A transaction's hits keep whole
         // bodies for the Control Plane to filter after the staged merge.
-        let filter_columns = (attach && !window_residual.is_empty() && overlay_txn.is_none())
-            .then(|| nodedb_query::scan_filter::ScanFilter::referenced_fields(&window_residual));
+        let filter_columns = (attach
+            && (!rls.is_empty() || !window_residual.is_empty())
+            && overlay_txn.is_none())
+        .then(|| {
+            let mut cols = nodedb_query::scan_filter::ScanFilter::referenced_fields(&rls);
+            for col in nodedb_query::scan_filter::ScanFilter::referenced_fields(&window_residual) {
+                if !cols.contains(&col) {
+                    cols.push(col);
+                }
+            }
+            cols
+        });
         let window = self.rank_window(
             &SearchWindow {
                 collection: collection_ref,
@@ -321,6 +350,7 @@ impl CoreLoop {
                 at: cut.at,
                 filter_columns: filter_columns.as_deref(),
             },
+            &rls,
             &window_residual,
             top_k,
             fetch_k,
@@ -331,38 +361,53 @@ impl CoreLoop {
             Ok(window) => window,
             Err(e) => return self.response_error(task, e),
         };
-        // The payload predicates evaluated against bodies drop the hits whose
-        // body fails them. A pure-vector projection then returns no body.
+        // Evaluate RLS fail-closed BEFORE `body_payload`, propagating genuine
+        // expression errors on RLS-visible hits.
         if !body_payload.is_empty() {
             let crs = self.crs_context();
-            hits.retain(|hit| {
-                hit.body.as_deref().is_some_and(|body| {
-                    nodedb_query::scan_filter::ScanFilter::all_match_binary(
-                        &body_payload,
-                        body,
-                        &crs,
-                    )
-                    .unwrap_or(false)
-                })
-            });
-            if !attach {
-                for hit in &mut hits {
-                    hit.body = None;
+            let mut kept = Vec::with_capacity(hits.len());
+            for mut hit in hits.drain(..) {
+                let pass = match hit.body.as_deref() {
+                    Some(body) => {
+                        match nodedb_query::scan_filter::ScanFilter::rls_then_where_binary(
+                            &rls,
+                            &body_payload,
+                            body,
+                            &crs,
+                        ) {
+                            Ok(matched) => matched,
+                            Err(e) => return self.response_error(task, e),
+                        }
+                    }
+                    None => false,
+                };
+                if pass {
+                    if !attach {
+                        hit.body = None;
+                    }
+                    kept.push(hit);
                 }
             }
+            hits = kept;
         }
-        // A residual filter keeps its passing hits and the nearest `top_k` of
-        // them here, outside a transaction. Inside one, the staged rows merge
-        // in first and the Control Plane applies the filter to the union.
-        let truncate_to = if residual.is_empty() || overlay_txn.is_some() {
-            if residual.is_empty() { top_k } else { fetch_k }
-        } else {
-            super::vector_search_window::keep_passing(
+        // Outside a transaction, enforce `rls_then_where_binary` and keep the
+        // nearest `top_k` survivors. Inside a transaction, staged overlay merges
+        // first (removing tombstones) and Control Plane `admit_hits` filters.
+        let truncate_to = if (!rls.is_empty() || !residual.is_empty()) && overlay_txn.is_some() {
+            let _ = fetch_k;
+            usize::MAX
+        } else if !rls.is_empty() || !residual.is_empty() {
+            if let Err(e) = super::vector_search_window::keep_passing(
                 &mut hits,
+                &rls,
                 &residual,
                 &self.crs_context(),
                 top_k,
-            );
+            ) {
+                return self.response_error(task, e);
+            }
+            top_k
+        } else {
             top_k
         };
         // The hits that passed the filter carry whole bodies.

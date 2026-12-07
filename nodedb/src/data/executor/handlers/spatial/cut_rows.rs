@@ -58,6 +58,7 @@ impl CoreLoop {
                 database_id,
                 tenant_id: tid,
                 collection,
+                rls_filters: &[],
                 filters: &[],
                 budget_bytes,
                 deadline,

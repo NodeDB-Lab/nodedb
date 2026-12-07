@@ -43,19 +43,6 @@ impl RlsCtx<'_> {
         get_rls(self.store, self.tenant_id, collection.as_str(), self.auth)
     }
 
-    /// AND the collection's read policy into a scan-style pushdown slot.
-    pub(super) fn merge_into(
-        &self,
-        collection: &nodedb_types::QualifiedCollection,
-        filters: &mut Vec<u8>,
-    ) -> crate::Result<()> {
-        let rls = self.read_filters(collection)?;
-        if !rls.is_empty() {
-            merge_filters(filters, &rls)?;
-        }
-        Ok(())
-    }
-
     /// AND the collection's read policy into a post-fetch slot. The slot can
     /// already hold the statement's own WHERE predicates (a vector search
     /// carries them there), so the policy joins them and never replaces them.

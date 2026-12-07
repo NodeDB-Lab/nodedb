@@ -134,10 +134,13 @@ impl CoreLoop {
         let txn_schema = self.columnar_txn_schema(coll_key, Some(txn_id))?;
         let schema = txn_schema.as_ref();
 
-        // A division/modulo-by-zero in an attribute or row-level filter is
-        // WHERE-shaped: it fails the whole scan, same as
-        // `handlers::spatial`'s direct `matches_value` calls.
+        // Evaluate RLS fail-closed BEFORE geometry extraction, SRID checks,
+        // and attribute filters; attr_filters errors fail the scan only on
+        // RLS-visible rows.
         let row_matches = |doc: &Value| -> crate::Result<bool> {
+            if !ScanFilter::rls_admits_value(row_level_filters, doc, &crs) {
+                return Ok(false);
+            }
             let Some(doc_geom) = extract_geometry(doc, field, &crs)? else {
                 return Ok(false);
             };
@@ -147,8 +150,7 @@ impl CoreLoop {
             {
                 return Ok(false);
             }
-            Ok(ScanFilter::all_match_value(attr_filters, doc, &crs)?
-                && ScanFilter::all_match_value(row_level_filters, doc, &crs)?)
+            Ok(ScanFilter::all_match_value(attr_filters, doc, &crs)?)
         };
 
         // Surrogates already represented in the base result.

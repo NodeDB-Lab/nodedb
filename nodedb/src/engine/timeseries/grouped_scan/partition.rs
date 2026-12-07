@@ -30,13 +30,14 @@ const SITE: &str = "timeseries_grouped_scan";
 /// Aggregate from a columnar memtable with GROUP BY + optional time_bucket.
 ///
 /// `Ok(None)` when a GROUP BY or aggregate column is not in the memtable's
-/// schema. `Err` when a predicate in `filters` cannot be lowered onto the
-/// typed columns: the caller fails the statement rather than aggregating
-/// rows the predicate never excluded.
+/// schema. `Err` when a WHERE predicate in `filters` cannot be lowered onto the
+/// typed columns on a partition with RLS-admitted rows. `rls_filters` evaluates
+/// fail-closed FIRST before `filters`.
 pub fn aggregate_memtable(
     mt: &ColumnarMemtable,
     group_by: &[String],
     aggregates: &[(String, String)],
+    rls_filters: &[ScanFilter],
     filters: &[ScanFilter],
     time_range: (i64, i64),
     bucket_interval_ms: i64,
@@ -59,8 +60,9 @@ pub fn aggregate_memtable(
         .collect();
     let sym_lookup = |col_idx: usize| mt.symbol_dict(col_idx);
 
-    let mut mask = if !filters.is_empty() {
-        grouped_filter::eval_filters_to_bitmask(
+    let mut mask = if !rls_filters.is_empty() || !filters.is_empty() {
+        grouped_filter::eval_rls_then_where_bitmask(
+            rls_filters,
             filters,
             &schema.columns,
             &col_refs,
@@ -113,6 +115,7 @@ pub struct PartitionAggParams<'a> {
     pub partition_dir: &'a Path,
     pub group_by: &'a [String],
     pub aggregates: &'a [(String, String)],
+    pub rls_filters: &'a [ScanFilter],
     pub filters: &'a [ScanFilter],
     pub time_range: (i64, i64),
     pub needed_columns: &'a [String],
@@ -277,15 +280,15 @@ pub fn aggregate_partition(p: PartitionAggParams<'_>) -> crate::Result<Option<Gr
         m
     };
 
-    // Apply predicate filters. A predicate the bitmask evaluator cannot
-    // lower fails the partition, and with it the statement.
-    if !p.filters.is_empty() {
+    // Apply RLS fail-closed FIRST, then user WHERE filters with `?`.
+    if !p.rls_filters.is_empty() || !p.filters.is_empty() {
         let col_refs_tmp: Vec<Option<&ColumnData>> = col_data.iter().map(|c| c.as_ref()).collect();
         let sym_lookup_tmp =
             |col_idx: usize| -> Option<&nodedb_types::timeseries::SymbolDictionary> {
                 sym_dicts.get(&col_idx)
             };
-        let filter_mask = grouped_filter::eval_filters_to_bitmask(
+        let filter_mask = grouped_filter::eval_rls_then_where_bitmask(
+            p.rls_filters,
             p.filters,
             &schema.columns,
             &col_refs_tmp,
@@ -496,6 +499,7 @@ mod tests {
             partition_dir: dir,
             group_by: &[],
             aggregates: &[("count".to_string(), "*".to_string())],
+            rls_filters: &[],
             filters: &[],
             time_range: (0, i64::MAX),
             needed_columns: &[],

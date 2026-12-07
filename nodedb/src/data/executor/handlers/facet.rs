@@ -24,6 +24,8 @@ pub(in crate::data::executor) struct FacetCountsParams<'a> {
     pub collection: &'a str,
     /// Serialized `Vec<ScanFilter>` predicates (MessagePack).
     pub filter_bytes: &'a [u8],
+    /// Row-level-security and permission-tree filters (MessagePack).
+    pub rls_bytes: &'a [u8],
     pub fields: &'a [String],
     /// Values per facet field, `0` for every value.
     pub limit_per_facet: usize,
@@ -51,6 +53,7 @@ impl CoreLoop {
             tid,
             collection,
             filter_bytes,
+            rls_bytes,
             fields,
             limit_per_facet,
             system_time,
@@ -72,7 +75,12 @@ impl CoreLoop {
             .filter(|_| system_time.merges_txn_overlay());
         let reads_current_state = system_as_of.is_none() && overlay_txn.is_none();
 
-        // Step 1: Evaluate filter predicate once → set of matching document IDs.
+        // Step 1: Evaluate RLS (fail-closed) then WHERE predicate → matching doc IDs.
+        let rls_filters: Vec<ScanFilter> =
+            match crate::bridge::scan_filter::decode_scan_filters(rls_bytes, "facet RLS filter") {
+                Ok(f) => f,
+                Err(e) => return self.response_error(task, e),
+            };
         let filters: Vec<ScanFilter> = if filter_bytes.is_empty() {
             Vec::new()
         } else {
@@ -93,17 +101,25 @@ impl CoreLoop {
         // transaction's staged writes on top when the scope merges them.
         let database_id = task.request.database_id.as_u64();
         let matched = match overlay_txn {
-            Some(txn_id) => self.txn_matching_rows(
+            Some(txn_id) => self.txn_matching_rows_with_rls(
                 txn_id,
                 &(
                     task.request.database_id,
                     crate::types::TenantId::new(tid),
                     collection.to_string(),
                 ),
+                &rls_filters,
                 &filters,
                 system_as_of,
             ),
-            None => self.matching_rows_at(database_id, tid, collection, &filters, system_as_of),
+            None => self.matching_rows_with_rls_at(
+                database_id,
+                tid,
+                collection,
+                &rls_filters,
+                &filters,
+                system_as_of,
+            ),
         };
         let matching_rows = match matched {
             Ok(rows) => rows,
@@ -153,6 +169,7 @@ impl CoreLoop {
             filter_bytes,
         );
         if reads_current_state
+            && rls_bytes.is_empty()
             && self.aggregate_cache.len() < 256
             && let Ok(bytes) =
                 nodedb_types::json_to_msgpack(&serde_json::Value::Object(facet_result.clone()))

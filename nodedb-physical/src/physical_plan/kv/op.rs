@@ -181,6 +181,10 @@ pub enum KvOp {
         count: usize,
         /// Optional filter predicates (same format as DocumentScan filters).
         filters: Vec<u8>,
+        /// Row-level security and permission-tree read filters (serialized
+        /// `Vec<ScanFilter>`), evaluated fail-closed before `filters`.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         /// Output column names to keep. Empty = emit the full row.
         #[serde(default)]
         projection: Vec<String>,

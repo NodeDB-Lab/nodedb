@@ -100,6 +100,7 @@ impl CoreLoop {
         &self,
         window: &SearchWindow<'_>,
         bodies: &BodySource<'_>,
+        rls: &[ScanFilter],
         residual: &[ScanFilter],
         top_k: usize,
         mut fetch_k: usize,
@@ -111,7 +112,8 @@ impl CoreLoop {
             Some(_) => window.collection.len(),
         };
         let crs = self.crs_context();
-        if !residual.is_empty() {
+        let has_filter = !rls.is_empty() || !residual.is_empty();
+        if has_filter {
             if window.bitmap.is_none() {
                 fetch_k = fetch_k.max(effective_ef(window.ef_search, fetch_k));
             }
@@ -178,10 +180,15 @@ impl CoreLoop {
                 };
                 hits.push(hit);
             }
-            if residual.is_empty() || exhausted {
+            if !has_filter || exhausted {
                 return Ok(WindowHits { hits, fetch_k });
             }
-            let passed = passing(&hits, residual, &crs);
+            // Stop widening on a visible WHERE error so `keep_passing` (outside
+            // a transaction) or CP `admit_hits` (after tombstone merge) surfaces
+            // it cleanly.
+            let Ok(passed) = passing(&hits, rls, residual, &crs) else {
+                return Ok(WindowHits { hits, fetch_k });
+            };
             if passed >= top_k {
                 return Ok(WindowHits { hits, fetch_k });
             }
@@ -210,36 +217,47 @@ fn wider_window(fetch_k: usize, ranked: usize, passed: usize, top_k: usize) -> u
         .max(fetch_k.saturating_add(1))
 }
 
-/// Keep the hits whose body passes `residual`, nearest first, cut to `top_k`.
-/// The Control Plane applies the same filter and cut to the merged hits of
-/// every core, so a core that drops its failing hits sends it no fewer rows
-/// than it keeps.
+/// Keep the hits whose body passes `rls` (fail-closed) then `residual` (`?`),
+/// nearest first, cut to `top_k`.
 pub(super) fn keep_passing(
     hits: &mut Vec<VectorSearchHit>,
+    rls: &[ScanFilter],
     residual: &[ScanFilter],
     crs: &nodedb_crs::CrsContext<'_>,
     top_k: usize,
-) {
-    hits.retain(|hit| {
-        hit.body
-            .as_deref()
-            .is_some_and(|body| ScanFilter::all_match_binary(residual, body, crs).unwrap_or(false))
-    });
-    hits.truncate(top_k);
+) -> crate::Result<()> {
+    let mut kept = Vec::with_capacity(hits.len());
+    for hit in hits.drain(..) {
+        let pass = match hit.body.as_deref() {
+            Some(body) => ScanFilter::rls_then_where_binary(rls, residual, body, crs)?,
+            None => false,
+        };
+        if pass {
+            kept.push(hit);
+        }
+    }
+    kept.truncate(top_k);
+    *hits = kept;
+    Ok(())
 }
 
-/// Hits the Control Plane keeps under `residual`. A filter that fails to
-/// evaluate against a body drops that hit there, so it does not count here.
+/// Count hits passing `rls` (fail-closed) then `residual` (`?`). Propagates
+/// `WHERE` evaluation errors on RLS-visible hits.
 pub(super) fn passing(
     hits: &[VectorSearchHit],
+    rls: &[ScanFilter],
     residual: &[ScanFilter],
     crs: &nodedb_crs::CrsContext<'_>,
-) -> usize {
-    hits.iter()
-        .filter(|hit| {
-            hit.body.as_deref().is_some_and(|body| {
-                ScanFilter::all_match_binary(residual, body, crs).unwrap_or(false)
-            })
-        })
-        .count()
+) -> crate::Result<usize> {
+    let mut count = 0usize;
+    for hit in hits {
+        let pass = match hit.body.as_deref() {
+            Some(body) => ScanFilter::rls_then_where_binary(rls, residual, body, crs)?,
+            None => false,
+        };
+        if pass {
+            count += 1;
+        }
+    }
+    Ok(count)
 }

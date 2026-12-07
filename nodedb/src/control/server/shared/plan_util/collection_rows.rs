@@ -261,6 +261,7 @@ mod tests {
                 query_entries: vec![(1, 1.0)],
                 top_k: 1,
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
             }),
             PhysicalPlan::Vector(VectorOp::SparseDelete {

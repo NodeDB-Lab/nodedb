@@ -132,6 +132,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
             // WHERE predicates on the catalog are applied by the ProviderScan
             // before the rows reach the aggregate.
             filters: filter_bytes,
+            rls_filters: Vec::new(),
             projection: Vec::new(),
             computed_columns: Vec::new(),
             window_functions: Vec::new(),
@@ -218,6 +219,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_aggregate(
         group_by: group_specs,
         aggregates: agg_specs,
         filters: filter_bytes,
+        rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
         having: having_bytes,
         limit,

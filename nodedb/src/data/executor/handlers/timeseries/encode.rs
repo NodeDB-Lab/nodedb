@@ -645,6 +645,7 @@ mod tests {
             &["host".to_string()],
             &[("count".to_string(), "*".to_string())],
             &[],
+            &[],
             (i64::MIN, i64::MAX),
             0,
         )

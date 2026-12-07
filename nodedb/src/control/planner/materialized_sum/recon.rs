@@ -89,6 +89,7 @@ pub(in crate::control::planner) async fn recon_scan_rows(
             collection.to_owned(),
         )?,
         filters,
+        rls_filters: vec![],
         limit: usize::MAX,
         offset: 0,
         sort_keys: vec![],

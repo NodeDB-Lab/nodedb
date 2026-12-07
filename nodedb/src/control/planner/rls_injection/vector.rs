@@ -36,12 +36,12 @@ pub(super) fn inject_vector(ctx: &RlsCtx<'_>, op: &mut VectorOp) -> crate::Resul
         } => ctx.set_post_filters(collection, rls_filters),
 
         // Inject: the sparse hits carry their bodies while a filter applies,
-        // and the policy joins that filter before the top-k cut.
+        // and the policy gates candidates strictly before `filters`.
         VectorOp::SparseSearch {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.set_post_filters(collection, filters),
+        } => ctx.set_post_filters(collection, rls_filters),
 
         // Refuse: the search returns scored document identities with no
         // filter slot, so the rows a policy hides will still be ranked.
@@ -292,6 +292,7 @@ mod tests {
             filter_bitmap: None,
             field_name: String::new(),
             rls_filters: Vec::new(),
+            filters: Vec::new(),
             inline_prefilter_plan: prefilter.map(Box::new),
             ann_options: Default::default(),
             skip_payload_fetch: false,
@@ -414,25 +415,32 @@ mod tests {
             query_entries: vec![(1, 1.0)],
             top_k: 5,
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
         })
     }
 
-    /// A read policy joins the sparse search's filter, which narrows the
-    /// candidates before the top-k cut.
+    /// A read policy lands in `rls_filters` (separate from user `WHERE` in
+    /// `filters`), narrowing the candidates before the top-k cut.
     #[test]
     fn sparse_search_carries_the_read_policy_in_its_filter() {
         let store = store_with_read_policy("docs");
         let mut plan = sparse_search("docs");
         assert!(inject(&mut plan, &store).is_ok());
-        let PhysicalPlan::Vector(VectorOp::SparseSearch { filters, .. }) = &plan else {
+        let PhysicalPlan::Vector(VectorOp::SparseSearch {
+            rls_filters,
+            filters,
+            ..
+        }) = &plan
+        else {
             panic!("expected SparseSearch, got {plan:?}");
         };
-        let filters: Vec<crate::bridge::scan_filter::ScanFilter> =
-            zerompk::from_msgpack(filters).expect("decode injected filters");
+        assert!(filters.is_empty(), "user filters must remain untouched");
+        let rls_filters: Vec<crate::bridge::scan_filter::ScanFilter> =
+            zerompk::from_msgpack(rls_filters).expect("decode injected rls_filters");
         assert!(
-            filters.iter().any(|f| f.field == "owner_id"),
-            "the policy predicate must join the filter: {filters:?}"
+            rls_filters.iter().any(|f| f.field == "owner_id"),
+            "the policy predicate must populate rls_filters: {rls_filters:?}"
         );
     }
 

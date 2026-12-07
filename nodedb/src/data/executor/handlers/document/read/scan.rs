@@ -23,6 +23,7 @@ pub(in crate::data::executor) struct DocumentScanParams<'a> {
     pub offset: usize,
     pub sort_keys: &'a [nodedb_physical::physical_plan::SortKeySpec],
     pub filters: &'a [u8],
+    pub rls_filters: &'a [u8],
     pub distinct: bool,
     pub projection: &'a [String],
     pub computed_columns_bytes: &'a [u8],
@@ -45,6 +46,7 @@ impl CoreLoop {
             offset,
             sort_keys,
             filters,
+            rls_filters,
             distinct,
             projection,
             computed_columns_bytes,
@@ -100,6 +102,23 @@ impl CoreLoop {
                 }
             };
 
+        let rls_predicates: Vec<ScanFilter> = if rls_filters.is_empty() {
+            Vec::new()
+        } else {
+            match zerompk::from_msgpack(rls_filters) {
+                Ok(f) => f,
+                Err(e) => {
+                    warn!(core = self.core_id, error = %e, "failed to parse scan RLS filters");
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!("malformed scan RLS filters: {e}"),
+                        },
+                    );
+                }
+            }
+        };
+
         let filter_predicates: Vec<ScanFilter> = if filters.is_empty() {
             Vec::new()
         } else {
@@ -152,6 +171,7 @@ impl CoreLoop {
                 mode: &mode,
                 limit,
                 offset,
+                rls_predicates: &rls_predicates,
                 filter_predicates: &filter_predicates,
                 strict_schema: strict_schema.as_ref(),
                 // A sort reorders the rows, DISTINCT removes some, and a

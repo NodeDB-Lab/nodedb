@@ -21,6 +21,7 @@ pub(in crate::data::executor) struct KvScanHandlerParams<'a> {
     pub count: usize,
     pub match_pattern: Option<&'a str>,
     pub filters: &'a [u8],
+    pub rls_filters: &'a [u8],
     pub projection: &'a [String],
     pub computed_columns_bytes: &'a [u8],
     pub sort_keys: &'a [nodedb_physical::physical_plan::SortKeySpec],
@@ -46,6 +47,7 @@ impl CoreLoop {
             count,
             match_pattern,
             filters,
+            rls_filters,
             projection,
             computed_columns_bytes,
             sort_keys,
@@ -87,6 +89,10 @@ impl CoreLoop {
 
         // A malformed filter payload is an error. Reading it as "no filter"
         // would return every row of the collection.
+        let rls_predicates = match decode_scan_filters(rls_filters, "kv scan RLS filter") {
+            Ok(predicates) => predicates,
+            Err(e) => return self.response_error(task, e),
+        };
         let filter_predicates = match decode_scan_filters(filters, "kv scan filter") {
             Ok(predicates) => predicates,
             Err(e) => return self.response_error(task, e),
@@ -117,6 +123,7 @@ impl CoreLoop {
             keep,
             now_ms,
             match_pattern,
+            rls: &rls_predicates,
             filters: &filter_predicates,
             surrogate_ceiling,
             system_time,

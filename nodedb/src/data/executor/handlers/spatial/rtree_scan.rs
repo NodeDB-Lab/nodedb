@@ -254,6 +254,12 @@ impl CoreLoop {
                 Err(e) => return self.response_error(task, e),
             };
 
+            // Evaluate RLS fail-closed BEFORE geometry extraction, spatial
+            // predicates, and attr_filters so hidden rows cannot leak via errors.
+            if !ScanFilter::rls_admits_value(&row_level_filters, &doc, &crs) {
+                continue;
+            }
+
             let doc_geom = match extract_geometry(&doc, field, &crs) {
                 Ok(Some(g)) => g,
                 Ok(None) => continue,
@@ -270,13 +276,6 @@ impl CoreLoop {
             }
 
             match ScanFilter::all_match_value(&attr_filters, &doc, &crs) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(e) => {
-                    return self.response_error(task, ErrorCode::from(e));
-                }
-            }
-            match ScanFilter::all_match_value(&row_level_filters, &doc, &crs) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(e) => {

@@ -255,6 +255,7 @@ fn array_agg_aggregate() {
                 param: None,
             }],
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             having: Vec::new(),
             limit: 100,

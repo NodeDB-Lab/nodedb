@@ -361,6 +361,7 @@ mod tests {
                 "docs",
             ),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             limit: 10,
             offset: 0,
             sort_keys: Vec::new(),

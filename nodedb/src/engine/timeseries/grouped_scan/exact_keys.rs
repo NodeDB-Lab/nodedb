@@ -184,6 +184,7 @@ mod tests {
             &["device".to_string()],
             &aggregates,
             &[],
+            &[],
             (0, i64::MAX),
             0,
         )
@@ -224,6 +225,7 @@ mod tests {
             &mt,
             &["price".to_string()],
             &[("count".to_string(), "*".to_string())],
+            &[],
             &[],
             (0, i64::MAX),
             0,

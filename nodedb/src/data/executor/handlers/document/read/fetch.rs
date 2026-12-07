@@ -41,7 +41,9 @@ use super::fetch_types::FetchedRows;
 use super::{DocFetchParams, DocScanMode};
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::filter_match::{HeldEvalError, matches_with_resolved_schema};
+use crate::data::executor::core_loop::filter_match::{
+    HeldEvalError, rls_then_where_with_resolved_schema,
+};
 use crate::data::executor::handlers::scan_budget;
 use crate::data::executor::scan_normalize::sparse_body_to_msgpack;
 use crate::data::executor::sparse_body_format::{SparseBodyFormat, SparseBodyFormatRef};
@@ -60,6 +62,7 @@ impl CoreLoop {
         params: DocFetchParams<'_>,
     ) -> crate::Result<FetchedRows> {
         let collection = params.collection;
+        let rls_predicates = params.rls_predicates;
         let filter_predicates = params.filter_predicates;
         let strict_schema = params.strict_schema;
         let prefilter = params.prefilter;
@@ -100,6 +103,7 @@ impl CoreLoop {
                         sys_cutoff: None,
                         valid_at_ms: None,
                         keep,
+                        rls: rls_predicates,
                         filters: filter_predicates,
                         prefilter,
                         stored,
@@ -140,6 +144,7 @@ impl CoreLoop {
                         sys_cutoff: *system_as_of,
                         valid_at_ms: *valid_at_ms,
                         keep,
+                        rls: rls_predicates,
                         filters: filter_predicates,
                         prefilter,
                         stored,
@@ -174,7 +179,14 @@ impl CoreLoop {
                 let predicate = |doc_id: &StorageKey, body: &[u8]| {
                     admitted(doc_id)
                         && held.check(|| {
-                            stored.matches(filter_predicates, doc_id, body, &identity_column, &crs)
+                            stored.matches_governed(
+                                rls_predicates,
+                                filter_predicates,
+                                doc_id,
+                                body,
+                                &identity_column,
+                                &crs,
+                            )
                         })
                 };
                 let raw = self.sparse.versioned_scan_all(
@@ -240,7 +252,8 @@ impl CoreLoop {
                     let matches = |doc_id: &StorageKey, body: &[u8]| {
                         admitted(doc_id)
                             && staged_held.check(|| {
-                                stored.matches(
+                                stored.matches_governed(
+                                    rls_predicates,
                                     filter_predicates,
                                     doc_id,
                                     body,
@@ -319,38 +332,47 @@ pub(super) enum StoredBody<'s> {
 }
 
 impl StoredBody<'_> {
-    /// Whether the stored `body` under `key` matches `filters`. Empty
-    /// `filters` match every row.
-    ///
-    /// Filters read fields out of a standard MessagePack map. A sidecar is
-    /// rendered to one before evaluation: a predicate on the stored tagged
-    /// bytes matches nothing, which reads as "no rows" rather than as an
-    /// error.
-    pub(super) fn matches(
+    /// Whether the stored `body` under `key` satisfies `rls` (fail-closed)
+    /// and then `filters` (with error propagation). Empty slices match all.
+    pub(super) fn matches_governed(
         self,
+        rls: &[ScanFilter],
         filters: &[ScanFilter],
         key: &StorageKey,
         body: &[u8],
         identity_column: &str,
         crs: &CrsContext<'_>,
     ) -> Result<bool, EvalError> {
-        if filters.is_empty() {
+        if rls.is_empty() && filters.is_empty() {
             return Ok(true);
         }
         match self {
             StoredBody::VectorSidecar => {
-                // A sidecar that does not render passes the filter. Every
-                // fetch renders the sidecar rows it keeps, and that render
-                // answers the error for the statement.
+                // Fail-closed if RLS is active and the sidecar cannot render;
+                // without RLS, let shape() report the render error.
                 let Ok(rendered) = sparse_body_to_msgpack(body, SparseBodyFormatRef::VectorSidecar)
                 else {
-                    return Ok(true);
+                    return Ok(rls.is_empty());
                 };
-                matches_with_resolved_schema(None, filters, key, &rendered, identity_column, crs)
+                rls_then_where_with_resolved_schema(
+                    None,
+                    rls,
+                    filters,
+                    key,
+                    &rendered,
+                    identity_column,
+                    crs,
+                )
             }
-            StoredBody::Document(schema) => {
-                matches_with_resolved_schema(schema, filters, key, body, identity_column, crs)
-            }
+            StoredBody::Document(schema) => rls_then_where_with_resolved_schema(
+                schema,
+                rls,
+                filters,
+                key,
+                body,
+                identity_column,
+                crs,
+            ),
         }
     }
 }
@@ -425,6 +447,7 @@ mod tests {
                 mode,
                 limit: usize::MAX,
                 offset: 0,
+                rls_predicates: &[],
                 filter_predicates: filters,
                 strict_schema: None,
                 full_fetch: false,

@@ -22,6 +22,7 @@ pub(super) struct RecursiveRow {
 
 /// The shape of one recursive CTE.
 pub(super) struct RecursionSpec<'a> {
+    pub rls_preds: &'a [ScanFilter],
     pub base_preds: &'a [ScanFilter],
     pub recursive_preds: &'a [ScanFilter],
     /// `(collection_field, working_table_field)`.
@@ -61,7 +62,8 @@ pub(super) fn iterate(
         (Some(_), false) => (false, ""),
     };
     for row in rows {
-        if matches(spec.base_preds, &row.body, crs)? && admit(base_dedup, &mut seen, row, base_key)?
+        if matches(spec.rls_preds, spec.base_preds, &row.body, crs)?
+            && admit(base_dedup, &mut seen, row, base_key)?
         {
             results.push(row.body.clone());
         }
@@ -78,7 +80,7 @@ pub(super) fn iterate(
             // between steps.
             let mut reachable = LinkIndex::default();
             for (index, row) in rows.iter().enumerate() {
-                if matches(spec.recursive_preds, &row.body, crs)?
+                if matches(spec.rls_preds, spec.recursive_preds, &row.body, crs)?
                     && let Some(key) = field_value(&row.body, collection_field)?
                 {
                     reachable.insert(key, index);
@@ -130,7 +132,7 @@ pub(super) fn iterate(
             for _ in 0..spec.max_iterations {
                 let mut new_rows = Vec::new();
                 for row in rows {
-                    if matches(spec.recursive_preds, &row.body, crs)?
+                    if matches(spec.rls_preds, spec.recursive_preds, &row.body, crs)?
                         && admit(true, &mut seen, row, if spec.distinct { "" } else { "id" })?
                     {
                         new_rows.push(row.body.clone());
@@ -157,11 +159,12 @@ fn finish(mut results: Vec<Vec<u8>>, limit: usize) -> Vec<Vec<u8>> {
 }
 
 fn matches(
+    rls: &[ScanFilter],
     preds: &[ScanFilter],
     body: &[u8],
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<bool, RecursionError> {
-    ScanFilter::all_match_binary(preds, body, crs).map_err(RecursionError::Eval)
+    ScanFilter::rls_then_where_binary(rls, preds, body, crs).map_err(RecursionError::Eval)
 }
 
 /// Whether `row` is new. With `distinct` off every row is new. `by` selects
@@ -247,6 +250,7 @@ mod tests {
         let base = [eq_filter("id", id)];
         let link = ("parent".into(), "id".into());
         let spec = RecursionSpec {
+            rls_preds: &[],
             base_preds: &base,
             recursive_preds: &[],
             join_link: Some(&link),
@@ -299,6 +303,7 @@ mod tests {
         let base = [eq_filter("id", Value::Integer(0))];
         let link = ("parent".to_string(), "id".to_string());
         let spec = RecursionSpec {
+            rls_preds: &[],
             base_preds: &base,
             recursive_preds: &[],
             join_link: Some(&link),
@@ -320,6 +325,7 @@ mod tests {
         let base = [eq_filter("id", Value::Integer(0))];
         let link = ("parent".to_string(), "id".to_string());
         let spec = RecursionSpec {
+            rls_preds: &[],
             base_preds: &base,
             recursive_preds: &[],
             join_link: Some(&link),
@@ -339,6 +345,7 @@ mod tests {
         let base = [eq_filter("id", Value::Integer(0))];
         let link = ("parent".to_string(), "id".to_string());
         let spec = RecursionSpec {
+            rls_preds: &[],
             base_preds: &base,
             recursive_preds: &[],
             join_link: Some(&link),
@@ -377,6 +384,7 @@ mod tests {
         }
         let base = [eq_filter("id", Value::String("root".into()))];
         let spec = RecursionSpec {
+            rls_preds: &[],
             base_preds: &base,
             recursive_preds: &[],
             join_link: None,
@@ -416,6 +424,7 @@ mod tests {
         let base = [eq_filter("id", Value::String("root".into()))];
         let link = ("parent".to_string(), "id".to_string());
         let spec = RecursionSpec {
+            rls_preds: &[],
             base_preds: &base,
             recursive_preds: &[],
             join_link: Some(&link),
@@ -448,6 +457,7 @@ mod tests {
         let base = [eq_filter("id", Value::Integer(0))];
         let link = ("parent".to_string(), "id".to_string());
         let spec = RecursionSpec {
+            rls_preds: &[],
             base_preds: &base,
             recursive_preds: &[],
             join_link: Some(&link),

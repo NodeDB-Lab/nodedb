@@ -926,6 +926,7 @@ mod tests {
             ef_search: 0,
             filter_bitmap: None,
             rls_filters: Vec::new(),
+            filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
         });
         assert!(!is_stageable_write(&search));
