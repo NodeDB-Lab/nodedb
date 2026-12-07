@@ -53,6 +53,7 @@ pub use discard::{DiscardTarget, classify_discard};
 pub use error::{Result, SqlError};
 pub use nodedb_query::functions::SessionEvalContext;
 pub use params::ParamValue;
+pub use parser::live_select::{LiveSelectSpec, parse_live_select};
 pub use placeholder_types::{InferredParamType, infer_placeholder_types};
 pub use planner::returning::resolve_returning_items;
 pub use txn_control::{TxnControl, TxnModes, classify};
