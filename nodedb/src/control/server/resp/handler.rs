@@ -3,8 +3,6 @@
 //! RESP command handlers: translate Redis commands into KvOp dispatches.
 
 use crate::bridge::envelope::{PhysicalPlan, Status};
-use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::credential::store::{AuthRejection, PasswordVerification};
 use crate::control::state::SharedState;
 use nodedb_physical::physical_plan::KvOp;
 use nodedb_types::{DatabaseId, QualifiedCollection};
@@ -13,8 +11,7 @@ use super::codec::RespValue;
 use super::command::RespCommand;
 // Re-export for sub-handlers that import via `super::handler::dispatch_kv` etc.
 pub(super) use super::gateway_dispatch::{dispatch_kv, dispatch_kv_write};
-use super::payload::{payload_field_i64, redacted_scan_keys, scan_keys};
-use super::redaction::resp_redaction;
+use super::payload::{payload_field_i64, scan_row_count};
 use super::session::RespSession;
 
 /// Execute a RESP command and return the response.
@@ -51,13 +48,13 @@ pub async fn execute(
         "TTL" => handle_ttl(cmd, session, state, false).await,
         "PTTL" => handle_ttl(cmd, session, state, true).await,
         "PERSIST" => handle_persist(cmd, session, state).await,
-        "SCAN" => handle_scan(cmd, session, state).await,
-        "KEYS" => handle_keys(cmd, session, state).await,
+        "SCAN" => super::handler_scan::handle_scan(cmd, session, state).await,
+        "KEYS" => super::handler_scan::handle_keys(cmd, session, state).await,
         "HGET" => super::handler_hash::handle_hget(cmd, session, state).await,
         "HMGET" => super::handler_hash::handle_hmget(cmd, session, state).await,
         "HSET" => super::handler_hash::handle_hset(cmd, session, state).await,
         "FLUSHDB" => super::handler_hash::handle_flushdb(session, state).await,
-        "AUTH" => handle_auth(cmd, session, state),
+        "AUTH" => super::handler_auth::handle_auth(cmd, session, state).await,
         "PUBLISH" => super::handler_pubsub::handle_publish(cmd, session, state).await,
         "INFO" => handle_info(cmd, session, state).await,
         "COMMAND" => RespValue::ok(), // Stub: redis-cli sends COMMAND on connect.
@@ -111,93 +108,6 @@ fn handle_select(cmd: &RespCommand, session: &mut RespSession) -> RespValue {
 fn is_internal_collection(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == "_system" || name.starts_with("_system.")
-}
-
-/// AUTH [username] password
-///
-/// Redis supports two forms:
-/// - `AUTH password` — authenticates with default username "nodedb"
-/// - `AUTH username password` — authenticates with explicit username
-///
-/// On success, updates `session.tenant_id` from the authenticated identity.
-fn handle_auth(cmd: &RespCommand, session: &mut RespSession, state: &SharedState) -> RespValue {
-    // A missing or non-UTF-8 argument is a malformed command, not an empty
-    // credential: falling back to "" would send a blank password down the
-    // verification path and charge the caller a lockout strike for it.
-    let (username, password) = match cmd.argc() {
-        1 => match cmd.arg_str(0) {
-            Some(password) => ("nodedb", password),
-            None => return RespValue::err("ERR invalid password for 'auth' command"),
-        },
-        2 => match (cmd.arg_str(0), cmd.arg_str(1)) {
-            (Some(username), Some(password)) => (username, password),
-            _ => return RespValue::err("ERR invalid arguments for 'auth' command"),
-        },
-        _ => return RespValue::err("ERR wrong number of arguments for 'auth' command"),
-    };
-
-    // Validate credentials using the same path as native/pgwire auth.
-    state.credentials.check_lockout(username).ok();
-
-    match state
-        .credentials
-        .verify_password_with_status(username, password)
-    {
-        PasswordVerification::Verified(_) => {}
-        PasswordVerification::Rejected(reason) => {
-            // Only a genuine credential failure counts toward the lockout
-            // counter. A policy rejection (expired / must-change password,
-            // inactive account) or an internal error must not.
-            if reason == AuthRejection::BadCredential {
-                let emitter = ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
-                state
-                    .credentials
-                    .record_login_failure(username, None, &emitter);
-            }
-            state.auth_metrics.record_auth_failure("resp_password");
-            return RespValue::err("WRONGPASS invalid username-password pair");
-        }
-    }
-
-    state.credentials.record_login_success(username);
-
-    // Resolve identity to get tenant_id.
-    match state.credentials.to_identity(
-        username,
-        crate::control::security::identity::AuthMethod::CleartextPassword,
-    ) {
-        Some(identity) => {
-            // The TLS policy runs before the identity is bound to the session:
-            // a refused connection must leave the session unauthenticated, so
-            // every data command keeps failing closed.
-            if let Err(e) = crate::control::server::session_auth::check_transport_security(
-                state,
-                &identity,
-                session.transport,
-                &session.peer_addr,
-            ) {
-                return RespValue::err(format!("NOPERM {e}"));
-            }
-            let binding = match crate::control::security::sessions::bind_session(
-                state,
-                crate::control::security::sessions::SessionBindRequest::new(
-                    &identity,
-                    "resp",
-                    &session.peer_addr,
-                )
-                .in_database(DatabaseId::DEFAULT),
-            ) {
-                Ok(binding) => binding,
-                Err(e) => return RespValue::from_error(&e),
-            };
-            session.binding = Some(binding);
-            session.tenant_id = identity.tenant_id;
-            session.identity = Some(identity);
-            state.auth_metrics.record_auth_success("resp_password");
-            RespValue::ok()
-        }
-        None => RespValue::err("ERR user not found after authentication"),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -304,134 +214,6 @@ async fn handle_persist(
 }
 
 // ---------------------------------------------------------------------------
-// SCAN / KEYS
-// ---------------------------------------------------------------------------
-
-async fn handle_scan(cmd: &RespCommand, session: &RespSession, state: &SharedState) -> RespValue {
-    // Resolved once for this command, before the dispatch whose rows it covers.
-    let redaction = match resp_redaction(state, session) {
-        Ok(redaction) => redaction,
-        Err(e) => return RespValue::from_error(&e),
-    };
-    let cursor_str = cmd.arg_str(0).unwrap_or("0");
-    let cursor = if cursor_str == "0" {
-        Vec::new()
-    } else {
-        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, cursor_str)
-            .unwrap_or_default()
-    };
-
-    // Parse MATCH, COUNT, and FILTER options.
-    let mut match_pattern: Option<String> = None;
-    let mut count: usize = 10;
-    let mut filter_bytes: Vec<u8> = Vec::new();
-    let mut i = 1;
-    while i < cmd.argc() {
-        match cmd.arg_str(i).map(|s| s.to_uppercase()) {
-            Some(ref flag) if flag == "MATCH" => {
-                match_pattern = cmd.arg_str(i + 1).map(|s| s.to_string());
-                i += 2;
-            }
-            Some(ref flag) if flag == "COUNT" => {
-                count = cmd.arg_i64(i + 1).unwrap_or(10) as usize;
-                i += 2;
-            }
-            // NodeDB extension: SCAN 0 FILTER <field> = <value>
-            Some(ref flag) if flag == "FILTER" && i + 4 <= cmd.argc() => {
-                // Parse simple "field = value" predicate (needs 4 args: FILTER field = value).
-                let field = cmd.arg_str(i + 1).unwrap_or("");
-                let _op = cmd.arg_str(i + 2).unwrap_or(""); // "=" expected
-                let value = cmd.arg_str(i + 3).unwrap_or("");
-                let scan_filter = serde_json::json!([{
-                    "field": field,
-                    "op": "eq",
-                    "value": value,
-                }]);
-                match nodedb_types::json_to_msgpack(&scan_filter) {
-                    Ok(bytes) => filter_bytes = bytes,
-                    Err(_) => {
-                        return RespValue::err("ERR filter serialization failed");
-                    }
-                }
-                i += 4;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    let plan = PhysicalPlan::Kv(KvOp::Scan {
-        collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
-        cursor,
-        count,
-        filters: filter_bytes,
-        projection: Vec::new(),
-        computed_columns: Vec::new(),
-        match_pattern,
-        sort_keys: Vec::new(),
-        surrogate_ceiling: None,
-        system_time: nodedb_types::SystemTimeScope::Current,
-        sync_envelopes: false,
-    });
-
-    match dispatch_kv(state, session, plan).await {
-        Ok(resp) if resp.status == Status::Ok => {
-            match redacted_scan_keys(&resp.payload, redaction.as_ref(), &state.redaction) {
-                // Cursor "0" signals scan complete (no pagination in this path).
-                Some(keys) => RespValue::array(vec![
-                    RespValue::bulk_str("0"),
-                    RespValue::array(keys.into_iter().map(RespValue::bulk).collect()),
-                ]),
-                None => {
-                    tracing::warn!("RESP SCAN: failed to decode KV scan payload");
-                    RespValue::err("ERR scan result could not be decoded")
-                }
-            }
-        }
-        Ok(_) => RespValue::array(vec![RespValue::bulk_str("0"), RespValue::array(vec![])]),
-        Err(e) => RespValue::from_error(&e),
-    }
-}
-
-async fn handle_keys(cmd: &RespCommand, session: &RespSession, state: &SharedState) -> RespValue {
-    // Resolved once for this command, before the dispatch whose rows it covers.
-    let redaction = match resp_redaction(state, session) {
-        Ok(redaction) => redaction,
-        Err(e) => return RespValue::from_error(&e),
-    };
-    let pattern = cmd.arg_str(0).unwrap_or("*");
-
-    let plan = PhysicalPlan::Kv(KvOp::Scan {
-        collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
-        cursor: Vec::new(),
-        count: 100_000,
-        filters: Vec::new(),
-        projection: Vec::new(),
-        computed_columns: Vec::new(),
-        match_pattern: Some(pattern.to_string()),
-        sort_keys: Vec::new(),
-        surrogate_ceiling: None,
-        system_time: nodedb_types::SystemTimeScope::Current,
-        sync_envelopes: false,
-    });
-
-    match dispatch_kv(state, session, plan).await {
-        Ok(resp) if resp.status == Status::Ok => {
-            match redacted_scan_keys(&resp.payload, redaction.as_ref(), &state.redaction) {
-                Some(keys) => RespValue::array(keys.into_iter().map(RespValue::bulk).collect()),
-                None => {
-                    tracing::warn!("RESP KEYS: failed to decode KV scan payload");
-                    RespValue::err("ERR keys result could not be decoded")
-                }
-            }
-        }
-        Ok(_) => RespValue::array(vec![]),
-        Err(e) => RespValue::from_error(&e),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Info / stats
 // ---------------------------------------------------------------------------
 
@@ -439,9 +221,9 @@ async fn handle_dbsize(session: &RespSession, state: &SharedState) -> RespValue 
     let plan = PhysicalPlan::Kv(KvOp::Scan {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
         cursor: Vec::new(),
-        count: 0,
+        count: usize::MAX,
         filters: Vec::new(),
-        projection: Vec::new(),
+        projection: vec!["key".to_string()],
         computed_columns: Vec::new(),
         match_pattern: None,
         sort_keys: Vec::new(),
@@ -451,8 +233,8 @@ async fn handle_dbsize(session: &RespSession, state: &SharedState) -> RespValue 
     });
 
     match dispatch_kv(state, session, plan).await {
-        Ok(resp) if resp.status == Status::Ok => match scan_keys(&resp.payload) {
-            Some(keys) => RespValue::integer(keys.len() as i64),
+        Ok(resp) if resp.status == Status::Ok => match scan_row_count(&resp.payload) {
+            Some(count) => RespValue::integer(count as i64),
             None => {
                 tracing::warn!("RESP DBSIZE: failed to decode KV scan payload");
                 RespValue::err("ERR dbsize result could not be decoded")

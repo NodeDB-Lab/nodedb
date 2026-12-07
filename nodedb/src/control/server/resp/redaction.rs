@@ -12,12 +12,58 @@
 //! identity, and the collection is the one the session selected — the same
 //! collection every dispatch in this module targets.
 
+use nodedb_types::{CollectionType, DatabaseId, QualifiedCollection};
+
 use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::server::response_shape::redaction::QueryRedaction;
 use crate::control::state::SharedState;
-use crate::types::DatabaseId;
 
 use super::session::RespSession;
+
+const DEFAULT_KV_KEY_COLUMN: &str = "key";
+
+/// Resolve the primary-key column name of `session.collection`.
+///
+/// Unregistered collections (such as the implicit `"default"` RESP collection)
+/// and collections without a declared primary key resolve to `"key"`.
+pub(super) fn resp_kv_primary_key_column(
+    state: &SharedState,
+    session: &RespSession,
+) -> crate::Result<String> {
+    let bare = QualifiedCollection::bare_of_stored(&session.collection);
+    let stored = state.credentials.catalog().get_collection(
+        DatabaseId::DEFAULT,
+        session.tenant_id.as_u64(),
+        bare,
+    )?;
+    let pk = stored.as_ref().and_then(|coll| {
+        let schema_pk = match &coll.collection_type {
+            CollectionType::KeyValue(config) => config
+                .schema
+                .columns
+                .iter()
+                .find(|c| c.primary_key)
+                .map(|c| c.name.as_str()),
+            _ => None,
+        };
+        schema_pk.or_else(|| coll.single_declared_key())
+    });
+    Ok(pk.unwrap_or(DEFAULT_KV_KEY_COLUMN).to_string())
+}
+
+/// True when the session's redaction context covers either `"key"` or the
+/// collection's declared primary-key column `pk_col`.
+pub(super) fn resp_kv_key_is_redacted(
+    state: &SharedState,
+    redaction: Option<&QueryRedaction>,
+    pk_col: &str,
+) -> bool {
+    redaction.is_some_and(|resolved| {
+        resolved.field_has_rule(&state.redaction, DEFAULT_KV_KEY_COLUMN)
+            || (pk_col != DEFAULT_KV_KEY_COLUMN
+                && resolved.field_has_rule(&state.redaction, pk_col))
+    })
+}
 
 /// Resolve this command's redaction inputs, once.
 ///
@@ -139,5 +185,121 @@ mod tests {
         assert!(!redaction.field_has_rule(&store, "name"));
         // Keyed on the SELECTed collection, not on any other the tenant holds.
         assert!(!redaction.field_has_rule(&store_with_mask("orders", RESP_ROLE, "email"), "email"));
+    }
+
+    #[test]
+    fn resolves_declared_kv_primary_key_and_falls_back_to_key() {
+        use crate::bridge::dispatch::Dispatcher;
+        use crate::control::security::catalog::StoredCollection;
+        use crate::wal::WalManager;
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+
+        let dir = tempfile::tempdir().expect("create test directory");
+        let wal = std::sync::Arc::new(
+            WalManager::open_for_testing(&dir.path().join("test.wal")).expect("open test WAL"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("construct shared state");
+
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("email", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("note", ColumnType::String),
+        ])
+        .expect("valid kv schema");
+        let mut coll = StoredCollection::stamped_for_test(1, "accounts", "owner");
+        coll.collection_type = CollectionType::kv(schema);
+        coll.declared_primary_key = vec!["email".to_string()];
+        state
+            .credentials
+            .catalog()
+            .put_collection(DatabaseId::DEFAULT, &coll)
+            .expect("store collection");
+
+        let declared_session = RespSession {
+            collection: "accounts".into(),
+            identity: Some(resp_identity()),
+            ..RespSession::default()
+        };
+        assert_eq!(
+            resp_kv_primary_key_column(&state, &declared_session).expect("resolve pk"),
+            "email"
+        );
+
+        let default_session = RespSession {
+            collection: "default".into(),
+            identity: Some(resp_identity()),
+            ..RespSession::default()
+        };
+        assert_eq!(
+            resp_kv_primary_key_column(&state, &default_session).expect("fallback pk"),
+            "key"
+        );
+    }
+
+    #[test]
+    fn key_is_redacted_matches_both_declared_pk_and_literal_key() {
+        use crate::bridge::dispatch::Dispatcher;
+        use crate::wal::WalManager;
+
+        let dir = tempfile::tempdir().expect("create test directory");
+        let wal = std::sync::Arc::new(
+            WalManager::open_for_testing(&dir.path().join("test.wal")).expect("open test WAL"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("construct shared state");
+
+        let session = RespSession {
+            collection: "accounts".into(),
+            identity: Some(resp_identity()),
+            ..RespSession::default()
+        };
+        let redaction = resp_redaction(&state, &session)
+            .expect("resolve redaction")
+            .expect("authenticated session");
+
+        // No rule: not redacted.
+        assert!(!resp_kv_key_is_redacted(&state, Some(&redaction), "email"));
+
+        // Non-key rule: key is not redacted.
+        state.redaction.create_policy(RedactionPolicy {
+            name: "p1".into(),
+            tenant_id: 1,
+            collection: "accounts".into(),
+            display_collection: "accounts".into(),
+            for_role: RESP_ROLE.into(),
+            rules: vec![RedactionRule {
+                field: "note".into(),
+                mode: RedactionMode::Mask("***".into()),
+            }],
+        });
+        assert!(!resp_kv_key_is_redacted(&state, Some(&redaction), "email"));
+
+        // Rule on declared PK marks key redacted.
+        state.redaction.create_policy(RedactionPolicy {
+            name: "p2".into(),
+            tenant_id: 1,
+            collection: "accounts".into(),
+            display_collection: "accounts".into(),
+            for_role: RESP_ROLE.into(),
+            rules: vec![RedactionRule {
+                field: "email".into(),
+                mode: RedactionMode::Mask("***".into()),
+            }],
+        });
+        assert!(resp_kv_key_is_redacted(&state, Some(&redaction), "email"));
+
+        // Rule on literal "key" also marks declared-PK collection's key redacted.
+        state.redaction.create_policy(RedactionPolicy {
+            name: "p3".into(),
+            tenant_id: 1,
+            collection: "accounts".into(),
+            display_collection: "accounts".into(),
+            for_role: RESP_ROLE.into(),
+            rules: vec![RedactionRule {
+                field: "key".into(),
+                mode: RedactionMode::Mask("***".into()),
+            }],
+        });
+        assert!(resp_kv_key_is_redacted(&state, Some(&redaction), "email"));
     }
 }
