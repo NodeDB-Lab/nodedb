@@ -36,6 +36,10 @@ pub async fn create_role(
     }
 
     let name = parts[2];
+    super::auth_support::require_superuser_for_role(
+        identity,
+        &super::auth_support::parse_role(name),
+    )?;
 
     // The roles this statement sees: committed ones, and inside a
     // transaction those it created earlier, so a parent created in the same
@@ -115,6 +119,10 @@ pub async fn drop_role(
     }
 
     let name = parts[2];
+    super::auth_support::require_superuser_for_role(
+        identity,
+        &super::auth_support::parse_role(name),
+    )?;
     let exists_before = super::role_checks::role_in_caller_tenant(state, identity, name);
     if !exists_before {
         // `IF EXISTS`: dropping a missing role is a no-op success.
@@ -172,6 +180,10 @@ pub async fn alter_role_typed(
     sub_op: &AlterRoleOp,
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_tenant_admin(identity, "alter roles")?;
+    super::auth_support::require_superuser_for_role(
+        identity,
+        &super::auth_support::parse_role(role_name),
+    )?;
 
     // The role must exist before we mutate it: committed, or created earlier
     // in this transaction.

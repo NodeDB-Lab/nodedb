@@ -16,6 +16,37 @@ use crate::control::security::role_assignment::{self, RoleRefusal};
 
 use super::entry::CatalogEntry;
 
+fn is_active_superuser(user: &StoredUser) -> bool {
+    user.is_active
+        && (user.is_superuser
+            || user
+                .roles
+                .iter()
+                .any(|role| role.eq_ignore_ascii_case("superuser")))
+}
+
+fn ensure_other_active_superuser(
+    users: &HashMap<String, StoredUser>,
+    target_username: &str,
+) -> crate::Result<()> {
+    if !users.get(target_username).is_some_and(is_active_superuser) {
+        return Ok(());
+    }
+    let others = users
+        .values()
+        .filter(|user| is_active_superuser(user) && user.username != target_username)
+        .count();
+    if others == 0 {
+        return Err(crate::Error::ObjectNotInPrerequisiteState {
+            object: target_username.to_string(),
+            detail: format!(
+                "cannot remove or demote '{target_username}': it is the last active superuser"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Check every role and user entry of `entries` against the committed
 /// catalog and the entries before it.
 pub fn check_batch<'a>(
@@ -39,12 +70,16 @@ pub fn check_batch<'a>(
                     let defined: Vec<StoredRole> = roles.values().cloned().collect();
                     role_assignment::check_stored_user(user, &defined)?;
                 }
+                if !is_active_superuser(user) {
+                    ensure_other_active_superuser(&users, &user.username)?;
+                }
                 users.insert(user.username.clone(), (**user).clone());
             }
             CatalogEntry::PutTenantWithAdmin { admin, .. } => {
                 users.insert(admin.username.clone(), (**admin).clone());
             }
             CatalogEntry::DropUser { username } => {
+                ensure_other_active_superuser(&users, username)?;
                 users.remove(username);
             }
             CatalogEntry::PutRole(role) => {

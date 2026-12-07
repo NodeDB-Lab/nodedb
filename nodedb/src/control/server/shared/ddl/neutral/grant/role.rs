@@ -18,10 +18,15 @@
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::audit::AuditEvent;
-use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity, Role};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::auth_support::{
+    is_own_account, is_stored_superuser, is_superuser_role, require_superuser_for_role,
+    require_superuser_for_target,
+};
+use super::super::role_checks::ensure_another_active_superuser;
 use super::support::{parse_role, require_tenant_admin, status};
 
 /// The roles and tenant of user `username` as this statement sees it: a user
@@ -74,10 +79,12 @@ pub async fn grant_role(
         return Err(DdlError::new("42601", "GRANT: missing role name"));
     }
     for name in roles {
-        super::super::auth_support::require_superuser_for_role(identity, &parse_role(name))?;
+        require_superuser_for_role(identity, &parse_role(name))?;
     }
 
-    if super::super::role_checks::visible_user_in(state, identity, grantee).is_some() {
+    if let Some(target_user) = super::super::role_checks::visible_user_in(state, identity, grantee)
+    {
+        require_superuser_for_target(identity, &target_user, "grant roles to")?;
         grant_roles_to_user(state, identity, roles, grantee).await
     } else if super::super::role_checks::role_in_caller_tenant(state, identity, grantee) {
         grant_role_to_role(state, identity, roles, grantee).await
@@ -162,12 +169,10 @@ pub async fn revoke_role(
     // Reject self-superuser revocation before resolving the grantee — an
     // admin must not be able to strip their own superuser role even if the
     // grantee name does not resolve to a stored user record.
-    if grantee == identity.username
-        && roles.iter().any(|r| {
-            let parsed = parse_role(r);
-            matches!(parsed, Role::Superuser)
-                || matches!(parsed, Role::Custom(name) if name.eq_ignore_ascii_case("superuser"))
-        })
+    let revokes_superuser = roles.iter().any(|r| is_superuser_role(&parse_role(r)));
+    if !matches!(identity.auth_method, AuthMethod::OidcBearer)
+        && grantee == identity.username
+        && revokes_superuser
     {
         return Err(DdlError::new(
             "42501",
@@ -175,11 +180,19 @@ pub async fn revoke_role(
         ));
     }
     for name in roles {
-        super::super::auth_support::require_superuser_for_role(identity, &parse_role(name))?;
+        require_superuser_for_role(identity, &parse_role(name))?;
     }
 
-    if super::super::role_checks::visible_user_in(state, identity, grantee).is_some() {
-        revoke_roles_from_user(state, identity, roles, grantee).await
+    if let Some(target_user) = super::super::role_checks::visible_user_in(state, identity, grantee)
+    {
+        if is_own_account(identity, target_user.user_id) && revokes_superuser {
+            return Err(DdlError::new(
+                "42501",
+                "cannot revoke your own superuser role",
+            ));
+        }
+        require_superuser_for_target(identity, &target_user, "revoke roles from")?;
+        revoke_roles_from_user(state, identity, roles, &target_user).await
     } else if super::super::role_checks::role_in_caller_tenant(state, identity, grantee) {
         revoke_role_from_role(state, identity, roles, grantee).await
     } else {
@@ -194,8 +207,9 @@ async fn revoke_roles_from_user(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     role_names: &[String],
-    username: &str,
+    target_user: &crate::control::security::catalog::StoredUser,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    let username = target_user.username.as_str();
     let (mut roles, tenant_id) = current_roles(state, username)?;
     let revoked: Vec<Role> = role_names.iter().map(|n| parse_role(n)).collect();
     for role in &revoked {
@@ -207,6 +221,9 @@ async fn revoke_roles_from_user(
         }
     }
     roles.retain(|r| !revoked.contains(r));
+    if is_stored_superuser(target_user) && !roles.iter().any(is_superuser_role) {
+        ensure_another_active_superuser(state, username, "revoke superuser from")?;
+    }
     propose_user_with_roles(state, username, tenant_id, roles).await?;
 
     state.audit_record(

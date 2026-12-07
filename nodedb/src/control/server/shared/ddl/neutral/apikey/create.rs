@@ -17,7 +17,9 @@ use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::auth_support::require_tenant_admin;
+use super::super::auth_support::{
+    is_own_account, require_superuser_for_target, require_tenant_admin,
+};
 use super::parse::{
     build_owner_database_set_for_user, err, parse_key_scopes, parse_with_databases,
 };
@@ -53,15 +55,20 @@ pub async fn create_api_key(
 
     let target_username = parts[4];
 
-    // Users can create keys for themselves; admin required for others.
-    if target_username != identity.username {
-        require_tenant_admin(identity, "create API keys for other users")?;
-    }
-
     // Look up the target user as this statement sees it: a user created
     // earlier in the transaction counts, one dropped in it does not.
-    let target_user = super::super::role_checks::visible_user_in(state, identity, target_username)
-        .ok_or_else(|| err("42704", format!("user '{target_username}' not found")))?;
+    // Users can create keys for their own local account; admin is required for
+    // other users, and only superusers can manage keys for superuser targets.
+    let target_opt = super::super::role_checks::visible_user_in(state, identity, target_username);
+    let is_own = target_opt
+        .as_ref()
+        .is_some_and(|u| is_own_account(identity, u.user_id));
+    if !is_own {
+        require_tenant_admin(identity, "create API keys for other users")?;
+    }
+    let target_user =
+        target_opt.ok_or_else(|| err("42704", format!("user '{target_username}' not found")))?;
+    require_superuser_for_target(identity, &target_user, "create API keys for")?;
 
     // Parse optional EXPIRES.
     let mut expires_secs: u64 = 0;

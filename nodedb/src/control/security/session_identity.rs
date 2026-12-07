@@ -58,6 +58,9 @@ pub(crate) fn api_key_record_identity(
     key_record: &ApiKeyRecord,
 ) -> Option<AuthenticatedIdentity> {
     let user = state.credentials.get_user(&key_record.username)?;
+    if user.user_id != key_record.user_id || user.tenant_id != key_record.tenant_id {
+        return None;
+    }
 
     let owner_set = build_owner_database_set(state, &user);
 

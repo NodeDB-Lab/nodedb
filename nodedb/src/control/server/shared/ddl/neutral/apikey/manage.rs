@@ -10,12 +10,14 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::control::security::audit::AuditEvent;
-use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity};
 use crate::control::server::response_shape::types::{ColumnSpec, DdlColType, ShapedRows};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::auth_support::require_tenant_admin;
+use super::super::auth_support::{
+    is_own_account, require_superuser_for_target, require_tenant_admin,
+};
 use super::parse::err;
 
 /// REVOKE API KEY <key_id>
@@ -34,20 +36,26 @@ pub async fn revoke_api_key(
 
     let key_id = parts[3];
 
-    // Check if the key belongs to the current user or if they're admin.
-    let keys = state.api_keys.list_keys_for_user(&identity.username);
-    let owns_key = keys.iter().any(|k| k.key_id == key_id);
-    if !owns_key {
+    // Check if the key belongs to the caller's own local account or requires admin.
+    let key_record = state
+        .api_keys
+        .get_key(key_id)
+        .filter(|k| identity.is_superuser || k.tenant_id == identity.tenant_id);
+    let is_owner = key_record
+        .as_ref()
+        .is_some_and(|k| is_own_account(identity, k.user_id));
+    if !is_owner {
         require_tenant_admin(identity, "revoke API keys for other users")?;
     }
 
     // Pre-check existence locally so "key not found" doesn't touch raft.
-    let exists_before = state
-        .api_keys
-        .get_key(key_id)
-        .is_some_and(|k| identity.is_superuser || k.tenant_id == identity.tenant_id);
-    if !exists_before {
-        return Err(err("42704", format!("API key '{key_id}' not found")));
+    let key_record =
+        key_record.ok_or_else(|| err("42704", format!("API key '{key_id}' not found")))?;
+    if !identity.is_superuser
+        && let Some(owner) = super::super::role_checks::visible_user(state, &key_record.username)
+        && owner.user_id == key_record.user_id
+    {
+        require_superuser_for_target(identity, &owner, "revoke API keys for")?;
     }
 
     let entry = crate::control::catalog_entry::CatalogEntry::RevokeApiKey {
@@ -87,23 +95,32 @@ pub fn list_api_keys(
 ) -> Result<Vec<DdlResult>, DdlError> {
     // Normalise: both LIST and SHOW lead here; skip the command verb at parts[0]
     // and the "API KEYS" at parts[1..2]; optionally "FOR <user>" at parts[3..4].
-    let target_username = if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("FOR") {
-        let target = parts[4];
-        if target != identity.username {
-            require_tenant_admin(identity, "list API keys for other users")?;
-        }
-        target.to_string()
+    let target_for = if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("FOR") {
+        Some(parts[4])
     } else if parts.len() >= 4 && parts[3].eq_ignore_ascii_case("FOR") {
         return Err(err("42601", "expected username after FOR"));
     } else {
-        // Default: list own keys (or all if superuser).
-        identity.username.clone()
+        None
     };
 
-    let mut keys = if identity.is_superuser && target_username == identity.username {
+    let mut keys = if let Some(target) = target_for {
+        let user_opt = super::super::role_checks::visible_user_in(state, identity, target);
+        let is_own = user_opt
+            .as_ref()
+            .is_some_and(|u| is_own_account(identity, u.user_id));
+        if !is_own {
+            require_tenant_admin(identity, "list API keys for other users")?;
+        }
+        let target_user =
+            user_opt.ok_or_else(|| err("42704", format!("user '{target}' not found")))?;
+        require_superuser_for_target(identity, &target_user, "list API keys for")?;
+        state.api_keys.list_keys_for_user_id(target_user.user_id)
+    } else if identity.is_superuser {
         state.api_keys.list_all_keys()
+    } else if matches!(identity.auth_method, AuthMethod::OidcBearer) {
+        Vec::new()
     } else {
-        state.api_keys.list_keys_for_user(&target_username)
+        state.api_keys.list_keys_for_user_id(identity.user_id)
     };
     // A caller without the superuser flag lists keys of its own tenant only.
     if !identity.is_superuser {
