@@ -94,6 +94,25 @@ pub(crate) fn parse_sql_value_with_session(
     Ok(nodedb_types::Value::String(trimmed.to_string()))
 }
 
+/// Parse a single SQL argument as a constant value with no raw-identifier
+/// fallback. Refuses column references, subqueries, volatile/unknown
+/// functions, and trailing tokens.
+pub(crate) fn parse_constant_sql_value_with_session(
+    val: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+    session: &nodedb_sql::SessionEvalContext,
+) -> Result<nodedb_types::Value, nodedb_sql::SqlError> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(nodedb_sql::SqlError::Parse {
+            detail: "empty constant expression".to_string(),
+        });
+    }
+    let (value, _) =
+        nodedb_sql::planner::dml_helpers::parse_values_cell_with_session(trimmed, crs, session)?;
+    Ok(sql_value_to_ndb_value(value))
+}
+
 /// Whether `error` refuses the cell's value itself (text that spells no
 /// value of its type, an overflow), rather than saying the cell is not a
 /// constant the `VALUES` rule reads.
@@ -558,5 +577,51 @@ mod tests {
             super::parse_sql_value_with_session("upper(current_user)", &crs, &session),
             Ok(nodedb_types::Value::String("U2".into()))
         );
+    }
+
+    #[test]
+    fn parse_constant_sql_value_rejects_non_constants_and_trailing_sql() {
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        let session = nodedb_sql::SessionEvalContext::default().with_current_user("alice");
+
+        assert_eq!(
+            super::parse_constant_sql_value_with_session("90", &crs, &session),
+            Ok(nodedb_types::Value::Integer(90))
+        );
+        assert_eq!(
+            super::parse_constant_sql_value_with_session("1 + 2", &crs, &session),
+            Ok(nodedb_types::Value::Integer(3))
+        );
+        assert_eq!(
+            super::parse_constant_sql_value_with_session("'it''s ok'", &crs, &session),
+            Ok(nodedb_types::Value::String("it's ok".into()))
+        );
+        assert_eq!(
+            super::parse_constant_sql_value_with_session("ARRAY[1, 2]", &crs, &session),
+            Ok(nodedb_types::Value::Array(vec![
+                nodedb_types::Value::Integer(1),
+                nodedb_types::Value::Integer(2),
+            ]))
+        );
+        assert_eq!(
+            super::parse_constant_sql_value_with_session("current_user", &crs, &session),
+            Ok(nodedb_types::Value::String("alice".into()))
+        );
+
+        for rejected in [
+            "",
+            "some_identifier",
+            "x + 1",
+            "(SELECT 1)",
+            "EXISTS (SELECT 1)",
+            "1; DROP TABLE users",
+            "unknown_fn(1)",
+            "ARRAY[some_col]",
+        ] {
+            assert!(
+                super::parse_constant_sql_value_with_session(rejected, &crs, &session).is_err(),
+                "must reject non-constant '{rejected}'"
+            );
+        }
     }
 }

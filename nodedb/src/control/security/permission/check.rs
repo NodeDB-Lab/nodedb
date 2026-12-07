@@ -12,7 +12,9 @@ use crate::control::security::role::RoleStore;
 use crate::types::{DatabaseId, TenantId};
 
 use super::store::PermissionStore;
-use super::types::{Grant, collection_target, function_target, owner_key, tenant_target};
+use super::types::{
+    Grant, collection_target, function_target, owner_key, procedure_target, tenant_target,
+};
 
 impl PermissionStore {
     /// Does any grant on `target` confer `permission` to this identity —
@@ -244,6 +246,76 @@ impl PermissionStore {
         false
     }
 
+    /// Check if an identity has `EXECUTE` permission on a stored procedure.
+    ///
+    /// Allows superuser, `TenantAdmin` (direct or inherited), procedure owner,
+    /// roles with [`Permission::Execute`] scoped to `database_id` (including
+    /// inherited roles), explicit `GRANT EXECUTE ON PROCEDURE <name>`, and
+    /// tenant-wide `GRANT EXECUTE ON TENANT`. Emits
+    /// `AuditEvent::PermissionDenied` via `emitter` when access is denied.
+    pub fn check_procedure(
+        &self,
+        identity: &AuthenticatedIdentity,
+        database_id: DatabaseId,
+        procedure_name: &str,
+        role_store: &RoleStore,
+        emitter: &dyn AuditEmitter,
+    ) -> bool {
+        if identity.is_superuser || identity.has_role(&identity::Role::TenantAdmin) {
+            return true;
+        }
+
+        if self.is_owner(
+            crate::control::security::catalog::auth_types::object_type::PROCEDURE,
+            database_id,
+            identity.tenant_id,
+            procedure_name,
+            &identity.username,
+        ) {
+            return true;
+        }
+
+        for role in &identity.roles {
+            let chain = match role_store.resolve_inheritance(role) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to resolve role inheritance — denying");
+                    continue;
+                }
+            };
+            for ancestor in &chain {
+                if role_grants_execute_in_database(ancestor, database_id) {
+                    return true;
+                }
+            }
+        }
+
+        let target = procedure_target(database_id, identity.tenant_id, procedure_name);
+        if self.target_grants_permission(&target, Permission::Execute, identity, role_store) {
+            return true;
+        }
+
+        let tenant_tgt = tenant_target(identity.tenant_id);
+        if self.target_grants_permission(&tenant_tgt, Permission::Execute, identity, role_store) {
+            return true;
+        }
+
+        emitter.emit(
+            AuditEvent::PermissionDenied,
+            &identity.username,
+            &format!(
+                "EXECUTE permission denied on procedure '{}' for user '{}'",
+                procedure_name, identity.username
+            ),
+            AuditEmitContext::new(
+                Some(identity.tenant_id),
+                &identity.user_id.to_string(),
+                &identity.username,
+            ),
+        );
+        false
+    }
+
     /// Lookup helper: is `username` recorded as the owner of the object?
     ///
     /// The owners map is keyed by [`owner_key`] —
@@ -268,6 +340,23 @@ impl PermissionStore {
         );
         let owners = self.owners.read();
         owners.get(&key).is_some_and(|o| o == username)
+    }
+}
+
+fn role_grants_execute_in_database(role: &identity::Role, database_id: DatabaseId) -> bool {
+    match role {
+        identity::Role::DatabaseOwner(db)
+        | identity::Role::DatabaseEditor(db)
+        | identity::Role::DatabaseReader(db) => {
+            *db == database_id && identity::role_grants_permission(role, Permission::Execute)
+        }
+        identity::Role::Superuser
+        | identity::Role::ClusterAdmin
+        | identity::Role::TenantAdmin
+        | identity::Role::ReadWrite
+        | identity::Role::ReadOnly
+        | identity::Role::Monitor
+        | identity::Role::Custom(_) => identity::role_grants_permission(role, Permission::Execute),
     }
 }
 
@@ -790,5 +879,81 @@ mod tests {
             &roles,
             NOOP
         ));
+    }
+
+    #[test]
+    fn check_procedure_honors_roles_ownership_and_grants() {
+        use crate::control::security::audit::emitter::test_helpers::CapturingEmitter;
+        use crate::control::security::catalog::auth_types::object_type;
+
+        let store = PermissionStore::new();
+        let roles = RoleStore::new();
+        let db = DatabaseId::DEFAULT;
+        let other_db = DatabaseId::new(1025);
+
+        let super_id = identity("root", vec![], true);
+        let admin_id = identity("admin", vec![Role::TenantAdmin], false);
+        let rw_id = identity("rw", vec![Role::ReadWrite], false);
+        let ro_id = identity("ro", vec![Role::ReadOnly], false);
+        let monitor_id = identity("mon", vec![Role::Monitor], false);
+        let cluster_admin_id = identity("ca", vec![Role::ClusterAdmin], false);
+        let unpriv_id = identity("eve", vec![Role::Custom("unpriv".into())], false);
+        let wrong_db_owner = identity("db_other", vec![Role::DatabaseOwner(other_db)], false);
+        let right_db_owner = identity("db_right", vec![Role::DatabaseOwner(db)], false);
+
+        assert!(store.check_procedure(&super_id, db, "p", &roles, NOOP));
+        assert!(store.check_procedure(&admin_id, db, "p", &roles, NOOP));
+        assert!(store.check_procedure(&rw_id, db, "p", &roles, NOOP));
+        assert!(store.check_procedure(&ro_id, db, "p", &roles, NOOP));
+        assert!(store.check_procedure(&right_db_owner, db, "p", &roles, NOOP));
+
+        let emitter = CapturingEmitter::new();
+        assert!(!store.check_procedure(&monitor_id, db, "p", &roles, &emitter));
+        assert!(!store.check_procedure(&cluster_admin_id, db, "p", &roles, &emitter));
+        assert!(!store.check_procedure(&unpriv_id, db, "p", &roles, &emitter));
+        assert!(!store.check_procedure(&wrong_db_owner, db, "p", &roles, &emitter));
+        assert_eq!(emitter.recorded().len(), 4);
+        assert!(
+            emitter
+                .recorded()
+                .iter()
+                .all(|(ev, _, _)| *ev == AuditEvent::PermissionDenied)
+        );
+
+        // Procedure owner is authorized only in the owning database.
+        store
+            .set_owner(
+                object_type::PROCEDURE,
+                db.as_u64(),
+                TenantId::new(1),
+                "owned_p",
+                "eve",
+                None,
+            )
+            .expect("seed procedure owner");
+        assert!(store.check_procedure(&unpriv_id, db, "owned_p", &roles, NOOP));
+        assert!(!store.check_procedure(&unpriv_id, other_db, "owned_p", &roles, NOOP));
+
+        // Explicit GRANT EXECUTE ON PROCEDURE authorizes target db and role inheritance.
+        roles
+            .create_role("proc_caller", TenantId::new(1), None, None)
+            .expect("create proc_caller");
+        roles
+            .create_role("proc_child", TenantId::new(1), Some("proc_caller"), None)
+            .expect("create proc_child");
+        store
+            .grant(
+                &procedure_target(db, TenantId::new(1), "secret_p"),
+                "proc_caller",
+                Permission::Execute,
+                "admin",
+                None,
+            )
+            .expect("grant execute on procedure");
+
+        let child_id = identity("bob", vec![Role::Custom("proc_child".into())], false);
+        assert!(store.check_procedure(&child_id, db, "secret_p", &roles, NOOP));
+        assert!(!store.check_procedure(&child_id, other_db, "secret_p", &roles, NOOP));
+        assert!(!store.check_procedure(&child_id, db, "other_p", &roles, NOOP));
     }
 }
