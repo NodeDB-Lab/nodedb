@@ -10,6 +10,7 @@ pub mod lifecycle_compact;
 pub mod lifecycle_insert_ops;
 pub mod lifecycle_reindex;
 pub mod payload_index;
+pub mod payload_snapshot;
 pub mod quantize;
 pub mod rollback;
 pub mod search;
