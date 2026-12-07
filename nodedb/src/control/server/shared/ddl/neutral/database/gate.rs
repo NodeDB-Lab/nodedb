@@ -62,17 +62,21 @@ pub(super) fn require_cluster_admin(
 
 /// Required role: `DatabaseOwner(db)` or `Superuser`.
 ///
+/// Accepts `Option<DatabaseId>` so callers check authorization before
+/// revealing whether the target database exists. When `db_id` is `None`,
+/// only `Superuser` passes, and denial produces the identical message.
 /// On failure, emits `AuditEvent::PermissionDenied` and returns SQLSTATE 42501.
 pub(super) fn require_database_owner(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
-    db_id: DatabaseId,
+    db_id: Option<DatabaseId>,
     action: &str,
 ) -> Result<(), DdlError> {
-    if identity.is_database_owner(db_id) {
+    let allowed = identity.is_superuser || db_id.is_some_and(|id| identity.is_database_owner(id));
+    if allowed {
         Ok(())
     } else {
-        audit_permission_denied(state, identity, Some(db_id), action);
+        audit_permission_denied(state, identity, db_id, action);
         Err(ddl_err(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             format!(
@@ -84,17 +88,22 @@ pub(super) fn require_database_owner(
 
 /// Required role: `DatabaseOwner(db)`, `ClusterAdmin`, or `Superuser`.
 ///
+/// Accepts `Option<DatabaseId>` so callers check authorization before
+/// revealing whether the target database exists.
 /// On failure, emits `AuditEvent::PermissionDenied` and returns SQLSTATE 42501.
 pub(super) fn require_database_owner_or_higher(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
-    db_id: DatabaseId,
+    db_id: Option<DatabaseId>,
     action: &str,
 ) -> Result<(), DdlError> {
-    if identity.is_superuser || identity.has_cluster_admin() || identity.is_database_owner(db_id) {
+    let allowed = identity.is_superuser
+        || identity.has_cluster_admin()
+        || db_id.is_some_and(|id| identity.is_database_owner(id));
+    if allowed {
         Ok(())
     } else {
-        audit_permission_denied(state, identity, Some(db_id), action);
+        audit_permission_denied(state, identity, db_id, action);
         Err(ddl_err(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             format!(

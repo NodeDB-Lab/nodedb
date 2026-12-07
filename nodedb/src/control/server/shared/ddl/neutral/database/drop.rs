@@ -30,6 +30,16 @@ pub async fn drop_database(
     if_exists: bool,
     cascade: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    let catalog = state.credentials.catalog();
+
+    // Resolve optional id so the denial audit carries it when present, then
+    // check authorization before revealing `default`, `IF EXISTS`, or `3D000`.
+    let db_id = catalog
+        .get_database_id_by_name(name)
+        .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?;
+
+    require_superuser(state, identity, db_id, &format!("DROP DATABASE {name}"))?;
+
     // `default` is immutable — cannot be dropped.
     if name.eq_ignore_ascii_case("default") {
         return Err(DdlError::cannot_drop_default_database(
@@ -37,33 +47,15 @@ pub async fn drop_database(
         ));
     }
 
-    let catalog = state.credentials.catalog();
-
-    let db_id = match catalog
-        .get_database_id_by_name(name)
-        .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?
-    {
-        Some(id) => id,
-        None => {
-            // If the database does not exist and if_exists=true, no actor to record.
-            if if_exists {
-                return Ok(status("DROP DATABASE"));
-            }
-            return Err(ddl_err(
-                "3D000",
-                format!("database '{name}' does not exist"),
-            ));
+    let Some(db_id) = db_id else {
+        if if_exists {
+            return Ok(status("DROP DATABASE"));
         }
+        return Err(ddl_err(
+            "3D000",
+            format!("database '{name}' does not exist"),
+        ));
     };
-
-    // Gate: Superuser required. Resolving db_id first so we can include it in the
-    // audit record on denial.
-    require_superuser(
-        state,
-        identity,
-        Some(db_id),
-        &format!("DROP DATABASE {name}"),
-    )?;
 
     // Guard: `default` identity check by id (rename resilience).
     if db_id == DatabaseId::DEFAULT {
@@ -215,4 +207,100 @@ fn refuse_if_collections(
             .map(|c| ("collection".to_string(), c.name.clone()))
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::catalog::database_types::{DatabaseDescriptor, DatabaseStatus};
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::types::TenantId;
+    use crate::wal::WalManager;
+
+    fn test_state() -> (tempfile::TempDir, Arc<SharedState>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("drop.wal")).expect("open test wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 16);
+        let state = SharedState::new(dispatcher, wal).expect("shared state");
+        let cat = state.credentials.catalog();
+        cat.bootstrap_default_database().expect("bootstrap default");
+        cat.put_database(&DatabaseDescriptor {
+            id: DatabaseId::new(2),
+            name: "existing_db".into(),
+            status: DatabaseStatus::Active,
+            created_at_lsn: 1,
+            quota_ref: 0,
+            parent_clone: None,
+            mirror_origin: None,
+            audit_dml: nodedb_types::AuditDmlMode::None,
+            idle_session_timeout_secs: 0,
+        })
+        .expect("put existing_db");
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn drop_database_gates_before_default_if_exists_or_3d000() {
+        let (_dir, state) = test_state();
+        let owner = AuthenticatedIdentity::new_regular(
+            11,
+            "owner2",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::DatabaseOwner(DatabaseId::new(2)), Role::ClusterAdmin],
+            None,
+            DatabaseSet::All,
+        );
+
+        for if_exists in [false, true] {
+            let err_exist = drop_database(&state, &owner, "existing_db", if_exists, false)
+                .await
+                .expect_err("non-superuser denied");
+            let err_miss = drop_database(&state, &owner, "missing_db", if_exists, false)
+                .await
+                .expect_err("non-superuser denied even with IF EXISTS");
+            let err_default = drop_database(&state, &owner, "default", if_exists, false)
+                .await
+                .expect_err("non-superuser denied on default");
+            assert_eq!(err_exist.sqlstate, "42501");
+            assert_eq!(err_miss.sqlstate, "42501");
+            assert_eq!(err_default.sqlstate, "42501");
+            assert_eq!(
+                err_exist.message.replace("existing_db", "X"),
+                err_miss.message.replace("missing_db", "X")
+            );
+            assert_eq!(
+                err_exist.message.replace("existing_db", "X"),
+                err_default.message.replace("default", "X")
+            );
+        }
+
+        let su = AuthenticatedIdentity::new_internal_service(
+            1,
+            "su",
+            TenantId::new(1),
+            vec![Role::Superuser],
+            true,
+            None,
+            DatabaseSet::All,
+        );
+        let su_miss = drop_database(&state, &su, "missing_db", false, false)
+            .await
+            .expect_err("superuser sees 3D000");
+        assert_eq!(su_miss.sqlstate, "3D000");
+        assert!(
+            drop_database(&state, &su, "missing_db", true, false)
+                .await
+                .is_ok()
+        );
+        let su_default = drop_database(&state, &su, "default", false, false)
+            .await
+            .expect_err("superuser sees immutable default rejection");
+        assert_eq!(su_default.sqlstate, "0A000");
+    }
 }
