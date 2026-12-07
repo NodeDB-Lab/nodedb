@@ -112,7 +112,7 @@ pub enum PayloadIndexBitmaps {
 }
 
 impl PayloadIndexBitmaps {
-    fn for_kind(kind: PayloadIndexKind) -> Self {
+    pub(super) fn for_kind(kind: PayloadIndexKind) -> Self {
         match kind {
             PayloadIndexKind::Range => Self::Range(std::collections::BTreeMap::new()),
             // Boolean is rare-cardinality; equality storage is fine.
@@ -128,7 +128,7 @@ impl PayloadIndexBitmaps {
         }
     }
 
-    fn entry_or_default(&mut self, key: PayloadKey) -> &mut RoaringBitmap {
+    pub(super) fn entry_or_default(&mut self, key: PayloadKey) -> &mut RoaringBitmap {
         match self {
             Self::Equality(m) => m.entry(key).or_default(),
             Self::Range(m) => m.entry(key).or_default(),
@@ -156,7 +156,7 @@ impl PayloadIndexBitmaps {
         }
     }
 
-    fn iter(&self) -> Box<dyn Iterator<Item = (&PayloadKey, &RoaringBitmap)> + '_> {
+    pub(super) fn iter(&self) -> Box<dyn Iterator<Item = (&PayloadKey, &RoaringBitmap)> + '_> {
         match self {
             Self::Equality(m) => Box::new(m.iter()),
             Self::Range(m) => Box::new(m.iter()),
@@ -212,9 +212,12 @@ impl PayloadIndex {
         }
     }
 
-    /// Return the bitmap of node ids with `field = value`, or `None` if the
-    /// value has never been inserted (empty set).
+    /// Return the bitmap of node ids with `field = value`, or `None` if
+    /// `value` is SQL NULL or absent from the index.
     pub fn equality(&self, value: &Value) -> Option<&RoaringBitmap> {
+        if value.is_null() {
+            return None;
+        }
         let key = PayloadKey::from_value(value)?;
         self.bitmaps.get(&key)
     }
@@ -222,8 +225,10 @@ impl PayloadIndex {
     /// Return the union bitmap of all entries whose key falls in
     /// `[low, high]` (with `low_inclusive` / `high_inclusive` controlling
     /// strictness). `None` bounds mean "open on that side". Returns
-    /// `None` when this index is not a `Range` index — the caller falls
-    /// back to a full post-filter scan.
+    /// `None` when this index cannot safely decide the range (not a `Range`
+    /// index, unindexable bounds, mismatched bound discriminants, or numeric
+    /// bounds on mixed `Integer`/`Float` keys) — caller falls back to
+    /// post-filtering.
     pub fn range(
         &self,
         low: Option<&Value>,
@@ -234,9 +239,50 @@ impl PayloadIndex {
         let PayloadIndexBitmaps::Range(map) = &self.bitmaps else {
             return None;
         };
+        if low.is_some_and(Value::is_null) || high.is_some_and(Value::is_null) {
+            return Some(RoaringBitmap::new());
+        }
+        let low_key = match low {
+            Some(v) => Some(PayloadKey::from_value(v)?),
+            None => None,
+        };
+        let high_key = match high {
+            Some(v) => Some(PayloadKey::from_value(v)?),
+            None => None,
+        };
+        if let (Some(lk), Some(hk)) = (&low_key, &high_key) {
+            if std::mem::discriminant(lk) != std::mem::discriminant(hk) {
+                return None;
+            }
+            if lk > hk || (lk == hk && !(low_inclusive && high_inclusive)) {
+                return Some(RoaringBitmap::new());
+            }
+        }
+        let bound_sample = low_key.as_ref().or(high_key.as_ref());
+        let expected_disc = bound_sample.map(std::mem::discriminant);
+        if matches!(
+            bound_sample,
+            Some(PayloadKey::Integer(_) | PayloadKey::Float(_))
+        ) {
+            let mut has_int = false;
+            let mut has_float = false;
+            for key in map.keys() {
+                match key {
+                    PayloadKey::Integer(_) => has_int = true,
+                    PayloadKey::Float(_) => has_float = true,
+                    _ => {}
+                }
+                if has_int && has_float {
+                    return None;
+                }
+            }
+            if (matches!(bound_sample, Some(PayloadKey::Integer(_))) && has_float)
+                || (matches!(bound_sample, Some(PayloadKey::Float(_))) && has_int)
+            {
+                return None;
+            }
+        }
         use std::ops::Bound;
-        let low_key = low.and_then(PayloadKey::from_value);
-        let high_key = high.and_then(PayloadKey::from_value);
         let low_bound = match (&low_key, low_inclusive) {
             (Some(k), true) => Bound::Included(k.clone()),
             (Some(k), false) => Bound::Excluded(k.clone()),
@@ -248,7 +294,15 @@ impl PayloadIndex {
             (None, _) => Bound::Unbounded,
         };
         let mut acc = RoaringBitmap::new();
-        for (_, bm) in map.range((low_bound, high_bound)) {
+        for (key, bm) in map.range((low_bound, high_bound)) {
+            if matches!(key, PayloadKey::Null) {
+                continue;
+            }
+            if let Some(disc) = expected_disc
+                && std::mem::discriminant(key) != disc
+            {
+                continue;
+            }
             acc |= bm;
         }
         Some(acc)
@@ -391,6 +445,14 @@ impl PayloadIndexSet {
     pub fn field_names(&self) -> impl Iterator<Item = &str> {
         self.indexes.keys().map(String::as_str)
     }
+
+    pub(super) fn indexes_map(&self) -> &HashMap<String, PayloadIndex> {
+        &self.indexes
+    }
+
+    pub(super) fn from_indexes(indexes: HashMap<String, PayloadIndex>) -> Self {
+        Self { indexes }
+    }
 }
 
 // ── Filter predicate ──────────────────────────────────────────────────────────
@@ -422,79 +484,7 @@ pub enum FilterPredicate {
     Not(Box<FilterPredicate>),
 }
 
-// ── Serialization helpers ─────────────────────────────────────────────────────
-
-/// Serializable snapshot of a single `PayloadIndex` for checkpointing.
-#[derive(
-    serde::Serialize, serde::Deserialize, zerompk::ToMessagePack, zerompk::FromMessagePack,
-)]
-pub struct PayloadIndexSnapshot {
-    pub field: String,
-    pub kind: PayloadIndexKind,
-    /// `(key_bytes, bitmap_bytes)` pairs — key serialised as msgpack,
-    /// bitmap serialised via its standard serialization.
-    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-/// Serializable snapshot of the full `PayloadIndexSet`.
-#[derive(
-    serde::Serialize, serde::Deserialize, zerompk::ToMessagePack, zerompk::FromMessagePack,
-)]
-pub struct PayloadIndexSetSnapshot {
-    pub indexes: Vec<PayloadIndexSnapshot>,
-}
-
-impl PayloadIndexSet {
-    /// Serialize to a snapshot for checkpointing.
-    pub fn to_snapshot(&self) -> PayloadIndexSetSnapshot {
-        let indexes = self
-            .indexes
-            .values()
-            .map(|idx| {
-                let entries = idx
-                    .bitmaps
-                    .iter()
-                    .filter_map(|(key, bm)| {
-                        let key_bytes = zerompk::to_msgpack_vec(key).ok()?;
-                        let mut bm_bytes = Vec::new();
-                        bm.serialize_into(&mut bm_bytes).ok()?;
-                        Some((key_bytes, bm_bytes))
-                    })
-                    .collect();
-                PayloadIndexSnapshot {
-                    field: idx.field.clone(),
-                    kind: idx.kind,
-                    entries,
-                }
-            })
-            .collect();
-        PayloadIndexSetSnapshot { indexes }
-    }
-
-    /// Restore from a checkpoint snapshot.
-    pub fn from_snapshot(snap: PayloadIndexSetSnapshot) -> Self {
-        let mut indexes = HashMap::new();
-        for idx_snap in snap.indexes {
-            let mut bitmaps = PayloadIndexBitmaps::for_kind(idx_snap.kind);
-            for (key_bytes, bm_bytes) in idx_snap.entries {
-                let Ok(key) = zerompk::from_msgpack::<PayloadKey>(&key_bytes) else {
-                    continue;
-                };
-                let Ok(bm) = RoaringBitmap::deserialize_from(bm_bytes.as_slice()) else {
-                    continue;
-                };
-                *bitmaps.entry_or_default(key) = bm;
-            }
-            let idx = PayloadIndex {
-                field: idx_snap.field.clone(),
-                kind: idx_snap.kind,
-                bitmaps,
-            };
-            indexes.insert(idx_snap.field, idx);
-        }
-        Self { indexes }
-    }
-}
+pub use super::payload_snapshot::{PayloadIndexSetSnapshot, PayloadIndexSnapshot};
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
@@ -695,12 +685,135 @@ mod tests {
     }
 
     #[test]
-    fn null_value_indexed() {
+    fn null_excluded_from_equality_and_range() {
         let mut idx = PayloadIndex::new("f", PayloadIndexKind::Equality);
         idx.insert(0, &Value::Null);
-        idx.insert(1, &Value::Null);
-        let bm = idx.equality(&Value::Null).unwrap();
-        assert_eq!(bm.len(), 2);
+        idx.insert(1, &int_val(5));
+        assert!(idx.equality(&Value::Null).is_none());
+        assert_eq!(idx.equality(&int_val(5)).unwrap().len(), 1);
+
+        let mut set = PayloadIndexSet::default();
+        set.add_index("f", PayloadIndexKind::Range);
+        set.insert_row(0, &HashMap::from([("f".to_string(), Value::Null)]));
+        set.insert_row(1, &HashMap::from([("f".to_string(), int_val(5))]));
+
+        let eq_null = FilterPredicate::Eq {
+            field: "f".into(),
+            value: Value::Null,
+        };
+        assert!(set.pre_filter(&eq_null).unwrap().is_empty());
+
+        let in_with_null = FilterPredicate::In {
+            field: "f".into(),
+            values: vec![Value::Null, int_val(5)],
+        };
+        let in_bm = set.pre_filter(&in_with_null).unwrap();
+        assert_eq!(in_bm.len(), 1);
+        assert!(in_bm.contains(1));
+
+        let open_low = FilterPredicate::Range {
+            field: "f".into(),
+            low: None,
+            low_inclusive: false,
+            high: Some(int_val(10)),
+            high_inclusive: true,
+        };
+        let open_bm = set.pre_filter(&open_low).unwrap();
+        assert_eq!(open_bm.len(), 1);
+        assert!(open_bm.contains(1));
+
+        let null_low = FilterPredicate::Range {
+            field: "f".into(),
+            low: Some(Value::Null),
+            low_inclusive: true,
+            high: Some(int_val(10)),
+            high_inclusive: true,
+        };
+        assert!(set.pre_filter(&null_low).unwrap().is_empty());
+
+        let null_high = FilterPredicate::Range {
+            field: "f".into(),
+            low: Some(int_val(1)),
+            low_inclusive: true,
+            high: Some(Value::Null),
+            high_inclusive: true,
+        };
+        assert!(set.pre_filter(&null_high).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inverted_and_empty_range_bounds_return_empty_without_panic() {
+        let mut idx = PayloadIndex::new("score", PayloadIndexKind::Range);
+        idx.insert(0, &int_val(5));
+        idx.insert(1, &int_val(8));
+
+        assert!(
+            idx.range(Some(&int_val(10)), true, Some(&int_val(5)), true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            idx.range(Some(&int_val(5)), false, Some(&int_val(5)), false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            idx.range(Some(&int_val(5)), true, Some(&int_val(5)), false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            idx.range(Some(&int_val(5)), false, Some(&int_val(5)), true)
+                .unwrap()
+                .is_empty()
+        );
+
+        let point = idx
+            .range(Some(&int_val(5)), true, Some(&int_val(5)), true)
+            .unwrap();
+        assert_eq!(point.len(), 1);
+        assert!(point.contains(0));
+    }
+
+    #[test]
+    fn cross_type_and_mixed_numeric_range_falls_back_to_none() {
+        let mut mixed = PayloadIndex::new("score", PayloadIndexKind::Range);
+        mixed.insert(0, &int_val(2));
+        mixed.insert(1, &Value::Float(3.5));
+
+        assert!(
+            mixed
+                .range(Some(&int_val(1)), true, Some(&int_val(5)), true)
+                .is_none()
+        );
+        assert!(
+            mixed
+                .range(Some(&Value::Float(1.0)), true, None, false)
+                .is_none()
+        );
+        assert!(
+            mixed
+                .range(Some(&int_val(1)), true, Some(&Value::Float(5.0)), true)
+                .is_none()
+        );
+
+        let mut float_only = PayloadIndex::new("score", PayloadIndexKind::Range);
+        float_only.insert(0, &Value::Float(2.5));
+        assert!(
+            float_only
+                .range(Some(&int_val(2)), true, Some(&int_val(5)), true)
+                .is_none()
+        );
+
+        // Int bounds skip non-numeric non-null entries cleanly when floats are absent.
+        let mut int_and_text = PayloadIndex::new("misc", PayloadIndexKind::Range);
+        int_and_text.insert(0, &int_val(3));
+        int_and_text.insert(1, &string_val("abc"));
+        let bm = int_and_text
+            .range(Some(&int_val(1)), true, Some(&int_val(5)), true)
+            .unwrap();
+        assert_eq!(bm.len(), 1);
+        assert!(bm.contains(0));
     }
 
     #[test]

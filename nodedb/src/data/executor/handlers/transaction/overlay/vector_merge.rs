@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_query::truth::{Edge, sql_eq, sql_in};
 use nodedb_types::{PayloadAtom, Surrogate, SurrogateBitmap, value::Value};
 
 use crate::data::executor::core_loop::CoreLoop;
@@ -71,27 +72,25 @@ fn json_number_as_f32(v: &serde_json::Value) -> Option<f32> {
 }
 
 /// Evaluate a single [`PayloadAtom`] against a staged row's decoded JSON
-/// fields, mirroring the semantics `PayloadIndexSet::pre_filter` applies to
-/// the durable bitmap indexes. `field` resolves an atom's field name to the
-/// row's value: a document body is read by the name as written, a
-/// vector-primary sidecar by its lower-cased name (the case the bitmap
-/// indexes were built from). No existing evaluator runs a `PayloadAtom`
-/// against a raw JSON object (the durable path only evaluates bitmap
-/// indexes), so this is a small evaluator built from `serde_json::Value`
-/// comparisons.
+/// fields using SQL 3VL (`NULL` never satisfies `Eq`, `In`, or `Range`).
+/// `field` resolves an atom's field name to the row's value: a document body
+/// is read by the name as written, a vector-primary sidecar by its lower-cased
+/// name.
 pub(super) fn payload_atom_matches<'d>(
     atom: &PayloadAtom,
     field: &dyn Fn(&str) -> Option<&'d serde_json::Value>,
 ) -> bool {
     match atom {
-        PayloadAtom::Eq(name, expected) => {
-            field(name).is_some_and(|actual| json_value_eq(actual, expected))
-        }
+        PayloadAtom::Eq(name, expected) => field(name).is_some_and(|actual| {
+            let actual_val = Value::from(actual.clone());
+            Edge::Filter.admits(sql_eq(&actual_val, expected))
+        }),
         PayloadAtom::In(name, values) => {
             let Some(actual) = field(name) else {
                 return false;
             };
-            values.iter().any(|v| json_value_eq(actual, v))
+            let actual_val = Value::from(actual.clone());
+            Edge::Filter.admits(sql_in(&actual_val, values))
         }
         PayloadAtom::Range {
             field: name,
@@ -100,60 +99,30 @@ pub(super) fn payload_atom_matches<'d>(
             high,
             high_inclusive,
         } => {
-            let Some(actual) = field(name).and_then(serde_json::Value::as_f64) else {
+            let Some(actual) = field(name) else {
                 return false;
             };
+            let actual_val = Value::from(actual.clone());
+            if actual_val.is_null() {
+                return false;
+            }
             let above_low = match low {
                 None => true,
-                Some(low) => {
-                    let low = value_as_f64(low).unwrap_or(f64::NEG_INFINITY);
-                    if actual > low {
-                        true
-                    } else {
-                        actual == low && *low_inclusive
-                    }
-                }
+                Some(low) => actual_val
+                    .sql_order(low)
+                    .is_some_and(|order| order.is_gt() || (order.is_eq() && *low_inclusive)),
             };
             let below_high = match high {
                 None => true,
-                Some(high) => {
-                    let high = value_as_f64(high).unwrap_or(f64::INFINITY);
-                    if actual < high {
-                        true
-                    } else {
-                        actual == high && *high_inclusive
-                    }
-                }
+                Some(high) => actual_val
+                    .sql_order(high)
+                    .is_some_and(|order| order.is_lt() || (order.is_eq() && *high_inclusive)),
             };
             above_low && below_high
         }
-        // `PayloadAtom` is `#[non_exhaustive]`: a future atom kind this
-        // evaluator does not yet understand conservatively fails to match,
-        // so a staged document is excluded rather than surfaced past a
-        // filter it may not satisfy (a missed staged hit is safer than a
-        // wrong one).
+        // `PayloadAtom` is `#[non_exhaustive]`: an unknown atom kind excludes
+        // staged candidates conservatively.
         _ => false,
-    }
-}
-
-/// Compare a decoded JSON field value against a `nodedb_types::Value`
-/// filter literal for equality.
-fn json_value_eq(actual: &serde_json::Value, expected: &Value) -> bool {
-    match expected {
-        Value::Integer(i) => actual.as_i64() == Some(*i),
-        Value::Float(f) => actual.as_f64() == Some(*f),
-        Value::String(s) => actual.as_str() == Some(s.as_str()),
-        Value::Bool(b) => actual.as_bool() == Some(*b),
-        _ => false,
-    }
-}
-
-/// Extract a numeric value from a `nodedb_types::Value` filter literal.
-fn value_as_f64(v: &Value) -> Option<f64> {
-    match v {
-        Value::Integer(i) => Some(*i as f64),
-        Value::Float(f) => Some(*f),
-        _ => None,
     }
 }
 
@@ -309,5 +278,85 @@ impl CoreLoop {
         });
         hits.truncate(top_k);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_atom_matches_follows_sql_3vl() {
+        let mut doc = serde_json::Map::new();
+        doc.insert("score".into(), serde_json::json!(10));
+        doc.insert("null_field".into(), serde_json::Value::Null);
+        doc.insert("label".into(), serde_json::json!("alpha"));
+        let lookup = |name: &str| doc.get(name);
+
+        // NULL never matches = NULL, IN (..., NULL), or Range.
+        assert!(!payload_atom_matches(
+            &PayloadAtom::Eq("null_field".into(), Value::Null),
+            &lookup
+        ));
+        assert!(!payload_atom_matches(
+            &PayloadAtom::In("null_field".into(), vec![Value::Null, Value::Integer(1)]),
+            &lookup
+        ));
+        assert!(!payload_atom_matches(
+            &PayloadAtom::Range {
+                field: "null_field".into(),
+                low: None,
+                low_inclusive: true,
+                high: None,
+                high_inclusive: true,
+            },
+            &lookup
+        ));
+        assert!(!payload_atom_matches(
+            &PayloadAtom::Range {
+                field: "score".into(),
+                low: Some(Value::Null),
+                low_inclusive: true,
+                high: Some(Value::Integer(20)),
+                high_inclusive: true,
+            },
+            &lookup
+        ));
+
+        // Cross-type numeric equality & range work via SQL 3VL.
+        assert!(payload_atom_matches(
+            &PayloadAtom::Eq("score".into(), Value::Float(10.0)),
+            &lookup
+        ));
+        assert!(payload_atom_matches(
+            &PayloadAtom::Range {
+                field: "score".into(),
+                low: Some(Value::Float(9.5)),
+                low_inclusive: false,
+                high: Some(Value::Float(10.0)),
+                high_inclusive: true,
+            },
+            &lookup
+        ));
+        assert!(!payload_atom_matches(
+            &PayloadAtom::Range {
+                field: "score".into(),
+                low: Some(Value::Integer(1)),
+                low_inclusive: true,
+                high: Some(Value::Integer(10)),
+                high_inclusive: false,
+            },
+            &lookup
+        ));
+        assert!(payload_atom_matches(
+            &PayloadAtom::Range {
+                field: "label".into(),
+                low: Some(Value::String("a".into())),
+                low_inclusive: true,
+                high: Some(Value::String("b".into())),
+                high_inclusive: false,
+            },
+            &lookup
+        ));
     }
 }
