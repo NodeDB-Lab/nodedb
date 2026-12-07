@@ -19,15 +19,15 @@ const VECTOR_KEYWORD: &str = "VECTOR";
 
 pub fn try_rewrite_search_using_vector(sql: &str) -> Option<String> {
     let trimmed = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
-    let leading = trimmed.len() - trimmed.trim_start().len();
-    let (select, consumed) = parse_search_clause(&trimmed[leading..], "*")?;
+    let rest = trimmed.trim_start();
+    let (select, consumed) = parse_search_clause(rest, "*")?;
     // A top-level `SEARCH` clause owns the whole statement; anything past the
     // closing paren is not part of the DSL form and must not be rewritten.
-    if !trimmed[leading + consumed..].trim().is_empty() {
+    if !rest.get(consumed..)?.trim().is_empty() {
         return None;
     }
 
-    let trailing = &sql[trimmed.len()..];
+    let trailing = sql.get(trimmed.len()..)?;
     Some(format!("{select}{trailing}"))
 }
 
@@ -45,20 +45,21 @@ pub fn try_rewrite_nested_search_using_vector(sql: &str) -> Option<String> {
             continue;
         }
         let after_open = open + 1;
-        let inner = &sql[after_open..];
-        let leading = inner.len() - inner.trim_start().len();
-        let projection = in_operand(&sql[..open]).unwrap_or("*");
-        let Some((select, consumed)) = parse_search_clause(&inner[leading..], projection) else {
+        let inner = sql.get(after_open..)?;
+        let inner_trimmed = inner.trim_start();
+        let leading = inner.len() - inner_trimmed.len();
+        let projection = sql.get(..open).and_then(in_operand).unwrap_or("*");
+        let Some((select, consumed)) = parse_search_clause(inner_trimmed, projection) else {
             continue;
         };
-        out.push_str(&sql[copied..after_open]);
+        out.push_str(sql.get(copied..after_open)?);
         out.push_str(&select);
         copied = after_open + leading + consumed;
     }
     if copied == 0 {
         return None;
     }
-    out.push_str(&sql[copied..]);
+    out.push_str(sql.get(copied..)?);
     Some(out)
 }
 
@@ -119,13 +120,10 @@ fn keyword_rest<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
     // Compare bytes: slicing `trimmed` at `keyword.len()` would panic when the
     // input starts with a multi-byte character. An ASCII match guarantees the
     // offset is a char boundary, so the slices below are safe.
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < keyword.len()
-        || !bytes[..keyword.len()].eq_ignore_ascii_case(keyword.as_bytes())
-    {
+    if !nodedb_types::starts_with_ascii_case_insensitive(trimmed, keyword) {
         return None;
     }
-    let rest = &trimmed[keyword.len()..];
+    let rest = trimmed.get(keyword.len()..)?;
     if rest.chars().next().is_some_and(is_ident_char) {
         return None;
     }
@@ -148,7 +146,7 @@ fn take_identifier(input: &str) -> Option<(&str, &str)> {
     if end == 0 {
         return None;
     }
-    Some((&input[..end], &input[end..]))
+    Some((input.get(..end)?, input.get(end..)?))
 }
 
 /// Take a `"quoted name"`, honouring the doubled-quote escape (`""`). Returns
@@ -160,7 +158,10 @@ fn take_quoted_identifier(input: &str) -> Option<(&str, &str)> {
             continue;
         }
         // A doubled quote is an escaped quote, not the end of the identifier.
-        if input[offset + 1..].starts_with('"') {
+        if input
+            .get(offset + 1..)
+            .is_some_and(|rest| rest.starts_with('"'))
+        {
             chars.next();
             continue;
         }
@@ -169,7 +170,7 @@ fn take_quoted_identifier(input: &str) -> Option<(&str, &str)> {
         if end == 2 {
             return None;
         }
-        return Some((&input[..end], &input[end..]));
+        return Some((input.get(..end)?, input.get(end..)?));
     }
     None
 }
@@ -196,7 +197,7 @@ fn take_parenthesized(input: &str) -> Option<(&str, usize)> {
             ')' if !in_single && !in_double => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some((input[1..offset].trim(), offset + 1));
+                    return Some((input.get(1..offset)?.trim(), offset + 1));
                 }
             }
             _ => {}
