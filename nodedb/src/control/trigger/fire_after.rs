@@ -385,7 +385,10 @@ pub async fn fire_sql(
     executor
         .execute_block(&block, &bindings)
         .await
-        .map_err(|e| crate::Error::BadRequest {
-            detail: format!("cross-shard SQL execution failed: {e}"),
+        .map_err(|e| {
+            super::fire_common::preserve_or_wrap_trigger_error(
+                |err| format!("cross-shard SQL execution failed: {err}"),
+                e,
+            )
         })
 }
