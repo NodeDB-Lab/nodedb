@@ -388,12 +388,15 @@ pub(crate) async fn handle_direct_op(
         // set with settlement reads, or of several writes, commits through
         // Calvin on any vShard count: the per-task loop checks no read and
         // commits each task on its own.
-        let route_to_calvin = several_writes == Some(SeveralWrites::Calvin)
-            || !sum_target_reads.is_empty()
-            || matches!(
-                classify_dispatch(&tasks, &sum_read_vshards),
-                DispatchClass::MultiShard { .. }
-            );
+        let route_to_calvin =
+            !crate::control::server::shared::statement_exec::writes_unmaterialized_clone(
+                ctx.state, &tasks,
+            ) && (several_writes == Some(SeveralWrites::Calvin)
+                || !sum_target_reads.is_empty()
+                || matches!(
+                    classify_dispatch(&tasks, &sum_read_vshards),
+                    DispatchClass::MultiShard { .. }
+                ));
         if route_to_calvin {
             // The settled recon route took a recon plan on one vShard, so one
             // here spans vShards. A predicate write names the rows it matched

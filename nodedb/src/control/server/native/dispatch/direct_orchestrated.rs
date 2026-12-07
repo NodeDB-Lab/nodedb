@@ -61,21 +61,55 @@ pub(super) async fn dispatch_orchestrated(
         ));
     }
 
-    // A governed predicate resolves to a concrete row set before proposing — see
-    // `control::write_resolve`.
-    if let Some(resolver) = crate::control::write_resolve::resolver_for_plan(plan) {
-        let task = bare_task(ctx, plan, vshard_id);
-        let authorized = match super::sql_gateway::authorize_native_task(ctx, &task) {
-            Ok(authorized) => authorized,
+    // A governed predicate runs clone-write interception and authorization FIRST,
+    // then resolves to a concrete row set — see `control::write_resolve`.
+    if crate::control::write_resolve::resolver_for_plan(plan).is_some() {
+        let emitter = crate::control::security::audit::ArcAuditEmitter(std::sync::Arc::clone(
+            &ctx.state.audit,
+        ));
+        let checked = match crate::control::server::shared::clone_write::intercept_and_authorize(
+            crate::control::server::shared::clone_write::InterceptAndAuthorizeParams {
+                state: ctx.state,
+                task: bare_task(ctx, plan, vshard_id),
+                identity: ctx.identity,
+                tenant_id,
+                permissions: &ctx.state.permissions,
+                roles: &ctx.state.roles,
+                emitter: &emitter,
+            },
+        )
+        .await
+        {
+            Ok(crate::control::server::shared::clone_write::CloneCheckedOutcome::Handled(resp)) => {
+                return Some(data_plane_response_to_native(ctx, seq, plan, &resp).await);
+            }
+            Ok(crate::control::server::shared::clone_write::CloneCheckedOutcome::Proceed(
+                checked,
+            )) => checked,
             Err(error) => return Some(error_to_native(seq, &error)),
         };
         let _request = ctx.state.tenant_request_guard(tenant_id);
-        let result = crate::control::write_resolve::run_authorized_write_resolve(
-            ctx.state, authorized, resolver,
-        )
-        .await;
+        let resolved_plan = checked.plan().clone();
+        let result = if let Some(resolver) =
+            crate::control::write_resolve::resolver_for_plan(&resolved_plan)
+        {
+            crate::control::write_resolve::resolve_checked_write(
+                ctx.state,
+                checked,
+                resolver,
+                crate::types::TraceId::ZERO,
+            )
+            .await
+        } else {
+            crate::control::server::dispatch_utils::dispatch_authorized_durable_write(
+                ctx.state,
+                checked,
+                crate::types::TraceId::ZERO,
+            )
+            .await
+        };
         return Some(match result {
-            Ok(resp) => data_plane_response_to_native(ctx, seq, plan, &resp).await,
+            Ok(resp) => data_plane_response_to_native(ctx, seq, &resolved_plan, &resp).await,
             Err(e) => error_to_native(seq, &e),
         });
     }

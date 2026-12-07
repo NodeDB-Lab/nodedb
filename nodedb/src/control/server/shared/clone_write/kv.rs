@@ -2,31 +2,36 @@
 
 //! KV engine CoW write interception (FieldSet / Delete).
 
-use std::sync::Arc;
+use std::collections::HashSet;
 
-use nodedb_types::{CloneStatus, TenantId};
+use nodedb_types::TenantId;
 
-use crate::bridge::envelope::Response;
+use crate::bridge::envelope::{ErrorCode, Response};
 use crate::control::clone::copyup::{KvCopyUpParams, perform_kv_clone_copyup};
 use crate::control::clone::tombstone::{KvTombstoneParams, perform_kv_clone_tombstone};
-use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::identity::{AuthenticatedIdentity, Permission};
-use crate::control::server::shared::authorization::authorize_collection;
+use crate::control::crs_context::crs_context_for;
+use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::response_payload::payload_or_typed_error;
 use crate::control::server::shared::session::ddl_buffer::buffered_clone_suppressions;
 use crate::control::server::shared::sql::staging_predicates::require_affected_count;
 use crate::control::state::SharedState;
-use crate::types::TxnId;
+use crate::types::{DatabaseId, TxnId};
 use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
 use nodedb_physical::physical_task::PhysicalTask;
 
 use super::copy_source::{clone_source_view, copy_source_key};
+use super::policy::{admit_kv_stored_body, target_write_predicate};
 use super::probes::{
-    ProbeTarget, RawTarget, dispatch_data_plane_raw, fetch_kv_source_value, probe_kv_key_in_target,
+    ProbeTarget, RawTarget, dispatch_data_plane_raw, fetch_kv_source_value, fetch_kv_target_value,
 };
-use super::util::{synthetic_affected_response, write_err};
+use super::util::{
+    authorize_source_read, clone_engine_name, clone_write_requires_materialize,
+    load_shadowed_clone, synthetic_affected_response, write_err,
+};
 
-/// What the copy-on-write decided for a KV delete on a shadowed clone. Every
-/// key's tombstone is already recorded.
+/// What the copy-on-write decided for a KV delete on a shadowed clone.
+/// Tombstones are deferred until authorization, write policy checks, and
+/// any target delete succeed.
 pub(super) struct KvCloneDelete {
     /// The delete narrowed to the keys the clone's target holds, which it
     /// still removes. `None` when the target holds none of them. Boxed: a
@@ -35,6 +40,10 @@ pub(super) struct KvCloneDelete {
     /// Source-only keys the tombstones hid. The delete removed these rows
     /// from the clone's view, and the tombstones report no count of their own.
     pub source_only_hidden: u64,
+    /// Bare collection name for recording tombstones after checks pass.
+    pub target_collection: String,
+    /// Keys to tombstone once all delete preconditions succeed.
+    pub tombstones: Vec<String>,
 }
 
 /// One KV copy-on-write step.
@@ -42,8 +51,31 @@ pub(super) enum KvCloneStep {
     /// Dispatch the write as planned.
     Passthrough,
     /// A delete on a shadowed clone. The caller's mode removes the target's
-    /// rows.
+    /// rows and records `tombstones`.
     Delete(KvCloneDelete),
+}
+
+/// Record KV clone tombstones after authorization, policy, and target checks
+/// have succeeded.
+pub(super) async fn record_kv_tombstones(
+    state: &SharedState,
+    tenant_id: TenantId,
+    target_db_id: DatabaseId,
+    target_collection: &str,
+    tombstones: Vec<String>,
+) -> crate::Result<()> {
+    for kv_key in tombstones {
+        perform_kv_clone_tombstone(KvTombstoneParams {
+            tenant_id,
+            state,
+            target_db_id,
+            target_collection,
+            kv_key,
+        })
+        .await
+        .map_err(|e| write_err(format!("clone kv tombstone: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Handle KV CoW write interception (FieldSet / Delete). Inside transaction
@@ -87,40 +119,31 @@ pub(super) async fn intercept_kv_clone_write(
         _ => return Ok(KvCloneStep::Passthrough),
     };
 
-    // FieldSet path: check clone status, copy-up if needed.
     let db_id = task.database_id;
-    let coll_name =
-        nodedb_types::CollectionKey::from_qualified_str(db_id, collection_qualified)?.name();
-
-    let catalog = state.credentials.catalog();
-
-    let desc = catalog
-        .get_collection(db_id, tenant_id.as_u64(), coll_name)
-        .map_err(|e| write_err(format!("clone kv write: get_collection: {e}")))?;
-    let Some(desc) = desc else {
+    let Some(clone) = load_shadowed_clone(
+        state,
+        tenant_id,
+        db_id,
+        collection_qualified,
+        "clone kv write",
+    )?
+    else {
         return Ok(KvCloneStep::Passthrough);
     };
 
-    let Some(ref origin) = desc.cloned_from else {
-        return Ok(KvCloneStep::Passthrough);
-    };
-    match desc.clone_status {
-        CloneStatus::Materialized => return Ok(KvCloneStep::Passthrough),
-        CloneStatus::Shadowed | CloneStatus::Materializing { .. } => {}
-    }
+    authorize_source_read(state, identity, &clone.origin)?;
 
-    let emitter = ArcAuditEmitter(Arc::clone(&state.audit));
-    authorize_collection(
+    let write_predicate = target_write_predicate(
+        state,
         identity,
-        origin.source_database,
-        &origin.source_collection,
-        Permission::Read,
-        &state.permissions,
-        &state.roles,
-        &emitter,
+        tenant_id,
+        db_id,
+        &clone.qualified,
+        &task.plan,
     )?;
+    let crs = crs_context_for(state);
 
-    let key_in_target = probe_kv_key_in_target(
+    if let Some(target_val) = fetch_kv_target_value(
         state,
         identity,
         ProbeTarget {
@@ -132,74 +155,98 @@ pub(super) async fn intercept_kv_clone_write(
         &kv_key,
     )
     .await
-    .map_err(|e| write_err(format!("clone kv write probe: {e}")))?;
-
-    if key_in_target {
-        // Row exists in target — let the normal FieldSet proceed.
+    .map_err(|e| write_err(format!("clone kv write probe: {e}")))?
+    {
+        if let Some(pred) = write_predicate.as_deref() {
+            admit_kv_stored_body(
+                pred,
+                &target_val,
+                &kv_key,
+                tenant_id,
+                &clone.qualified,
+                &crs,
+            )?;
+        }
         return Ok(KvCloneStep::Passthrough);
     }
 
     let kv_key_str = String::from_utf8_lossy(&kv_key).into_owned();
-    // A key this transaction tombstoned, or a committed tombstone, is gone
-    // from the clone: the FieldSet finds no row, and the source row is never
-    // copied back.
-    let qualified =
-        crate::control::planner::sql_plan_convert::convert::db_qualified(db_id, coll_name);
-    if buffered_clone_suppressions(&qualified)
+    let catalog = state.credentials.catalog();
+    let hidden = buffered_clone_suppressions(&clone.qualified)
         .kv_keys
         .contains(&kv_key_str)
         || catalog
-            .is_kv_clone_tombstoned(&qualified, &kv_key_str)
-            .map_err(|e| write_err(format!("clone kv write: tombstone lookup: {e}")))?
-    {
-        return Ok(KvCloneStep::Passthrough);
-    }
+            .is_kv_clone_tombstoned(&clone.qualified, &kv_key_str)
+            .map_err(|e| write_err(format!("clone kv write: tombstone lookup: {e}")))?;
 
-    // Fetch the source version the clone reads, and copy it up to target.
-    let source_coll_qualified = crate::control::planner::sql_plan_convert::convert::db_qualified(
-        origin.source_database,
-        origin.source_collection.as_str(),
-    );
-    let view = clone_source_view(
-        state,
-        tenant_id,
-        origin,
-        desc.bitemporal,
-        &source_coll_qualified,
-    );
-    let source = copy_source_key(state, identity, view, &kv_key)
-        .await
-        .map_err(|e| write_err(format!("clone kv copyup fetch: {e}")))?;
+    let source = if hidden {
+        None
+    } else {
+        let view = clone_source_view(
+            state,
+            tenant_id,
+            &clone.origin,
+            clone.desc.bitemporal,
+            &clone.source_coll_qualified,
+        );
+        copy_source_key(state, identity, view, &kv_key)
+            .await
+            .map_err(|e| write_err(format!("clone kv copyup fetch: {e}")))?
+    };
 
     let Some(source) = source else {
-        // Row absent in source — let normal FieldSet run (no-op or error from DP).
+        if write_predicate.is_some() {
+            return Err(clone_write_requires_materialize(
+                state,
+                db_id,
+                &clone.coll_name,
+                clone_engine_name(&clone.desc),
+                "cannot update an unseen or absent key under a write policy on a shadowed clone",
+            )?);
+        }
         return Ok(KvCloneStep::Passthrough);
     };
+
+    if let Some(pred) = write_predicate.as_deref()
+        && admit_kv_stored_body(
+            pred,
+            &source.value,
+            &kv_key,
+            tenant_id,
+            &clone.qualified,
+            &crs,
+        )
+        .is_err()
+    {
+        return Err(clone_write_requires_materialize(
+            state,
+            db_id,
+            &clone.coll_name,
+            clone_engine_name(&clone.desc),
+            "cannot update an unseen or absent key under a write policy on a shadowed clone",
+        )?);
+    }
 
     perform_kv_clone_copyup(KvCopyUpParams {
         state,
         tenant_id,
         target_db_id: db_id,
-        target_collection: coll_name,
+        target_collection: &clone.coll_name,
         source,
     })
     .await
     .map_err(|e| write_err(format!("clone kv copyup: {e}")))?;
 
-    // Tombstone the source key so future clone reads do not merge in the
-    // now-superseded source row.  The copy-up wrote the row to the target
-    // and the FieldSet will overwrite it; the source copy must be hidden.
     perform_kv_clone_tombstone(KvTombstoneParams {
         tenant_id,
         state,
         target_db_id: db_id,
-        target_collection: coll_name,
+        target_collection: &clone.coll_name,
         kv_key: kv_key_str,
     })
     .await
     .map_err(|e| write_err(format!("clone kv tombstone after copyup: {e}")))?;
 
-    // Fall through: let the original FieldSet dispatch to the target.
     Ok(KvCloneStep::Passthrough)
 }
 
@@ -214,8 +261,9 @@ struct KvDeleteTarget<'a> {
     txn_id: Option<TxnId>,
 }
 
-/// Record a tombstone for every key a KV delete on a shadowed clone names,
-/// and sort the keys by where they live.
+/// Validate preconditions for a KV delete on a shadowed clone, classify keys
+/// into target-resident vs source-only, and queue tombstones without mutating
+/// catalog state before every check passes.
 async fn intercept_kv_clone_delete(
     state: &SharedState,
     task: &PhysicalTask,
@@ -233,28 +281,22 @@ async fn intercept_kv_clone_delete(
     } = target;
     let collection_qualified = collection.as_str();
     let db_id = task.database_id;
-    let coll_name =
-        nodedb_types::CollectionKey::from_qualified_str(db_id, collection_qualified)?.name();
-
-    let catalog = state.credentials.catalog();
-
-    let desc = catalog
-        .get_collection(db_id, tenant_id.as_u64(), coll_name)
-        .map_err(|e| write_err(format!("clone kv delete: get_collection: {e}")))?;
-    let Some(desc) = desc else {
+    let Some(clone) = load_shadowed_clone(
+        state,
+        tenant_id,
+        db_id,
+        collection_qualified,
+        "clone kv delete",
+    )?
+    else {
         return Ok(KvCloneStep::Passthrough);
     };
-    let Some(ref origin) = desc.cloned_from else {
-        return Ok(KvCloneStep::Passthrough);
-    };
-    match desc.clone_status {
-        CloneStatus::Materialized => return Ok(KvCloneStep::Passthrough),
-        CloneStatus::Shadowed | CloneStatus::Materializing { .. } => {}
-    }
+
+    // Require source authorization before shape checks or source probes.
+    authorize_source_read(state, identity, &clone.origin)?;
+
     // A row this delete hides only by tombstone lives in the source, so the
-    // clone has no stored pre-image to project for it. The reply is a
-    // synthesized count, which the RETURNING renderer cannot decode as rows;
-    // refusing beats answering the wrong shape.
+    // clone has no stored pre-image to project for it.
     if has_returning {
         return Err(crate::Error::BadRequest {
             detail: "RETURNING is not supported on a DELETE against a shadowed clone: \
@@ -264,54 +306,42 @@ async fn intercept_kv_clone_delete(
         });
     }
 
-    let emitter = ArcAuditEmitter(Arc::clone(&state.audit));
-    authorize_collection(
+    let write_predicate = target_write_predicate(
+        state,
         identity,
-        origin.source_database,
-        &origin.source_collection,
-        Permission::Read,
-        &state.permissions,
-        &state.roles,
-        &emitter,
+        tenant_id,
+        db_id,
+        &clone.qualified,
+        &task.plan,
     )?;
+    let crs = crs_context_for(state);
 
-    // Split each key into one of two paths:
-    //   • key absent in target (source-only) → record a tombstone so future
-    //     scans hide the source row.
-    //   • key present in target (already copied up or written in this clone)
-    //     → the target row is removed, and a tombstone is ALSO recorded so any
-    //     surviving source row remains hidden after deletion.
-    //
-    // Tombstoning unconditionally for target-resident keys is safe: the
-    // source row (if any) must always be hidden in this clone after the user
-    // has issued a DELETE. `source_only_hidden` counts keys the tombstone
-    // alone removed from this clone's view: absent from the target but present
-    // in the source, and not already tombstoned by this transaction or a
-    // committed delete. A key in neither target nor source removed nothing.
     let mut keys_in_target: Vec<Vec<u8>> = Vec::new();
+    let mut tombstones: Vec<String> = Vec::new();
     let mut source_only_hidden = 0u64;
-    let source_coll_qualified = crate::control::planner::sql_plan_convert::convert::db_qualified(
-        origin.source_database,
-        origin.source_collection.as_str(),
-    );
+    let mut seen_keys: HashSet<&[u8]> = HashSet::with_capacity(keys.len());
+
     let view = clone_source_view(
         state,
         tenant_id,
-        origin,
-        desc.bitemporal,
-        &source_coll_qualified,
+        &clone.origin,
+        clone.desc.bitemporal,
+        &clone.source_coll_qualified,
     );
-    let qualified =
-        crate::control::planner::sql_plan_convert::convert::db_qualified(db_id, coll_name);
-    let mut already_hidden = buffered_clone_suppressions(&qualified).kv_keys;
+    let catalog = state.credentials.catalog();
+    let mut already_hidden = buffered_clone_suppressions(&clone.qualified).kv_keys;
     already_hidden.extend(
         catalog
-            .list_kv_clone_tombstones(&qualified)
+            .list_kv_clone_tombstones(&clone.qualified)
             .map_err(|e| write_err(format!("clone kv delete: tombstone list: {e}")))?,
     );
+
     for key in keys {
+        if !seen_keys.insert(key.as_slice()) {
+            continue;
+        }
         let key_str = String::from_utf8_lossy(key).into_owned();
-        let key_in_target = probe_kv_key_in_target(
+        if let Some(target_val) = fetch_kv_target_value(
             state,
             identity,
             ProbeTarget {
@@ -323,56 +353,85 @@ async fn intercept_kv_clone_delete(
             key,
         )
         .await
-        .map_err(|e| write_err(format!("clone kv delete probe: {e}")))?;
-
-        if !key_in_target && !already_hidden.contains(&key_str) {
-            let source_value = fetch_kv_source_value(state, identity, view, key)
-                .await
-                .map_err(|e| write_err(format!("clone kv delete source probe: {e}")))?;
-            if source_value.is_some() {
-                source_only_hidden += 1;
+        .map_err(|e| write_err(format!("clone kv delete probe: {e}")))?
+        {
+            if let Some(pred) = write_predicate.as_deref() {
+                admit_kv_stored_body(pred, &target_val, key, tenant_id, &clone.qualified, &crs)?;
             }
-        }
-
-        perform_kv_clone_tombstone(KvTombstoneParams {
-            tenant_id,
-            state,
-            target_db_id: db_id,
-            target_collection: coll_name,
-            kv_key: key_str,
-        })
-        .await
-        .map_err(|e| write_err(format!("clone kv tombstone: {e}")))?;
-
-        if key_in_target {
             keys_in_target.push(key.clone());
+            tombstones.push(key_str);
+            continue;
         }
+
+        let source_value = if already_hidden.contains(&key_str) {
+            None
+        } else {
+            fetch_kv_source_value(state, identity, view, key)
+                .await
+                .map_err(|e| write_err(format!("clone kv delete source probe: {e}")))?
+        };
+
+        if let Some(pred) = write_predicate.as_deref() {
+            let Some(src_val) = source_value else {
+                return Err(clone_write_requires_materialize(
+                    state,
+                    db_id,
+                    &clone.coll_name,
+                    clone_engine_name(&clone.desc),
+                    "cannot delete an unseen or absent key under a write policy on a shadowed clone",
+                )?);
+            };
+            if admit_kv_stored_body(pred, &src_val, key, tenant_id, &clone.qualified, &crs).is_err()
+            {
+                return Err(clone_write_requires_materialize(
+                    state,
+                    db_id,
+                    &clone.coll_name,
+                    clone_engine_name(&clone.desc),
+                    "cannot delete an unseen or absent key under a write policy on a shadowed clone",
+                )?);
+            }
+            source_only_hidden += 1;
+        } else if source_value.is_some() {
+            source_only_hidden += 1;
+        }
+        tombstones.push(key_str);
     }
 
     let narrowed = (!keys_in_target.is_empty()).then(|| {
         Box::new(PhysicalPlan::Kv(KvOp::Delete {
             collection: collection.clone(),
             keys: keys_in_target,
-            // The narrowed delete is the same statement's write, so it carries
-            // the same compiled predicate: dropping it here will launder a
-            // governed delete into an ungoverned one for exactly the keys that
-            // resolve to real target rows.
+            // Preserve the compiled write predicate so DP still checks every
+            // target-resident key it removes.
             rls_write_check: rls_write_check.clone(),
-            // `has_returning` refused a projection above.
             returning: None,
             rls_filters: rls_filters.to_vec(),
-            // The narrowed delete answers a count, not a sync ack.
             provenance: None,
         }))
     });
     Ok(KvCloneStep::Delete(KvCloneDelete {
         narrowed,
         source_only_hidden,
+        target_collection: clone.coll_name,
+        tombstones,
     }))
 }
 
-/// Outside a transaction: remove the target's rows of `delete` at once and
-/// answer the statement's whole count.
+fn surface_kv_delete_error(error: crate::Error, tenant_id: TenantId) -> crate::Error {
+    match error {
+        crate::Error::DataPlane(ErrorCode::RejectedAuthz { resource }) => {
+            crate::Error::RejectedAuthz {
+                tenant_id,
+                resource,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Outside a transaction: remove the target's rows of `delete`, then record
+/// tombstones only once DP deletion succeeds, and return the combined count.
 pub(super) async fn apply_kv_clone_delete(
     state: &SharedState,
     task: &PhysicalTask,
@@ -381,8 +440,18 @@ pub(super) async fn apply_kv_clone_delete(
     let KvCloneDelete {
         narrowed,
         source_only_hidden,
+        target_collection,
+        tombstones,
     } = delete;
     let Some(narrowed) = narrowed else {
+        record_kv_tombstones(
+            state,
+            task.tenant_id,
+            task.database_id,
+            &target_collection,
+            tombstones,
+        )
+        .await?;
         return Ok(synthetic_affected_response(
             state.next_request_id(),
             crate::types::Lsn::new(0),
@@ -402,14 +471,22 @@ pub(super) async fn apply_kv_clone_delete(
     .await
     .map_err(|e| write_err(format!("clone kv delete dispatch: {e}")))?;
 
-    // Total = keys removed from the target + keys the tombstones hid in the
-    // source. Re-wrap so the client sees one count for the one statement it
-    // issued.
-    let dispatched = require_affected_count(resp.payload.as_ref())
+    let watermark_lsn = resp.watermark_lsn;
+    let payload =
+        payload_or_typed_error(resp).map_err(|e| surface_kv_delete_error(e, task.tenant_id))?;
+    let dispatched = require_affected_count(&payload)
         .map_err(|e| write_err(format!("clone kv delete count: {e}")))?;
+    record_kv_tombstones(
+        state,
+        task.tenant_id,
+        task.database_id,
+        &target_collection,
+        tombstones,
+    )
+    .await?;
     Ok(synthetic_affected_response(
         state.next_request_id(),
-        resp.watermark_lsn,
+        watermark_lsn,
         dispatched + source_only_hidden,
     ))
 }

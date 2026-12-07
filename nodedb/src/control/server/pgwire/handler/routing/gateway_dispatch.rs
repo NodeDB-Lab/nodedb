@@ -204,7 +204,39 @@ impl NodeDbPgHandler {
                     }
                     crate::control::server::shared::clone_write::CloneCheckedOutcome::Proceed(
                         checked,
-                    ) => checked,
+                    ) => {
+                        if checked.txn_id().is_none()
+                            && let Some(resolver) =
+                                crate::control::write_resolve::resolver_for_plan(checked.plan())
+                        {
+                            let resp = crate::control::write_resolve::resolve_checked_write(
+                                &self.state,
+                                checked,
+                                resolver,
+                                gw_ctx.trace_id,
+                            )
+                            .await
+                            .map_err(|e| super::super::super::types::error_to_pg(&e))?;
+                            let rows = self
+                                .fold_gateway_payload(
+                                    &mut fold,
+                                    resp.payload.as_ref(),
+                                    plan_kind,
+                                    shape_plan.as_ref(),
+                                    tag_role,
+                                    &shaping,
+                                )
+                                .await?;
+                            meter_gateway_task(
+                                &self.state,
+                                metering_scope.as_ref(),
+                                &metering_info,
+                                rows,
+                            );
+                            continue;
+                        }
+                        checked
+                    }
                 };
             let payloads = gateway.execute(&gw_ctx, checked).await.map_err(|e| {
                 let (code, msg) = GatewayErrorMap::to_pgwire(&e);

@@ -67,9 +67,9 @@ pub(crate) fn several_writes_route(
 }
 
 /// Whether a write of `tasks` targets a clone that still reads from its
-/// source. A collection the catalog cannot read counts as one, which only
-/// sends the statement to the implicit transaction.
-fn writes_unmaterialized_clone(state: &SharedState, tasks: &[PhysicalTask]) -> bool {
+/// source. A collection the catalog cannot read counts as one, which keeps
+/// it off Calvin and routes it through clone interception/implicit transactions.
+pub(crate) fn writes_unmaterialized_clone(state: &SharedState, tasks: &[PhysicalTask]) -> bool {
     let catalog = state.credentials.catalog();
     tasks
         .iter()

@@ -12,11 +12,13 @@
 //! only sound where copy-up/tombstone maintains that invariant.
 
 mod copy_source;
+mod doc_policed;
 mod document;
 mod entry;
 mod gate;
 mod kv;
 mod kv_insert;
+mod policy;
 mod probes;
 mod util;
 
@@ -25,8 +27,7 @@ mod util;
 // which integration tests call directly) does not weaken the guarantee: the
 // type can still only be constructed by `intercept_and_authorize`.
 pub(in crate::control::server) use entry::{
-    CloneWriteOutcome, TxnCloneWriteOutcome, maybe_intercept_clone_write,
-    maybe_intercept_clone_write_in_txn,
+    TxnCloneWriteOutcome, maybe_intercept_clone_write_in_txn,
 };
 pub use gate::{
     ARRAY_DESCRIPTOR_VERSION, CloneCheckedOutcome, CloneCheckedTask, InterceptAndAuthorizeParams,

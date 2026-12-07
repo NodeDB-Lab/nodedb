@@ -206,10 +206,15 @@ async fn route_atomic(
 
     // An autocommit statement has no session read set to widen with. The
     // reads to widen with are those materialized-sum settlement stamped.
+    // Writes targeting an unmaterialized clone stay off static Calvin so every
+    // task crosses `clone_write::intercept_and_authorize`.
+    let writes_clone = super::writes_unmaterialized_clone(state, &tasks);
     let sum_read_vshards = read_vshards_of(&sum_target_reads).map_err(StatementError::Error)?;
     match classify_dispatch(&tasks, &sum_read_vshards) {
         // A zero-net settlement on one vShard. The per-task loop checks no read.
-        DispatchClass::SingleShard { .. } if !in_txn_block && !sum_target_reads.is_empty() => {
+        DispatchClass::SingleShard { .. }
+            if !in_txn_block && !writes_clone && !sum_target_reads.is_empty() =>
+        {
             let applied = commit_static(
                 exec,
                 &tasks,
@@ -225,6 +230,7 @@ async fn route_atomic(
         // evaluates it before it votes, so its error stores nothing.
         DispatchClass::SingleShard { .. }
             if !in_txn_block
+                && !writes_clone
                 && returning_commits_through_calvin(state, exec.tenant_id(), &tasks) =>
         {
             let applied = commit_through_calvin(exec, tasks, authorized, &sum_target_reads).await?;
@@ -232,7 +238,9 @@ async fn route_atomic(
         }
         // Several writes on one vShard commit as one transaction, so an
         // error in any of them stores none.
-        DispatchClass::SingleShard { .. } if several_writes == Some(SeveralWrites::Calvin) => {
+        DispatchClass::SingleShard { .. }
+            if !writes_clone && several_writes == Some(SeveralWrites::Calvin) =>
+        {
             let applied = commit_through_calvin(exec, tasks, authorized, &sum_target_reads).await?;
             return Ok(AtomicRoute::Calvin(applied));
         }
@@ -251,6 +259,7 @@ async fn route_atomic(
             // `BestEffortNonAtomic` falls through to the per-task loop,
             // unless a `RETURNING` list that can fail needs the vote.
             if !in_txn_block
+                && !writes_clone
                 && (cross_shard_mode == CrossShardTxnMode::Strict
                     || returning_commits_through_calvin(state, exec.tenant_id(), &tasks))
             {

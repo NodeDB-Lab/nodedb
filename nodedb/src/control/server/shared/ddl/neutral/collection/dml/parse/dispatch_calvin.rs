@@ -85,13 +85,15 @@ async fn route(
     let read_vshards = read_vshards_of(reads).map_err(|error| DdlError::from_error(&error))?;
     // A statement with settlement reads commits through Calvin on any vShard
     // count: the direct route checks no read.
-    let through_calvin = several_writes
-        || !reads.is_empty()
-        || matches!(
-            classify_dispatch(tasks, &read_vshards),
-            DispatchClass::MultiShard { .. }
-        )
-        || returning_commits_through_calvin(state, tenant_id, tasks);
+    let through_calvin =
+        !crate::control::server::shared::statement_exec::writes_unmaterialized_clone(state, tasks)
+            && (several_writes
+                || !reads.is_empty()
+                || matches!(
+                    classify_dispatch(tasks, &read_vshards),
+                    DispatchClass::MultiShard { .. }
+                )
+                || returning_commits_through_calvin(state, tenant_id, tasks));
     if !through_calvin {
         return Ok(AutocommitRoute::Direct(authorized));
     }

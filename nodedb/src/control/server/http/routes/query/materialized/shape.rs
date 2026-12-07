@@ -128,6 +128,28 @@ pub(super) async fn run_task_loop(
                 continue;
             }
             crate::control::server::shared::clone_write::CloneCheckedOutcome::Proceed(checked) => {
+                if checked.txn_id().is_none()
+                    && let Some(resolver) =
+                        crate::control::write_resolve::resolver_for_plan(checked.plan())
+                {
+                    let resp = crate::control::write_resolve::resolve_checked_write(
+                        &state.shared,
+                        checked,
+                        resolver,
+                        trace_id,
+                    )
+                    .await
+                    .map_err(gateway_error)?;
+                    append_response(&mut result_rows, resp, &append).await?;
+                    meter_task_dispatch(
+                        &state.shared,
+                        &scope,
+                        &plan_metering_info,
+                        rows_before,
+                        &result_rows,
+                    );
+                    continue;
+                }
                 checked
             }
         };

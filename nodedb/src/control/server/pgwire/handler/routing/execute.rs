@@ -346,6 +346,11 @@ impl NodeDbPgHandler {
                     Ok(vshards) => vshards,
                     Err(error) => return Err(sql_error(&error)),
                 };
+            let writes_clone =
+                crate::control::server::shared::statement_exec::writes_unmaterialized_clone(
+                    &self.state,
+                    &tasks,
+                );
             match classify_dispatch(&tasks, &sum_read_vshards) {
                 DispatchClass::SingleShard { .. } => {
                     // A single-shard dependent-predicate write (e.g. `DELETE ...
@@ -356,8 +361,12 @@ impl NodeDbPgHandler {
                     // genuine multi-shard bulk writes need OLLP. Fall through.
                     //
                     // A zero-net settlement is the exception: it ships no task,
-                    // and only Calvin checks its reads.
-                    if tx_state != TransactionState::InBlock && !sum_target_reads.is_empty() {
+                    // and only Calvin checks its reads. Unmaterialized clone
+                    // writes stay off static Calvin so `clone_write` runs.
+                    if tx_state != TransactionState::InBlock
+                        && !writes_clone
+                        && !sum_target_reads.is_empty()
+                    {
                         return self
                             .dispatch_calvin_multishard(
                                 tasks,
@@ -384,7 +393,7 @@ impl NodeDbPgHandler {
                             return Err(sql_error(&crate::Error::CrossShardInExplicitTransaction));
                         }
                         // Bufferable: fall through to the staging gate below.
-                    } else {
+                    } else if !writes_clone {
                         let cross_shard_mode = self.sessions.cross_shard_txn_mode(session_id);
                         if cross_shard_mode
                             == crate::control::server::shared::session::cross_shard_mode::CrossShardTxnMode::Strict

@@ -60,29 +60,6 @@ impl NodeDbPgHandler {
             });
         }
 
-        // Can't replicate bare over Raft — a follower has no writing identity to decide
-        // `$auth.*` against. `write_resolve` resolves it while the identity is live.
-        if let Some(resolver) = crate::control::write_resolve::resolver_for_plan(&task.plan) {
-            let authorized = self.authorize_for_dispatch(identity, &task)?;
-            return crate::control::write_resolve::run_authorized_write_resolve(
-                &self.state,
-                authorized,
-                resolver,
-            )
-            .await;
-        }
-
-        // Array DDL proposes a replicated catalog entry; every node's
-        // post-apply opens or drops the array on its cores.
-        if crate::control::array_catalog::ddl::is_array_ddl(&task.plan) {
-            let authorized = self.authorize_for_dispatch(identity, &task)?;
-            return crate::control::array_catalog::ddl::run_authorized_array_ddl(
-                &self.state,
-                authorized,
-            )
-            .await;
-        }
-
         // Clone-read must run first: resolving derived Exchange plans below
         // dispatches straight to the Data Plane, bypassing the clone check.
         if let Some(answer) = self
@@ -122,6 +99,17 @@ impl NodeDbPgHandler {
             }
         }
 
+        // Array DDL proposes a replicated catalog entry; every node's
+        // post-apply opens or drops the array on its cores.
+        if crate::control::array_catalog::ddl::is_array_ddl(&task.plan) {
+            let authorized = self.authorize_for_dispatch(identity, &task)?;
+            return crate::control::array_catalog::ddl::run_authorized_array_ddl(
+                &self.state,
+                authorized,
+            )
+            .await;
+        }
+
         reject_unadmitted_crdt_apply(&task.plan)?;
         let checked = self
             .intercept_and_authorize_for_dispatch(identity, task)
@@ -132,6 +120,19 @@ impl NodeDbPgHandler {
             }
             crate::control::server::shared::clone_write::CloneCheckedOutcome::Proceed(t) => t,
         };
+        // A predicate write resolves after clone-write interception (so CoW
+        // retargets/preconditions apply first) and while the writing identity is live.
+        if checked.txn_id().is_none()
+            && let Some(resolver) = crate::control::write_resolve::resolver_for_plan(checked.plan())
+        {
+            return crate::control::write_resolve::resolve_checked_write(
+                &self.state,
+                checked,
+                resolver,
+                TraceId::ZERO,
+            )
+            .await;
+        }
         // The entry carries resolved rows: a timeseries ingest resolves here,
         // on the proposer, before the entry exists.
         let resolved = crate::control::write_resolve::resolve_for_log(

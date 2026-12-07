@@ -64,9 +64,11 @@ pub(super) async fn dispatch_authorized_single_task(
     if checked.txn_id().is_none()
         && let Some(resolver) = crate::control::write_resolve::resolver_for_plan(checked.plan())
     {
-        let (authorized, _lease) = checked.into_parts();
-        return crate::control::write_resolve::run_authorized_write_resolve(
-            ctx.state, authorized, resolver,
+        return crate::control::write_resolve::resolve_checked_write(
+            ctx.state,
+            checked,
+            resolver,
+            TraceId::ZERO,
         )
         .await;
     }

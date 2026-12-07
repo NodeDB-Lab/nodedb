@@ -220,6 +220,17 @@ pub async fn intercept_and_authorize(
     if required_permission(&task.plan) == Permission::Read && !identity.is_internal_service() {
         check_mirror_read(state, task.database_id)?;
     }
+    // Check target collection/database authorization BEFORE taking leases or
+    // running clone CoW/read hooks so an unauthorized writer can never trigger
+    // a copy-up, tombstone, source read, or clone metadata oracle.
+    let _ = authorize_task_set(
+        identity,
+        std::slice::from_ref(&task),
+        permissions,
+        roles,
+        emitter,
+    )
+    .map_err(crate::Error::from)?;
     // Taken before the clone-write hook, which can complete the write itself.
     let lease = write_lease(state, task.tenant_id, task.database_id, &task.plan).await?;
     if let CloneWriteOutcome::Handled(resp) =
