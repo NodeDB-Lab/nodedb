@@ -209,9 +209,31 @@ pub(super) fn parse_transition_predicate(
     parse_simple_comparison(s)
 }
 
-/// Parse a simple comparison like `OLD.sealed = FALSE` or `NEW.amount >= OLD.amount`.
+/// Parse a simple comparison like `OLD.sealed = FALSE`, `NEW.amount >= OLD.amount`,
+/// or `NEW.invoice_number NOT LIKE 'DRAFT-%'`.
 fn parse_simple_comparison(s: &str) -> Result<crate::bridge::expr_eval::SqlExpr, DdlError> {
     use crate::bridge::expr_eval::{BinaryOp, SqlExpr};
+
+    for (kw, func, negated) in [
+        ("NOT ILIKE", "ilike", true),
+        ("NOT LIKE", "like", true),
+        ("ILIKE", "ilike", false),
+        ("LIKE", "like", false),
+    ] {
+        if let Some((left, right)) = split_on_keyword_operator(s, kw) {
+            let l = parse_value_ref(left.trim())?;
+            let r = parse_value_ref(right.trim())?;
+            let call = SqlExpr::Function {
+                name: func.to_string(),
+                args: vec![l, r],
+            };
+            return Ok(if negated {
+                SqlExpr::logical_not(call)
+            } else {
+                call
+            });
+        }
+    }
 
     for (op_str, op) in &[
         ("!=", BinaryOp::NotEq),
@@ -237,6 +259,45 @@ fn parse_simple_comparison(s: &str) -> Result<crate::bridge::expr_eval::SqlExpr,
         "42601",
         &format!("cannot parse transition predicate term: '{s}'"),
     ))
+}
+
+/// Split on a keyword operator (`LIKE`, `NOT LIKE`, `ILIKE`, `NOT ILIKE`)
+/// outside single-quoted literals and parentheses, requiring word boundaries.
+fn split_on_keyword_operator<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let mut in_single_quote = false;
+    let mut depth = 0i32;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if in_single_quote {
+            if ch == '\'' {
+                if matches!(chars.peek(), Some((_, '\''))) {
+                    chars.next();
+                } else {
+                    in_single_quote = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single_quote = true,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth == 0 && i > 0 => {
+                let end = i + kw.len();
+                if end < bytes.len()
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && bytes[end].is_ascii_whitespace()
+                    && s.get(i..end)
+                        .is_some_and(|slice| slice.eq_ignore_ascii_case(kw))
+                {
+                    return Some((&s[..i], &s[end..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Parse a value reference: `OLD.column`, `NEW.column`, `column`, literal.
@@ -341,5 +402,46 @@ mod tests {
     fn non_ascii_predicate_does_not_index_inside_utf8() {
         parse_transition_predicate("OLD.é = TRUE")
             .expect("non-ASCII transition predicate should parse");
+    }
+
+    #[test]
+    fn transition_predicate_parses_like_and_ilike_variants() {
+        let doc_expr = parse_transition_predicate(
+            "OLD.status != 'draft' OR NEW.invoice_number NOT LIKE 'DRAFT-%'",
+        )
+        .expect("documented transition predicate should parse");
+        assert!(matches!(
+            doc_expr,
+            SqlExpr::BinaryOp {
+                op: BinaryOp::Or,
+                ..
+            }
+        ));
+
+        for (sql, negated, func) in [
+            ("NEW.code LIKE 'INV-%'", false, "like"),
+            ("NEW.code NOT LIKE 'DRAFT-%'", true, "like"),
+            ("NEW.code ILIKE 'inv-%'", false, "ilike"),
+            ("NEW.code NOT ILIKE 'draft-%'", true, "ilike"),
+        ] {
+            let expr = parse_transition_predicate(sql).expect(sql);
+            if negated {
+                let SqlExpr::Negate(inner) = expr else {
+                    panic!("expected negated expression for {sql}, got {expr:?}");
+                };
+                let SqlExpr::Cast { expr: operand, .. } = *inner else {
+                    panic!("expected bool cast inside Negate for {sql}, got {inner:?}");
+                };
+                assert!(matches!(
+                    *operand,
+                    SqlExpr::Function { ref name, ref args } if name == func && args.len() == 2
+                ));
+            } else {
+                assert!(matches!(
+                    expr,
+                    SqlExpr::Function { ref name, ref args } if name == func && args.len() == 2
+                ));
+            }
+        }
     }
 }
