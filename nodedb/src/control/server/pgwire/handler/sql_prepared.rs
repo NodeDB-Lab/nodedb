@@ -1,65 +1,86 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! SQL-level PREPARE / EXECUTE / DEALLOCATE handling.
+//! SQL-level `PREPARE` / `EXECUTE` / `DEALLOCATE` handling.
 //!
-//! These are explicit SQL DDL statements — separate from the wire-level
-//! Parse/Bind/Execute messages handled by the ExtendedQueryHandler trait.
+//! Shares the unified per-session prepared-statement namespace in
+//! [`SessionStore`] with the extended-query protocol (`Parse` / `Bind` /
+//! `Describe` / `Execute` / `Close`).
 //!
 //! Syntax:
 //!   PREPARE name [(type, ...)] AS query
 //!   EXECUTE name [(value, ...)]
-//!   DEALLOCATE name
-//!   DEALLOCATE ALL
+//!   DEALLOCATE [PREPARE] name
+//!   DEALLOCATE [PREPARE] ALL
 
-use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
-use nodedb_types::strip_prefix_ascii_case_insensitive;
+use std::sync::Arc;
+
 use pgwire::api::portal::Format;
 use pgwire::api::results::{Response, Tag};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::api::stmt::StoredStatement;
+use pgwire::api::store::Entry;
+use pgwire::error::{PgWireError, PgWireResult};
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::session::{SessionId, prepared_cache::SqlPreparedStatement};
+use crate::control::server::pgwire::types::sqlstate_error;
+use crate::control::server::shared::session::SessionId;
+use crate::control::server::shared::sql::placeholder::{
+    placeholder_ranges, rewrite_sql_placeholders,
+};
 
 use super::core::NodeDbPgHandler;
+use super::prepared::parser::build_parsed_statement;
+use super::sql_prepared_parse::{
+    DeallocateTarget, parse_deallocate_statement, parse_execute_statement, parse_prepare_statement,
+};
+use super::sql_prepared_types::resolve_prepare_param_types;
 
 impl NodeDbPgHandler {
     /// Handle `PREPARE name [(type, ...)] AS query`.
-    pub(super) fn handle_prepare(
+    pub(super) async fn handle_prepare(
         &self,
+        identity: &AuthenticatedIdentity,
         session_id: SessionId,
         sql: &str,
     ) -> PgWireResult<Vec<Response>> {
         let (name, param_type_names, body_sql) = parse_prepare_statement(sql)?;
+        let client_param_types = resolve_prepare_param_types(&param_type_names)?;
 
+        if self.sessions.contains_named_prepared(session_id, &name) {
+            return Err(sqlstate_error(
+                "42P05",
+                &format!("prepared statement \"{name}\" already exists"),
+            ));
+        }
+
+        let parsed = build_parsed_statement(
+            &self.state,
+            &self.sessions,
+            session_id,
+            identity,
+            &body_sql,
+            &client_param_types,
+        )
+        .await?;
+
+        let stored = StoredStatement::new(name.clone(), parsed, client_param_types);
         self.sessions
-            .prepare_sql_statement(
-                session_id,
-                name,
-                SqlPreparedStatement {
-                    sql: body_sql,
-                    param_type_names,
-                },
-            )
-            .map_err(|e| {
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
-                    "53000".to_owned(),
-                    e.to_string(),
-                )))
-            })?;
+            .put_named_prepared(session_id, name, Entry::Value(Arc::new(stored)))
+            .map_err(|e| sqlstate_error(e.sqlstate(), &e.to_string()))?;
 
         Ok(vec![Response::Execution(Tag::new("PREPARE"))])
     }
 
     /// Handle `EXECUTE name [(value, ...)]`.
     ///
-    /// Retrieves the prepared statement, substitutes parameter values into
-    /// the SQL body, and executes through the standard pipeline.
+    /// Retrieves the prepared statement from the unified session namespace
+    /// (created via either SQL `PREPARE` or protocol `Parse`), validates
+    /// parameter count, substitutes SQL argument expressions, and executes
+    /// through the standard pipeline.
     ///
     /// Uses `Box::pin` because this creates async recursion:
     /// `execute_sql` → `handle_execute` → `execute_sql` (with the substituted body).
-    /// The substituted SQL is the PREPARE body (e.g., a SELECT), not another EXECUTE,
-    /// so the recursion terminates in one level.
+    /// `parse_prepare_statement` forbids wrapping `PREPARE`/`EXECUTE`/`DEALLOCATE`,
+    /// so recursion terminates in one level.
     pub(super) fn handle_execute<'a>(
         &'a self,
         identity: &'a AuthenticatedIdentity,
@@ -71,214 +92,83 @@ impl NodeDbPgHandler {
         Box::pin(async move {
             let (name, param_values) = parse_execute_statement(sql)?;
 
-            let stmt = self
+            let entry = self
                 .sessions
-                .get_sql_prepared(session_id, &name)
+                .get_named_prepared(session_id, &name)
                 .ok_or_else(|| {
-                    PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".to_owned(),
-                        "26000".to_owned(),
-                        format!("prepared statement \"{name}\" does not exist"),
-                    )))
+                    sqlstate_error(
+                        "26000",
+                        &format!("prepared statement \"{name}\" does not exist"),
+                    )
                 })?;
 
-            // Validate parameter count.
-            let expected_count = count_placeholders(&stmt.sql);
-            if !param_values.is_empty() && param_values.len() != expected_count {
-                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
-                    "08P01".to_owned(),
-                    format!(
-                        "wrong number of parameters for prepared statement \"{name}\": \
-                         expected {expected_count}, got {}",
-                        param_values.len()
+            let stored = match entry {
+                Entry::Value(stored) => stored,
+                Entry::Empty => {
+                    if !param_values.is_empty() {
+                        return Err(PgWireError::UserError(Box::new(
+                            pgwire::error::ErrorInfo::new(
+                                "ERROR".to_owned(),
+                                "08P01".to_owned(),
+                                format!(
+                                    "wrong number of parameters for prepared statement \"{name}\": \
+                                     expected 0, got {}",
+                                    param_values.len()
+                                ),
+                            ),
+                        )));
+                    }
+                    return Ok(vec![Response::EmptyQuery]);
+                }
+            };
+
+            let stmt = &stored.statement;
+            let expected_count = count_placeholders(&stmt.sql).max(stored.parameter_types.len());
+            if param_values.len() != expected_count {
+                return Err(PgWireError::UserError(Box::new(
+                    pgwire::error::ErrorInfo::new(
+                        "ERROR".to_owned(),
+                        "08P01".to_owned(),
+                        format!(
+                            "wrong number of parameters for prepared statement \"{name}\": \
+                             expected {expected_count}, got {}",
+                            param_values.len()
+                        ),
                     ),
-                ))));
+                )));
             }
 
-            // Substitute parameters into the SQL body.
             let final_sql = substitute_sql_params(&stmt.sql, &param_values);
-
-            // Execute through the standard pipeline. The substituted SQL is the
-            // PREPARE body (e.g., SELECT/INSERT), never another EXECUTE statement,
-            // so this does not recurse further.
             self.execute_sql(identity, session_id, &final_sql, requested)
                 .await
         })
     }
 
-    /// Handle `DEALLOCATE name` or `DEALLOCATE ALL`.
+    /// Handle `DEALLOCATE [PREPARE] name` or `DEALLOCATE [PREPARE] ALL`.
     pub(super) fn handle_deallocate(
         &self,
         session_id: SessionId,
         sql: &str,
     ) -> PgWireResult<Vec<Response>> {
-        let trimmed = sql.trim();
-        let rest = strip_prefix_ascii_case_insensitive(trimmed, "DEALLOCATE ")
-            .unwrap_or(trimmed)
-            .trim();
-
-        // DEALLOCATE ALL
-        if rest.eq_ignore_ascii_case("ALL") {
-            self.sessions.deallocate_all_sql_prepared(session_id);
-            return Ok(vec![Response::Execution(Tag::new("DEALLOCATE ALL"))]);
-        }
-
-        // DEALLOCATE PREPARE name (PG compatibility — PREPARE keyword is optional).
-        let name = strip_prefix_ascii_case_insensitive(rest, "PREPARE ")
-            .unwrap_or(rest)
-            .trim();
-
-        // Strip quotes if present.
-        let name = name.trim_matches('"');
-
-        if !self.sessions.deallocate_sql_prepared(session_id, name) {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "26000".to_owned(),
-                format!("prepared statement \"{name}\" does not exist"),
-            ))));
-        }
-
-        Ok(vec![Response::Execution(Tag::new("DEALLOCATE"))])
-    }
-}
-
-/// Parse `PREPARE name [(type, ...)] AS query`.
-///
-/// Returns (name, param_type_names, body_sql).
-fn parse_prepare_statement(sql: &str) -> PgWireResult<(String, Vec<String>, String)> {
-    let trimmed = sql.trim();
-    let rest = strip_prefix_ascii_case_insensitive(trimmed, "PREPARE ")
-        .ok_or_else(|| {
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "42601".to_owned(),
-                "syntax error: PREPARE name [(type, ...)] AS query".to_owned(),
-            )))
-        })?
-        .trim();
-
-    // Find the AS keyword (case-insensitive).
-    let as_pos = find_ascii_case_insensitive(rest, " AS ").ok_or_else(|| {
-        PgWireError::UserError(Box::new(ErrorInfo::new(
-            "ERROR".to_owned(),
-            "42601".to_owned(),
-            "syntax error: PREPARE name [(type, ...)] AS query".to_owned(),
-        )))
-    })?;
-
-    let before_as = rest[..as_pos].trim();
-    let body_sql = rest[as_pos + 4..].trim().to_string();
-
-    if body_sql.is_empty() {
-        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-            "ERROR".to_owned(),
-            "42601".to_owned(),
-            "PREPARE statement body is empty".to_owned(),
-        ))));
-    }
-
-    // Parse name and optional type list: "name(type1, type2)" or "name (type1, type2)" or "name".
-    let (name, param_type_names) = if let Some(paren_pos) = before_as.find('(') {
-        let name = before_as[..paren_pos].trim().to_lowercase();
-        let types_str = before_as[paren_pos + 1..].trim_end_matches(')').trim();
-        let type_names: Vec<String> = if types_str.is_empty() {
-            Vec::new()
-        } else {
-            types_str
-                .split(',')
-                .map(|t| t.trim().to_uppercase())
-                .collect()
-        };
-        (name, type_names)
-    } else {
-        (before_as.to_lowercase(), Vec::new())
-    };
-
-    if name.is_empty() {
-        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-            "ERROR".to_owned(),
-            "42601".to_owned(),
-            "PREPARE statement name is empty".to_owned(),
-        ))));
-    }
-
-    Ok((name, param_type_names, body_sql))
-}
-
-/// Parse `EXECUTE name [(value, ...)]`.
-///
-/// Returns (name, param_values). Values are raw strings — they will be
-/// substituted into the SQL body as literals.
-fn parse_execute_statement(sql: &str) -> PgWireResult<(String, Vec<String>)> {
-    let trimmed = sql.trim();
-    let rest = strip_prefix_ascii_case_insensitive(trimmed, "EXECUTE ")
-        .ok_or_else(|| {
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "42601".to_owned(),
-                "syntax error: EXECUTE name [(value, ...)]".to_owned(),
-            )))
-        })?
-        .trim();
-
-    // Check for parenthesized parameters.
-    if let Some(paren_pos) = rest.find('(') {
-        let name = rest[..paren_pos].trim().to_lowercase();
-        let params_str = rest[paren_pos + 1..]
-            .trim_end_matches(')')
-            .trim_end_matches(';')
-            .trim();
-
-        let values = if params_str.is_empty() {
-            Vec::new()
-        } else {
-            parse_value_list(params_str)
-        };
-
-        Ok((name, values))
-    } else {
-        // No parameters.
-        let name = rest.trim_end_matches(';').trim().to_lowercase();
-        Ok((name, Vec::new()))
-    }
-}
-
-/// Parse a comma-separated value list, respecting single-quoted strings.
-fn parse_value_list(s: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut current = String::new();
-    let mut in_quote = false;
-
-    for ch in s.chars() {
-        match ch {
-            '\'' if !in_quote => {
-                in_quote = true;
-                // Don't include the quote in the value.
+        match parse_deallocate_statement(sql)? {
+            DeallocateTarget::All => {
+                self.sessions.deallocate_all_prepared(session_id);
+                Ok(vec![Response::Execution(Tag::new("DEALLOCATE ALL"))])
             }
-            '\'' if in_quote => {
-                in_quote = false;
-            }
-            ',' if !in_quote => {
-                values.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => {
-                current.push(ch);
+            DeallocateTarget::Named(name) => {
+                if !self.sessions.deallocate_prepared(session_id, &name) {
+                    return Err(sqlstate_error(
+                        "26000",
+                        &format!("prepared statement \"{name}\" does not exist"),
+                    ));
+                }
+                Ok(vec![Response::Execution(Tag::new("DEALLOCATE"))])
             }
         }
     }
-
-    let last = current.trim().to_string();
-    if !last.is_empty() {
-        values.push(last);
-    }
-
-    values
 }
 
-/// Count the number of `$N` placeholders in SQL.
+/// Count the highest `$N` placeholder index in SQL.
 fn count_placeholders(sql: &str) -> usize {
     let mut max_idx = 0usize;
     for (_, _, idx) in placeholder_ranges(sql) {
@@ -289,9 +179,7 @@ fn count_placeholders(sql: &str) -> usize {
     max_idx
 }
 
-/// Substitute `$1`, `$2`, ... in SQL with literal values.
-///
-/// Values are properly quoted as SQL string literals to prevent injection.
+/// Substitute `$1`, `$2`, ... in SQL with the parsed SQL argument expressions.
 fn substitute_sql_params(sql: &str, values: &[String]) -> String {
     if values.is_empty() {
         return sql.to_owned();
@@ -299,15 +187,12 @@ fn substitute_sql_params(sql: &str, values: &[String]) -> String {
 
     let replacements: Vec<String> = values
         .iter()
-        .map(|value| {
-            if value.eq_ignore_ascii_case("NULL") {
-                "NULL".to_string()
-            } else if is_numeric_or_bool(value) {
-                value.to_string()
+        .map(|arg| {
+            let trimmed = arg.trim();
+            if is_simple_sql_atom(trimmed) {
+                trimmed.to_owned()
             } else {
-                // Quote as string literal with escaping.
-                let escaped = value.replace('\'', "''");
-                format!("'{escaped}'")
+                format!("({trimmed})")
             }
         })
         .collect();
@@ -315,66 +200,65 @@ fn substitute_sql_params(sql: &str, values: &[String]) -> String {
     rewrite_sql_placeholders(sql, &replacements)
 }
 
-/// Check if a value looks like a number or boolean (safe to use unquoted).
-fn is_numeric_or_bool(s: &str) -> bool {
-    let lower = s.to_lowercase();
-    if matches!(lower.as_str(), "true" | "false") {
+fn is_simple_sql_atom(s: &str) -> bool {
+    if s.eq_ignore_ascii_case("NULL")
+        || s.eq_ignore_ascii_case("TRUE")
+        || s.eq_ignore_ascii_case("FALSE")
+    {
         return true;
     }
-    // Try parsing as a number.
-    s.parse::<f64>().is_ok()
+    if is_finite_number_literal(s) {
+        return true;
+    }
+    if is_single_quoted_literal_only(s) {
+        return true;
+    }
+    if s.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ARRAY"))
+        && s.as_bytes().get(5) == Some(&b'[')
+        && s.ends_with(']')
+    {
+        return true;
+    }
+    false
 }
 
-use crate::control::server::shared::sql::placeholder::{
-    placeholder_ranges, rewrite_sql_placeholders,
-};
+fn is_finite_number_literal(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+        && s.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn is_single_quoted_literal_only(s: &str) -> bool {
+    let body = if let Some(rest) = s.strip_prefix("E'").or_else(|| s.strip_prefix("e'")) {
+        rest
+    } else if let Some(rest) = s.strip_prefix('\'') {
+        rest
+    } else {
+        return false;
+    };
+    let escape_backslash = s.starts_with("E'") || s.starts_with("e'");
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        if escape_backslash && ch == '\\' {
+            if chars.next().is_none() {
+                return false;
+            }
+        } else if ch == '\'' {
+            if chars.as_str().starts_with('\'') {
+                chars.next();
+            } else {
+                return chars.as_str().is_empty();
+            }
+        }
+    }
+    false
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_prepare_simple() {
-        let (name, types, body) =
-            parse_prepare_statement("PREPARE get_user AS SELECT * FROM users WHERE id = $1")
-                .unwrap();
-        assert_eq!(name, "get_user");
-        assert!(types.is_empty());
-        assert_eq!(body, "SELECT * FROM users WHERE id = $1");
-    }
-
-    #[test]
-    fn parse_prepare_with_types() {
-        let (name, types, body) = parse_prepare_statement(
-            "PREPARE get_user(BIGINT, TEXT) AS SELECT * FROM users WHERE id = $1 AND name = $2",
-        )
-        .unwrap();
-        assert_eq!(name, "get_user");
-        assert_eq!(types, vec!["BIGINT", "TEXT"]);
-        assert_eq!(body, "SELECT * FROM users WHERE id = $1 AND name = $2");
-    }
-
-    #[test]
-    fn parse_prepare_with_unicode_name_preserves_original_offsets() {
-        let (name, types, body) = parse_prepare_statement("PREPARE nﬀﬀ AS SELECT 1").unwrap();
-        assert_eq!(name, "nﬀﬀ");
-        assert!(types.is_empty());
-        assert_eq!(body, "SELECT 1");
-    }
-
-    #[test]
-    fn parse_execute_no_params() {
-        let (name, values) = parse_execute_statement("EXECUTE get_user").unwrap();
-        assert_eq!(name, "get_user");
-        assert!(values.is_empty());
-    }
-
-    #[test]
-    fn parse_execute_with_params() {
-        let (name, values) = parse_execute_statement("EXECUTE get_user(42, 'alice')").unwrap();
-        assert_eq!(name, "get_user");
-        assert_eq!(values, vec!["42", "alice"]);
-    }
 
     #[test]
     fn count_placeholders_basic() {
@@ -387,47 +271,48 @@ mod tests {
 
     #[test]
     fn count_placeholders_bounded_against_absurd_index() {
-        // A hostile index parses fine as a usize but must never be reported
-        // as a real parameter count — the caller sizes a Vec off this value.
         assert_eq!(count_placeholders("SELECT $99999999999999"), 0);
-        // Just above the pgwire Int16 parameter-count ceiling.
         assert_eq!(count_placeholders("SELECT $65536"), 0);
-        // The boundary itself is still a legitimate placeholder.
         assert_eq!(count_placeholders("SELECT $65535"), 65535);
     }
 
     #[test]
-    fn substitute_params() {
-        let sql = "SELECT * FROM users WHERE id = $1 AND name = $2";
-        let values = vec!["42".to_string(), "alice".to_string()];
-        let result = substitute_sql_params(sql, &values);
+    fn substitute_params_preserves_literal_types_and_quoting() {
+        let sql = "SELECT * FROM users WHERE id = $1 AND name = $2 AND note = $3";
+        let values = vec![
+            "42".to_string(),
+            "'42'".to_string(),
+            "'it''s NULL'".to_string(),
+        ];
         assert_eq!(
-            result,
-            "SELECT * FROM users WHERE id = 42 AND name = 'alice'"
+            substitute_sql_params(sql, &values),
+            "SELECT * FROM users WHERE id = 42 AND name = '42' AND note = 'it''s NULL'"
         );
     }
 
     #[test]
-    fn substitute_null_value() {
-        let sql = "INSERT INTO t (a) VALUES ($1)";
-        let values = vec!["NULL".to_string()];
-        let result = substitute_sql_params(sql, &values);
-        assert_eq!(result, "INSERT INTO t (a) VALUES (NULL)");
+    fn substitute_null_and_quoted_null() {
+        let sql = "INSERT INTO t (a, b) VALUES ($1, $2)";
+        let values = vec!["NULL".to_string(), "'NULL'".to_string()];
+        assert_eq!(
+            substitute_sql_params(sql, &values),
+            "INSERT INTO t (a, b) VALUES (NULL, 'NULL')"
+        );
     }
 
     #[test]
-    fn value_list_with_quotes() {
-        let values = parse_value_list("42, 'hello world', true");
-        assert_eq!(values, vec!["42", "hello world", "true"]);
+    fn substitute_complex_expression_parenthesized() {
+        let sql = "SELECT 10 * $1";
+        let values = vec!["1 + 2".to_string()];
+        assert_eq!(substitute_sql_params(sql, &values), "SELECT 10 * (1 + 2)");
     }
 
     #[test]
     fn substitute_params_skips_literals_and_comments() {
         let sql = "SELECT '$1' AS literal, col FROM t WHERE id = $1 -- $1";
         let values = vec!["42".to_string()];
-        let result = substitute_sql_params(sql, &values);
         assert_eq!(
-            result,
+            substitute_sql_params(sql, &values),
             "SELECT '$1' AS literal, col FROM t WHERE id = 42 -- $1"
         );
     }

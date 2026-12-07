@@ -15,6 +15,7 @@ use pgwire::api::{ClientInfo, ClientPortalStore};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 
+use crate::control::server::pgwire::handler::sql_prepared_parse::is_sql_prepared_command;
 use crate::control::server::pgwire::types::error_to_pg;
 use crate::control::server::response_shape::schema::OutputSchema;
 use crate::control::server::shared::session::TransactionState;
@@ -74,6 +75,28 @@ impl NodeDbPgHandler {
 
         if let Some(intent) = crate::control::backup::detect(&stmt.sql) {
             return self.intent_to_response(&identity, session_id, intent).await;
+        }
+
+        if is_sql_prepared_command(&stmt.sql) {
+            if !portal.parameters.is_empty() {
+                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                    "ERROR".into(),
+                    "08P01".into(),
+                    format!(
+                        "bind message supplies {} parameters, but statement requires 0",
+                        portal.parameters.len()
+                    ),
+                ))));
+            }
+            let mut results = self
+                .execute_sql(
+                    &identity,
+                    session_id,
+                    &stmt.sql,
+                    &portal.result_column_format,
+                )
+                .await?;
+            return Ok(results.pop().unwrap_or(Response::EmptyQuery));
         }
 
         if is_transaction_control_sql(&stmt.sql)

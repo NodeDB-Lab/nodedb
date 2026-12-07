@@ -1,256 +1,364 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Per-session SQL-level prepared statement cache.
+//! Per-session unified prepared statement cache.
 //!
-//! Stores statements created via `PREPARE name(types) AS query`.
-//! Separate from wire-level prepared statements managed by pgwire crate's
-//! internal PortalStore — those are handled via Parse/Bind/Execute messages.
+//! Stores statements created via EITHER SQL `PREPARE name [(types)] AS query`
+//! OR extended-protocol `Parse`, sharing a single per-session namespace
+//! matching PostgreSQL semantics.
+//!
+//! Named statements are stored in `named` (and reject duplicates with SQLSTATE
+//! `42P05`). The extended-protocol unnamed statement (`""`) lives in its own
+//! dedicated `unnamed` slot and replaces any previous unnamed statement.
 
-use super::connection::SessionId;
 use std::collections::HashMap;
 
+use pgwire::api::stmt::StoredStatement;
+use pgwire::api::store::Entry;
+
+use crate::control::server::pgwire::handler::prepared::ParsedStatement;
+
+use super::connection::SessionId;
 use super::store::SessionStore;
 
-/// A SQL-level prepared statement (via PREPARE name AS ...).
-#[derive(Debug, Clone)]
-pub struct SqlPreparedStatement {
-    /// The original SQL with `$1`, `$2`, etc. placeholders.
-    pub sql: String,
-    /// Declared parameter type names (from `PREPARE name(type1, type2) AS ...`).
-    /// Empty if no types declared (types inferred at EXECUTE time).
-    pub param_type_names: Vec<String>,
-}
+/// A prepared statement entry stored in the unified session namespace:
+/// either a parsed statement or an empty-query marker.
+pub type PreparedEntry = Entry<StoredStatement<ParsedStatement>>;
 
-/// Per-session cache for SQL-level prepared statements.
+/// Per-session cache for SQL-level and extended-protocol prepared statements.
 pub struct PreparedStatementCache {
-    stmts: HashMap<String, SqlPreparedStatement>,
+    named: HashMap<String, PreparedEntry>,
+    unnamed: Option<PreparedEntry>,
     max_statements: usize,
 }
 
 impl PreparedStatementCache {
-    /// Create a new cache with a configurable max capacity.
+    /// Create a new cache with a configurable max capacity for named statements.
     pub fn new(max_statements: usize) -> Self {
         Self {
-            stmts: HashMap::new(),
+            named: HashMap::new(),
+            unnamed: None,
             max_statements,
         }
     }
 
-    /// Store a prepared statement. Returns error if at capacity.
-    pub fn put(
+    /// Store a named prepared statement.
+    ///
+    /// Rejects duplicate names with [`PreparedCacheError::AlreadyExists`] (`42P05`)
+    /// without overwriting the existing statement.
+    pub fn put_named(
         &mut self,
         name: String,
-        stmt: SqlPreparedStatement,
+        entry: PreparedEntry,
     ) -> Result<(), PreparedCacheError> {
-        // Replacing an existing statement is allowed (PG behavior).
-        if !self.stmts.contains_key(&name) && self.stmts.len() >= self.max_statements {
+        if self.named.contains_key(&name) {
+            return Err(PreparedCacheError::AlreadyExists { name });
+        }
+        if self.named.len() >= self.max_statements {
             return Err(PreparedCacheError::AtCapacity {
                 max: self.max_statements,
             });
         }
-        self.stmts.insert(name, stmt);
+        self.named.insert(name, entry);
         Ok(())
     }
 
-    /// Get a prepared statement by name.
-    pub fn get(&self, name: &str) -> Option<&SqlPreparedStatement> {
-        self.stmts.get(name)
+    /// Store or replace the extended-protocol unnamed statement (`""`).
+    pub fn put_unnamed(&mut self, entry: PreparedEntry) {
+        self.unnamed = Some(entry);
     }
 
-    /// Remove a prepared statement by name. Returns whether it existed.
+    /// Return whether a named statement exists under `name`.
+    pub fn contains_named(&self, name: &str) -> bool {
+        self.named.contains_key(name)
+    }
+
+    /// Get a prepared statement by name (empty string targets the unnamed statement).
+    pub fn get(&self, name: &str) -> Option<&PreparedEntry> {
+        if name.is_empty() {
+            self.unnamed.as_ref()
+        } else {
+            self.named.get(name)
+        }
+    }
+
+    /// Get a named prepared statement by name.
+    pub fn get_named(&self, name: &str) -> Option<&PreparedEntry> {
+        self.named.get(name)
+    }
+
+    /// Remove a prepared statement by name (empty string removes the unnamed statement).
+    /// Returns whether it existed.
     pub fn remove(&mut self, name: &str) -> bool {
-        self.stmts.remove(name).is_some()
+        if name.is_empty() {
+            self.unnamed.take().is_some()
+        } else {
+            self.named.remove(name).is_some()
+        }
     }
 
-    /// Remove all prepared statements.
+    /// Remove a named prepared statement by name. Returns whether it existed.
+    pub fn remove_named(&mut self, name: &str) -> bool {
+        self.named.remove(name).is_some()
+    }
+
+    /// Remove all named prepared statements (`DEALLOCATE ALL` / `DEALLOCATE PREPARE ALL`),
+    /// leaving the unnamed extended-protocol statement intact.
+    pub fn clear_named(&mut self) {
+        self.named.clear();
+    }
+
+    /// Remove all prepared statements, including the unnamed statement (`DISCARD ALL`).
     pub fn clear(&mut self) {
-        self.stmts.clear();
+        self.named.clear();
+        self.unnamed = None;
     }
 
-    /// Number of cached statements.
+    /// Number of cached named statements.
     pub fn len(&self) -> usize {
-        self.stmts.len()
+        self.named.len()
     }
 
-    /// Whether the cache is empty.
+    /// Whether the cache holds neither named statements nor an unnamed statement.
     pub fn is_empty(&self) -> bool {
-        self.stmts.is_empty()
+        self.named.is_empty() && self.unnamed.is_none()
     }
 
-    /// List all prepared statement names.
+    /// List all named prepared statement names.
     pub fn names(&self) -> Vec<String> {
-        self.stmts.keys().cloned().collect()
+        self.named.keys().cloned().collect()
     }
 }
 
 /// Errors from the prepared statement cache.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PreparedCacheError {
     /// Cache is at maximum capacity.
+    #[error("prepared statement limit reached ({max}); DEALLOCATE unused statements")]
     AtCapacity { max: usize },
     /// Statement not found.
+    #[error("prepared statement \"{name}\" does not exist")]
     NotFound { name: String },
+    /// Duplicate named statement.
+    #[error("prepared statement \"{name}\" already exists")]
+    AlreadyExists { name: String },
 }
 
-impl std::fmt::Display for PreparedCacheError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl PreparedCacheError {
+    /// The PostgreSQL SQLSTATE code for this refusal.
+    pub fn sqlstate(&self) -> &'static str {
         match self {
-            PreparedCacheError::AtCapacity { max } => {
-                write!(
-                    f,
-                    "prepared statement limit reached ({max}); DEALLOCATE unused statements"
-                )
-            }
-            PreparedCacheError::NotFound { name } => {
-                write!(f, "prepared statement \"{name}\" does not exist")
-            }
+            Self::AtCapacity { .. } => "53000",
+            Self::NotFound { .. } => "26000",
+            Self::AlreadyExists { .. } => "42P05",
         }
     }
 }
 
-impl std::error::Error for PreparedCacheError {}
-
-// ── SessionStore methods for SQL-level prepared statements ─────────
+// ── SessionStore methods for unified prepared statements ───────────
 
 impl SessionStore {
-    /// Store a SQL-level prepared statement in the session.
-    pub fn prepare_sql_statement(
+    /// Return whether a named prepared statement exists in this session.
+    pub fn contains_named_prepared(&self, addr: impl Into<SessionId>, name: &str) -> bool {
+        self.read_session(addr, |session| session.prepared_stmts.contains_named(name))
+            .unwrap_or(false)
+    }
+
+    /// Store a named prepared statement in the unified session namespace.
+    ///
+    /// Rejects duplicate names with [`PreparedCacheError::AlreadyExists`] (`42P05`).
+    pub fn put_named_prepared(
         &self,
         addr: impl Into<SessionId>,
         name: String,
-        stmt: SqlPreparedStatement,
+        entry: PreparedEntry,
     ) -> Result<(), PreparedCacheError> {
-        self.write_session(addr, |session| session.prepared_stmts.put(name, stmt))
-            .unwrap_or(Ok(()))
+        self.write_session(addr, |session| {
+            session.prepared_stmts.put_named(name, entry)
+        })
+        .unwrap_or(Ok(()))
     }
 
-    /// Get a SQL-level prepared statement from the session.
-    pub fn get_sql_prepared(
-        &self,
-        addr: impl Into<SessionId>,
-        name: &str,
-    ) -> Option<SqlPreparedStatement> {
+    /// Store or replace the extended-protocol unnamed prepared statement (`""`).
+    pub fn put_unnamed_prepared(&self, addr: impl Into<SessionId>, entry: PreparedEntry) {
+        self.write_session(addr, |session| session.prepared_stmts.put_unnamed(entry));
+    }
+
+    /// Get a prepared statement by name (empty string reads the unnamed statement).
+    pub fn get_prepared(&self, addr: impl Into<SessionId>, name: &str) -> Option<PreparedEntry> {
         self.read_session(addr, |session| session.prepared_stmts.get(name).cloned())?
     }
 
-    /// Remove a SQL-level prepared statement. Returns true if it existed.
-    pub fn deallocate_sql_prepared(&self, addr: impl Into<SessionId>, name: &str) -> bool {
+    /// Get a named prepared statement by name.
+    pub fn get_named_prepared(
+        &self,
+        addr: impl Into<SessionId>,
+        name: &str,
+    ) -> Option<PreparedEntry> {
+        self.read_session(addr, |session| {
+            session.prepared_stmts.get_named(name).cloned()
+        })?
+    }
+
+    /// Remove a prepared statement by name (empty string removes the unnamed statement).
+    /// Returns true if it existed.
+    pub fn remove_prepared(&self, addr: impl Into<SessionId>, name: &str) -> bool {
         self.write_session(addr, |session| session.prepared_stmts.remove(name))
             .unwrap_or(false)
     }
 
-    /// Remove all SQL-level prepared statements from the session.
-    pub fn deallocate_all_sql_prepared(&self, addr: impl Into<SessionId>) {
-        self.write_session(addr, |session| session.prepared_stmts.clear());
+    /// Remove a named prepared statement via SQL `DEALLOCATE`. Returns true if it existed.
+    pub fn deallocate_prepared(&self, addr: impl Into<SessionId>, name: &str) -> bool {
+        self.write_session(addr, |session| session.prepared_stmts.remove_named(name))
+            .unwrap_or(false)
+    }
+
+    /// Remove all named prepared statements (`DEALLOCATE ALL` / `DEALLOCATE PREPARE ALL`).
+    pub fn deallocate_all_prepared(&self, addr: impl Into<SessionId>) {
+        self.write_session(addr, |session| session.prepared_stmts.clear_named());
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use pgwire::api::DEFAULT_NAME;
+    use pgwire::api::Type;
+
     use super::*;
+
+    fn entry(name: &str, sql: &str, param_types: Vec<Option<Type>>) -> PreparedEntry {
+        let stmt = ParsedStatement::simple(
+            sql.to_owned(),
+            param_types.clone(),
+            param_types,
+            Vec::new(),
+            false,
+        );
+        Entry::Value(Arc::new(StoredStatement::new(
+            name.to_owned(),
+            stmt,
+            Vec::new(),
+        )))
+    }
 
     #[test]
     fn put_and_get() {
         let mut cache = PreparedStatementCache::new(10);
         cache
-            .put(
+            .put_named(
                 "get_user".into(),
-                SqlPreparedStatement {
-                    sql: "SELECT * FROM users WHERE id = $1".into(),
-                    param_type_names: vec!["BIGINT".into()],
-                },
+                entry(
+                    "get_user",
+                    "SELECT * FROM users WHERE id = $1",
+                    vec![Some(Type::INT8)],
+                ),
             )
             .unwrap();
 
-        let stmt = cache.get("get_user").unwrap();
-        assert_eq!(stmt.sql, "SELECT * FROM users WHERE id = $1");
-        assert_eq!(stmt.param_type_names, vec!["BIGINT"]);
+        let Entry::Value(stored) = cache.get("get_user").unwrap() else {
+            panic!("expected value entry");
+        };
+        assert_eq!(stored.statement.sql, "SELECT * FROM users WHERE id = $1");
+        assert_eq!(stored.statement.param_types, vec![Some(Type::INT8)]);
     }
 
     #[test]
-    fn replace_existing() {
+    fn duplicate_named_rejected_without_overwrite() {
         let mut cache = PreparedStatementCache::new(10);
         cache
-            .put(
-                "q".into(),
-                SqlPreparedStatement {
-                    sql: "SELECT 1".into(),
-                    param_type_names: vec![],
-                },
-            )
+            .put_named("q".into(), entry("q", "SELECT 1", Vec::new()))
             .unwrap();
-        cache
-            .put(
-                "q".into(),
-                SqlPreparedStatement {
-                    sql: "SELECT 2".into(),
-                    param_type_names: vec![],
-                },
-            )
-            .unwrap();
-        assert_eq!(cache.get("q").unwrap().sql, "SELECT 2");
+
+        let err = cache
+            .put_named("q".into(), entry("q", "SELECT 2", Vec::new()))
+            .unwrap_err();
+        assert_eq!(err, PreparedCacheError::AlreadyExists { name: "q".into() });
+        assert_eq!(err.sqlstate(), "42P05");
+
+        // Original statement remains completely intact.
+        let Entry::Value(stored) = cache.get("q").unwrap() else {
+            panic!("expected original statement");
+        };
+        assert_eq!(stored.statement.sql, "SELECT 1");
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn unnamed_replaces_existing_and_survives_clear_named() {
+        let mut cache = PreparedStatementCache::new(1);
+        cache
+            .put_named("q".into(), entry("q", "SELECT 1", Vec::new()))
+            .unwrap();
+
+        cache.put_unnamed(entry(DEFAULT_NAME, "SELECT 10", Vec::new()));
+        cache.put_unnamed(entry(DEFAULT_NAME, "SELECT 20", Vec::new()));
+
+        let Entry::Value(stored) = cache.get("").unwrap() else {
+            panic!("expected unnamed statement");
+        };
+        assert_eq!(stored.statement.sql, "SELECT 20");
+
+        // DEALLOCATE ALL clears named statements only, leaving unnamed intact.
+        cache.clear_named();
+        assert!(cache.get("q").is_none());
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get("").is_some());
+
+        // DISCARD ALL clears both named and unnamed.
+        cache.clear();
+        assert!(cache.get("").is_none());
+        assert!(cache.is_empty());
     }
 
     #[test]
     fn capacity_enforcement() {
         let mut cache = PreparedStatementCache::new(2);
         cache
-            .put(
-                "a".into(),
-                SqlPreparedStatement {
-                    sql: "SELECT 1".into(),
-                    param_type_names: vec![],
-                },
-            )
+            .put_named("a".into(), entry("a", "SELECT 1", Vec::new()))
             .unwrap();
         cache
-            .put(
-                "b".into(),
-                SqlPreparedStatement {
-                    sql: "SELECT 2".into(),
-                    param_type_names: vec![],
-                },
-            )
+            .put_named("b".into(), entry("b", "SELECT 2", Vec::new()))
             .unwrap();
 
         let err = cache
-            .put(
-                "c".into(),
-                SqlPreparedStatement {
-                    sql: "SELECT 3".into(),
-                    param_type_names: vec![],
-                },
-            )
+            .put_named("c".into(), entry("c", "SELECT 3", Vec::new()))
             .unwrap_err();
-        assert!(matches!(err, PreparedCacheError::AtCapacity { max: 2 }));
+        assert_eq!(err, PreparedCacheError::AtCapacity { max: 2 });
+        assert_eq!(err.sqlstate(), "53000");
+
+        // Unnamed does not consume named capacity.
+        cache.put_unnamed(entry(DEFAULT_NAME, "SELECT 4", Vec::new()));
+        assert!(cache.get("").is_some());
     }
 
     #[test]
     fn deallocate_and_clear() {
         let mut cache = PreparedStatementCache::new(10);
         cache
-            .put(
-                "a".into(),
-                SqlPreparedStatement {
-                    sql: "SELECT 1".into(),
-                    param_type_names: vec![],
-                },
-            )
+            .put_named("a".into(), entry("a", "SELECT 1", Vec::new()))
             .unwrap();
         cache
-            .put(
-                "b".into(),
-                SqlPreparedStatement {
-                    sql: "SELECT 2".into(),
-                    param_type_names: vec![],
-                },
-            )
+            .put_named("b".into(), entry("b", "SELECT 2", Vec::new()))
             .unwrap();
 
-        assert!(cache.remove("a"));
-        assert!(!cache.remove("a"));
+        assert!(cache.remove_named("a"));
+        assert!(!cache.remove_named("a"));
         assert_eq!(cache.len(), 1);
+
+        // Re-preparing removed name succeeds.
+        cache
+            .put_named("a".into(), entry("a", "SELECT 9", Vec::new()))
+            .unwrap();
+        assert_eq!(cache.len(), 2);
+
+        // Empty query marker in named slot still blocks duplicate and can be removed.
+        cache.put_named("empty_q".into(), Entry::Empty).unwrap();
+        assert!(matches!(
+            cache.put_named("empty_q".into(), entry("empty_q", "SELECT 3", Vec::new())),
+            Err(PreparedCacheError::AlreadyExists { .. })
+        ));
+        assert!(cache.remove("empty_q"));
 
         cache.clear();
         assert!(cache.is_empty());

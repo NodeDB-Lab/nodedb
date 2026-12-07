@@ -4,10 +4,9 @@
 //!
 //! Connection-scoped state (`current_database`, `binding`, `admission_permit`,
 //! `base_tenant_id`, `in_flight`, `last_activity_ms`) survives `reset_session`.
-//! Mutable session state (parameters, `effective_tenant_id`, prepared
-//! statements, wire-statement tracking, portals pending flag, plan cache,
-//! cursors, temporary tables, `currval` history, live subscriptions, notices)
-//! resets cleanly.
+//! Mutable session state (parameters, `effective_tenant_id`, unified prepared
+//! statements, portals pending flag, plan cache, cursors, temporary tables,
+//! `currval` history, live subscriptions, notices) resets cleanly.
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::types::TenantId;
@@ -96,32 +95,18 @@ impl SessionStore {
         });
     }
 
-    /// Record a pgwire extended-protocol prepared statement name so
-    /// `DISCARD ALL` can remove it from the client's `PortalStore`.
-    pub fn track_wire_statement(&self, id: impl Into<SessionId>, name: String) {
-        self.write_session(id, |session| {
-            session.wire_statements.insert(name);
-        });
-    }
-
-    /// Remove a pgwire extended-protocol prepared statement name closed by the client.
-    pub fn untrack_wire_statement(&self, id: impl Into<SessionId>, name: &str) {
-        self.write_session(id, |session| {
-            session.wire_statements.remove(name);
-        });
-    }
-
-    /// Consume the pending `DISCARD ALL` portal-clear flag and return every
-    /// tracked wire prepared statement name to evict from `PortalStore`.
-    pub fn take_wire_portal_clear(&self, id: impl Into<SessionId>) -> Option<Vec<String>> {
+    /// Consume the pending portal-clear flag set by `DISCARD ALL`,
+    /// `USE DATABASE`, or `SET TENANT` so the pgwire handler clears portals
+    /// from `PortalStore`.
+    pub fn take_pending_portal_clear(&self, id: impl Into<SessionId>) -> bool {
         self.write_session(id, |session| {
             if !session.pending_wire_portal_clear {
-                return None;
+                return false;
             }
             session.pending_wire_portal_clear = false;
-            Some(session.wire_statements.drain().collect())
+            true
         })
-        .flatten()
+        .unwrap_or(false)
     }
 }
 
@@ -130,17 +115,20 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering::Relaxed;
 
+    use pgwire::api::stmt::StoredStatement;
+    use pgwire::api::store::Entry;
+
     use crate::bridge::dispatch::Dispatcher;
     use crate::control::planner::descriptor_set::DescriptorVersionSet;
     use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
     use crate::control::security::sessions::{SessionBindRequest, bind_session};
     use crate::control::server::admission::ScopedConnectionPermit;
+    use crate::control::server::pgwire::handler::prepared::ParsedStatement;
     use crate::control::server::response_shape::schema::OutputSchema;
     use crate::control::server::response_shape::types::ShapedRows;
     use crate::control::server::session_auth::trust_identity;
     use crate::control::server::shared::session::{
-        ConnectionId, ConnectionMetadata, SessionId, TempTableEntry,
-        prepared_cache::SqlPreparedStatement, temp_tables::OnCommitAction,
+        ConnectionId, ConnectionMetadata, SessionId, TempTableEntry, temp_tables::OnCommitAction,
     };
     use crate::control::state::SharedState;
     use crate::types::DatabaseId;
@@ -212,15 +200,36 @@ mod tests {
         store.set_effective_tenant_id(session_id, Some(TenantId::new(99)));
         store.set_parameter(session_id, "application_name".into(), "bench".into());
         store
-            .prepare_sql_statement(
+            .put_named_prepared(
                 session_id,
                 "p1".into(),
-                SqlPreparedStatement {
-                    sql: "SELECT 1".into(),
-                    param_type_names: Vec::new(),
-                },
+                Entry::Value(Arc::new(StoredStatement::new(
+                    "p1".into(),
+                    ParsedStatement::simple(
+                        "SELECT 1".into(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                    ),
+                    Vec::new(),
+                ))),
             )
             .expect("prepare");
+        store.put_unnamed_prepared(
+            session_id,
+            Entry::Value(Arc::new(StoredStatement::new(
+                pgwire::api::DEFAULT_NAME.into(),
+                ParsedStatement::simple(
+                    "SELECT 2".into(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                ),
+                Vec::new(),
+            ))),
+        );
         store.put_cached_plan(
             session_id,
             "SELECT 1",
@@ -248,7 +257,6 @@ mod tests {
             seq_vals.record(db_id.as_u64(), 1, "s", 11);
         }
         store.push_notice(session_id, "stale notice".into());
-        store.track_wire_statement(session_id, "ws1".into());
         store.begin_request(session_id);
 
         store.reset_session(session_id);
@@ -270,7 +278,8 @@ mod tests {
                 .as_deref(),
             Some("")
         );
-        assert!(store.get_sql_prepared(session_id, "p1").is_none());
+        assert!(store.get_prepared(session_id, "p1").is_none());
+        assert!(store.get_prepared(session_id, "").is_none());
         assert!(store.temp_table_names(session_id).is_empty());
         assert!(store.fetch_cursor(session_id, "c1", 1).is_err());
         assert!(store.drain_notices(session_id).is_empty());
@@ -284,11 +293,8 @@ mod tests {
             assert!(s.admission_permit.is_some());
             assert_eq!(s.in_flight.load(Relaxed), 1);
         });
-        assert_eq!(
-            store.take_wire_portal_clear(session_id),
-            Some(vec!["ws1".to_owned()])
-        );
-        assert_eq!(store.take_wire_portal_clear(session_id), None);
+        assert!(store.take_pending_portal_clear(session_id));
+        assert!(!store.take_pending_portal_clear(session_id));
         store.end_request(session_id);
     }
 
