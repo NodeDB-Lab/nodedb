@@ -16,6 +16,7 @@ pub mod declared_type;
 pub mod gap_fill;
 pub mod gorilla;
 pub mod grouped_filter;
+mod grouped_filter_expr;
 pub mod grouped_scan;
 pub mod ilp;
 pub mod ilp_fields;

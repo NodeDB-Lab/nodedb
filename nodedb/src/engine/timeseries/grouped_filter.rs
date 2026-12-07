@@ -25,7 +25,7 @@ pub struct UnsupportedPredicate {
 }
 
 impl UnsupportedPredicate {
-    fn new(f: &ScanFilter, reason: &'static str) -> Self {
+    pub(super) fn new(f: &ScanFilter, reason: &'static str) -> Self {
         Self {
             field: f.field.clone(),
             op: f.op.as_str(),
@@ -35,9 +35,9 @@ impl UnsupportedPredicate {
 }
 
 /// Vectorized three-valued truth bitmask (`T` and `U` disjoint; `F = !(T | U)`).
-struct TruthMask {
-    true_mask: Vec<u64>,
-    unknown_mask: Vec<u64>,
+pub(super) struct TruthMask {
+    pub(super) true_mask: Vec<u64>,
+    pub(super) unknown_mask: Vec<u64>,
 }
 
 impl TruthMask {
@@ -252,7 +252,9 @@ fn eval_single_truth_mask<'a>(
         return Err(UnsupportedPredicate::new(f, "nested clauses"));
     }
     if f.expr.is_some() {
-        return Err(UnsupportedPredicate::new(f, "expression predicate"));
+        return super::grouped_filter_expr::eval_expr_truth_mask(
+            f, schema, columns, sym_lookup, row_count,
+        );
     }
     if !matches!(
         f.op,
