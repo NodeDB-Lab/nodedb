@@ -472,4 +472,41 @@ mod tests {
             rewritten.sql
         );
     }
+
+    #[test]
+    fn malformed_upsert_variants_never_panic_and_return_parse_error() {
+        struct EmptyCatalog;
+        impl crate::SqlCatalog for EmptyCatalog {
+            fn get_collection(
+                &self,
+                _: nodedb_types::DatabaseId,
+                _: &str,
+            ) -> std::result::Result<Option<crate::types::CollectionInfo>, crate::SqlCatalogError>
+            {
+                Ok(None)
+            }
+        }
+
+        // Preprocessor rewrites UPSERT INTO t VALUES (...) cleanly without panicking;
+        // planning rejects malformed UPSERT forms with SqlError::Parse.
+        let rewritten = pp("UPSERT INTO t VALUES (1, 'a')").expect("upsert without columns");
+        assert!(rewritten.is_upsert);
+        assert_eq!(rewritten.sql, "INSERT INTO t VALUES (1, 'a')");
+
+        for sql in [
+            "UPSERT",
+            "UPSERT INTO",
+            "UPSERT INTO   ",
+            "UPSERT INTO t () VALUES (1)",
+            "UPSERT INTO t VALUES",
+            "UPSERT INTO t VALUES (",
+            "UPSERT INTO t VALUES )",
+        ] {
+            let err = crate::plan_sql(sql, &EmptyCatalog).expect_err(sql);
+            assert!(
+                matches!(err, SqlError::Parse { .. }),
+                "expected SqlError::Parse for {sql}, got {err:?}"
+            );
+        }
+    }
 }

@@ -29,7 +29,7 @@ fn extract_left_operand(before: &str) -> Option<String> {
     let start = trimmed
         .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
         .len();
-    let ident = &trimmed[start..];
+    let ident = trimmed.get(start..)?;
     if ident.is_empty() {
         return None;
     }
@@ -51,7 +51,7 @@ fn extract_right_operand(after: &str) -> Option<(String, usize)> {
                 ']' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Some((trimmed[..=i].to_string(), i + 1));
+                        return Some((trimmed.get(..=i)?.to_string(), i + 1));
                     }
                 }
                 _ => {}
@@ -62,7 +62,7 @@ fn extract_right_operand(after: &str) -> Option<(String, usize)> {
         let end = trimmed
             .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
             .unwrap_or(trimmed.len());
-        Some((trimmed[..end].to_string(), end))
+        Some((trimmed.get(..end)?.to_string(), end))
     } else {
         let end = trimmed
             .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
@@ -70,7 +70,7 @@ fn extract_right_operand(after: &str) -> Option<(String, usize)> {
         if end == 0 {
             return None;
         }
-        Some((trimmed[..end].to_string(), end))
+        Some((trimmed.get(..end)?.to_string(), end))
     }
 }
 
@@ -122,15 +122,19 @@ fn rewrite_binary_op(sql: &str, op: &str, func_name: &str) -> Option<String> {
         // would leave the column's first character behind in the result and
         // corrupt the rewritten function name (`evector_distance(...)`).
         let trimmed_end_len = before.trim_end().len();
-        let left_start = consumed + (trimmed_end_len - left.len());
+        let left_rel = trimmed_end_len
+            .checked_sub(left.len())
+            .filter(|&i| before.is_char_boundary(i))?;
+        let left_start = consumed + left_rel;
 
-        let after_op = &sql[op_pos + op.len()..];
+        let after_start = op_pos + op.len();
+        let after_op = sql.get(after_start..)?;
         let (right, right_len) = extract_right_operand(after_op.trim_start())?;
         let ws_skip = after_op.len() - after_op.trim_start().len();
 
-        result.push_str(&sql[consumed..left_start]);
+        result.push_str(sql.get(consumed..left_start)?);
         result.push_str(&format!("{func_name}({left}, {right})"));
-        consumed = op_pos + op.len() + ws_skip + right_len;
+        consumed = after_start + ws_skip + right_len;
         found = true;
     }
 
@@ -138,7 +142,7 @@ fn rewrite_binary_op(sql: &str, op: &str, func_name: &str) -> Option<String> {
         return None;
     }
 
-    result.push_str(&sql[consumed..]);
+    result.push_str(sql.get(consumed..)?);
     Some(result)
 }
 

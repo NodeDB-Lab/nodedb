@@ -153,27 +153,53 @@ pub fn extract_bounded(
     }
 }
 
+/// Return `(sql[offset..].trim_start(), byte_offset_after_leading_ws)`.
+fn trim_start_at(sql: &str, offset: usize) -> (&str, usize) {
+    let rest = sql.get(offset..).unwrap_or_default();
+    let trimmed = rest.trim_start();
+    (trimmed, offset + (rest.len() - trimmed.len()))
+}
+
+/// Splice out `sql[start..end]`, substituting `replacement` and optionally
+/// normalizing surrounding whitespace when stripping standalone `AS OF` clauses.
+fn replace_span(
+    sql: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+    trim_edges: bool,
+) -> String {
+    let before = sql.get(..start).unwrap_or_default();
+    let after = sql.get(end..).unwrap_or_default();
+    let (before, after) = if trim_edges {
+        (before.trim_end(), after.trim_start())
+    } else {
+        (before, after)
+    };
+    let mut out = String::with_capacity(before.len() + replacement.len() + after.len());
+    out.push_str(before);
+    out.push_str(replacement);
+    out.push_str(after);
+    if trim_edges {
+        out.trim().to_string()
+    } else {
+        out
+    }
+}
+
 /// Match `FOR SYSTEM_TIME AS OF <integer>` case-insensitively and strip it.
 fn strip_system_time_as_of(sql: &str) -> Result<Option<(String, i64)>, TemporalParseError> {
     let Some(start) = keyword_position_outside_literals(sql, "FOR SYSTEM_TIME") else {
         return Ok(None);
     };
-    // Locate `AS OF` after the keyword.
-    let after_kw = start + "FOR SYSTEM_TIME".len();
-    let tail_upper = sql[after_kw..].to_uppercase();
-    let Some(_as_of_rel) = tail_upper.trim_start().strip_prefix("AS OF") else {
+    let (trimmed, kw_start) = trim_start_at(sql, start + "FOR SYSTEM_TIME".len());
+    if !nodedb_types::starts_with_ascii_case_insensitive(trimmed, "AS OF") {
         return Err(TemporalParseError(
             "FOR SYSTEM_TIME must be followed by AS OF <ms>".into(),
         ));
-    };
-    let leading_ws = sql[after_kw..].len() - sql[after_kw..].trim_start().len();
-    let as_of_abs = after_kw + leading_ws + "AS OF".len();
-    let (ms, end_abs) = parse_trailing_i64(sql, as_of_abs)?;
-    let mut out = String::with_capacity(sql.len());
-    out.push_str(&sql[..start]);
-    out.push(' ');
-    out.push_str(&sql[end_abs..]);
-    Ok(Some((out, ms)))
+    }
+    let (ms, end_abs) = parse_trailing_i64(sql, kw_start + "AS OF".len())?;
+    Ok(Some((replace_span(sql, start, end_abs, " ", false), ms)))
 }
 
 /// Match `__system_as_of__(<int>)` anywhere in the statement and strip the
@@ -187,21 +213,23 @@ fn strip_system_as_of_function(sql: &str) -> Result<Option<(String, i64)>, Tempo
         return Ok(None);
     };
     let after_open = start + "__SYSTEM_AS_OF__(".len();
-    let Some(close_rel) = sql[after_open..].find(')') else {
+    let Some(close_rel) = sql.get(after_open..).and_then(|s| s.find(')')) else {
         return Err(TemporalParseError(
             "__system_as_of__(...) missing closing paren".into(),
         ));
     };
     let close_abs = after_open + close_rel;
-    let arg = sql[after_open..close_abs].trim();
+    let arg = sql
+        .get(after_open..close_abs)
+        .map(str::trim)
+        .unwrap_or_default();
     let ms: i64 = arg
         .parse()
         .map_err(|_| TemporalParseError(format!("__system_as_of__ arg not i64: {arg}")))?;
-    let mut out = String::with_capacity(sql.len());
-    out.push_str(&sql[..start]);
-    out.push_str("TRUE");
-    out.push_str(&sql[close_abs + 1..]);
-    Ok(Some((out, ms)))
+    Ok(Some((
+        replace_span(sql, start, close_abs + 1, "TRUE", false),
+        ms,
+    )))
 }
 
 /// Match `FOR VALID_TIME CONTAINS <int>` or
@@ -210,47 +238,33 @@ fn strip_valid_time(sql: &str) -> Result<Option<(String, ValidTime)>, TemporalPa
     let Some(start) = keyword_position_outside_literals(sql, "FOR VALID_TIME") else {
         return Ok(None);
     };
-    let after_kw = start + "FOR VALID_TIME".len();
-    let tail_raw = &sql[after_kw..];
-    let tail_upper_owned = tail_raw.to_uppercase();
-    let tail_upper = tail_upper_owned.trim_start();
-    let leading_ws = tail_raw.len() - tail_raw.trim_start().len();
+    let (trimmed, kw_start) = trim_start_at(sql, start + "FOR VALID_TIME".len());
 
-    if let Some(rest) = tail_upper.strip_prefix("CONTAINS") {
-        let arg_abs = after_kw + leading_ws + "CONTAINS".len();
-        let (ms, end_abs) = parse_trailing_i64(sql, arg_abs)?;
-        let _ = rest;
-        let mut out = String::with_capacity(sql.len());
-        out.push_str(&sql[..start]);
-        out.push(' ');
-        out.push_str(&sql[end_abs..]);
-        return Ok(Some((out, ValidTime::At(ms))));
+    if nodedb_types::starts_with_ascii_case_insensitive(trimmed, "CONTAINS") {
+        let (ms, end_abs) = parse_trailing_i64(sql, kw_start + "CONTAINS".len())?;
+        return Ok(Some((
+            replace_span(sql, start, end_abs, " ", false),
+            ValidTime::At(ms),
+        )));
     }
-    if let Some(rest) = tail_upper.strip_prefix("FROM") {
-        let arg_abs = after_kw + leading_ws + "FROM".len();
-        let (lo, lo_end) = parse_trailing_i64(sql, arg_abs)?;
-        let after_lo_raw = &sql[lo_end..];
-        let after_lo_upper_owned = after_lo_raw.to_uppercase();
-        let after_lo_upper = after_lo_upper_owned.trim_start();
-        let leading_ws2 = after_lo_raw.len() - after_lo_raw.trim_start().len();
-        let Some(_after_to) = after_lo_upper.strip_prefix("TO") else {
+    if nodedb_types::starts_with_ascii_case_insensitive(trimmed, "FROM") {
+        let (lo, lo_end) = parse_trailing_i64(sql, kw_start + "FROM".len())?;
+        let (after_lo_trimmed, to_start) = trim_start_at(sql, lo_end);
+        if !nodedb_types::starts_with_ascii_case_insensitive(after_lo_trimmed, "TO") {
             return Err(TemporalParseError(
                 "FOR VALID_TIME FROM <ms> must be followed by TO <ms>".into(),
             ));
-        };
-        let hi_arg = lo_end + leading_ws2 + "TO".len();
-        let (hi, hi_end) = parse_trailing_i64(sql, hi_arg)?;
-        let _ = rest;
-        let mut out = String::with_capacity(sql.len());
-        out.push_str(&sql[..start]);
-        out.push(' ');
-        out.push_str(&sql[hi_end..]);
+        }
+        let (hi, hi_end) = parse_trailing_i64(sql, to_start + "TO".len())?;
         if hi <= lo {
             return Err(TemporalParseError(format!(
                 "FOR VALID_TIME FROM {lo} TO {hi}: hi must be > lo"
             )));
         }
-        return Ok(Some((out, ValidTime::Range(lo, hi))));
+        return Ok(Some((
+            replace_span(sql, start, hi_end, " ", false),
+            ValidTime::Range(lo, hi),
+        )));
     }
     Err(TemporalParseError(
         "FOR VALID_TIME must be followed by CONTAINS or FROM".into(),
@@ -279,7 +293,7 @@ pub(crate) fn parse_temporal_expr(token: &str) -> Result<i64, TemporalParseError
     }
 
     // NOW() — case-insensitive
-    if t.to_uppercase() == "NOW()" {
+    if t.eq_ignore_ascii_case("NOW()") {
         return nodedb_types::checked_wall_now_ms().ok_or_else(|| {
             TemporalParseError(
                 "AS OF NOW(): the system clock reads before the Unix epoch; \
@@ -290,8 +304,11 @@ pub(crate) fn parse_temporal_expr(token: &str) -> Result<i64, TemporalParseError
     }
 
     // ISO-8601 string literal: 'YYYY-MM-DDTHH:MM:SSZ' (with surrounding quotes)
-    if (t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')) {
-        let inner = &t[1..t.len() - 1];
+    if let Some(inner) = t
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| t.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+    {
         // Try RFC-3339 first (most common).
         if let Ok(dt) = inner.parse::<chrono::DateTime<chrono::Utc>>() {
             return Ok(dt.timestamp_millis());
@@ -335,11 +352,7 @@ fn strip_as_of_system_time(
     };
     let after_kw = start + keyword.len();
     let (scope, end_abs) = parse_as_of_expr(sql, after_kw, boundary)?;
-    let mut out = String::with_capacity(sql.len());
-    out.push_str(sql[..start].trim_end());
-    out.push(' ');
-    out.push_str(sql[end_abs..].trim_start());
-    Ok(Some((out.trim().to_string(), scope)))
+    Ok(Some((replace_span(sql, start, end_abs, " ", true), scope)))
 }
 
 /// Match `AS OF VALID TIME <expr>` (case-insensitive) anywhere in `sql` and
@@ -375,11 +388,7 @@ fn strip_as_of_valid_time(
             ));
         }
     };
-    let mut out = String::with_capacity(sql.len());
-    out.push_str(sql[..start].trim_end());
-    out.push(' ');
-    out.push_str(sql[end_abs..].trim_start());
-    Ok(Some((out.trim().to_string(), ms)))
+    Ok(Some((replace_span(sql, start, end_abs, " ", true), ms)))
 }
 
 /// Extract the temporal expression that follows an AS-OF keyword at `offset`
@@ -393,31 +402,33 @@ fn parse_as_of_expr(
     offset: usize,
     boundary: ExprBoundary,
 ) -> Result<(SystemTimeScope, usize), TemporalParseError> {
-    let rest = &sql[offset..];
-    let trimmed = rest.trim_start();
-    let leading = rest.len() - trimmed.len();
-    let abs_start = offset + leading;
+    let (trimmed, abs_start) = trim_start_at(sql, offset);
 
     // If the next non-whitespace character opens a quoted string, consume
     // through the closing quote.
     if let Some(quote) = trimmed.chars().next().filter(|c| matches!(c, '\'' | '"')) {
-        let inner_start = 1;
-        let close = trimmed[inner_start..].find(quote).ok_or_else(|| {
+        let inner_start = quote.len_utf8();
+        let close = trimmed
+            .get(inner_start..)
+            .and_then(|s| s.find(quote))
+            .ok_or_else(|| {
+                TemporalParseError(format!(
+                    "AS OF temporal expression: unterminated string literal at offset {abs_start}"
+                ))
+            })?;
+        let end_rel = inner_start + close + quote.len_utf8(); // include closing quote
+        let token = trimmed.get(..end_rel).ok_or_else(|| {
             TemporalParseError(format!(
-                "AS OF temporal expression: unterminated string literal at offset {abs_start}"
+                "AS OF temporal expression: invalid quoted slice at offset {abs_start}"
             ))
         })?;
-        let end_rel = inner_start + close + 1; // include closing quote
-        let token = &trimmed[..end_rel];
-        let ms = parse_temporal_expr(token)?;
-        return Ok((SystemTimeScope::AsOf(ms), abs_start + end_rel));
+        return Ok((
+            SystemTimeScope::AsOf(parse_temporal_expr(token)?),
+            abs_start + end_rel,
+        ));
     }
 
-    // Otherwise scan to the next whitespace-delimited boundary. We stop at:
-    // a) another `AS OF` sequence (another clause),
-    // b) certain SQL delimiter tokens: WHERE, LIMIT, ORDER, GROUP, HAVING,
-    //    UNION, EXCEPT, INTERSECT, FETCH, FOR, OFFSET, semicolon.
-    let stop_tokens = [
+    const STOP_TOKENS: &[&str] = &[
         "AS OF",
         "WHERE",
         "LIMIT",
@@ -437,12 +448,14 @@ fn parse_as_of_expr(
             .find(|c: char| c.is_ascii_whitespace())
             .unwrap_or(trimmed.len()),
     };
-    for stop in &stop_tokens {
+    for stop in STOP_TOKENS {
         // Only match at a word boundary (preceded by whitespace or start).
         let mut search_from = 0;
         while let Some(abs_pos) = find_ascii_case_insensitive_from(trimmed, stop, search_from) {
-            let at_boundary =
-                abs_pos == 0 || trimmed[..abs_pos].ends_with(|c: char| c.is_ascii_whitespace());
+            let at_boundary = abs_pos == 0
+                || trimmed
+                    .get(..abs_pos)
+                    .is_some_and(|p| p.ends_with(|c: char| c.is_ascii_whitespace()));
             if at_boundary {
                 end_rel = end_rel.min(abs_pos);
                 break;
@@ -450,51 +463,46 @@ fn parse_as_of_expr(
             search_from = abs_pos + stop.len();
         }
     }
-    // Trim trailing whitespace from the extracted token.
-    let token = trimmed[..end_rel].trim();
+    let token = trimmed.get(..end_rel).map(str::trim).unwrap_or_default();
     if token.is_empty() {
         return Err(TemporalParseError(format!(
             "AS OF clause at offset {abs_start} has no expression"
         )));
     }
-    // Bare NULL (case-insensitive) → all-versions (audit-log) mode.
+    let raw_end = abs_start + end_rel;
     if token.eq_ignore_ascii_case("NULL") {
-        let raw_end = abs_start + end_rel;
         return Ok((SystemTimeScope::AllVersions, raw_end));
     }
-    let ms = parse_temporal_expr(token)?;
-    // Advance past the expression (including trailing whitespace that was trimmed).
-    let raw_end = abs_start + end_rel;
-    Ok((SystemTimeScope::AsOf(ms), raw_end))
+    Ok((SystemTimeScope::AsOf(parse_temporal_expr(token)?), raw_end))
 }
 
 /// Parse an optionally-signed integer starting at `offset` in `sql`, skipping
 /// leading whitespace. Returns `(value, end_offset_exclusive)`.
 fn parse_trailing_i64(sql: &str, offset: usize) -> Result<(i64, usize), TemporalParseError> {
-    let rest = &sql[offset..];
-    let trimmed = rest.trim_start();
-    let leading = rest.len() - trimmed.len();
+    let (trimmed, abs_start) = trim_start_at(sql, offset);
     let end_rel = trimmed
         .char_indices()
         .take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && *c == '-'))
         .map(|(i, c)| i + c.len_utf8())
         .last()
         .ok_or_else(|| TemporalParseError(format!("expected integer at offset {offset}")))?;
-    let num_str = &trimmed[..end_rel];
-    if trimmed[end_rel..]
-        .chars()
-        .next()
+    let num_str = trimmed
+        .get(..end_rel)
+        .ok_or_else(|| TemporalParseError(format!("expected integer at offset {offset}")))?;
+    if trimmed
+        .get(end_rel..)
+        .and_then(|s| s.chars().next())
         .is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, ';' | ',' | ')'))
     {
         return Err(TemporalParseError(format!(
             "invalid character after integer temporal expression at offset {}",
-            offset + leading + end_rel
+            abs_start + end_rel
         )));
     }
     let v: i64 = num_str
         .parse()
         .map_err(|_| TemporalParseError(format!("not an i64: {num_str}")))?;
-    Ok((v, offset + leading + end_rel))
+    Ok((v, abs_start + end_rel))
 }
 
 #[cfg(test)]
@@ -771,6 +779,29 @@ mod tests {
             "SELECT * FROM t AS OF SYSTEM TIME \"",
         ] {
             assert!(extract(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn lone_quote_in_temporal_expr_returns_error_not_panic() {
+        for token in ["'", "\"", "''", "\"\"", "'bad'", "  '  "] {
+            assert!(parse_temporal_expr(token).is_err(), "{token}");
+        }
+    }
+
+    #[test]
+    fn unicode_long_s_before_temporal_subkeywords_does_not_shift_offsets() {
+        // U+017F ('ſ') uppercases to 'S' (2 UTF-8 bytes -> 1 byte), so
+        // uppercasing a tail containing it shifts byte offsets relative to `sql`.
+        for sql in [
+            "SELECT * FROM t FOR SYSTEM_TIME \u{017f} AS OF 100",
+            "SELECT * FROM t FOR VALID_TIME \u{017f} CONTAINS 100",
+            "SELECT * FROM t FOR VALID_TIME FROM 100 \u{017f} TO 200",
+            "SELECT * FROM t FOR SYSTEM_TIME AS OF 100 /* \u{017f} */",
+            "SELECT * FROM t FOR VALID_TIME CONTAINS 100 /* \u{017f} */",
+            "SELECT * FROM t FOR VALID_TIME FROM 100 TO 200 /* \u{017f} */",
+        ] {
+            let _ = extract(sql);
         }
     }
 }

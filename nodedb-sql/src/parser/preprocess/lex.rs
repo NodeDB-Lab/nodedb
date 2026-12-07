@@ -268,16 +268,16 @@ fn is_identifier_char(character: char) -> bool {
 
 fn has_word_boundaries(text: &str, position: usize, length: usize) -> bool {
     let before_ok = position == 0
-        || !text[..position]
-            .chars()
-            .next_back()
+        || !text
+            .get(..position)
+            .and_then(|prefix| prefix.chars().next_back())
             .map(is_identifier_char)
             .unwrap_or(false);
     let after = position + length;
     let after_ok = after >= text.len()
-        || !text[after..]
-            .chars()
-            .next()
+        || !text
+            .get(after..)
+            .and_then(|suffix| suffix.chars().next())
             .map(is_identifier_char)
             .unwrap_or(false);
     before_ok && after_ok
