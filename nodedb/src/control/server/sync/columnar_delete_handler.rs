@@ -126,42 +126,22 @@ impl ColumnarDeleteDispatcher for SharedStateColumnarDeleteDispatcher<'_> {
                 provenance: Some(provenance),
             },
         };
-        let mut task = nodedb_physical::physical_task::PhysicalTask {
-            tenant_id,
-            vshard_id: vshard,
-            database_id,
-            plan: PhysicalPlan::Columnar(op),
-            post_set_op: nodedb_physical::physical_task::PostSetOp::None,
-            txn_id: None,
-        };
-
-        // The checks a SQL delete or truncate passes at planning: a truncate
-        // under a write policy is refused, and both need the permission
-        // tree's delete level.
-        crate::control::planner::rls_injection::inject_rls_for_single_plan(
-            tenant_id.as_u64(),
-            database_id,
-            &mut task.plan,
-            &self.shared.rls,
-            self.shared.credentials.catalog(),
-            request.scope().auth(),
-        )?;
-        {
-            let permission_cache = self.shared.permission_cache.read().await;
-            crate::control::planner::rls_injection::inject_permission_tree(
-                std::slice::from_mut(&mut task),
-                &permission_cache,
-                request.scope().auth(),
-            )?;
-        }
-
+        // The checks a SQL delete or truncate passes at planning — write RLS
+        // plus fenced permission-tree delete level — run inside
+        // `authorize_and_dispatch_with_auth` before Raft proposal.
         let owner = RecordOwner {
             tenant_id,
             database_id,
             vshard_id: vshard,
         };
-        super::raft_dispatch::authorize_and_dispatch(self.shared, self.identity, owner, task.plan)
-            .await
+        super::raft_dispatch::authorize_and_dispatch_with_auth(
+            self.shared,
+            self.identity,
+            request.scope().auth(),
+            owner,
+            PhysicalPlan::Columnar(op),
+        )
+        .await
     }
 }
 
