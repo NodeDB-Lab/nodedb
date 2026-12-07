@@ -167,15 +167,19 @@ pub fn parse_balanced_clause(
     let Some(pos) = upper.find("BALANCED ON") else {
         return Ok(None);
     };
-    let after = &upper[pos + "BALANCED ON".len()..];
-    let after = after.trim_start();
+    let after = upper
+        .get(pos + "BALANCED ON".len()..)
+        .ok_or(EnforcementDeclError::MissingOpenParen)?
+        .trim_start();
     let Some(paren_start) = after.find('(') else {
         return Err(EnforcementDeclError::MissingOpenParen);
     };
-    let Some(paren_end) = after.find(')') else {
+    let Some(paren_end_rel) = after.get(paren_start + 1..).and_then(|s| s.find(')')) else {
         return Err(EnforcementDeclError::MissingCloseParen);
     };
-    let inner = &after[paren_start + 1..paren_end];
+    let inner = after
+        .get(paren_start + 1..paren_start + 1 + paren_end_rel)
+        .ok_or(EnforcementDeclError::MissingCloseParen)?;
 
     let mut group_key = None;
     let mut entry_type = None;

@@ -191,7 +191,16 @@ fn parse_condition_raw(raw: &str) -> Result<AlertCondition, DdlError> {
         .find(')')
         .ok_or_else(|| err("42601", "missing ')' in CONDITION".to_string()))?;
 
-    let agg_func = s[..open].trim().to_lowercase();
+    let agg_func = s
+        .get(..open)
+        .ok_or_else(|| {
+            err(
+                "42601",
+                "expected agg_func(column) in CONDITION".to_string(),
+            )
+        })?
+        .trim()
+        .to_lowercase();
     if !ALERT_AGGREGATES.contains(&agg_func.as_str()) {
         return Err(err(
             "42883",
@@ -201,8 +210,22 @@ fn parse_condition_raw(raw: &str) -> Result<AlertCondition, DdlError> {
             ),
         ));
     }
-    let column = resolve_name_token(s[open + 1..close].trim());
-    let remainder = s[close + 1..].trim();
+    let inner = s.get(open + 1..close).ok_or_else(|| {
+        err(
+            "42601",
+            "expected agg_func(column) in CONDITION".to_string(),
+        )
+    })?;
+    let column = resolve_name_token(inner.trim());
+    let remainder = s
+        .get(close + 1..)
+        .ok_or_else(|| {
+            err(
+                "42601",
+                "expected comparison operator in CONDITION".to_string(),
+            )
+        })?
+        .trim();
 
     let (op_str, rest) = if remainder.starts_with(">=")
         || remainder.starts_with("<=")
@@ -307,17 +330,23 @@ fn extract_inner_quoted(s: &str, offset: usize) -> Result<String, DdlError> {
 fn parse_insert_target(s: &str) -> Result<(String, Vec<String>), DdlError> {
     let s = s.trim();
     if let Some(paren_start) = s.find('(') {
-        let table = resolve_name_token(s[..paren_start].trim());
+        let table = resolve_name_token(s.get(..paren_start).unwrap_or_default().trim());
         let paren_end = s
             .rfind(')')
             .ok_or_else(|| err("42601", "missing ')' in INSERT INTO target".to_string()))?;
-        if !s[paren_end + 1..].trim().is_empty() {
+        let inner = s.get(paren_start + 1..paren_end).ok_or_else(|| {
+            err(
+                "42601",
+                "malformed column list in INSERT INTO target".to_string(),
+            )
+        })?;
+        if !s.get(paren_end + 1..).unwrap_or_default().trim().is_empty() {
             return Err(err(
                 "42601",
                 "unexpected text after INSERT INTO column list".to_string(),
             ));
         }
-        let cols: Vec<String> = s[paren_start + 1..paren_end]
+        let cols: Vec<String> = inner
             .split(',')
             .map(|c| c.trim())
             .filter(|c| !c.is_empty())

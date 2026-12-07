@@ -20,7 +20,9 @@ pub(super) fn parse_edge_columns(sql: &str) -> Result<(String, String), DdlError
     let paren_end = sql
         .rfind(')')
         .ok_or_else(|| ddl_err("42601", "missing closing ')'"))?;
-    let inner = &sql[paren_start + 1..paren_end];
+    let inner = sql
+        .get(paren_start + 1..paren_end)
+        .ok_or_else(|| ddl_err("42601", "missing (parent_col -> id_col)"))?;
 
     // Split on -> or →
     let (parent, child) = if let Some(pos) = inner.find("->") {
@@ -55,14 +57,18 @@ pub(super) fn extract_function_args<'a>(
 ) -> Result<Vec<&'a str>, DdlError> {
     let pos = find_ascii_case_insensitive(original, func_name)
         .ok_or_else(|| ddl_err("42601", format!("missing {func_name}")))?;
-    let after = &original[pos + func_name.len()..];
+    let after = original
+        .get(pos + func_name.len()..)
+        .ok_or_else(|| ddl_err("42601", format!("{func_name} requires (...) arguments")))?;
     let paren_start = after
         .find('(')
         .ok_or_else(|| ddl_err("42601", format!("{func_name} requires (...) arguments")))?;
     let paren_end = after
         .find(')')
         .ok_or_else(|| ddl_err("42601", "missing closing ')'"))?;
-    let inner = &after[paren_start + 1..paren_end];
+    let inner = after
+        .get(paren_start + 1..paren_end)
+        .ok_or_else(|| ddl_err("42601", format!("{func_name} requires (...) arguments")))?;
     Ok(inner.split(',').collect())
 }
 

@@ -21,14 +21,18 @@ use super::support::err;
 pub(super) fn parse_transitions(sql: &str) -> Result<Vec<TransitionRule>, DdlError> {
     let start = find_ascii_case_insensitive(sql, "TRANSITIONS")
         .ok_or_else(|| err("42601", "missing TRANSITIONS keyword"))?;
-    let after = &sql[start + "TRANSITIONS".len()..];
+    let after = sql
+        .get(start + "TRANSITIONS".len()..)
+        .ok_or_else(|| err("42601", "TRANSITIONS requires (...)"))?;
     let paren_start = after
         .find('(')
         .ok_or_else(|| err("42601", "TRANSITIONS requires (...)"))?;
     let paren_end = after
         .rfind(')')
         .ok_or_else(|| err("42601", "missing closing ')' in TRANSITIONS"))?;
-    let inner = &after[paren_start + 1..paren_end];
+    let inner = after
+        .get(paren_start + 1..paren_end)
+        .ok_or_else(|| err("42601", "TRANSITIONS requires (...)"))?;
 
     let mut rules = Vec::new();
     for part in inner.split(',') {

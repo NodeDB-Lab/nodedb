@@ -11,6 +11,7 @@ mod encoding;
 mod plan_statement;
 mod statement;
 mod types;
+mod values_columns;
 
 pub(in crate::control::server::shared::ddl::neutral::collection) use dispatch::{
     plan_and_dispatch, plan_and_dispatch_built,

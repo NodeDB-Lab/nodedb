@@ -63,7 +63,10 @@ pub async fn create_sorted_index(
     // Extract collection name after ON.
     let on_pos = find_ascii_case_insensitive(sql, " ON ")
         .ok_or_else(|| ddl_err("42601", "missing ON clause"))?;
-    let after_on = sql[on_pos + 4..].trim();
+    let after_on = sql
+        .get(on_pos + 4..)
+        .ok_or_else(|| ddl_err("42601", "missing collection name after ON"))?
+        .trim();
     let collection = parse_ident_token(
         after_on
             .split_whitespace()
@@ -78,12 +81,17 @@ pub async fn create_sorted_index(
     let paren_end = sql
         .find(')')
         .ok_or_else(|| ddl_err("42601", "missing ')' for sort columns"))?;
-    let cols_str = &sql[paren_start + 1..paren_end];
+    let cols_str = sql
+        .get(paren_start + 1..paren_end)
+        .ok_or_else(|| ddl_err("42601", "missing '(' before ')' for sort columns"))?;
     let sort_columns = parse_sort_columns(cols_str)?;
 
     // KEY column and optional WINDOW clause, from the original text so quoted
     // identifiers keep their case.
-    let IndexTail { key_column, window } = parse_index_tail(&sql[paren_end + 1..], &sort_columns)?;
+    let tail = sql
+        .get(paren_end + 1..)
+        .ok_or_else(|| ddl_err("42601", "missing KEY clause"))?;
+    let IndexTail { key_column, window } = parse_index_tail(tail, &sort_columns)?;
 
     let tenant_id = identity.tenant_id;
     if state

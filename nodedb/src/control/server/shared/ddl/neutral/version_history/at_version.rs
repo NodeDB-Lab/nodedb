@@ -125,10 +125,16 @@ fn parse_at_version(sql: &str) -> Result<(String, String, String), DdlError> {
     // Collection: between "FROM " and " AT VERSION"
     let from_pos = find_ascii_case_insensitive(sql, "FROM ")
         .ok_or_else(|| err("42601", "expected FROM <collection>".to_string()))?;
-    let collection = parse_ident_token(sql[from_pos + 5..at_pos].trim())?;
+    let coll_slice = sql
+        .get(from_pos + 5..at_pos)
+        .ok_or_else(|| err("42601", "expected FROM <collection> AT VERSION".to_string()))?;
+    let collection = parse_ident_token(coll_slice.trim())?;
 
     // Checkpoint name: after "AT VERSION " until "WHERE"
-    let after_at = sql[at_pos + 10..].trim();
+    let after_at = sql
+        .get(at_pos + 10..)
+        .ok_or_else(|| err("42601", "expected AT VERSION".to_string()))?
+        .trim();
     let where_pos = find_ascii_case_insensitive(after_at, "WHERE")
         .ok_or_else(|| err("42601", "expected WHERE id = '<doc_id>'".to_string()))?;
     let checkpoint_part = after_at[..where_pos].trim();

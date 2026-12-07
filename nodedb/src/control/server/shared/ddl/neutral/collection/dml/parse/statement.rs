@@ -2,9 +2,7 @@
 
 use std::collections::HashMap;
 
-use nodedb_sql::parser::preprocess::lex::{
-    find_ascii_case_insensitive, first_sql_word, keyword_position_outside_literals,
-};
+use nodedb_sql::parser::preprocess::lex::{first_sql_word, keyword_position_outside_literals};
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::result::DdlError;
@@ -15,6 +13,7 @@ use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
 use super::types::{ParsedInsert, ParsedRow, ddl_err};
+use super::values_columns::{extract_column_list, missing_values_detail};
 
 const RETURNING_KEYWORD: &str = "RETURNING";
 
@@ -100,8 +99,8 @@ pub(in crate::control::server::shared::ddl::neutral::collection) fn parse_write_
 
     let crs = crate::control::crs_context::crs_context_for(state);
     with_returning(
-        parse_values_form_with_session(
-            sql,
+        parse_values_body_with_session(
+            after_coll_name,
             keyword,
             &coll_name,
             coll_type,
@@ -196,7 +195,9 @@ fn split_collection_token(after_into: &str) -> Option<(&str, &str)> {
     if end == 0 {
         return None;
     }
-    Some((&after_into[..end], after_into[end..].trim_start()))
+    let head = after_into.get(..end)?;
+    let tail = after_into.get(end..)?.trim_start();
+    Some((head, tail))
 }
 
 /// Parse `{ ... }` or `[{ ... }, ...]` strictly without padding omitted keys.
@@ -262,14 +263,19 @@ fn extract_doc_id(fields: &HashMap<String, nodedb_types::Value>) -> String {
 fn split_returning(sql: &str) -> (&str, Option<String>) {
     match keyword_position_outside_literals(sql, RETURNING_KEYWORD) {
         Some(pos) => {
-            let clause = sql[pos + RETURNING_KEYWORD.len()..]
+            let clause = sql
+                .get(pos + RETURNING_KEYWORD.len()..)
+                .unwrap_or_default()
                 .trim()
                 .trim_end_matches(';')
                 .trim();
             if clause.is_empty() {
                 (sql, None)
             } else {
-                (&sql[..pos], Some(clause.to_string()))
+                match sql.get(..pos) {
+                    Some(prefix) => (prefix, Some(clause.to_string())),
+                    None => (sql, None),
+                }
             }
         }
         None => (sql, None),
@@ -316,6 +322,7 @@ fn parse_values_form(
     )
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal write-form parser carries parsed clause context"
@@ -330,29 +337,56 @@ fn parse_values_form_with_session(
     session: &nodedb_sql::SessionEvalContext,
     tenant_id: crate::types::TenantId,
 ) -> Option<Result<ParsedInsert, DdlError>> {
-    let first_open = match sql.find('(') {
-        Some(p) => p,
-        None => {
-            return Some(Err(ddl_err(
-                "42601",
-                format!("missing column list in {}", keyword.trim()),
-            )));
-        }
-    };
-    let values_kw = match find_ascii_case_insensitive(sql, "VALUES") {
-        Some(p) => p,
-        None => return Some(Err(ddl_err("42601", "missing VALUES clause"))),
-    };
-    let first_close = match sql[first_open..values_kw].rfind(')') {
-        Some(p) => first_open + p,
-        None => {
-            return Some(Err(ddl_err("42601", "missing closing ) for column list")));
-        }
-    };
-    let cols_str = &sql[first_open + 1..first_close];
-    let columns: Vec<&str> = cols_str.split(',').map(|c| c.trim()).collect();
+    let (sql, returning_clause) = split_returning(sql.trim_end());
+    let verb = keyword.split_whitespace().next()?;
+    let after_into = after_verb_into(sql, verb)?;
+    let (_, after_coll_name) = split_collection_token(after_into)?;
+    with_returning(
+        parse_values_body_with_session(
+            after_coll_name,
+            keyword,
+            coll_name,
+            coll_type,
+            defaulted_cols,
+            crs,
+            session,
+            tenant_id,
+        ),
+        returning_clause,
+    )
+}
 
-    let tuples = match split_value_tuples(sql[values_kw + 6..].trim_end().trim_end_matches(';')) {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal write-form parser carries parsed clause context"
+)]
+fn parse_values_body_with_session(
+    body: &str,
+    keyword: &str,
+    coll_name: &str,
+    coll_type: Option<nodedb_types::CollectionType>,
+    defaulted_cols: &[String],
+    crs: &nodedb_crs::CrsContext<'_>,
+    session: &nodedb_sql::SessionEvalContext,
+    tenant_id: crate::types::TenantId,
+) -> Option<Result<ParsedInsert, DdlError>> {
+    let Some(values_kw) = keyword_position_outside_literals(body, "VALUES") else {
+        return Some(Err(ddl_err("42601", missing_values_detail(body, keyword))));
+    };
+
+    let Some(before_values) = body.get(..values_kw) else {
+        return Some(Err(ddl_err("42601", "invalid VALUES offset")));
+    };
+    let Some(after_values) = body.get(values_kw + "VALUES".len()..) else {
+        return Some(Err(ddl_err("42601", "missing VALUES clause")));
+    };
+
+    let columns = match extract_column_list(before_values, keyword) {
+        Ok(cols) => cols,
+        Err(error) => return Some(Err(error)),
+    };
+
+    let tuples = match split_value_tuples(after_values.trim_end().trim_end_matches(';')) {
         Ok(tuples) => tuples,
         Err(detail) => return Some(Err(ddl_err("42601", detail))),
     };
@@ -396,7 +430,15 @@ fn parse_row(
     let mut doc_id = String::new();
     let mut fields = HashMap::new();
     for (col, val) in columns.iter().zip(values.iter()) {
-        let col = col.trim().trim_matches('"');
+        let raw_col = col.trim();
+        let unquoted = raw_col
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .map(|inner| inner.replace("\"\"", "\""));
+        let col = unquoted.as_deref().unwrap_or(raw_col);
+        if col.is_empty() {
+            return Err(ddl_err("42601", "empty column name in column list"));
+        }
         let val = val.trim();
         if val.eq_ignore_ascii_case("default") {
             if defaulted_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
@@ -541,6 +583,61 @@ mod tests {
         assert_eq!(
             parsed.rows[0].fields.get("enc"),
             Some(&nodedb_types::Value::String("LATIN1".into()))
+        );
+    }
+
+    #[test]
+    fn upsert_without_column_list_returns_42601_without_panicking() {
+        for sql in [
+            "UPSERT INTO t VALUES (1, 'a')",
+            "UPSERT INTO t VALUES ('a', 1) RETURNING id",
+            "/* (VALUES) */ UPSERT INTO t VALUES (1)",
+            "UPSERT INTO \"my(t)\" VALUES (1)",
+            "UPSERT INTO t () VALUES (1)",
+            "UPSERT INTO t (   ) VALUES (1)",
+            "UPSERT INTO t (a, ) VALUES (1, 2)",
+            "UPSERT INTO t (a VALUES (1)",
+            "UPSERT INTO t ) ( VALUES (1)",
+            "UPSERT INTO t (a) extra VALUES (1)",
+            "UPSERT INTO t (\"\") VALUES (1)",
+        ] {
+            let err = parse_values_form(
+                sql,
+                "UPSERT INTO ",
+                "t",
+                None,
+                &[],
+                &nodedb_crs::CrsContext::builtin_only(),
+                crate::types::TenantId::new(1),
+            )
+            .expect("statement should be recognized")
+            .err()
+            .expect(sql);
+            assert_eq!(err.sqlstate, "42601", "for `{sql}`: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn upsert_with_quoted_paren_or_values_column_name_parses() {
+        let sql = "UPSERT INTO t (\"a)b\", \"VALUES\") VALUES (10, 'ok')";
+        let parsed = parse_values_form(
+            sql,
+            "UPSERT INTO ",
+            "t",
+            None,
+            &[],
+            &nodedb_crs::CrsContext::builtin_only(),
+            crate::types::TenantId::new(1),
+        )
+        .expect("statement should be recognized")
+        .expect("quoted column names with ) or VALUES should parse");
+        assert_eq!(
+            parsed.rows[0].fields.get("a)b"),
+            Some(&nodedb_types::Value::Integer(10))
+        );
+        assert_eq!(
+            parsed.rows[0].fields.get("VALUES"),
+            Some(&nodedb_types::Value::String("ok".into()))
         );
     }
 }

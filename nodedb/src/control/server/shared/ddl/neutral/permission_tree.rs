@@ -57,18 +57,29 @@ pub async fn set_permission_tree(
     let start = "ALTER COLLECTION ".len();
     let end = find_ascii_case_insensitive(sql, " SET PERMISSION_TREE")
         .ok_or_else(|| err("42601", "expected SET PERMISSION_TREE"))?;
-    let collection = parse_ident_token(sql[start..end].trim())?;
+    let coll_slice = sql.get(start..end).ok_or_else(|| {
+        err(
+            "42601",
+            "expected collection name before SET PERMISSION_TREE",
+        )
+    })?;
+    let collection = parse_ident_token(coll_slice.trim())?;
 
     // Extract JSON: everything after '=' trimmed, between single quotes.
-    let eq_pos = sql[end..]
+    let after_kw = sql
+        .get(end..)
+        .ok_or_else(|| err("42601", "expected '=' after SET PERMISSION_TREE"))?;
+    let eq_pos = after_kw
         .find('=')
         .ok_or_else(|| err("42601", "expected '=' after SET PERMISSION_TREE"))?;
-    let json_part = sql[end + eq_pos + 1..].trim();
-    let json_str = if json_part.starts_with('\'') && json_part.ends_with('\'') {
-        &json_part[1..json_part.len() - 1]
-    } else {
-        json_part
-    };
+    let json_part = after_kw
+        .get(eq_pos + 1..)
+        .ok_or_else(|| err("42601", "expected PERMISSION_TREE JSON value"))?
+        .trim();
+    let json_str = json_part
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(json_part);
 
     let def: PermissionTreeDef = sonic_rs::from_str(json_str)
         .map_err(|e| err("42601", format!("invalid PERMISSION_TREE JSON: {e}")))?;
@@ -212,7 +223,13 @@ pub async fn drop_permission_tree(
     let start = "ALTER COLLECTION ".len();
     let end = find_ascii_case_insensitive(sql, " DROP PERMISSION_TREE")
         .ok_or_else(|| err("42601", "expected DROP PERMISSION_TREE"))?;
-    let collection = parse_ident_token(sql[start..end].trim())?;
+    let coll_slice = sql.get(start..end).ok_or_else(|| {
+        err(
+            "42601",
+            "expected collection name before DROP PERMISSION_TREE",
+        )
+    })?;
+    let collection = parse_ident_token(coll_slice.trim())?;
 
     let tenant_id = identity.tenant_id;
 
