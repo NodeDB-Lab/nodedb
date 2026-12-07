@@ -56,8 +56,60 @@ pub(crate) async fn handle_sorted_read_op(
     )
     .await
     {
-        Ok((plan, response)) => data_plane_response_to_native(ctx, seq, &plan, &response).await,
+        Ok((collection, plan, response)) => {
+            let mut native = data_plane_response_to_native(ctx, seq, &plan, &response).await;
+            if native.status == nodedb_types::protocol::ResponseStatus::Ok
+                && matches!(op, OpCode::KvSortedIndexTopK | OpCode::KvSortedIndexRange)
+            {
+                redact_native_sorted_keys(ctx, &collection, &mut native);
+            }
+            native
+        }
         Err(error) => ddl_result_to_native(seq, Err(error)),
+    }
+}
+
+/// Apply key/primary-key redaction to `"key"` cells on native sorted-index
+/// row replies (`KvSortedIndexTopK` / `KvSortedIndexRange`).
+fn redact_native_sorted_keys(ctx: &DispatchCtx<'_>, collection: &str, native: &mut NativeResponse) {
+    let qualified = nodedb_types::QualifiedCollection::new(ctx.database_id(), collection)
+        .as_str()
+        .to_owned();
+    let redaction =
+        crate::control::server::response_shape::redaction::QueryRedaction::for_collections(
+            ctx.tenant_id(),
+            ctx.auth_context(),
+            vec![(String::new(), qualified)],
+        );
+    if redaction.is_inert() {
+        return;
+    }
+    let declared_pk = crate::control::server::response_shape::redaction::kv_declared_pk_column(
+        ctx.state,
+        ctx.database_id(),
+        ctx.tenant_id(),
+        collection,
+    );
+    let Some(key_idx) = native
+        .columns
+        .as_ref()
+        .and_then(|cols| cols.iter().position(|c| c == "key"))
+    else {
+        return;
+    };
+    let Some(rows) = native.rows.as_mut() else {
+        return;
+    };
+    for row in rows {
+        if let Some(cell) = row.get_mut(key_idx) {
+            let raw = std::mem::replace(cell, nodedb_types::Value::Null);
+            *cell = crate::control::server::response_shape::redaction::redact_kv_key_value(
+                &ctx.state.redaction,
+                &redaction,
+                raw,
+                declared_pk.as_deref(),
+            );
+        }
     }
 }
 

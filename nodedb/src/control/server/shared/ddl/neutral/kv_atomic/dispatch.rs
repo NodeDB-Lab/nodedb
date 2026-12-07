@@ -95,6 +95,7 @@ pub(crate) async fn dispatch_and_respond(
     // filter where the reply is a row body, and refuses outright where the
     // reply is a value computed from a row the policy hides.
     gate.inject_rls(&mut plan)?;
+    gate.inject_permission_tree(&mut plan).await?;
 
     let task = PhysicalTask {
         tenant_id,
@@ -147,8 +148,60 @@ pub(crate) async fn dispatch_and_respond(
     };
 
     let payload_text = crate::data::executor::response_codec::decode_payload_to_json(&payload);
+    let payload_text = if let [collection] = collections {
+        redact_atomic_reply_json(state, &gate, collection, func_name, payload_text)
+    } else {
+        payload_text
+    };
     let col_name = func_name.to_lowercase();
     Ok(vec![single_text_col(&col_name, payload_text)])
+}
+
+/// Apply column redaction to the stored value field returned inside `KV_GETSET`
+/// (`"old_value"`) or `KV_CAS` (`"current_value"`).
+fn redact_atomic_reply_json(
+    state: &SharedState,
+    gate: &CollectionReadGate<'_>,
+    collection: &str,
+    func_name: &str,
+    payload_text: String,
+) -> String {
+    let reply_field = match func_name {
+        "KV_GETSET" => "old_value",
+        "KV_CAS" => "current_value",
+        _ => return payload_text,
+    };
+    let redaction = gate.redaction_for([collection]);
+    if !redaction.has_any_rule(&state.redaction) {
+        return payload_text;
+    }
+    let Ok(mut json) = sonic_rs::from_str::<JsonValue>(&payload_text) else {
+        return payload_text;
+    };
+    let Some(obj) = json.as_object_mut() else {
+        return payload_text;
+    };
+    if let Some(JsonValue::String(b64)) = obj.get(reply_field)
+        && let Ok(mut data) =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+    {
+        let was_empty = data.is_empty();
+        crate::control::server::response_shape::redaction::redact_stored_value_bytes(
+            Some(&redaction),
+            &state.redaction,
+            &mut data,
+        );
+        if !was_empty && data.is_empty() {
+            obj.insert(reply_field.to_owned(), JsonValue::Null);
+        } else {
+            let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data);
+            obj.insert(reply_field.to_owned(), JsonValue::String(encoded));
+        }
+        if let Ok(rewritten) = sonic_rs::to_string(&json) {
+            return rewritten;
+        }
+    }
+    payload_text
 }
 
 /// Apply one autocommit op on the durable route and return its payload.

@@ -251,9 +251,25 @@ pub(super) fn respond_json(resp: &Response, col_name: &str) -> Vec<DdlResult> {
     ))]
 }
 
-/// A read's reply as a multi-row response (for TOPK, RANGE).
-pub(super) fn respond_rows(resp: &Response) -> Result<Vec<DdlResult>, DdlError> {
+/// A read's reply as a multi-row response (for TOPK, RANGE), with `"key"`
+/// redacted according to the caller's role policies on `collection`.
+pub(super) fn respond_rows(
+    state: &SharedState,
+    identity: &crate::control::security::identity::AuthenticatedIdentity,
+    database_id: DatabaseId,
+    collection: &str,
+    resp: &Response,
+) -> Result<Vec<DdlResult>, DdlError> {
     let rows_json = decode_rows(&resp.payload)?;
+    let gate =
+        super::super::read_gate::CollectionReadGate::for_request(state, identity, database_id)?;
+    let redaction = gate.redaction_for([collection]);
+    let declared_pk = crate::control::server::response_shape::redaction::kv_declared_pk_column(
+        state,
+        database_id,
+        identity.tenant_id,
+        collection,
+    );
 
     let mut rows = Vec::with_capacity(rows_json.len());
     for row_json in &rows_json {
@@ -262,14 +278,16 @@ pub(super) fn respond_rows(resp: &Response) -> Result<Vec<DdlResult>, DdlError> 
             .and_then(|v| v.as_u64())
             .unwrap_or(0)
             .to_string();
-        let key = row_json
-            .get("key")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let raw_key = row_json.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        let masked_key = crate::control::server::response_shape::redaction::redact_kv_key_json(
+            &state.redaction,
+            &redaction,
+            raw_key,
+            declared_pk.as_deref(),
+        );
         let mut row = Map::new();
         row.insert("rank".to_string(), JsonValue::String(rank));
-        row.insert("key".to_string(), JsonValue::String(key));
+        row.insert("key".to_string(), masked_key);
         rows.push(row);
     }
 

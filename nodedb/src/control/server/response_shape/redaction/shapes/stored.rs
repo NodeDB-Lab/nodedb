@@ -59,6 +59,38 @@ pub fn redact_stored_value_bytes(
         return;
     }
 
+    if nodedb_query::msgpack_scan::kv_body_shape(value)
+        == nodedb_query::msgpack_scan::KvBodyShape::Native
+    {
+        let Ok((
+            nodedb_types::Value::Object(fields),
+            nodedb_query::msgpack_scan::KvBodyShape::Native,
+        )) = nodedb_query::msgpack_scan::kv_body_to_row(value)
+        else {
+            value.clear();
+            return;
+        };
+        let mut redacted: std::collections::BTreeMap<String, nodedb_types::Value> =
+            fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        ctx.store
+            .apply_flat_row_typed(ctx.tenant_id, ctx.roles, ctx.collections, &mut redacted);
+        let unchanged = redacted.len() == fields.len()
+            && fields.iter().all(|(k, v)| redacted.get(k) == Some(v));
+        if unchanged {
+            return;
+        }
+        let updated: std::collections::HashMap<String, nodedb_types::Value> =
+            redacted.into_iter().collect();
+        match nodedb_query::msgpack_scan::row_to_kv_body(
+            &nodedb_types::Value::Object(updated),
+            nodedb_query::msgpack_scan::KvBodyShape::Native,
+        ) {
+            Ok(bytes) => *value = bytes,
+            Err(_) => value.clear(),
+        }
+        return;
+    }
+
     let original = String::from_utf8_lossy(value).into_owned();
     let mut row = serde_json::Map::with_capacity(1);
     row.insert(
@@ -323,5 +355,42 @@ mod tests {
         redact_stored_value_bytes(Some(&redaction), &store, &mut value);
 
         assert_eq!(value, original);
+    }
+
+    #[test]
+    fn stored_native_row_is_masked_field_by_field() {
+        let store = store_with_mask("users", "support", "email", "***");
+        let redaction = redaction_for("users", "support");
+        let fields = std::collections::HashMap::from([
+            (
+                "email".to_owned(),
+                nodedb_types::Value::String("a@b.c".to_owned()),
+            ),
+            (
+                "name".to_owned(),
+                nodedb_types::Value::String("Alice".to_owned()),
+            ),
+        ]);
+        let mut value = nodedb_query::msgpack_scan::row_to_kv_body(
+            &nodedb_types::Value::Object(fields),
+            nodedb_query::msgpack_scan::KvBodyShape::Native,
+        )
+        .expect("encode native kv body");
+
+        redact_stored_value_bytes(Some(&redaction), &store, &mut value);
+
+        let (nodedb_types::Value::Object(decoded), nodedb_query::msgpack_scan::KvBodyShape::Native) =
+            nodedb_query::msgpack_scan::kv_body_to_row(&value).expect("decode masked native row")
+        else {
+            panic!("expected native object");
+        };
+        assert_eq!(
+            decoded.get("email"),
+            Some(&nodedb_types::Value::String("***".to_owned()))
+        );
+        assert_eq!(
+            decoded.get("name"),
+            Some(&nodedb_types::Value::String("Alice".to_owned()))
+        );
     }
 }

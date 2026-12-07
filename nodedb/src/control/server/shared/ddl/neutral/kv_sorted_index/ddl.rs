@@ -118,7 +118,9 @@ pub async fn create_sorted_index(
         ));
     }
 
-    RefusingReadGate::open(state, identity, database_id, &collection, CREATE_WHAT)?;
+    let gate = RefusingReadGate::open(state, identity, database_id, &collection, CREATE_WHAT)?;
+    gate.refuse_if_permission_tree(&collection, CREATE_WHAT)
+        .await?;
 
     let fields: Vec<String> = sort_columns.iter().map(|(name, _)| name.clone()).collect();
     let plan = PhysicalPlan::Kv(KvOp::RegisterSortedIndex {

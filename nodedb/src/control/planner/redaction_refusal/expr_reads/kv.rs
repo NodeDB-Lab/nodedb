@@ -48,9 +48,18 @@ pub(super) fn reads(op: &KvOp, out: &mut NodeReads) -> crate::Result<()> {
         | KvOp::Delete { .. }
         | KvOp::GetTtl { .. }
         | KvOp::BatchGet { .. }
-        | KvOp::FieldGet { .. } => {
+        | KvOp::FieldGet { .. }
+        | KvOp::GetSet { .. } => {
             out.kv_key_op = true;
             out.key_lookup = true;
+        }
+        // `KV_CAS` looks up by key, compares `expected` against the stored
+        // bytes/column, and returns `current_value`, so any redacted key or
+        // stored column must refuse rather than acting as an oracle.
+        KvOp::Cas { .. } => {
+            out.kv_key_op = true;
+            out.key_lookup = true;
+            out.every_column = Some(super::reads::Clause::Filter);
         }
         // Writes of a caller-supplied entry, counters, sorted-index reads,
         // DDL, and maintenance read no value column in a predicate or an
@@ -66,8 +75,6 @@ pub(super) fn reads(op: &KvOp, out: &mut NodeReads) -> crate::Result<()> {
         | KvOp::Truncate { .. }
         | KvOp::Incr { .. }
         | KvOp::IncrFloat { .. }
-        | KvOp::Cas { .. }
-        | KvOp::GetSet { .. }
         | KvOp::Transfer { .. }
         | KvOp::TransferItem { .. }
         | KvOp::RegisterSortedIndex { .. }
@@ -367,5 +374,42 @@ mod tests {
             )
             .is_ok()
         );
+
+        let getset = PhysicalPlan::Kv(KvOp::GetSet {
+            collection: QualifiedCollection::new(db, "accounts"),
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            new_value: b"v2".to_vec(),
+            surrogate: nodedb_types::Surrogate(1),
+            rls_filters: vec![],
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        });
+        // Redacted declared PK refuses GetSet key lookup; redacted value column permits it.
+        assert!(matches!(
+            refuse_redacted_expression_reads(&getset, TenantId::new(1), db, &check),
+            Err(crate::Error::RejectedAuthz { .. })
+        ));
+        assert!(
+            refuse_redacted_expression_reads(&getset, TenantId::new(1), db, &note_check).is_ok()
+        );
+
+        // KV_CAS compares expected and returns current_value: refuses redacted key OR value.
+        let cas = PhysicalPlan::Kv(KvOp::Cas {
+            collection: QualifiedCollection::new(db, "accounts"),
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            expected: b"v1".to_vec(),
+            new_value: b"v2".to_vec(),
+            surrogate: nodedb_types::Surrogate(1),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        });
+        assert!(matches!(
+            refuse_redacted_expression_reads(&cas, TenantId::new(1), db, &check),
+            Err(crate::Error::RejectedAuthz { .. })
+        ));
+        assert!(matches!(
+            refuse_redacted_expression_reads(&cas, TenantId::new(1), db, &note_check),
+            Err(crate::Error::RejectedAuthz { .. })
+        ));
     }
 }
