@@ -88,7 +88,9 @@ pub async fn handle_set_vector_metadata(
         .rfind(')')
         .ok_or_else(|| err("42601", "expected closing ) for metadata"))?;
 
-    let inner = &sql[paren_start + 1..paren_end];
+    let inner = sql
+        .get(paren_start + 1..paren_end)
+        .ok_or_else(|| err("42601", "expected (...) with model metadata"))?;
     let mut model = String::new();
     let mut dimensions = 0usize;
     let mut created_at = String::new();

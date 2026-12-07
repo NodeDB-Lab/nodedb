@@ -72,8 +72,10 @@ pub(crate) fn parse_sql_value_with_session(
     if trimmed.eq_ignore_ascii_case("FALSE") {
         return Ok(nodedb_types::Value::Bool(false));
     }
-    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
-        let inner = &trimmed[1..trimmed.len() - 1];
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
         let unescaped = inner.replace("''", "'");
         return Ok(nodedb_types::Value::String(unescaped));
     }
@@ -250,7 +252,7 @@ pub(crate) fn extract_clause(
         .min()
         .unwrap_or(original.len());
 
-    let value = original[value_start..end].trim().to_string();
+    let value = original.get(value_start..end)?.trim().to_string();
     if value.is_empty() { None } else { Some(value) }
 }
 
@@ -265,7 +267,7 @@ pub(crate) fn extract_clause(
 /// when it reports a different error type.
 pub(crate) fn extract_collection_token_after<'a>(sql: &'a str, marker: &str) -> Option<&'a str> {
     let pos = find_ascii_case_insensitive(sql, marker)?;
-    sql[pos + marker.len()..].split_whitespace().next()
+    sql.get(pos + marker.len()..)?.split_whitespace().next()
 }
 
 /// Parse a timestamp from a SINCE clause.
@@ -360,7 +362,7 @@ pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     }
     let mut bytes = Vec::with_capacity(s.len() / 2);
     for i in (0..s.len()).step_by(2) {
-        let byte = u8::from_str_radix(&s[i..i + 2], 16).ok()?;
+        let byte = u8::from_str_radix(s.get(i..i + 2)?, 16).ok()?;
         bytes.push(byte);
     }
     Some(bytes)

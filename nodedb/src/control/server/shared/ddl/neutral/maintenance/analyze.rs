@@ -177,7 +177,9 @@ fn parse_column_list(sql: &str) -> Result<Vec<String>, DdlError> {
     if let Some(paren_start) = sql.find('(')
         && let Some(paren_end) = sql.rfind(')')
     {
-        let inner = &sql[paren_start + 1..paren_end];
+        let inner = sql
+            .get(paren_start + 1..paren_end)
+            .ok_or_else(|| DdlError::new("42601", "malformed column list in ANALYZE"))?;
         return inner
             .split(',')
             .map(str::trim)
