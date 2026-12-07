@@ -16,6 +16,7 @@ use pgwire::api::{ClientInfo, ClientPortalStore, Type};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 
+use crate::control::server::pgwire::handler::sql_prepared_parse::is_sql_prepared_command;
 use crate::control::server::pgwire::types::error_to_pg;
 use crate::control::server::pgwire::types::wire_type::TEXT_RESULTS;
 use crate::control::server::shared::session::TransactionState;
@@ -77,6 +78,7 @@ impl NodeDbPgHandler {
         let stmt = &target.statement;
         if is_transaction_control_sql(&stmt.sql)
             || nodedb_sql::classify_discard(&stmt.sql).is_some()
+            || is_sql_prepared_command(&stmt.sql)
             || crate::control::backup::detect(&stmt.sql).is_some()
         {
             return Ok(DescribeStatementResponse::new(
@@ -169,6 +171,7 @@ impl NodeDbPgHandler {
         let stmt = &target.statement.statement;
         if is_transaction_control_sql(&stmt.sql)
             || nodedb_sql::classify_discard(&stmt.sql).is_some()
+            || is_sql_prepared_command(&stmt.sql)
             || crate::control::backup::detect(&stmt.sql).is_some()
         {
             if stmt.result_columns.is_empty() {

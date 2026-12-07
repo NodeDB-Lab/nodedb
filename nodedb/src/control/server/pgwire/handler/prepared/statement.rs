@@ -120,7 +120,7 @@ pub struct ParsedStatement {
 
 impl ParsedStatement {
     /// Construct a minimal `ParsedStatement` for control or bypass paths.
-    pub(super) fn simple(
+    pub(crate) fn simple(
         sql: String,
         client_param_types: Vec<Option<Type>>,
         param_types: Vec<Option<Type>>,

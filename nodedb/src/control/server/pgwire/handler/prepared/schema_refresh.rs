@@ -21,6 +21,7 @@ use crate::control::planner::context::{
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::request_scope::RequestAuthScope;
+use crate::control::server::pgwire::handler::sql_prepared_parse::is_sql_prepared_command;
 use crate::control::server::pgwire::types::{error_to_pg, error_to_sqlstate, sqlstate_error};
 use crate::control::server::response_shape::schema::OutputSchema;
 use crate::control::server::shared::authorization::authorize_task_set;
@@ -175,7 +176,10 @@ pub(super) async fn analyze_statement(input: AnalysisInput<'_>) -> PgWireResult<
         bound_params,
     } = input;
 
-    if is_transaction_control_sql(sql) || nodedb_sql::classify_discard(sql).is_some() {
+    if is_transaction_control_sql(sql)
+        || nodedb_sql::classify_discard(sql).is_some()
+        || is_sql_prepared_command(sql)
+    {
         return Ok(AnalyzedStatement {
             param_types: Vec::new(),
             result_columns: Vec::new(),

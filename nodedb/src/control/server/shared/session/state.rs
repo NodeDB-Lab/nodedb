@@ -2,7 +2,7 @@
 
 //! Per-connection session state types.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -241,12 +241,11 @@ pub struct ConnSession {
     /// version). Populated by `payload_to_response` when the decoded
     /// `ArraySliceResponse` carries `truncated_before_horizon = true`.
     pub pending_notices: Vec<String>,
-    /// SQL-level prepared statements: PREPARE name(types) AS query.
-    /// Separate from pgwire wire-level prepared statements (managed by pgwire crate).
+    /// Unified per-session prepared statements: SQL `PREPARE` and
+    /// extended-protocol `Parse` share this namespace.
     pub prepared_stmts: super::prepared_cache::PreparedStatementCache,
-    /// Names of pgwire extended-protocol statements stored in `PortalStore` for this session.
-    pub wire_statements: HashSet<String>,
-    /// Set by `DISCARD ALL` so the pgwire outer loop clears portals and `wire_statements`.
+    /// Set by `DISCARD ALL`, `USE DATABASE`, or `SET TENANT` so the pgwire
+    /// outer loop clears extended-protocol portals on `client.portal_store()`.
     pub pending_wire_portal_clear: bool,
     /// Temporary tables: per-session, auto-dropped on disconnect.
     pub temp_tables: super::temp_tables::TempTableRegistry,
@@ -361,7 +360,6 @@ impl ConnSession {
             pending_publishes: Vec::new(),
             pending_notices: Vec::new(),
             prepared_stmts: super::prepared_cache::PreparedStatementCache::new(256),
-            wire_statements: HashSet::new(),
             pending_wire_portal_clear: false,
             temp_tables: super::temp_tables::TempTableRegistry::new(),
             plan_cache: crate::control::server::shared::session::plan_cache::PlanCache::new(128),

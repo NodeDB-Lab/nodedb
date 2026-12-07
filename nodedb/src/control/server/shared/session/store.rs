@@ -261,6 +261,7 @@ impl SessionStore {
             session.effective_tenant_id = tenant;
             session.plan_cache.clear();
             session.prepared_stmts.clear();
+            session.pending_wire_portal_clear = true;
         });
     }
 
@@ -344,6 +345,7 @@ impl SessionStore {
             session.live_subscriptions.clear();
             session.prepared_stmts.clear();
             session.plan_cache.clear();
+            session.pending_wire_portal_clear = true;
             session.effective_tenant_id = None;
             session.current_database = Some(new_db);
         });
