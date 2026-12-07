@@ -221,3 +221,36 @@ fn single_column_key_encodes_as_the_column_value() {
         crate::pk_index::encode_pk(&Value::Integer(5))
     );
 }
+
+#[test]
+fn null_primary_key_never_collides_with_literal_null_string_row() {
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ColumnDef::nullable("v", ColumnType::Int64),
+    ])
+    .expect("schema");
+    let mut engine = MutationEngine::new("rows".into(), schema);
+    engine
+        .insert(&[Value::String("Null".into()), Value::Integer(1)], 10)
+        .expect("insert literal 'Null'");
+
+    let null_row = [Value::Null, Value::Integer(2)];
+    assert!(matches!(
+        engine.insert_if_absent(&null_row, 20),
+        Err(ColumnarError::NullViolation(ref col)) if col == "id"
+    ));
+    let batch = [BatchRow {
+        values: &null_row,
+        surrogate: None,
+        stamp: 20,
+    }];
+    assert!(matches!(
+        engine.insert_batch(batch, BatchConflict::Skip),
+        Err(ColumnarError::NullViolation(ref col)) if col == "id"
+    ));
+    assert!(matches!(
+        engine.delete(&Value::Null, 30),
+        Err(ColumnarError::NullViolation(ref col)) if col == "id"
+    ));
+    assert_eq!(engine.pk_index().len(), 1);
+}

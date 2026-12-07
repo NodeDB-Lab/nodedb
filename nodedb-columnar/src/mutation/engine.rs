@@ -351,15 +351,29 @@ impl MutationEngine {
         let key_columns = self.pk_col_indices.len();
         if key_columns > 1 {
             let parts = match key {
-                Value::Array(parts) => parts.len(),
-                _ => 1,
+                Value::Array(parts) => parts,
+                _ => {
+                    return Err(ColumnarError::SchemaMismatch {
+                        expected: key_columns,
+                        got: 1,
+                    });
+                }
             };
-            if parts != key_columns {
+            if parts.len() != key_columns {
                 return Err(ColumnarError::SchemaMismatch {
                     expected: key_columns,
-                    got: parts,
+                    got: parts.len(),
                 });
             }
+            for (pos, part) in parts.iter().enumerate() {
+                if part.is_null() {
+                    let col = &self.schema.columns[self.pk_col_indices[pos]].name;
+                    return Err(ColumnarError::NullViolation(col.clone()));
+                }
+            }
+        } else if key.is_null() {
+            let col = &self.schema.columns[self.pk_col_indices[0]].name;
+            return Err(ColumnarError::NullViolation(col.clone()));
         }
         Ok(encode_pk(key))
     }
@@ -382,6 +396,14 @@ impl MutationEngine {
                 expected: self.schema.columns.len(),
                 got: values.len(),
             });
+        }
+
+        for &i in &self.pk_col_indices {
+            if values[i].is_null() {
+                return Err(ColumnarError::NullViolation(
+                    self.schema.columns[i].name.clone(),
+                ));
+            }
         }
 
         if self.pk_col_indices.len() == 1 {
