@@ -166,7 +166,7 @@ pub(super) fn answer_to_native(seq: u64, answer: StatementAnswer) -> NativeRespo
         }
         rows.extend(task_rows);
     }
-    if !rows.is_empty() {
+    if !answer.rows.is_empty() {
         r.columns = columns;
         r.rows = Some(rows);
     }
@@ -240,5 +240,23 @@ mod tests {
             out.rows,
             Some(vec![vec![Value::Integer(1)], vec![Value::Integer(2)]])
         );
+    }
+
+    #[test]
+    fn answer_to_native_preserves_columns_and_empty_rows_on_zero_row_query() {
+        use crate::control::server::response_shape::types::ShapedRows;
+        let answer = StatementAnswer {
+            rows: vec![ShapedRows::text_rows(
+                vec!["id".to_owned(), "name".to_owned()],
+                Vec::new(),
+            )],
+            tag: None,
+            last_lsn: 7,
+            warnings: Vec::new(),
+        };
+        let out = answer_to_native(9, answer);
+        assert_eq!(out.columns, Some(vec!["id".to_owned(), "name".to_owned()]));
+        assert_eq!(out.rows, Some(Vec::new()));
+        assert_eq!(out.watermark_lsn, 7);
     }
 }

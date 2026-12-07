@@ -40,7 +40,7 @@ use super::super::types::{PlanKind, ShapedRows};
 use super::super::walk::apply_walk_wrap;
 use super::array_slice::shape_array_slice;
 use super::graph_rag::shape_graph_rag;
-use super::kernel::{empty_shaped, shape_decoded_rows, single_result_row};
+use super::kernel::{shape_decoded_rows, single_result_row};
 
 /// Outcome of materialized response shaping.
 ///
@@ -274,7 +274,14 @@ fn shape_generic_rows(
     crs_set: &nodedb_crs::CustomCrsSet,
 ) -> crate::Result<ShapedRows> {
     if payload.is_empty() {
-        return Ok(empty_shaped());
+        return shape_decoded_rows(
+            nodedb_types::Value::Array(Vec::new()),
+            context,
+            projection,
+            redaction,
+            sequences,
+            crs_set,
+        );
     }
     match decode_row_payload_value(payload, context) {
         Ok(value) => shape_decoded_rows(value, context, projection, redaction, sequences, crs_set),

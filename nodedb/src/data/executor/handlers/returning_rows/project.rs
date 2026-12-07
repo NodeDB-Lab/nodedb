@@ -72,14 +72,17 @@ fn rows_payload(
         .iter()
         .filter(|doc| rls_eval::rls_check_value(rls_filters, doc, crs))
         .collect();
-    let mut star_names: Vec<String> = visible
-        .first()
-        .and_then(|row| match row {
-            Value::Object(fields) => Some(fields.keys().cloned().collect()),
+    let star_names: Vec<String> = visible
+        .iter()
+        .filter_map(|row| match row {
+            Value::Object(fields) => Some(fields.keys()),
             _ => None,
         })
-        .unwrap_or_default();
-    star_names.sort_unstable();
+        .flatten()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let items = match &spec.columns {
         ReturningColumns::Star => vec![ReturningItem::Star],
         ReturningColumns::Named(items) => items.clone(),
@@ -385,6 +388,39 @@ mod tests {
         assert_eq!(cells(&payload.rows[0]), [Value::Integer(4)]);
         assert!(
             build_rows_payload(&spec, &[], &rows, &nodedb_crs::CrsContext::builtin_only()).is_err()
+        );
+    }
+
+    #[test]
+    fn star_columns_union_all_visible_rows_without_leaking_hidden_rows() {
+        let rows = vec![
+            Value::from(json!({"owner": "alice", "secret": "x"})),
+            Value::from(json!({"owner": "bob", "id": 1})),
+            Value::from(json!({"owner": "bob", "id": 2, "extra": "tail"})),
+        ];
+        let payload = build_rows_payload(
+            &ReturningSpec {
+                columns: ReturningColumns::Star,
+                precommit: None,
+            },
+            &owner_policy("bob"),
+            &rows,
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("visible star union");
+        let decoded = decode(&payload);
+        assert_eq!(decoded.columns, ["extra", "id", "owner"]);
+        assert_eq!(
+            cells(&decoded.rows[0]),
+            vec![Value::Null, Value::Integer(1), Value::String("bob".into())]
+        );
+        assert_eq!(
+            cells(&decoded.rows[1]),
+            vec![
+                Value::String("tail".into()),
+                Value::Integer(2),
+                Value::String("bob".into()),
+            ]
         );
     }
 }

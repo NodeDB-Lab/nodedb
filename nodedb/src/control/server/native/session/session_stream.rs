@@ -181,11 +181,27 @@ pub(super) async fn emit_sql_stream(
         codec::write_frame(stream, &bytes).await?;
     }
 
+    let terminal_columns = if columns_sent {
+        None
+    } else {
+        let crs_set = crate::control::crs_context::crs_set_for(state);
+        let shaped = shape_decoded_rows(
+            Value::Array(Vec::new()),
+            row_context,
+            projection.as_ref(),
+            redaction.as_ref().map(|r| r.ctx(&state.redaction)),
+            None,
+            &crs_set,
+        )?;
+        let (cols, _) = to_native_columns_rows(&shaped);
+        (!cols.is_empty()).then_some(cols)
+    };
+
     // Terminal frame: Ok status closes the multi-frame reassembly.
     let terminal = NativeResponse {
         seq,
         status: ResponseStatus::Ok,
-        columns: None,
+        columns: terminal_columns,
         rows: Some(Vec::new()),
         rows_affected: Some(emitted as u64),
         command: None,
