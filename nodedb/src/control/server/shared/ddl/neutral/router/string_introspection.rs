@@ -202,7 +202,12 @@ pub(super) async fn try_string(
     // `PERMISSION …` / `SCOPE …` prefix, so it is unaffected.
     if upper.starts_with("EXPLAIN PERMISSION ") {
         let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(explain_ddl::explain_permission(state, identity, &parts));
+        return Some(explain_ddl::explain_permission(
+            state,
+            identity,
+            database_id,
+            &parts,
+        ));
     }
     if upper.starts_with("EXPLAIN SCOPE ") {
         let parts: Vec<&str> = sql.split_whitespace().collect();
