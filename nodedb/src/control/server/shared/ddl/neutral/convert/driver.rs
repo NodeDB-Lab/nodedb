@@ -84,6 +84,24 @@ pub async fn convert_collection(
         .get_collection(database_id, tenant_id.as_u64(), &collection)
         .map_err(|e| DdlError::from_error(&e))?
         .ok_or_else(|| err("42P01", format!("collection '{collection}' does not exist")))?;
+    let tree_refs =
+        crate::control::server::shared::ddl::neutral::permission_tree::find_active_permission_tree_dependents(
+            catalog,
+            database_id,
+            tenant_id.as_u64(),
+            &collection,
+        )
+        .map_err(|e| DdlError::from_error(&e))?;
+    if !tree_refs.is_empty() {
+        return Err(err(
+            "2BP01",
+            format!(
+                "cannot convert collection '{collection}': referenced by active permission tree(s) \
+                 on ({}); run ALTER COLLECTION ... DROP PERMISSION_TREE first",
+                tree_refs.join(", ")
+            ),
+        ));
+    }
     if coll.hash_chain {
         let refusal =
             crate::control::server::shared::ddl::neutral::collection::enforcement::EnforcementDeclError::HashChainConvert {

@@ -91,6 +91,42 @@ pub async fn set_permission_tree(
             format!("collection '{collection}' is not active"),
         ));
     }
+    if !coll.collection_type.is_document() {
+        return Err(err(
+            "0A000",
+            format!(
+                "PERMISSION_TREE requires document collections; '{collection}' is a {} collection",
+                coll.collection_type.as_str()
+            ),
+        ));
+    }
+
+    let perm_coll = catalog
+        .get_collection(database_id, tenant_id.as_u64(), &def.permission_table)
+        .map_err(|e| DdlError::from_error(&e))?
+        .ok_or_else(|| {
+            err(
+                "42P01",
+                format!("permission table '{}' does not exist", def.permission_table),
+            )
+        })?;
+    if !perm_coll.is_active {
+        return Err(err(
+            "42P01",
+            format!("permission table '{}' is not active", def.permission_table),
+        ));
+    }
+    if !perm_coll.collection_type.is_document() {
+        return Err(err(
+            "0A000",
+            format!(
+                "PERMISSION_TREE requires document collections; permission table '{}' is a {} \
+                 collection",
+                def.permission_table,
+                perm_coll.collection_type.as_str()
+            ),
+        ));
+    }
 
     // Serialize and persist.
     let def_json = sonic_rs::to_string(&def)
@@ -210,4 +246,36 @@ pub async fn drop_permission_tree(
     );
 
     Ok(status("ALTER COLLECTION"))
+}
+
+/// Governed collection names of active permission trees in `(database_id, tenant_id)`
+/// that reference `collection` either as the governed collection itself or as
+/// `permission_table`.
+pub(crate) fn find_active_permission_tree_dependents(
+    catalog: &crate::control::security::catalog::SystemCatalog,
+    database_id: DatabaseId,
+    tenant_id: u64,
+    collection: &str,
+) -> crate::Result<Vec<String>> {
+    let mut dependents = Vec::new();
+    for coll in catalog.load_collections_for_tenant(database_id, tenant_id)? {
+        if !coll.is_active {
+            continue;
+        }
+        let Some(ref raw_def) = coll.permission_tree_def else {
+            continue;
+        };
+        let Ok(def) = sonic_rs::from_str::<PermissionTreeDef>(raw_def) else {
+            if coll.name == collection {
+                dependents.push(coll.name);
+            }
+            continue;
+        };
+        if coll.name == collection || def.permission_table == collection {
+            dependents.push(coll.name);
+        }
+    }
+    dependents.sort();
+    dependents.dedup();
+    Ok(dependents)
 }
