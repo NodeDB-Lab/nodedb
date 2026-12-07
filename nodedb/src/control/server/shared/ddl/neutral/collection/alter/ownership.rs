@@ -56,10 +56,8 @@ pub(super) async fn alter_collection_owner(
         ));
     }
 
-    // Verify new owner exists.
-    if state.credentials.get_user(new_owner).is_none() {
-        return Err(err("42704", format!("user '{new_owner}' not found")));
-    }
+    // Verify new owner exists in the caller's tenant (unless superuser).
+    super::super::super::auth_support::require_owner_candidate(state, identity, new_owner)?;
 
     // Mutate the parent `StoredCollection` and re-propose it: the
     // `OWNERS` redb table is canonical at boot time
