@@ -2,11 +2,11 @@
 
 //! Handler for `ALTER DATABASE <name> PROMOTE`.
 //!
-//! The catalog lookup, the superuser gate (after db-id resolution), the
-//! idempotent already-promoted answer, the not-a-mirror and first-capture
-//! refusals, and the `DatabasePromoted` audit run here. The steps of the
-//! promotion live in `control::mirror::applier::promote`. The result is the
-//! protocol-neutral [`DdlResult`].
+//! The superuser gate runs before resolving missing-database errors (`3D000`),
+//! followed by the idempotent already-promoted answer, the not-a-mirror and
+//! first-capture refusals, and the `DatabasePromoted` audit run here. The steps
+//! of the promotion live in `control::mirror::applier::promote`. The result is
+//! the protocol-neutral [`DdlResult`].
 
 use nodedb_types::MirrorStatus;
 
@@ -33,16 +33,19 @@ pub async fn promote_database(
 
     let db_id = catalog
         .get_database_id_by_name(name)
-        .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?
-        .ok_or_else(|| ddl_err("3D000", format!("database '{name}' does not exist")))?;
+        .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?;
 
-    // Gate after db_id resolution so the audit record carries the database id.
+    // Gate before missing-database checks so unauthorized callers learn nothing
+    // about catalog state; existing databases still pass `Some(db_id)` to audit.
     require_superuser(
         state,
         identity,
-        Some(db_id),
+        db_id,
         &format!("ALTER DATABASE {name} PROMOTE"),
     )?;
+
+    let db_id =
+        db_id.ok_or_else(|| ddl_err("3D000", format!("database '{name}' does not exist")))?;
 
     // A name row whose descriptor is gone is a database a concurrent DROP
     // removed between the two reads.

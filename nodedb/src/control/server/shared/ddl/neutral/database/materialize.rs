@@ -30,8 +30,7 @@ pub async fn alter_database_materialize(
 
     let db_id = catalog
         .get_database_id_by_name(name)
-        .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?
-        .ok_or_else(|| ddl_err("3D000", format!("database '{name}' does not exist")))?;
+        .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?;
 
     require_database_owner_or_higher(
         state,
@@ -39,6 +38,9 @@ pub async fn alter_database_materialize(
         db_id,
         &format!("ALTER DATABASE {name} MATERIALIZE"),
     )?;
+
+    let db_id =
+        db_id.ok_or_else(|| ddl_err("3D000", format!("database '{name}' does not exist")))?;
 
     // A resumed copy writes rows with no status write first, so the catalog
     // chokepoint comes too late to refuse it.

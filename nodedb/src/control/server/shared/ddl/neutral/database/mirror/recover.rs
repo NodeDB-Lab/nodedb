@@ -27,23 +27,26 @@ use super::super::gate::require_superuser;
 use super::super::support::{ddl_err, status};
 use super::super::teardown::plan_database_objects_teardown;
 
-/// The status of `name`, once the statement passed its gate.
+/// The id and status of `name`, once the statement passes its superuser gate.
 fn gated_status(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     name: &str,
-    db_id: DatabaseId,
     operation: &str,
-) -> Result<MirrorStatus, DdlError> {
+) -> Result<(DatabaseId, MirrorStatus), DdlError> {
+    let catalog = state.credentials.catalog();
+    let db_id = catalog
+        .get_database_id_by_name(name)
+        .map_err(|e| DdlError::from_error_in_context("catalog lookup failed", &e))?;
     require_superuser(
         state,
         identity,
-        Some(db_id),
+        db_id,
         &format!("ALTER DATABASE {name} MIRROR {operation}"),
     )?;
-    state
-        .credentials
-        .catalog()
+    let db_id =
+        db_id.ok_or_else(|| ddl_err("3D000", format!("database '{name}' does not exist")))?;
+    let status = catalog
         .get_database(db_id)
         .map_err(|e| DdlError::from_error_in_context("catalog read failed", &e))?
         .ok_or_else(|| ddl_err("3D000", format!("database '{name}' does not exist")))?
@@ -54,7 +57,8 @@ fn gated_status(
                 "0A000",
                 format!("database '{name}' is not a mirror database"),
             )
-        })
+        })?;
+    Ok((db_id, status))
 }
 
 /// Handle `ALTER DATABASE <name> MIRROR RESUME`. Required role: `Superuser`.
@@ -62,9 +66,9 @@ pub async fn resume_mirror(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     name: &str,
-    db_id: DatabaseId,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    match gated_status(state, identity, name, db_id, "RESUME")? {
+    let (db_id, status_val) = gated_status(state, identity, name, "RESUME")?;
+    match status_val {
         MirrorStatus::Failed { failure } if failure.is_resumable() => {
             // `Resume` needs a ready cut to return to. Without one the step
             // leaves the status `failed`, so a success answer would be false.
@@ -118,9 +122,9 @@ pub async fn rebootstrap_mirror(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     name: &str,
-    db_id: DatabaseId,
 ) -> Result<Vec<DdlResult>, DdlError> {
-    match gated_status(state, identity, name, db_id, "REBOOTSTRAP")? {
+    let (db_id, status_val) = gated_status(state, identity, name, "REBOOTSTRAP")?;
+    match status_val {
         MirrorStatus::Failed { .. } => {}
         other => {
             return Err(ddl_err(
