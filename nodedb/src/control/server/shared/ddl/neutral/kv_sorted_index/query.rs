@@ -242,11 +242,25 @@ pub(crate) fn parse_ranked_projection(
     for raw in select_list.split(',') {
         let item = raw.trim().trim_matches('"');
         if item == "*" {
-            cols.push("rank");
-            cols.push("key");
+            return Err(ddl_err(
+                "42601",
+                format!("cannot mix '*' with explicit columns in {fn_name} projection"),
+            ));
         } else if item.eq_ignore_ascii_case("rank") {
+            if cols.contains(&"rank") {
+                return Err(ddl_err(
+                    "42601",
+                    format!("duplicate column 'rank' in {fn_name} projection"),
+                ));
+            }
             cols.push("rank");
         } else if item.eq_ignore_ascii_case("key") {
+            if cols.contains(&"key") {
+                return Err(ddl_err(
+                    "42601",
+                    format!("duplicate column 'key' in {fn_name} projection"),
+                ));
+            }
             cols.push("key");
         } else {
             return Err(ddl_err(
@@ -280,14 +294,37 @@ pub(crate) fn describe_ranked_columns(
 
 fn find_from_keyword(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
-    for i in 0..bytes.len() {
-        if i + 4 <= bytes.len()
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-            && (i + 4 == bytes.len() || bytes[i + 4].is_ascii_whitespace())
-            && s[i..i + 4].eq_ignore_ascii_case("FROM")
-        {
-            return Some(i);
+    let mut in_quote = false;
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
         }
+        match b {
+            b'\'' => in_quote = true,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0
+                && i + 4 <= bytes.len()
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && (i + 4 == bytes.len() || bytes[i + 4].is_ascii_whitespace())
+                && s[i..i + 4].eq_ignore_ascii_case("FROM") =>
+            {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
     }
     None
 }

@@ -172,7 +172,41 @@ async fn execute_one_session_stmt(
         return super::sql::handle_discard(ctx, seq, target);
     }
 
-    let database_id = ctx.database_id();
+    if is_use_database_prefix(&upper)
+        && let Some(Ok(nodedb_sql::ddl_ast::NodedbStatement::Database(
+            nodedb_sql::ddl_ast::DatabaseStmt::UseDatabase { name },
+        ))) = nodedb_sql::ddl_ast::parse(sql_trimmed)
+    {
+        let txn_ctx = DmlTxnCtx {
+            sessions: ctx.sessions,
+            session_id: ctx.peer_addr.into(),
+        };
+        let dp = NativeTxnDp { state: ctx.state };
+        return match crate::control::server::shared::session::use_database::use_database(
+            ctx.state,
+            ctx.identity,
+            &txn_ctx,
+            &name,
+            &dp,
+        )
+        .await
+        {
+            Ok(_) => NativeResponse::status_row(seq, "USE DATABASE"),
+            Err(e) => {
+                ctx.sessions.fail_transaction(*ctx.peer_addr);
+                crate::control::server::native::sqlstate_code::sqlstate_error(
+                    seq,
+                    &e.sqlstate,
+                    e.message,
+                )
+            }
+        };
+    }
+
+    let database_id = ctx
+        .sessions
+        .get_current_database(*ctx.peer_addr)
+        .unwrap_or_else(|| ctx.database_id());
     let emitter = ArcAuditEmitter(Arc::clone(&ctx.state.audit));
     if let Err(error) = authorize_database(ctx.identity, database_id, &emitter) {
         return error_to_native(seq, &crate::Error::from(error));
@@ -245,9 +279,18 @@ fn is_native_session_stmt(sql: &str) -> bool {
     let upper = trimmed.to_uppercase();
     upper.starts_with("SET ")
         || upper.starts_with("RESET ")
+        || is_use_database_prefix(&upper)
         || nodedb_sql::classify_discard(trimmed).is_some()
         || (upper.starts_with("EXPLAIN ") && !upper.starts_with("EXPLAIN TIERS "))
         || (upper.starts_with("SHOW ") && is_session_show(&upper))
+}
+
+pub(super) fn is_use_database_prefix(upper: &str) -> bool {
+    let mut words = upper.split_whitespace();
+    matches!(
+        (words.next(), words.next()),
+        (Some("USE"), Some("DATABASE"))
+    )
 }
 
 fn runner_error_to_native(

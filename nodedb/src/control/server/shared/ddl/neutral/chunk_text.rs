@@ -161,10 +161,31 @@ fn err(sqlstate: &str, message: &str) -> DdlError {
 }
 
 /// Require a single-quoted SQL string literal for `NDB_CHUNK_TEXT`'s text argument.
+/// Rejects unquoted identifiers and multi-literal expressions like `'a' || 'b'`.
 fn parse_sql_string_literal(raw: &str) -> Result<String, DdlError> {
     let trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        return Ok(trimmed[1..trimmed.len() - 1].replace("''", "'"));
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Err(err(
+                        "42601",
+                        &format!(
+                            "NDB_CHUNK_TEXT text argument must be a single-quoted string literal, got '{trimmed}'"
+                        ),
+                    ));
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
     }
     Err(err(
         "42601",

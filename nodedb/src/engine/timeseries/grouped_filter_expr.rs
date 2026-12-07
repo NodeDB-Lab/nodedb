@@ -38,8 +38,14 @@ pub(super) fn eval_expr_truth_mask<'a>(
         let Some(pos) = schema.iter().position(|(n, _)| n == &name) else {
             return Err(UnsupportedPredicate::new(f, "column not in the schema"));
         };
-        if columns[pos].is_none() {
+        let Some(col) = columns.get(pos).and_then(|c| *c) else {
             return Err(UnsupportedPredicate::new(f, "column data not loaded"));
+        };
+        if col.len() < row_count {
+            return Err(UnsupportedPredicate::new(
+                f,
+                "column length shorter than rows",
+            ));
         }
         col_indices.push((name, pos, schema[pos].1));
     }
@@ -53,14 +59,20 @@ pub(super) fn eval_expr_truth_mask<'a>(
     for row_idx in 0..row_count {
         row_map.clear();
         for (name, pos, ty) in &col_indices {
-            let col = columns[*pos].expect("checked loaded");
+            let Some(col) = columns.get(*pos).and_then(|c| *c) else {
+                return Err(UnsupportedPredicate::new(f, "column data not loaded"));
+            };
             let val = decode_cell(col, *ty, *pos, row_idx, sym_lookup)
-                .map_err(|_| UnsupportedPredicate::new(f, "invalid timestamp cell"))?;
+                .map_err(|_| UnsupportedPredicate::new(f, "invalid cell value"))?;
             row_map.insert(name.clone(), val);
         }
+        let row_obj = Value::Object(std::mem::take(&mut row_map));
         let val = expr
-            .eval(&Value::Object(row_map.clone()), &crs)
+            .eval(&row_obj, &crs)
             .map_err(|_| UnsupportedPredicate::new(f, "expression evaluation failed"))?;
+        if let Value::Object(reclaimed) = row_obj {
+            row_map = reclaimed;
+        }
         match Truth::from_truthy(&val) {
             Truth::True => true_mask[row_idx / 64] |= 1u64 << (row_idx % 64),
             Truth::Unknown => unknown_mask[row_idx / 64] |= 1u64 << (row_idx % 64),

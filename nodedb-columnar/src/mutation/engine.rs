@@ -374,6 +374,11 @@ impl MutationEngine {
         } else if key.is_null() {
             let col = &self.schema.columns[self.pk_col_indices[0]].name;
             return Err(ColumnarError::NullViolation(col.clone()));
+        } else if let Value::Array(parts) = key {
+            return Err(ColumnarError::SchemaMismatch {
+                expected: 1,
+                got: parts.len(),
+            });
         }
         Ok(encode_pk(key))
     }

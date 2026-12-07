@@ -168,6 +168,38 @@ pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value
         // arithmetic. The planner casts a `smallint` or `integer` result to
         // its width, which checks it there.
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+                if let (Value::DateTime(dt), Value::Integer(micros)) = (left, right) {
+                    let delta = if op == BinaryOp::Add {
+                        *micros
+                    } else {
+                        micros
+                            .checked_neg()
+                            .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?
+                    };
+                    let sum = dt
+                        .micros
+                        .checked_add(delta)
+                        .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?;
+                    return Ok(Value::DateTime(nodedb_types::NdbDateTime::from_micros(sum)));
+                }
+                if let (Value::NaiveDateTime(dt), Value::Integer(micros)) = (left, right) {
+                    let delta = if op == BinaryOp::Add {
+                        *micros
+                    } else {
+                        micros
+                            .checked_neg()
+                            .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?
+                    };
+                    let sum = dt
+                        .micros
+                        .checked_add(delta)
+                        .ok_or(EvalError::OutOfRange(super::OutOfRange::Bigint))?;
+                    return Ok(Value::NaiveDateTime(
+                        nodedb_types::NdbDateTime::from_micros(sum),
+                    ));
+                }
+            }
             let any_decimal =
                 matches!(left, Value::Decimal(_)) || matches!(right, Value::Decimal(_));
             let any_float = matches!(left, Value::Float(_)) || matches!(right, Value::Float(_));

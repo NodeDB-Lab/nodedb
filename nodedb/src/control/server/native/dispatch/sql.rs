@@ -143,6 +143,35 @@ async fn handle_sql_inner(
         return resp(handle_discard(ctx, seq, target));
     }
 
+    // USE DATABASE runs before authorize_database so a user without access to
+    // the default database can still switch to an authorized one.
+    if super::sql_batch::is_use_database_prefix(&upper)
+        && let Some(Ok(nodedb_sql::ddl_ast::NodedbStatement::Database(
+            nodedb_sql::ddl_ast::DatabaseStmt::UseDatabase { name },
+        ))) = nodedb_sql::ddl_ast::parse(sql_trimmed)
+    {
+        let txn_ctx = crate::control::server::shared::session::DmlTxnCtx {
+            sessions: ctx.sessions,
+            session_id: ctx.peer_addr.into(),
+        };
+        let dp = super::transaction::NativeTxnDp { state: ctx.state };
+        return match crate::control::server::shared::session::use_database::use_database(
+            ctx.state,
+            ctx.identity,
+            &txn_ctx,
+            &name,
+            &dp,
+        )
+        .await
+        {
+            Ok(_) => resp(NativeResponse::status_row(seq, "USE DATABASE")),
+            Err(e) => {
+                ctx.sessions.fail_transaction(*ctx.peer_addr);
+                resp(sqlstate_error(seq, &e.sqlstate, e.message))
+            }
+        };
+    }
+
     // Every statement that can inspect or mutate database state must pass the
     // selected-database gate before EXPLAIN, DDL, planning, or stream creation.
     let database_id = ctx.database_id();
@@ -161,25 +190,6 @@ async fn handle_sql_inner(
         sessions: ctx.sessions,
         session_id: ctx.peer_addr.into(),
     };
-    if upper.starts_with("USE DATABASE ")
-        && let Some(Ok(nodedb_sql::ddl_ast::NodedbStatement::Database(
-            nodedb_sql::ddl_ast::DatabaseStmt::UseDatabase { name },
-        ))) = nodedb_sql::ddl_ast::parse(sql_trimmed)
-    {
-        let dp = super::transaction::NativeTxnDp { state: ctx.state };
-        return match crate::control::server::shared::session::use_database::use_database(
-            ctx.state,
-            ctx.identity,
-            &txn_ctx,
-            &name,
-            &dp,
-        )
-        .await
-        {
-            Ok(_) => resp(NativeResponse::status_row(seq, "USE DATABASE")),
-            Err(e) => resp(sqlstate_error(seq, &e.sqlstate, e.message)),
-        };
-    }
     if let Some(result) = crate::control::server::shared::ddl::dispatch(
         ctx.state,
         ctx.identity,

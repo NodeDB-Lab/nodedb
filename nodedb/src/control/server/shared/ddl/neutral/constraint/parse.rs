@@ -262,8 +262,11 @@ fn parse_simple_comparison(s: &str) -> Result<crate::bridge::expr_eval::SqlExpr,
 }
 
 /// Split on a keyword operator (`LIKE`, `NOT LIKE`, `ILIKE`, `NOT ILIKE`)
-/// outside single-quoted literals and parentheses, requiring word boundaries.
+/// outside single-quoted literals and parentheses, allowing arbitrary
+/// whitespace between `NOT` and `LIKE`/`ILIKE` and permitting `(` or `'`
+/// immediately after the keyword.
 fn split_on_keyword_operator<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
+    let words: Vec<&str> = kw.split_ascii_whitespace().collect();
     let bytes = s.as_bytes();
     let mut in_single_quote = false;
     let mut depth = 0i32;
@@ -284,20 +287,48 @@ fn split_on_keyword_operator<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a s
             '(' => depth += 1,
             ')' => depth -= 1,
             _ if depth == 0 && i > 0 => {
-                let end = i + kw.len();
-                if end < bytes.len()
-                    && bytes[i - 1].is_ascii_whitespace()
-                    && bytes[end].is_ascii_whitespace()
-                    && s.get(i..end)
-                        .is_some_and(|slice| slice.eq_ignore_ascii_case(kw))
-                {
-                    return Some((&s[..i], &s[end..]));
+                let prev = bytes[i - 1];
+                if !(prev.is_ascii_whitespace() || prev == b')') {
+                    continue;
+                }
+                if let Some(end) = match_keyword_sequence(s, i, &words) {
+                    let next = bytes.get(end).copied();
+                    let next_ok =
+                        next.is_some_and(|b| b.is_ascii_whitespace() || b == b'(' || b == b'\'');
+                    if next_ok {
+                        return Some((&s[..i], &s[end..]));
+                    }
                 }
             }
             _ => {}
         }
     }
     None
+}
+
+fn match_keyword_sequence(s: &str, start: usize, words: &[&str]) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut pos = start;
+    for (idx, word) in words.iter().enumerate() {
+        if idx > 0 {
+            let ws_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos == ws_start {
+                return None;
+            }
+        }
+        let end = pos + word.len();
+        if !s
+            .get(pos..end)
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(word))
+        {
+            return None;
+        }
+        pos = end;
+    }
+    Some(pos)
 }
 
 /// Parse a value reference: `OLD.column`, `NEW.column`, `column`, literal.
