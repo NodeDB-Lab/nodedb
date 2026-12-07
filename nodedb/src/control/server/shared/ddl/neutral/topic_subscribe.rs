@@ -49,10 +49,27 @@ pub fn subscribe_to(
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     let topic_name = parse_ident_token(parts.get(2).copied().unwrap_or(""))?;
-    let since_seq: u64 = find_ascii_case_insensitive(sql, " SINCE ")
-        .and_then(|pos| sql[pos + 7..].split_whitespace().next())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let since_seq: u64 = if let Some(pos) = find_ascii_case_insensitive(sql, " SINCE ") {
+        let tok = sql[pos + 7..]
+            .split_whitespace()
+            .next()
+            .map(|s| s.trim_end_matches(';'))
+            .unwrap_or("");
+        if tok.is_empty() {
+            return Err(err(
+                "22023",
+                "SUBSCRIBE TO: SINCE requires a non-negative integer sequence",
+            ));
+        }
+        tok.parse::<u64>().map_err(|_| {
+            err(
+                "22023",
+                format!("SUBSCRIBE TO: SINCE must be a non-negative integer sequence, got '{tok}'"),
+            )
+        })?
+    } else {
+        0
+    };
 
     // Check for GROUP clause: SUBSCRIBE TO topic GROUP group_name [SINCE seq]
     let group_name = find_ascii_case_insensitive(sql, " GROUP ")

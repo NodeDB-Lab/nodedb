@@ -200,10 +200,32 @@ impl NodeDbPgHandler {
                         continue;
                     }
                     StatementTxnOutcome::Clone(resp) => {
-                        match self.clone_write_answer(hooks, &plan, &resp)? {
-                            PreDispatchHandled::Rows(response) => responses.push(response),
-                            PreDispatchHandled::Write(handled) => {
-                                handled.fold_into(&mut statement_tag, tag_role)?;
+                        if matches!(hooks.plan_kind, PlanKind::ReturningRows) {
+                            self.shape_task_response(
+                                ShapeTaskParams {
+                                    response: &resp,
+                                    plan: &plan,
+                                    plan_kind: PlanKind::ReturningRows,
+                                    tag_role: TaskTagRole::Opaque,
+                                    projection,
+                                    result_formats,
+                                    session_id,
+                                    tenant_id,
+                                    database_id: task_database_id,
+                                    auth_ctx,
+                                    session_sequences: session_sequences.clone(),
+                                },
+                                &mut responses,
+                                &mut returning_rows,
+                                &mut statement_tag,
+                            )
+                            .await?;
+                        } else {
+                            match self.clone_write_answer(hooks, &plan, &resp)? {
+                                PreDispatchHandled::Rows(response) => responses.push(response),
+                                PreDispatchHandled::Write(handled) => {
+                                    handled.fold_into(&mut statement_tag, tag_role)?;
+                                }
                             }
                         }
                         continue;

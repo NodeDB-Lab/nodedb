@@ -49,6 +49,10 @@ pub(super) fn eval_time_bucket(args: &[Value]) -> Result<Value, EvalError> {
             req_interval_ms(a1, 2)?,
             req_epoch_ms(ts_val, "time_bucket", 1)?,
         ),
+        (Value::Integer(_), ts_val @ (Value::Integer(_) | Value::Float(_))) => (
+            req_interval_ms(a0, 1)?,
+            req_epoch_ms(ts_val, "time_bucket", 2)?,
+        ),
         (other, _) => {
             return Err(EvalError::ArgumentType {
                 function: "time_bucket",
@@ -58,7 +62,7 @@ pub(super) fn eval_time_bucket(args: &[Value]) -> Result<Value, EvalError> {
             });
         }
     };
-    Ok(Value::Integer((ts_ms / interval_ms) * interval_ms))
+    Ok(Value::Integer(ts_ms.div_euclid(interval_ms) * interval_ms))
 }
 
 fn req_interval_ms(v: &Value, position: usize) -> Result<i64, EvalError> {

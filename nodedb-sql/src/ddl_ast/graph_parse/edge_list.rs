@@ -176,7 +176,16 @@ impl KeyDraft {
             "FROM" => self.src = Some(c.value("FROM")?),
             "TO" => self.dst = Some(c.value("TO")?),
             "TYPE" => self.label = Some(c.value("TYPE")?),
-            "ID" => self.edge_id = Some(c.value("ID")?),
+            "ID" => {
+                if c.eat_keyword("AUTO") {
+                    return Err(SqlError::Parse {
+                        detail:
+                            "GRAPH DELETE EDGE does not accept ID AUTO; pass an explicit edge ID"
+                                .into(),
+                    });
+                }
+                self.edge_id = Some(c.value("ID")?);
+            }
             _ => return Err(c.unknown_clause()),
         }
         Ok(())

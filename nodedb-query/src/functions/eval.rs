@@ -548,7 +548,7 @@ mod tests {
             ("uuid_version", vec![Value::Integer(1)]),
             ("id_type", vec![Value::Integer(1)]),
             ("extract", vec![text("year"), Value::Integer(1)]),
-            ("time_bucket", vec![Value::Integer(1), Value::Integer(300)]),
+            ("time_bucket", vec![Value::Bool(true), Value::Integer(300)]),
             ("array_length", vec![Value::Integer(1)]),
             ("array_contains", vec![Value::Integer(1), text("a")]),
             ("json_extract", vec![Value::Integer(1), text("$.a")]),

@@ -240,6 +240,13 @@ pub(super) async fn try_string(
     if read_only && let Some(cmd) = engine_ops_prefix_write(upper) {
         return Some(Err(read_only_ddl_error(cmd)));
     }
+    // Streaming materialized view read (`SELECT * FROM <streaming_mv>`).
+    if upper.starts_with("SELECT * FROM ")
+        && let Some(res) =
+            materialized_view::try_query_streaming_mv(state, identity, database_id, sql)
+    {
+        return Some(res);
+    }
     let arm = classify(sql, upper)?;
     Some(match arm {
         Arm::WeightedPick => weighted_pick::weighted_pick(state, identity, database_id, sql).await,

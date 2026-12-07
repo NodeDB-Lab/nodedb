@@ -24,6 +24,8 @@ pub(super) fn engine_ops_prefix_write(upper: &str) -> Option<&'static str> {
     const PREFIXES: &[(&str, &str)] = &[
         ("SELECT RATE_RESET(", "rate_reset()"),
         ("SELECT RATE_RESET (", "rate_reset()"),
+        ("SELECT RATE_CHECK(", "rate_check()"),
+        ("SELECT RATE_CHECK (", "rate_check()"),
         ("SELECT TRANSFER(", "transfer()"),
         ("SELECT TRANSFER (", "transfer()"),
         ("SELECT TRANSFER_ITEM(", "transfer_item()"),

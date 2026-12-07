@@ -462,7 +462,21 @@ pub(crate) fn parse_optional_ttl(args: &[String]) -> Result<u64, DdlError> {
         }
     }
 
-    Ok(0)
+    // Support a bare numeric TTL as the 4th positional argument.
+    if args.len() == 1 {
+        let trimmed = args[0].trim();
+        if !trimmed.is_empty() {
+            return parse_ttl_seconds(trimmed);
+        }
+    }
+
+    Err(ddl_err(
+        "42601",
+        format!(
+            "unrecognized trailing arguments for TTL: {}",
+            args.join(", ")
+        ),
+    ))
 }
 
 /// Parse TTL seconds → milliseconds.
