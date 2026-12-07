@@ -41,7 +41,7 @@ fn resolve_self_or_admin_target(
         visible_user_in_or_missing(state, identity, username)?
     } else {
         visible_user_in(state, identity, username)
-            .filter(|u| is_own_account(identity, u.user_id))
+            .filter(|u| is_own_account(identity, u.user_id, &u.username))
             .ok_or_else(|| {
                 DdlError::new(
                     "42501",
@@ -116,7 +116,7 @@ pub async fn alter_user(
             let parsed_role: Role = parse_role(role);
             require_superuser_for_role(identity, &parsed_role)?;
             let base = visible_user_in_or_missing(state, identity, username)?;
-            if is_own_account(identity, base.user_id) && !identity.is_superuser {
+            if is_own_account(identity, base.user_id, &base.username) && !identity.is_superuser {
                 return Err(DdlError::new("42501", "cannot change your own role"));
             }
             require_superuser_for_target(identity, &base, "alter")?;

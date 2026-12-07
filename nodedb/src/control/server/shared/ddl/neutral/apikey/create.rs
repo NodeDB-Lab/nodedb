@@ -62,7 +62,7 @@ pub async fn create_api_key(
     let target_opt = super::super::role_checks::visible_user_in(state, identity, target_username);
     let is_own = target_opt
         .as_ref()
-        .is_some_and(|u| is_own_account(identity, u.user_id));
+        .is_some_and(|u| is_own_account(identity, u.user_id, &u.username));
     if !is_own {
         require_tenant_admin(identity, "create API keys for other users")?;
     }

@@ -90,7 +90,7 @@ async fn drop_user_inner(
         ));
     };
 
-    if is_own_account(identity, target.user_id) {
+    if is_own_account(identity, target.user_id, &target.username) {
         return Err(DdlError::new("42501", "cannot drop your own user"));
     }
     require_superuser_for_target(identity, &target, "drop")?;
