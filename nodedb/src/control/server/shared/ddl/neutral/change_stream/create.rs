@@ -163,6 +163,10 @@ pub async fn create_change_stream(
     let webhook_config = def.webhook.clone();
     let kafka_config = def.kafka.clone();
 
+    if has_webhook || kafka_config.enabled {
+        enforce_sink_create_policy_gate(state, identity, database_id, collection).await?;
+    }
+
     let entry = crate::control::catalog_entry::CatalogEntry::PutChangeStream(Box::new(def));
     propose_and_apply_async(state, &entry).await?;
 
@@ -185,6 +189,67 @@ pub async fn create_change_stream(
     );
 
     Ok(status("CREATE CHANGE STREAM"))
+}
+
+/// Refuse creating a change stream with an external webhook or Kafka sink over
+/// a source protected by a read RLS policy or permission tree (`0A000`), and
+/// refuse wildcard `*` sinks when any read policy or permission tree exists in
+/// the tenant.
+async fn enforce_sink_create_policy_gate(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    collection: &str,
+) -> Result<(), DdlError> {
+    if collection == "*" {
+        let tenant_id = identity.tenant_id.as_u64();
+        let has_read_policy = state
+            .rls
+            .all_policies_for_tenant(tenant_id)
+            .iter()
+            .any(|policy| {
+                policy.enabled
+                    && policy.compiled_predicate.is_some()
+                    && matches!(
+                        policy.policy_type,
+                        crate::control::security::rls::PolicyType::Read
+                            | crate::control::security::rls::PolicyType::All
+                    )
+            });
+        if has_read_policy {
+            return Err(DdlError::new(
+                "0A000",
+                "wildcard '*' webhook/Kafka change stream cannot be created while a read RLS \
+                 policy exists in the tenant",
+            ));
+        }
+
+        let has_tree = {
+            let cache =
+                crate::control::security::auth_fence::permission_view(state, identity.tenant_id)
+                    .await
+                    .map_err(|e| DdlError::from_error(&e))?;
+            cache.has_tree_defs_for_tenant(tenant_id)
+        };
+        if has_tree {
+            return Err(DdlError::new(
+                "0A000",
+                "wildcard '*' webhook/Kafka change stream cannot be created while a permission \
+                 tree exists in the tenant",
+            ));
+        }
+        return Ok(());
+    }
+
+    let gate = super::super::read_gate::CollectionReadGate::open(
+        state,
+        identity,
+        database_id,
+        collection,
+    )?;
+    gate.refuse_if_read_policy(collection, "a webhook/Kafka change stream")?;
+    gate.refuse_if_permission_tree(collection, "a webhook/Kafka change stream")
+        .await
 }
 
 /// Extract all `KEY = VALUE` pairs from a WITH clause inner string.

@@ -213,6 +213,9 @@ pub struct SystemMetrics {
     /// Committed transaction messages not delivered because their topic was
     /// dropped after the transaction committed.
     pub committed_publishes_dropped: AtomicU64,
+    /// Change events withheld from webhook/Kafka sink delivery due to
+    /// authorization, RLS read policies, permission trees, or key redaction.
+    pub cdc_sink_events_withheld: AtomicU64,
 
     // ── Backpressure ──
     /// Per-engine Critical-pressure fire count.

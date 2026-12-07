@@ -377,6 +377,12 @@ impl SystemMetrics {
         *m.entry((tenant_id, stream_name.to_string())).or_insert(0) += count;
     }
 
+    /// Record one event withheld by a webhook or Kafka sink policy gate.
+    pub fn record_cdc_sink_withheld(&self) {
+        self.cdc_sink_events_withheld
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     // ── Catalog sanity check ──
 
     /// Record the outcome of one registry's catalog sanity check.

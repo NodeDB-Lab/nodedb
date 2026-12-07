@@ -111,11 +111,16 @@ impl CdcSubscriberScope {
         let def = state
             .stream_registry
             .get(database_id, tenant_id, stream_name)?;
-        Some(Self::with_origin(
-            TenantId::new(tenant_id),
-            def.subscriber_roles,
+        Some(Self::for_def(&def))
+    }
+
+    /// Build the captured Event-Plane subscriber scope directly from `def`.
+    pub fn for_def(def: &crate::event::cdc::stream_def::ChangeStreamDef) -> Self {
+        Self::with_origin(
+            TenantId::new(def.tenant_id),
+            def.subscriber_roles.clone(),
             ScopeOrigin::CapturedSubscription,
-        ))
+        )
     }
 
     /// The event this subscriber may receive, or `None` when it must be

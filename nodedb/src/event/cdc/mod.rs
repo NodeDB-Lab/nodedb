@@ -12,6 +12,7 @@ pub mod redaction;
 mod redaction_warn;
 pub mod registry;
 pub mod router;
+pub mod sink_gate;
 pub mod sink_owner;
 pub mod stream_def;
 
