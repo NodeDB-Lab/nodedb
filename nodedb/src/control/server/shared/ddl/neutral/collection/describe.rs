@@ -244,7 +244,10 @@ pub fn show_collections(
         .unwrap_or_else(|p| p.into_inner())
         .all_entries()
         .into_iter()
-        .filter(|e| identity.is_superuser || e.array_id.tenant_id == tenant_id)
+        .filter(|e| {
+            e.array_id.database_id == database_id
+                && (identity.is_superuser || e.array_id.tenant_id == tenant_id)
+        })
         .collect();
 
     let mut rows = Vec::with_capacity(collections.len() + array_entries.len());
