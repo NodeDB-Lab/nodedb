@@ -71,7 +71,9 @@ pub(super) fn is_dsl_statement(sql: &str) -> bool {
     if is_transaction_control_sql(sql) {
         return true;
     }
-    if nodedb_sql::classify_discard(sql).is_some() {
+    if nodedb_sql::classify_discard(sql).is_some()
+        || crate::control::server::pgwire::handler::sql_prepared_parse::is_sql_prepared_command(sql)
+    {
         return true;
     }
     if is_session_control_statement(sql) {

@@ -1,29 +1,16 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! NodeDB pgwire handler: struct definition, identity resolution,
-//! permission checks, and pgwire trait impls (SimpleQueryHandler,
-//! ExtendedQueryHandler).
+//! NodeDB pgwire handler: struct definition, identity resolution, and
+//! connection helpers.
+//!
+//! Trait implementations live in `core/simple_query.rs` and
+//! `core/extended_query.rs`.
 
-use std::fmt::Debug;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use futures::SinkExt;
-use futures::sink::Sink;
-
-use pgwire::api::portal::Portal;
-use pgwire::api::query::ExtendedQueryHandler;
-use pgwire::api::results::{DescribePortalResponse, DescribeStatementResponse, Response};
-use pgwire::api::stmt::StoredStatement;
 use pgwire::api::store::PortalStore;
-use pgwire::api::{ClientInfo, ClientPortalStore, DEFAULT_NAME};
-use pgwire::error::{PgWireError, PgWireResult};
-use pgwire::messages::PgWireBackendMessage;
-use pgwire::messages::extendedquery::{
-    Close, CloseComplete, Execute, Parse, ParseComplete, Sync as PgSync, TARGET_TYPE_BYTE_PORTAL,
-    TARGET_TYPE_BYTE_STATEMENT,
-};
-use pgwire::messages::response::ReadyForQuery;
+use pgwire::api::{ClientInfo, ClientPortalStore};
+use pgwire::error::PgWireResult;
 
 use crate::config::auth::AuthMode;
 use crate::control::planner::context::QueryContext;
@@ -31,12 +18,11 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 use crate::types::RequestId;
 
-use super::super::types::notice_warning;
-use super::in_flight::InFlightGuard;
-use super::prepared::{NodeDbQueryParser, ParsedStatement};
+use super::prepared::NodeDbQueryParser;
 use crate::control::server::pgwire::connection_registry::ConnectionRegistry;
 use crate::control::server::shared::session::{ConnectionId, SessionId, SessionStore};
 
+mod extended_query;
 mod simple_query;
 
 /// PostgreSQL wire protocol handler for NodeDB.
@@ -72,11 +58,14 @@ impl NodeDbPgHandler {
         // via `for_state`.
         let query_ctx = QueryContext::for_state_with_lease(&state);
         let sessions = Arc::new(SessionStore::new());
+        let legacy_addr: std::net::SocketAddr = ([0, 0, 0, 0], 0).into();
+        sessions.ensure_session(legacy_addr);
+        let session_id = SessionId::LegacySocket(legacy_addr);
         let query_parser = Arc::new(NodeDbQueryParser::new(
             Arc::clone(&state),
             auth_mode.clone(),
             Arc::clone(&sessions),
-            SessionId::LegacySocket(([0, 0, 0, 0], 0).into()),
+            session_id,
         ));
         Self {
             state,
@@ -87,7 +76,7 @@ impl NodeDbPgHandler {
             restore_state: Arc::new(crate::control::backup::RestoreState::new()),
             array_copy: Arc::new(super::array_copy::ArrayCopyState::new()),
             registry: Arc::new(ConnectionRegistry::new()),
-            session_id: SessionId::LegacySocket(([0, 0, 0, 0], 0).into()),
+            session_id,
         }
     }
 
@@ -136,19 +125,15 @@ impl NodeDbPgHandler {
         client.set_transaction_status(super::super::session_encode::transaction_status(state));
     }
 
-    /// Evict extended-protocol portals and tracked prepared statements when
-    /// `DISCARD ALL` ran during this query or execute step.
+    /// Evict extended-protocol portals when `DISCARD ALL`, `USE DATABASE`, or
+    /// `SET TENANT` ran during this query or execute step.
     pub(crate) fn apply_pending_wire_portal_clear<C>(&self, client: &mut C)
     where
         C: ClientPortalStore,
         C::PortalStore: PortalStore,
     {
-        let Some(names) = self.sessions.take_wire_portal_clear(self.session_id) else {
-            return;
-        };
-        client.portal_store().clear_portals();
-        for name in names {
-            client.portal_store().rm_statement(&name);
+        if self.sessions.take_pending_portal_clear(self.session_id) {
+            client.portal_store().clear_portals();
         }
     }
 
@@ -213,173 +198,5 @@ impl NodeDbPgHandler {
             client,
             session_id,
         )
-    }
-}
-
-// ── ExtendedQueryHandler ────────────────────────────────────────────
-
-#[async_trait]
-impl ExtendedQueryHandler for NodeDbPgHandler {
-    type Statement = ParsedStatement;
-    type QueryParser = NodeDbQueryParser;
-
-    fn query_parser(&self) -> Arc<Self::QueryParser> {
-        self.query_parser.clone()
-    }
-
-    async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        let name = message
-            .name
-            .clone()
-            .unwrap_or_else(|| DEFAULT_NAME.to_owned());
-
-        let parser = self.query_parser();
-        match StoredStatement::parse(client, &message, parser).await? {
-            Some(stmt) => client.portal_store().put_statement(Arc::new(stmt)),
-            None => client.portal_store().put_empty_statement(&name),
-        }
-        self.sessions.track_wire_statement(self.session_id, name);
-        client
-            .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
-            .await?;
-        Ok(())
-    }
-
-    async fn on_close<C>(&self, client: &mut C, message: Close) -> PgWireResult<()>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
-        match message.target_type {
-            TARGET_TYPE_BYTE_STATEMENT => {
-                client.portal_store().rm_statement(name);
-                self.sessions.untrack_wire_statement(self.session_id, name);
-            }
-            TARGET_TYPE_BYTE_PORTAL => {
-                client.portal_store().rm_portal(name);
-            }
-            _ => {}
-        }
-        client
-            .send(PgWireBackendMessage::CloseComplete(CloseComplete::new()))
-            .await?;
-        Ok(())
-    }
-
-    async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        let result = self._on_execute(client, message).await;
-        self.apply_pending_wire_portal_clear(client);
-        if result.is_err() {
-            self.sessions.fail_transaction(self.session_id);
-        }
-        self.sync_client_txn_status(client);
-        result
-    }
-
-    async fn on_sync<C>(&self, client: &mut C, _message: PgSync) -> PgWireResult<()>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        client.portal_store().rm_portal(DEFAULT_NAME);
-        self.sync_client_txn_status(client);
-        client
-            .send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(
-                client.transaction_status(),
-            )))
-            .await?;
-        client.flush().await?;
-        Ok(())
-    }
-
-    async fn do_query<C>(
-        &self,
-        client: &mut C,
-        portal: &Portal<Self::Statement>,
-        max_rows: usize,
-    ) -> PgWireResult<Response>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        let session_id = self.session_id;
-        // Keep long-running prepared statements ineligible for idle teardown.
-        let _in_flight = InFlightGuard::new(&self.sessions, session_id, "extended_query");
-
-        // Same statement scope the simple-query path installs: one pinned
-        // deadline for every request this statement fans out into.
-        let _statement_scope = self.enter_statement_deadline(session_id);
-        let _read_scope =
-            crate::control::server::shared::session::read_scope::enter(&self.sessions, session_id);
-
-        let result = self.execute_prepared(client, portal, max_rows).await;
-        // Mirror the simple-query path: surface any queued NOTICE messages
-        // (e.g. `truncated_before_horizon`), shaped or raised below the
-        // shaper, before returning.
-        for message in self
-            .sessions
-            .drain_notices(session_id)
-            .into_iter()
-            .chain(crate::control::server::shared::session::statement_notice::take())
-        {
-            let notice = notice_warning(&message);
-            let _ = client
-                .send(PgWireBackendMessage::NoticeResponse(notice))
-                .await;
-        }
-        // Cross-shard reads the statement made join the transaction's
-        // read-set.
-        crate::control::server::shared::session::pending_shard_reads::record_pending(
-            &self.sessions,
-            session_id,
-        );
-        result
-    }
-
-    async fn do_describe_statement<C>(
-        &self,
-        client: &mut C,
-        target: &StoredStatement<Self::Statement>,
-    ) -> PgWireResult<DescribeStatementResponse>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        self.describe_statement_impl(client, target).await
-    }
-
-    async fn do_describe_portal<C>(
-        &self,
-        client: &mut C,
-        target: &Portal<Self::Statement>,
-    ) -> PgWireResult<DescribePortalResponse>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        self.describe_portal_impl(client, target).await
     }
 }

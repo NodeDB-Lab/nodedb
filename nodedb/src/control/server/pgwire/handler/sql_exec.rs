@@ -285,15 +285,15 @@ impl NodeDbPgHandler {
 
         // ── Prepared statements ───────────────────────────────────────
 
-        if upper.starts_with("PREPARE ") {
-            return self.handle_prepare(session_id, sql_trimmed);
+        if super::sql_prepared_parse::starts_with_sql_keyword(sql_trimmed, "PREPARE") {
+            return self.handle_prepare(identity, session_id, sql_trimmed).await;
         }
-        if upper.starts_with("EXECUTE ") {
+        if super::sql_prepared_parse::starts_with_sql_keyword(sql_trimmed, "EXECUTE") {
             return self
                 .handle_execute(identity, session_id, sql_trimmed, requested)
                 .await;
         }
-        if upper.starts_with("DEALLOCATE ") {
+        if super::sql_prepared_parse::starts_with_sql_keyword(sql_trimmed, "DEALLOCATE") {
             return self.handle_deallocate(session_id, sql_trimmed);
         }
 

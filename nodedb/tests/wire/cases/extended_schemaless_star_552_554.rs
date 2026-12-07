@@ -125,6 +125,13 @@ impl ExtWireClient {
         frame
     }
 
+    fn encode_close(kind: u8, name: &str) -> Vec<u8> {
+        let body = [&[kind], name.as_bytes(), &[0]].concat();
+        let mut frame = Vec::new();
+        Self::push_frame(&mut frame, b'C', &body);
+        frame
+    }
+
     async fn send_pipeline(&mut self, wire: &[u8]) -> ExtOutcome {
         self.stream.write_all(wire).await.expect("send extended");
         let mut msgs = Vec::new();
@@ -162,6 +169,9 @@ impl ExtWireClient {
             wire.extend_from_slice(&Self::encode_describe(b'P', ""));
         }
         wire.extend_from_slice(&Self::encode_execute(""));
+        if !stmt.is_empty() {
+            wire.extend_from_slice(&Self::encode_close(b'S', stmt));
+        }
         Self::push_frame(&mut wire, b'S', &[]);
         self.send_pipeline(&wire).await
     }

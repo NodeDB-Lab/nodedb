@@ -29,7 +29,9 @@ const SYNTAX_OR_ACCESS_CLASS: &str = "42";
 
 /// Reject a multi-command extended-query `Parse` with `42601`, matching
 /// PostgreSQL before planning or dispatch runs.
-pub(super) fn reject_multi_statement(sql: &str) -> PgWireResult<()> {
+pub(in crate::control::server::pgwire::handler) fn reject_multi_statement(
+    sql: &str,
+) -> PgWireResult<()> {
     if split_sql_statements(sql).len() > 1 {
         return Err(sqlstate_error(
             sqlstate::SYNTAX_ERROR,
