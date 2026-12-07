@@ -10,6 +10,7 @@ mod cluster_array;
 mod conversion;
 mod ctx;
 mod direct_ops;
+mod direct_ops_policy;
 mod direct_orchestrated;
 mod direct_txn;
 mod edge_batch;

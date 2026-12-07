@@ -194,7 +194,7 @@ fn meter_resp_dispatch(
     meter_dispatch(state, scope.scope(), info, Some(1));
 }
 
-fn authorize_resp_task(
+async fn authorize_resp_task(
     state: &SharedState,
     session: &RespSession,
     mut plan: PhysicalPlan,
@@ -267,6 +267,18 @@ fn authorize_resp_task(
         &state.redaction,
     )?;
 
+    // Enforce permission-tree ACL once through the fenced permission view.
+    let cache =
+        crate::control::security::auth_fence::permission_view(state, session.tenant_id).await?;
+    crate::control::planner::rls_injection::inject_permission_tree_for_single_plan(
+        session.tenant_id.as_u64(),
+        database_id,
+        &mut plan,
+        &cache,
+        scope.auth(),
+    )?;
+    drop(cache);
+
     Ok(PhysicalTask {
         tenant_id: session.tenant_id,
         vshard_id,
@@ -287,7 +299,7 @@ async fn intercept_and_authorize_resp_task(
     database_id: DatabaseId,
     operation: &str,
 ) -> crate::Result<CloneCheckedOutcome> {
-    let task = authorize_resp_task(state, session, plan, vshard_id, database_id, operation)?;
+    let task = authorize_resp_task(state, session, plan, vshard_id, database_id, operation).await?;
     // Checked above: `authorize_resp_task` already fails closed when absent.
     let identity = session
         .identity
@@ -392,8 +404,8 @@ mod tests {
     /// `BLACKLIST IP` entry that matches the connection's real remote
     /// address must reject the request — this is the regression that a
     /// hardcoded `""` peer address made silently inert.
-    #[test]
-    fn blacklisted_peer_ip_rejects_resp_dispatch() {
+    #[tokio::test]
+    async fn blacklisted_peer_ip_rejects_resp_dispatch() {
         use crate::bridge::dispatch::Dispatcher;
         use crate::wal::WalManager;
         use nodedb_physical::physical_plan::KvOp;
@@ -445,7 +457,8 @@ mod tests {
             vshard,
             DatabaseId::DEFAULT,
             "kv_get",
-        );
+        )
+        .await;
         assert!(
             result.is_err(),
             "a RESP session whose real peer address falls inside a blacklisted CIDR range \

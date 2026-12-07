@@ -215,6 +215,25 @@ async fn flush_ilp_batch_inner(
         state.credentials.catalog(),
         scope.auth(),
     )?;
+    {
+        let cache = crate::control::security::auth_fence::permission_view(state, tenant_id).await?;
+        let mut perm_result = Ok(());
+        for task in &mut tasks {
+            perm_result =
+                crate::control::planner::rls_injection::inject_permission_tree_for_single_plan(
+                    task.tenant_id.as_u64(),
+                    task.database_id,
+                    &mut task.plan,
+                    &cache,
+                    scope.auth(),
+                );
+            if perm_result.is_err() {
+                break;
+            }
+        }
+        drop(cache);
+        perm_result?;
+    }
 
     // A spent hard quota refuses the batch before any of it is staged. The
     // charge below runs once the atomic Calvin write has committed, so it can
@@ -610,6 +629,94 @@ mod tests {
         assert!(
             matches!(error, crate::Error::RejectedAuthz { .. }),
             "the refusal must come from the RLS pass, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ilp_ingest_enforces_fenced_permission_tree_and_fails_closed_on_lapsed_lease() {
+        use std::time::Duration;
+
+        use crate::control::security::auth_lease::LeaseTiming;
+        use crate::control::security::permission_tree::TreeScope;
+        use crate::control::security::permission_tree::types::{
+            PermissionGrant, PermissionTreeDef,
+        };
+
+        let directory = tempfile::tempdir().expect("create ILP tree test directory");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&directory.path().join("ilp-tree.wal"))
+                .expect("open ILP tree test WAL"),
+        );
+        let (dispatcher, mut data_sides) = Dispatcher::new(1, 64);
+        let state = Arc::new(SharedState::new(dispatcher, wal).expect("construct ILP tree state"));
+        let database_id = DatabaseId::new(7);
+        grant_write(&state.permissions, "cpu");
+
+        let scope = TreeScope::new(database_id, 9);
+        {
+            let mut cache = state.permission_cache.write().await;
+            cache.register_tree_def(
+                scope.collection("cpu"),
+                PermissionTreeDef {
+                    resource_column: "id".into(),
+                    graph_index: "cpu_tree".into(),
+                    permission_table: "cpu_grants".into(),
+                    levels: ["none", "viewer", "commenter", "editor", "owner"]
+                        .iter()
+                        .map(|l| (*l).to_owned())
+                        .collect(),
+                    read_level: "viewer".into(),
+                    write_level: "editor".into(),
+                    delete_level: "owner".into(),
+                },
+            );
+            cache.put_grant(
+                scope,
+                &PermissionGrant {
+                    resource_id: "host-1".into(),
+                    grantee: "7".into(),
+                    level: "viewer".into(),
+                    inherited: false,
+                },
+            );
+            cache.progress_mut().install_reload(&[]);
+        }
+
+        // Viewer grant is below write level ("editor") -> refused before dispatch.
+        let denied = flush_authenticated_ilp_batch(
+            &state,
+            &identity(database_id),
+            database_id,
+            "127.0.0.1:9009",
+            "cpu value=1i\n",
+        )
+        .await
+        .expect_err("insufficient permission-tree level must refuse ILP batch");
+        assert!(
+            matches!(&denied, crate::Error::RejectedAuthz { resource, .. } if resource.contains("permission tree")),
+            "expected permission-tree refusal, got {denied:?}"
+        );
+
+        // Lapsed cluster authorization lease fails closed before dispatch.
+        let timing = LeaseTiming::from_raft(Duration::from_millis(2), Duration::from_millis(1))
+            .expect("timing");
+        assert!(state.authorization_fence.install_timing(timing));
+        let behind = flush_authenticated_ilp_batch(
+            &state,
+            &identity(database_id),
+            database_id,
+            "127.0.0.1:9009",
+            "cpu value=1i\n",
+        )
+        .await
+        .expect_err("lapsed cluster lease must fail closed");
+        assert!(
+            matches!(behind, crate::Error::AuthorizationStateBehind { .. }),
+            "expected AuthorizationStateBehind, got {behind:?}"
+        );
+        assert!(
+            data_sides.remove(0).request_rx.try_pop().is_err(),
+            "denied ILP batches must never dispatch to Data Plane"
         );
     }
 

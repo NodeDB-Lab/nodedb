@@ -50,14 +50,36 @@ pub fn inject_permission_tree(
     auth: &AuthContext,
 ) -> crate::Result<()> {
     for task in tasks.iter_mut() {
-        // No context means a superuser, which is a property of the session
-        // rather than of the task — so the whole batch is bypassed.
-        let Some(ctx) = PermCtx::new(cache, task.tenant_id.as_u64(), auth, task.database_id) else {
-            return Ok(());
-        };
-        walk(&ctx, &mut task.plan)?;
+        inject_permission_tree_for_single_plan(
+            task.tenant_id.as_u64(),
+            task.database_id,
+            &mut task.plan,
+            cache,
+            auth,
+        )?;
     }
     Ok(())
+}
+
+/// Inject permission-tree filters into a single [`PhysicalPlan`].
+///
+/// Mirrors [`inject_permission_tree`] for non-task-set callers so every path
+/// runs a single permission-tree pass.
+///
+/// **Superuser bypass**: a superuser produces no context, so nothing is walked.
+pub fn inject_permission_tree_for_single_plan(
+    tenant_id: u64,
+    database_id: nodedb_types::DatabaseId,
+    plan: &mut PhysicalPlan,
+    cache: &PermissionCache,
+    auth: &AuthContext,
+) -> crate::Result<()> {
+    // No context means a superuser, which is a property of the session
+    // rather than of the task — so the whole plan is bypassed.
+    let Some(ctx) = PermCtx::new(cache, tenant_id, auth, database_id) else {
+        return Ok(());
+    };
+    walk(&ctx, plan)
 }
 
 /// Core dispatch: resolve the permission tree for one physical plan.

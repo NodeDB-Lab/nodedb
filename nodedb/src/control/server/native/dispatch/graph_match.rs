@@ -56,7 +56,7 @@ pub(crate) async fn handle_graph_match(
         ctx.state.credentials.catalog(),
         ctx.auth_context(),
     ) {
-        return error_to_native_with_sqlstate(seq, "42501", &error);
+        return super::direct_ops_policy::policy_error_to_native(seq, &error);
     }
     // Refuse what column redaction cannot cover: a MATCH returns graph
     // topology, which the result-path masking hook has no columns to rewrite.
@@ -67,7 +67,13 @@ pub(crate) async fn handle_graph_match(
         ctx.auth_context(),
         &ctx.state.redaction,
     ) {
-        return error_to_native_with_sqlstate(seq, "42501", &error);
+        return super::direct_ops_policy::policy_error_to_native(seq, &error);
+    }
+    // Enforce permission-tree ACL once through the fenced permission view.
+    if let Some(err_resp) =
+        super::direct_ops_policy::enforce_permission_tree(ctx, seq, &mut plan).await
+    {
+        return err_resp;
     }
 
     // Inside a transaction block a MATCH reads the block's snapshot with the

@@ -55,7 +55,7 @@ pub(super) async fn probe_row_in_target(
         system_time: nodedb_types::SystemTimeScope::Current,
         valid_at_ms: None,
     });
-    let plan = with_caller_rls(state, identity, tenant_id, db_id, plan)?;
+    let plan = with_caller_rls(state, identity, tenant_id, db_id, plan).await?;
     let vshard_id =
         nodedb_types::CollectionKey::from_qualified_str(db_id, collection_qualified)?.vshard();
     let resp = dispatch_data_plane_raw(
@@ -115,7 +115,7 @@ pub(super) async fn fetch_source_row(
         system_time,
         valid_at_ms: None,
     });
-    let plan = with_caller_rls(state, identity, tenant_id, source_db_id, plan)?;
+    let plan = with_caller_rls(state, identity, tenant_id, source_db_id, plan).await?;
     let vshard_id =
         nodedb_types::CollectionKey::from_qualified_str(source_db_id, source_coll_qualified)?
             .vshard();
@@ -161,7 +161,7 @@ pub(super) async fn probe_kv_key_in_target(
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
     });
-    let plan = with_caller_rls(state, identity, tenant_id, db_id, plan)?;
+    let plan = with_caller_rls(state, identity, tenant_id, db_id, plan).await?;
     let vshard_id =
         nodedb_types::CollectionKey::from_qualified_str(db_id, collection_qualified)?.vshard();
     let resp = dispatch_data_plane_raw(
@@ -207,7 +207,7 @@ pub(super) async fn fetch_kv_source_value(
         surrogate_ceiling: kv_surrogate_ceiling,
         system_time,
     });
-    let plan = with_caller_rls(state, identity, tenant_id, source_db_id, plan)?;
+    let plan = with_caller_rls(state, identity, tenant_id, source_db_id, plan).await?;
     let vshard_id =
         nodedb_types::CollectionKey::from_qualified_str(source_db_id, source_coll_qualified)?
             .vshard();
@@ -228,7 +228,8 @@ pub(super) async fn fetch_kv_source_value(
     Ok(Some(resp.payload.as_ref().to_vec()))
 }
 
-/// Apply the requesting principal's row-level security to a probe plan.
+/// Apply the requesting principal's row-level security, redaction refusal, and
+/// fenced permission-tree filter to a probe plan.
 ///
 /// Copy-up reads a row out of the source collection and writes it into the
 /// clone, where the source's policies no longer govern it. Without this the
@@ -241,7 +242,7 @@ pub(super) async fn fetch_kv_source_value(
 /// probes) — `RequestAuthScope::for_database` stamps it into `$auth.database_id`
 /// in lockstep with the scalar so a database-scoped RLS predicate evaluates
 /// against the database this probe reads, not the caller's session default.
-fn with_caller_rls(
+async fn with_caller_rls(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     tenant_id: TenantId,
@@ -268,6 +269,16 @@ fn with_caller_rls(
         scope.auth(),
         &state.redaction,
     )?;
+    let cache = crate::control::security::auth_fence::permission_view(state, tenant_id).await?;
+    let res = crate::control::planner::rls_injection::inject_permission_tree_for_single_plan(
+        tenant_id.as_u64(),
+        database_id,
+        &mut plan,
+        &cache,
+        scope.auth(),
+    );
+    drop(cache);
+    res?;
     Ok(plan)
 }
 
@@ -337,4 +348,174 @@ pub(super) async fn dispatch_data_plane_raw(
         .ok_or(crate::Error::Dispatch {
             detail: "clone write probe: response channel closed".into(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::bridge::scan_filter::{FilterOp, ScanFilter};
+    use crate::control::security::auth_lease::LeaseTiming;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::control::security::permission_tree::TreeScope;
+    use crate::control::security::permission_tree::types::{PermissionGrant, PermissionTreeDef};
+    use crate::wal::WalManager;
+
+    fn probe_state() -> (Arc<SharedState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("clone-probes.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 16);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+        (state, dir)
+    }
+
+    fn probe_identity(tenant: TenantId, db: DatabaseId) -> AuthenticatedIdentity {
+        AuthenticatedIdentity::new_regular(
+            42,
+            "clone-probe-user",
+            tenant,
+            AuthMethod::Trust,
+            vec![Role::ReadWrite],
+            Some(db),
+            DatabaseSet::Some(smallvec::smallvec![db]),
+        )
+    }
+
+    async fn seed_probe_tree(
+        state: &SharedState,
+        tenant: TenantId,
+        db: DatabaseId,
+        collection: &str,
+        resource: &str,
+    ) {
+        let scope = TreeScope::new(db, tenant.as_u64());
+        let mut cache = state.permission_cache.write().await;
+        cache.register_tree_def(
+            scope.collection(collection),
+            PermissionTreeDef {
+                resource_column: "doc_id".into(),
+                graph_index: format!("{collection}_tree"),
+                permission_table: format!("{collection}_grants"),
+                levels: ["none", "viewer", "commenter", "editor", "owner"]
+                    .iter()
+                    .map(|l| (*l).to_owned())
+                    .collect(),
+                read_level: "viewer".into(),
+                write_level: "editor".into(),
+                delete_level: "owner".into(),
+            },
+        );
+        cache.put_grant(
+            scope,
+            &PermissionGrant {
+                resource_id: resource.into(),
+                grantee: "42".into(),
+                level: "viewer".into(),
+                inherited: false,
+            },
+        );
+        cache.progress_mut().install_reload(&[]);
+    }
+
+    #[tokio::test]
+    async fn with_caller_rls_injects_fenced_permission_tree_into_doc_and_kv_probes() {
+        let tenant = TenantId::new(1);
+        let db = DatabaseId::new(7);
+        let (state, _dir) = probe_state();
+        let identity = probe_identity(tenant, db);
+
+        seed_probe_tree(&state, tenant, db, "docs", "doc_allowed").await;
+        seed_probe_tree(&state, tenant, db, "kv_src", "kv_allowed").await;
+
+        let doc_plan = with_caller_rls(
+            &state,
+            &identity,
+            tenant,
+            db,
+            PhysicalPlan::Document(DocumentOp::PointGet {
+                collection: QualifiedCollection::new(db, "docs"),
+                document_id: "doc_hidden".into(),
+                surrogate: Some(Surrogate::new(1)),
+                pk_bytes: b"doc_hidden".to_vec(),
+                rls_filters: Vec::new(),
+                system_time: SystemTimeScope::Current,
+                valid_at_ms: None,
+            }),
+        )
+        .await
+        .expect("document probe plan must receive permission-tree filter");
+
+        match doc_plan {
+            PhysicalPlan::Document(DocumentOp::PointGet { rls_filters, .. }) => {
+                let filters: Vec<ScanFilter> =
+                    zerompk::from_msgpack(&rls_filters).expect("decode doc filters");
+                assert!(filters.iter().any(|f| {
+                    f.field == "doc_id"
+                        && matches!(f.op, FilterOp::In)
+                        && matches!(&f.value, nodedb_types::Value::Array(vals) if vals.contains(&nodedb_types::Value::String("doc_allowed".into())))
+                }));
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        let kv_plan = with_caller_rls(
+            &state,
+            &identity,
+            tenant,
+            db,
+            PhysicalPlan::Kv(KvOp::Get {
+                collection: QualifiedCollection::new(db, "kv_src"),
+                key: b"k1".to_vec(),
+                rls_filters: Vec::new(),
+                surrogate_ceiling: None,
+                system_time: SystemTimeScope::Current,
+            }),
+        )
+        .await
+        .expect("kv probe plan must receive permission-tree filter");
+
+        match kv_plan {
+            PhysicalPlan::Kv(KvOp::Get { rls_filters, .. }) => {
+                let filters: Vec<ScanFilter> =
+                    zerompk::from_msgpack(&rls_filters).expect("decode kv filters");
+                assert!(filters.iter().any(|f| {
+                    f.field == "doc_id"
+                        && matches!(f.op, FilterOp::In)
+                        && matches!(&f.value, nodedb_types::Value::Array(vals) if vals.contains(&nodedb_types::Value::String("kv_allowed".into())))
+                }));
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        // Lapsed cluster authorization lease fails closed.
+        let timing = LeaseTiming::from_raft(Duration::from_millis(2), Duration::from_millis(1))
+            .expect("timing");
+        assert!(state.authorization_fence.install_timing(timing));
+        let behind = with_caller_rls(
+            &state,
+            &identity,
+            tenant,
+            db,
+            PhysicalPlan::Document(DocumentOp::PointGet {
+                collection: QualifiedCollection::new(db, "docs"),
+                document_id: "doc_allowed".into(),
+                surrogate: Some(Surrogate::new(1)),
+                pk_bytes: b"doc_allowed".to_vec(),
+                rls_filters: Vec::new(),
+                system_time: SystemTimeScope::Current,
+                valid_at_ms: None,
+            }),
+        )
+        .await
+        .expect_err("lapsed cluster lease must fail closed");
+        assert!(matches!(
+            behind,
+            crate::Error::AuthorizationStateBehind { .. }
+        ));
+    }
 }
