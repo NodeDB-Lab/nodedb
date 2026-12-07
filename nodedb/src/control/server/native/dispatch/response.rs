@@ -2,14 +2,19 @@
 
 //! Native response conversion for direct physical operations.
 
+use std::collections::BTreeMap;
+
+use nodedb_physical::physical_plan::KvOp;
+use nodedb_types::Value;
 use nodedb_types::protocol::{NativeResponse, ResponseStatus};
 
 use crate::bridge::envelope::{PhysicalPlan, Response, Status};
 use crate::control::server::response_shape::compose::{ShapeOutcome, shape_response_materialized};
+use crate::control::server::response_shape::kv::kv_schema_for_collection;
 use crate::control::server::response_shape::redaction::QueryRedaction;
 use crate::control::server::response_shape::request::MaterializedShapeRequest;
 use crate::control::server::response_shape::types::{
-    PlanKind, describe_plan, payload_to_dml_outcome,
+    PlanKind, ShapedRows, describe_plan, payload_to_dml_outcome,
 };
 
 use super::{
@@ -60,7 +65,8 @@ pub(crate) async fn data_plane_response_to_native(
     })
     .await
     {
-        Ok(ShapeOutcome::Rows(shaped)) => {
+        Ok(ShapeOutcome::Rows(mut shaped)) => {
+            sync_kv_scan_key_aliases(ctx, plan, &redaction, &mut shaped);
             let (columns, rows) = to_native_columns_rows(&shaped);
             NativeResponse {
                 seq,
@@ -88,5 +94,67 @@ pub(crate) async fn data_plane_response_to_native(
             native
         }
         Err(error) => shape_error_to_native(seq, &error),
+    }
+}
+
+/// Keep `"key"` and the collection's declared primary-key column aligned after
+/// redaction on native `KvScan` rows so neither alias exposes a redacted key.
+fn sync_kv_scan_key_aliases(
+    ctx: &DispatchCtx<'_>,
+    plan: &PhysicalPlan,
+    redaction: &QueryRedaction,
+    shaped: &mut ShapedRows,
+) {
+    let PhysicalPlan::Kv(KvOp::Scan { collection, .. }) = plan else {
+        return;
+    };
+    if redaction.is_inert() {
+        return;
+    }
+    let Some(schema) = kv_schema_for_collection(ctx.state, ctx.tenant_id(), collection) else {
+        return;
+    };
+    let Some(pk) = schema
+        .columns
+        .iter()
+        .find(|c| c.primary_key)
+        .map(|c| c.name.as_str())
+        .filter(|pk| *pk != "key")
+    else {
+        return;
+    };
+    let pk_redacted = redaction.field_has_rule(&ctx.state.redaction, pk);
+    let key_redacted = redaction.field_has_rule(&ctx.state.redaction, "key");
+    if !pk_redacted && !key_redacted {
+        return;
+    }
+
+    let rctx = redaction.ctx(&ctx.state.redaction);
+    for row in &mut shaped.rows {
+        if pk_redacted && !key_redacted {
+            if let Some(masked) = row.get(pk).cloned() {
+                if row.contains_key("key") {
+                    row.insert("key".to_string(), masked);
+                }
+            } else if let Some(raw_key) = row.get("key").cloned() {
+                let mut scratch: BTreeMap<String, Value> =
+                    BTreeMap::from([(pk.to_string(), raw_key)]);
+                rctx.store.apply_flat_row_typed(
+                    rctx.tenant_id,
+                    rctx.roles,
+                    rctx.collections,
+                    &mut scratch,
+                );
+                if let Some(masked) = scratch.remove(pk) {
+                    row.insert("key".to_string(), masked);
+                }
+            }
+        } else if key_redacted
+            && !pk_redacted
+            && let Some(masked) = row.get("key").cloned()
+            && row.contains_key(pk)
+        {
+            row.insert(pk.to_string(), masked);
+        }
     }
 }

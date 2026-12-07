@@ -19,7 +19,7 @@ pub(crate) async fn build_scan(
     let filters = fields.filters.clone().unwrap_or_default();
     let match_pattern = fields.match_pattern.clone();
 
-    Ok(PhysicalPlan::Kv(KvOp::Scan {
+    let plan = PhysicalPlan::Kv(KvOp::Scan {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
         cursor,
         count,
@@ -31,7 +31,20 @@ pub(crate) async fn build_scan(
         surrogate_ceiling: None,
         system_time: SystemTimeScope::Current,
         sync_envelopes: false,
-    }))
+    });
+    // Fail closed at plan construction when the key column (or its declared
+    // primary-key alias) is redacted for the caller's roles.
+    crate::control::planner::redaction_refusal::refuse_redacted_expression_reads(
+        &plan,
+        ctx.tenant_id(),
+        ctx.database_id(),
+        &crate::control::planner::redaction_refusal::RedactionReadCheck {
+            auth: ctx.auth_context(),
+            store: &ctx.state.redaction,
+            catalog: ctx.state.credentials.catalog(),
+        },
+    )?;
+    Ok(plan)
 }
 
 pub(crate) async fn build_expire(
