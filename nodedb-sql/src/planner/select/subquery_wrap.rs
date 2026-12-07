@@ -146,7 +146,7 @@ pub(crate) fn wrap_subquery_joins_filtered(
             right: Box::new(sq.inner_plan),
             on: sq.on,
             join_type: sq.join_type,
-            condition: None,
+            condition: sq.condition,
             limit: None,
             projection: Vec::new(),
             filters: join_filters,

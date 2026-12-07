@@ -136,7 +136,15 @@ fn on_test(join: SubqueryJoin) -> Result<LateralOnSubquery> {
         outer_fields,
         inner_plan,
         join_type,
+        condition,
     } = join;
+    if condition.is_some() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "an expression on the left of IN in the ON clause of LEFT JOIN LATERAL \
+                     is not supported"
+                .into(),
+        });
+    }
     let keys: Vec<(String, String)> = outer_fields
         .into_iter()
         .zip(on.into_iter().map(|(_, inner)| inner))

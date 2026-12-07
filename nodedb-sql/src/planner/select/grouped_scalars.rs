@@ -176,6 +176,7 @@ fn keyed_on_group_rows(join: SubqueryJoin, grouped: &SqlPlan) -> Result<Subquery
         outer_fields,
         inner_plan,
         join_type,
+        condition,
     } = join;
     let on = on
         .into_iter()
@@ -195,6 +196,7 @@ fn keyed_on_group_rows(join: SubqueryJoin, grouped: &SqlPlan) -> Result<Subquery
         outer_fields,
         inner_plan,
         join_type,
+        condition,
     })
 }
 
