@@ -299,7 +299,11 @@ impl NodeDbPgHandler {
 
         // `EXPLAIN TIERS ON <collection>` is a statement of its own, answered
         // by the DDL router below, never a plan of an inner `TIERS ...`.
-        if upper.starts_with("EXPLAIN ") && !upper.starts_with("EXPLAIN TIERS ") {
+        if upper.starts_with("EXPLAIN ")
+            && !upper.starts_with("EXPLAIN TIERS ")
+            && !upper.starts_with("EXPLAIN PERMISSION ")
+            && !upper.starts_with("EXPLAIN SCOPE ")
+        {
             return self.handle_explain(identity, session_id, sql_trimmed).await;
         }
 

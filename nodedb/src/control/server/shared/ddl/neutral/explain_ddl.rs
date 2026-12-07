@@ -40,6 +40,7 @@ pub(crate) const EXPLAIN_PERMISSION_COLUMNS: &[ColumnSpec] = &[
 pub fn explain_permission(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
+    database_id: nodedb_types::DatabaseId,
     parts: &[&str],
 ) -> Result<Vec<DdlResult>, DdlError> {
     // EXPLAIN PERMISSION READ ON orders FOR AUTH USER 'user_123'
@@ -51,7 +52,15 @@ pub fn explain_permission(
     }
     let perm = parts[2];
     let collection = parts[4];
-    let user_id_str = parts.get(7).map(|s| s.trim_matches('\'')).unwrap_or("");
+    let user_token = if parts.len() >= 9
+        && parts[6].eq_ignore_ascii_case("AUTH")
+        && parts[7].eq_ignore_ascii_case("USER")
+    {
+        parts.get(8)
+    } else {
+        parts.get(7)
+    };
+    let user_id_str = user_token.map(|s| s.trim_matches('\'')).unwrap_or("");
 
     // Build a synthetic identity for the target user.
     let target_identity = if let Some(user) = state.credentials.get_user(user_id_str) {
@@ -75,10 +84,11 @@ pub fn explain_permission(
         identity.clone()
     };
 
-    let scope = RequestAuthScope::builder(&target_identity, state.auth_stores()).build()?;
+    let scope = RequestAuthScope::for_database(&target_identity, state.auth_stores(), database_id)?;
     let explanation = crate::control::security::explain::explain_permission(
         perm,
         collection,
+        database_id,
         &target_identity,
         scope.auth(),
         state,
