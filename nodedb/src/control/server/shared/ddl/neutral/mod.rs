@@ -34,6 +34,7 @@ pub mod deferred_effects;
 pub mod dsl;
 pub mod emergency_ddl;
 pub mod estimate_count;
+mod event_targets;
 pub mod explain_ddl;
 pub mod explain_tiers;
 pub mod field_def;

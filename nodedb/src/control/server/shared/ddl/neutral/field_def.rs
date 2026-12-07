@@ -15,9 +15,11 @@
 
 use nodedb_types::DatabaseId;
 
-use crate::control::security::audit::ArcAuditEmitter;
+use crate::control::security::audit::{
+    ArcAuditEmitter, AuditEmitContext, AuditEmitter, AuditEvent,
+};
 use crate::control::security::catalog::types::FieldDefinition;
-use crate::control::security::identity::{AuthenticatedIdentity, Permission};
+use crate::control::security::identity::{AuthenticatedIdentity, Permission, Role};
 use crate::control::server::shared::authorization::authorize_collection;
 use crate::control::server::shared::ddl::sql_parse::{extract_clause, parse_ident_token};
 use crate::control::state::SharedState;
@@ -160,16 +162,7 @@ pub async fn define_event(
 ) -> Result<Vec<DdlResult>, DdlError> {
     use crate::control::security::catalog::types::EventDefinition;
 
-    let parts: Vec<&str> = sql.split_whitespace().collect();
-    if parts.len() < 5 || !parts[3].eq_ignore_ascii_case("ON") {
-        return Err(err(
-            "42601",
-            "syntax: DEFINE EVENT <name> ON <collection> WHEN <condition> THEN <action>",
-        ));
-    }
-
-    let event_name = parse_ident_token(parts[2])?;
-    let collection = parse_ident_token(parts[4])?;
+    let (event_name, collection, when_condition, then_action) = parse_define_event_sql(sql)?;
     let tenant_id = identity.tenant_id;
 
     let audit = ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
@@ -184,25 +177,42 @@ pub async fn define_event(
     )
     .map_err(|error| err("42501", &format!("permission denied: {}", error.resource())))?;
 
-    // Extract WHEN and THEN clauses using the shared keyword parser.
-    let remainder = if sql.len() > parts[..5].iter().map(|p| p.len() + 1).sum::<usize>() {
-        &sql[parts[..5].iter().map(|p| p.len() + 1).sum::<usize>()..]
-    } else {
-        ""
-    };
-    let upper_rem = remainder.to_uppercase();
-    const EVENT_KEYWORDS: &[&str] = &["WHEN", "THEN"];
-
-    let when_condition =
-        extract_clause(&upper_rem, remainder, "WHEN", EVENT_KEYWORDS).unwrap_or_default();
-    let then_action =
-        extract_clause(&upper_rem, remainder, "THEN", EVENT_KEYWORDS).unwrap_or_default();
-
-    if when_condition.is_empty() || then_action.is_empty() {
-        return Err(err(
-            "42601",
-            "DEFINE EVENT requires both WHEN and THEN clauses",
-        ));
+    match super::event_targets::extract_then_targets(&then_action, &collection) {
+        Some(targets) => {
+            for target in targets {
+                if target == collection {
+                    continue;
+                }
+                authorize_collection(
+                    identity,
+                    database_id,
+                    &target,
+                    Permission::Alter,
+                    &state.permissions,
+                    &state.roles,
+                    &audit,
+                )
+                .map_err(|error| {
+                    err("42501", &format!("permission denied: {}", error.resource()))
+                })?;
+            }
+        }
+        None => {
+            if !identity.is_superuser && !identity.has_role(&Role::TenantAdmin) {
+                let msg = "only superuser or tenant_admin can define events whose THEN targets cannot be statically resolved";
+                audit.emit(
+                    AuditEvent::PermissionDenied,
+                    &identity.username,
+                    msg,
+                    AuditEmitContext::new(
+                        Some(tenant_id),
+                        &identity.user_id.to_string(),
+                        &identity.username,
+                    ),
+                );
+                return Err(err("42501", &format!("permission denied: {msg}")));
+            }
+        }
     }
 
     let def = EventDefinition {
@@ -322,4 +332,168 @@ pub async fn remove_event(
         command: "REMOVE EVENT".to_string(),
         rows_affected: None,
     }])
+}
+
+/// Parse `DEFINE EVENT <name> ON <collection> WHEN <condition> THEN <action>`
+/// preserving case inside `<condition>` and `<action>` without splitting
+/// `CASE WHEN ... THEN` inside the action body.
+fn parse_define_event_sql(sql: &str) -> Result<(String, String, String, String), DdlError> {
+    use nodedb_sql::parser::preprocess::lex::{SqlSegment, segments};
+
+    let syntax_err = || {
+        err(
+            "42601",
+            "syntax: DEFINE EVENT <name> ON <collection> WHEN <condition> THEN <action>",
+        )
+    };
+
+    let mut header: Vec<(&str, usize)> = Vec::with_capacity(6);
+    let mut offset = 0usize;
+    'header: for seg in segments(sql) {
+        let seg_str = match seg {
+            SqlSegment::Text(s)
+            | SqlSegment::SingleQuotedString(s)
+            | SqlSegment::QuotedIdent(s)
+            | SqlSegment::LineComment(s)
+            | SqlSegment::BlockComment(s) => s,
+        };
+        let seg_start = offset;
+        offset += seg_str.len();
+        match seg {
+            SqlSegment::LineComment(_) | SqlSegment::BlockComment(_) => {}
+            SqlSegment::SingleQuotedString(_) => {
+                if header.len() < 6 {
+                    return Err(syntax_err());
+                }
+            }
+            SqlSegment::QuotedIdent(ident) => {
+                header.push((ident, offset));
+                if header.len() == 6 {
+                    break 'header;
+                }
+            }
+            SqlSegment::Text(text) => {
+                let bytes = text.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        break;
+                    }
+                    let start = i;
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    header.push((&text[start..i], seg_start + i));
+                    if header.len() == 6 {
+                        break 'header;
+                    }
+                }
+            }
+        }
+    }
+
+    if header.len() < 6
+        || !header[0].0.eq_ignore_ascii_case("DEFINE")
+        || !header[1].0.eq_ignore_ascii_case("EVENT")
+        || !header[3].0.eq_ignore_ascii_case("ON")
+        || !header[5].0.eq_ignore_ascii_case("WHEN")
+    {
+        return Err(syntax_err());
+    }
+
+    let event_name = parse_ident_token(header[2].0)?;
+    let collection = parse_ident_token(header[4].0)?;
+    let after_when = &sql[header[5].1..];
+
+    let mut then_span: Option<(usize, usize)> = None;
+    let mut depth = 0usize;
+    let mut rel_offset = 0usize;
+    'then_scan: for seg in segments(after_when) {
+        let seg_str = match seg {
+            SqlSegment::Text(s)
+            | SqlSegment::SingleQuotedString(s)
+            | SqlSegment::QuotedIdent(s)
+            | SqlSegment::LineComment(s)
+            | SqlSegment::BlockComment(s) => s,
+        };
+        let seg_start = rel_offset;
+        rel_offset += seg_str.len();
+        if let SqlSegment::Text(text) = seg {
+            let bytes = text.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'(' {
+                    depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if b == b')' {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    continue;
+                }
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    if depth == 0 && text[start..i].eq_ignore_ascii_case("THEN") {
+                        then_span = Some((seg_start + start, seg_start + i));
+                        break 'then_scan;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let Some((when_end, then_start)) = then_span else {
+        return Err(err(
+            "42601",
+            "DEFINE EVENT requires both WHEN and THEN clauses",
+        ));
+    };
+
+    let when_condition = after_when[..when_end].trim().to_string();
+    let then_action = after_when[then_start..].trim().to_string();
+    if when_condition.is_empty() || then_action.is_empty() {
+        return Err(err(
+            "42601",
+            "DEFINE EVENT requires both WHEN and THEN clauses",
+        ));
+    }
+
+    Ok((event_name, collection, when_condition, then_action))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_define_event_sql;
+
+    #[test]
+    fn parse_define_event_handles_extra_whitespace_and_case_when() {
+        let sql = "  DEFINE   EVENT  \"MyEv\"  ON  \"SrcColl\"  WHEN  INSERT OR UPDATE  THEN  INSERT INTO dst (id, tag) VALUES ($document_id, CASE WHEN $operation = 'INSERT' THEN 'new' ELSE 'old' END)  ";
+        let (event, coll, when, then) = parse_define_event_sql(sql).expect("valid DEFINE EVENT");
+        assert_eq!(event, "MyEv");
+        assert_eq!(coll, "SrcColl");
+        assert_eq!(when, "INSERT OR UPDATE");
+        assert_eq!(
+            then,
+            "INSERT INTO dst (id, tag) VALUES ($document_id, CASE WHEN $operation = 'INSERT' THEN 'new' ELSE 'old' END)"
+        );
+    }
+
+    #[test]
+    fn parse_define_event_rejects_missing_clauses() {
+        assert!(parse_define_event_sql("DEFINE EVENT bad ON").is_err());
+        assert!(parse_define_event_sql("DEFINE EVENT e ON c WHEN INSERT").is_err());
+        assert!(parse_define_event_sql("DEFINE EVENT e ON c WHEN THEN SELECT 1").is_err());
+        assert!(parse_define_event_sql("DEFINE EVENT e ON c WHEN INSERT THEN   ").is_err());
+    }
 }
