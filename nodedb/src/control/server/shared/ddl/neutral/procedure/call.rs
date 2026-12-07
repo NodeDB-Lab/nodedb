@@ -10,10 +10,15 @@
 use crate::control::planner::procedural::executor::bindings::RowBindings;
 use crate::control::planner::procedural::executor::core::StatementExecutor;
 use crate::control::planner::procedural::executor::fuel::ExecutionBudget;
+use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::catalog::procedure_types::ParamDirection;
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
-use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
+use crate::control::server::shared::authorization::authorize_database;
+use crate::control::server::shared::ddl::sql_parse::{
+    parse_constant_sql_value_with_session, parse_ident_token,
+};
+use crate::control::server::shared::ddl::sql_split::split_values;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -29,6 +34,20 @@ pub async fn call_procedure(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let (name, args) = parse_call(sql)?;
     let tenant_id = identity.tenant_id;
+
+    let audit = ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
+    authorize_database(identity, database_id, &audit)
+        .map_err(|error| DdlError::new("42501", error.resource().to_string()))?;
+    if !state
+        .permissions
+        .check_procedure(identity, database_id, &name, &state.roles, &audit)
+    {
+        return Err(DdlError::new(
+            "42501",
+            format!("permission denied: EXECUTE on procedure '{name}'"),
+        ));
+    }
+
     let catalog = state.credentials.catalog();
 
     let proc = catalog
@@ -55,10 +74,32 @@ pub async fn call_procedure(
         ));
     }
 
-    // Build parameter bindings: param_name → argument value (as SQL literal).
-    let mut param_map = std::collections::HashMap::new();
-    for (param, arg) in in_params.iter().zip(args.iter()) {
-        param_map.insert(param.name.clone(), arg.clone());
+    let current_database = catalog
+        .get_database_name_by_id(database_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "default".to_owned());
+    let session = nodedb_sql::SessionEvalContext::default()
+        .with_current_user(&identity.username)
+        .with_session_user(&identity.username)
+        .with_current_database(current_database);
+    let crs = crate::control::crs_context::crs_context_for(state);
+
+    // Parse every argument as a single constant value and re-render safely.
+    let mut param_map = std::collections::HashMap::with_capacity(in_params.len());
+    for (idx, (param, raw_arg)) in in_params.iter().zip(args.iter()).enumerate() {
+        let value =
+            parse_constant_sql_value_with_session(raw_arg, &crs, &session).map_err(|e| {
+                DdlError::new(
+                    "42804",
+                    format!(
+                        "CALL argument {} for parameter '{}' must be a constant value: {e}",
+                        idx + 1,
+                        param.name
+                    ),
+                )
+            })?;
+        param_map.insert(param.name.clone(), value.to_sql_literal());
     }
     let bindings = RowBindings::with_params(param_map);
 
@@ -83,7 +124,9 @@ pub async fn call_procedure(
         .execute_block_with_budget(&block, &bindings, &mut budget)
         .await
         .map_err(|e| match &e {
-            crate::Error::ReadOnlyTransaction { .. } => DdlError::from_error(&e),
+            crate::Error::ReadOnlyTransaction { .. }
+            | crate::Error::RejectedAuthz { .. }
+            | crate::Error::Ddl(_) => DdlError::from_error(&e),
             _ => DdlError::new("P0001", e.to_string()),
         })?;
     // A procedure runs with no cross-shard origin, so it holds no cross-node
@@ -140,21 +183,20 @@ fn build_out_response(
 
 /// Parse `CALL <name>(arg1, arg2, ...)`.
 ///
-/// Returns (procedure_name, argument_values_as_sql_strings).
+/// Returns `(procedure_name, argument_values_as_sql_strings)`.
 fn parse_call(sql: &str) -> Result<(String, Vec<String>), DdlError> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let trimmed = sql.trim();
 
-    if !trimmed
-        .get(.."CALL ".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CALL "))
-    {
+    let Some(rest) = nodedb_types::strip_prefix_ascii_case_insensitive(trimmed, "CALL") else {
+        return Err(DdlError::new("42601", "expected CALL <procedure>(...)"));
+    };
+    if !rest.chars().next().is_some_and(|c| c.is_ascii_whitespace()) {
         return Err(DdlError::new("42601", "expected CALL <procedure>(...)"));
     }
-    let after_call = trimmed.get("CALL ".len()..).unwrap_or_default().trim();
+    let after_call = rest.trim_start();
 
-    // Find the paren that starts the argument list.
-    let paren_pos = after_call
-        .find('(')
+    // Find the paren that starts the argument list (outside quoted identifiers).
+    let paren_pos = find_call_open_paren(after_call)
         .ok_or_else(|| DdlError::new("42601", "expected '(' after procedure name in CALL"))?;
 
     let name = parse_ident_token(after_call.get(..paren_pos).unwrap_or_default().trim())?;
@@ -163,58 +205,114 @@ fn parse_call(sql: &str) -> Result<(String, Vec<String>), DdlError> {
     let close_paren = find_matching_paren(after_call, paren_pos)
         .ok_or_else(|| DdlError::new("42601", "unmatched '(' in CALL"))?;
 
+    let tail = after_call.get(close_paren + 1..).unwrap_or_default();
+    check_trailing_call_tail(tail)?;
+
     let args_str = after_call
         .get(paren_pos + 1..close_paren)
         .unwrap_or_default();
-    let args = if args_str.trim().is_empty() {
-        Vec::new()
-    } else {
-        split_call_args(args_str)
-    };
+    let args = split_call_args(args_str)?;
 
     Ok((name, args))
 }
 
-/// Split comma-separated arguments, respecting parentheses and string literals.
-fn split_call_args(s: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0i32;
-    let mut in_string = false;
-
-    for ch in s.chars() {
-        if in_string {
-            current.push(ch);
-            if ch == '\'' {
-                in_string = false;
+fn find_call_open_paren(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
             }
             continue;
         }
-        match ch {
-            '\'' => {
-                in_string = true;
-                current.push(ch);
+        if bytes[i] == b'(' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn check_trailing_call_tail(tail: &str) -> Result<(), DdlError> {
+    use nodedb_sql::parser::preprocess::lex::{SqlSegment, segments};
+    let mut seen_semicolon = false;
+    for seg in segments(tail) {
+        match seg {
+            SqlSegment::LineComment(_) | SqlSegment::BlockComment(_) => {}
+            SqlSegment::Text(t) => {
+                for ch in t.chars() {
+                    if ch.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if ch == ';' && !seen_semicolon {
+                        seen_semicolon = true;
+                        continue;
+                    }
+                    return Err(DdlError::new(
+                        "42601",
+                        "unexpected trailing tokens after CALL argument list",
+                    ));
+                }
             }
-            '(' => {
-                depth += 1;
-                current.push(ch);
+            SqlSegment::SingleQuotedString(_) | SqlSegment::QuotedIdent(_) => {
+                return Err(DdlError::new(
+                    "42601",
+                    "unexpected trailing tokens after CALL argument list",
+                ));
             }
-            ')' => {
-                depth -= 1;
-                current.push(ch);
-            }
-            ',' if depth == 0 => {
-                args.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(ch),
         }
     }
-    let last = current.trim().to_string();
-    if !last.is_empty() {
-        args.push(last);
+    Ok(())
+}
+
+/// Split comma-separated arguments, respecting brackets, parens, quotes, and
+/// comments, while refusing empty argument slots or trailing commas.
+fn split_call_args(s: &str) -> Result<Vec<String>, DdlError> {
+    use nodedb_sql::parser::preprocess::lex::{SqlSegment, segments};
+    let has_code = segments(s).into_iter().any(|seg| match seg {
+        SqlSegment::SingleQuotedString(_) | SqlSegment::QuotedIdent(_) => true,
+        SqlSegment::Text(t) => !t.trim().is_empty(),
+        SqlSegment::LineComment(_) | SqlSegment::BlockComment(_) => false,
+    });
+    if !has_code {
+        return Ok(Vec::new());
     }
-    args
+
+    let pieces = split_values(s).map_err(|e| DdlError::new("42601", e))?;
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let tokens = sqlparser::tokenizer::Tokenizer::new(&dialect, s)
+        .tokenize()
+        .map_err(|e| DdlError::new("42601", format!("malformed CALL arguments: {e}")))?;
+    let last_non_ws = tokens.iter().rev().find(|t| {
+        !matches!(
+            t,
+            sqlparser::tokenizer::Token::Whitespace(_) | sqlparser::tokenizer::Token::EOF
+        )
+    });
+    if matches!(last_non_ws, Some(sqlparser::tokenizer::Token::Comma)) {
+        return Err(DdlError::new("42601", "trailing comma in CALL arguments"));
+    }
+
+    let mut args = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        let arg = piece.trim();
+        if arg.is_empty() {
+            return Err(DdlError::new("42601", "empty argument in CALL"));
+        }
+        args.push(arg.to_string());
+    }
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -249,8 +347,22 @@ mod tests {
     }
 
     #[test]
+    fn parse_call_array_and_quoted_parens() {
+        let (_, args) = parse_call("CALL p(ARRAY[1, 2], 'a ) b')").unwrap();
+        assert_eq!(args, vec!["ARRAY[1, 2]", "'a ) b'"]);
+    }
+
+    #[test]
     fn parse_call_with_semicolon() {
         let (name, _) = parse_call("CALL cleanup();").unwrap();
         assert_eq!(name, "cleanup");
+    }
+
+    #[test]
+    fn parse_call_rejects_trailing_sql_and_empty_args() {
+        assert!(parse_call("CALL p(1); DROP TABLE users").is_err());
+        assert!(parse_call("CALL p(1) extra").is_err());
+        assert!(parse_call("CALL p(1,)").is_err());
+        assert!(parse_call("CALL p(, 1)").is_err());
     }
 }
