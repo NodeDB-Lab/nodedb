@@ -21,6 +21,98 @@ use super::read_only::read_only_ddl_error;
 use super::route_tokens::{RouteTokens, mentions};
 use super::sync_wait::confirmed_unless_staged;
 
+#[derive(Clone, Copy)]
+enum Arm {
+    ShowScheduleHistory,
+    ShowSchedule,
+    ShowAlertStatus,
+    ShowAlert,
+    ShowChangeStream,
+    ShowConsumerGroups,
+    ShowPartitions,
+    CommitOffset,
+    CreateTopic,
+    DropTopic,
+    ShowTopic,
+    PublishTo,
+    ConsumeStream,
+    ConsumeTopic,
+    SubscribeTo,
+}
+
+fn classify(sql: &str, upper: &str) -> Option<Arm> {
+    if upper.starts_with("SHOW SCHEDULE HISTORY ") {
+        return Some(Arm::ShowScheduleHistory);
+    }
+    if upper.starts_with("SHOW SCHEDULE") {
+        return Some(Arm::ShowSchedule);
+    }
+    if upper.starts_with("SHOW ALERT STATUS ") {
+        return Some(Arm::ShowAlertStatus);
+    }
+    if upper.starts_with("SHOW ALERT") {
+        return Some(Arm::ShowAlert);
+    }
+    if upper.starts_with("SHOW CHANGE STREAM") {
+        return Some(Arm::ShowChangeStream);
+    }
+    if upper.starts_with("SHOW CONSUMER GROUPS ") {
+        return Some(Arm::ShowConsumerGroups);
+    }
+    if upper.starts_with("SHOW PARTITIONS ") {
+        return Some(Arm::ShowPartitions);
+    }
+    if upper.starts_with("COMMIT OFFSET ") || upper.starts_with("COMMIT OFFSETS ") {
+        return Some(Arm::CommitOffset);
+    }
+    if upper.starts_with("CREATE TOPIC ") {
+        return Some(Arm::CreateTopic);
+    }
+    if upper.starts_with("DROP TOPIC ") {
+        return Some(Arm::DropTopic);
+    }
+    if upper.starts_with("SHOW TOPIC") {
+        return Some(Arm::ShowTopic);
+    }
+    if upper.starts_with("PUBLISH TO ") {
+        return Some(Arm::PublishTo);
+    }
+    if is_consumer_group_read(sql, "STREAM") {
+        return Some(Arm::ConsumeStream);
+    }
+    if is_consumer_group_read(sql, "TOPIC") {
+        return Some(Arm::ConsumeTopic);
+    }
+    if upper.starts_with("SUBSCRIBE TO ") {
+        return Some(Arm::SubscribeTo);
+    }
+    None
+}
+
+fn read_only_command(arm: Arm) -> Option<&'static str> {
+    match arm {
+        Arm::CommitOffset => Some("COMMIT OFFSET"),
+        Arm::CreateTopic => Some("CREATE TOPIC"),
+        Arm::DropTopic => Some("DROP TOPIC"),
+        Arm::PublishTo => Some("PUBLISH"),
+        Arm::ShowScheduleHistory
+        | Arm::ShowSchedule
+        | Arm::ShowAlertStatus
+        | Arm::ShowAlert
+        | Arm::ShowChangeStream
+        | Arm::ShowConsumerGroups
+        | Arm::ShowPartitions
+        | Arm::ShowTopic
+        | Arm::ConsumeStream
+        | Arm::ConsumeTopic
+        | Arm::SubscribeTo => None,
+    }
+}
+
+pub(super) fn recognizes(sql: &str, upper: &str) -> bool {
+    classify(sql, upper).is_some()
+}
+
 pub(super) async fn try_string(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -30,189 +122,91 @@ pub(super) async fn try_string(
     txn_ctx: &DmlTxnCtx<'_>,
     read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
-    // Schedule SHOW. `SHOW SCHEDULE HISTORY <name>` parses into a typed
-    // `AutomationStmt::ShowScheduleHistory` and `SHOW SCHEDULES` into
-    // `AutomationStmt::ShowSchedules`, but the router dispatches both from
-    // the raw token slice by string prefix, before the parse gate (the
-    // `SHOW SCHEDULE` prefix also captures the bare-singular `SHOW SCHEDULE`
-    // input, which parses into no typed variant). The name comes from
-    // `parts.get(3)`.
-    if upper.starts_with("SHOW SCHEDULE HISTORY ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        let name = parts.get(3).copied().unwrap_or("");
-        return Some(schedule::show_schedule_history(
-            state,
-            identity,
-            database_id,
-            name,
-        ));
+    let arm = classify(sql, upper)?;
+    if read_only && let Some(cmd) = read_only_command(arm) {
+        return Some(Err(read_only_ddl_error(cmd)));
     }
-    if upper.starts_with("SHOW SCHEDULE") {
-        return Some(schedule::show_schedules(state, identity, database_id));
-    }
-
-    // Alert SHOW. `SHOW ALERT STATUS <name>` parses into a typed
-    // `AutomationStmt::ShowAlertStatus` and `SHOW ALERTS` into
-    // `AutomationStmt::ShowAlerts`, but the router dispatches both from the
-    // raw token slice by string prefix, before the parse gate (the
-    // `SHOW ALERT` prefix also captures the bare-singular `SHOW ALERT` input,
-    // which parses into `ShowAlerts`). STATUS is checked first, and the name
-    // comes from `parts.get(4)` (name after `ON`).
-    if upper.starts_with("SHOW ALERT STATUS ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        let name = parts.get(4).copied().unwrap_or("");
-        return Some(alert::show_alert_status(state, identity, database_id, name));
-    }
-    if upper.starts_with("SHOW ALERT") {
-        return Some(alert::show_alerts(state, identity, database_id));
-    }
-
-    // Change streams: `SHOW CHANGE STREAM(S)`. This parses into a typed
-    // `StreamViewStmt::ShowChangeStreams`, but the router dispatches it from
-    // the raw SQL by string prefix, before the parse gate (the
-    // `SHOW CHANGE STREAM` prefix captures both the plural
-    // `SHOW CHANGE STREAMS` and the bare-singular input).
-    if upper.starts_with("SHOW CHANGE STREAM") {
-        return Some(change_stream::show_change_streams(
-            state,
-            identity,
-            database_id,
-        ));
-    }
-
-    // Consumer groups: `SHOW CONSUMER GROUPS ON <stream>`, `SHOW PARTITIONS ON
-    // <stream>`, and `COMMIT OFFSET(S) …`. The router dispatches all four by
-    // string prefix from the raw token slice, before the parse gate.
-    // `SHOW CONSUMER GROUPS` parses into a typed
-    // `StreamViewStmt::ShowConsumerGroups`, but string dispatch claims it
-    // before any typed arm runs; `SHOW PARTITIONS` and `COMMIT OFFSET(S)`
-    // parse into no typed variant at all.
-    if upper.starts_with("SHOW CONSUMER GROUPS ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(consumer_group::show_consumer_groups(
-            state,
-            identity,
-            database_id,
-            &parts,
-        ));
-    }
-    // `SHOW PARTITIONS` has two grammars, told apart by the token after
-    // PARTITIONS: `ON <stream>` lists a stream's consumer partitions, and
-    // `FOR <timeseries>` lists a timeseries collection's partitions.
-    if upper.starts_with("SHOW PARTITIONS ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        let form = parts.get(2).copied().unwrap_or_default();
-        if form.eq_ignore_ascii_case("ON") {
-            return Some(consumer_group::show_partitions(
-                state,
-                identity,
-                database_id,
-                &parts,
-            ));
+    Some(match arm {
+        Arm::ShowScheduleHistory => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            let name = parts.get(3).copied().unwrap_or("");
+            schedule::show_schedule_history(state, identity, database_id, name)
         }
-        if form.eq_ignore_ascii_case("FOR") {
-            return Some(timeseries::show_partitions(state, identity, database_id, &parts).await);
+        Arm::ShowSchedule => schedule::show_schedules(state, identity, database_id),
+        Arm::ShowAlertStatus => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            let name = parts.get(4).copied().unwrap_or("");
+            alert::show_alert_status(state, identity, database_id, name)
         }
-        return Some(Err(DdlError::new(
-            "42601",
-            "syntax: SHOW PARTITIONS ON <stream> | SHOW PARTITIONS FOR <timeseries>",
-        )));
-    }
-    if upper.starts_with("COMMIT OFFSET ") || upper.starts_with("COMMIT OFFSETS ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("COMMIT OFFSET")));
+        Arm::ShowAlert => alert::show_alerts(state, identity, database_id),
+        Arm::ShowChangeStream => change_stream::show_change_streams(state, identity, database_id),
+        Arm::ShowConsumerGroups => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            consumer_group::show_consumer_groups(state, identity, database_id, &parts)
         }
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(consumer_group::commit_offset(state, identity, database_id, &parts).await);
-    }
-
-    // Topics: `CREATE TOPIC`, `DROP TOPIC`, `SHOW TOPIC(S)`, and `PUBLISH TO`.
-    // None of these parse into any typed AST variant — the router dispatches
-    // all four by string prefix from the raw token slice / SQL, before the
-    // parse gate. The `SHOW TOPIC` prefix has no trailing space, so it
-    // captures both `SHOW TOPICS` and the bare-singular input.
-    if upper.starts_with("CREATE TOPIC ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("CREATE TOPIC")));
-        }
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(topic::create_topic(state, identity, database_id, &parts, sql).await);
-    }
-    if upper.starts_with("DROP TOPIC ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("DROP TOPIC")));
-        }
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(topic::drop_topic(state, identity, database_id, &parts).await);
-    }
-    if upper.starts_with("SHOW TOPIC") {
-        return Some(topic::show_topics(state, identity, database_id));
-    }
-    if upper.starts_with("PUBLISH TO ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("PUBLISH")));
-        }
-        let result = topic::handle_publish(state, identity, database_id, sql, txn_ctx).await;
-        return Some(confirmed_unless_staged(state, database_id, txn_ctx, result).await);
-    }
-
-    // Stream consumption: `SELECT * FROM STREAM <name> CONSUMER GROUP <group>
-    // [PARTITION <p>] [LIMIT <n>]`. Parses into no typed AST variant — the
-    // router recognizes it by its leading words and the clause after the name,
-    // before
-    // the parse gate.
-    if is_consumer_group_read(sql, "STREAM") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(stream_select::select_from_stream(state, identity, database_id, &parts).await);
-    }
-
-    // Stream/Topic consumption: `SELECT * FROM TOPIC <name> CONSUMER GROUP
-    // <group> [LIMIT <n>]`. Topics use "topic:<name>" buffer keys; the router
-    // rewrites the token slice (TOPIC → STREAM, name → "topic:<name>") and
-    // delegates to the stream-consume handler, before the parse gate.
-    if is_consumer_group_read(sql, "TOPIC") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        if parts.len() < 8
-            || !parts[3].eq_ignore_ascii_case("TOPIC")
-            || !parts[5].eq_ignore_ascii_case("CONSUMER")
-            || !parts[6].eq_ignore_ascii_case("GROUP")
-        {
-            return Some(Err(DdlError::new(
-                "42601",
-                "expected SELECT * FROM TOPIC <topic> CONSUMER GROUP <group>",
-            )));
-        }
-        // The token stays raw. `select_from_stream` decodes the name once,
-        // after the `topic:` prefix.
-        let prefixed_name = format!("topic:{}", parts[4]);
-        let stream_keyword = "STREAM";
-        let mut rewritten = Vec::with_capacity(parts.len());
-        for (i, &p) in parts.iter().enumerate() {
-            match i {
-                3 => rewritten.push(stream_keyword),
-                4 => rewritten.push(prefixed_name.as_str()),
-                _ => rewritten.push(p),
+        Arm::ShowPartitions => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            let form = parts.get(2).copied().unwrap_or_default();
+            if form.eq_ignore_ascii_case("ON") {
+                consumer_group::show_partitions(state, identity, database_id, &parts)
+            } else if form.eq_ignore_ascii_case("FOR") {
+                timeseries::show_partitions(state, identity, database_id, &parts).await
+            } else {
+                Err(DdlError::new(
+                    "42601",
+                    "syntax: SHOW PARTITIONS ON <stream> | SHOW PARTITIONS FOR <timeseries>",
+                ))
             }
         }
-        return Some(
-            stream_select::select_from_stream(state, identity, database_id, &rewritten).await,
-        );
-    }
-
-    // Durable topics: `SUBSCRIBE TO <topic> [GROUP <group>] [SINCE <seq>]`.
-    // Parses into no typed AST variant, so route it before the parse gate.
-    if upper.starts_with("SUBSCRIBE TO ") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(topic_subscribe::subscribe_to(
-            state,
-            identity,
-            database_id,
-            sql,
-            &parts,
-        ));
-    }
-
-    None
+        Arm::CommitOffset => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            consumer_group::commit_offset(state, identity, database_id, &parts).await
+        }
+        Arm::CreateTopic => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            topic::create_topic(state, identity, database_id, &parts, sql).await
+        }
+        Arm::DropTopic => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            topic::drop_topic(state, identity, database_id, &parts).await
+        }
+        Arm::ShowTopic => topic::show_topics(state, identity, database_id),
+        Arm::PublishTo => {
+            let result = topic::handle_publish(state, identity, database_id, sql, txn_ctx).await;
+            confirmed_unless_staged(state, database_id, txn_ctx, result).await
+        }
+        Arm::ConsumeStream => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            stream_select::select_from_stream(state, identity, database_id, &parts).await
+        }
+        Arm::ConsumeTopic => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            if parts.len() < 8
+                || !parts[3].eq_ignore_ascii_case("TOPIC")
+                || !parts[5].eq_ignore_ascii_case("CONSUMER")
+                || !parts[6].eq_ignore_ascii_case("GROUP")
+            {
+                return Some(Err(DdlError::new(
+                    "42601",
+                    "expected SELECT * FROM TOPIC <topic> CONSUMER GROUP <group>",
+                )));
+            }
+            let prefixed_name = format!("topic:{}", parts[4]);
+            let mut rewritten = Vec::with_capacity(parts.len());
+            for (i, &p) in parts.iter().enumerate() {
+                match i {
+                    3 => rewritten.push("STREAM"),
+                    4 => rewritten.push(prefixed_name.as_str()),
+                    _ => rewritten.push(p),
+                }
+            }
+            stream_select::select_from_stream(state, identity, database_id, &rewritten).await
+        }
+        Arm::SubscribeTo => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            topic_subscribe::subscribe_to(state, identity, database_id, sql, &parts)
+        }
+    })
 }
 
 /// `SELECT * FROM <kind> <name> CONSUMER GROUP <group> ...`, where `kind` is

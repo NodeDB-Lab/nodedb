@@ -25,7 +25,7 @@ use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TraceId};
 
 use super::super::atomic_statement::{RoutedStatement, route_http_statement};
-use super::super::graph_statement::try_graph_rows;
+use super::super::neutral_ddl::try_neutral_ddl_rows;
 
 use crate::control::server::shared::request_runner::{
     RunnerError, RunnerRequest, render_request_rows_json, run_stateless,
@@ -95,7 +95,7 @@ pub(super) async fn execute_sql_rpc(
     let tenant_id = identity.tenant_id;
     let emitter = ArcAuditEmitter(Arc::clone(&shared.audit));
     authorize_database(identity, database_id, &emitter).map_err(crate::Error::from)?;
-    // The statement's DDL proposals carry its text. Array DDL is the DDL this route runs.
+    // The statement's DDL proposals carry its redacted text.
     let _audit = crate::control::server::shared::session::audit_context::AuditScope::statement(
         identity,
         sql.trim(),
@@ -133,8 +133,10 @@ pub(super) async fn execute_sql_rpc(
         return Ok(rows_result(render_request_rows_json(&output)));
     }
 
-    if let Some(done) = try_graph_rows(shared, identity, sql, database_id).await {
-        return done.map(rows_result).map_err(WsSqlError::Engine);
+    if let Some(done) = try_neutral_ddl_rows(shared, identity, sql, database_id).await {
+        return done
+            .map(rows_result)
+            .map_err(|e| WsSqlError::Engine(crate::Error::from(e)));
     }
 
     let (clean_sql, scope) = crate::control::server::session_auth::apply_per_query_on_deny(
