@@ -6,7 +6,9 @@
 //!
 //! Errors are the protocol-neutral [`DdlError`].
 
-use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::security::catalog::StoredUser;
+use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity, Role};
+use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
 
@@ -35,21 +37,63 @@ pub(super) fn require_tenant_admin(
     }
 }
 
+/// True when `role` names the built-in superuser role (case-insensitive).
+pub(super) fn is_superuser_role(role: &Role) -> bool {
+    matches!(role, Role::Superuser)
+        || matches!(role, Role::Custom(name) if name.eq_ignore_ascii_case("superuser"))
+}
+
+/// True when `user` carries the superuser authority or role.
+pub(super) fn is_stored_superuser(user: &StoredUser) -> bool {
+    user.is_superuser || user.roles.iter().any(|r| is_superuser_role(&parse_role(r)))
+}
+
 /// Refuse the superuser role unless the caller is superuser. Same rule as
 /// `GRANT superuser`. Returns SQLSTATE 42501.
 pub(super) fn require_superuser_for_role(
     identity: &AuthenticatedIdentity,
     role: &Role,
 ) -> Result<(), DdlError> {
-    let is_su_role = matches!(role, Role::Superuser)
-        || matches!(role, Role::Custom(name) if name.eq_ignore_ascii_case("superuser"));
-    if is_su_role && !identity.is_superuser {
+    if is_superuser_role(role) && !identity.is_superuser {
         return Err(DdlError::new(
             "42501",
             "permission denied: only superuser can assign the superuser role",
         ));
     }
     Ok(())
+}
+
+/// Refuse managing or altering a superuser account unless the caller is superuser.
+pub(super) fn require_superuser_for_target(
+    identity: &AuthenticatedIdentity,
+    target: &StoredUser,
+    action: &str,
+) -> Result<(), DdlError> {
+    if is_stored_superuser(target) && !identity.is_superuser {
+        return Err(DdlError::new(
+            "42501",
+            format!("permission denied: only superuser can {action} a superuser account"),
+        ));
+    }
+    Ok(())
+}
+
+/// True when `identity` authenticates as local account `target_user_id`.
+///
+/// Excludes `AuthMethod::OidcBearer` because external bearer claims do not
+/// prove ownership of a local credential-store account.
+pub(super) fn is_own_account(identity: &AuthenticatedIdentity, target_user_id: u64) -> bool {
+    !matches!(identity.auth_method, AuthMethod::OidcBearer) && identity.user_id == target_user_id
+}
+
+/// Require `username` to resolve to an active user in the caller's tenant
+/// (unless the caller is superuser).
+pub(super) fn require_owner_candidate(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    username: &str,
+) -> Result<(), DdlError> {
+    super::role_checks::visible_user_in_or_missing(state, identity, username).map(|_| ())
 }
 
 /// Parse a role name string into a `Role`.
@@ -96,5 +140,100 @@ pub(super) fn strip_if_exists<'a>(parts: &[&'a str], keyword_count: usize) -> (b
         (true, remaining)
     } else {
         (false, parts.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::TenantId;
+
+    fn dummy_stored_user(user_id: u64, is_superuser: bool, roles: Vec<&str>) -> StoredUser {
+        StoredUser {
+            user_id,
+            username: format!("u_{user_id}"),
+            tenant_id: 1,
+            password_hash: String::new(),
+            scram_salt: Vec::new(),
+            scram_salted_password: Vec::new(),
+            roles: roles.into_iter().map(str::to_string).collect(),
+            is_superuser,
+            is_active: true,
+            is_service_account: false,
+            created_at: 0,
+            updated_at: 0,
+            password_expires_at: 0,
+            must_change_password: false,
+            password_changed_at: 0,
+            default_database_id: 0,
+            accessible_databases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn is_own_account_matches_local_id_and_excludes_oidc_bearer() {
+        let scram = AuthenticatedIdentity::new_regular(
+            42,
+            "alice",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::ReadWrite],
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
+        let oidc = AuthenticatedIdentity::new_regular(
+            42,
+            "alice",
+            TenantId::new(1),
+            AuthMethod::OidcBearer,
+            vec![Role::ReadWrite],
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
+
+        assert!(is_own_account(&scram, 42));
+        assert!(!is_own_account(&scram, 43));
+        assert!(!is_own_account(&oidc, 42));
+    }
+
+    #[test]
+    fn require_superuser_for_target_blocks_tenant_admin() {
+        let su_by_flag = dummy_stored_user(1, true, vec!["readwrite"]);
+        let su_by_role = dummy_stored_user(2, false, vec!["SUPERUSER"]);
+        let regular = dummy_stored_user(3, false, vec!["readwrite"]);
+
+        let ta = AuthenticatedIdentity::new_regular(
+            10,
+            "ta",
+            TenantId::new(1),
+            AuthMethod::ScramSha256,
+            vec![Role::TenantAdmin],
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
+        let su = AuthenticatedIdentity::new_internal_service(
+            1,
+            "nodedb",
+            TenantId::new(0),
+            vec![Role::Superuser],
+            true,
+            None,
+            AuthenticatedIdentity::default_database_set(true),
+        );
+
+        assert_eq!(
+            require_superuser_for_target(&ta, &su_by_flag, "alter")
+                .expect_err("tenant admin cannot alter superuser")
+                .sqlstate,
+            "42501"
+        );
+        assert_eq!(
+            require_superuser_for_target(&ta, &su_by_role, "drop")
+                .expect_err("tenant admin cannot drop superuser")
+                .sqlstate,
+            "42501"
+        );
+        assert!(require_superuser_for_target(&ta, &regular, "alter").is_ok());
+        assert!(require_superuser_for_target(&su, &su_by_flag, "alter").is_ok());
     }
 }

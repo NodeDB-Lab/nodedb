@@ -11,15 +11,60 @@
 use nodedb_sql::ddl_ast::AlterUserOp;
 
 use crate::control::security::audit::AuditEvent;
+use crate::control::security::catalog::StoredUser;
 use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{
-    parse_role, require_superuser_for_role, require_tenant_admin, status,
+    is_own_account, is_stored_superuser, is_superuser_role, parse_role, require_superuser_for_role,
+    require_superuser_for_target, require_tenant_admin, status,
 };
-use super::super::role_checks::visible_user_in_or_missing;
+use super::super::role_checks::{
+    ensure_another_active_superuser, visible_user_in, visible_user_in_or_missing,
+};
 use super::iso8601::parse_iso8601_to_unix;
+
+fn is_admin_identity(identity: &AuthenticatedIdentity) -> bool {
+    identity.is_superuser || identity.has_role(&Role::TenantAdmin)
+}
+
+/// Resolve an `ALTER USER` target when non-admin callers may alter only their
+/// own local account (bound by `user_id`, excluding OIDC bearer sessions), and
+/// non-superusers may never alter a superuser account.
+fn resolve_self_or_admin_target(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    username: &str,
+) -> Result<StoredUser, DdlError> {
+    let target = if is_admin_identity(identity) {
+        visible_user_in_or_missing(state, identity, username)?
+    } else {
+        visible_user_in(state, identity, username)
+            .filter(|u| is_own_account(identity, u.user_id))
+            .ok_or_else(|| {
+                DdlError::new(
+                    "42501",
+                    "permission denied: can only alter your own user, or be superuser/tenant_admin",
+                )
+            })?
+    };
+    require_superuser_for_target(identity, &target, "alter")?;
+    Ok(target)
+}
+
+/// Resolve an `ALTER USER` target for admin-only operations.
+fn resolve_admin_target(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    username: &str,
+    action: &str,
+) -> Result<StoredUser, DdlError> {
+    require_tenant_admin(identity, action)?;
+    let target = visible_user_in_or_missing(state, identity, username)?;
+    require_superuser_for_target(identity, &target, "alter")?;
+    Ok(target)
+}
 
 /// ALTER USER <name> ... — typed dispatch for all AlterUserOp forms.
 pub async fn alter_user(
@@ -35,17 +80,10 @@ pub async fn alter_user(
         ));
     }
 
-    // Users can change their own password; admin required for anything else.
-    let is_self = username == identity.username;
-    let can_alter = is_self || identity.is_superuser || identity.has_role(&Role::TenantAdmin);
-
     match op {
         AlterUserOp::SetPassword { password } => {
-            if !can_alter {
-                return Err(DdlError::new(
-                    "42501",
-                    "permission denied: can only alter your own user, or be superuser/tenant_admin",
-                ));
+            if !is_admin_identity(identity) && password.is_empty() {
+                let _ = resolve_self_or_admin_target(state, identity, username)?;
             }
             if password.is_empty() {
                 return Err(DdlError::new(
@@ -53,7 +91,7 @@ pub async fn alter_user(
                     "password must be a non-empty single-quoted string",
                 ));
             }
-            let base = visible_user_in_or_missing(state, identity, username)?;
+            let base = resolve_self_or_admin_target(state, identity, username)?;
             let stored = state
                 .credentials
                 .prepare_user_update_from(base, Some(password.as_str()), None)
@@ -71,9 +109,6 @@ pub async fn alter_user(
         }
 
         AlterUserOp::SetRole { role } => {
-            if is_self && !identity.is_superuser {
-                return Err(DdlError::new("42501", "cannot change your own role"));
-            }
             require_tenant_admin(identity, "change roles")?;
             if role.is_empty() {
                 return Err(DdlError::new("42601", "expected role name after SET ROLE"));
@@ -81,6 +116,13 @@ pub async fn alter_user(
             let parsed_role: Role = parse_role(role);
             require_superuser_for_role(identity, &parsed_role)?;
             let base = visible_user_in_or_missing(state, identity, username)?;
+            if is_own_account(identity, base.user_id) && !identity.is_superuser {
+                return Err(DdlError::new("42501", "cannot change your own role"));
+            }
+            require_superuser_for_target(identity, &base, "alter")?;
+            if is_stored_superuser(&base) && !is_superuser_role(&parsed_role) {
+                ensure_another_active_superuser(state, username, "demote")?;
+            }
             let tenant_id = crate::types::TenantId::new(base.tenant_id);
             let new_roles = vec![parsed_role.clone()];
             super::super::role_checks::check_user_roles(state, &new_roles, tenant_id)?;
@@ -104,8 +146,7 @@ pub async fn alter_user(
         }
 
         AlterUserOp::MustChangePassword => {
-            require_tenant_admin(identity, "set must_change_password")?;
-            let base = visible_user_in_or_missing(state, identity, username)?;
+            let base = resolve_admin_target(state, identity, username, "set must_change_password")?;
             let stored = state
                 .credentials
                 .prepare_set_must_change_password_from(base, true);
@@ -121,8 +162,7 @@ pub async fn alter_user(
         }
 
         AlterUserOp::PasswordNeverExpires => {
-            require_tenant_admin(identity, "set password expiry")?;
-            let base = visible_user_in_or_missing(state, identity, username)?;
+            let base = resolve_admin_target(state, identity, username, "set password expiry")?;
             let stored = state
                 .credentials
                 .prepare_set_password_expires_at_from(base, 0);
@@ -145,7 +185,7 @@ pub async fn alter_user(
                     format!("invalid ISO-8601 datetime '{iso8601}': {e}"),
                 )
             })?;
-            let base = visible_user_in_or_missing(state, identity, username)?;
+            let base = resolve_admin_target(state, identity, username, "set password expiry")?;
             let stored = state
                 .credentials
                 .prepare_set_password_expires_at_from(base, expires_at);
@@ -169,7 +209,7 @@ pub async fn alter_user(
                 ));
             }
             let expires_at = crate::control::security::time::now_secs() + (*days as u64) * 86400;
-            let base = visible_user_in_or_missing(state, identity, username)?;
+            let base = resolve_admin_target(state, identity, username, "set password expiry")?;
             let stored = state
                 .credentials
                 .prepare_set_password_expires_at_from(base, expires_at);
@@ -186,12 +226,7 @@ pub async fn alter_user(
 
         AlterUserOp::SetDefaultDatabase { db_name } => {
             // Users can set their own default database; admin can set for others.
-            if !can_alter {
-                return Err(DdlError::new(
-                    "42501",
-                    "permission denied: can only alter your own user, or be superuser/tenant_admin",
-                ));
-            }
+            let base = resolve_self_or_admin_target(state, identity, username)?;
             if db_name.is_empty() {
                 return Err(DdlError::new(
                     "42601",
@@ -206,7 +241,6 @@ pub async fn alter_user(
                 .ok_or_else(|| {
                     DdlError::new("42704", format!("database '{db_name}' does not exist"))
                 })?;
-            let base = visible_user_in_or_missing(state, identity, username)?;
             let stored = state
                 .credentials
                 .prepare_set_default_database_from(base, db_id.as_u64());

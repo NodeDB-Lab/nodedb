@@ -274,6 +274,15 @@ impl ApiKeyStore {
             .collect()
     }
 
+    /// List all keys bound to `user_id` (does not return secrets).
+    pub fn list_keys_for_user_id(&self, user_id: u64) -> Vec<ApiKeyRecord> {
+        let keys = self.keys.read();
+        keys.values()
+            .filter(|k| k.user_id == user_id)
+            .cloned()
+            .collect()
+    }
+
     /// List all keys (admin view).
     pub fn list_all_keys(&self) -> Vec<ApiKeyRecord> {
         let keys = self.keys.read();

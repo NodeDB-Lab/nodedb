@@ -25,16 +25,23 @@ use crate::control::state::SharedState;
 use crate::types::TenantId;
 
 use super::super::result::DdlError;
+use super::auth_support::{is_stored_superuser, is_superuser_role};
 
 /// The DDL error for a role refusal, with PostgreSQL's SQLSTATE.
 pub(super) fn refusal(refusal: RoleRefusal) -> DdlError {
     DdlError::new(refusal.sqlstate(), refusal.to_string())
 }
 
+/// Active user entry inside [`RoleView`].
+struct RoleViewUser {
+    roles: Vec<String>,
+    is_superuser: bool,
+}
+
 /// Users and roles as the running statement sees them.
 struct RoleView {
-    /// Active users: name to held role names.
-    users: HashMap<String, Vec<String>>,
+    /// Active users: name to held roles and superuser status.
+    users: HashMap<String, RoleViewUser>,
     /// Custom roles: name to (tenant, parent, empty when none).
     roles: HashMap<String, (u64, String)>,
 }
@@ -49,8 +56,16 @@ impl RoleView {
                 .list_user_details()
                 .into_iter()
                 .map(|user| {
-                    let held = user.roles.iter().map(ToString::to_string).collect();
-                    (user.username, held)
+                    let is_superuser =
+                        user.is_superuser || user.roles.iter().any(is_superuser_role);
+                    let roles = user.roles.iter().map(ToString::to_string).collect();
+                    (
+                        user.username,
+                        RoleViewUser {
+                            roles,
+                            is_superuser,
+                        },
+                    )
                 })
                 .collect(),
             roles: state
@@ -74,14 +89,25 @@ impl RoleView {
     fn overlay(&mut self, entry: &CatalogEntry) {
         match entry {
             CatalogEntry::PutUser(user) if user.is_active => {
-                self.users.insert(user.username.clone(), user.roles.clone());
+                self.users.insert(
+                    user.username.clone(),
+                    RoleViewUser {
+                        roles: user.roles.clone(),
+                        is_superuser: is_stored_superuser(user),
+                    },
+                );
             }
             CatalogEntry::PutUser(user) => {
                 self.users.remove(&user.username);
             }
             CatalogEntry::PutTenantWithAdmin { admin, .. } => {
-                self.users
-                    .insert(admin.username.clone(), admin.roles.clone());
+                self.users.insert(
+                    admin.username.clone(),
+                    RoleViewUser {
+                        roles: admin.roles.clone(),
+                        is_superuser: is_stored_superuser(admin),
+                    },
+                );
             }
             CatalogEntry::DropUser { username } => {
                 self.users.remove(username);
@@ -97,6 +123,35 @@ impl RoleView {
             _ => {}
         }
     }
+}
+
+/// Refuse dropping, deactivating, or demoting `target_username` when no other
+/// active superuser remains in the transaction-aware user view.
+pub(super) fn ensure_another_active_superuser(
+    state: &SharedState,
+    target_username: &str,
+    action: &str,
+) -> Result<(), DdlError> {
+    let view = RoleView::current(state);
+    if !view
+        .users
+        .get(target_username)
+        .is_some_and(|user| user.is_superuser)
+    {
+        return Ok(());
+    }
+    let other_active_superusers = view
+        .users
+        .iter()
+        .filter(|(name, user)| user.is_superuser && name.as_str() != target_username)
+        .count();
+    if other_active_superusers == 0 {
+        return Err(DdlError::new(
+            "55006",
+            format!("cannot {action} '{target_username}': it is the last active superuser"),
+        ));
+    }
+    Ok(())
 }
 
 /// Active user `username` as the running statement sees it: the committed
@@ -244,7 +299,7 @@ pub(super) fn check_role_droppable(state: &SharedState, name: &str) -> Result<()
         name,
         view.users
             .iter()
-            .map(|(user, held)| (user.as_str(), held.as_slice())),
+            .map(|(user, entry)| (user.as_str(), entry.roles.as_slice())),
         view.roles
             .iter()
             .map(|(role, (_, parent))| (role.as_str(), parent.as_str())),

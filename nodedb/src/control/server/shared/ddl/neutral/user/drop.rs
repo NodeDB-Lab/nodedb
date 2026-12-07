@@ -11,11 +11,14 @@
 //! dropped. See [`super::reassign_owned`].
 
 use crate::control::security::audit::AuditEvent;
-use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
-use super::super::auth_support::{require_tenant_admin, status, strip_if_exists};
+use super::super::auth_support::{
+    is_own_account, is_stored_superuser, require_superuser_for_target, require_tenant_admin,
+    status, strip_if_exists,
+};
 use super::reassign_owned::reassign_owned_and_sweep_grants;
 use super::tenant_purge::purge_owned_for_tenant_teardown;
 
@@ -66,7 +69,7 @@ async fn drop_user_inner(
 
     let username = parts[2];
 
-    if username == identity.username {
+    if !matches!(identity.auth_method, AuthMethod::OidcBearer) && username == identity.username {
         return Err(DdlError::new("42501", "cannot drop your own user"));
     }
 
@@ -74,15 +77,9 @@ async fn drop_user_inner(
     // transaction counts, dropped earlier in it does not.
     let visible = super::super::role_checks::visible_user_in(state, identity, username);
 
-    // Look up user's tenant before dropping (for ownership reassignment).
-    let user_tenant = visible
-        .as_ref()
-        .map(|u| crate::types::TenantId::new(u.tenant_id))
-        .unwrap_or(identity.tenant_id);
-
     // Pre-check existence so a DROP USER on a missing user is a
     // clean error that doesn't touch raft.
-    if visible.is_none() {
+    let Some(target) = visible else {
         // `IF EXISTS`: dropping a missing user is a no-op success.
         if if_exists {
             return Ok(status("DROP USER"));
@@ -91,7 +88,15 @@ async fn drop_user_inner(
             "42704",
             format!("user '{username}' does not exist"),
         ));
+    };
+
+    if is_own_account(identity, target.user_id) {
+        return Err(DdlError::new("42501", "cannot drop your own user"));
     }
+    require_superuser_for_target(identity, &target, "drop")?;
+
+    // Look up user's tenant before dropping (for ownership reassignment).
+    let user_tenant = crate::types::TenantId::new(target.tenant_id);
 
     let authoritative_admin = state
         .credentials
@@ -103,6 +108,9 @@ async fn drop_user_inner(
             "55006",
             format!("cannot drop user '{username}': it is the authoritative tenant administrator"),
         ));
+    }
+    if is_stored_superuser(&target) {
+        super::super::role_checks::ensure_another_active_superuser(state, username, "drop")?;
     }
 
     // Reassign every object owned by the user (all owner-bearing

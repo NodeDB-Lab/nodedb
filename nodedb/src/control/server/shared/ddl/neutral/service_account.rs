@@ -64,23 +64,12 @@ pub async fn create_service_account(
 
     let name = parts[3];
 
-    // The name is taken when the statement sees the account: created
-    // earlier in its transaction counts, dropped earlier in it frees it.
-    // `IF NOT EXISTS`: re-creating an existing service account is a no-op.
-    if super::role_checks::visible_user(state, name).is_some() {
-        if if_not_exists {
-            return Ok(status("CREATE SERVICE ACCOUNT"));
-        }
-        return Err(DdlError::new(
-            "42710",
-            format!("user or service account '{name}' already exists"),
-        ));
-    }
-
-    // Parse optional ROLE, TENANT, FOR DATABASE / IN DATABASE.
+    // Parse optional ROLE, TENANT, FOR DATABASE / IN DATABASE before checking
+    // `visible_user` / `IF NOT EXISTS` so superuser-role and tenant-assignment
+    // gates run unconditionally.
     let mut role = Role::ReadWrite;
     let mut tenant_id = identity.tenant_id;
-    let mut accessible_databases: Vec<nodedb_types::id::DatabaseId> = vec![];
+    let mut requested_db_names: Vec<&str> = Vec::new();
     let mut seen_for_database = false;
     let mut seen_for_tenant = false;
     let mut i = 4;
@@ -106,9 +95,7 @@ pub async fn create_service_account(
                 let next_up = parts[i + 1].to_uppercase();
                 match next_up.as_str() {
                     "DATABASE" if i + 2 < parts.len() => {
-                        let db_name = parts[i + 2];
-                        let db_id = resolve_database(state, db_name)?;
-                        accessible_databases = vec![db_id];
+                        requested_db_names = vec![parts[i + 2]];
                         seen_for_database = true;
                         i += 3;
                     }
@@ -131,9 +118,7 @@ pub async fn create_service_account(
                             && parts[i].to_uppercase() == "IN"
                             && parts[i + 1].to_uppercase() == "DATABASE"
                         {
-                            let db_name = parts[i + 2];
-                            let db_id = resolve_database(state, db_name)?;
-                            accessible_databases = vec![db_id];
+                            requested_db_names = vec![parts[i + 2]];
                             seen_for_database = true;
                             i += 3;
                         } else {
@@ -149,9 +134,7 @@ pub async fn create_service_account(
                 }
             }
             "IN" if i + 2 < parts.len() && parts[i + 1].to_uppercase() == "DATABASE" => {
-                let db_name = parts[i + 2];
-                let db_id = resolve_database(state, db_name)?;
-                accessible_databases = vec![db_id];
+                requested_db_names = vec![parts[i + 2]];
                 seen_for_database = true;
                 i += 3;
             }
@@ -159,6 +142,27 @@ pub async fn create_service_account(
                 i += 1;
             }
         }
+    }
+
+    super::auth_support::require_superuser_for_role(identity, &role)?;
+
+    // The name is taken when the statement sees the account: created
+    // earlier in its transaction counts, dropped earlier in it frees it.
+    // `IF NOT EXISTS`: re-creating an existing service account is a no-op.
+    if super::role_checks::visible_user(state, name).is_some() {
+        if if_not_exists {
+            return Ok(status("CREATE SERVICE ACCOUNT"));
+        }
+        return Err(DdlError::new(
+            "42710",
+            format!("user or service account '{name}' already exists"),
+        ));
+    }
+
+    let mut accessible_databases: Vec<nodedb_types::id::DatabaseId> =
+        Vec::with_capacity(requested_db_names.len());
+    for db_name in requested_db_names {
+        accessible_databases.push(resolve_database(state, db_name)?);
     }
 
     // FOR TENANT without IN DATABASE is a syntax error.
@@ -223,7 +227,7 @@ pub async fn drop_service_account(
     let name = parts[3];
 
     // Verify it's actually a service account, as this statement sees it.
-    let user = match super::role_checks::visible_user(state, name) {
+    let user = match super::role_checks::visible_user_in(state, identity, name) {
         Some(u) => u,
         None => {
             // `IF EXISTS`: dropping a missing account is a no-op success.
@@ -236,6 +240,7 @@ pub async fn drop_service_account(
             ));
         }
     };
+    super::auth_support::require_superuser_for_target(identity, &user, "drop")?;
     if !user.is_service_account {
         return Err(DdlError::new(
             "42809",
