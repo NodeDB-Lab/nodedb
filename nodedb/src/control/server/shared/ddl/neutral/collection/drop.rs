@@ -202,6 +202,24 @@ pub async fn drop_collection(
                 ),
             ));
         }
+        let tree_refs =
+            crate::control::server::shared::ddl::neutral::permission_tree::find_active_permission_tree_dependents(
+                catalog,
+                database_id,
+                tenant_id.as_u64(),
+                name,
+            )
+            .map_err(|error| DdlError::from_error(&error))?;
+        if !tree_refs.is_empty() {
+            return Err(err(
+                "2BP01",
+                format!(
+                    "cannot drop collection '{name}': referenced by active permission tree(s) on \
+                     ({}); run ALTER COLLECTION ... DROP PERMISSION_TREE first",
+                    tree_refs.join(", ")
+                ),
+            ));
+        }
         match catalog.get_collection(database_id, tenant_id.as_u64(), name) {
             Ok(Some(coll)) if coll.is_active => {}
             Ok(Some(_)) if purge => {}
