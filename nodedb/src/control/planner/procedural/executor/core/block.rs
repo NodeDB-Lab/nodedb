@@ -75,8 +75,14 @@ impl<'a> StatementExecutor<'a> {
             self.discard_transaction_buffer().await;
 
             let err_str = err.to_string();
+            let err_sqlstate = crate::control::server::pgwire::types::error_to_sqlstate(err).1;
             for handler in handlers {
-                if exception_matches(&handler.condition, &err_str) {
+                let sqlstate_matches = matches!(
+                    &handler.condition,
+                    crate::control::planner::procedural::ast::ExceptionCondition::SqlState(code)
+                        if code == err_sqlstate
+                );
+                if sqlstate_matches || exception_matches(&handler.condition, &err_str) {
                     return self
                         .execute_statements(&handler.body, bindings, budget)
                         .await;

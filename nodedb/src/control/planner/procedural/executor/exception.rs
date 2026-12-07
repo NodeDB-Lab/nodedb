@@ -25,7 +25,14 @@ pub fn exception_matches(condition: &ExceptionCondition, error: &str) -> bool {
                 "NOT_NULL_VIOLATION" => {
                     lower.contains("not null") || lower.contains("null constraint")
                 }
-                "NO_DATA_FOUND" => lower.contains("not found") || lower.contains("no data"),
+                "NO_DATA_FOUND" => {
+                    lower.contains("not found")
+                        || lower.contains("no data")
+                        || lower.contains("no rows")
+                }
+                "TOO_MANY_ROWS" => {
+                    lower.contains("too many rows") || lower.contains("more than one row")
+                }
                 "DIVISION_BY_ZERO" => lower.contains("division by zero"),
                 _ => lower.contains(&name.to_lowercase()),
             }
@@ -71,7 +78,22 @@ mod tests {
         let cond = ExceptionCondition::Named("NO_DATA_FOUND".into());
         assert!(exception_matches(&cond, "document not found"));
         assert!(exception_matches(&cond, "no data returned"));
+        assert!(exception_matches(
+            &cond,
+            "SELECT INTO STRICT returned no rows"
+        ));
         assert!(!exception_matches(&cond, "success"));
+    }
+
+    #[test]
+    fn named_too_many_rows() {
+        let cond = ExceptionCondition::Named("TOO_MANY_ROWS".into());
+        assert!(exception_matches(
+            &cond,
+            "SELECT INTO STRICT returned more than one row"
+        ));
+        assert!(exception_matches(&cond, "query returned too many rows"));
+        assert!(!exception_matches(&cond, "no rows"));
     }
 
     #[test]

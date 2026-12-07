@@ -8,6 +8,7 @@
 //! - `statement`: single-statement dispatch
 //! - `control_flow`: IF/WHILE/LOOP/FOR execution
 //! - `dispatch`: DML dispatch, ASSIGN, RETURN, transaction control
+//! - `local_vars`: local variable bindings, assignments, and AST `SELECT ... INTO`
 //! - `body`: server-run bodies that execute as one transaction
 //! - `route`: local-or-remote placement of a trigger statement
 //! - `outbox`: committing cross-node writes and PUBLISH as redo-record
@@ -21,6 +22,7 @@ mod body;
 mod body_statements;
 mod control_flow;
 mod dispatch;
+mod local_vars;
 mod outbox;
 mod route;
 pub mod sql_literal_concat;

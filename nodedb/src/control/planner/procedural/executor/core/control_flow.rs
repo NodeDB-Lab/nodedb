@@ -39,14 +39,16 @@ impl<'a> StatementExecutor<'a> {
             elsif_branches,
             else_block,
         } = branches;
-        let cond_sql = bindings.substitute(&condition.sql);
+        let effective = self.effective_bindings(bindings);
+        let cond_sql = effective.substitute(&condition.sql);
         if eval::evaluate_condition(self.state, self.tenant_id, &cond_sql).await? {
             return self
                 .execute_statements_flow(then_block, bindings, budget)
                 .await;
         }
         for branch in elsif_branches {
-            let branch_cond = bindings.substitute(&branch.condition.sql);
+            let effective = self.effective_bindings(bindings);
+            let branch_cond = effective.substitute(&branch.condition.sql);
             if eval::evaluate_condition(self.state, self.tenant_id, &branch_cond).await? {
                 return self
                     .execute_statements_flow(&branch.body, bindings, budget)
@@ -70,7 +72,8 @@ impl<'a> StatementExecutor<'a> {
     ) -> crate::Result<Flow> {
         loop {
             budget.consume_iteration()?;
-            let cond_sql = bindings.substitute(&condition.sql);
+            let effective = self.effective_bindings(bindings);
+            let cond_sql = effective.substitute(&condition.sql);
             if !eval::evaluate_condition(self.state, self.tenant_id, &cond_sql).await? {
                 break;
             }
@@ -111,8 +114,9 @@ impl<'a> StatementExecutor<'a> {
             reverse,
             body,
         } = spec;
-        let start_sql = bindings.substitute(&start.sql);
-        let end_sql = bindings.substitute(&end.sql);
+        let effective = self.effective_bindings(bindings);
+        let start_sql = effective.substitute(&start.sql);
+        let end_sql = effective.substitute(&end.sql);
         let start_val = eval::evaluate_int(self.state, self.tenant_id, &start_sql).await?;
         let end_val = eval::evaluate_int(self.state, self.tenant_id, &end_sql).await?;
 
@@ -122,8 +126,10 @@ impl<'a> StatementExecutor<'a> {
             Box::new(start_val..=end_val)
         };
 
+        let _shadow_guard = self.shadow_local_var(var);
         for val in range {
             budget.consume_iteration()?;
+            self.clear_local_var(var);
             let loop_bindings = bindings.with_variable(var, &val.to_string());
             match self
                 .execute_statements_flow(body, &loop_bindings, budget)

@@ -59,6 +59,9 @@ pub struct StatementExecutor<'a> {
     /// `Some` for a server-run body, which refuses COMMIT and ROLLBACK and
     /// commits once at its end. `None` for a stored procedure.
     pub(super) body: Option<AtomicBody>,
+    /// Procedure-local variables (`DECLARE`, `:=`, `SELECT ... INTO`), keyed by
+    /// lowercased variable name and formatted at the `RowBindings` boundary.
+    pub(super) local_vars: Arc<Mutex<HashMap<String, nodedb_types::Value>>>,
     pub(super) out_values: Arc<Mutex<HashMap<String, nodedb_types::Value>>>,
     /// Cross-shard origin context; `Some` only in the Event-Plane trigger fire
     /// path. Gates remote-write dispatch in `execute_sql`.
@@ -140,6 +143,7 @@ impl<'a> StatementExecutor<'a> {
             txn: tokio::sync::Mutex::new(None),
             tx_ctx: Arc::new(Mutex::new(ProcedureTransactionCtx::new())),
             body: None,
+            local_vars: Arc::new(Mutex::new(HashMap::new())),
             out_values: Arc::new(Mutex::new(HashMap::new())),
             cross_shard_origin: None,
             applied_key: None,

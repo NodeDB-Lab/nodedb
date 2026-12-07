@@ -72,6 +72,15 @@ impl RowBindings {
         copy
     }
 
+    /// Create a copy with multiple variable bindings merged in.
+    pub fn with_variables(&self, vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut copy = self.clone();
+        for (name, value) in vars {
+            copy.variables.insert(name.to_lowercase(), value);
+        }
+        copy
+    }
+
     /// Create a copy with replaced NEW row fields (for BEFORE trigger chaining).
     ///
     /// Used when a BEFORE trigger modifies the NEW row and subsequent triggers

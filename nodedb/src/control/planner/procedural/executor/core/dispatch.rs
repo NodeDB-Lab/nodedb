@@ -34,12 +34,14 @@ impl<'a> StatementExecutor<'a> {
     ) -> crate::Result<()> {
         let target_upper = target.to_uppercase();
         if let Some(field_name) = target_upper.strip_prefix("NEW.") {
-            let bound_expr = bindings.substitute(&expr.sql);
+            let effective = self.effective_bindings(bindings);
+            let bound_expr = effective.substitute(&expr.sql);
             let value = eval::evaluate_to_value(self.state, self.tenant_id, &bound_expr).await?;
             let mut guard = self.new_mutations.lock().unwrap_or_else(|p| p.into_inner());
             guard.insert(field_name.to_lowercase(), value);
+            return Ok(());
         }
-        Ok(())
+        self.execute_local_assign(target, expr, bindings).await
     }
 
     // ── RETURN handling ─────────────────────────────────────────────────
@@ -49,7 +51,8 @@ impl<'a> StatementExecutor<'a> {
         expr: &SqlExpr,
         bindings: &RowBindings,
     ) -> crate::Result<()> {
-        let bound_expr = bindings.substitute(&expr.sql);
+        let effective = self.effective_bindings(bindings);
+        let bound_expr = effective.substitute(&expr.sql);
         let value = eval::evaluate_to_value(self.state, self.tenant_id, &bound_expr).await?;
         let mut guard = self.out_values.lock().unwrap_or_else(|p| p.into_inner());
         guard.insert("__return".to_string(), value);
@@ -59,7 +62,11 @@ impl<'a> StatementExecutor<'a> {
     // ── SQL dispatch ────────────────────────────────────────────────────
 
     pub(super) async fn execute_sql(&self, sql: &str, bindings: &RowBindings) -> crate::Result<()> {
-        let bound_sql = fold_literal_string_concat(&bindings.substitute(sql));
+        if let Some(plan) = super::local_vars::parse_select_into(sql)? {
+            return self.execute_select_into(&plan, bindings).await;
+        }
+        let effective = self.effective_bindings(bindings);
+        let bound_sql = fold_literal_string_concat(&effective.substitute(sql));
         if self.identity.is_internal_service() {
             super::body_statements::require_body_statement(&bound_sql, self.tenant_id)?;
         }
@@ -237,7 +244,7 @@ impl<'a> StatementExecutor<'a> {
 
     /// The open transaction, begun now when none is open. A joined body
     /// joins its statement's transaction instead.
-    async fn open_txn<'g>(
+    pub(super) async fn open_txn<'g>(
         &self,
         txn: &'g mut Option<OpenSystemTxn<'a>>,
     ) -> crate::Result<&'g OpenSystemTxn<'a>> {
