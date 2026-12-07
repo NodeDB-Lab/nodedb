@@ -313,10 +313,11 @@ impl NodeDbPgHandler {
             .as_bytes()
             .get(..4)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"LIVE"))
-            && sql_trimmed[4..]
-                .chars()
-                .next()
-                .is_none_or(|c| c.is_whitespace() || c == ';')
+            && sql_trimmed.get(4..).is_some_and(|rest| {
+                rest.chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || c == ';')
+            })
         {
             return self
                 .handle_live_select(identity, session_id, sql_trimmed)
