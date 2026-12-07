@@ -32,6 +32,7 @@ use super::config::KafkaDeliveryConfig;
 use crate::control::state::SharedState;
 use crate::event::cdc::CdcSubscriberScope;
 use crate::event::cdc::consume::{ConsumeParams, consume_for_sink};
+use crate::event::cdc::sink_gate::allow_sink_delivery;
 use crate::event::cdc::sink_owner::{SinkFence, kafka_group, register_sink_groups, sink_lease};
 
 /// Spawn a background Kafka producer task for a change stream.
@@ -127,14 +128,12 @@ pub fn spawn_kafka_task(
                     // The topic is subscribed on behalf of the principal that
                     // created the stream, whose roles the subscription record
                     // carries. Without that record there is no scope to
-                    // evaluate a column redaction policy against, so nothing
-                    // is published.
-                    let Some(mut subscriber) = CdcSubscriberScope::for_stream(
-                        &shared_state,
-                        database_id,
-                        tenant_id,
-                        &stream_name,
-                    ) else {
+                    // evaluate a column redaction policy or delivery gate
+                    // against, so nothing is published.
+                    let Some(stream_def) = shared_state
+                        .stream_registry
+                        .get(database_id, tenant_id, &stream_name)
+                    else {
                         warn!(
                             stream = %stream_name,
                             "Kafka publish: change stream is not registered — \
@@ -142,9 +141,30 @@ pub fn spawn_kafka_task(
                         );
                         continue;
                     };
+                    let mut subscriber = CdcSubscriberScope::for_def(&stream_def);
 
-                    // Begin transaction if configured.
-                    if config.transactional
+                    let mut prepared = Vec::with_capacity(events.events.len());
+                    let mut any_deliverable = false;
+                    for event in &events.events {
+                        if !allow_sink_delivery(&shared_state, &stream_def, event).await {
+                            prepared.push(None);
+                            continue;
+                        }
+                        if let Some(redacted) = subscriber.apply(&shared_state.redaction, event) {
+                            any_deliverable = true;
+                            prepared.push(Some(redacted));
+                        } else {
+                            if let Some(metrics) = &shared_state.system_metrics {
+                                metrics.record_cdc_sink_withheld();
+                            }
+                            prepared.push(None);
+                        }
+                    }
+
+                    // Begin transaction only when at least one event passes
+                    // delivery gates so empty withheld batches never open a txn.
+                    if any_deliverable
+                        && config.transactional
                         && let Err(e) = producer.begin_transaction()
                     {
                         warn!(error = %e, "Kafka begin_transaction failed");
@@ -152,15 +172,13 @@ pub fn spawn_kafka_task(
                     }
 
                     let mut published = 0u32;
-                    // Events the subscriber's rules cover but whose payload
-                    // cannot be rewritten are withheld rather than published in
-                    // the clear. They are still finished with, so the offset
-                    // commit advances past them instead of redelivering them
-                    // forever — hence a count separate from `published`, which
-                    // drives the Kafka transaction.
+                    // Events the subscriber's rules cover or whose policy gate
+                    // fails are withheld rather than published in the clear.
+                    // They are still finished with, so the offset commit
+                    // advances past them instead of redelivering them forever.
                     let mut finished = 0u32;
-                    for event in &events.events {
-                        let Some(event) = subscriber.apply(&shared_state.redaction, event) else {
+                    for event_opt in prepared {
+                        let Some(event) = event_opt else {
                             finished += 1;
                             continue;
                         };

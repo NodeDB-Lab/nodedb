@@ -36,6 +36,12 @@ pub(super) enum WithheldReason {
     UnprovableEntitlement,
     /// A rule covers the collection but the payload is not a stored row map.
     UnreadablePayload,
+    /// Stream creator is inactive, revoked, or no longer holds `Read` access.
+    SinkCreatorDenied,
+    /// Source collection is governed by an active read RLS policy or permission tree.
+    SinkPolicyDenied,
+    /// Collection primary key is redacted for the sink's captured roles.
+    SinkPrimaryKeyRedacted,
 }
 
 /// When each `(tenant, collection, reason)` last warned.

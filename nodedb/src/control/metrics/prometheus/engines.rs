@@ -324,6 +324,12 @@ impl SystemMetrics {
             "Committed transaction messages whose topic was dropped before delivery",
             self.committed_publishes_dropped.load(Ordering::Relaxed),
         );
+        counter(
+            out,
+            "nodedb_cdc_sink_events_withheld_total",
+            "CDC events withheld from webhook or Kafka sink delivery by authorization, policy, or key-redaction gates",
+            self.cdc_sink_events_withheld.load(Ordering::Relaxed),
+        );
 
         // ── Checkpoints ──
         counter(

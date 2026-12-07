@@ -26,11 +26,12 @@ use tracing::{debug, info, trace, warn};
 use crate::control::security::egress::{
     EgressClientOptions, EgressFault, SystemLookup, classify, egress_client,
 };
-use crate::control::security::redaction::RedactionStore;
 use crate::control::state::SharedState;
 use crate::event::cdc::CdcSubscriberScope;
 use crate::event::cdc::event::CdcEvent;
+use crate::event::cdc::sink_gate::allow_sink_delivery;
 use crate::event::cdc::sink_owner::{SinkFence, register_sink_groups, sink_lease, webhook_group};
+use crate::event::cdc::stream_def::ChangeStreamDef;
 
 use super::types::WebhookConfig;
 
@@ -164,9 +165,12 @@ async fn delivery_loop(
                 // The destination is subscribed on behalf of the principal that
                 // created the stream, whose roles the subscription record
                 // carries. Without that record there is no scope to evaluate a
-                // column redaction policy against, so nothing is delivered.
-                let Some(mut subscriber) =
-                    CdcSubscriberScope::for_stream(&state, database_id, tenant_id, &stream_name)
+                // column redaction policy or delivery gate against, so nothing is
+                // delivered.
+                let Some(stream_def) =
+                    state
+                        .stream_registry
+                        .get(database_id, tenant_id, &stream_name)
                 else {
                     warn!(
                         stream = %stream_name,
@@ -176,13 +180,14 @@ async fn delivery_loop(
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 };
+                let mut subscriber = CdcSubscriberScope::for_def(&stream_def);
 
                 // POST each event individually (not batched — simpler retry semantics).
                 let delivered = deliver_batch(BatchDelivery {
+                    state: &state,
                     client: &client,
                     config: &config,
-                    stream_name: &stream_name,
-                    store: &state.redaction,
+                    stream_def: &stream_def,
                     subscriber: &mut subscriber,
                     events: &consume_result.events,
                     fence: &fence,
@@ -262,45 +267,53 @@ async fn delivery_loop(
 
 /// One batch delivery's inputs.
 struct BatchDelivery<'a> {
+    state: &'a SharedState,
     client: &'a reqwest::Client,
     config: &'a WebhookConfig,
-    stream_name: &'a str,
-    store: &'a RedactionStore,
+    stream_def: &'a ChangeStreamDef,
     subscriber: &'a mut CdcSubscriberScope,
     events: &'a [Arc<CdcEvent>],
     fence: &'a SinkFence<'a>,
 }
 
-/// POST a batch, redacting each event for the subscriber first.
+/// POST a batch, gating and redacting each event for the subscriber first.
 ///
 /// Returns how many leading events of the batch this cycle finished with, which
-/// is what the offset commit advances over. An event a rule covers but whose
-/// payload could not be rewritten is skipped rather than POSTed in the clear,
-/// and still counts as finished so the cursor moves past it instead of
-/// redelivering it forever. Delivery stops at the first POST failure, and at
-/// the first POST this node no longer holds the lease for, so the next cycle
-/// or the next owner retries from the last committed offset.
+/// is what the offset commit advances over. An event refused by the sink
+/// policy gate or whose payload could not be rewritten is skipped rather than
+/// POSTed in the clear, and still counts as finished so the cursor moves past
+/// it instead of redelivering it forever. Delivery stops at the first POST
+/// failure, and at the first POST this node no longer holds the lease for, so
+/// the next cycle or the next owner retries from the last committed offset.
 async fn deliver_batch(delivery: BatchDelivery<'_>) -> usize {
     let BatchDelivery {
+        state,
         client,
         config,
-        stream_name,
-        store,
+        stream_def,
         subscriber,
         events,
         fence,
     } = delivery;
     let mut finished = 0usize;
     for event in events {
-        if let Some(event) = subscriber.apply(store, event) {
+        if !allow_sink_delivery(state, stream_def, event).await {
+            finished += 1;
+            continue;
+        }
+        if let Some(event) = subscriber.apply(&state.redaction, event) {
             let target = DeliveryTarget {
                 client,
                 config,
-                stream_name,
+                stream_name: &stream_def.name,
                 fence,
             };
             if !deliver_event(&target, &event).await {
                 break;
+            }
+        } else {
+            if let Some(metrics) = &state.system_metrics {
+                metrics.record_cdc_sink_withheld();
             }
         }
         finished += 1;
