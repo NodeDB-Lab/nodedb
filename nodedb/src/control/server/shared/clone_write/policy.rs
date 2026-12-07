@@ -249,7 +249,7 @@ fn decode_strict_row_value(tuple_bytes: &[u8], schema: &StrictSchema) -> Option<
     if version == 0 || version > schema.version {
         return None;
     }
-    let mut map = HashMap::with_capacity(schema.columns.len());
+    let mut map = HashMap::new();
     if version < schema.version {
         let old_schema = schema.schema_for_version(version);
         let old_decoder = nodedb_strict::TupleDecoder::new(&old_schema);
