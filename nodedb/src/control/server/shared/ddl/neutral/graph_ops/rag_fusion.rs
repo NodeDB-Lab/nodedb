@@ -171,7 +171,12 @@ pub async fn rag_fusion(
         txn_id,
     })
     .await
-    .map_err(|e| DdlError::from_error(&e))?;
+    .map_err(|e| match &e {
+        crate::Error::PolicyUnenforceable { .. } | crate::Error::PlanError { .. } => {
+            ddl_err("0A000", e.to_string())
+        }
+        _ => DdlError::from_error(&e),
+    })?;
 
     record_read_set(
         state,
