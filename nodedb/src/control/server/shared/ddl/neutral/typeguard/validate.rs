@@ -54,6 +54,20 @@ pub async fn validate_typeguard(
             super::parse::err("42P01", &format!("collection '{coll_name}' not found"))
         })?;
 
+    let qualified_coll = nodedb_types::QualifiedCollection::new(database_id, &coll_name);
+    if state
+        .redaction
+        .has_any_rule_for_collection_any_role(tenant_id.as_u64(), qualified_coll.as_str())
+    {
+        return Err(super::parse::err(
+            "42501",
+            &format!(
+                "permission denied: VALIDATE TYPEGUARD on '{coll_name}' is refused while any \
+                 role holds a redaction rule on it"
+            ),
+        ));
+    }
+
     let columns = ColumnSpec::names(VALIDATE_TYPEGUARD_COLUMNS);
 
     if coll.type_guards.is_empty() {

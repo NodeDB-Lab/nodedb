@@ -93,6 +93,15 @@ pub async fn create_materialized_view(
         }
     }
 
+    crate::control::planner::redaction_refusal::refuse_redacted_view_sources(
+        &state.redaction,
+        tenant_id.as_u64(),
+        database_id,
+        &source,
+        &query_sql,
+    )
+    .map_err(|error| DdlError::from_error(&error))?;
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -231,7 +240,9 @@ async fn create_streaming_mv(
     // definition is proposed, so nothing is ever maintained from it. A wildcard
     // stream names no single source collection, so its columns are matched
     // across the tenant instead of passing unchecked.
-    let source_collection = (!source_def.is_wildcard()).then_some(source_def.collection.as_str());
+    let qualified_source = (!source_def.is_wildcard())
+        .then(|| nodedb_types::QualifiedCollection::new(database_id, &source_def.collection));
+    let source_collection = qualified_source.as_ref().map(|q| q.as_str());
     crate::control::planner::redaction_refusal::refuse_redacted_streaming_mv(
         &state.redaction,
         tenant_id,
