@@ -52,6 +52,12 @@ pub async fn refresh_materialized_view(
             statement: "REFRESH MATERIALIZED VIEW".into(),
         }));
     }
+    crate::control::server::shared::ddl::neutral::object_permission::require_create_permission(
+        state,
+        identity,
+        database_id,
+        "refresh materialized views",
+    )?;
     let name = parse_refresh_target(sql)?;
     let tenant_id = identity.tenant_id;
 
@@ -71,6 +77,15 @@ pub async fn refresh_materialized_view(
             }
         }
     };
+
+    crate::control::planner::redaction_refusal::refuse_redacted_view_sources(
+        &state.redaction,
+        tenant_id.as_u64(),
+        database_id,
+        &view.source,
+        &view.query_sql,
+    )
+    .map_err(|error| DdlError::from_error(&error))?;
 
     // 1) Run the stored SELECT and collect every row.
     let rows = execute_select(state, identity, database_id, &view.query_sql).await?;
