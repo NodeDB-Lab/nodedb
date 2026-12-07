@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn without_replacement_shuffles_when_count_equals_n_and_ignores_extreme_skew_cutoff() {
-        // Extreme skew where rejection sampling previously stalled at count*20.
+        // Extreme skew where rejection sampling can stall at count*20.
         let weights = vec![1_000_000.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
         let table = AliasTable::new(&weights).unwrap();
         let mut rng = SeedableRng::from_seed_str("extreme-skew");

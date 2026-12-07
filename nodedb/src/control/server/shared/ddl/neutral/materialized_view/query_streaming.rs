@@ -14,7 +14,6 @@ use crate::control::security::identity::{AuthenticatedIdentity, Permission};
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::server::shared::authorization::authorize_collection;
 use crate::control::state::SharedState;
-use crate::event::streaming_mv::group_key::decode_group_key;
 use crate::types::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
@@ -91,16 +90,11 @@ pub fn try_query_streaming_mv(
     columns.push("finalized".to_string());
 
     let mut rows: Vec<Map<String, JsonValue>> = Vec::with_capacity(results.len());
-    for (key_bytes, agg_vals, finalized) in results {
+    for (key, agg_vals, finalized) in results {
         let mut row = Map::new();
-        let decoded_keys = decode_group_key(&key_bytes, num_group_cols);
         for (i, col) in mv_state.group_by_columns.iter().enumerate() {
-            let v = decoded_keys
-                .get(i)
-                .and_then(|opt| opt.as_ref())
-                .map(|s| JsonValue::String(s.clone()))
-                .unwrap_or(JsonValue::Null);
-            row.insert(col.clone(), v);
+            let v = key.splitn(num_group_cols, ':').nth(i).unwrap_or("");
+            row.insert(col.clone(), JsonValue::String(v.to_string()));
         }
         for (i, agg) in mv_state.aggregates.iter().enumerate() {
             let val = agg_vals
