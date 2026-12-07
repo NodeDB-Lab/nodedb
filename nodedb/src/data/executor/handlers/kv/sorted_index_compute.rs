@@ -43,7 +43,7 @@ pub(in crate::data::executor) fn build_sorted_index_def(
         window_end_ms,
     } = params;
 
-    let columns: Vec<SortColumn> = sort_columns
+    let mut columns: Vec<SortColumn> = sort_columns
         .iter()
         .map(|(name, dir)| SortColumn {
             name: name.clone(),
@@ -63,20 +63,19 @@ pub(in crate::data::executor) fn build_sorted_index_def(
         _ => WindowConfig::none(),
     };
 
-    let encoder = SortKeyEncoder::new(columns);
-
-    // Validate: if windowed, the timestamp column must be in the sort key columns.
+    // Append the window timestamp column as a trailing encoder column when it
+    // is not already one of the primary sort columns.
     if !window.is_unwindowed() {
         let ts_col = &window.timestamp_column;
-        let has_ts = encoder.columns().iter().any(|c| c.name == *ts_col);
-        if !has_ts {
-            return Err(ErrorCode::RejectedPrevalidation {
-                reason: format!(
-                    "WINDOW timestamp column '{ts_col}' must be one of the sort columns"
-                ),
+        if !columns.iter().any(|c| c.name == *ts_col) {
+            columns.push(SortColumn {
+                name: ts_col.clone(),
+                direction: SortDirection::Asc,
             });
         }
     }
+
+    let encoder = SortKeyEncoder::new(columns);
 
     Ok(SortedIndexDef {
         name: index_name.to_string(),
@@ -111,9 +110,9 @@ mod tests {
     }
 
     #[test]
-    fn custom_window_missing_timestamp_column_is_rejected() {
+    fn custom_window_appends_missing_timestamp_column_to_encoder() {
         let sort_columns = vec![("score".to_string(), "DESC".to_string())];
-        let err = build_sorted_index_def(BuildSortedIndexDefParams {
+        let def = build_sorted_index_def(BuildSortedIndexDefParams {
             collection: "players",
             index_name: "lb",
             sort_columns: &sort_columns,
@@ -123,13 +122,14 @@ mod tests {
             window_start_ms: 1_000,
             window_end_ms: 2_000,
         })
-        .expect_err("must reject missing timestamp column");
-        match err {
-            ErrorCode::RejectedPrevalidation { reason } => {
-                assert!(reason.contains("updated_at"));
-            }
-            other => panic!("expected RejectedPrevalidation, got {other:?}"),
-        }
+        .expect("must append missing timestamp column");
+        let names: Vec<&str> = def
+            .encoder
+            .columns()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["score", "updated_at"]);
     }
 
     #[test]

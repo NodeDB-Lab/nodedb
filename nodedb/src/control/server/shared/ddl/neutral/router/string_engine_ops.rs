@@ -113,11 +113,7 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
     if upper.starts_with("SELECT RANK(") || upper.starts_with("SELECT RANK (") {
         return Some(Arm::Rank);
     }
-    if upper.starts_with("SELECT TOPK(")
-        || upper.starts_with("SELECT TOPK (")
-        || upper.starts_with("SELECT * FROM TOPK(")
-        || upper.starts_with("SELECT * FROM TOPK (")
-    {
+    if is_sorted_index_topk(sql) {
         return Some(Arm::TopK);
     }
     if upper.starts_with("SELECT SORTED_COUNT(") || upper.starts_with("SELECT SORTED_COUNT (") {
@@ -204,8 +200,6 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
     }
     if upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT(")
         || upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT (")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT(")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT (")
     {
         return Some(Arm::ChunkText);
     }
@@ -405,14 +399,33 @@ fn crdt_transaction_error() -> DdlError {
     DdlError::from_error(&crate::Error::CrdtApplyForbiddenInTransaction)
 }
 
-/// `SELECT * FROM RANGE(<index>, <min>, <max>)`, the sorted-index range read.
+/// `SELECT <cols> FROM TOPK(<index>, <k>)` or `SELECT TOPK(<index>, <k>)`.
+pub(super) fn is_sorted_index_topk(sql: &str) -> bool {
+    if !mentions(sql, "TOPK") {
+        return false;
+    }
+    let tokens = RouteTokens::new(sql);
+    tokens.leads_with(&["SELECT", "TOPK", "("]) || is_select_from_tvf(&tokens, "TOPK")
+}
+
+/// `SELECT <cols> FROM RANGE(<index>, <min>, <max>)`, the sorted-index range read.
 /// A top-level `BETWEEN` marks a standard SQL range instead.
 pub(super) fn is_sorted_index_range(sql: &str) -> bool {
     if !mentions(sql, "RANGE") {
         return false;
     }
     let tokens = RouteTokens::new(sql);
-    tokens.leads_with(&["SELECT", "*", "FROM", "RANGE", "("]) && !tokens.has_word_from(0, "BETWEEN")
+    is_select_from_tvf(&tokens, "RANGE") && !tokens.has_word_from(0, "BETWEEN")
+}
+
+fn is_select_from_tvf(tokens: &RouteTokens, fn_name: &str) -> bool {
+    if !tokens.leads_with(&["SELECT"]) {
+        return false;
+    }
+    let Some(from_idx) = tokens.top_level_word_from(1, "FROM") else {
+        return false;
+    };
+    tokens.phrase_at(from_idx + 1, &[fn_name, "("])
 }
 
 /// `CONVERT COLLECTION <name> TO <target>`, or `CONVERT <name> TO <target>`,

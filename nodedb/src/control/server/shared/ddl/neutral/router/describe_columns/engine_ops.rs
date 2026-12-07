@@ -8,7 +8,7 @@ use super::super::super::{
     chunk_text, continuous_agg, estimate_count, explain_tiers, kv_atomic, kv_sorted_index,
     last_value, materialized_view, rate_gate, retention_policy, show_changes, weighted_pick,
 };
-use super::super::string_engine_ops::is_sorted_index_range;
+use super::super::string_engine_ops::{is_sorted_index_range, is_sorted_index_topk};
 
 pub(super) fn describe(sql: &str, upper: &str) -> Option<&'static [ColumnSpec]> {
     if upper.starts_with("SELECT * FROM WEIGHTED_PICK(")
@@ -28,12 +28,8 @@ pub(super) fn describe(sql: &str, upper: &str) -> Option<&'static [ColumnSpec]> 
     if upper.starts_with("SELECT RANK(") || upper.starts_with("SELECT RANK (") {
         return Some(kv_sorted_index::RANK_COLUMNS);
     }
-    if upper.starts_with("SELECT TOPK(")
-        || upper.starts_with("SELECT TOPK (")
-        || upper.starts_with("SELECT * FROM TOPK(")
-        || upper.starts_with("SELECT * FROM TOPK (")
-    {
-        return Some(kv_sorted_index::RANKED_KEYS_COLUMNS);
+    if is_sorted_index_topk(sql) {
+        return Some(kv_sorted_index::describe_ranked_columns(sql, "TOPK"));
     }
     if upper.starts_with("SELECT SORTED_COUNT(") || upper.starts_with("SELECT SORTED_COUNT (") {
         return Some(kv_sorted_index::SORTED_COUNT_COLUMNS);
@@ -42,7 +38,7 @@ pub(super) fn describe(sql: &str, upper: &str) -> Option<&'static [ColumnSpec]> 
         return Some(kv_atomic::TRANSFER_COLUMNS);
     }
     if is_sorted_index_range(sql) {
-        return Some(kv_sorted_index::RANKED_KEYS_COLUMNS);
+        return Some(kv_sorted_index::describe_ranked_columns(sql, "RANGE"));
     }
     if upper.starts_with("SELECT KV_INCR(") || upper.starts_with("SELECT KV_INCR (") {
         return Some(kv_atomic::KV_INCR_COLUMNS);
@@ -76,8 +72,6 @@ pub(super) fn describe(sql: &str, upper: &str) -> Option<&'static [ColumnSpec]> 
     }
     if upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT(")
         || upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT (")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT(")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT (")
     {
         return Some(chunk_text::EXECUTE_CHUNK_TEXT_COLUMNS);
     }

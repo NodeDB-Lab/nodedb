@@ -104,20 +104,7 @@ pub(super) fn parse_index_tail(
         }
     };
 
-    if window.window_type != "none"
-        && !sort_columns
-            .iter()
-            .any(|(name, _)| *name == window.timestamp_column)
-    {
-        return Err(ddl_err(
-            "42601",
-            format!(
-                "WINDOW timestamp column '{}' must be one of the sort columns",
-                window.timestamp_column
-            ),
-        ));
-    }
-
+    let _ = sort_columns;
     Ok(IndexTail { key_column, window })
 }
 
@@ -395,15 +382,15 @@ mod tests {
     }
 
     #[test]
-    fn window_timestamp_column_must_be_a_sort_column() {
-        let err = parse_index_tail(
+    fn window_timestamp_column_may_be_outside_sort_columns() {
+        let tail = parse_index_tail(
             "KEY player_id WINDOW DAILY ON updated_at",
             &cols(&["score"]),
         )
-        .expect_err("not a sort column");
-        let (state, message) = sqlstate_and_message(err);
-        assert_eq!(state, "42601");
-        assert!(message.contains("updated_at"), "{message}");
+        .expect("non-sort timestamp column should parse");
+        assert_eq!(tail.key_column, "player_id");
+        assert_eq!(tail.window.window_type, "daily");
+        assert_eq!(tail.window.timestamp_column, "updated_at");
     }
 
     #[test]

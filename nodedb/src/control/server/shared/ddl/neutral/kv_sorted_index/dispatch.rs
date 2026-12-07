@@ -240,6 +240,15 @@ pub(crate) const RANKED_KEYS_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::new("key", DdlColType::Text),
 ];
 
+/// Projected column specs for `SELECT key FROM TOPK/RANGE(...)`.
+pub(crate) const KEY_ONLY_COLUMNS: &[ColumnSpec] = &[ColumnSpec::new("key", DdlColType::Text)];
+
+/// Projected column specs for `SELECT key, rank FROM TOPK/RANGE(...)`.
+pub(crate) const KEY_RANK_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec::new("key", DdlColType::Text),
+    ColumnSpec::new("rank", DdlColType::Text),
+];
+
 /// A read's reply as a single-row JSON response.
 pub(super) fn respond_json(resp: &Response, col_name: &str) -> Vec<DdlResult> {
     let payload_text = crate::data::executor::response_codec::decode_payload_to_json(&resp.payload);
@@ -259,6 +268,7 @@ pub(super) fn respond_rows(
     database_id: DatabaseId,
     collection: &str,
     resp: &Response,
+    projection: Option<&[&str]>,
 ) -> Result<Vec<DdlResult>, DdlError> {
     let rows_json = decode_rows(&resp.payload)?;
     let gate =
@@ -270,6 +280,10 @@ pub(super) fn respond_rows(
         identity.tenant_id,
         collection,
     );
+    let selected: Vec<&str> = match projection {
+        Some(cols) => cols.to_vec(),
+        None => vec!["rank", "key"],
+    };
 
     let mut rows = Vec::with_capacity(rows_json.len());
     for row_json in &rows_json {
@@ -286,13 +300,19 @@ pub(super) fn respond_rows(
             declared_pk.as_deref(),
         );
         let mut row = Map::new();
-        row.insert("rank".to_string(), JsonValue::String(rank));
-        row.insert("key".to_string(), masked_key);
+        for &col in &selected {
+            let val = if col == "rank" {
+                JsonValue::String(rank.clone())
+            } else {
+                masked_key.clone()
+            };
+            row.insert(col.to_string(), val);
+        }
         rows.push(row);
     }
 
     Ok(vec![DdlResult::Rows(ShapedRows::text_rows(
-        ColumnSpec::names(RANKED_KEYS_COLUMNS),
+        selected.into_iter().map(str::to_string).collect(),
         rows,
     ))])
 }

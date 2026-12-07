@@ -30,7 +30,7 @@ pub(crate) const EXECUTE_CHUNK_TEXT_COLUMNS: &[ColumnSpec] = &[
 /// delegates to `nodedb_query::chunk_text`, and returns a shaped result set.
 pub fn execute_chunk_text(sql: &str) -> Result<Vec<DdlResult>, DdlError> {
     // Extract the parenthesized args from NDB_CHUNK_TEXT(...).
-    let fn_pos = find_ascii_case_insensitive(sql, "NDB_CHUNK_TEXT(")
+    let fn_pos = find_ascii_case_insensitive(sql, "NDB_CHUNK_TEXT")
         .ok_or_else(|| err("42601", "expected NDB_CHUNK_TEXT(...)"))?;
     let paren_start = fn_pos
         + sql
@@ -68,9 +68,10 @@ pub fn execute_chunk_text(sql: &str) -> Result<Vec<DdlResult>, DdlError> {
         for arg in &args {
             if let Some((key, val)) = arg.split_once("=>") {
                 let key = key.trim().to_lowercase();
-                let val = val.trim().trim_matches('\'').trim_matches('"');
+                let raw_val = val.trim();
+                let val = raw_val.trim_matches('\'').trim_matches('"');
                 match key.as_str() {
-                    "text" => text_val = val.to_string(),
+                    "text" => text_val = parse_sql_string_literal(raw_val)?,
                     "chunk_size" => {
                         chunk_size = val
                             .parse()
@@ -99,11 +100,7 @@ pub fn execute_chunk_text(sql: &str) -> Result<Vec<DdlResult>, DdlError> {
                 "NDB_CHUNK_TEXT requires at least (text, chunk_size)",
             ));
         }
-        text_val = args[0]
-            .trim()
-            .trim_matches('\'')
-            .trim_matches('"')
-            .to_string();
+        text_val = parse_sql_string_literal(args[0].trim())?;
         chunk_size = args[1]
             .trim()
             .parse()
@@ -163,6 +160,20 @@ fn err(sqlstate: &str, message: &str) -> DdlError {
     DdlError::new(sqlstate, message)
 }
 
+/// Require a single-quoted SQL string literal for `NDB_CHUNK_TEXT`'s text argument.
+fn parse_sql_string_literal(raw: &str) -> Result<String, DdlError> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return Ok(trimmed[1..trimmed.len() - 1].replace("''", "'"));
+    }
+    Err(err(
+        "42601",
+        &format!(
+            "NDB_CHUNK_TEXT text argument must be a single-quoted string literal, got '{trimmed}'"
+        ),
+    ))
+}
+
 /// Split a comma-separated argument string, respecting single-quoted strings.
 fn split_args_respecting_quotes(s: &str) -> Vec<String> {
     let mut args = Vec::new();
@@ -189,4 +200,28 @@ fn split_args_respecting_quotes(s: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unquoted_identifier_text_argument_is_rejected() {
+        let err = execute_chunk_text("SELECT * FROM NDB_CHUNK_TEXT(body, 6)")
+            .expect_err("unquoted column name must be rejected");
+        assert_eq!(err.sqlstate, "42601");
+
+        let named_err =
+            execute_chunk_text("SELECT * FROM NDB_CHUNK_TEXT(text => body, chunk_size => 6)")
+                .expect_err("unquoted named text argument must be rejected");
+        assert_eq!(named_err.sqlstate, "42601");
+    }
+
+    #[test]
+    fn quoted_string_literal_with_space_before_paren_chunks() {
+        let res = execute_chunk_text("SELECT * FROM NDB_CHUNK_TEXT ('alpha beta', 5)")
+            .expect("quoted literal should chunk");
+        assert_eq!(res.len(), 1);
+    }
 }

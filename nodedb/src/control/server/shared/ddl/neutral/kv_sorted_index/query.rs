@@ -118,7 +118,8 @@ pub async fn select_rank(
     Ok(respond_json(&response, RANK_COLUMNS[0].name))
 }
 
-/// Handle `SELECT * FROM TOPK(index_name, k)` or `SELECT TOPK(index_name, k)`
+/// Handle `SELECT * FROM TOPK(index_name, k)`, `SELECT key FROM TOPK(...)`,
+/// or `SELECT TOPK(index_name, k)`.
 pub async fn select_topk(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -126,6 +127,7 @@ pub async fn select_topk(
     sql: &str,
     txn_ctx: &DmlTxnCtx<'_>,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    let projection = parse_ranked_projection(sql, "TOPK")?;
     let args = parse_function_args(sql)?;
     if args.len() < 2 {
         return Err(ddl_err(
@@ -147,10 +149,14 @@ pub async fn select_topk(
     let read = SortedIndexRead::TopK { k };
     let (collection, _, response) =
         run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
-    respond_rows(state, identity, database_id, &collection, &response)
+    respond_rows(
+        state, identity, database_id, &collection, &response,
+        projection.as_deref(),
+    )
 }
 
-/// Handle `SELECT * FROM RANGE(index_name, score_min, score_max)`
+/// Handle `SELECT * FROM RANGE(index_name, score_min, score_max)` or projected
+/// columns from `RANGE(...)`.
 pub async fn select_range(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -158,6 +164,7 @@ pub async fn select_range(
     sql: &str,
     txn_ctx: &DmlTxnCtx<'_>,
 ) -> Result<Vec<DdlResult>, DdlError> {
+    let projection = parse_ranked_projection(sql, "RANGE")?;
     let args = parse_function_args(sql)?;
     if args.len() < 3 {
         return Err(ddl_err(
@@ -175,7 +182,10 @@ pub async fn select_range(
     };
     let (collection, _, response) =
         run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
-    respond_rows(state, identity, database_id, &collection, &response)
+    respond_rows(
+        state, identity, database_id, &collection, &response,
+        projection.as_deref(),
+    )
 }
 
 /// Handle `SELECT SORTED_COUNT(index_name)`
@@ -207,4 +217,101 @@ pub async fn select_sorted_count(
     )
     .await?;
     Ok(respond_json(&response, SORTED_COUNT_COLUMNS[0].name))
+}
+
+/// Parse the projection list of `SELECT <cols> FROM TOPK/RANGE(...)`.
+/// Returns `Ok(None)` for `SELECT TOPK(...)` or `SELECT * FROM ...`.
+pub(crate) fn parse_ranked_projection(
+    sql: &str,
+    fn_name: &str,
+) -> Result<Option<Vec<&'static str>>, DdlError> {
+    let trimmed = sql.trim();
+    let Some(after_select) = nodedb_types::strip_prefix_ascii_case_insensitive(trimmed, "SELECT")
+    else {
+        return Ok(None);
+    };
+    let after_select = after_select.trim_start();
+    let Some(from_pos) = find_from_keyword(after_select) else {
+        return Ok(None);
+    };
+    let select_list = after_select[..from_pos].trim();
+    if select_list == "*" {
+        return Ok(None);
+    }
+    let mut cols = Vec::new();
+    for raw in select_list.split(',') {
+        let item = raw.trim().trim_matches('"');
+        if item == "*" {
+            cols.push("rank");
+            cols.push("key");
+        } else if item.eq_ignore_ascii_case("rank") {
+            cols.push("rank");
+        } else if item.eq_ignore_ascii_case("key") {
+            cols.push("key");
+        } else {
+            return Err(ddl_err(
+                "42703",
+                format!("column '{item}' does not exist in {fn_name} result"),
+            ));
+        }
+    }
+    if cols.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(cols))
+}
+
+/// Return static column specs for `Describe` on `TOPK(...)` or `RANGE(...)`.
+pub(crate) fn describe_ranked_columns(
+    sql: &str,
+    fn_name: &str,
+) -> &'static [crate::control::server::response_shape::types::ColumnSpec] {
+    use super::dispatch::{KEY_ONLY_COLUMNS, KEY_RANK_COLUMNS, RANK_COLUMNS, RANKED_KEYS_COLUMNS};
+    match parse_ranked_projection(sql, fn_name) {
+        Ok(Some(cols)) => match cols.as_slice() {
+            ["key"] => KEY_ONLY_COLUMNS,
+            ["rank"] => RANK_COLUMNS,
+            ["key", "rank"] => KEY_RANK_COLUMNS,
+            _ => RANKED_KEYS_COLUMNS,
+        },
+        _ => RANKED_KEYS_COLUMNS,
+    }
+}
+
+fn find_from_keyword(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if i + 4 <= bytes.len()
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && (i + 4 == bytes.len() || bytes[i + 4].is_ascii_whitespace())
+            && s[i..i + 4].eq_ignore_ascii_case("FROM")
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranked_projection_parses_star_and_named_columns() {
+        assert_eq!(
+            parse_ranked_projection("SELECT * FROM TOPK('lb', 5)", "TOPK").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_ranked_projection("SELECT key FROM TOPK('lb', 5)", "TOPK").unwrap(),
+            Some(vec!["key"])
+        );
+        assert_eq!(
+            parse_ranked_projection("SELECT key, rank FROM RANGE('lb', 1, 10)", "RANGE").unwrap(),
+            Some(vec!["key", "rank"])
+        );
+        let err = parse_ranked_projection("SELECT nope FROM TOPK('lb', 5)", "TOPK")
+            .expect_err("unknown column must fail");
+        assert_eq!(err.sqlstate, "42703");
+    }
 }
