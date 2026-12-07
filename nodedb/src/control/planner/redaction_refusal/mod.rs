@@ -4,6 +4,7 @@ mod aggregate;
 mod expr_reads;
 mod graph;
 mod lookup;
+mod materialized;
 mod orchestrated;
 mod plan;
 mod streaming_mv;
@@ -12,6 +13,10 @@ mod text;
 pub(crate) use aggregate::collect_columns;
 pub use expr_reads::{
     RedactionReadCheck, refuse_redacted_expression_reads, refuse_redacted_expression_reads_in_tasks,
+};
+pub use materialized::{
+    refuse_redacted_aggregate_columns, refuse_redacted_materialized_sum,
+    refuse_redacted_view_sources,
 };
 pub use plan::{
     refuse_unredactable_graph_collection, refuse_unredactable_graph_match,
