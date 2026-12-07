@@ -242,6 +242,23 @@ fn render_then_action_sql(
     event: &WriteEvent,
     collection: &str,
 ) -> Result<String, TriggerRenderError> {
+    render_template_with_placeholders(
+        action,
+        collection,
+        event.row_id.as_str(),
+        event_operation(event.op),
+    )
+}
+
+/// Render a `DEFINE EVENT ... THEN` action template with placeholders replaced
+/// by canonical SQL tokens, rejecting quoted placeholders and unterminated
+/// literals or comments.
+pub(crate) fn render_template_with_placeholders(
+    action: &str,
+    collection: &str,
+    document_id: &str,
+    operation: &str,
+) -> Result<String, TriggerRenderError> {
     let mut rendered = String::with_capacity(action.len());
     let mut cursor = 0;
     while cursor < action.len() {
@@ -309,13 +326,12 @@ fn render_then_action_sql(
             continue;
         }
         if rest.starts_with("$document_id") {
-            rendered.push_str(&::nodedb_types::quote_literal(event.row_id.as_str()));
+            rendered.push_str(&::nodedb_types::quote_literal(document_id));
             cursor += "$document_id".len();
         } else if rest.starts_with("$collection") {
             rendered.push_str(&::nodedb_types::quote_ident(collection));
             cursor += "$collection".len();
         } else if rest.starts_with("$operation") {
-            let operation = event_operation(event.op);
             rendered.push_str(&::nodedb_types::quote_literal(operation));
             cursor += "$operation".len();
         } else {
