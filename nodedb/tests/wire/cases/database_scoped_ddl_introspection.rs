@@ -257,3 +257,69 @@ async fn introspection_isolation_holds_from_default_database() {
         "SHOW COLLECTIONS in default must not see mydb4's collection: {rows:?}"
     );
 }
+
+/// Arrays created via `CREATE ARRAY` must be scoped to their owning database
+/// in `SHOW COLLECTIONS`.
+#[tokio::test]
+async fn show_collections_scopes_arrays_to_current_database() {
+    let server = TestServer::start().await;
+    create_database(&server, "arr_db_a").await;
+    create_database(&server, "arr_db_b").await;
+
+    query_ok(&server, "USE DATABASE arr_db_a").await;
+    query_ok(
+        &server,
+        "CREATE ARRAY arr_only_a DIMS (x INT64 [0..7]) ATTRS (v INT64) \
+         TILE_EXTENTS (8) CELL_ORDER ROW_MAJOR",
+    )
+    .await;
+
+    query_ok(&server, "USE DATABASE arr_db_b").await;
+    query_ok(
+        &server,
+        "CREATE ARRAY arr_only_b DIMS (x INT64 [0..7]) ATTRS (v INT64) \
+         TILE_EXTENTS (8) CELL_ORDER ROW_MAJOR",
+    )
+    .await;
+
+    let listed_in = |msgs: &[tokio_postgres::SimpleQueryMessage], name: &str| {
+        msgs.iter().any(|m| {
+            matches!(
+                m,
+                tokio_postgres::SimpleQueryMessage::Row(row) if row.get("name") == Some(name)
+            )
+        })
+    };
+
+    let rows_b = server
+        .client
+        .simple_query("SHOW COLLECTIONS")
+        .await
+        .expect("SHOW COLLECTIONS in arr_db_b");
+    assert!(listed_in(&rows_b, "arr_only_b"), "{rows_b:?}");
+    assert!(
+        !listed_in(&rows_b, "arr_only_a"),
+        "arr_only_a leaked into arr_db_b: {rows_b:?}"
+    );
+
+    query_ok(&server, "USE DATABASE arr_db_a").await;
+    let rows_a = server
+        .client
+        .simple_query("SHOW COLLECTIONS")
+        .await
+        .expect("SHOW COLLECTIONS in arr_db_a");
+    assert!(listed_in(&rows_a, "arr_only_a"), "{rows_a:?}");
+    assert!(
+        !listed_in(&rows_a, "arr_only_b"),
+        "arr_only_b leaked into arr_db_a: {rows_a:?}"
+    );
+
+    query_ok(&server, "USE DATABASE default").await;
+    let rows_default = server
+        .client
+        .simple_query("SHOW COLLECTIONS")
+        .await
+        .expect("SHOW COLLECTIONS in default");
+    assert!(!listed_in(&rows_default, "arr_only_a"), "{rows_default:?}");
+    assert!(!listed_in(&rows_default, "arr_only_b"), "{rows_default:?}");
+}
