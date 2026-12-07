@@ -3,8 +3,6 @@
 //! Core row-ingest path: per-row value coercion, ON CONFLICT DO UPDATE merge
 //! resolution, and the row-level `MutationEngine` insert call.
 
-use std::borrow::Cow;
-
 use nodedb_columnar::{BatchConflict, BatchRow};
 use nodedb_types::columnar::{ColumnarSchema, RestoredVersion};
 use nodedb_types::surrogate::Surrogate;
@@ -21,6 +19,7 @@ use nodedb_physical::physical_plan::document::UpdateValue;
 
 use super::geometry_prepare::PreparedGeometryRow;
 use super::keep_fresh_system_stamp;
+use super::replaced_row::ColumnarReplacedRowCheck;
 use super::restore_ingest::schema_row_values;
 use super::schema::{ndb_field_to_value, row_values_to_object};
 use super::search_index::ColumnarSearchRow;
@@ -42,10 +41,9 @@ pub(in crate::data::executor) struct RowIngestParams<'a> {
     /// `ndb_rows` (`ColumnarOp::Insert::restored_versions`). Empty for every
     /// other insert.
     pub restored_versions: &'a [RestoredVersion],
-    /// Compiled row-level-security WRITE predicate carried by the plan. A real
-    /// predicate only for the ON CONFLICT DO UPDATE shape, whose merged
-    /// post-image the Control Plane could not see; a plain insert's rows were
-    /// already decided at plan time.
+    /// Compiled row-level-security WRITE predicate carried by the plan.
+    /// Evaluated against both any replaced row at the target key and the new
+    /// or merged post-image.
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
     pub provenance: Option<&'a nodedb_types::sync::wire::SyncProvenance>,
     /// Whether the caller needs the stored post-image of every row that was
@@ -232,9 +230,13 @@ impl CoreLoop {
         let mut resolved: Vec<ResolvedRow> = Vec::with_capacity(ndb_rows.len());
         let merging = intent == StampedIntent::Put && !on_conflict_updates.is_empty();
         let unique = intent == StampedIntent::InsertUnique;
-        // Primary key → values of the latest earlier row of this batch. Kept
-        // only for the intents whose checks read it: a merge reads the prior
-        // row, and a unique insert reads the key alone.
+        let checks_replaced = matches!(intent, StampedIntent::Insert | StampedIntent::Put)
+            && !matches!(
+                rls_write_check.decision(),
+                nodedb_types::WriteGateDecision::AdmitAll
+            );
+        let track_batch = merging || checks_replaced;
+        // Primary key → values of the latest earlier row of this batch.
         let mut batch_rows: std::collections::HashMap<Vec<u8>, Vec<Value>> =
             std::collections::HashMap::new();
         let mut batch_stamps = KeyStamps::default();
@@ -243,10 +245,15 @@ impl CoreLoop {
             bitemporal,
             origin: RowOrigin::Write,
         };
+        let replaced_check = ColumnarReplacedRowCheck {
+            engine_key,
+            schema,
+            rls_write_check,
+            tid: task.request.tenant_id.as_u64(),
+            collection: engine_key.2.as_str(),
+        };
 
         for (row_idx, row) in ndb_rows.iter().enumerate() {
-            // A row that is not an object has no fields to write. Skipping it
-            // would report a statement that stored fewer rows than it sent.
             let nodedb_types::Value::Object(obj) = row else {
                 let detail = format!(
                     "columnar insert into '{}': row {row_idx} is not an object",
@@ -266,17 +273,10 @@ impl CoreLoop {
                 return Err(response);
             };
 
-            // Build Value slice in schema order. A row naming `_ts_system`
-            // is refused, and a bitemporal row's `_ts_system` is stamped
-            // below with a system-time ordinal.
             let mut values: Vec<Value> = match schema_row_values(schema, &temporal, obj) {
                 Ok(v) => v,
                 Err(e) => return Err(self.response_error(task, ErrorCode::from(e))),
             };
-            // Every row's version takes a system-time ordinal. A bitemporal
-            // row stamps it into `_ts_system` by the bitemporal rule. Any
-            // other row takes its run's ordinal, which the engine raises per
-            // key.
             let stamp = if bitemporal {
                 let stamp = match self.columnar_row_stamp(
                     RowStampInput {
@@ -299,74 +299,51 @@ impl CoreLoop {
                 self.columnar_system_ordinal(system_from, row_idx)
             };
 
-            let pk_bytes = if merging || unique {
-                let engine = match self.columnar_engines.get(engine_key) {
-                    Some(e) => e,
-                    None => {
-                        return Err(self.response_error(
-                            task,
-                            ErrorCode::Internal {
-                                detail: "columnar engine vanished during insert".into(),
-                            },
-                        ));
-                    }
-                };
-                match engine.encode_pk_from_row(&values) {
+            let pk_bytes = if track_batch || unique {
+                match self.encode_columnar_pk(engine_key, &values) {
                     Ok(b) => b,
-                    Err(e) => {
-                        return Err(
-                            self.response_error(task, ErrorCode::from(crate::Error::from(e)))
-                        );
-                    }
+                    Err(e) => return Err(self.response_error(task, ErrorCode::from(e))),
                 }
             } else {
                 Vec::new()
             };
 
-            // Resolve the actual row to write: merged for ON CONFLICT DO
-            // UPDATE, plain otherwise.
-            let final_values: Vec<Value> = match intent {
-                StampedIntent::Put if merging => {
-                    // A prior row that does not read refuses the statement:
-                    // merging against "no prior row" would insert a
-                    // duplicate key.
-                    let prior_row: Option<Cow<'_, [Value]>> = match batch_rows.get(&pk_bytes) {
-                        Some(row) => Some(Cow::Borrowed(row)),
-                        None => match self.read_columnar_row_by_pk(engine_key, &pk_bytes) {
-                            Ok(row) => row.map(Cow::Owned),
-                            Err(e) => return Err(self.response_error(task, e)),
-                        },
+            let final_values: Vec<Value> = if track_batch {
+                // Read corrupt/unreadable prior rows loudly so an upsert never
+                // inserts a duplicate key or skips write-policy enforcement.
+                let prior_row =
+                    match self.read_prior_columnar_row(engine_key, &pk_bytes, &batch_rows) {
+                        Ok(row) => row,
+                        Err(e) => return Err(self.response_error(task, e)),
                     };
-                    match prior_row {
-                        None => values,
-                        Some(prior) => {
-                            let mut merged = self.merge_on_conflict(
-                                task,
-                                schema,
-                                &prior,
-                                &values,
-                                on_conflict_updates,
-                            )?;
-                            // The merged row is a new version: it carries this
-                            // insert's stamp, never the prior row's.
-                            keep_fresh_system_stamp(schema, &values, &mut merged);
-                            check_merged_interval(&engine_key.2, schema, &merged)
-                                .map_err(|e| self.response_error(task, crate::Error::from(e)))?;
-                            merged
-                        }
-                    }
+                if checks_replaced
+                    && let Err(e) =
+                        self.admit_replaced_columnar_row(&replaced_check, prior_row.as_deref())
+                {
+                    return Err(self.response_error(task, e));
                 }
-                StampedIntent::Put
-                | StampedIntent::Insert
-                | StampedIntent::InsertIfAbsent
-                | StampedIntent::InsertUnique => values,
+                match prior_row {
+                    Some(prior) if merging => {
+                        let mut merged = self.merge_on_conflict(
+                            task,
+                            schema,
+                            &prior,
+                            &values,
+                            on_conflict_updates,
+                        )?;
+                        keep_fresh_system_stamp(schema, &values, &mut merged);
+                        check_merged_interval(&engine_key.2, schema, &merged)
+                            .map_err(|e| self.response_error(task, crate::Error::from(e)))?;
+                        merged
+                    }
+                    _ => values,
+                }
+            } else {
+                values
             };
 
-            // The row that will actually exist afterwards is decided here, not
-            // at plan time: for an ON CONFLICT DO UPDATE the merged body only
-            // exists once the stored row has been read. A rejection fails the
-            // whole statement rather than skipping the row, which would report
-            // a write that never happened.
+            // Evaluate the row that will persist (and fail closed on
+            // `PendingInjection` even on fresh rows or non-overwrite intents).
             if let Err(error) = crate::data::executor::handlers::rls_write_gate::admit_columnar_row(
                 rls_write_check,
                 &final_values,
@@ -386,8 +363,6 @@ impl CoreLoop {
             ) {
                 return Err(self.response_error(task, error));
             }
-            // A row over the row image limit refuses the statement before any
-            // row is written.
             if let Err(error) = crate::data::executor::row_image_native::check_columnar_row(
                 engine_key.2.as_str(),
                 schema,
@@ -426,7 +401,7 @@ impl CoreLoop {
                 }
             }
 
-            if merging {
+            if track_batch {
                 batch_rows.insert(pk_bytes, final_values.clone());
             } else if unique {
                 batch_rows.insert(pk_bytes, Vec::new());

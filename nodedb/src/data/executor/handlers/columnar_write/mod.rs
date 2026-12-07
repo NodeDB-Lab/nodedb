@@ -15,6 +15,7 @@ mod geometry_prepare_tests;
 pub mod geometry_remove;
 pub mod insert;
 pub mod read_prior;
+pub mod replaced_row;
 pub mod restore_ingest;
 pub mod row_ingest;
 pub mod schema;
@@ -28,21 +29,7 @@ pub(in crate::data::executor) use geometry_remove::{
     RemovedColumnarRow, RemovedSpatialEntry, schema_has_geometry,
 };
 pub(in crate::data::executor) use insert::ColumnarInsertParams;
-
-/// Copy the incoming row's `_ts_system` stamp onto `merged`, the row an
-/// `ON CONFLICT DO UPDATE` merge built from the prior row. A schema with no
-/// `_ts_system` column is left as it is.
-pub(in crate::data::executor) fn keep_fresh_system_stamp(
-    schema: &nodedb_types::columnar::ColumnarSchema,
-    incoming: &[nodedb_types::Value],
-    merged: &mut [nodedb_types::Value],
-) {
-    if let Some(idx) = schema.ts_system_idx()
-        && let (Some(stamp), Some(slot)) = (incoming.get(idx), merged.get_mut(idx))
-    {
-        *slot = stamp.clone();
-    }
-}
+pub(in crate::data::executor) use restore_ingest::keep_fresh_system_stamp;
 pub(in crate::data::executor) use schema::{
     coerce_columnar_row, ndb_field_to_value, render_system_ms, row_values_to_object,
     row_values_to_user_object,

@@ -350,3 +350,222 @@ fn a_unique_insert_keys_on_every_column_of_a_composite_key() {
     ));
     assert_eq!(live_rows(&core), 2);
 }
+
+#[test]
+fn write_policy_blocks_owner_takeover_on_insert_and_on_conflict_but_allows_own_row() {
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+    use nodedb_types::sync::wire::SyncProvenance;
+
+    use crate::bridge::scan_filter::{FilterOp, ScanFilter};
+    use crate::data::executor::handlers::columnar_write::row_ingest::RowIngestParams;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let coll = "col_takeover";
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ColumnDef::required("owner", ColumnType::String),
+        ColumnDef::required("note", ColumnType::String),
+    ])
+    .expect("valid schema");
+    let schema_bytes = zerompk::to_msgpack_vec(&schema).expect("encode schema");
+    let make_row = |id: &str, owner: &str, note: &str| {
+        Value::Object(std::collections::HashMap::from([
+            ("id".to_string(), Value::String(id.into())),
+            ("owner".to_string(), Value::String(owner.into())),
+            ("note".to_string(), Value::String(note.into())),
+        ]))
+    };
+    let bob_check = RlsWriteCheck::Predicate(
+        zerompk::to_msgpack_vec(&vec![ScanFilter {
+            field: "owner".into(),
+            op: FilterOp::Eq,
+            value: Value::String("bob".into()),
+            clauses: Vec::new(),
+            expr: None,
+        }])
+        .expect("encode predicate"),
+    );
+
+    let seed_payload = nodedb_types::value_to_msgpack(&Value::Array(vec![
+        make_row("r_alice", "alice", "orig"),
+        make_row("r_bob", "bob", "orig"),
+    ]))
+    .expect("encode seed");
+    let seed = core.execute_columnar_insert(
+        &task(),
+        ColumnarInsertParams {
+            collection: coll,
+            payload: &seed_payload,
+            format: "msgpack",
+            intent: ColumnarInsertIntent::Insert,
+            on_conflict_updates: &[],
+            surrogates: &[],
+            schema_bytes: &schema_bytes,
+            provenance: None,
+            system_from: None,
+            restored_versions: &[],
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: &[],
+            spatial_undo: None,
+        },
+    );
+    assert_eq!(seed.status, Status::Ok, "{:?}", seed.error_code);
+
+    let hijack =
+        nodedb_types::value_to_msgpack(&Value::Array(vec![make_row("r_alice", "bob", "hijacked")]))
+            .expect("encode hijack");
+
+    // Plain Insert / Put overwrite and ON CONFLICT DO UPDATE must all refuse
+    // replacing Alice's row even though the incoming/merged body says bob.
+    let updates = vec![
+        (
+            "owner".to_string(),
+            nodedb_physical::physical_plan::UpdateValue::Literal(
+                nodedb_types::value_to_msgpack(&Value::String("bob".into())).expect("owner"),
+            ),
+        ),
+        (
+            "note".to_string(),
+            nodedb_physical::physical_plan::UpdateValue::Literal(
+                nodedb_types::value_to_msgpack(&Value::String("hijacked".into())).expect("note"),
+            ),
+        ),
+    ];
+    for (intent, upd) in [
+        (ColumnarInsertIntent::Insert, &[][..]),
+        (ColumnarInsertIntent::Put, &[][..]),
+        (ColumnarInsertIntent::Put, updates.as_slice()),
+    ] {
+        let refused = core.execute_columnar_insert(
+            &task(),
+            ColumnarInsertParams {
+                collection: coll,
+                payload: &hijack,
+                format: "msgpack",
+                intent,
+                on_conflict_updates: upd,
+                surrogates: &[],
+                schema_bytes: &schema_bytes,
+                provenance: None,
+                system_from: None,
+                restored_versions: &[],
+                rls_write_check: &bob_check,
+                returning: None,
+                rls_filters: &[],
+                spatial_undo: None,
+            },
+        );
+        assert!(
+            matches!(
+                refused.error_code.as_deref(),
+                Some(ErrorCode::RejectedAuthz { .. })
+            ),
+            "overwrite with {intent:?} must be refused: {:?}",
+            refused.error_code
+        );
+    }
+
+    // Sync Insert overwriting Alice's row must reject with RlsPolicyViolation and consume seq.
+    let prov = SyncProvenance {
+        producer_id: 9,
+        epoch: 1,
+        stream_id: 1,
+        seq: 1,
+    };
+    let sync_refused = core.execute_columnar_insert(
+        &task(),
+        ColumnarInsertParams {
+            collection: coll,
+            payload: &hijack,
+            format: "msgpack",
+            intent: ColumnarInsertIntent::Insert,
+            on_conflict_updates: &[],
+            surrogates: &[],
+            schema_bytes: &schema_bytes,
+            provenance: Some(&prov),
+            system_from: None,
+            restored_versions: &[],
+            rls_write_check: &bob_check,
+            returning: None,
+            rls_filters: &[],
+            spatial_undo: None,
+        },
+    );
+    assert!(
+        matches!(
+            sync_refused.error_code.as_deref(),
+            Some(ErrorCode::SyncRejected {
+                applied_seq: 1,
+                violation: nodedb_types::sync::violation::ViolationType::RlsPolicyViolation { .. },
+                ..
+            })
+        ),
+        "sync insert takeover must fail with SyncRejected(RlsPolicyViolation): {:?}",
+        sync_refused.error_code
+    );
+
+    // Alice's row stays untouched.
+    let key = (DatabaseId::DEFAULT, TenantId::new(TID), coll.to_string());
+    let pk_alice = nodedb_columnar::pk_index::encode_pk(&Value::String("r_alice".into()));
+    let stored_alice = core
+        .read_columnar_row_by_pk(&key, &pk_alice)
+        .expect("read alice")
+        .expect("alice row present");
+    assert_eq!(stored_alice[1], Value::String("alice".into()));
+    assert_eq!(stored_alice[2], Value::String("orig".into()));
+
+    // Updating bob's own row via Put and ON CONFLICT, or inserting a fresh row, succeeds.
+    let own_update = nodedb_types::value_to_msgpack(&Value::Array(vec![
+        make_row("r_bob", "bob", "mine-updated"),
+        make_row("r_new", "bob", "fresh"),
+    ]))
+    .expect("encode own");
+    let ok = core.execute_columnar_insert(
+        &task(),
+        ColumnarInsertParams {
+            collection: coll,
+            payload: &own_update,
+            format: "msgpack",
+            intent: ColumnarInsertIntent::Put,
+            on_conflict_updates: &updates,
+            surrogates: &[],
+            schema_bytes: &schema_bytes,
+            provenance: None,
+            system_from: None,
+            restored_versions: &[],
+            rls_write_check: &bob_check,
+            returning: None,
+            rls_filters: &[],
+            spatial_undo: None,
+        },
+    );
+    assert_eq!(ok.status, Status::Ok, "{:?}", ok.error_code);
+    let pk_bob = nodedb_columnar::pk_index::encode_pk(&Value::String("r_bob".into()));
+    let stored_bob = core
+        .read_columnar_row_by_pk(&key, &pk_bob)
+        .expect("read bob")
+        .expect("bob row present");
+    assert_eq!(stored_bob[2], Value::String("hijacked".into()));
+
+    // Un-injected PendingInjection fails closed even against an empty/absent key.
+    let res = core.insert_columnar_rows(
+        &task(),
+        RowIngestParams {
+            engine_key: &key,
+            schema: &schema,
+            bitemporal: false,
+            system_from: None,
+            intent: ColumnarInsertIntent::Insert,
+            on_conflict_updates: &[],
+            surrogates: &[],
+            ndb_rows: &[make_row("r_brand_new", "bob", "n")],
+            restored_versions: &[],
+            rls_write_check: &RlsWriteCheck::pending_injection(),
+            provenance: None,
+            collect_stored_rows: false,
+        },
+    );
+    assert!(res.is_err());
+}

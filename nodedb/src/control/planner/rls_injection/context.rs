@@ -196,55 +196,6 @@ impl RlsCtx<'_> {
         )
     }
 
-    /// Admit every row of a MessagePack batch; the first violation fails
-    /// the whole statement before dispatch. Records the verdict in the
-    /// check slot — left at `PendingInjection` it reads as "never ran".
-    pub(super) fn admit_write_batch(
-        &self,
-        collection: &nodedb_types::QualifiedCollection,
-        payload: &[u8],
-        rls_write_check: &mut nodedb_types::RlsWriteCheck,
-    ) -> crate::Result<()> {
-        let check = get_rls_write(self.store, self.tenant_id, collection.as_str(), self.auth)?;
-        if check.is_empty() {
-            *rls_write_check = nodedb_types::RlsWriteCheck::NoPolicyApplies;
-            return Ok(());
-        }
-        // The payload holds flat row bodies, plain or native.
-        let rows = match crate::data::executor::response_codec::decode_row_payload_value(
-            payload,
-            crate::data::executor::response_codec::RowContext::Flat,
-        ) {
-            Ok(nodedb_types::Value::Array(rows)) => rows,
-            Ok(row @ nodedb_types::Value::Object(_)) => vec![row],
-            _ => {
-                return Err(crate::Error::RejectedAuthz {
-                    tenant_id: crate::types::TenantId::new(self.tenant_id),
-                    resource: format!(
-                        "RLS write policy on '{collection}': the row batch did not decode, so the \
-                         policy could not be evaluated against it"
-                    ),
-                });
-            }
-        };
-        for row in &rows {
-            let image =
-                nodedb_types::value_to_msgpack(row).map_err(|error| crate::Error::PlanError {
-                    detail: format!("RLS write admission could not re-encode a row: {error}"),
-                })?;
-            crate::control::security::rls::admit_compiled_write_image(
-                &check,
-                &image,
-                self.tenant_id,
-                collection.as_str(),
-                &self.crs(),
-            )?;
-        }
-        // Decided here, with a live identity, against the exact images carried.
-        *rls_write_check = nodedb_types::RlsWriteCheck::decided_earlier_in_request();
-        Ok(())
-    }
-
     /// Compile the write policy into a plan's write-gate slot, for a write
     /// whose image exists only where it's persisted (update's post-image,
     /// delete's removed row) — evaluated there instead of refusing outright.

@@ -61,64 +61,44 @@ impl CoreLoop {
         Ok(())
     }
 
-    /// The row image a staged `ColumnarOp::Insert` will ultimately persist.
-    ///
-    /// For a plain insert that is the coerced incoming row. For the ON CONFLICT
-    /// DO UPDATE shape it is the prior row with the assignments applied —
-    /// resolved here exactly as `insert_columnar_rows` resolves it on the
-    /// durable path. This is both the image the write policy decides and the
-    /// body that is staged, because they are the same row: deciding the
-    /// submitted body instead would refuse `ON CONFLICT DO UPDATE SET
-    /// owner = <me>` on someone else's row, which the merge makes legal, and
-    /// staging the submitted body would show the transaction a row that COMMIT
-    /// will not produce.
-    ///
-    /// The prior row is resolved through this transaction's own overlay first,
-    /// then the engine. A columnar row's surrogate is content-addressed from
-    /// its primary key, so an upsert targeting an existing row carries that
-    /// row's surrogate and its staged supersede lands at the same overlay slot
-    /// — which is exactly the row COMMIT replay will merge against, since by
-    /// then the earlier statement has been applied. A tombstone means this
-    /// transaction already removed the row, so the upsert inserts rather than
-    /// merges.
-    ///
-    /// No prior row anywhere yields `values` unchanged, matching the durable
-    /// path's insert branch.
-    pub(super) fn staged_columnar_write_image(
+    /// Read any live prior row for `pk_bytes` under `BASE ∪ OVERLAY`.
+    pub(super) fn staged_columnar_prior_row(
         &self,
         txn_id: TxnId,
         engine_key: &(nodedb_types::DatabaseId, TenantId, String),
-        schema: &ColumnarSchema,
         surrogate: Surrogate,
+        pk_bytes: &[u8],
+    ) -> Result<Option<Vec<Value>>, ErrorCode> {
+        let staged = self
+            .staged_row(txn_id, engine_key, surrogate.0)
+            .map_err(ErrorCode::from)?;
+        match staged {
+            Some(Staged::Tombstone) => Ok(None),
+            Some(Staged::Put(body)) => Ok(decode_staged_row(&body)),
+            None if !self.stage_base_visible(txn_id, engine_key) => Ok(None),
+            None => self
+                .read_columnar_row_by_pk(engine_key, pk_bytes)
+                .map_err(ErrorCode::from),
+        }
+    }
+
+    /// Merge incoming `values` with `prior` under `on_conflict_updates`.
+    pub(super) fn merge_staged_columnar_image(
+        &self,
+        engine_key: &(nodedb_types::DatabaseId, TenantId, String),
+        schema: &ColumnarSchema,
+        prior: Option<&[Value]>,
         values: Vec<Value>,
         on_conflict_updates: &[(String, UpdateValue)],
     ) -> Result<Vec<Value>, ErrorCode> {
         if on_conflict_updates.is_empty() {
             return Ok(values);
         }
-        let staged = self
-            .staged_row(txn_id, engine_key, surrogate.0)
-            .map_err(ErrorCode::from)?;
-        let prior = match staged {
-            Some(Staged::Tombstone) => None,
-            Some(Staged::Put(body)) => decode_staged_row(&body),
-            None => {
-                let Some(engine) = self.columnar_engines.get(engine_key) else {
-                    return Ok(values);
-                };
-                let pk_bytes =
-                    super::stage_columnar_schema::staged_row_pk(engine, schema, &values)?;
-                // A prior row that does not read refuses the statement: the
-                // policy would otherwise decide against no prior row.
-                self.read_columnar_row_by_pk(engine_key, &pk_bytes)
-                    .map_err(ErrorCode::from)?
-            }
-        };
         let Some(prior) = prior else {
             return Ok(values);
         };
 
-        let existing = row_values_to_object(schema, &prior);
+        let existing = row_values_to_object(schema, prior);
         let excluded = row_values_to_object(schema, &values);
         let merged = apply_on_conflict_updates(
             existing,
