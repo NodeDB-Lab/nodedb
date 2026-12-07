@@ -75,6 +75,7 @@ async fn translate_vector_op(
         VectorOp::Search {
             collection,
             rls_filters,
+            filters,
             top_k,
             skip_payload_fetch,
             ..
@@ -82,6 +83,7 @@ async fn translate_vector_op(
             collection,
             VectorHitCut {
                 rls_filters: rls_filters.as_slice(),
+                where_filters: filters.as_slice(),
                 top_k: *top_k,
                 strip_bodies: *skip_payload_fetch,
             },
@@ -89,12 +91,14 @@ async fn translate_vector_op(
         VectorOp::MultiSearch {
             collection,
             rls_filters,
+            filters,
             top_k,
             ..
         } => (
             collection,
             VectorHitCut {
                 rls_filters: rls_filters.as_slice(),
+                where_filters: filters.as_slice(),
                 top_k: *top_k,
                 strip_bodies: true,
             },
@@ -103,13 +107,15 @@ async fn translate_vector_op(
         // the body stays after the filter.
         VectorOp::SparseSearch {
             collection,
+            rls_filters,
             filters,
             top_k,
             ..
         } => (
             collection,
             VectorHitCut {
-                rls_filters: filters.as_slice(),
+                rls_filters: rls_filters.as_slice(),
+                where_filters: filters.as_slice(),
                 top_k: *top_k,
                 strip_bodies: false,
             },
@@ -120,6 +126,7 @@ async fn translate_vector_op(
             collection,
             VectorHitCut {
                 rls_filters: &[],
+                where_filters: &[],
                 top_k: *top_k,
                 strip_bodies: false,
             },

@@ -27,24 +27,25 @@ pub(super) fn apply_query(ctx: &PermCtx<'_>, op: &mut QueryOp) -> crate::Result<
         // policy restricts.
         QueryOp::SetOp { inputs, .. } => inputs.iter_mut().try_for_each(|input| walk(ctx, input)),
 
-        // Filter and recurse: the aggregate handler evaluates `filters`
-        // against both row sources — the per-shard collection scan and the
-        // rows decoded from an embedded sub-plan — so the subtree filter goes
-        // there in either shape. The sub-plan is additionally walked, since it
-        // is a full plan that may read a different governed collection.
+        // Filter and recurse: the aggregate handler evaluates `rls_filters`
+        // fail-closed against both row sources — the per-shard collection scan
+        // and the rows decoded from an embedded sub-plan — so the subtree
+        // filter goes into `rls_filters` in either shape. The sub-plan is
+        // additionally walked, since it is a full plan that may read a different
+        // governed collection.
         QueryOp::Aggregate {
             collection,
             input,
-            filters,
+            rls_filters,
             ..
         }
         | QueryOp::PartialAggregateState {
             collection,
             input,
-            filters,
+            rls_filters,
             ..
         } => {
-            ctx.filter_into(collection, PermTreeLevel::Read, filters)?;
+            ctx.filter_into(collection, PermTreeLevel::Read, rls_filters)?;
             match input {
                 Some(child) => walk(ctx, child),
                 None => Ok(()),
@@ -52,35 +53,29 @@ pub(super) fn apply_query(ctx: &PermCtx<'_>, op: &mut QueryOp) -> crate::Result<
         }
 
         // Filter: the map-side producer scans the named collection directly,
-        // so the subtree ANDs into the same predicate the accumulation uses.
+        // so the subtree goes into `rls_filters` for fail-closed evaluation.
         QueryOp::PartialAggregate {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.filter_into(collection, PermTreeLevel::Read, filters),
+        } => ctx.filter_into(collection, PermTreeLevel::Read, rls_filters),
 
         // Filter: facet counts are computed over the filtered row set, so
-        // merging the subtree into `filters` makes every facet count exclude
-        // rows the caller may not read.
+        // placing the subtree into `rls_filters` excludes restricted rows
+        // before user predicates run.
         QueryOp::FacetCounts {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.filter_into(collection, PermTreeLevel::Read, filters),
+        } => ctx.filter_into(collection, PermTreeLevel::Read, rls_filters),
 
-        // Filter: the fixed-point iteration seeds from `base_filters` and
-        // re-scans the collection each round through `recursive_filters`, so
-        // both predicates carry the subtree or a later round reintroduces the
-        // rows the first round excluded.
+        // Filter: the fixed-point iteration evaluates `rls_filters` fail-closed
+        // before `base_filters` and every `recursive_filters` round.
         QueryOp::RecursiveScan {
             collection,
-            base_filters,
-            recursive_filters,
+            rls_filters,
             ..
-        } => {
-            ctx.filter_into(collection, PermTreeLevel::Read, base_filters)?;
-            ctx.filter_into(collection, PermTreeLevel::Read, recursive_filters)
-        }
+        } => ctx.filter_into(collection, PermTreeLevel::Read, rls_filters),
 
         // Filter and recurse per side, wherever that side's rows come from. A
         // `Some` input is the actual source and is walked; a `None` side is
@@ -138,20 +133,20 @@ pub(super) fn apply_query(ctx: &PermCtx<'_>, op: &mut QueryOp) -> crate::Result<
         }
 
         // Recurse and filter: `outer_plan` is a fully-formed plan producing
-        // the driving rows, while `inner_collection` is scanned per outer row
-        // using `inner_filters` — so both halves need the subtree. Each ON
-        // subquery plan reads its own rows, so the subtree reaches it too.
+        // the driving rows, while `inner_collection` is scanned per outer row,
+        // so the subtree goes into `inner_rls_filters`. Each ON subquery plan
+        // reads its own rows, so the subtree reaches it too.
         QueryOp::LateralTopK {
             outer_plan,
             inner_collection,
-            inner_filters,
+            inner_rls_filters,
             on_subqueries,
             ..
         }
         | QueryOp::LateralLoop {
             outer_plan,
             inner_collection,
-            inner_filters,
+            inner_rls_filters,
             on_subqueries,
             ..
         } => {
@@ -159,7 +154,7 @@ pub(super) fn apply_query(ctx: &PermCtx<'_>, op: &mut QueryOp) -> crate::Result<
             for on in on_subqueries.iter_mut() {
                 walk(ctx, &mut on.plan)?;
             }
-            ctx.filter_into(inner_collection, PermTreeLevel::Read, inner_filters)
+            ctx.filter_into(inner_collection, PermTreeLevel::Read, inner_rls_filters)
         }
 
         // No-op: `ProviderScan` emits rows the coordinator already
@@ -198,6 +193,7 @@ mod tests {
                 nodedb_types::DatabaseId::DEFAULT,
                 "tree",
             ),
+            rls_filters: Vec::new(),
             base_filters: Vec::new(),
             recursive_filters: Vec::new(),
             join_link: None,
@@ -209,12 +205,14 @@ mod tests {
         assert!(apply(&mut plan, &cache).is_ok());
         match &plan {
             PhysicalPlan::Query(QueryOp::RecursiveScan {
+                rls_filters,
                 base_filters,
                 recursive_filters,
                 ..
             }) => {
-                assert_eq!(sorted(injected_resources(base_filters)), readable());
-                assert_eq!(sorted(injected_resources(recursive_filters)), readable());
+                assert_eq!(sorted(injected_resources(rls_filters)), readable());
+                assert!(base_filters.is_empty());
+                assert!(recursive_filters.is_empty());
             }
             other => panic!("plan shape changed: {other:?}"),
         }
@@ -263,8 +261,8 @@ mod tests {
         assert_refused(apply(&mut plan, &cache), "users");
     }
 
-    /// The legacy aggregate over a governed collection still merges the
-    /// subtree into the predicate it always used.
+    /// The legacy aggregate over a governed collection places the subtree into
+    /// `rls_filters`.
     #[test]
     fn aggregate_receives_the_subtree_filter() {
         let cache = cache_with_tree("docs");
@@ -277,6 +275,7 @@ mod tests {
             group_by: Vec::new(),
             aggregates: Vec::new(),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             having: Vec::new(),
             limit: 0,
@@ -288,8 +287,13 @@ mod tests {
         });
         assert!(apply(&mut plan, &cache).is_ok());
         match &plan {
-            PhysicalPlan::Query(QueryOp::Aggregate { filters, .. }) => {
-                assert_eq!(sorted(injected_resources(filters)), readable());
+            PhysicalPlan::Query(QueryOp::Aggregate {
+                filters,
+                rls_filters,
+                ..
+            }) => {
+                assert_eq!(sorted(injected_resources(rls_filters)), readable());
+                assert!(filters.is_empty());
             }
             other => panic!("plan shape changed: {other:?}"),
         }

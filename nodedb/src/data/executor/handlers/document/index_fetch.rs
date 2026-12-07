@@ -18,7 +18,7 @@ use super::index_fetch_narrow::NarrowSort;
 use super::sort;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::core_loop::filter_match::matches_with_resolved_schema;
+use crate::data::executor::core_loop::filter_match::rls_then_where_with_resolved_schema;
 use crate::data::executor::row_shape::inject_row_identity;
 use crate::data::executor::task::ExecutionTask;
 
@@ -27,12 +27,9 @@ use crate::data::executor::task::ExecutionTask;
 /// `filters` is the compound-predicate residual left over after the planner
 /// pulls the indexed equality out of the WHERE clause (e.g. the
 /// `other_col > 'y'` half of `indexed_col = 'x' AND other_col > 'y'`) — see
-/// `nodedb-sql`'s `try_document_index_lookup`. The handler applies it to every
-/// fetched body (committed and staged alike), so a row that satisfies the
-/// indexed term but fails the residual is excluded exactly as a base scan
-/// would exclude it; it is also handed to `merge_overlay_into_index_lookup` so
-/// a staged Put failing the residual is never added. `projection` is carried
-/// for forward compatibility and not yet applied by the handler.
+/// `nodedb-sql`'s `try_document_index_lookup`. `rls_filters` carries row-level
+/// security and permission-tree predicates evaluated fail-closed before
+/// `filters`.
 pub(in crate::data::executor) struct IndexedFetchParams<'a> {
     pub tid: u64,
     pub collection: &'a str,
@@ -42,6 +39,7 @@ pub(in crate::data::executor) struct IndexedFetchParams<'a> {
     /// it, so a wide index never costs a body decode per row.
     pub also: &'a [IndexProbe],
     pub filters: &'a [u8],
+    pub rls_filters: &'a [u8],
     pub projection: &'a [String],
     pub limit: usize,
     pub offset: usize,
@@ -165,6 +163,7 @@ impl CoreLoop {
                     // filters at all (it returns bare doc IDs, used by
                     // bitmap-producer callers) — the empty slice makes
                     // the merge's residual re-check a no-op.
+                    rls: &[],
                     residual: &[],
                     strict_schema: None,
                 },
@@ -207,6 +206,7 @@ impl CoreLoop {
             value,
             also,
             filters,
+            rls_filters,
             projection: _projection,
             limit,
             offset,
@@ -279,6 +279,22 @@ impl CoreLoop {
         // term but not the residual is excluded exactly like a base scan would
         // exclude it. It is also handed to the overlay merge so a staged Put
         // failing the residual is never even added.
+        let rls: Vec<ScanFilter> = if rls_filters.is_empty() {
+            Vec::new()
+        } else {
+            match zerompk::from_msgpack(rls_filters) {
+                Ok(f) => f,
+                Err(e) => {
+                    warn!(core = self.core_id, error = %e, "failed to parse indexed-fetch RLS filters");
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!("malformed indexed-fetch RLS filters: {e}"),
+                        },
+                    );
+                }
+            }
+        };
         let residual: Vec<ScanFilter> = if filters.is_empty() {
             Vec::new()
         } else {
@@ -312,6 +328,7 @@ impl CoreLoop {
                     value,
                     is_array,
                     case_insensitive,
+                    rls: &rls,
                     residual: &residual,
                     strict_schema: strict_schema.as_ref(),
                 },
@@ -368,18 +385,15 @@ impl CoreLoop {
                     // excluded — checked on the raw stored body, exactly as a
                     // base scan applies its filters, for committed and staged
                     // bodies alike.
-                    match if residual.is_empty() {
-                        Ok(true)
-                    } else {
-                        matches_with_resolved_schema(
-                            strict_schema.as_ref(),
-                            &residual,
-                            doc_id,
-                            &bytes,
-                            &identity_column,
-                            &crs,
-                        )
-                    } {
+                    match rls_then_where_with_resolved_schema(
+                        strict_schema.as_ref(),
+                        &rls,
+                        &residual,
+                        doc_id,
+                        &bytes,
+                        &identity_column,
+                        &crs,
+                    ) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(e) => {

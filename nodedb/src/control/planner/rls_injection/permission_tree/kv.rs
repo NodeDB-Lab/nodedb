@@ -10,13 +10,13 @@ use super::context::{PermCtx, PermTreeLevel};
 /// between filtering, refusing, and no-op.
 pub(super) fn apply_kv(ctx: &PermCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
     match op {
-        // Filter: the predicate scan pushes filters down, so the subtree ANDs
-        // into the same slot as the user's predicate.
+        // Filter: subtree filters land in `rls_filters` and run fail-closed
+        // before user WHERE predicates.
         KvOp::Scan {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.filter_into(collection, PermTreeLevel::Read, filters),
+        } => ctx.filter_into(collection, PermTreeLevel::Read, rls_filters),
 
         // Filter: no pushdown slot, so the handler evaluates post-fetch.
         // A row outside the subtree reads back as absent.

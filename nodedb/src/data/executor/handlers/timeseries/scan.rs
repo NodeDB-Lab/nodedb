@@ -21,12 +21,10 @@ pub(in crate::data::executor) struct TimeseriesScanParams<'a> {
     pub limit: usize,
     pub filters: &'a [u8],
     /// The caller's read policy as a MessagePack `Vec<ScanFilter>`, injected
-    /// by the planner. Empty when no policy governs the caller. The raw scan
-    /// evaluates it per row after `filters`, before computed columns, sort,
-    /// and limit, on memtable, partition, and in-transaction overlay rows
-    /// alike. The aggregate branch pushes it into the grouped scan so it
-    /// excludes rows before aggregation, and fails when the grouped scan
-    /// cannot lower it.
+    /// by the planner. Empty when no policy governs the caller. Both the raw
+    /// scan and the grouped aggregate branch evaluate `rls_filters` fail-closed
+    /// first before `filters`, computed columns, sort, and limit, on memtable,
+    /// partition, and in-transaction overlay rows alike.
     pub rls_filters: &'a [u8],
     /// `ORDER BY` keys as `(column, ascending)`. Applied to the materialized
     /// result before `limit`, on both the raw and the aggregate branch.
@@ -223,9 +221,9 @@ impl CoreLoop {
             // The query's own predicates, without the system cut pushed above:
             // every span left is exact at the cut (`exact_tier_split_at`), so
             // the cut holds for its buckets already.
-            let row_predicates: Vec<ScanFilter> = staged_filter_predicates
+            let row_predicates: Vec<ScanFilter> = rls_predicates
                 .iter()
-                .chain(&rls_predicates)
+                .chain(&staged_filter_predicates)
                 .cloned()
                 .collect();
             for span in &split.tiers {
@@ -336,9 +334,12 @@ impl CoreLoop {
                     needed.push(field.clone());
                 }
             }
-            for fp in filter_predicates.iter().chain(&rls_predicates) {
-                if !needed.contains(&fp.field) {
-                    needed.push(fp.field.clone());
+            for col in ScanFilter::referenced_fields(&rls_predicates)
+                .into_iter()
+                .chain(ScanFilter::referenced_fields(&filter_predicates))
+            {
+                if !needed.contains(&col) {
+                    needed.push(col);
                 }
             }
             needed
@@ -348,23 +349,14 @@ impl CoreLoop {
 
         // Mode dispatch.
         if is_aggregate {
-            // The policy joins the WHERE predicates so the grouped scan
-            // excludes governed rows before any accumulator sees them. The
-            // grouped scan fails on a predicate it cannot lower, so a policy
-            // shape it does not support fails the statement rather than
-            // aggregating ungoverned rows.
-            let governed_predicates: Vec<ScanFilter> = filter_predicates
-                .iter()
-                .chain(&rls_predicates)
-                .cloned()
-                .collect();
             self.execute_ts_aggregate(aggregate::TsAggregateParams {
                 task,
                 tid,
                 collection,
                 time_range,
                 limit,
-                filter_predicates: &governed_predicates,
+                rls_predicates: &rls_predicates,
+                filter_predicates: &filter_predicates,
                 bucket_interval_ms,
                 group_by,
                 aggregates,

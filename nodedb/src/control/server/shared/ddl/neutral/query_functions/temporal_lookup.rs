@@ -46,6 +46,7 @@ pub async fn temporal_lookup(
         offset: 0,
         sort_keys: Vec::new(),
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         distinct: false,
         projection: Vec::new(),
         computed_columns: Vec::new(),

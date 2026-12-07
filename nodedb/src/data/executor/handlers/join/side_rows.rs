@@ -5,10 +5,11 @@
 //! side's collection.
 
 use crate::bridge::envelope::{ErrorCode, Response};
+use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
-use crate::data::executor::handlers::scan_budget_rows::{BudgetedScan, FilterSet};
+use crate::data::executor::handlers::scan_budget_rows::BudgetedScan;
 use crate::data::executor::task::ExecutionTask;
 
 /// One join side as the plan names it.
@@ -45,9 +46,16 @@ impl CoreLoop {
     ) -> Result<Vec<(String, Vec<u8>)>, Box<Response>> {
         if let Some(input) = side.input {
             let docs = self.input_docs(task, input)?;
-            let docs = self
-                .retain_rows_matching(docs, side.rls_filters, "RLS filter (join side)")
-                .map_err(|e| Box::new(self.response_error(task, ErrorCode::from(e))))?;
+            let docs = if side.rls_filters.is_empty() {
+                docs
+            } else {
+                let rls = decode_scan_filters(side.rls_filters, "RLS filter (join side)")
+                    .map_err(|e| Box::new(self.response_error(task, ErrorCode::from(e))))?;
+                let crs = self.crs_context();
+                docs.into_iter()
+                    .filter(|(_, row)| ScanFilter::rls_admits_binary(&rls, row, &crs))
+                    .collect()
+            };
             let mut budget = RowBudget::new(budget_bytes);
             for (id, row) in &docs {
                 if let Err(code) = budget.charge_row(id, row) {
@@ -80,10 +88,8 @@ impl CoreLoop {
             database_id: did,
             tenant_id: tid,
             collection: side.collection,
-            filters: &[FilterSet {
-                bytes: side.rls_filters,
-                context: "RLS filter (join side)",
-            }],
+            rls_filters: side.rls_filters,
+            filters: &[],
             budget_bytes,
             deadline: &deadline,
         })

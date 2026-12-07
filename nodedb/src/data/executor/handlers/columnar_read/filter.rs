@@ -68,12 +68,11 @@ pub(in crate::data::executor) fn decode_rls_filters(
     decode_scan_filters(bytes, "RLS filter")
 }
 
-/// Whether a memtable row passes the query's WHERE predicates and then the
-/// caller's read policy.
+/// Evaluate the caller's read policy fail-closed first, then `filters`.
 ///
-/// The WHERE predicates run first so a policy predicate is only evaluated on
-/// rows the query itself selects. Either set being empty is a pass for that
-/// set. Errors follow [`row_matches_filters`].
+/// If `rls_filters` rejects, evaluates to Unknown, or errors, returns `Ok(false)`
+/// without touching `filters`. Expression errors in `filters` propagate only
+/// on RLS-visible rows.
 pub(in crate::data::executor) fn row_matches_filters_and_policy(
     row: &[nodedb_types::value::Value],
     schema: &nodedb_types::columnar::ColumnarSchema,
@@ -86,8 +85,5 @@ pub(in crate::data::executor) fn row_matches_filters_and_policy(
     }
     let doc =
         crate::data::executor::handlers::columnar_write::row_values_to_user_object(schema, row);
-    Ok(
-        value_matches_filters(&doc, filters, crs)?
-            && value_matches_filters(&doc, rls_filters, crs)?,
-    )
+    ScanFilter::rls_then_where_value(rls_filters, filters, &doc, crs)
 }

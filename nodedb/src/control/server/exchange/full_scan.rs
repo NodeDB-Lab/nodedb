@@ -30,7 +30,6 @@
 use nodedb_physical::physical_plan::{ColumnarOp, DocumentOp, KvOp, PhysicalPlan, TimeseriesOp};
 use nodedb_types::{CollectionType, ColumnarProfile, DocumentMode, SystemTimeScope};
 
-use crate::bridge::scan_filter::decode_scan_filters;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
@@ -104,26 +103,6 @@ impl<'a> ScanSide<'a> {
     }
 }
 
-/// AND the two predicate sets a scanned join side carries into one
-/// MessagePack `Vec<ScanFilter>`.
-///
-/// A set that fails to decode is an error, never an empty set: dropping either
-/// returns rows the caller excluded.
-fn combine_side_filters(rls_filters: &[u8], scan_filters: &[u8]) -> crate::Result<Vec<u8>> {
-    if scan_filters.is_empty() {
-        return Ok(rls_filters.to_vec());
-    }
-    if rls_filters.is_empty() {
-        return Ok(scan_filters.to_vec());
-    }
-    let mut combined = decode_scan_filters(rls_filters, "join side filter")?;
-    combined.extend(decode_scan_filters(scan_filters, "join side filter")?);
-    zerompk::to_msgpack_vec(&combined).map_err(|e| crate::Error::Serialization {
-        format: "msgpack".into(),
-        detail: format!("join side filter serialization: {e}"),
-    })
-}
-
 /// Build a full-collection scan plan for `side`, or `Ok(None)` when the
 /// catalog has no record for it on this node.
 ///
@@ -143,10 +122,8 @@ pub fn full_scan_plan_for_collection(
     let qualified =
         nodedb_types::QualifiedCollection::from_stored(database_id, side.collection.to_string())?;
     let system_time = side.system_time;
-    // Both predicate sets travel in the slot the RLS filters already use: that
-    // slot is evaluated per row before any join match, which is what a local
-    // `WHERE` predicate needs too.
-    let side_filters = combine_side_filters(side.rls_filters, side.scan_filters)?;
+    let rls_filters = side.rls_filters.to_vec();
+    let scan_filters = side.scan_filters.to_vec();
     let catalog = state.credentials.catalog();
     let stored = match catalog.get_collection(database_id, tenant_id.as_u64(), key.name())? {
         Some(s) => s,
@@ -155,7 +132,8 @@ pub fn full_scan_plan_for_collection(
     Ok(Some(scan_plan_for_stored(
         &stored,
         qualified,
-        side_filters,
+        rls_filters,
+        scan_filters,
         system_time,
     )))
 }
@@ -198,6 +176,7 @@ pub(crate) fn absence_read_plan(
         limit: COMPLETE_SCAN,
         offset: 0,
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         sort_keys: Vec::new(),
         distinct: false,
         projection: Vec::new(),
@@ -228,12 +207,14 @@ pub fn require_full_scan_plan(
 ) -> crate::Result<PhysicalPlan> {
     let qualified =
         nodedb_types::QualifiedCollection::from_stored(database_id, side.collection.to_string())?;
-    let side_filters = combine_side_filters(side.rls_filters, side.scan_filters)?;
+    let rls_filters = side.rls_filters.to_vec();
+    let scan_filters = side.scan_filters.to_vec();
     let stored = require_active_collection(state, database_id, tenant_id, side.collection)?;
     Ok(scan_plan_for_stored(
         &stored,
         qualified,
-        side_filters,
+        rls_filters,
+        scan_filters,
         side.system_time,
     ))
 }
@@ -281,12 +262,13 @@ pub(crate) fn deactivated_retention_expires_at_ns(
     stored.deactivated_at_ns.saturating_add(retention)
 }
 
-/// The engine scan of every row of `stored`, under `side_filters`, read at
-/// `system_time`. Exhaustive over `CollectionType`.
+/// The engine scan of every row of `stored`, under `rls_filters` and
+/// `filters`, read at `system_time`. Exhaustive over `CollectionType`.
 fn scan_plan_for_stored(
     stored: &crate::control::security::catalog::StoredCollection,
     qualified: nodedb_types::QualifiedCollection,
-    side_filters: Vec<u8>,
+    rls_filters: Vec<u8>,
+    filters: Vec<u8>,
     system_time: SystemTimeScope,
 ) -> PhysicalPlan {
     match &stored.collection_type {
@@ -296,7 +278,8 @@ fn scan_plan_for_stored(
                 collection: qualified,
                 limit: COMPLETE_SCAN,
                 offset: 0,
-                filters: side_filters,
+                filters,
+                rls_filters,
                 sort_keys: Vec::new(),
                 distinct: false,
                 projection: Vec::new(),
@@ -311,7 +294,8 @@ fn scan_plan_for_stored(
             collection: qualified,
             cursor: Vec::new(),
             count: COMPLETE_SCAN,
-            filters: side_filters,
+            filters,
+            rls_filters,
             projection: Vec::new(),
             computed_columns: Vec::new(),
             sort_keys: Vec::new(),
@@ -326,9 +310,9 @@ fn scan_plan_for_stored(
                 collection: qualified,
                 projection: Vec::new(),
                 limit: COMPLETE_SCAN,
-                filters: Vec::new(),
+                filters,
                 sort_keys: Vec::new(),
-                rls_filters: side_filters,
+                rls_filters,
                 system_time,
                 valid_at_ms: None,
                 prefilter: None,
@@ -342,14 +326,14 @@ fn scan_plan_for_stored(
                 time_range: nodedb_physical::physical_plan::UNBOUNDED_TIME_RANGE,
                 projection: Vec::new(),
                 limit: COMPLETE_SCAN,
-                filters: Vec::new(),
+                filters,
                 sort_keys: Vec::new(),
                 bucket_interval_ms: 0,
                 group_by: Vec::new(),
                 aggregates: Vec::new(),
                 gap_fill: String::new(),
                 computed_columns: Vec::new(),
-                rls_filters: side_filters,
+                rls_filters,
                 system_time,
                 valid_at_ms: None,
                 having: Vec::new(),

@@ -367,6 +367,7 @@ mod tests {
             offset: 0,
             sort_keys: Vec::new(),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             distinct: false,
             projection: Vec::new(),
             computed_columns: Vec::new(),
@@ -377,8 +378,8 @@ mod tests {
         });
         assert!(apply(&mut plan, &cache).is_ok());
         match &plan {
-            PhysicalPlan::Document(DocumentOp::Scan { filters, .. }) => {
-                assert_eq!(sorted(injected_resources(filters)), readable());
+            PhysicalPlan::Document(DocumentOp::Scan { rls_filters, .. }) => {
+                assert_eq!(sorted(injected_resources(rls_filters)), readable());
             }
             other => panic!("plan shape changed: {other:?}"),
         }

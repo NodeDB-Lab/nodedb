@@ -109,6 +109,7 @@ fn producer_plan(rows: &[&Row]) -> Vec<u8> {
         rows: msgpack_array(rows),
         sources: Vec::new(),
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
         window_functions: Vec::new(),
@@ -125,6 +126,7 @@ fn producer_plan(rows: &[&Row]) -> Vec<u8> {
         group_by: vec![GroupKeySpec::column("k")],
         aggregates: agg_specs(),
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
     });
     plan_wire::encode(&plan).expect("encode producer plan")

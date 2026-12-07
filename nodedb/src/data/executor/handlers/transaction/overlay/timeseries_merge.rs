@@ -24,7 +24,6 @@ use nodedb_types::value::Value;
 
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::columnar_read::filter::value_matches_filters;
 use crate::data::executor::handlers::transaction::overlay::Staged;
 use crate::engine::timeseries::columnar_memtable::TimeKind;
 use crate::types::{DatabaseId, TenantId, TxnId};
@@ -174,15 +173,9 @@ impl CoreLoop {
                 _ => continue,
             }
 
-            // Re-apply the scan's WHERE predicate on the staged body (already
-            // msgpack), exactly like the raw scan's `need_json_filter` path
-            // does per base row.
-            if has_filters && !value_matches_filters(&row, filter_predicates, &crs)? {
-                continue;
-            }
-            // The caller's read policy, on the decoded row, after the WHERE
-            // predicate and before the row takes a limit slot.
-            if !value_matches_filters(&row, rls_predicates, &crs)? {
+            // Evaluate fail-closed read policy first, then WHERE predicates.
+            let where_filters = if has_filters { filter_predicates } else { &[] };
+            if !ScanFilter::rls_then_where_value(rls_predicates, where_filters, &row, &crs)? {
                 continue;
             }
 

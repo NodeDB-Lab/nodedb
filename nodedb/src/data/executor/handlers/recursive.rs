@@ -21,6 +21,7 @@ use super::recursive_iterate::{RecursionError, RecursionSpec, RecursiveRow, iter
 pub(in crate::data::executor) struct RecursiveScanParams<'a> {
     pub tid: u64,
     pub collection: &'a str,
+    pub rls_filters: &'a [u8],
     pub base_filters: &'a [u8],
     pub recursive_filters: &'a [u8],
     pub join_link: Option<&'a (String, String)>,
@@ -50,6 +51,7 @@ impl CoreLoop {
         let RecursiveScanParams {
             tid,
             collection,
+            rls_filters,
             base_filters,
             recursive_filters,
             join_link,
@@ -68,7 +70,14 @@ impl CoreLoop {
         // collection past it fails loudly, never as a prefix.
         let budget = self.query_tuning.max_scan_result_bytes;
 
-        // Parse filter predicates.
+        // Parse RLS and user filter predicates.
+        let rls_preds = match crate::bridge::scan_filter::decode_scan_filters(
+            rls_filters,
+            "recursive RLS filter",
+        ) {
+            Ok(p) => p,
+            Err(e) => return self.response_error(task, e),
+        };
         let base_preds: Vec<ScanFilter> = if base_filters.is_empty() {
             Vec::new()
         } else {
@@ -163,6 +172,7 @@ impl CoreLoop {
         };
 
         let spec = RecursionSpec {
+            rls_preds: &rls_preds,
             base_preds: &base_preds,
             recursive_preds: &recursive_preds,
             join_link,

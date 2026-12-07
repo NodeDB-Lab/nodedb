@@ -44,8 +44,23 @@ impl CoreLoop {
         filters: &[ScanFilter],
         system_as_of: Option<i64>,
     ) -> crate::Result<Vec<MatchedRow>> {
+        self.matching_rows_with_rls_at(database_id, tid, collection, &[], filters, system_as_of)
+    }
+
+    /// Variant of [`Self::matching_rows_at`] evaluating `rls` fail-closed before
+    /// user `filters`.
+    pub(in crate::data::executor) fn matching_rows_with_rls_at(
+        &self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        rls: &[ScanFilter],
+        filters: &[ScanFilter],
+        system_as_of: Option<i64>,
+    ) -> crate::Result<Vec<MatchedRow>> {
         let crs = self.crs_context();
-        let raw_matches = self.strict_aware_matcher(database_id, tid, collection, filters, &crs);
+        let raw_matches =
+            self.strict_aware_rls_where_matcher(database_id, tid, collection, rls, filters, &crs);
         let held = HeldEvalError::default();
         let matches = |row_key: &StorageKey, body: &[u8]| held.check(|| raw_matches(row_key, body));
         let rows = self.rows_where_at(database_id, tid, collection, system_as_of, &matches)?;

@@ -25,6 +25,9 @@ pub(in crate::data::executor) struct BudgetedScan<'a> {
     pub database_id: u64,
     pub tenant_id: u64,
     pub collection: &'a str,
+    /// Row-level security and permission-tree read filters (evaluated
+    /// fail-closed before `filters`).
+    pub rls_filters: &'a [u8],
     /// The filter sets a kept row passes. A row passes every set.
     pub filters: &'a [FilterSet<'a>],
     /// `QueryTuning::max_scan_result_bytes`. `0` disables the bound.
@@ -33,8 +36,9 @@ pub(in crate::data::executor) struct BudgetedScan<'a> {
 }
 
 impl CoreLoop {
-    /// Every row of `scan.collection` that passes `scan.filters`, as
-    /// `(id, object row)`, in [`Self::scan_collection`] order.
+    /// Every row of `scan.collection` that passes `scan.rls_filters`
+    /// (fail-closed) and `scan.filters`, as `(id, object row)`, in
+    /// [`Self::scan_collection`] order.
     ///
     /// Each kept row charges its id bytes plus its row bytes to the budget.
     /// A total past the budget is `ResourcesExhausted`. A filter set that
@@ -43,6 +47,7 @@ impl CoreLoop {
         &self,
         scan: BudgetedScan<'_>,
     ) -> crate::Result<Vec<(String, Vec<u8>)>> {
+        let rls = decode_scan_filters(scan.rls_filters, "RLS filter")?;
         let mut filters: Vec<ScanFilter> = Vec::new();
         for set in scan.filters {
             filters.extend(decode_scan_filters(set.bytes, set.context)?);
@@ -58,7 +63,7 @@ impl CoreLoop {
                 if scan.deadline.expired() {
                     return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
                 }
-                if !filters.is_empty() && !ScanFilter::all_match_binary(&filters, bytes, &crs)? {
+                if !ScanFilter::rls_then_where_binary(&rls, &filters, bytes, &crs)? {
                     return Ok(());
                 }
                 budget

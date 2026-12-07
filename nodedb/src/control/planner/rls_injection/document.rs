@@ -10,21 +10,20 @@ use super::context::RlsCtx;
 /// decision between injecting, refusing, and no-op.
 pub(super) fn inject_document(ctx: &RlsCtx<'_>, op: &mut DocumentOp) -> crate::Result<()> {
     match op {
-        // Inject: the scan pushes its predicate into storage, so the policy
-        // ANDs into the same slot the user's WHERE clause occupies.
+        // Inject: policy travels in `rls_filters`, separate from `filters`, so
+        // the handler evaluates RLS fail-closed before user WHERE predicates.
         DocumentOp::Scan {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.merge_into(collection, filters),
+        } => ctx.set_post_filters(collection, rls_filters),
 
-        // Inject: fetched bodies are tested against `filters`, the residual
-        // post-filter slot the policy ANDs into.
+        // Inject: fetched bodies run `rls_filters` fail-closed before `filters`.
         DocumentOp::IndexedFetch {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.merge_into(collection, filters),
+        } => ctx.set_post_filters(collection, rls_filters),
 
         // Inject: no pushdown slot, so the handler evaluates post-fetch. An
         // excluded row reads back as absent, not distinguishably denied.
@@ -202,14 +201,14 @@ pub(super) fn inject_document(ctx: &RlsCtx<'_>, op: &mut DocumentOp) -> crate::R
 }
 
 /// Inject the read policy of an orchestrated write's source: into a page
-/// source's filter slot, or through the whole query plan, as for any read.
+/// source's `rls_filters` slot, or through the whole query plan, as for any read.
 fn inject_row_source(
     ctx: &RlsCtx<'_>,
     source: &mut nodedb_physical::physical_plan::RowSource,
 ) -> crate::Result<()> {
     match source {
         nodedb_physical::physical_plan::RowSource::DocumentPages(page) => {
-            ctx.merge_into(&page.collection, &mut page.filters)
+            ctx.set_post_filters(&page.collection, &mut page.rls_filters)
         }
         nodedb_physical::physical_plan::RowSource::Query(query) => {
             super::plan::walk(ctx, &mut query.plan)
@@ -237,6 +236,7 @@ mod tests {
                     collection,
                 ),
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
                 offset: 0,
                 limit: None,
@@ -267,7 +267,10 @@ mod tests {
         else {
             panic!("plan shape changed");
         };
-        assert!(!page.filters.is_empty(), "source filters must carry RLS");
+        assert!(
+            !page.rls_filters.is_empty(),
+            "source rls_filters must carry RLS"
+        );
     }
 
     /// A target write policy refuses INSERT ... SELECT: the plan carries no
@@ -673,6 +676,7 @@ mod tests {
             value: "a@b.c".into(),
             also: Vec::new(),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             projection: Vec::new(),
             limit: 0,
             offset: 0,
@@ -681,16 +685,17 @@ mod tests {
         })
     }
 
-    /// The indexed fetch applies `filters` to every fetched body, so the
-    /// policy lands there rather than refusing the plan.
+    /// The indexed fetch applies `rls_filters` before `filters` to every
+    /// fetched body, so the policy lands in `rls_filters` rather than
+    /// mixing with user predicates or refusing the plan.
     #[test]
     fn indexed_fetch_receives_the_policy_filter() {
         let store = store_with_read_policy("users");
         let mut plan = indexed_fetch("users");
         assert!(inject(&mut plan, &store).is_ok());
         match &plan {
-            PhysicalPlan::Document(DocumentOp::IndexedFetch { filters, .. }) => {
-                assert!(!filters.is_empty(), "policy filter must be injected")
+            PhysicalPlan::Document(DocumentOp::IndexedFetch { rls_filters, .. }) => {
+                assert!(!rls_filters.is_empty(), "policy filter must be injected")
             }
             other => panic!("plan shape changed: {other:?}"),
         }

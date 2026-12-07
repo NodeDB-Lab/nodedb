@@ -19,6 +19,7 @@ pub(crate) async fn build_recursive_scan(
 
     Ok(PhysicalPlan::Query(QueryOp::RecursiveScan {
         collection: QualifiedCollection::new(ctx.database_id(), collection),
+        rls_filters: Vec::new(),
         base_filters,
         recursive_filters: Vec::new(),
         join_link: None,

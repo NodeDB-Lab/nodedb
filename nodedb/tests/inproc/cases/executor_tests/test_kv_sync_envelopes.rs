@@ -42,6 +42,7 @@ fn scan(sync_envelopes: bool, sort_keys: Vec<SortKeySpec>) -> PhysicalPlan {
         cursor: Vec::new(),
         count: usize::MAX,
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
         match_pattern: None,

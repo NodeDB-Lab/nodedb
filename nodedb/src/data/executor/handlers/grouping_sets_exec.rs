@@ -40,6 +40,7 @@ pub(super) struct GroupingSetsParams<'a> {
     pub group_by: &'a [GroupKeySpec],
     pub aggregates: &'a [AggregateSpec],
     pub filters: &'a [u8],
+    pub rls_filters: &'a [u8],
     pub having: &'a [u8],
     pub limit: usize,
     pub grouping_sets: &'a [Vec<u32>],
@@ -67,6 +68,7 @@ fn grouping_set_rows(
         group_by,
         aggregates,
         filters,
+        rls_filters,
         having,
         limit,
         grouping_sets,
@@ -74,6 +76,7 @@ fn grouping_set_rows(
     } = params;
 
     let deadline = DeadlineCheck::for_task(task);
+    let rls_predicates = decode_scan_filters(rls_filters, "grouping sets RLS filter")?;
     let filter_predicates = decode_scan_filters(filters, "grouping sets WHERE filter")?;
     let having_predicates = decode_scan_filters(having, "grouping sets HAVING")?;
 
@@ -88,7 +91,7 @@ fn grouping_set_rows(
         .map(|agg| grouping_column(agg, group_by.len()))
         .collect::<crate::Result<Vec<u32>>>()?;
 
-    let rows = matching_rows(&docs, &filter_predicates, crs, &deadline)?;
+    let rows = matching_rows(&docs, &rls_predicates, &filter_predicates, crs, &deadline)?;
 
     let mut all_rows: Vec<Value> = Vec::new();
     for set in grouping_sets {
@@ -160,9 +163,10 @@ fn grouping_set_rows(
     super::super::response_codec::encode_native_rows(&all_rows)
 }
 
-/// The rows the WHERE predicates admit.
+/// The rows the RLS predicates (fail-closed) and WHERE predicates admit.
 fn matching_rows<'d>(
     docs: &'d [(String, Vec<u8>)],
+    rls: &[ScanFilter],
     filters: &[ScanFilter],
     crs: &nodedb_crs::CrsContext<'_>,
     deadline: &DeadlineCheck,
@@ -172,7 +176,7 @@ fn matching_rows<'d>(
         if deadline.expired() {
             return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
         }
-        if ScanFilter::all_match_binary(filters, raw, crs)? {
+        if ScanFilter::rls_then_where_binary(rls, filters, raw, crs)? {
             rows.push(raw.as_slice());
         }
     }

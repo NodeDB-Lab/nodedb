@@ -22,6 +22,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_recursive_scan(
         database_id: p.database_id,
         plan: PhysicalPlan::Query(QueryOp::RecursiveScan {
             collection: qualified_collection,
+            rls_filters: Vec::new(),
             base_filters: serialize_filters(p.base_filters)?,
             recursive_filters: serialize_filters(p.recursive_filters)?,
             join_link: p.join_link.clone(),

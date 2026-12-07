@@ -31,10 +31,10 @@ pub(in crate::control::server::exchange::resolve) enum TxnRewrite {
 /// scope other than `Current`, to aggregate over the collection's full
 /// engine scan at the aggregate's scope.
 ///
-/// The aggregate's `filters` already hold the WHERE predicates and the read
-/// policy; they move onto the scan, which applies them per row before the
-/// staged rows are folded. A current read outside a transaction, or any
-/// other plan, comes back unchanged.
+/// The aggregate's `rls_filters` (read policy) and `filters` (WHERE
+/// predicates) move onto the scan, which evaluates `rls_filters` fail-closed
+/// per row before `filters` after staged rows are folded. A current read outside
+/// a transaction, or any other plan, comes back unchanged.
 pub(in crate::control::server::exchange::resolve) async fn txn_aggregate(
     state: &SharedState,
     ctx: ReadScope<'_>,
@@ -47,6 +47,7 @@ pub(in crate::control::server::exchange::resolve) async fn txn_aggregate(
         group_by,
         aggregates,
         filters,
+        rls_filters,
         system_time,
         having,
         limit,
@@ -67,6 +68,7 @@ pub(in crate::control::server::exchange::resolve) async fn txn_aggregate(
                 group_by,
                 aggregates,
                 filters,
+                rls_filters,
                 system_time,
                 having,
                 limit,
@@ -82,7 +84,7 @@ pub(in crate::control::server::exchange::resolve) async fn txn_aggregate(
         state,
         ctx.database_id,
         ctx.tenant_id,
-        ScanSide::join_side(collection.as_str(), &filters, &[]).at(system_time),
+        ScanSide::join_side(collection.as_str(), &rls_filters, &filters).at(system_time),
     )?;
     let Some(scan) = scan else {
         // No catalog record on this node: the by-name aggregate stands.
@@ -93,6 +95,7 @@ pub(in crate::control::server::exchange::resolve) async fn txn_aggregate(
                 group_by,
                 aggregates,
                 filters,
+                rls_filters,
                 system_time,
                 having,
                 limit,
@@ -115,6 +118,7 @@ pub(in crate::control::server::exchange::resolve) async fn txn_aggregate(
             aggregates,
             // The scan applies them.
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             system_time,
             having,
             limit,

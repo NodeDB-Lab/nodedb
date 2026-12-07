@@ -42,6 +42,7 @@ pub(super) struct KvScanRead<'a> {
     pub keep: usize,
     pub now_ms: u64,
     pub match_pattern: Option<&'a str>,
+    pub rls: &'a [ScanFilter],
     pub filters: &'a [ScanFilter],
     pub surrogate_ceiling: Option<u32>,
     pub system_time: SystemTimeScope,
@@ -65,6 +66,7 @@ pub(super) struct KeptRows {
 
 /// The filter and the bound every row offered to the read passes through.
 struct RowSink<'a> {
+    rls: &'a [ScanFilter],
     filters: &'a [ScanFilter],
     crs: &'a CrsContext<'static>,
     shape: OwnedKvRowShape,
@@ -78,7 +80,8 @@ struct RowSink<'a> {
 
 impl RowSink<'_> {
     /// Shape `(key, value)`, stamp `sys_from` when given, and keep the row
-    /// when it passes every filter. Returns whether the row is kept.
+    /// when it passes RLS (fail-closed) and WHERE filters. Returns whether
+    /// the row is kept.
     fn offer(
         &mut self,
         key: &[u8],
@@ -94,8 +97,7 @@ impl RowSink<'_> {
         if let Some(sys_from) = sys_from {
             doc = with_ts_system(&doc, sys_from)?;
         }
-        if !self.filters.is_empty() && !ScanFilter::all_match_binary(self.filters, &doc, self.crs)?
-        {
+        if !ScanFilter::rls_then_where_binary(self.rls, self.filters, &doc, self.crs)? {
             return Ok(false);
         }
         self.budget.charge(key.len().saturating_add(value.len()))?;
@@ -141,6 +143,7 @@ impl CoreLoop {
             keep,
             now_ms,
             match_pattern,
+            rls,
             filters,
             surrogate_ceiling,
             system_time,
@@ -152,6 +155,7 @@ impl CoreLoop {
         let crs = self.crs_context();
         let shape = self.kv_row_shape_of(did, tid, collection);
         let mut sink = RowSink {
+            rls,
             filters,
             crs: &crs,
             shape,

@@ -170,6 +170,7 @@ pub async fn run_preexec_scan(
             collection.to_string(),
         )?,
         filters: filter_bytes,
+        rls_filters: vec![],
         limit: usize::MAX,
         offset: 0,
         sort_keys: vec![],

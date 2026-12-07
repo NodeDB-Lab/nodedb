@@ -101,6 +101,7 @@ fn rows_unbounded_then_at(ctx: &mut TestCtx, plan: PhysicalPlan, budget: usize) 
 fn recursive_scan() -> PhysicalPlan {
     PhysicalPlan::Query(QueryOp::RecursiveScan {
         collection: coll("jl"),
+        rls_filters: Vec::new(),
         base_filters: Vec::new(),
         recursive_filters: Vec::new(),
         join_link: None,

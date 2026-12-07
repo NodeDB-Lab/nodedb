@@ -75,6 +75,7 @@ impl CoreLoop {
                 ef_search,
                 filter_bitmap,
                 rls_filters,
+                filters,
                 system_time,
             } => self.execute_vector_multi_search(
                 super::super::handlers::vector_search::VectorMultiSearchParams {
@@ -86,6 +87,7 @@ impl CoreLoop {
                     ef_search: *ef_search,
                     filter_bitmap: filter_bitmap.as_ref(),
                     rls_filters,
+                    filters,
                     system_time: *system_time,
                 },
             ),
@@ -104,6 +106,7 @@ impl CoreLoop {
                 filter_bitmap,
                 field_name,
                 rls_filters,
+                filters,
                 inline_prefilter_plan,
                 ann_options,
                 skip_payload_fetch,
@@ -121,6 +124,7 @@ impl CoreLoop {
                     filter_bitmap: filter_bitmap.as_ref(),
                     field_name,
                     rls_filters,
+                    filters,
                     inline_prefilter_plan: inline_prefilter_plan.as_deref(),
                     ann_options,
                     skip_payload_fetch: *skip_payload_fetch,
@@ -215,6 +219,7 @@ impl CoreLoop {
                 query_entries,
                 top_k,
                 filters,
+                rls_filters,
                 system_time,
             } => self.execute_sparse_search(
                 task,
@@ -225,6 +230,7 @@ impl CoreLoop {
                     query_entries,
                     top_k: *top_k,
                     filters,
+                    rls_filters,
                     system_time: *system_time,
                 },
             ),

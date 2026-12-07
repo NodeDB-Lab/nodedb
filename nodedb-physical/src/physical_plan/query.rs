@@ -87,6 +87,9 @@ pub enum QueryOp {
         /// Serialized `Vec<ScanFilter>` (MessagePack). Empty = no predicate.
         #[serde(default)]
         filters: Vec<u8>,
+        /// Row-level-security and permission-tree filters (MessagePack `Vec<ScanFilter>`).
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         /// Output column names to keep. Empty = emit all columns.
         #[serde(default)]
         projection: Vec<String>,
@@ -216,6 +219,9 @@ pub enum QueryOp {
         group_by: Vec<GroupKeySpec>,
         aggregates: Vec<AggregateSpec>,
         filters: Vec<u8>,
+        /// Row-level-security and permission-tree filters (MessagePack `Vec<ScanFilter>`).
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         /// The system-time scope every row the aggregate folds is read at:
         /// `Current` for the newest committed version, `TxnSnapshot` for a
         /// transaction block's snapshot with its staged writes, `AsOf` /
@@ -254,6 +260,9 @@ pub enum QueryOp {
         group_by: Vec<String>,
         aggregates: Vec<AggregateSpec>,
         filters: Vec<u8>,
+        /// Row-level-security and permission-tree filters (MessagePack `Vec<ScanFilter>`).
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         /// The system-time scope every row the aggregate folds is read at:
         /// `Current` for the newest committed version, `TxnSnapshot` for a
         /// transaction block's snapshot with its staged writes, `AsOf` /
@@ -293,6 +302,9 @@ pub enum QueryOp {
         group_by: Vec<GroupKeySpec>,
         aggregates: Vec<AggregateSpec>,
         filters: Vec<u8>,
+        /// Row-level-security and permission-tree filters (MessagePack `Vec<ScanFilter>`).
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         /// The system-time scope every row the aggregate folds is read at:
         /// `Current` for the newest committed version, `TxnSnapshot` for a
         /// transaction block's snapshot with its staged writes, `AsOf` /
@@ -486,6 +498,9 @@ pub enum QueryOp {
         collection: QualifiedCollection,
         /// Serialized `Vec<ScanFilter>` predicates (MessagePack).
         filters: Vec<u8>,
+        /// Row-level-security and permission-tree filters (MessagePack `Vec<ScanFilter>`).
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         /// Field names to facet on (each produces a `[{value, count}]` array).
         fields: Vec<String>,
         /// Maximum number of values to return per facet field (0 = unlimited).
@@ -506,6 +521,9 @@ pub enum QueryOp {
     RecursiveScan {
         /// Collection for the recursive scan.
         collection: QualifiedCollection,
+        /// Row-level-security and permission-tree filters applied fail-closed before `base_filters`/`recursive_filters`.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         /// Base query filters (seeded once).
         base_filters: Vec<u8>,
         /// Recursive step filters (applied to working table each iteration).
@@ -568,6 +586,9 @@ pub enum QueryOp {
         inner_collection: QualifiedCollection,
         /// Non-correlated filters applied to every inner scan (msgpack bytes).
         inner_filters: Vec<u8>,
+        /// Row-level-security and permission-tree filters for `inner_collection` (msgpack bytes).
+        #[serde(default)]
+        inner_rls_filters: Vec<u8>,
         /// ORDER BY terms for the inner per-outer-row result.
         inner_order_by: Vec<crate::physical_plan::SortKeySpec>,
         /// Maximum inner rows per outer row.
@@ -615,6 +636,9 @@ pub enum QueryOp {
         inner_collection: QualifiedCollection,
         /// Base inner filters (non-correlated, msgpack bytes).
         inner_filters: Vec<u8>,
+        /// Row-level-security and permission-tree filters for `inner_collection` (msgpack bytes).
+        #[serde(default)]
+        inner_rls_filters: Vec<u8>,
         /// ORDER BY terms for each outer row's inner rows.
         inner_order_by: Vec<crate::physical_plan::SortKeySpec>,
         /// Maximum inner rows per outer row. `usize::MAX` reads every match.

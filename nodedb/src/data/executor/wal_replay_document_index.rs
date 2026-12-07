@@ -672,6 +672,7 @@ mod tests {
             value: "alice".into(),
             also: Vec::new(),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             projection: Vec::new(),
             limit: usize::MAX,
             offset: 0,

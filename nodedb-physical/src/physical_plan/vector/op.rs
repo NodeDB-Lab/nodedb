@@ -39,9 +39,13 @@ pub enum VectorOp {
         /// Named vector field to search. Empty string = default field.
         field_name: String,
         /// RLS post-candidate filters (serialized `Vec<ScanFilter>`).
-        /// Applied after HNSW returns candidates, before returning to client.
-        /// Result count may be less than requested `top_k`.
+        /// Evaluated fail-closed before `filters`.
         rls_filters: Vec<u8>,
+        /// User `WHERE` residual filters (serialized `Vec<ScanFilter>`).
+        /// Applied after `rls_filters`, before returning to client.
+        /// Result count may be less than requested `top_k`.
+        #[serde(default)]
+        filters: Vec<u8>,
         /// Optional sub-plan whose output rows materialize a `SurrogateBitmap`
         /// used as an additional prefilter (intersected with `filter_bitmap`).
         ///
@@ -112,8 +116,11 @@ pub enum VectorOp {
         top_k: usize,
         ef_search: usize,
         filter_bitmap: Option<SurrogateBitmap>,
-        /// RLS post-candidate filters.
+        /// RLS post-candidate filters (serialized `Vec<ScanFilter>`).
         rls_filters: Vec<u8>,
+        /// User `WHERE` residual filters (serialized `Vec<ScanFilter>`).
+        #[serde(default)]
+        filters: Vec<u8>,
         /// The system time every field's search reads at.
         system_time: SystemTimeScope,
     },
@@ -240,6 +247,10 @@ pub enum VectorOp {
         /// candidate window and attaches each body. The Control Plane keeps
         /// the `top_k` highest-scoring hits that pass.
         filters: Vec<u8>,
+        /// RLS and permission-tree filters (serialized `Vec<ScanFilter>`).
+        /// Evaluated fail-closed before `filters`.
+        #[serde(default)]
+        rls_filters: Vec<u8>,
         /// The system time the search reads at.
         system_time: SystemTimeScope,
     },

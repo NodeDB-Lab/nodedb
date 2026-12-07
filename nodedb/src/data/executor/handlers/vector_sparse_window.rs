@@ -19,8 +19,8 @@ use crate::engine::vector::sparse::SparseSearchResult;
 
 /// The first window of a filtered search: room for `top_k` survivors when
 /// some candidates fail the filter.
-fn initial_window(top_k: usize, residual: &[ScanFilter]) -> usize {
-    if residual.is_empty() {
+fn initial_window(top_k: usize, rls: &[ScanFilter], residual: &[ScanFilter]) -> usize {
+    if rls.is_empty() && residual.is_empty() {
         top_k
     } else {
         top_k.saturating_mul(2).max(20)
@@ -56,6 +56,7 @@ pub(super) fn sparse_hit(result: &SparseSearchResult) -> VectorSearchHit {
 /// filter and the cut.
 pub(super) fn rank_sparse_window<R, A>(
     top_k: usize,
+    rls: &[ScanFilter],
     residual: &[ScanFilter],
     crs: &nodedb_crs::CrsContext<'_>,
     rank: R,
@@ -65,7 +66,8 @@ where
     R: Fn(usize) -> Vec<SparseSearchResult>,
     A: Fn(VectorSearchHit) -> crate::Result<VectorSearchHit>,
 {
-    let mut fetch_k = initial_window(top_k, residual);
+    let has_filter = !rls.is_empty() || !residual.is_empty();
+    let mut fetch_k = initial_window(top_k, rls, residual);
     loop {
         let ranked = rank(fetch_k);
         let exhausted = ranked.len() < fetch_k;
@@ -73,7 +75,15 @@ where
             .iter()
             .map(|result| attach(sparse_hit(result)))
             .collect::<crate::Result<_>>()?;
-        if residual.is_empty() || exhausted || passing(&hits, residual, crs) >= top_k {
+        if !has_filter || exhausted {
+            return Ok(hits);
+        }
+        // Stop widening on a visible WHERE error so `keep_passing` / CP
+        // `admit_hits` surfaces it after any staged tombstone merge.
+        let Ok(passed) = passing(&hits, rls, residual, crs) else {
+            return Ok(hits);
+        };
+        if passed >= top_k {
             return Ok(hits);
         }
         fetch_k = fetch_k.saturating_mul(2);
@@ -145,6 +155,7 @@ mod tests {
         let filter = keep_filter();
         let hits = rank_sparse_window(
             2,
+            &[],
             &filter,
             &nodedb_crs::CrsContext::builtin_only(),
             |k| {
@@ -156,7 +167,8 @@ mod tests {
         .expect("rank");
         assert!(windows.get() > 1, "the first window held no match");
         assert!(
-            passing(&hits, &filter, &nodedb_crs::CrsContext::builtin_only()) >= 2,
+            passing(&hits, &[], &filter, &nodedb_crs::CrsContext::builtin_only()).expect("pass")
+                >= 2,
             "two matching candidates rank in the final window"
         );
     }
@@ -171,6 +183,7 @@ mod tests {
         let filter = keep_filter();
         let hits = rank_sparse_window(
             5,
+            &[],
             &filter,
             &nodedb_crs::CrsContext::builtin_only(),
             |k| index.rank(k),
@@ -179,7 +192,7 @@ mod tests {
         .expect("rank");
         assert_eq!(hits.len(), 30, "every candidate ranked");
         assert_eq!(
-            passing(&hits, &filter, &nodedb_crs::CrsContext::builtin_only()),
+            passing(&hits, &[], &filter, &nodedb_crs::CrsContext::builtin_only()).expect("pass"),
             1
         );
     }
@@ -195,6 +208,7 @@ mod tests {
         let windows = Cell::new(0);
         let hits = rank_sparse_window(
             3,
+            &[],
             &[],
             &nodedb_crs::CrsContext::builtin_only(),
             |k| {

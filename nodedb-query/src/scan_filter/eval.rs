@@ -42,6 +42,31 @@ impl ScanFilter {
         Ok(Edge::Filter.admits(Self::all_truth(group, doc, crs)?))
     }
 
+    /// Evaluate `rls` fail-closed before user `WHERE` evaluation on `doc`.
+    /// `False`, `Unknown`, and evaluation errors collapse to `false`.
+    pub fn rls_admits_value(rls: &[ScanFilter], doc: &Value, crs: &CrsContext<'_>) -> bool {
+        if rls.is_empty() {
+            return true;
+        }
+        Self::all_truth(rls, doc, crs)
+            .map(|truth| Edge::Policy.admits(truth))
+            .unwrap_or(false)
+    }
+
+    /// Evaluate `rls` fail-closed first; evaluate `where_filters` with `?`
+    /// only when `rls` admits the row.
+    pub fn rls_then_where_value(
+        rls: &[ScanFilter],
+        where_filters: &[ScanFilter],
+        doc: &Value,
+        crs: &CrsContext<'_>,
+    ) -> Result<bool, EvalError> {
+        if !Self::rls_admits_value(rls, doc, crs) {
+            return Ok(false);
+        }
+        Self::all_match_value(where_filters, doc, crs)
+    }
+
     /// Evaluate this filter against `doc` in Kleene three-valued logic.
     pub fn eval_truth(&self, doc: &Value, crs: &CrsContext<'_>) -> Result<Truth, EvalError> {
         match self.op {
@@ -296,4 +321,87 @@ fn field_by_suffix<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
         })
         .min_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, value)| value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{BinaryOp, SqlExpr};
+
+    fn eq_owner(owner: &str) -> ScanFilter {
+        ScanFilter {
+            field: "owner".into(),
+            op: FilterOp::Eq,
+            value: Value::String(owner.into()),
+            clauses: vec![],
+            expr: None,
+        }
+    }
+
+    fn div_zero_eq_one() -> ScanFilter {
+        ScanFilter {
+            field: String::new(),
+            op: FilterOp::Expr,
+            value: Value::Null,
+            clauses: vec![],
+            expr: Some(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::BinaryOp {
+                    left: Box::new(SqlExpr::Literal(Value::Integer(1))),
+                    op: BinaryOp::Div,
+                    right: Box::new(SqlExpr::Column("val".into())),
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(SqlExpr::Literal(Value::Integer(1))),
+            }),
+        }
+    }
+
+    fn doc(pairs: &[(&str, Value)]) -> Value {
+        Value::Object(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn rls_then_where_value_suppresses_errors_on_hidden_rows() {
+        let crs = CrsContext::builtin_only();
+        let rls = [eq_owner("alice")];
+        let where_div = [div_zero_eq_one()];
+
+        for hidden in [
+            doc(&[
+                ("owner", Value::String("bob".into())),
+                ("val", Value::Integer(0)),
+            ]),
+            doc(&[("owner", Value::Null), ("val", Value::Integer(0))]),
+            doc(&[("val", Value::Integer(0))]),
+        ] {
+            assert!(!ScanFilter::rls_then_where_value(&rls, &where_div, &hidden, &crs).unwrap());
+        }
+
+        // Erroring RLS policy fails closed without touching WHERE.
+        let bad_rls = [div_zero_eq_one()];
+        let alice_zero = doc(&[
+            ("owner", Value::String("alice".into())),
+            ("val", Value::Integer(0)),
+        ]);
+        assert!(
+            !ScanFilter::rls_then_where_value(&bad_rls, &where_div, &alice_zero, &crs).unwrap()
+        );
+
+        // Visible row surfaces WHERE division-by-zero cleanly.
+        assert!(matches!(
+            ScanFilter::rls_then_where_value(&rls, &where_div, &alice_zero, &crs),
+            Err(EvalError::DivisionByZero)
+        ));
+
+        let alice_one = doc(&[
+            ("owner", Value::String("alice".into())),
+            ("val", Value::Integer(1)),
+        ]);
+        assert!(ScanFilter::rls_then_where_value(&rls, &where_div, &alice_one, &crs).unwrap());
+    }
 }

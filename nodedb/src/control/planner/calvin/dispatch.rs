@@ -284,6 +284,7 @@ mod tests {
             plan: PhysicalPlan::Document(DocumentOp::Scan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, &format!("col_{vshard}")),
                 filters: vec![],
+                rls_filters: vec![],
                 limit: 0,
                 offset: 0,
                 sort_keys: vec![],

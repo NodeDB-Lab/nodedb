@@ -61,6 +61,7 @@ fn dummy_source() -> RowSource {
     RowSource::DocumentPages(DocumentPageSource {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, "src"),
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         system_time: SystemTimeScope::Current,
         offset: 0,
         limit: None,

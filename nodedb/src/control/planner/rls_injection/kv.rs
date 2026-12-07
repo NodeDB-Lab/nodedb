@@ -10,13 +10,13 @@ use super::context::RlsCtx;
 /// between injecting, refusing, and no-op.
 pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
     match op {
-        // Inject: the predicate scan pushes filters down, so the policy ANDs
-        // into the same slot as the user's predicate.
+        // Inject: policy travels in `rls_filters`, separate from `filters`, so
+        // the handler evaluates RLS fail-closed before user WHERE predicates.
         KvOp::Scan {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.merge_into(collection, filters),
+        } => ctx.set_post_filters(collection, rls_filters),
 
         // Inject: no pushdown slot, so the handler evaluates post-fetch. An
         // excluded row reads back as absent, indistinguishable from missing.

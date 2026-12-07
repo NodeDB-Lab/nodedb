@@ -47,6 +47,7 @@ fn input_of(ctx: &mut super::super::helpers::TestCtx, collection: &str) -> Box<P
         PhysicalPlan::Document(DocumentOp::Scan {
             collection: coll(collection),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             limit: 100,
             offset: 0,
             sort_keys: Vec::new(),
@@ -65,6 +66,7 @@ fn input_of(ctx: &mut super::super::helpers::TestCtx, collection: &str) -> Box<P
             .expect("document scan rows split"),
         sources: Vec::new(),
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
         window_functions: Vec::new(),

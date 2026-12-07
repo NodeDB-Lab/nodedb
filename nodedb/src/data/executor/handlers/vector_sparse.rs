@@ -20,6 +20,9 @@ pub(in crate::data::executor) struct SparseSearchParams<'a> {
     /// Serialized `Vec<ScanFilter>`: the statement's residual `WHERE`.
     /// Empty when none applies.
     pub filters: &'a [u8],
+    /// Serialized `Vec<ScanFilter>`: RLS / permission-tree filters.
+    /// Evaluated fail-closed before `filters`.
+    pub rls_filters: &'a [u8],
     /// The system time the search reads at.
     pub system_time: nodedb_types::SystemTimeScope,
 }
@@ -127,6 +130,7 @@ impl CoreLoop {
             query_entries,
             top_k,
             filters,
+            rls_filters,
             system_time,
         } = params;
         // A read at a cut scores the version of each document visible there.
@@ -135,13 +139,14 @@ impl CoreLoop {
             Ok(cut) => cut,
             Err(e) => return self.response_error(task, e),
         };
+        let has_filters = !filters.is_empty() || !rls_filters.is_empty();
         debug!(
             core = self.core_id,
             %collection,
             %field_name,
             query_nnz = query_entries.len(),
             top_k,
-            filtered = !filters.is_empty(),
+            filtered = has_filters,
             "sparse search"
         );
 
@@ -157,8 +162,21 @@ impl CoreLoop {
             }
         };
 
-        // The Control Plane encoded these bytes. Bytes that do not decode
-        // fail the search: ranking without the filter cannot size the window.
+        let rls: Vec<nodedb_query::scan_filter::ScanFilter> = if rls_filters.is_empty() {
+            Vec::new()
+        } else {
+            match zerompk::from_msgpack(rls_filters) {
+                Ok(filters) => filters,
+                Err(e) => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!("sparse search rls filter decode: {e}"),
+                        },
+                    );
+                }
+            }
+        };
         let residual: Vec<nodedb_query::scan_filter::ScanFilter> = if filters.is_empty() {
             Vec::new()
         } else {
@@ -185,6 +203,7 @@ impl CoreLoop {
             None => Vec::new(),
             Some(index) => match super::vector_sparse_window::rank_sparse_window(
                 top_k,
+                &rls,
                 &residual,
                 &self.crs_context(),
                 |k| match cut.at {
@@ -203,10 +222,12 @@ impl CoreLoop {
         };
 
         // A historical read sees committed rows only, never staged ones. With
-        // a residual filter the Control Plane makes the top-k cut, so every
-        // ranked and staged hit travels.
-        if let Some(txn_id) = task.request.txn_id.filter(|_| cut.merge_overlay) {
-            let truncate_to = if residual.is_empty() {
+        // RLS/residual filters inside a transaction, the Control Plane makes
+        // the filter + top-k cut after merging staged hits. Outside one, enforce
+        // fail-closed RLS before WHERE here.
+        let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
+        if let Some(txn_id) = overlay_txn {
+            let truncate_to = if rls.is_empty() && residual.is_empty() {
                 top_k
             } else {
                 usize::MAX
@@ -225,6 +246,16 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
+        } else if (!rls.is_empty() || !residual.is_empty())
+            && let Err(e) = super::vector_search_window::keep_passing(
+                &mut hits,
+                &rls,
+                &residual,
+                &self.crs_context(),
+                top_k,
+            )
+        {
+            return self.response_error(task, e);
         }
 
         match super::super::response_codec::encode(&hits) {
@@ -331,6 +362,7 @@ mod tests {
                 filter_bitmap: None,
                 field_name: String::new(),
                 rls_filters: Vec::new(),
+                filters: Vec::new(),
                 inline_prefilter_plan: None,
                 ann_options: Default::default(),
                 skip_payload_fetch: false,

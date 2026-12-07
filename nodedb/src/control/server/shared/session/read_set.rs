@@ -798,6 +798,7 @@ mod tests {
             filter_bitmap: None,
             field_name: String::new(),
             rls_filters: Vec::new(),
+            filters: Vec::new(),
             inline_prefilter_plan: Some(Box::new(PhysicalPlan::Document(
                 DocumentOp::IndexLookup {
                     collection: QualifiedCollection::new(DatabaseId::DEFAULT, "agents"),
@@ -924,6 +925,7 @@ mod tests {
             value: value.to_string(),
             also: Vec::new(),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             projection: Vec::new(),
             limit: 0,
             offset: 0,

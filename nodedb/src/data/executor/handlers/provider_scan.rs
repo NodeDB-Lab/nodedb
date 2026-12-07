@@ -26,6 +26,7 @@ pub(in crate::data::executor) struct ProviderScanParams<'a> {
     pub rows_bytes: &'a [u8],
     pub spill_path: Option<&'a str>,
     pub filters_bytes: &'a [u8],
+    pub rls_filters_bytes: &'a [u8],
     pub projection: &'a [String],
     pub computed_columns_bytes: &'a [u8],
     pub window_functions_bytes: &'a [u8],
@@ -50,6 +51,7 @@ impl CoreLoop {
             rows_bytes,
             spill_path,
             filters_bytes,
+            rls_filters_bytes,
             projection,
             computed_columns_bytes,
             window_functions_bytes,
@@ -79,25 +81,39 @@ impl CoreLoop {
             Err(error) => return self.response_error(task, error),
         };
 
-        // ── 2. Filter. ────────────────────────────────────────────────────────
-        if !filters_bytes.is_empty() {
-            let predicates: Vec<ScanFilter> = match zerompk::from_msgpack(filters_bytes) {
-                Ok(f) => f,
-                Err(e) => {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!("ProviderScan: malformed filter bytes: {e}"),
-                        },
-                    );
+        // ── 2. Filter (RLS fail-closed before user WHERE). ───────────────────
+        if !rls_filters_bytes.is_empty() || !filters_bytes.is_empty() {
+            let rls_predicates: Vec<ScanFilter> =
+                match crate::bridge::scan_filter::decode_scan_filters(
+                    rls_filters_bytes,
+                    "ProviderScan RLS filter",
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return self.response_error(task, e),
+                };
+            let predicates: Vec<ScanFilter> = if filters_bytes.is_empty() {
+                Vec::new()
+            } else {
+                match zerompk::from_msgpack(filters_bytes) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return self.response_error(
+                            task,
+                            ErrorCode::Internal {
+                                detail: format!("ProviderScan: malformed filter bytes: {e}"),
+                            },
+                        );
+                    }
                 }
             };
-            if !predicates.is_empty() {
+            if !rls_predicates.is_empty() || !predicates.is_empty() {
                 // `Vec::retain`'s closure must return `bool`, so an
                 // evaluation error is held and returned once the retain ends.
                 let held = crate::data::executor::core_loop::filter_match::HeldEvalError::default();
                 rows.retain(|row| {
-                    held.check(|| ScanFilter::all_match_binary(&predicates, row, &crs))
+                    held.check(|| {
+                        ScanFilter::rls_then_where_binary(&rls_predicates, &predicates, row, &crs)
+                    })
                 });
                 if let Err(e) = held.finish::<_, ErrorCode>(()) {
                     return self.response_error(task, e);

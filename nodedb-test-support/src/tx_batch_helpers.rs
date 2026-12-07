@@ -288,6 +288,7 @@ pub fn columnar_count(collection: &str) -> PhysicalPlan {
             param: None,
         }],
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
         having: Vec::new(),
         limit: 10,
