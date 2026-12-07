@@ -4,13 +4,12 @@
 //!
 //! 1. Caller authorization (target collection grant + source read grant) must
 //!    pass BEFORE any clone copy-up or tombstone is recorded.
-//! 2. Under a write policy on a shadowed clone, `DELETE` and `ON CONFLICT DO
-//!    UPDATE` targeting an unseen or absent row fail closed with SQLSTATE
-//!    `55006` (`CloneWriteRequiresMaterialize`) so hidden and absent keys never
-//!    diverge and no tombstone or copy-up is recorded.
-//! 3. Under `FOR WRITE` where source rows are readable, attempting to delete or
-//!    take over another owner's row fails with `42501` without recording any
-//!    tombstone or copy-up.
+//! 2. Under a write policy (`FOR ALL` or `FOR WRITE`) on a shadowed clone,
+//!    writes targeting non-target source rows that are unseen, absent, or
+//!    disallowed by write policy fail closed identically with SQLSTATE `55006`
+//!    (`CloneWriteRequiresMaterialize`) so hidden, protected, and absent keys
+//!    never diverge and no tombstone or copy-up is recorded, while disallowed
+//!    fixed incoming KV bodies fail upfront with `42501`.
 
 use crate::harness::TestServer;
 
@@ -301,7 +300,7 @@ async fn for_write_policy_refuses_takeover_without_cow_or_tombstone() {
         exec(&server, sql).await;
     }
 
-    let owner_denials = [
+    let source_refusals = [
         "DELETE FROM docs WHERE id = 'a1'",
         &format!("UPDATE docs SET owner = '{bob}', body = 'stolen' WHERE id = 'a1'"),
         "DELETE FROM items WHERE id = 'a1'",
@@ -309,21 +308,21 @@ async fn for_write_policy_refuses_takeover_without_cow_or_tombstone() {
             "INSERT INTO items (id, owner, v) VALUES ('a1', '{bob}', 'stolen') \
              ON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner"
         ),
-    ];
-    for sql in owner_denials {
-        let res = run_as_sqlstate(&server, bob, &bob_pw, "cwp_fw_clone", sql).await;
-        assert_refused(res, "42501", sql);
-    }
-
-    for sql in [
         "DELETE FROM items WHERE id = 'missing'",
         &format!(
             "INSERT INTO items (id, owner, v) VALUES ('missing', '{bob}', 'x') \
              ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"
         ),
-    ] {
+    ];
+    for sql in source_refusals {
         let res = run_as_sqlstate(&server, bob, &bob_pw, "cwp_fw_clone", sql).await;
         assert_refused(res, "55006", sql);
+    }
+
+    for key in ["a1", "missing"] {
+        let sql = format!("INSERT INTO items (id, owner, v) VALUES ('{key}', 'alice', 'forged')");
+        let res = run_as_sqlstate(&server, bob, &bob_pw, "cwp_fw_clone", &sql).await;
+        assert_refused(res, "42501", &sql);
     }
 
     // Alice's row must still read once with its original values in the clone.
