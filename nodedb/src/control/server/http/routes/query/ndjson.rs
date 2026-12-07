@@ -27,11 +27,11 @@ use super::super::atomic_statement::{RoutedStatement, route_http_statement};
 use super::super::ndjson_error::error_line;
 use super::super::query_stream::{NdjsonBody, bound_ndjson_body, stream_binding, try_open_stream};
 use super::super::result_shape::append_ndjson_payload;
-use super::graph_response::graph_response;
 use super::ndjson_response::{
     dispatch_ndjson_task, ndjson_response, quota_rejection, rows_to_ndjson, run_ndjson_multi,
     stream_meter_guard, sync_timeout_line,
 };
+use super::neutral_ddl_response::neutral_ddl_response;
 use super::{DatabaseQueryParam, resolve_database_id};
 
 /// POST /v1/query/stream — execute SQL, return results as NDJSON.
@@ -86,7 +86,7 @@ async fn ndjson_at_consistency(
     if sql.is_empty() {
         return (StatusCode::BAD_REQUEST, "empty SQL").into_response();
     }
-    // The statement's DDL proposals carry its text. Array DDL is the DDL this route runs.
+    // The statement's DDL proposals carry its redacted text.
     let _audit = crate::control::server::shared::session::audit_context::AuditScope::statement(
         &identity, sql,
     );
@@ -143,7 +143,7 @@ async fn ndjson_at_consistency(
     }
 
     if let Some(response) =
-        graph_response(&state, &identity, sql, database_id, &rate_limit_headers).await
+        neutral_ddl_response(&state, &identity, sql, database_id, &rate_limit_headers).await
     {
         return response;
     }

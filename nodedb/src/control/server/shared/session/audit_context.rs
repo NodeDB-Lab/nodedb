@@ -4,11 +4,10 @@
 //!
 //! Each protocol's statement entry calls [`AuditScope::statement`] before it
 //! runs the statement: pgwire simple and extended, native SQL, HTTP
-//! `/v1/query`, HTTP NDJSON and WebSocket RPC. The entry is the one place
-//! every DDL path shares: NDJSON and WebSocket RPC never reach the DDL router,
-//! and their `CREATE ARRAY` proposes its catalog entry from the planned path.
-//! A statement that carries a secret installs its redacted text, so no secret
-//! reaches the metadata log.
+//! `/v1/query`, HTTP NDJSON and WebSocket RPC. Every client SQL entrypoint
+//! shares this audit scope so neutral DDL and `CREATE ARRAY` proposals record
+//! the statement text uniformly. A statement that carries a secret installs its
+//! redacted text, so no secret reaches the metadata log.
 //! Every `propose_catalog_entry` call that fires inside that scope picks
 //! up the context and attaches it to the replicated
 //! [`MetadataEntry::CatalogDdlAudited`]

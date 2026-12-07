@@ -18,6 +18,113 @@ use super::read_only::read_only_ddl_error;
 use super::route_tokens::{RouteTokens, mentions};
 use super::sync_wait;
 
+enum Arm {
+    CreateProcedure,
+    DropProcedure,
+    ShowProcedures,
+    CallProcedure,
+    CreateAggregateFunction,
+    CreateFunction,
+    DropFunction,
+    AlterFunction,
+    ShowFunctions,
+    AlterCollection(AlterCollectionArm),
+    ShowConstraints,
+    DropConstraint,
+    CreateTypeguard,
+    AlterTypeguard,
+    DropTypeguard,
+    ValidateTypeguard,
+    ShowTypeguard,
+    ShowTypeguards,
+}
+
+fn classify(sql: &str, upper: &str) -> Option<Arm> {
+    if upper.starts_with("CREATE OR REPLACE PROCEDURE ") || upper.starts_with("CREATE PROCEDURE ") {
+        return Some(Arm::CreateProcedure);
+    }
+    if upper.starts_with("DROP PROCEDURE ") {
+        return Some(Arm::DropProcedure);
+    }
+    if upper == "SHOW PROCEDURES" || upper.starts_with("SHOW PROCEDURES") {
+        return Some(Arm::ShowProcedures);
+    }
+    if upper.starts_with("CALL ") {
+        return Some(Arm::CallProcedure);
+    }
+    if upper.starts_with("CREATE OR REPLACE AGGREGATE FUNCTION ")
+        || upper.starts_with("CREATE AGGREGATE FUNCTION ")
+    {
+        return Some(Arm::CreateAggregateFunction);
+    }
+    if upper.starts_with("CREATE OR REPLACE FUNCTION ") || upper.starts_with("CREATE FUNCTION ") {
+        return Some(Arm::CreateFunction);
+    }
+    if upper.starts_with("DROP FUNCTION ") {
+        return Some(Arm::DropFunction);
+    }
+    if upper.starts_with("ALTER FUNCTION ") {
+        return Some(Arm::AlterFunction);
+    }
+    if upper == "SHOW FUNCTIONS" || upper.starts_with("SHOW FUNCTIONS") {
+        return Some(Arm::ShowFunctions);
+    }
+    if let Some(arm) = alter_collection_arm(sql) {
+        return Some(Arm::AlterCollection(arm));
+    }
+    if upper.starts_with("SHOW CONSTRAINTS ON ") {
+        return Some(Arm::ShowConstraints);
+    }
+    if upper.starts_with("DROP CONSTRAINT ") {
+        return Some(Arm::DropConstraint);
+    }
+    if upper.starts_with("CREATE TYPEGUARD ") || upper.starts_with("CREATE OR REPLACE TYPEGUARD ") {
+        return Some(Arm::CreateTypeguard);
+    }
+    if upper.starts_with("ALTER TYPEGUARD ") {
+        return Some(Arm::AlterTypeguard);
+    }
+    if upper.starts_with("DROP TYPEGUARD ") {
+        return Some(Arm::DropTypeguard);
+    }
+    if upper.starts_with("VALIDATE TYPEGUARD ON ") {
+        return Some(Arm::ValidateTypeguard);
+    }
+    if upper.starts_with("SHOW TYPEGUARD ON ") {
+        return Some(Arm::ShowTypeguard);
+    }
+    if upper == "SHOW TYPEGUARDS" || upper.starts_with("SHOW TYPEGUARDS") {
+        return Some(Arm::ShowTypeguards);
+    }
+    None
+}
+
+fn read_only_command(arm: &Arm) -> Option<&'static str> {
+    match arm {
+        Arm::CreateProcedure => Some("CREATE PROCEDURE"),
+        Arm::DropProcedure => Some("DROP PROCEDURE"),
+        Arm::CreateAggregateFunction | Arm::CreateFunction => Some("CREATE FUNCTION"),
+        Arm::DropFunction => Some("DROP FUNCTION"),
+        Arm::AlterFunction => Some("ALTER FUNCTION"),
+        Arm::AlterCollection(_) => Some("ALTER TABLE"),
+        Arm::DropConstraint => Some("DROP CONSTRAINT"),
+        Arm::CreateTypeguard => Some("CREATE TYPEGUARD"),
+        Arm::AlterTypeguard => Some("ALTER TYPEGUARD"),
+        Arm::DropTypeguard => Some("DROP TYPEGUARD"),
+        Arm::ShowProcedures
+        | Arm::CallProcedure
+        | Arm::ShowFunctions
+        | Arm::ShowConstraints
+        | Arm::ValidateTypeguard
+        | Arm::ShowTypeguard
+        | Arm::ShowTypeguards => None,
+    }
+}
+
+pub(super) fn recognizes(sql: &str, upper: &str) -> bool {
+    classify(sql, upper).is_some()
+}
+
 pub(super) async fn try_string(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -26,83 +133,46 @@ pub(super) async fn try_string(
     database_id: DatabaseId,
     read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
-    // Stored procedures. None of `CREATE [OR REPLACE] PROCEDURE`, `DROP
-    // PROCEDURE`, `SHOW PROCEDURES`, or `CALL <procedure>(...)` parse into any
-    // typed AST variant — the router dispatches all of them by string
-    // prefix from the raw SQL / token slice, before the parse gate.
-    if upper.starts_with("CREATE OR REPLACE PROCEDURE ") || upper.starts_with("CREATE PROCEDURE ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("CREATE PROCEDURE")));
+    let arm = classify(sql, upper)?;
+    if read_only && let Some(cmd) = read_only_command(&arm) {
+        return Some(Err(read_only_ddl_error(cmd)));
+    }
+    Some(match arm {
+        Arm::CreateProcedure => {
+            procedure::create_procedure(state, identity, database_id, sql).await
         }
-        return Some(procedure::create_procedure(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("DROP PROCEDURE ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("DROP PROCEDURE")));
+        Arm::DropProcedure => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            procedure::drop_procedure(state, identity, database_id, &parts).await
         }
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(procedure::drop_procedure(state, identity, database_id, &parts).await);
-    }
-    if upper == "SHOW PROCEDURES" || upper.starts_with("SHOW PROCEDURES") {
-        return Some(procedure::show_procedures(state, identity, database_id));
-    }
-    if upper.starts_with("CALL ") {
-        // A body commits in its own system transaction, even inside a client's
-        // block. The catalog does not record whether a body writes, so every
-        // successful CALL waits.
-        let result = procedure::call_procedure(state, identity, database_id, sql, read_only).await;
-        return Some(sync_wait::confirmed(state, database_id, result).await);
-    }
-
-    // User-defined functions. None of `CREATE [OR REPLACE] [AGGREGATE] FUNCTION`,
-    // `DROP FUNCTION`, `ALTER FUNCTION`, or `SHOW FUNCTIONS` parse into any typed
-    // AST variant — the router dispatches all of them by string prefix
-    // from the raw SQL / token slice, before the parse gate (including the
-    // `LANGUAGE WASM` branch).
-    if upper.starts_with("CREATE OR REPLACE AGGREGATE FUNCTION ")
-        || upper.starts_with("CREATE AGGREGATE FUNCTION ")
-    {
-        if read_only {
-            return Some(Err(read_only_ddl_error("CREATE FUNCTION")));
+        Arm::ShowProcedures => procedure::show_procedures(state, identity, database_id),
+        Arm::CallProcedure => {
+            // A body commits in its own system transaction; wait because the catalog
+            // does not track whether a body writes.
+            let result =
+                procedure::call_procedure(state, identity, database_id, sql, read_only).await;
+            sync_wait::confirmed(state, database_id, result).await
         }
-        return Some(function::create_wasm_aggregate(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("CREATE OR REPLACE FUNCTION ") || upper.starts_with("CREATE FUNCTION ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("CREATE FUNCTION")));
+        Arm::CreateAggregateFunction => {
+            function::create_wasm_aggregate(state, identity, database_id, sql).await
         }
-        if is_wasm_function(sql) {
-            return Some(function::create_wasm_function(state, identity, database_id, sql).await);
+        Arm::CreateFunction => {
+            if is_wasm_function(sql) {
+                function::create_wasm_function(state, identity, database_id, sql).await
+            } else {
+                function::create_function(state, identity, database_id, sql).await
+            }
         }
-        return Some(function::create_function(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("DROP FUNCTION ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("DROP FUNCTION")));
+        Arm::DropFunction => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            function::drop_function(state, identity, database_id, &parts).await
         }
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(function::drop_function(state, identity, database_id, &parts).await);
-    }
-    if upper.starts_with("ALTER FUNCTION ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("ALTER FUNCTION")));
+        Arm::AlterFunction => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            function::alter_function(state, identity, database_id, &parts).await
         }
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(function::alter_function(state, identity, database_id, &parts).await);
-    }
-    if upper == "SHOW FUNCTIONS" || upper.starts_with("SHOW FUNCTIONS") {
-        return Some(function::show_functions(state, identity, database_id));
-    }
-
-    // `ALTER COLLECTION` forms that parse into no typed AST variant (the
-    // `parse_alter_operation` path returns `None` for them): constraints,
-    // permission trees, and period locks. Each is recognized by the clause
-    // that follows the collection name, before the parse gate.
-    if let Some(arm) = alter_collection_arm(sql) {
-        if read_only {
-            return Some(Err(read_only_ddl_error("ALTER TABLE")));
-        }
-        return Some(match arm {
+        Arm::ShowFunctions => function::show_functions(state, identity, database_id),
+        Arm::AlterCollection(sub) => match sub {
             AlterCollectionArm::StateConstraint => {
                 constraint::add_state_constraint(state, identity, database_id, sql).await
             }
@@ -125,66 +195,23 @@ pub(super) async fn try_string(
                 let parts: Vec<&str> = sql.split_whitespace().collect();
                 period_lock::drop_period_lock(state, identity, database_id, &parts).await
             }
-        });
-    }
-
-    // `DROP CONSTRAINT` / `SHOW CONSTRAINTS ON` are dispatched by string
-    // prefix here, before the parse gate.
-    if upper.starts_with("SHOW CONSTRAINTS ON ") {
-        return Some(constraint::show_constraints(
-            state,
-            identity,
-            database_id,
-            sql,
-        ));
-    }
-    if upper.starts_with("DROP CONSTRAINT ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("DROP CONSTRAINT")));
+        },
+        Arm::ShowConstraints => constraint::show_constraints(state, identity, database_id, sql),
+        Arm::DropConstraint => {
+            let parts: Vec<&str> = sql.split_whitespace().collect();
+            constraint::drop_constraint(state, identity, database_id, &parts).await
         }
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(constraint::drop_constraint(state, identity, database_id, &parts).await);
-    }
-
-    // TYPEGUARD DDL. None of these statements are dispatched from a typed AST
-    // variant — the router recognizes all of them by string prefix from
-    // the raw SQL (the `SHOW TYPEGUARD…` prefix does parse into a typed
-    // `MiscStmt::ShowTypeGuards`, but string dispatch claims it before the
-    // parse gate).
-    if upper.starts_with("CREATE TYPEGUARD ") || upper.starts_with("CREATE OR REPLACE TYPEGUARD ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("CREATE TYPEGUARD")));
+        Arm::CreateTypeguard => {
+            typeguard::create_typeguard(state, identity, database_id, sql).await
         }
-        return Some(typeguard::create_typeguard(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("ALTER TYPEGUARD ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("ALTER TYPEGUARD")));
+        Arm::AlterTypeguard => typeguard::alter_typeguard(state, identity, database_id, sql).await,
+        Arm::DropTypeguard => typeguard::drop_typeguard(state, identity, database_id, sql).await,
+        Arm::ValidateTypeguard => {
+            typeguard::validate_typeguard(state, identity, database_id, sql).await
         }
-        return Some(typeguard::alter_typeguard(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("DROP TYPEGUARD ") {
-        if read_only {
-            return Some(Err(read_only_ddl_error("DROP TYPEGUARD")));
-        }
-        return Some(typeguard::drop_typeguard(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("VALIDATE TYPEGUARD ON ") {
-        return Some(typeguard::validate_typeguard(state, identity, database_id, sql).await);
-    }
-    if upper.starts_with("SHOW TYPEGUARD ON ") {
-        return Some(typeguard::show_typeguard(state, identity, database_id, sql));
-    }
-    if upper == "SHOW TYPEGUARDS" || upper.starts_with("SHOW TYPEGUARDS") {
-        return Some(typeguard::show_typeguards(
-            state,
-            identity,
-            database_id,
-            sql,
-        ));
-    }
-
-    None
+        Arm::ShowTypeguard => typeguard::show_typeguard(state, identity, database_id, sql),
+        Arm::ShowTypeguards => typeguard::show_typeguards(state, identity, database_id, sql),
+    })
 }
 
 /// An `ALTER COLLECTION` form this family handles.
