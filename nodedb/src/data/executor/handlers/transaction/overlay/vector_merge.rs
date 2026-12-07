@@ -54,11 +54,17 @@ pub(in crate::data::executor) struct VectorMergeParams<'a> {
 }
 
 /// Extract `field` from a decoded staged document as a numeric vector.
-/// Returns `None` when the field is absent or is not a JSON array of
-/// numbers -- such a row is skipped rather than fabricating a fake hit.
+/// Accepts both JSON arrays of numbers and string-encoded embeddings
+/// (`"[0.1, 0.2, ...]"` / `"ARRAY[...]"`), matching durable vector indexing.
+/// Returns `None` when the field is absent or not a valid vector.
 fn extract_vector_field(doc: &serde_json::Value, field: &str) -> Option<Vec<f32>> {
-    let arr = doc.get(field)?.as_array()?;
-    arr.iter().map(json_number_as_f32).collect()
+    match doc.get(field)? {
+        serde_json::Value::Array(arr) => arr.iter().map(json_number_as_f32).collect(),
+        serde_json::Value::String(s) => {
+            crate::data::executor::vector_string::parse_vector_string(s)
+        }
+        _ => None,
+    }
 }
 
 /// Coerce one array element to `f32`. Document storage round-trips a vector

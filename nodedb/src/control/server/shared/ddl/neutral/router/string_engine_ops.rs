@@ -250,9 +250,25 @@ pub(super) async fn try_string(
     let arm = classify(sql, upper)?;
     Some(match arm {
         Arm::WeightedPick => weighted_pick::weighted_pick(state, identity, database_id, sql).await,
-        Arm::RateCheck => rate_gate::rate_check(state, identity, sql).await,
+        Arm::RateCheck => {
+            if crdt_apply_forbidden_in_transaction(txn_ctx) {
+                return Some(Err(DdlError::new(
+                    "25001",
+                    "RATE_CHECK cannot run inside a transaction block",
+                )));
+            }
+            rate_gate::rate_check(state, identity, sql).await
+        }
         Arm::RateRemaining => rate_gate::rate_remaining(state, identity, sql).await,
-        Arm::RateReset => rate_gate::rate_reset(state, identity, sql).await,
+        Arm::RateReset => {
+            if crdt_apply_forbidden_in_transaction(txn_ctx) {
+                return Some(Err(DdlError::new(
+                    "25001",
+                    "RATE_RESET cannot run inside a transaction block",
+                )));
+            }
+            rate_gate::rate_reset(state, identity, sql).await
+        }
         Arm::Transfer => {
             let result = transfer::transfer(state, identity, database_id, sql, txn_ctx).await;
             confirmed_unless_staged(state, database_id, txn_ctx, result).await

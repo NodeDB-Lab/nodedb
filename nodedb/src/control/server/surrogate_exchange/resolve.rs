@@ -223,8 +223,8 @@ pub(super) async fn send_to_leader(
         Ok(other) => Err(crate::Error::Internal {
             detail: format!("surrogate-exchange: unexpected reply from node {leader}: {other:?}"),
         }),
-        Err(e) => Err(crate::Error::Internal {
-            detail: format!("surrogate-exchange RPC to node {leader} failed: {e}"),
+        Err(e) => Err(crate::Error::RetryableRefusal {
+            reason: format!("surrogate-exchange RPC to node {leader} failed: {e}"),
         }),
     }
 }

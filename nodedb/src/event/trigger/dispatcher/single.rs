@@ -108,7 +108,12 @@ pub(in crate::event::trigger) async fn dispatch_event_triggers(
         }
         return;
     };
-    let mode_filter = Some(mode);
+    let modes: &[TriggerExecutionMode] = match mode {
+        TriggerExecutionMode::Deferred => {
+            &[TriggerExecutionMode::Async, TriggerExecutionMode::Deferred]
+        }
+        _ => std::slice::from_ref(&mode),
+    };
 
     let identity = trigger_identity(event.tenant_id);
     let op_str = event.op.to_string();
@@ -155,34 +160,36 @@ pub(in crate::event::trigger) async fn dispatch_event_triggers(
         }
     };
     if let Some((new_fields, old_fields)) = fields {
-        let report = fire_for_operation(FireForOperationParams {
-            operation: &op_str,
-            state,
-            identity: &identity,
-            database_id: event.database_id,
-            tenant_id: event.tenant_id,
-            collection,
-            new_fields: new_fields.as_ref(),
-            old_fields: old_fields.as_ref(),
-            cascade_depth: 0,
-            mode_filter,
-            cross_shard_origin: Some(CrossShardOrigin {
-                source_lsn: event.lsn.as_u64(),
-                source_sequence: event.sequence,
-                source_vshard: event.vshard_id.as_u32(),
-                source_collection: event.collection.to_string(),
-            }),
-            on_error: FireErrorPolicy::Continue,
-            only_trigger: None,
-        })
-        .await;
-        record_row_failures(
-            &source,
-            report,
-            new_fields.as_ref(),
-            old_fields.as_ref(),
-            queue,
-        );
+        for &mode_item in modes {
+            let report = fire_for_operation(FireForOperationParams {
+                operation: &op_str,
+                state,
+                identity: &identity,
+                database_id: event.database_id,
+                tenant_id: event.tenant_id,
+                collection,
+                new_fields: new_fields.as_ref(),
+                old_fields: old_fields.as_ref(),
+                cascade_depth: 0,
+                mode_filter: Some(mode_item),
+                cross_shard_origin: Some(CrossShardOrigin {
+                    source_lsn: event.lsn.as_u64(),
+                    source_sequence: event.sequence,
+                    source_vshard: event.vshard_id.as_u32(),
+                    source_collection: event.collection.to_string(),
+                }),
+                on_error: FireErrorPolicy::Continue,
+                only_trigger: None,
+            })
+            .await;
+            record_row_failures(
+                &source,
+                report,
+                new_fields.as_ref(),
+                old_fields.as_ref(),
+                queue,
+            );
+        }
     }
 
     if !fire_statement {
@@ -194,29 +201,31 @@ pub(in crate::event::trigger) async fn dispatch_event_triggers(
     let Some(dml_event) = dml_event_of(&event.op) else {
         return;
     };
-    let report = fire_after_statement(FireAfterStatementParams {
-        state,
-        identity: &identity,
-        scope: TriggerScope {
-            database_id: event.database_id,
-            tenant_id: event.tenant_id,
-        },
-        collection,
-        event: dml_event,
-        cascade_depth: 0,
-        mode_filter,
-        cross_shard_origin: Some(CrossShardOrigin {
-            source_lsn: event.lsn.as_u64(),
-            source_sequence: event.sequence,
-            source_vshard: event.vshard_id.as_u32(),
-            source_collection: event.collection.to_string(),
-        }),
-        on_error: FireErrorPolicy::Continue,
-        only_trigger: None,
-        joined: None,
-    })
-    .await;
-    record_statement_failures(&source, report, queue);
+    for &mode_item in modes {
+        let report = fire_after_statement(FireAfterStatementParams {
+            state,
+            identity: &identity,
+            scope: TriggerScope {
+                database_id: event.database_id,
+                tenant_id: event.tenant_id,
+            },
+            collection,
+            event: dml_event,
+            cascade_depth: 0,
+            mode_filter: Some(mode_item),
+            cross_shard_origin: Some(CrossShardOrigin {
+                source_lsn: event.lsn.as_u64(),
+                source_sequence: event.sequence,
+                source_vshard: event.vshard_id.as_u32(),
+                source_collection: event.collection.to_string(),
+            }),
+            on_error: FireErrorPolicy::Continue,
+            only_trigger: None,
+            joined: None,
+        })
+        .await;
+        record_statement_failures(&source, report, queue);
+    }
 }
 
 /// The NEW and OLD row fields of `event`, with the row identity injected.

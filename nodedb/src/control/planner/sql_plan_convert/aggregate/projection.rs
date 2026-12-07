@@ -31,6 +31,14 @@ pub(in crate::control::planner::sql_plan_convert) fn extract_projection_names(
             {
                 names.push(alias.clone());
             }
+            Projection::Computed {
+                expr: SqlExpr::Column { name, .. },
+                ..
+            } => {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
             Projection::CpComputed { expr, .. } => {
                 for column in referenced_columns(expr) {
                     if !names.contains(&column) {
@@ -75,13 +83,15 @@ pub(in crate::control::planner::sql_plan_convert) fn extract_join_projection_spe
             Projection::Column(name) => specs.push(pass_through(name)),
             Projection::Computed {
                 expr: SqlExpr::Column { table, name },
-                alias,
-            } => specs.push(JoinProjection {
-                source: table
+                ..
+            } => {
+                let source = table
                     .as_deref()
-                    .map_or_else(|| name.clone(), |table| format!("{table}.{name}")),
-                output: alias.clone(),
-            }),
+                    .map_or_else(|| name.clone(), |table| format!("{table}.{name}"));
+                if !specs.iter().any(|spec| spec.source == source) {
+                    specs.push(pass_through(&source));
+                }
+            }
             // The Control Plane evaluates the entry over the joined row, so
             // every base column it reads passes through under its own name.
             Projection::CpComputed { expr, .. } => {
@@ -220,14 +230,13 @@ pub(in crate::control::planner::sql_plan_convert) fn extract_computed_columns(
     qualified: bool,
 ) -> crate::Result<Vec<u8>> {
     let convert = bridge_expr_converter(qualified);
-    let star = has_star(proj);
     let computed: Vec<crate::bridge::expr_eval::ComputedColumn> = proj
         .iter()
         .filter_map(|p| match p {
             Projection::Computed {
                 expr: SqlExpr::Column { .. },
                 ..
-            } if star => None,
+            } => None,
             Projection::Computed { expr, alias }
                 if !window_functions.iter().any(|spec| spec.alias == *alias) =>
             {
@@ -348,8 +357,9 @@ mod tests {
         assert_eq!(computed.len(), 1);
         assert_eq!(computed[0].alias, "one");
 
-        let named = vec![renamed("a", "x")];
+        let named = vec![renamed("a", "x"), renamed("b", "x")];
         let bytes = extract_computed_columns(&named, &[], false).expect("serialize");
-        assert!(!bytes.is_empty());
+        assert!(bytes.is_empty());
+        assert_eq!(extract_projection_names(&named, &[]), ["a", "b"]);
     }
 }

@@ -288,8 +288,14 @@ fn fold_constant_value(
         crate::resolver::expr::convert_expr(expr, &crate::resolver::ColumnScope::Unchecked)?;
     let used_session =
         crate::planner::session_substitute::resolve_session_expr(&mut sql_expr, session, crs);
-    if let Some(value) = crate::planner::const_fold::fold_constant_default(&sql_expr, crs)? {
-        return Ok((value, used_session));
+    let is_volatile = crate::types::plan::expr_is_volatile(&sql_expr);
+    if let Some(value) = crate::planner::const_fold::fold_constant_scoped(
+        &sql_expr,
+        crate::planner::const_fold::default_registry(),
+        crate::planner::const_fold::FoldScope::Once,
+        crs,
+    )? {
+        return Ok((value, used_session || is_volatile));
     }
     if describing && expr_uses_null_placeholder(&sql_expr, crs) {
         return Ok((SqlValue::Null, used_session));
