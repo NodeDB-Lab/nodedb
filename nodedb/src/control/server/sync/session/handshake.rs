@@ -559,6 +559,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn max_connections_per_user_refuses_a_second_sync_session_for_same_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            crate::wal::WalManager::open_for_testing(&dir.path().join("test.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+        let auth_config = crate::config::auth::AuthConfig {
+            mode: crate::config::auth::AuthMode::Trust,
+            max_connections_per_user: 1,
+            ..Default::default()
+        };
+        let state = SharedState::open(
+            crate::control::state::DataPlaneHandles {
+                dispatcher,
+                quiesce: crate::bridge::quiesce::CollectionQuiesce::new(),
+                array_catalog: crate::control::array_catalog::ArrayCatalog::handle(),
+                system_metrics: Arc::new(crate::control::metrics::SystemMetrics::new()),
+            },
+            wal,
+            &dir.path().join("system.redb"),
+            crate::control::state::OpenConfig::strict(&auth_config),
+            nodedb_types::config::TuningConfig::default(),
+            false,
+            crate::data::executor::core_loop::test_governor(),
+        )
+        .expect("open state");
+        state
+            .credentials
+            .bootstrap_trust_superuser("nodedb")
+            .expect("bootstrap trust superuser");
+        let msg = make_handshake(SYNC_WIRE_VERSION);
+        let mut first = SyncSession::new("sync-1".into());
+        let accepted: HandshakeAckMsg = first
+            .handle_handshake(&msg, HashMap::new(), Some(&state))
+            .await
+            .expect("handshake response")
+            .decode_body()
+            .expect("decode ack");
+        assert!(accepted.success, "{:?}", accepted.error);
+
+        let mut second = SyncSession::new("sync-2".into());
+        let refused: HandshakeAckMsg = second
+            .handle_handshake(&msg, HashMap::new(), Some(&state))
+            .await
+            .expect("handshake response")
+            .decode_body()
+            .expect("decode ack");
+        assert!(!refused.success);
+        assert!(!second.authenticated);
+        assert!(second.binding.is_none());
+    }
+
+    #[tokio::test]
     async fn empty_token_uses_configured_durable_trust_identity() {
         let (state, _dir) = trust_state();
         let mut session = SyncSession::new("test-session".into());

@@ -348,8 +348,10 @@ pub(super) fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, St
         crate::Error::OffsetRegression { .. } => {
             ("ERROR", sqlstate::INVALID_PARAMETER_VALUE, err.to_string())
         }
-        // A full admission queue is a rate refusal, its public code's class.
-        crate::Error::VShardAdmissionCapacityExceeded { .. } => {
+        // A full admission queue or exhausted session cap is a rate/connection refusal (`53300`).
+        crate::Error::VShardAdmissionCapacityExceeded { .. }
+        | crate::Error::SessionCapExceeded { .. }
+        | crate::Error::UserConnectionCapExceeded { .. } => {
             ("ERROR", sqlstate::TOO_MANY_CONNECTIONS, err.to_string())
         }
         // The CRDT frontier kept moving. The client retries the write.
@@ -373,7 +375,6 @@ pub(super) fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, St
         | crate::Error::LimitExceeded { .. }
         | crate::Error::Promql(_)
         | crate::Error::SequencerUnavailable
-        | crate::Error::SessionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionKilledByAdmin
         | crate::Error::SessionUserDropped

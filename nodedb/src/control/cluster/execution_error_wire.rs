@@ -194,6 +194,7 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         | crate::Error::CrossShardInExplicitTransaction
         | crate::Error::SequencerUnavailable
         | crate::Error::SessionCapExceeded { .. }
+        | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::TxnSnapshotTooOld { .. }
         | crate::Error::SessionTokenExpired

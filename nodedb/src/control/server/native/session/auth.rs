@@ -171,7 +171,10 @@ impl NativeSession {
                     },
                 ) {
                     Ok(binding) => binding,
-                    Err(e @ crate::Error::SessionCapExceeded { .. }) => {
+                    Err(
+                        e @ (crate::Error::SessionCapExceeded { .. }
+                        | crate::Error::UserConnectionCapExceeded { .. }),
+                    ) => {
                         return error_to_native_with_sqlstate(
                             seq,
                             nodedb_types::error::sqlstate::TOO_MANY_CONNECTIONS,

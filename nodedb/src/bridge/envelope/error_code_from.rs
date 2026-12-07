@@ -180,6 +180,11 @@ impl From<crate::Error> for ErrorCode {
                 gate,
                 retry_after_ms,
             },
+            cap @ (crate::Error::SessionCapExceeded { .. }
+            | crate::Error::UserConnectionCapExceeded { .. }) => Self::RateExceeded {
+                gate: cap.to_string(),
+                retry_after_ms: 0,
+            },
             // A capacity refusal enqueued nothing, and the same request
             // succeeds once capacity frees.
             capacity @ crate::Error::DispatchCapacity { .. } => Self::DispatchCapacity {
@@ -351,7 +356,6 @@ impl From<crate::Error> for ErrorCode {
             | crate::Error::LimitExceeded { .. }
             | crate::Error::Promql(_)
             | crate::Error::SequencerUnavailable
-            | crate::Error::SessionCapExceeded { .. }
             | crate::Error::SessionIdleTimeout
             | crate::Error::SessionKilledByAdmin
             | crate::Error::SessionUserDropped

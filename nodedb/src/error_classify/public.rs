@@ -382,9 +382,9 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
             };
             NodeDbError::from_wire(code, message)
         }
-        Error::SessionCapExceeded { cap } => NodeDbError::bad_request(format!(
-            "session cap ({cap}) exceeded — rejecting new login"
-        )),
+        Error::SessionCapExceeded { .. } | Error::UserConnectionCapExceeded { .. } => {
+            NodeDbError::rate_exceeded("connections", e.to_string())
+        }
         Error::TenantVectorDimExceeded { dim, limit } => {
             NodeDbError::tenant_vector_dim_exceeded(*dim, *limit)
         }
@@ -590,5 +590,17 @@ mod tests {
             }),
         };
         assert_eq!(classify(&regression).code(), ErrorCode::DATA_EXCEPTION);
+    }
+
+    #[test]
+    fn session_and_per_user_connection_caps_classify_as_rate_exceeded() {
+        assert_eq!(
+            classify(&Error::SessionCapExceeded { cap: 8 }).code(),
+            ErrorCode::RATE_EXCEEDED
+        );
+        assert_eq!(
+            classify(&Error::UserConnectionCapExceeded { cap: 2 }).code(),
+            ErrorCode::RATE_EXCEEDED
+        );
     }
 }

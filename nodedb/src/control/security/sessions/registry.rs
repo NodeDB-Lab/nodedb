@@ -53,12 +53,60 @@ impl KillReason {
 /// The `SessionParams::auth_method` label of an OIDC bearer session.
 pub const AUTH_METHOD_OIDC: &str = "oidc_bearer";
 
-/// Error returned when `register` would exceed `max_active_sessions`.
-#[derive(Debug, thiserror::Error)]
-#[error("max_active_sessions ({cap}) exceeded — rejecting new login")]
+/// Whether a [`SessionCapExceeded`] rejection came from the global or per-user limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCapKind {
+    Global,
+    PerUser,
+}
+
+/// Error returned when `register` would exceed `max_active_sessions` or
+/// `max_connections_per_user`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCapExceeded {
     pub cap: usize,
+    pub kind: SessionCapKind,
 }
+
+impl SessionCapExceeded {
+    fn global(cap: usize) -> Self {
+        Self {
+            cap,
+            kind: SessionCapKind::Global,
+        }
+    }
+
+    fn per_user(cap: usize) -> Self {
+        Self {
+            cap,
+            kind: SessionCapKind::PerUser,
+        }
+    }
+
+    /// Returns `true` when the rejection was triggered by the per-user cap.
+    pub fn is_per_user(&self) -> bool {
+        self.kind == SessionCapKind::PerUser
+    }
+}
+
+impl std::fmt::Display for SessionCapExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            SessionCapKind::Global => write!(
+                f,
+                "max_active_sessions ({}) exceeded — rejecting new login",
+                self.cap
+            ),
+            SessionCapKind::PerUser => write!(
+                f,
+                "max_connections_per_user ({}) exceeded — rejecting new login",
+                self.cap
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SessionCapExceeded {}
 
 /// Parameters for registering a new session.
 pub struct SessionParams {
@@ -119,32 +167,38 @@ impl RegisteredSession {
 pub struct SessionRegistry {
     /// session_id → registered session.
     pub(super) sessions: RwLock<HashMap<String, RegisteredSession>>,
-    /// 0 = unlimited.
+    /// Global cap (`max_active_sessions`); 0 = unlimited.
     max_sessions: usize,
+    /// Per-user cap (`max_connections_per_user`); 0 = unlimited.
+    max_connections_per_user: usize,
 }
 
 impl SessionRegistry {
     /// Create an unbounded registry.
     pub fn new() -> Self {
-        Self {
-            sessions: RwLock::new(HashMap::new()),
-            max_sessions: 0,
-        }
+        Self::with_caps(0, 0)
     }
 
-    /// Create a registry with a session cap.  0 = unlimited.
+    /// Create a registry with a global session cap. 0 = unlimited.
     pub fn with_cap(max_sessions: usize) -> Self {
+        Self::with_caps(max_sessions, 0)
+    }
+
+    /// Create a registry with both global (`max_sessions`) and per-user
+    /// (`max_connections_per_user`) caps. 0 = unlimited for each bound.
+    pub fn with_caps(max_sessions: usize, max_connections_per_user: usize) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
             max_sessions,
+            max_connections_per_user,
         }
     }
 
     /// Register a new session.
     ///
     /// Returns a kill-signal receiver the session loop must check at each
-    /// request boundary.  Returns [`SessionCapExceeded`] when the registry
-    /// is full.
+    /// request boundary.  Returns [`SessionCapExceeded`] when the global
+    /// or per-user cap is reached.
     pub fn register(
         &self,
         session_id: &str,
@@ -175,10 +229,21 @@ impl SessionRegistry {
         };
 
         let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
-        if self.max_sessions > 0 && sessions.len() >= self.max_sessions {
-            return Err(SessionCapExceeded {
-                cap: self.max_sessions,
-            });
+        let replacing = sessions.contains_key(session_id);
+        let active_total = sessions.len().saturating_sub(usize::from(replacing));
+        if self.max_sessions > 0 && active_total >= self.max_sessions {
+            return Err(SessionCapExceeded::global(self.max_sessions));
+        }
+        if self.max_connections_per_user > 0 {
+            let active_for_user = sessions
+                .iter()
+                .filter(|(id, existing)| {
+                    id.as_str() != session_id && same_user_principal(existing, params)
+                })
+                .count();
+            if active_for_user >= self.max_connections_per_user {
+                return Err(SessionCapExceeded::per_user(self.max_connections_per_user));
+            }
         }
         sessions.insert(session_id.to_string(), entry);
         Ok(kill_rx)
@@ -342,6 +407,26 @@ impl SessionRegistry {
     pub fn cap(&self) -> usize {
         self.max_sessions
     }
+
+    /// Returns the per-user active connection cap (0 = unlimited).
+    pub fn per_user_cap(&self) -> usize {
+        self.max_connections_per_user
+    }
+}
+
+/// Stored users share numeric `user_id` across all local auth methods; OIDC
+/// sessions occupy a separate identity space keyed by OIDC id or subject.
+fn same_user_principal(existing: &RegisteredSession, incoming: &SessionParams) -> bool {
+    let existing_is_oidc = existing.auth_method == AUTH_METHOD_OIDC;
+    let incoming_is_oidc = incoming.auth_method == AUTH_METHOD_OIDC;
+    if existing_is_oidc != incoming_is_oidc {
+        return false;
+    }
+    if existing.user_id != 0 || incoming.user_id != 0 {
+        existing.user_id == incoming.user_id
+    } else {
+        existing.db_user == incoming.db_user
+    }
 }
 
 /// Lightweight snapshot entry produced for the idle sweeper.
@@ -360,7 +445,10 @@ pub struct SweepEntry {
 
 impl From<SessionCapExceeded> for crate::Error {
     fn from(e: SessionCapExceeded) -> Self {
-        crate::Error::SessionCapExceeded { cap: e.cap }
+        match e.kind {
+            SessionCapKind::Global => crate::Error::SessionCapExceeded { cap: e.cap },
+            SessionCapKind::PerUser => crate::Error::UserConnectionCapExceeded { cap: e.cap },
+        }
     }
 }
 
@@ -664,5 +752,101 @@ mod tests {
             reg.kill_session_by_id("ghost", KillReason::AdminKill)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn per_user_connection_cap_enforced_across_protocols_and_released_on_unregister() {
+        let reg = SessionRegistry::with_caps(0, 2);
+        assert_eq!(reg.cap(), 0);
+        assert_eq!(reg.per_user_cap(), 2);
+
+        let pg = params(7, "10.0.0.1:1", "pgwire");
+        let mut ws = params(7, "10.0.0.1:2", "websocket");
+        ws.auth_method = "api_key".to_string();
+        let mut resp = params(7, "10.0.0.1:3", "resp");
+        resp.auth_method = "cleartext_password".to_string();
+
+        reg.register("s1", &pg).expect("1st session for user 7");
+        reg.register("s2", &ws).expect("2nd session for user 7");
+
+        // Replacing an already-registered session_id does not fail at cap.
+        reg.register("s2", &ws)
+            .expect("re-registering s2 keeps slot count at 2");
+
+        let err = reg
+            .register("s3", &resp)
+            .expect_err("3rd session for user 7 must be rejected");
+        assert!(err.is_per_user());
+        assert_eq!(err.cap, 2);
+        assert!(matches!(
+            crate::Error::from(err),
+            crate::Error::UserConnectionCapExceeded { cap: 2 }
+        ));
+
+        // Different user is unaffected.
+        reg.register("b1", &params(8, "10.0.0.2:1", "pgwire"))
+            .expect("user 8 unaffected");
+
+        // OIDC user with matching numeric id is an independent identity space.
+        let mut oidc = params(7, "10.0.0.3:1", "http");
+        oidc.auth_method = AUTH_METHOD_OIDC.to_string();
+        reg.register("o1", &oidc)
+            .expect("OIDC user 7 is isolated from stored user 7");
+        reg.register("o2", &oidc).expect("2nd OIDC session allowed");
+        assert!(
+            reg.register("o3", &oidc)
+                .expect_err("3rd OIDC rejected")
+                .is_per_user()
+        );
+
+        // Dropping one slot lets stored user 7 open another session.
+        reg.unregister("s1");
+        reg.register("s3", &resp)
+            .expect("unregister frees a per-user slot");
+    }
+
+    #[test]
+    fn global_cap_distinct_from_per_user_cap() {
+        let reg = SessionRegistry::with_caps(2, 5);
+        reg.register("s1", &params(1, "10.0.0.1:1", "pgwire"))
+            .unwrap();
+        reg.register("s2", &params(2, "10.0.0.2:1", "pgwire"))
+            .unwrap();
+
+        let err = reg
+            .register("s3", &params(3, "10.0.0.3:1", "pgwire"))
+            .expect_err("global cap exceeded");
+        assert!(!err.is_per_user());
+        assert_eq!(err.cap, 2);
+        assert!(matches!(
+            crate::Error::from(err),
+            crate::Error::SessionCapExceeded { cap: 2 }
+        ));
+    }
+
+    #[test]
+    fn concurrent_registers_respect_per_user_cap() {
+        let reg = std::sync::Arc::new(SessionRegistry::with_caps(0, 3));
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let reg = std::sync::Arc::clone(&reg);
+            handles.push(std::thread::spawn(move || {
+                reg.register(&format!("s{i}"), &params(9, "10.0.0.9:1", "pgwire"))
+            }));
+        }
+        let mut accepted = Vec::new();
+        let mut rejected = 0usize;
+        for h in handles {
+            match h.join().expect("thread panicked") {
+                Ok(rx) => accepted.push(rx),
+                Err(err) => {
+                    assert!(err.is_per_user());
+                    rejected += 1;
+                }
+            }
+        }
+        assert_eq!(accepted.len(), 3);
+        assert_eq!(rejected, 13);
+        assert_eq!(reg.count(Some(9)), 3);
     }
 }

@@ -156,6 +156,7 @@ impl GatewayErrorMap {
             | Error::CrossShardInExplicitTransaction
             | Error::SequencerUnavailable
             | Error::SessionCapExceeded { .. }
+            | Error::UserConnectionCapExceeded { .. }
             | Error::SessionIdleTimeout
             | Error::SessionTokenExpired
             | Error::SessionKilledByAdmin

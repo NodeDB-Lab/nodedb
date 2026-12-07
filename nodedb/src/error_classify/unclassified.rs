@@ -138,6 +138,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::CrossShardInExplicitTransaction
         | Error::SequencerUnavailable
         | Error::SessionCapExceeded { .. }
+        | Error::UserConnectionCapExceeded { .. }
         | Error::SessionIdleTimeout
         | Error::SessionTokenExpired
         | Error::SessionKilledByAdmin
