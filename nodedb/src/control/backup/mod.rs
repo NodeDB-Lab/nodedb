@@ -19,7 +19,7 @@ pub mod store;
 pub mod store_local;
 pub mod verify;
 
-pub use detect::{CopyIntent, detect};
+pub use detect::{CopyIntent, CopyTenantTarget, detect};
 pub use orchestrator::backup_tenant;
 pub use restore::{CollectionRows, RestoreStats, restore_tenant};
 pub use state::{RestorePending, RestoreState};
