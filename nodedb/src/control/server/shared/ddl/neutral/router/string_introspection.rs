@@ -48,13 +48,11 @@ pub(super) async fn try_string(
     // `SHOW SESSIONS` is excluded here (see the `session_admin::show_sessions`
     // arm above, which is checked first) so the two never race.
     //
-    // Audit-log truncation is rejected: entries are pruned only by the retention
-    // policy. Recognized by string prefix before the parse gate so the message
-    // is the same regardless of how the tail parses.
-    if upper.starts_with("TRUNCATE AUDIT")
-        || upper.starts_with("DELETE AUDIT")
-        || upper.starts_with("CLEAR AUDIT")
-    {
+    // Audit-log truncation is rejected for every caller including superuser:
+    // entries are pruned only by the retention policy. Recognized before the
+    // parse gate across comment, case, whitespace, and `_system.audit_log`
+    // spellings so the message is uniform.
+    if super::route_tokens::is_audit_log_truncation(sql) {
         return Some(Err(DdlError::new(
             "42501",
             "audit log cannot be manually truncated. Entries are pruned automatically by the retention policy (audit_retention_days in config).",
