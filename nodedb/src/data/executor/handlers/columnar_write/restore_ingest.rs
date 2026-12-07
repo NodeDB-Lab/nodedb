@@ -235,3 +235,18 @@ pub(in crate::data::executor) fn schema_row_values(
         })
         .collect()
 }
+
+/// Copy the incoming row's `_ts_system` stamp onto `merged`, the row an
+/// `ON CONFLICT DO UPDATE` merge built from the prior row. A schema with no
+/// `_ts_system` column is left as it is.
+pub(in crate::data::executor) fn keep_fresh_system_stamp(
+    schema: &ColumnarSchema,
+    incoming: &[Value],
+    merged: &mut [Value],
+) {
+    if let Some(idx) = schema.ts_system_idx()
+        && let (Some(stamp), Some(slot)) = (incoming.get(idx), merged.get_mut(idx))
+    {
+        *slot = stamp.clone();
+    }
+}

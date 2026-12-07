@@ -31,16 +31,16 @@
 //!
 //! Row-level security: the write policy decides the batch here, at the
 //! statement, not only at COMMIT — otherwise a refused row would be reported as
-//! affected and be readable by this transaction until COMMIT failed. A plain
-//! insert's rows were already decided at plan time (the plan carries them), so
-//! this gate bites for the ON CONFLICT shape. It decides the same merged image
-//! that is staged, so the gate and the overlay can never disagree.
+//! affected and be readable by this transaction until COMMIT failed. For
+//! overwriting intents (`Insert` / `Put`) and `ON CONFLICT DO UPDATE`, the
+//! policy evaluates both any existing row replaced at the key and the incoming
+//! or merged post-image.
 //!
 //! Field coercion is `execute_columnar_insert`'s own (`schema_row_values`),
 //! temporal checks included, so a staged row holds the values an autocommit
 //! insert of the same row stores.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_physical::physical_plan::{ColumnarInsertIntent, UpdateValue};
 use nodedb_types::Surrogate;
@@ -48,7 +48,7 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
 
 use super::context::StageCtx;
-use super::stage_columnar_dml::columnar_row_identity;
+use super::stage_columnar_schema::columnar_row_identity;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::columnar_write::restore_ingest::schema_row_values;
@@ -76,10 +76,8 @@ pub(in crate::data::executor) struct StageColumnarInsertParams<'a> {
     /// unaffected.
     pub on_conflict_updates: &'a [(String, UpdateValue)],
     /// Compiled row-level-security WRITE predicate carried by the plan.
-    /// `NoPolicyApplies`/`AlreadyDecidedElsewhere` for a plain insert, whose
-    /// rows the Control Plane already decided at plan time; a real predicate
-    /// for the ON CONFLICT shape, whose merged image only exists once the
-    /// stored row has been read.
+    /// Evaluated against both any replaced row at the key and the incoming
+    /// or merged post-image.
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
 }
 
@@ -199,6 +197,17 @@ impl CoreLoop {
         // Rows earlier in this statement, by surrogate. A primary key maps to
         // one surrogate, so a repeated key within the statement is caught here.
         let mut written: HashSet<Surrogate> = HashSet::with_capacity(ndb_rows.len());
+        let merging = intent == ColumnarInsertIntent::Put && !on_conflict_updates.is_empty();
+        let checks_replaced = matches!(
+            intent,
+            ColumnarInsertIntent::Insert | ColumnarInsertIntent::Put
+        ) && !matches!(
+            rls_write_check.decision(),
+            nodedb_types::WriteGateDecision::AdmitAll
+        );
+        let track_prior = merging || checks_replaced;
+        let mut batch_priors: HashMap<Vec<u8>, Vec<Value>> = HashMap::new();
+        let mut replaced_priors: Vec<Vec<Value>> = Vec::new();
         let temporal = IngestTemporal {
             collection,
             bitemporal,
@@ -275,21 +284,55 @@ impl CoreLoop {
             }
             written.insert(surrogate);
 
-            // The row that will exist afterwards: the incoming row for a plain
-            // insert, the merged row for the ON CONFLICT branch. This is the
-            // body staged as well as the image decided — the overlay is
-            // supposed to show what this transaction has written, and after a
-            // merge that is the merged row, which is also what COMMIT persists.
-            let image = match self.staged_columnar_write_image(
-                txn_id,
-                &engine_key,
-                &schema,
-                surrogate,
-                values,
-                on_conflict_updates,
-            ) {
-                Ok(image) => image,
-                Err(error) => return self.response_error(task, error),
+            let image = if track_prior {
+                let Some(engine) = self.columnar_engines.get(&engine_key) else {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!(
+                                "columnar engine of '{collection}' vanished while staging"
+                            ),
+                        },
+                    );
+                };
+                let pk_bytes =
+                    match super::stage_columnar_schema::staged_row_pk(engine, &schema, &values) {
+                        Ok(pk) => pk,
+                        Err(error) => return self.response_error(task, error),
+                    };
+                let prior = match batch_priors.get(&pk_bytes) {
+                    Some(row) => Some(row.clone()),
+                    None => match self.staged_columnar_prior_row(
+                        txn_id,
+                        &engine_key,
+                        surrogate,
+                        &pk_bytes,
+                    ) {
+                        Ok(prior) => prior,
+                        Err(error) => return self.response_error(task, error),
+                    },
+                };
+                if checks_replaced && let Some(prior_row) = prior.as_ref() {
+                    replaced_priors.push(prior_row.clone());
+                }
+                let merged = if merging {
+                    match self.merge_staged_columnar_image(
+                        &engine_key,
+                        &schema,
+                        prior.as_deref(),
+                        values,
+                        on_conflict_updates,
+                    ) {
+                        Ok(image) => image,
+                        Err(error) => return self.response_error(task, error),
+                    }
+                } else {
+                    values
+                };
+                batch_priors.insert(pk_bytes, merged.clone());
+                merged
+            } else {
+                values
             };
 
             resolved.push((surrogate, image));
@@ -302,6 +345,16 @@ impl CoreLoop {
             ) {
                 return self.response_error(task, e);
             }
+        }
+        if let Err(response) = self.stage_admit_columnar_rows(
+            task,
+            rls_write_check,
+            replaced_priors.iter().map(Vec::as_slice),
+            &schema,
+            tid,
+            collection,
+        ) {
+            return response;
         }
         if let Err(response) = self.stage_admit_columnar_rows(
             task,

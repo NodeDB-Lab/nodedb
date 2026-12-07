@@ -49,10 +49,9 @@
 use crate::data::executor::core_loop::bitemporal_time::raised_above;
 use crate::data::executor::handlers::columnar_write::system_stamp::stored_stamp;
 use nodedb_physical::physical_plan::UpdateValue;
-use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::value::Value;
-use nodedb_types::{RowIdentity, Surrogate, value_to_pk_string};
 
+use super::stage_columnar_schema::{StageDisplacedPkCheck, columnar_row_identity};
 use super::stage_returning::StageReturning;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
@@ -67,30 +66,6 @@ use crate::data::executor::handlers::transaction::overlay::{
 };
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
-
-/// The client identity of a columnar row: the value of a single-column
-/// primary key when it stringifies, else the decimal surrogate. A composite
-/// key has no one-value string form, so its row takes the surrogate.
-pub(super) fn columnar_row_identity(
-    schema: &ColumnarSchema,
-    row: &[Value],
-    surrogate: u32,
-) -> RowIdentity {
-    let mut key_columns = schema
-        .columns
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.primary_key);
-    let single = match (key_columns.next(), key_columns.next()) {
-        (Some((idx, _)), None) => Some(idx),
-        _ => None,
-    };
-    single
-        .and_then(|idx| row.get(idx))
-        .and_then(value_to_pk_string)
-        .map(RowIdentity::from_user_key)
-        .unwrap_or_else(|| RowIdentity::for_surrogate(Surrogate::new(surrogate)))
-}
 
 /// Routing identity + payload for one staged columnar predicate `DELETE`.
 pub(in crate::data::executor) struct StageColumnarDeleteParams<'a> {
@@ -318,11 +293,34 @@ impl CoreLoop {
         if let Err(response) = self.stage_admit_columnar_rows(
             task,
             rls_write_check,
+            base_rows.iter().map(|(_, row)| row.as_slice()),
+            &schema,
+            tid,
+            collection,
+        ) {
+            return response;
+        }
+        if let Err(response) = self.stage_admit_columnar_rows(
+            task,
+            rls_write_check,
             new_rows.iter().map(|(_, row)| row.as_slice()),
             &schema,
             tid,
             collection,
         ) {
+            return response;
+        }
+        if let Err(response) = self.stage_admit_displaced_columnar_pks(StageDisplacedPkCheck {
+            task,
+            rls_write_check,
+            txn_id,
+            coll_key: &coll_key,
+            schema: &schema,
+            base_rows: &base_rows,
+            new_rows: &new_rows,
+            tid,
+            collection,
+        }) {
             return response;
         }
         for (_, row) in &new_rows {

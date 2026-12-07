@@ -7,11 +7,28 @@
 //! ROLLBACK leaves no trace of it.
 
 use nodedb_types::columnar::ColumnarSchema;
+use nodedb_types::value::Value;
+use nodedb_types::{
+    DatabaseId, RlsWriteCheck, RowIdentity, Surrogate, WriteGateDecision, value_to_pk_string,
+};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
+
+/// Arguments for [`CoreLoop::stage_admit_displaced_columnar_pks`].
+pub(super) struct StageDisplacedPkCheck<'a> {
+    pub task: &'a ExecutionTask,
+    pub rls_write_check: &'a RlsWriteCheck,
+    pub txn_id: TxnId,
+    pub coll_key: &'a (DatabaseId, TenantId, String),
+    pub schema: &'a ColumnarSchema,
+    pub base_rows: &'a [(u32, Vec<Value>)],
+    pub new_rows: &'a [(u32, Vec<Value>)],
+    pub tid: u64,
+    pub collection: &'a str,
+}
 
 impl CoreLoop {
     /// Fetch transaction `txn_id`'s staged-row schema for `collection`,
@@ -83,4 +100,77 @@ pub(super) fn staged_row_pk(
         .map_err(|e| ErrorCode::Internal {
             detail: format!("columnar insert: pk encode failed: {e}"),
         })
+}
+
+/// The client identity of a columnar row: the value of a single-column
+/// primary key when it stringifies, else the decimal surrogate. A composite
+/// key has no one-value string form, so its row takes the surrogate.
+pub(super) fn columnar_row_identity(
+    schema: &ColumnarSchema,
+    row: &[Value],
+    surrogate: u32,
+) -> RowIdentity {
+    let mut key_columns = schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.primary_key);
+    let single = match (key_columns.next(), key_columns.next()) {
+        (Some((idx, _)), None) => Some(idx),
+        _ => None,
+    };
+    single
+        .and_then(|idx| row.get(idx))
+        .and_then(value_to_pk_string)
+        .map(RowIdentity::from_user_key)
+        .unwrap_or_else(|| RowIdentity::for_surrogate(Surrogate::new(surrogate)))
+}
+
+impl CoreLoop {
+    /// Admit any live base/staged row displaced when an `UPDATE` changes a
+    /// row's primary key.
+    pub(super) fn stage_admit_displaced_columnar_pks(
+        &self,
+        params: StageDisplacedPkCheck<'_>,
+    ) -> Result<(), Response> {
+        let StageDisplacedPkCheck {
+            task,
+            rls_write_check,
+            txn_id,
+            coll_key,
+            schema,
+            base_rows,
+            new_rows,
+            tid,
+            collection,
+        } = params;
+        if matches!(rls_write_check.decision(), WriteGateDecision::AdmitAll) {
+            return Ok(());
+        }
+        let Some(engine) = self.columnar_engines.get(coll_key) else {
+            return Ok(());
+        };
+        let mut displaced = Vec::new();
+        for ((_, old_row), (_, new_row)) in base_rows.iter().zip(new_rows) {
+            let old_pk =
+                staged_row_pk(engine, schema, old_row).map_err(|e| self.response_error(task, e))?;
+            let new_pk =
+                staged_row_pk(engine, schema, new_row).map_err(|e| self.response_error(task, e))?;
+            if new_pk != old_pk {
+                match self.staged_columnar_prior_row(txn_id, coll_key, Surrogate::ZERO, &new_pk) {
+                    Ok(Some(row)) => displaced.push(row),
+                    Ok(None) => {}
+                    Err(e) => return Err(self.response_error(task, e)),
+                }
+            }
+        }
+        self.stage_admit_columnar_rows(
+            task,
+            rls_write_check,
+            displaced.iter().map(Vec::as_slice),
+            schema,
+            tid,
+            collection,
+        )
+    }
 }

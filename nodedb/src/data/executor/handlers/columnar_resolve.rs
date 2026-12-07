@@ -32,6 +32,7 @@ use crate::data::executor::handlers::columnar_read::block_predicates::block_pred
 use crate::data::executor::handlers::columnar_read::filter::row_matches_filters;
 use crate::data::executor::handlers::columnar_read::flushed_segment::SegmentBlocks;
 use crate::data::executor::handlers::columnar_row_key::ColumnarKeyColumns;
+use crate::data::executor::handlers::columnar_write::replaced_row::ColumnarReplacedRowCheck;
 use crate::data::executor::handlers::rls_write_gate::admit_columnar_row;
 
 /// One current row of a columnar collection.
@@ -182,14 +183,25 @@ impl CoreLoop {
         let crs = self.crs_context();
         let mut resolved = Vec::new();
         let predicates = block_predicates(schema, filter_predicates, &[]);
+        let replaced_check = ColumnarReplacedRowCheck {
+            engine_key: key,
+            schema,
+            rls_write_check,
+            tid,
+            collection,
+        };
         self.for_each_current_columnar_row(key, &predicates, "columnar_dml_resolve", |row| {
             let row = row.values;
             if !row_matches(&row, schema, filter_predicates, &crs)? {
                 return Ok(());
             }
+            admit_columnar_row(rls_write_check, &row, schema, tid, collection, &crs)?;
             let old_pk = key_columns.key_of(&row, collection)?;
+            let old_pk_bytes = self.encode_columnar_pk(key, &row)?;
             let new_row = assignments.apply(schema, row, &crs)?;
             admit_columnar_row(rls_write_check, &new_row, schema, tid, collection, &crs)?;
+            let new_pk_bytes = self.encode_columnar_pk(key, &new_row)?;
+            self.admit_displaced_columnar_pk(&replaced_check, &old_pk_bytes, &new_pk_bytes)?;
             self.check_columnar_constraints(key.0.as_u64(), tid, collection, schema, &new_row)
                 .map_err(crate::Error::DataPlane)?;
             resolved.push((old_pk, new_row));
@@ -289,4 +301,159 @@ fn row_index_u32(collection: &str, segment_id: u64, row_idx: usize) -> crate::Re
              u32 row index range"
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_physical::physical_plan::{ColumnarInsertIntent, UpdateValue};
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+    use nodedb_types::{DatabaseId, RlsWriteCheck, TenantId};
+
+    use super::*;
+    use crate::bridge::envelope::Status;
+    use crate::bridge::scan_filter::{FilterOp, ScanFilter};
+    use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+    use crate::data::executor::handlers::columnar_write::ColumnarInsertParams;
+
+    fn bob_predicate() -> RlsWriteCheck {
+        RlsWriteCheck::Predicate(
+            zerompk::to_msgpack_vec(&vec![ScanFilter {
+                field: "owner".into(),
+                op: FilterOp::Eq,
+                value: Value::String("bob".into()),
+                clauses: Vec::new(),
+                expr: None,
+            }])
+            .expect("encode predicate"),
+        )
+    }
+
+    #[test]
+    fn update_resolve_refuses_preimage_and_displaced_pk_takeover() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let coll = "col_upd_takeover";
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("id", ColumnType::String).with_primary_key(),
+            ColumnDef::required("owner", ColumnType::String),
+        ])
+        .expect("schema");
+        let schema_bytes = zerompk::to_msgpack_vec(&schema).expect("encode schema");
+        let row = |id: &str, owner: &str| {
+            Value::Object(std::collections::HashMap::from([
+                ("id".to_string(), Value::String(id.into())),
+                ("owner".to_string(), Value::String(owner.into())),
+            ]))
+        };
+        let payload = nodedb_types::value_to_msgpack(&Value::Array(vec![
+            row("r_bob", "bob"),
+            row("r_alice", "alice"),
+        ]))
+        .expect("payload");
+        let seeded = core.execute_columnar_insert(
+            &task,
+            ColumnarInsertParams {
+                collection: coll,
+                payload: &payload,
+                format: "msgpack",
+                intent: ColumnarInsertIntent::Insert,
+                on_conflict_updates: &[],
+                surrogates: &[],
+                schema_bytes: &schema_bytes,
+                provenance: None,
+                system_from: None,
+                restored_versions: &[],
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                returning: None,
+                rls_filters: &[],
+                spatial_undo: None,
+            },
+        );
+        assert_eq!(seeded.status, Status::Ok);
+
+        let key = (DatabaseId::DEFAULT, TenantId::new(1), coll.to_string());
+        let key_columns = ColumnarKeyColumns::require(&schema, "UPDATE").expect("keys");
+        let check = bob_predicate();
+
+        // Pre-image owned by alice cannot be claimed by SET owner = 'bob'.
+        let preimage_err = core
+            .resolve_columnar_update_rows(ResolveUpdateRowsParams {
+                key: &key,
+                schema: &schema,
+                key_columns: &key_columns,
+                filter_predicates: &[ScanFilter {
+                    field: "id".into(),
+                    op: FilterOp::Eq,
+                    value: Value::String("r_alice".into()),
+                    clauses: Vec::new(),
+                    expr: None,
+                }],
+                updates: &[(
+                    "owner".into(),
+                    UpdateValue::Literal(
+                        nodedb_types::value_to_msgpack(&Value::String("bob".into())).expect("lit"),
+                    ),
+                )],
+                rls_write_check: &check,
+                tid: 1,
+                collection: coll,
+            })
+            .expect_err("taking over alice row via pre-image must refuse");
+        assert!(matches!(preimage_err, crate::Error::RejectedAuthz { .. }));
+
+        // Updating bob's own row's PK onto alice's existing PK must also refuse.
+        let displaced_err = core
+            .resolve_columnar_update_rows(ResolveUpdateRowsParams {
+                key: &key,
+                schema: &schema,
+                key_columns: &key_columns,
+                filter_predicates: &[ScanFilter {
+                    field: "id".into(),
+                    op: FilterOp::Eq,
+                    value: Value::String("r_bob".into()),
+                    clauses: Vec::new(),
+                    expr: None,
+                }],
+                updates: &[(
+                    "id".into(),
+                    UpdateValue::Literal(
+                        nodedb_types::value_to_msgpack(&Value::String("r_alice".into()))
+                            .expect("lit"),
+                    ),
+                )],
+                rls_write_check: &check,
+                tid: 1,
+                collection: coll,
+            })
+            .expect_err("displacing alice row via PK update must refuse");
+        assert!(matches!(displaced_err, crate::Error::RejectedAuthz { .. }));
+
+        // Renaming bob's own row onto an unoccupied PK succeeds.
+        let moved = core
+            .resolve_columnar_update_rows(ResolveUpdateRowsParams {
+                key: &key,
+                schema: &schema,
+                key_columns: &key_columns,
+                filter_predicates: &[ScanFilter {
+                    field: "id".into(),
+                    op: FilterOp::Eq,
+                    value: Value::String("r_bob".into()),
+                    clauses: Vec::new(),
+                    expr: None,
+                }],
+                updates: &[(
+                    "id".into(),
+                    UpdateValue::Literal(
+                        nodedb_types::value_to_msgpack(&Value::String("r_bob_2".into()))
+                            .expect("lit"),
+                    ),
+                )],
+                rls_write_check: &check,
+                tid: 1,
+                collection: coll,
+            })
+            .expect("moving own row to unoccupied PK must succeed");
+        assert_eq!(moved.len(), 1);
+    }
 }
