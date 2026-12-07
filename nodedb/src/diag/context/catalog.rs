@@ -219,6 +219,40 @@ impl DomainContext for PurgeLogPruneNotProposed<'_> {
     }
 }
 
+/// A source collection of a permission tree failed to scan during reload
+/// and was isolated so healthy trees and unrelated statements can proceed.
+pub(in crate::diag) struct PermissionTreeSourceReloadFailed<'a> {
+    pub database_id: u64,
+    pub tenant_id: u64,
+    pub collection: &'a str,
+    pub source_kind: &'static str,
+    pub error_class: &'a str,
+}
+
+impl DomainContext for PermissionTreeSourceReloadFailed<'_> {
+    fn domain_kind(&self) -> &'static str {
+        "nodedb.permission_tree_source_reload_failed"
+    }
+
+    fn grouping_key(&self) -> String {
+        format!("kind={};cause={}", self.source_kind, self.error_class)
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "database_id": self.database_id,
+            "tenant_id": self.tenant_id,
+            "collection": self.collection,
+            "source_kind": self.source_kind,
+            "error_class": self.error_class,
+            "why_fatal": "the failing permission-tree source was omitted from this reload, so \
+                          grants or edges carried only by that source remain empty (fail-closed)",
+            "operator_action": "verify the named source collection is an active document \
+                                 collection and inspect its Data Plane storage health",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
