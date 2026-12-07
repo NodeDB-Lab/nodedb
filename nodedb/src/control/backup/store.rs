@@ -22,6 +22,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use crate::Error;
 use crate::config::server::BackupStorageSettings;
+use crate::types::DatabaseId;
 
 use super::store_local::{self, LocalIoError};
 
@@ -290,6 +291,99 @@ impl BackupObject {
     pub async fn get(&self) -> Result<Vec<u8>, BackupIoError> {
         self.store.get(&self.uri, &self.path).await
     }
+
+    /// Resolve `uri` inside a per-database `db_<id>/` namespace.
+    ///
+    /// Prevents non-superusers from reading, overwriting, or traversing
+    /// outside their database directory in a shared backup store.
+    pub fn resolve_for_database(
+        uri: &str,
+        settings: Option<&BackupStorageSettings>,
+        db_id: DatabaseId,
+    ) -> Result<Self, BackupUriError> {
+        let s3_bucket = validate_scoped_uri(uri)?;
+        let mut object = Self::resolve(uri, settings)?;
+        let ns = format!("db_{}", db_id.as_u64());
+        if let BackupStore::Local(ref root) = object.store {
+            check_local_namespace(uri, root, &ns)?;
+        }
+        let key = object.path.as_ref();
+        if has_invalid_key_segments(key, false) {
+            return Err(malformed_uri(uri, "invalid scoped backup object key"));
+        }
+        object.path = ObjectPath::parse(format!("{ns}/{key}"))
+            .map_err(|e| malformed_uri(uri, &format!("invalid scoped object key: {e}")))?;
+        object.uri = match (&object.store, s3_bucket) {
+            (BackupStore::Local(_), _) => object.store.uri_of(&object.path),
+            (BackupStore::Remote(_), Some(bucket)) => format!("s3://{bucket}/{}", object.path),
+            (BackupStore::Remote(_), None) => object.uri,
+        };
+        Ok(object)
+    }
+}
+
+fn malformed_uri(uri: &str, detail: &str) -> BackupUriError {
+    BackupUriError::Malformed {
+        uri: uri.to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+fn check_local_namespace(uri: &str, root: &Path, ns: &str) -> Result<(), BackupUriError> {
+    match std::fs::symlink_metadata(root.join(ns)) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(BackupUriError::OutsideLocalRoot {
+            uri: uri.to_string(),
+            root: root.display().to_string(),
+        }),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(BackupUriError::Store {
+            uri: uri.to_string(),
+            detail: format!("namespace dir '{ns}': {e}"),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn has_invalid_key_segments(path: &str, allow_empty_seg: bool) -> bool {
+    path.is_empty()
+        || path.contains("://")
+        || (!allow_empty_seg && (path.starts_with('/') || path.ends_with('/')))
+        || path
+            .split('/')
+            .any(|seg| seg == "." || seg == ".." || (!allow_empty_seg && seg.is_empty()))
+}
+
+/// Reject traversal, backslash, NUL, leading-slash, and nested-scheme bypasses.
+fn validate_scoped_uri(uri: &str) -> Result<Option<&str>, BackupUriError> {
+    if uri.contains('\0') || uri.contains('\\') {
+        return Err(malformed_uri(
+            uri,
+            "backup URI cannot contain NUL bytes or backslashes",
+        ));
+    }
+    if let Some(rest) = uri.strip_prefix("file://") {
+        if has_invalid_key_segments(rest, true) {
+            return Err(malformed_uri(
+                uri,
+                "invalid file:// path in scoped backup URI",
+            ));
+        }
+        return Ok(None);
+    }
+    if let Some(rest) = uri.strip_prefix("s3://") {
+        let (bucket, key) = rest
+            .split_once('/')
+            .ok_or_else(|| malformed_uri(uri, "expected s3://<bucket>/<key>"))?;
+        if has_invalid_key_segments(bucket, false) || has_invalid_key_segments(key, false) {
+            return Err(malformed_uri(
+                uri,
+                "invalid s3://<bucket>/<key> object path",
+            ));
+        }
+        return Ok(Some(bucket));
+    }
+    Err(BackupUriError::UnsupportedScheme {
+        uri: uri.to_string(),
+    })
 }
 
 /// The components of an object key below a local root.
@@ -564,5 +658,91 @@ mod tests {
         let object = BackupObject::resolve(&uri, Some(&settings(dir.path()))).expect("resolve");
         object.put(vec![1, 2, 3]).await.expect("put");
         assert_eq!(object.get().await.expect("get"), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn scoped_local_uri_isolates_per_database_namespace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = settings(dir.path());
+        let uri = format!("file://{}/nightly/app.ndbb", dir.path().display());
+        let db2 = BackupObject::resolve_for_database(&uri, Some(&s), DatabaseId::new(2))
+            .expect("resolve db2");
+        assert_eq!(db2.path.as_ref(), "db_2/nightly/app.ndbb");
+        assert!(db2.uri().ends_with("/db_2/nightly/app.ndbb"));
+        db2.put(b"db2-bytes".to_vec()).await.expect("put db2");
+        assert_eq!(db2.get().await.expect("get db2"), b"db2-bytes");
+        assert!(dir.path().join("db_2/nightly/app.ndbb").is_file());
+        assert!(!dir.path().join("nightly/app.ndbb").exists());
+
+        // Another database resolving the same logical URI cannot see db2's object.
+        let db3 = BackupObject::resolve_for_database(&uri, Some(&s), DatabaseId::new(3))
+            .expect("resolve db3");
+        assert_eq!(db3.path.as_ref(), "db_3/nightly/app.ndbb");
+        assert!(db3.get().await.is_err());
+
+        // Explicitly naming `db_2/...` while scoped to db3 stays inside `db_3/db_2/...`.
+        let cross_uri = format!("file://{}/db_2/nightly/app.ndbb", dir.path().display());
+        let db3_nested =
+            BackupObject::resolve_for_database(&cross_uri, Some(&s), DatabaseId::new(3))
+                .expect("resolve nested");
+        assert_eq!(db3_nested.path.as_ref(), "db_3/db_2/nightly/app.ndbb");
+        assert!(db3_nested.get().await.is_err());
+    }
+
+    #[test]
+    fn scoped_s3_uri_prefixes_database_namespace() {
+        let object = BackupObject::resolve_for_database(
+            "s3://backups-prod/nightly/app.ndbb",
+            None,
+            DatabaseId::new(42),
+        )
+        .expect("resolve s3 scoped");
+        assert_eq!(object.path.as_ref(), "db_42/nightly/app.ndbb");
+        assert_eq!(object.uri(), "s3://backups-prod/db_42/nightly/app.ndbb");
+    }
+
+    #[test]
+    fn scoped_uri_rejects_traversal_backslashes_and_nested_schemes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = settings(dir.path());
+        let root = dir.path().display();
+        for bad in [
+            format!("file://{root}/../escape.ndbb"),
+            format!("file://{root}/./escape.ndbb"),
+            format!("file://{root}/a\\b.ndbb"),
+            format!("file://{root}/a\0b.ndbb"),
+            format!("file://{root}/file:///etc/passwd"),
+            format!("file://{root}/s3://other/key"),
+            "s3://bucket//leading.ndbb".to_string(),
+            "s3://bucket/a/../secret.ndbb".to_string(),
+            "s3://bucket/a/./secret.ndbb".to_string(),
+            "s3://bucket/a\\b.ndbb".to_string(),
+            "s3://bucket/a\0b.ndbb".to_string(),
+            "s3://bucket/s3://other/secret.ndbb".to_string(),
+            "s3://bucket/trailing/".to_string(),
+        ] {
+            assert!(
+                BackupObject::resolve_for_database(&bad, Some(&s), DatabaseId::new(7)).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_local_uri_refuses_symlink_at_database_namespace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("db_1")).expect("db_1 dir");
+        std::os::unix::fs::symlink(dir.path().join("db_1"), dir.path().join("db_2"))
+            .expect("symlink db_2 -> db_1");
+        let uri = format!("file://{}/app.ndbb", dir.path().display());
+        assert!(matches!(
+            BackupObject::resolve_for_database(
+                &uri,
+                Some(&settings(dir.path())),
+                DatabaseId::new(2)
+            ),
+            Err(BackupUriError::OutsideLocalRoot { .. })
+        ));
     }
 }
