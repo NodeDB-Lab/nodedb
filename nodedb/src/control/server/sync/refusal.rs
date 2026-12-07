@@ -205,6 +205,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::CrossShardInExplicitTransaction
         | crate::Error::SequencerUnavailable
         | crate::Error::SessionCapExceeded { .. }
+        | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
         | crate::Error::SessionKilledByAdmin
@@ -371,6 +372,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
         | crate::Error::CascadeCycle { .. }
         | crate::Error::CrossShardInExplicitTransaction
         | crate::Error::SessionCapExceeded { .. }
+        | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
         | crate::Error::SessionKilledByAdmin

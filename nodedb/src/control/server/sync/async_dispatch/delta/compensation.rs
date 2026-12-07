@@ -168,6 +168,7 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         | crate::Error::CascadeCycle { .. }
         | crate::Error::CrossShardInExplicitTransaction
         | crate::Error::SessionCapExceeded { .. }
+        | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
         | crate::Error::SessionKilledByAdmin

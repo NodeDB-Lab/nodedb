@@ -174,6 +174,7 @@ pub(super) fn execution_error(context: &str, error: crate::Error) -> ClusterErro
         | crate::Error::CrossShardInExplicitTransaction
         | crate::Error::SequencerUnavailable
         | crate::Error::SessionCapExceeded { .. }
+        | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
         | crate::Error::SessionKilledByAdmin

@@ -280,6 +280,7 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
             | Error::CrossShardInExplicitTransaction
             | Error::SequencerUnavailable
             | Error::SessionCapExceeded { .. }
+            | Error::UserConnectionCapExceeded { .. }
             | Error::SessionIdleTimeout
             | Error::TxnSnapshotTooOld { .. }
             | Error::SessionTokenExpired

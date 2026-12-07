@@ -40,7 +40,7 @@ pub use binding::{
 };
 pub use idle_sweep::spawn_idle_sweep_loop;
 pub use registry::{
-    AUTH_METHOD_OIDC, KillReason, SessionCapExceeded, SessionInfo, SessionParams, SessionRegistry,
-    SweepEntry,
+    AUTH_METHOD_OIDC, KillReason, SessionCapExceeded, SessionCapKind, SessionInfo, SessionParams,
+    SessionRegistry, SweepEntry,
 };
 pub use stream_end::stream_until_ended;

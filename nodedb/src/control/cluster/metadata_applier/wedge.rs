@@ -182,6 +182,7 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::CrossShardInExplicitTransaction
         | crate::Error::SequencerUnavailable
         | crate::Error::SessionCapExceeded { .. }
+        | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
         | crate::Error::SessionKilledByAdmin

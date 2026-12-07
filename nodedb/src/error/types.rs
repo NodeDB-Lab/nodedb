@@ -827,6 +827,10 @@ pub enum Error {
     #[error("session cap ({cap}) exceeded — rejecting new login")]
     SessionCapExceeded { cap: usize },
 
+    /// Per-user active connection capacity reached (`auth.max_connections_per_user`).
+    #[error("max_connections_per_user ({cap}) exceeded — rejecting new login")]
+    UserConnectionCapExceeded { cap: usize },
+
     /// Session closed because the per-database idle timeout elapsed.
     #[error("session closed: idle timeout exceeded")]
     SessionIdleTimeout,
