@@ -13,4 +13,4 @@ mod query;
 mod text;
 mod vector;
 
-pub use plan::inject_permission_tree;
+pub use plan::{inject_permission_tree, inject_permission_tree_for_single_plan};

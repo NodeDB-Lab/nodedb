@@ -188,8 +188,36 @@ impl<'a> CollectionReadGate<'a> {
             }
             // The injection pass refuses a plan shape it cannot cover. A
             // hand-built read of that shape is a feature this door lacks.
-            crate::Error::PlanError { .. } => gate_err(FEATURE_NOT_SUPPORTED, error.to_string()),
+            crate::Error::PlanError { .. } | crate::Error::PolicyUnenforceable { .. } => {
+                gate_err(FEATURE_NOT_SUPPORTED, error.to_string())
+            }
             // Any other error keeps the class the SQLSTATE table gives it.
+            other => DdlError::from_error(other),
+        })
+    }
+
+    /// Enforce hierarchical permission-tree filtering or refusal on a hand-built
+    /// plan through the fenced [`auth_fence::permission_view`].
+    pub async fn inject_permission_tree(&self, plan: &mut PhysicalPlan) -> Result<(), DdlError> {
+        let cache =
+            crate::control::security::auth_fence::permission_view(self.state, self.tenant_id())
+                .await
+                .map_err(|error| DdlError::from_error(&error))?;
+        let res = crate::control::planner::rls_injection::inject_permission_tree_for_single_plan(
+            self.tenant_id().as_u64(),
+            self.scope.database_id(),
+            plan,
+            &cache,
+            self.scope.auth(),
+        );
+        drop(cache);
+        res.map_err(|error| match &error {
+            crate::Error::RejectedAuthz { .. } => {
+                gate_err(INSUFFICIENT_PRIVILEGE, error.to_string())
+            }
+            crate::Error::PlanError { .. } | crate::Error::PolicyUnenforceable { .. } => {
+                gate_err(FEATURE_NOT_SUPPORTED, error.to_string())
+            }
             other => DdlError::from_error(other),
         })
     }

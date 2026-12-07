@@ -239,6 +239,17 @@ async fn authorize_for_identity(
         scope.auth(),
         &state.redaction,
     )?;
+    // Enforce permission-tree ACL once through the fenced permission view.
+    let cache =
+        crate::control::security::auth_fence::permission_view(state, identity.tenant_id).await?;
+    crate::control::planner::rls_injection::inject_permission_tree_for_single_plan(
+        identity.tenant_id.as_u64(),
+        scope.database_id(),
+        &mut plan,
+        &cache,
+        scope.auth(),
+    )?;
+    drop(cache);
 
     let task = PhysicalTask {
         tenant_id: identity.tenant_id,
@@ -685,5 +696,111 @@ mod tests {
             "dispatch must still succeed with metering disabled"
         );
         assert_eq!(state.usage_counter.total_tokens(), 0);
+    }
+
+    /// Permission-tree filtering runs inside `authorize_for_identity` once and
+    /// injects the accessible-subtree predicate into the dispatched plan.
+    #[tokio::test]
+    async fn authorize_for_identity_injects_permission_tree_filter() {
+        use nodedb_physical::physical_plan::DocumentOp;
+        use nodedb_types::CollectionType;
+
+        use crate::control::security::catalog::StoredCollection;
+        use crate::control::security::permission_tree::TreeKey;
+        use crate::control::security::permission_tree::scope::TreeScope;
+        use crate::control::security::permission_tree::types::{
+            DEFAULT_DELETE_LEVEL, DEFAULT_LEVELS, DEFAULT_READ_LEVEL, DEFAULT_WRITE_LEVEL,
+            PermissionGrant, PermissionTreeDef,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("pt-dispatch.wal")).expect("open wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("construct state");
+
+        let db = DatabaseId::DEFAULT;
+        let tenant = TenantId::new(1);
+        for name in ["docs", "grants"] {
+            let mut coll = StoredCollection::stamped_for_test(tenant.as_u64(), name, "admin");
+            coll.database_id = db;
+            coll.is_active = true;
+            coll.collection_type = CollectionType::document();
+            state
+                .credentials
+                .catalog()
+                .put_collection(db, &coll)
+                .expect("put collection");
+        }
+        let scope = TreeScope::new(db, tenant.as_u64());
+        {
+            let mut cache = state.permission_cache.write().await;
+            cache.register_tree_def(
+                TreeKey::new(db, tenant.as_u64(), "docs"),
+                PermissionTreeDef {
+                    resource_column: "id".to_owned(),
+                    graph_index: "idx".to_owned(),
+                    permission_table: "grants".to_owned(),
+                    levels: DEFAULT_LEVELS.iter().map(|s| (*s).to_owned()).collect(),
+                    read_level: DEFAULT_READ_LEVEL.to_owned(),
+                    write_level: DEFAULT_WRITE_LEVEL.to_owned(),
+                    delete_level: DEFAULT_DELETE_LEVEL.to_owned(),
+                },
+            );
+            cache.put_edge(scope, "d2", "d1");
+            cache.put_grant(
+                scope,
+                &PermissionGrant {
+                    resource_id: "d1".to_owned(),
+                    grantee: "regular-user".to_owned(),
+                    level: "viewer".to_owned(),
+                    inherited: false,
+                },
+            );
+            let emitted = state
+                .authorization_fence
+                .emitted_snapshot()
+                .unwrap_or_default();
+            cache.progress_mut().install_reload(&emitted);
+        }
+
+        let plan = PhysicalPlan::Document(DocumentOp::Scan {
+            collection: nodedb_types::QualifiedCollection::new(db, "docs"),
+            filters: Vec::new(),
+            limit: usize::MAX,
+            offset: 0,
+            sort_keys: Vec::new(),
+            distinct: false,
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            system_time: nodedb_types::SystemTimeScope::Current,
+            valid_at_ms: None,
+            prefilter: None,
+        });
+
+        let outcome = authorize_for_identity(
+            &state,
+            &regular_identity(1),
+            db,
+            "docs",
+            plan,
+            RequestAdmission::AlreadyAdmitted,
+            None,
+        )
+        .await
+        .expect("authorize governed scan");
+
+        let CloneCheckedOutcome::Proceed(checked) = outcome else {
+            panic!("expected Proceed capability");
+        };
+        let PhysicalPlan::Document(DocumentOp::Scan { filters, .. }) = checked.plan() else {
+            panic!("expected DocumentOp::Scan");
+        };
+        assert!(
+            !filters.is_empty(),
+            "permission tree filter must be injected once by authorize_for_identity"
+        );
     }
 }

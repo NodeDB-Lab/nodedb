@@ -400,6 +400,18 @@ pub async fn fetch_old_row(
         auth,
         &state.redaction,
     )?;
+    {
+        let cache = crate::control::security::auth_fence::permission_view(state, tenant_id).await?;
+        let res = crate::control::planner::rls_injection::inject_permission_tree_for_single_plan(
+            tenant_id.as_u64(),
+            database_id,
+            &mut plan,
+            &cache,
+            auth,
+        );
+        drop(cache);
+        res?;
+    }
 
     let task = PhysicalTask {
         tenant_id,
@@ -620,6 +632,154 @@ mod tests {
         assert!(
             data_sides.remove(0).request_rx.try_pop().is_err(),
             "context rejection must not dispatch an OLD-row read"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_old_row_enforces_fenced_permission_tree_on_point_get() {
+        use std::time::Duration;
+
+        use crate::bridge::envelope::{Payload, PhysicalPlan, Response, Status};
+        use crate::control::security::auth_lease::LeaseTiming;
+        use crate::control::security::permission_tree::TreeScope;
+        use crate::control::security::permission_tree::types::{
+            PermissionGrant, PermissionTreeDef,
+        };
+
+        let directory = tempfile::tempdir().expect("create trigger hook tree directory");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&directory.path().join("trigger-hook-pt.wal"))
+                .expect("open trigger hook test WAL"),
+        );
+        let (dispatcher, mut data_sides) = Dispatcher::new(1, 4);
+        let state = SharedState::new(dispatcher, wal).expect("construct trigger hook state");
+        let database_id = DatabaseId::new(17);
+        let identity = AuthenticatedIdentity::new_regular(
+            42,
+            "trigger-reader",
+            TenantId::new(7),
+            AuthMethod::Trust,
+            vec![Role::ReadWrite],
+            Some(database_id),
+            DatabaseSet::Some(smallvec::smallvec![database_id]),
+        );
+        let mut auth = AuthContext::from_identity(&identity, "trigger-hook-pt-session".into());
+        auth.database_id = Some(database_id);
+        let collection = nodedb_types::QualifiedCollection::new(database_id, "orders");
+        let key = nodedb_types::CollectionKey::from_bare(database_id, "orders");
+        state
+            .surrogate_assigner
+            .assign_bound(key, identity.tenant_id, b"order-42")
+            .await
+            .expect("bind test surrogate");
+
+        let scope = TreeScope::new(database_id, identity.tenant_id.as_u64());
+        {
+            let mut cache = state.permission_cache.write().await;
+            cache.register_tree_def(
+                scope.collection("orders"),
+                PermissionTreeDef {
+                    resource_column: "doc_id".into(),
+                    graph_index: "orders_tree".into(),
+                    permission_table: "orders_grants".into(),
+                    levels: ["none", "viewer", "commenter", "editor", "owner"]
+                        .iter()
+                        .map(|l| (*l).to_owned())
+                        .collect(),
+                    read_level: "viewer".into(),
+                    write_level: "editor".into(),
+                    delete_level: "owner".into(),
+                },
+            );
+            cache.put_grant(
+                scope,
+                &PermissionGrant {
+                    resource_id: "allowed_doc".into(),
+                    grantee: "42".into(),
+                    level: "viewer".into(),
+                    inherited: false,
+                },
+            );
+            cache.progress_mut().install_reload(&[]);
+        }
+
+        let mut ds = data_sides.remove(0);
+        let responder_state = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(req) = ds.request_rx.try_pop() {
+                    let plan = req.inner.plan.clone();
+                    responder_state.tracker.complete(Response {
+                        request_id: req.inner.request_id,
+                        status: Status::Ok,
+                        attempt: 0,
+                        partial: false,
+                        payload: Payload::empty(),
+                        watermark_lsn: crate::types::Lsn::new(1),
+                        read_vshards: crate::types::ReadShards::new(),
+                        error_code: None,
+                        stage_vote: None,
+                        write_set: Vec::new(),
+                    });
+                    return (plan, ds);
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for PointGet dispatch"
+                );
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let row = fetch_old_row(
+            &state,
+            &identity,
+            database_id,
+            &auth,
+            &collection,
+            "order-42",
+            None,
+        )
+        .await
+        .expect("OLD-row read with tree filter should succeed");
+        assert!(row.is_empty());
+        let (plan, mut ds) = responder.await.expect("responder joins");
+        match plan {
+            PhysicalPlan::Document(super::DocumentOp::PointGet { rls_filters, .. }) => {
+                let filters: Vec<crate::bridge::scan_filter::ScanFilter> =
+                    zerompk::from_msgpack(&rls_filters)
+                        .expect("decode injected permission filters");
+                assert!(
+                    filters.iter().any(|f| f.field == "doc_id"),
+                    "PointGet must carry injected permission-tree filter: {filters:?}"
+                );
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+
+        // Lapsed cluster authorization lease fails closed before any Data Plane dispatch.
+        let timing = LeaseTiming::from_raft(Duration::from_millis(2), Duration::from_millis(1))
+            .expect("timing");
+        assert!(state.authorization_fence.install_timing(timing));
+        let behind = fetch_old_row(
+            &state,
+            &identity,
+            database_id,
+            &auth,
+            &collection,
+            "order-42",
+            None,
+        )
+        .await
+        .expect_err("lapsed cluster authorization lease must refuse OLD-row read");
+        assert!(
+            matches!(behind, crate::Error::AuthorizationStateBehind { .. }),
+            "expected AuthorizationStateBehind, got {behind:?}"
+        );
+        assert!(
+            ds.request_rx.try_pop().is_err(),
+            "lapsed-lease refusal must not dispatch to Data Plane"
         );
     }
 }

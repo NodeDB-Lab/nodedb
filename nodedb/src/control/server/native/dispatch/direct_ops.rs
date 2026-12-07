@@ -126,59 +126,10 @@ pub(crate) async fn handle_direct_op(
     }
     let vshard_id = ctx.task_vshard(&plan, fields.document_id.as_deref(), &collection);
 
-    // Refuse a read of a redacted column outside the projection, before RLS
-    // adds the read policy's own predicates.
-    if let Err(e) = crate::control::planner::redaction_refusal::refuse_redacted_expression_reads(
-        &plan,
-        tenant_id,
-        ctx.database_id(),
-        &crate::control::planner::redaction_refusal::RedactionReadCheck {
-            auth: ctx.auth_context(),
-            store: &ctx.state.redaction,
-            catalog: ctx.state.credentials.catalog(),
-        },
-    ) {
-        return error_to_native_with_sqlstate(seq, "42501", &e);
-    }
-
-    // Apply RLS before any special Control-Plane orchestration can observe the plan.
-    if let Err(e) = crate::control::planner::rls_injection::inject_rls_for_single_plan(
-        tenant_id.as_u64(),
-        ctx.database_id(),
-        &mut plan,
-        &ctx.state.rls,
-        ctx.state.credentials.catalog(),
-        ctx.auth_context(),
-    ) {
-        return error_to_native_with_sqlstate(seq, "42501", &e);
-    }
-
-    // Inside a transaction block a direct read reads the block's snapshot, as
-    // a SQL read does.
-    match crate::control::server::shared::session::ensure_txn_snapshot(
-        ctx.sessions,
-        ctx.peer_addr.into(),
-        ctx.state,
-    )
-    .await
+    if let Some(err_resp) =
+        super::direct_ops_policy::enforce_direct_op_policy(ctx, seq, &mut plan).await
     {
-        Ok(Some(snapshot)) => crate::control::planner::system_cut::pin_plan_txn_snapshot(
-            &mut plan,
-            snapshot.statement_cap(),
-        ),
-        Ok(None) => {}
-        Err(e) => return error_to_native(seq, &e),
-    }
-
-    // Refuse what column redaction cannot cover (redacted-column aggregate, graph traversal).
-    if let Err(e) = crate::control::planner::redaction_refusal::refuse_unredactable_plan(
-        &plan,
-        tenant_id,
-        ctx.database_id(),
-        ctx.auth_context(),
-        &ctx.state.redaction,
-    ) {
-        return error_to_native_with_sqlstate(seq, "42501", &e);
+        return err_resp;
     }
 
     // Extracted before `plan` moves; a no-op when metering is disabled (the default).
