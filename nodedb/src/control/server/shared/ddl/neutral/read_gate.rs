@@ -201,30 +201,45 @@ impl<'a> CollectionReadGate<'a> {
     /// columnar-family collection answers with no rows. `what` names the
     /// feature in the refusal.
     pub fn require_document_engine(&self, collection: &str, what: &str) -> Result<(), DdlError> {
+        let bare = self.bare_name(collection)?;
         let stored = self
             .state
             .credentials
             .catalog()
-            .get_collection(
-                self.scope.database_id(),
-                self.tenant_id().as_u64(),
-                collection,
-            )
+            .get_collection(self.scope.database_id(), self.tenant_id().as_u64(), &bare)
             .map_err(|e| DdlError::from_error(&e))?;
         match stored {
             None => Err(gate_err(
                 UNDEFINED_TABLE,
-                format!("{what}: collection '{collection}' does not exist"),
+                format!("{what}: collection '{bare}' does not exist"),
             )),
             Some(stored) if stored.collection_type.is_document() => Ok(()),
             Some(stored) => Err(gate_err(
                 FEATURE_NOT_SUPPORTED,
                 format!(
-                    "{what} reads document collections; '{collection}' is a {} collection",
+                    "{what} reads document collections; '{bare}' is a {} collection",
                     stored.collection_type.as_str()
                 ),
             )),
         }
+    }
+
+    /// Resolve `collection` (bare or database-qualified) to the bare catalog name.
+    fn bare_name(&self, collection: &str) -> Result<String, DdlError> {
+        nodedb_types::CollectionKey::from_relation_name(self.scope.database_id(), collection)
+            .map(|key| key.name().to_string())
+            .map_err(|e| gate_err(FEATURE_NOT_SUPPORTED, e.to_string()))
+    }
+
+    /// Resolve `collection` (bare or database-qualified) to the database-qualified
+    /// name used as the key in RLS and redaction policy stores.
+    fn qualified_name(&self, collection: &str) -> Result<String, DdlError> {
+        if collection.is_empty() {
+            return Ok(String::new());
+        }
+        nodedb_types::QualifiedCollection::from_request(self.scope.database_id(), collection)
+            .map(|qualified| qualified.as_str().to_string())
+            .map_err(|e| gate_err(FEATURE_NOT_SUPPORTED, e.to_string()))
     }
 
     /// Fail closed when a read policy exists on `collection`.
@@ -232,12 +247,13 @@ impl<'a> CollectionReadGate<'a> {
     /// For plans with no filter slot to inject into, where a policy cannot be
     /// honored and returning the unfiltered answer would leak it.
     pub fn refuse_if_read_policy(&self, collection: &str, what: &str) -> Result<(), DdlError> {
+        let qualified = self.qualified_name(collection)?;
         let unrestricted = self
             .state
             .rls
             .combined_read_predicate_with_auth(
                 self.tenant_id().as_u64(),
-                collection,
+                &qualified,
                 self.scope.auth(),
             )
             .map_err(|e| DdlError::from_error_in_context("rls compile", &e))?
@@ -254,17 +270,64 @@ impl<'a> CollectionReadGate<'a> {
         ))
     }
 
+    /// Fail closed when a permission tree governs `collection` for a non-superuser caller.
+    ///
+    /// Runs the fenced permission-cache admission check before probing `tree_defs_using_graph`
+    /// so recent `SET PERMISSION_TREE` commits are observed even under concurrent replication.
+    pub async fn refuse_if_permission_tree(
+        &self,
+        collection: &str,
+        what: &str,
+    ) -> Result<(), DdlError> {
+        if self.scope.auth().is_superuser() {
+            return Ok(());
+        }
+        let bare = self.bare_name(collection)?;
+        if bare.is_empty() {
+            return Ok(());
+        }
+        let cache =
+            crate::control::security::auth_fence::permission_view(self.state, self.tenant_id())
+                .await
+                .map_err(|e| DdlError::from_error(&e))?;
+        let key = crate::control::security::permission_tree::TreeKey::new(
+            self.scope.database_id(),
+            self.tenant_id().as_u64(),
+            bare,
+        );
+        if cache.tree_defs_using_graph(&key) {
+            return Err(gate_err(
+                FEATURE_NOT_SUPPORTED,
+                format!(
+                    "permission tree on '{collection}' is not supported with {what}: it cannot be \
+                     filtered by the caller's resource subtree"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// The redaction inputs for rows delivered from `collections`.
     pub fn redaction_for<'c, I>(&self, collections: I) -> QueryRedaction
     where
         I: IntoIterator<Item = &'c str>,
     {
+        let database_id = self.scope.database_id();
         QueryRedaction::for_collections(
             self.tenant_id(),
             self.scope.auth(),
             collections
                 .into_iter()
-                .map(|collection| (String::new(), collection.to_string()))
+                .map(|collection| {
+                    let qualified = if collection.is_empty() {
+                        String::new()
+                    } else {
+                        nodedb_types::QualifiedCollection::from_request(database_id, collection)
+                            .map(|q| q.as_str().to_string())
+                            .unwrap_or_else(|_| collection.to_string())
+                    };
+                    (String::new(), qualified)
+                })
                 .collect(),
         )
     }
@@ -326,5 +389,87 @@ impl<'a> CollectionReadGate<'a> {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::bridge::dispatch::Dispatcher;
+    use crate::control::security::identity::{AuthMethod, DatabaseSet, Role};
+    use crate::control::security::predicate::{CompareOp, PredicateValue, RlsPredicate};
+    use crate::control::security::redaction::{RedactionMode, RedactionPolicy, RedactionRule};
+    use crate::control::security::rls::{PolicyType, RlsPolicy};
+    use crate::wal::WalManager;
+
+    #[test]
+    fn non_default_database_qualifies_rls_and_redaction_lookups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Arc::new(
+            WalManager::open_for_testing(&dir.path().join("read-gate-db.wal")).expect("wal"),
+        );
+        let (dispatcher, _sides) = Dispatcher::new(1, 64);
+        let state = SharedState::new(dispatcher, wal).expect("state");
+
+        let db = DatabaseId::new(2);
+        let tenant = TenantId::new(1);
+        let qualified = nodedb_types::QualifiedCollection::new(db, "orders")
+            .as_str()
+            .to_string();
+
+        state
+            .rls
+            .create_policy(RlsPolicy {
+                name: "owner_only".to_string(),
+                collection: qualified.clone(),
+                display_collection: "orders".to_string(),
+                tenant_id: tenant.as_u64(),
+                policy_type: PolicyType::Read,
+                compiled_predicate: Some(RlsPredicate::Compare {
+                    field: "owner_id".into(),
+                    op: CompareOp::Eq,
+                    value: PredicateValue::AuthRef("id".into()),
+                }),
+                mode: Default::default(),
+                on_deny: Default::default(),
+                enabled: true,
+                created_by: "admin".into(),
+                created_at: 0,
+            })
+            .expect("create rls policy");
+        state.redaction.create_policy(RedactionPolicy {
+            name: "mask_ssn".to_string(),
+            tenant_id: tenant.as_u64(),
+            collection: qualified,
+            display_collection: "orders".to_string(),
+            for_role: "readwrite".to_string(),
+            rules: vec![RedactionRule {
+                field: "ssn".to_string(),
+                mode: RedactionMode::Mask("***".to_string()),
+            }],
+        });
+
+        let caller = AuthenticatedIdentity::new_regular(
+            5,
+            "reader",
+            tenant,
+            AuthMethod::Trust,
+            vec![Role::ReadWrite],
+            None,
+            DatabaseSet::Some(smallvec::smallvec![db]),
+        );
+
+        let gate = CollectionReadGate::for_request(&state, &caller, db).expect("gate");
+        let rls_err = gate
+            .refuse_if_read_policy("orders", "test op")
+            .expect_err("non-default DB read policy must refuse bare name");
+        assert_eq!(rls_err.sqlstate, FEATURE_NOT_SUPPORTED);
+
+        let redact_err = gate
+            .refuse_if_field_redacted("orders", "ssn", "test op")
+            .expect_err("non-default DB redaction rule must refuse bare name");
+        assert_eq!(redact_err.sqlstate, FEATURE_NOT_SUPPORTED);
     }
 }
