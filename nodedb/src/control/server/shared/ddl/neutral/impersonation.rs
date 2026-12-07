@@ -22,11 +22,17 @@ use crate::control::server::response_shape::types::ColumnSpec;
 use crate::control::server::response_shape::types::DdlColType;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity};
 use crate::control::server::response_shape::types::ShapedRows;
 use crate::control::state::SharedState;
 
 use super::super::result::{DdlError, DdlResult};
+
+fn is_delegator_or_superuser(identity: &AuthenticatedIdentity, delegator_id: &str) -> bool {
+    identity.is_superuser
+        || (!matches!(identity.auth_method, AuthMethod::OidcBearer)
+            && identity.user_id.to_string() == delegator_id)
+}
 
 fn err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -127,7 +133,7 @@ pub fn delegate(
         .unwrap_or("");
 
     // Only the delegator or a superuser can create delegations.
-    if identity.user_id.to_string() != delegator_id && !identity.is_superuser {
+    if !is_delegator_or_superuser(identity, delegator_id) {
         return Err(err("42501", "can only delegate your own scopes"));
     }
 
@@ -197,6 +203,11 @@ pub fn revoke_delegation(
     }
     let delegate_id = parts.get(3).map(|s| s.trim_matches('\'')).unwrap_or("");
     let delegator_id = parts.get(5).map(|s| s.trim_matches('\'')).unwrap_or("");
+
+    // Only the delegator or a superuser can revoke delegations.
+    if !is_delegator_or_superuser(identity, delegator_id) {
+        return Err(err("42501", "can only revoke your own delegations"));
+    }
 
     use super::tenant_visibility::auth_user_visible;
     if !auth_user_visible(state, identity, delegator_id)
