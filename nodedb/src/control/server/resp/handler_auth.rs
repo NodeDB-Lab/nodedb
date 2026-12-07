@@ -214,8 +214,14 @@ mod tests {
 
     use super::*;
 
-    fn test_secret(label: &str) -> String {
-        format!("{label}-{}-k1", std::process::id())
+    fn fresh_test_secret() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!("{:x}-{:x}-{:x}", std::process::id(), n, nanos)
     }
 
     fn auth_state(
@@ -255,8 +261,8 @@ mod tests {
     #[tokio::test]
     async fn lockout_refuses_correct_password_and_enforces_auth_floor() {
         let (state, _dir) = auth_state(2, 100, 100);
-        let valid_secret = test_secret("valid");
-        let wrong_secret = test_secret("wrong");
+        let valid_secret = fresh_test_secret();
+        let wrong_secret = fresh_test_secret();
         state
             .credentials
             .create_user(
@@ -298,8 +304,8 @@ mod tests {
     #[tokio::test]
     async fn closed_login_admission_window_returns_retryable_error_and_audits() {
         let (state, _dir) = auth_state(10, 2, 100);
-        let valid_secret = test_secret("valid");
-        let wrong_secret = test_secret("wrong");
+        let valid_secret = fresh_test_secret();
+        let wrong_secret = fresh_test_secret();
         state
             .credentials
             .create_user(
@@ -359,7 +365,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_args_and_policy_denial_do_not_record_lockout_strike() {
         let (state, _dir) = auth_state(2, 100, 100);
-        let valid_secret = test_secret("valid");
+        let valid_secret = fresh_test_secret();
         state
             .credentials
             .create_user(
