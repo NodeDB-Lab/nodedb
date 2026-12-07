@@ -43,6 +43,8 @@ struct Extracted {
     joins: Vec<SubqueryJoin>,
     /// The working qualifier of each scalar subquery, in WHERE order.
     scalar_values: Vec<String>,
+    /// Monotonic counter of IN subqueries, keeping working qualifiers distinct.
+    in_count: usize,
 }
 
 /// A subquery that was rewritten as a join.
@@ -59,6 +61,9 @@ pub struct SubqueryJoin {
     /// Semi (IN / EXISTS), Anti (NOT EXISTS), a null-aware anti join
     /// (NOT IN), or a scalar join.
     pub join_type: JoinType,
+    /// Residual ON predicate evaluated against merged candidate rows, used when
+    /// the left side of `IN (SELECT ...)` is a general scalar expression.
+    pub condition: Option<SqlExpr>,
 }
 
 /// Extract subquery predicates from a WHERE clause.
@@ -79,6 +84,7 @@ pub fn extract_subqueries(
     let mut extracted = Extracted {
         joins: Vec::new(),
         scalar_values: Vec::new(),
+        in_count: 0,
     };
     let remaining = extract_recursive(expr, &mut extracted, outer, catalog, functions, temporal)?;
     let scalar_count = extracted.scalar_values.len();
@@ -149,14 +155,15 @@ fn extract_recursive(
             subquery,
             negated,
         } => {
-            // An IN over an ungrouped aggregate compares with its one value.
             if let Some(comparison) =
                 super::in_list::scalar_comparison(outer_expr, subquery, *negated, functions)
             {
                 return extract_recursive(&comparison, out, outer, catalog, functions, temporal);
             }
+            let in_index = out.in_count;
+            out.in_count += 1;
             if let Some(join) = super::in_list::try_plan_in_subquery(
-                outer_expr, subquery, *negated, outer, catalog, functions, temporal,
+                outer_expr, subquery, *negated, in_index, outer, catalog, functions, temporal,
             )? {
                 out.joins.push(join);
                 Ok(None) // This predicate is consumed.

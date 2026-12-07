@@ -92,6 +92,7 @@ pub(super) fn plan_exists_subquery(
         } else {
             JoinType::Semi
         },
+        condition: None,
     })
 }
 

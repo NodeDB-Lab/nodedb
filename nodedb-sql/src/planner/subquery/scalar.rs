@@ -86,6 +86,7 @@ pub(super) fn try_plan_scalar_subquery(
             outer_fields: Vec::new(),
             inner_plan: qualified_side(&qualifier, inner_plan),
             join_type: JoinType::ScalarCross,
+            condition: None,
         },
         replacement_expr: replacement,
         qualifier,
