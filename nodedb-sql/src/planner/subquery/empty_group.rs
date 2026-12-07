@@ -23,34 +23,46 @@ use crate::resolver::columns::TableScope;
 use crate::resolver::expr::convert_expr;
 use crate::types::SqlValue;
 
-/// The value `expr` takes over an empty group, or `None` when the planner
-/// cannot evaluate it at plan time.
+/// Outcome of computing an ungrouped aggregate expression over an empty group.
+pub(crate) enum EmptyGroup {
+    /// Folded to a constant value at plan time.
+    Value(SqlValue),
+    /// Raised a data evaluation error over empty input; defer to runtime so
+    /// unmatched outer rows raise the exact data error instead of `0A000`.
+    RuntimeExpr(Box<ast::Expr>),
+    /// Cannot be folded or deferred safely (volatile, outer reference, unknown
+    /// function, or unsupported syntax).
+    Unsupported,
+}
+
+/// The value `expr` takes over an empty group.
 ///
 /// Each aggregate call in `expr` is replaced by its value over empty input,
 /// then the expression is evaluated by the row evaluator over an empty row.
 /// An aggregate inside a nested subquery belongs to that subquery and stays.
-/// A column outside every aggregate, an evaluation error, a nested subquery
-/// or a volatile call gives `None`. The caller plans the subquery first, so
-/// a malformed expression has already raised its own error.
-pub(crate) fn empty_group_value(
-    expr: &ast::Expr,
-    functions: &FunctionRegistry,
-) -> Option<SqlValue> {
+/// A data evaluation error returns [`EmptyGroup::RuntimeExpr`] so unmatched
+/// outer rows surface the real runtime error instead of `0A000`.
+pub(crate) fn empty_group_value(expr: &ast::Expr, functions: &FunctionRegistry) -> EmptyGroup {
     let mut replaced = expr.clone();
     let _ = replaced.visit(&mut EmptyInput {
         functions,
         query_depth: 0,
     });
-    let converted = convert_expr(&replaced, &ColumnScope::Relations(&TableScope::new())).ok()?;
+    let Ok(converted) = convert_expr(&replaced, &ColumnScope::Relations(&TableScope::new())) else {
+        return EmptyGroup::Unsupported;
+    };
     if crate::types::plan::expr_is_volatile(&converted) {
-        return None;
+        return EmptyGroup::Unsupported;
     }
-    let evaluable = crate::query_expr::convert_sql_expr(&converted).ok()?;
+    let Ok(evaluable) = crate::query_expr::convert_sql_expr(&converted) else {
+        return EmptyGroup::Unsupported;
+    };
     let empty_row = Value::Object(HashMap::new());
-    evaluable
-        .eval(&empty_row, &CrsContext::builtin_only())
-        .ok()
-        .map(ndb_to_sql_value)
+    match evaluable.eval(&empty_row, &CrsContext::builtin_only()) {
+        Ok(value) => EmptyGroup::Value(ndb_to_sql_value(value)),
+        Err(nodedb_query::EvalError::UnknownFunction { .. }) => EmptyGroup::Unsupported,
+        Err(_) => EmptyGroup::RuntimeExpr(Box::new(replaced)),
+    }
 }
 
 /// Rewrites every aggregate call of the visited query level to its value
@@ -137,7 +149,7 @@ mod tests {
         }
     }
 
-    fn empty(sql: &str) -> Option<SqlValue> {
+    fn empty(sql: &str) -> EmptyGroup {
         empty_group_value(&item(sql), &FunctionRegistry::new())
     }
 
@@ -146,11 +158,11 @@ mod tests {
     fn count_is_zero_and_other_aggregates_are_null() {
         assert!(matches!(
             empty("SELECT count(*) FROM t"),
-            Some(SqlValue::Int(0))
+            EmptyGroup::Value(SqlValue::Int(0))
         ));
         assert!(matches!(
             empty("SELECT count(x) FROM t"),
-            Some(SqlValue::Int(0))
+            EmptyGroup::Value(SqlValue::Int(0))
         ));
         for sql in [
             "SELECT max(x) FROM t",
@@ -158,7 +170,10 @@ mod tests {
             "SELECT avg(x) FROM t",
             "SELECT min(x) FROM t",
         ] {
-            assert!(matches!(empty(sql), Some(SqlValue::Null)), "{sql}");
+            assert!(
+                matches!(empty(sql), EmptyGroup::Value(SqlValue::Null)),
+                "{sql}"
+            );
         }
     }
 
@@ -167,26 +182,33 @@ mod tests {
     fn the_surrounding_expression_folds() {
         assert!(matches!(
             empty("SELECT coalesce(sum(x), 5) FROM t"),
-            Some(SqlValue::Int(5))
+            EmptyGroup::Value(SqlValue::Int(5))
         ));
         assert!(matches!(
             empty("SELECT count(*) + 1 FROM t"),
-            Some(SqlValue::Int(1))
+            EmptyGroup::Value(SqlValue::Int(1))
         ));
         assert!(matches!(
             empty("SELECT CASE WHEN count(*) > 1 THEN count(*) END FROM t"),
-            Some(SqlValue::Null)
+            EmptyGroup::Value(SqlValue::Null)
         ));
         assert!(matches!(
             empty("SELECT CASE WHEN count(*) < 1 THEN count(*) END FROM t"),
-            Some(SqlValue::Int(0))
+            EmptyGroup::Value(SqlValue::Int(0))
         ));
     }
 
-    /// An evaluation error gives no value, never a guess.
+    /// A data evaluation error defers the rewritten expression to runtime.
     #[test]
-    fn an_evaluation_error_gives_no_value() {
-        assert!(empty("SELECT 1 / count(*) FROM t").is_none());
+    fn an_evaluation_error_defers_to_runtime_expr() {
+        assert!(matches!(
+            empty("SELECT 1 / count(*) FROM t"),
+            EmptyGroup::RuntimeExpr(_)
+        ));
+        assert!(matches!(
+            empty("SELECT count(*) + CAST('x' AS INT) FROM t"),
+            EmptyGroup::RuntimeExpr(_)
+        ));
     }
 
     /// An integer default spells as a number literal.

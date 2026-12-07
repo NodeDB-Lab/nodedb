@@ -152,12 +152,15 @@ pub(super) fn try_plan_correlated(
     let replacement_expr = match empty_value_expr {
         None => value_ref,
         Some(expr) => match empty_group_value(&expr, functions) {
-            Some(SqlValue::Null) => value_ref,
-            Some(default) => {
+            super::empty_group::EmptyGroup::Value(SqlValue::Null) => value_ref,
+            super::empty_group::EmptyGroup::Value(default) => {
                 let literal = literal_expr(&default).ok_or_else(|| unspellable(&default))?;
                 absent_reads(side_field(qualifier, &present_key), literal, value_ref)
             }
-            None => {
+            super::empty_group::EmptyGroup::RuntimeExpr(replaced) => {
+                absent_reads(side_field(qualifier, &present_key), *replaced, value_ref)
+            }
+            super::empty_group::EmptyGroup::Unsupported => {
                 return Err(SqlError::FeatureNotSupported {
                     detail: "a correlated scalar subquery whose value over no rows cannot be \
                              computed at plan time is not supported; the value over an empty \
