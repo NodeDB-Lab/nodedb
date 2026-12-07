@@ -30,13 +30,18 @@ pub(super) async fn execute_facet_counts_sql(
     session_id: SessionId,
     sql: &str,
 ) -> PgWireResult<Vec<Response>> {
-    let parsed = parse_facet_counts_args(sql)?;
-
-    let tenant_id = identity.tenant_id;
     let database_id = handler
         .sessions
         .get_current_database(session_id)
         .unwrap_or(DatabaseId::DEFAULT);
+    // `sql_exec` intercepts facet queries ahead of its general admission gate.
+    handler
+        .admit_statement(identity, session_id, database_id)
+        .await?;
+
+    let parsed = parse_facet_counts_args(sql)?;
+
+    let tenant_id = identity.tenant_id;
     let vshard = nodedb_types::CollectionKey::from_bare(database_id, &parsed.collection).vshard();
 
     // Convert filter text to ScanFilter predicates.
@@ -47,7 +52,7 @@ pub(super) async fn execute_facet_counts_sql(
     };
 
     let (system_time, txn_id) = facet_read_scope(handler, session_id).await?;
-    let task = PhysicalTask {
+    let mut task = PhysicalTask {
         tenant_id,
         vshard_id: vshard,
         database_id,
@@ -61,6 +66,7 @@ pub(super) async fn execute_facet_counts_sql(
         post_set_op: PostSetOp::None,
         txn_id,
     };
+    authorize_facet_task(handler, identity, database_id, &mut task).await?;
 
     let resp = handler
         .dispatch_authorized_task(task, None, identity, strong_read(handler, session_id))
@@ -91,6 +97,16 @@ pub(super) async fn execute_search_with_facets_sql(
     session_id: SessionId,
     sql: &str,
 ) -> PgWireResult<Vec<Response>> {
+    let database_id = handler
+        .sessions
+        .get_current_database(session_id)
+        .unwrap_or(DatabaseId::DEFAULT);
+    // `sql_exec` intercepts `SEARCH_WITH_FACETS` ahead of its admission gate,
+    // and `execute_query_for_cursor` does not run admission either.
+    handler
+        .admit_statement(identity, session_id, database_id)
+        .await?;
+
     let parsed = parse_search_with_facets_args(sql)?;
 
     // Step 1: Execute the main search query via the standard DataFusion path.
@@ -103,10 +119,6 @@ pub(super) async fn execute_search_with_facets_sql(
     let (collection, filter_text) = extract_collection_and_filter(&parsed.query)?;
 
     let tenant_id = identity.tenant_id;
-    let database_id = handler
-        .sessions
-        .get_current_database(session_id)
-        .unwrap_or(DatabaseId::DEFAULT);
     let vshard = nodedb_types::CollectionKey::from_bare(database_id, &collection).vshard();
 
     let filter_bytes = if filter_text.is_empty() {
@@ -116,7 +128,7 @@ pub(super) async fn execute_search_with_facets_sql(
     };
 
     let (system_time, txn_id) = facet_read_scope(handler, session_id).await?;
-    let facet_task = PhysicalTask {
+    let mut facet_task = PhysicalTask {
         tenant_id,
         vshard_id: vshard,
         database_id,
@@ -130,6 +142,7 @@ pub(super) async fn execute_search_with_facets_sql(
         post_set_op: PostSetOp::None,
         txn_id,
     };
+    authorize_facet_task(handler, identity, database_id, &mut facet_task).await?;
 
     let facet_resp = handler
         .dispatch_authorized_task(facet_task, None, identity, strong_read(handler, session_id))
@@ -200,6 +213,80 @@ struct SearchWithFacetsArgs {
 }
 
 /// Parse `SELECT FACET_COUNTS(collection => 'name', filter => 'pred', fields => ['a','b'])`.
+/// Enforce redaction expression refusal, RLS injection, unredactable facet
+/// field refusal, and fenced permission-tree ACL on a `FacetCounts` task.
+async fn authorize_facet_task(
+    handler: &NodeDbPgHandler,
+    identity: &AuthenticatedIdentity,
+    database_id: DatabaseId,
+    task: &mut PhysicalTask,
+) -> PgWireResult<()> {
+    let _ = handler.authorize_tasks(identity, std::slice::from_ref(task))?;
+
+    let scope = crate::control::security::request_scope::RequestAuthScope::for_database(
+        identity,
+        handler.state.auth_stores(),
+        database_id,
+    )
+    .map_err(|e| facet_policy_error(&e))?;
+
+    crate::control::planner::redaction_refusal::refuse_redacted_expression_reads(
+        &task.plan,
+        identity.tenant_id,
+        scope.database_id(),
+        &crate::control::planner::redaction_refusal::RedactionReadCheck {
+            auth: scope.auth(),
+            store: &handler.state.redaction,
+            catalog: handler.state.credentials.catalog(),
+        },
+    )
+    .map_err(|e| facet_policy_error(&e))?;
+
+    crate::control::planner::rls_injection::inject_rls_for_single_plan(
+        identity.tenant_id.as_u64(),
+        scope.database_id(),
+        &mut task.plan,
+        &handler.state.rls,
+        handler.state.credentials.catalog(),
+        scope.auth(),
+    )
+    .map_err(|e| facet_policy_error(&e))?;
+
+    crate::control::planner::redaction_refusal::refuse_unredactable_plan(
+        &task.plan,
+        identity.tenant_id,
+        scope.database_id(),
+        scope.auth(),
+        &handler.state.redaction,
+    )
+    .map_err(|e| facet_policy_error(&e))?;
+
+    let cache =
+        crate::control::security::auth_fence::permission_view(&handler.state, identity.tenant_id)
+            .await
+            .map_err(|e| facet_policy_error(&e))?;
+    let res = crate::control::planner::rls_injection::inject_permission_tree(
+        std::slice::from_mut(task),
+        &cache,
+        scope.auth(),
+    );
+    drop(cache);
+    res.map_err(|e| facet_policy_error(&e))
+}
+
+fn facet_policy_error(error: &crate::Error) -> PgWireError {
+    match error {
+        crate::Error::PolicyUnenforceable { detail } | crate::Error::PlanError { detail } => {
+            PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                nodedb_types::error::sqlstate::FEATURE_NOT_SUPPORTED.to_owned(),
+                detail.clone(),
+            )))
+        }
+        other => super::super::types::error_to_pg(other),
+    }
+}
+
 /// Whether the session's reads must be linearizable.
 /// The scope and transaction a facet count reads in. Inside a transaction
 /// block it reads the block's snapshot with the block's staged writes, as
