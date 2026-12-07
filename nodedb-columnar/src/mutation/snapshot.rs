@@ -18,7 +18,6 @@ use nodedb_types::surrogate::Surrogate;
 use serde::{Deserialize, Serialize};
 use zerompk::{FromMessagePack, ToMessagePack};
 
-use crate::delete_bitmap::DeleteBitmap;
 use crate::error::ColumnarError;
 use crate::memtable::ColumnData;
 use crate::pk_index::{PkIndex, RowLocation};
@@ -245,25 +244,7 @@ impl MutationEngine {
     pub fn from_snapshot(
         snap: ColumnarEngineSnapshot,
     ) -> Result<(MutationEngine, Vec<Vec<u8>>, FlushedSurrogateTable), ColumnarError> {
-        let col_count = snap.schema.columns.len();
-        if snap.memtable_columns.len() != col_count {
-            return Err(ColumnarError::SchemaMismatch {
-                expected: col_count,
-                got: snap.memtable_columns.len(),
-            });
-        }
-        if snap.flushed_surrogates.len() != snap.flushed_segments.len() {
-            return Err(ColumnarError::Corruption {
-                segment_id: None,
-                reason: format!(
-                    "snapshot of '{}' carries {} surrogate tables for {} flushed segments",
-                    snap.collection,
-                    snap.flushed_surrogates.len(),
-                    snap.flushed_segments.len()
-                ),
-                offset: None,
-            });
-        }
+        let row_count = super::snapshot_validate::validate_snapshot_structure(&snap)?;
 
         // Rebuild PK index.
         let pk_index = PkIndex::from_bytes(&snap.pk_index_bytes)?;
@@ -273,18 +254,16 @@ impl MutationEngine {
             PkIndex::from_bytes(&snap.closed_index_bytes)?
         };
 
-        // Rebuild flushed-segment delete bitmaps.
-        let mut delete_bitmaps: HashMap<u64, DeleteBitmap> = HashMap::new();
-        for (seg_id, bytes) in snap.delete_bitmaps {
-            let bm = DeleteBitmap::from_bytes(&bytes)?;
-            delete_bitmaps.insert(seg_id, bm);
-        }
+        // Rebuild delete bitmaps and validate against row_count.
+        let delete_bitmaps = super::snapshot_validate::decode_delete_bitmaps(&snap)?;
 
-        // Restore memtable delete bitmap under the virtual segment ID.
-        if !snap.memtable_delete_bitmap_bytes.is_empty() {
-            let bm = DeleteBitmap::from_bytes(&snap.memtable_delete_bitmap_bytes)?;
-            delete_bitmaps.insert(snap.memtable_segment_id, bm);
-        }
+        super::snapshot_validate::validate_decoded_state(
+            &snap,
+            &pk_index,
+            &closed_index,
+            &delete_bitmaps,
+            row_count,
+        )?;
 
         // Rebuild column data from snapshots.
         let columns: Vec<ColumnData> = snap
@@ -304,11 +283,8 @@ impl MutationEngine {
             .collect();
 
         // Reconstruct the memtable from raw columns.
-        let memtable = crate::memtable::ColumnarMemtable::from_raw_columns(
-            &snap.schema,
-            columns,
-            snap.memtable_row_counter as usize,
-        );
+        let memtable =
+            crate::memtable::ColumnarMemtable::from_raw_columns(&snap.schema, columns, row_count);
 
         let engine = MutationEngine {
             collection: snap.collection,
@@ -475,7 +451,7 @@ fn snapshot_to_column(snap: ColumnDataSnapshot) -> ColumnData {
             let reverse: HashMap<String, u32> = dictionary
                 .iter()
                 .enumerate()
-                .map(|(i, s)| (s.clone(), i as u32))
+                .map(|(i, s)| (s.clone(), u32::try_from(i).unwrap_or(0)))
                 .collect();
             ColumnData::DictEncoded {
                 ids,

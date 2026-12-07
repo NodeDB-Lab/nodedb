@@ -16,6 +16,8 @@ pub mod install;
 pub mod purge;
 pub mod schema_adopt;
 pub mod snapshot;
+mod snapshot_validate;
+mod snapshot_validate_columns;
 pub mod truncate;
 pub mod versioning;
 pub mod visibility;
