@@ -27,22 +27,15 @@ fn create_api_key_with_databases(
     accessible_databases: Vec<DatabaseId>,
     default_database: Option<DatabaseId>,
 ) -> String {
-    let user_id = if username == "nodedb" {
-        shared
-            .credentials
-            .get_user(username)
-            .expect("harness superuser")
-            .user_id
+    let (user_id, tenant_id) = if let Some(user) = shared.credentials.get_user(username) {
+        (user.user_id, user.tenant_id)
     } else {
-        shared
+        let tenant_id = TenantId::new(1);
+        let id = shared
             .credentials
-            .create_service_account(
-                username,
-                TenantId::new(1),
-                roles,
-                accessible_databases.clone(),
-            )
-            .expect("create native service account")
+            .create_service_account(username, tenant_id, roles, accessible_databases.clone())
+            .expect("create native service account");
+        (id, tenant_id)
     };
 
     if let Some(default_database) = default_database {
@@ -64,7 +57,7 @@ fn create_api_key_with_databases(
             CreateKeyParams {
                 username,
                 user_id,
-                tenant_id: TenantId::new(1),
+                tenant_id,
                 expires_secs: 0,
                 scope: vec![],
                 accessible_databases,
@@ -138,7 +131,8 @@ async fn password_authenticated_stream(
 }
 
 async fn seed_private_collection(server: &NativeTestServer, collection: &str) {
-    let admin_token = create_api_key(&server.shared, "nodedb", vec![Role::Superuser]);
+    let admin_name = format!("native_private_admin_{collection}");
+    let admin_token = create_api_key(&server.shared, &admin_name, vec![Role::Superuser]);
     let mut admin = authenticated_stream(server, admin_token).await;
     let create = send_sql(&mut admin, 2, &format!("CREATE COLLECTION {collection}")).await;
     assert_eq!(
@@ -301,7 +295,7 @@ async fn native_password_auth_uses_persisted_default_and_live_database_grants() 
 
     let database_admin_token = create_api_key_with_databases(
         &server.shared,
-        "nodedb",
+        "native_password_database_admin",
         vec![Role::Superuser],
         vec![db_a, db_b],
         None,
@@ -733,7 +727,11 @@ async fn native_discard_all_preserves_selected_database_auth_context_for_rls() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_materialized_sql_rejects_write_without_permission_or_mutation() {
     let server = NativeTestServer::start_authenticated().await;
-    let admin_token = create_api_key(&server.shared, "nodedb", vec![Role::Superuser]);
+    let admin_token = create_api_key(
+        &server.shared,
+        "native_denied_writes_admin",
+        vec![Role::Superuser],
+    );
     let mut admin = authenticated_stream(&server, admin_token).await;
     let create = send_sql(&mut admin, 2, "CREATE COLLECTION native_denied_writes").await;
     assert_eq!(create.status, ResponseStatus::Ok, "create write target");
