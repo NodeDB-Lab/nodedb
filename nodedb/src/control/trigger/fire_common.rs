@@ -240,11 +240,16 @@ pub async fn fire_triggers(params: FireTriggersParams<'_>) -> FireReport {
             .execute_block(&block, bindings)
             .await
             .err()
-            .map(|e| crate::Error::BadRequest {
-                detail: format!(
-                    "trigger '{}' on '{}' failed: {}",
-                    trigger.name, collection, e
-                ),
+            .map(|e| {
+                preserve_or_wrap_trigger_error(
+                    |err| {
+                        format!(
+                            "trigger '{}' on '{}' failed: {}",
+                            trigger.name, collection, err
+                        )
+                    },
+                    e,
+                )
             });
         let failed = error.is_some();
         report.outcomes.push(TriggerOutcome {
@@ -257,6 +262,19 @@ pub async fn fire_triggers(params: FireTriggersParams<'_>) -> FireReport {
     }
 
     report
+}
+
+pub(super) fn preserve_or_wrap_trigger_error(
+    detail: impl FnOnce(&crate::Error) -> String,
+    err: crate::Error,
+) -> crate::Error {
+    match &err {
+        crate::Error::RejectedAuthz { .. } => err,
+        crate::Error::Ddl(ddl) if ddl.sqlstate == "42501" => err,
+        _ => crate::Error::BadRequest {
+            detail: detail(&err),
+        },
+    }
 }
 
 /// Resolve the effective identity for a trigger execution.
@@ -393,12 +411,15 @@ pub async fn fire_before_triggers_with_mutation(
         // RAISE EXCEPTION in the body will propagate as an error, aborting the
         // DML. A joined body's publishes wait for the statement's COMMIT.
         if let Err(e) = executor.execute_block(&block, &current_bindings).await {
-            return Err(crate::Error::BadRequest {
-                detail: format!(
-                    "BEFORE trigger '{}' on '{}' aborted DML: {}",
-                    trigger.name, collection, e
-                ),
-            });
+            return Err(preserve_or_wrap_trigger_error(
+                |err| {
+                    format!(
+                        "BEFORE trigger '{}' on '{}' aborted DML: {}",
+                        trigger.name, collection, err
+                    )
+                },
+                e,
+            ));
         }
 
         // Extract NEW.field mutations from ASSIGN statements (e.g., `NEW.total := NEW.total * 0.9`).

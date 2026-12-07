@@ -60,6 +60,9 @@ impl<'a> StatementExecutor<'a> {
 
     pub(super) async fn execute_sql(&self, sql: &str, bindings: &RowBindings) -> crate::Result<()> {
         let bound_sql = fold_literal_string_concat(&bindings.substitute(sql));
+        if self.identity.is_internal_service() {
+            super::body_statements::require_body_statement(&bound_sql, self.tenant_id)?;
+        }
 
         // A NodeDB SQL extension (`PUBLISH TO`) is checked now and sent only
         // after the transaction commits, so a rolled-back body publishes
@@ -898,6 +901,62 @@ mod origination_tests {
             matches!(result, Err(crate::Error::BadRequest { .. })),
             "{result:?}"
         );
+        cluster.shutdown().await;
+    }
+
+    /// Server-run internal-service execution enforces the closed statement
+    /// allowlist, rejecting admin DDL/DCL with `RejectedAuthz` (`42501`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn internal_service_body_refuses_disallowed_ddl() {
+        let core = FakeCore::new();
+        let cluster = node_with_collections(&core, &[]).await;
+        let state = &cluster.state;
+
+        for sql in [
+            "BEGIN CREATE COLLECTION rogue_tbl; END",
+            "BEGIN GRANT ROLE tenant_admin TO anyone; END",
+            "BEGIN CONVERT COLLECTION anything TO kv; END",
+        ] {
+            let result = StatementExecutor::with_source(
+                state,
+                test_identity(),
+                TenantId::new(1),
+                0,
+                crate::event::EventSource::Trigger,
+            )
+            .execute_block(&parse(sql), &RowBindings::empty())
+            .await;
+            assert!(
+                matches!(result, Err(crate::Error::RejectedAuthz { .. })),
+                "'{sql}' under internal service must fail with RejectedAuthz, got {result:?}"
+            );
+        }
+
+        // Direct client (non-internal-service) identity is not restricted by the
+        // server-run body closed allowlist.
+        let direct_user = AuthenticatedIdentity::new_regular(
+            42,
+            "direct_caller",
+            TenantId::new(1),
+            crate::control::security::identity::AuthMethod::Trust,
+            vec![crate::control::security::identity::Role::TenantAdmin],
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
+        StatementExecutor::with_source(
+            state,
+            direct_user,
+            TenantId::new(1),
+            0,
+            crate::event::EventSource::User,
+        )
+        .execute_block(
+            &parse("BEGIN CREATE COLLECTION direct_call_ok; END"),
+            &RowBindings::empty(),
+        )
+        .await
+        .expect("direct non-internal execution may still run DDL");
+
         cluster.shutdown().await;
     }
 

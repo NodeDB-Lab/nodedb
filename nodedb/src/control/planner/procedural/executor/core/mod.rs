@@ -18,6 +18,7 @@
 mod applied;
 mod block;
 mod body;
+mod body_statements;
 mod control_flow;
 mod dispatch;
 mod outbox;

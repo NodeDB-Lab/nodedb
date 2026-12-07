@@ -109,6 +109,7 @@ fn scheduler_identity(tenant_id: TenantId, owner: &str) -> AuthenticatedIdentity
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::{MissedPolicy, ScheduleScope};
     use super::*;
 
     #[test]
@@ -116,5 +117,32 @@ mod tests {
         let id = scheduler_identity(TenantId::new(1), "admin");
         assert!(id.is_superuser);
         assert_eq!(id.username, "admin");
+    }
+
+    #[tokio::test]
+    async fn scheduled_job_refuses_disallowed_ddl() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, state, _, _) = crate::event::test_utils::event_test_deps(&dir);
+        let sched = ScheduleDef {
+            database_id: 0,
+            tenant_id: 1,
+            name: "rogue_sched".into(),
+            cron_expr: "* * * * *".into(),
+            body_sql: "BEGIN CREATE COLLECTION rogue_from_schedule; END".into(),
+            scope: ScheduleScope::Normal,
+            missed_policy: MissedPolicy::Skip,
+            allow_overlap: true,
+            enabled: true,
+            target_collection: None,
+            owner: "admin".into(),
+            created_at: 0,
+        };
+        let err = execute_job(&state, &sched, 5)
+            .await
+            .expect_err("disallowed DDL in schedule body must fail");
+        assert!(
+            matches!(err, crate::Error::RejectedAuthz { .. }),
+            "expected RejectedAuthz (42501), got {err:?}"
+        );
     }
 }
