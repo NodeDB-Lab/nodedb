@@ -34,4 +34,4 @@ pub use identity::{
     configured_trust_identity, resolve_certificate_identity, trust_identity,
     verify_api_key_identity,
 };
-pub use native::{AUTH_FLOOR, authenticate};
+pub use native::{AUTH_FLOOR, authenticate, enforce_auth_floor};

@@ -47,7 +47,7 @@ impl AuthSource for NodeDbAuthSource {
         // Pre-authentication login rate-limit check — consulted before lockout
         // and before SCRAM credential lookup begins.
         use crate::control::security::ratelimit::limiter::LoginRateLimitOutcome;
-        use crate::control::server::session_auth::AUTH_FLOOR;
+        use crate::control::server::session_auth::enforce_auth_floor;
         let peer_ip_str = source
             .parse::<std::net::SocketAddr>()
             .map(|s| s.ip().to_string())
@@ -111,11 +111,7 @@ impl AuthSource for NodeDbAuthSource {
                 },
             );
             // Constant-time floor for lockout rejection.
-            let deadline = auth_start + AUTH_FLOOR;
-            let now = std::time::Instant::now();
-            if deadline > now {
-                tokio::time::sleep(deadline - now).await;
-            }
+            enforce_auth_floor(auth_start).await;
             // The wire rejection must be indistinguishable from an ordinary
             // wrong-password failure: announcing "account locked" would
             // confirm the username and leak the lockout state to an
