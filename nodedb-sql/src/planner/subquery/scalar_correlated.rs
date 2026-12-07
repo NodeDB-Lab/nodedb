@@ -174,6 +174,7 @@ pub(super) fn try_plan_correlated(
             outer_fields: body.outer_fields.clone(),
             inner_plan: qualified_side(qualifier, inner_plan),
             join_type: JoinType::ScalarLeft,
+            condition: None,
         },
         replacement_expr,
         qualifier: qualifier.to_string(),
