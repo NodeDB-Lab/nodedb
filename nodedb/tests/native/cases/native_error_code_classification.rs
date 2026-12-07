@@ -53,17 +53,15 @@ async fn native_session(srv: &TestServer) -> TcpStream {
 /// Mint an API key for `username`, creating the service account first unless
 /// it is the harness superuser (which already exists).
 fn create_api_key(shared: &SharedState, username: &str, roles: Vec<Role>) -> String {
-    let user_id = if username == "nodedb" {
-        shared
-            .credentials
-            .get_user(username)
-            .expect("harness superuser")
-            .user_id
+    let (user_id, tenant_id) = if let Some(user) = shared.credentials.get_user(username) {
+        (user.user_id, user.tenant_id)
     } else {
-        shared
+        let tenant_id = TenantId::new(1);
+        let id = shared
             .credentials
-            .create_service_account(username, TenantId::new(1), roles, vec![DatabaseId::DEFAULT])
-            .expect("create native service account")
+            .create_service_account(username, tenant_id, roles, vec![DatabaseId::DEFAULT])
+            .expect("create native service account");
+        (id, tenant_id)
     };
 
     shared
@@ -72,7 +70,7 @@ fn create_api_key(shared: &SharedState, username: &str, roles: Vec<Role>) -> Str
             CreateKeyParams {
                 username,
                 user_id,
-                tenant_id: TenantId::new(1),
+                tenant_id,
                 expires_secs: 0,
                 scope: vec![],
                 accessible_databases: vec![DatabaseId::DEFAULT],
@@ -262,7 +260,11 @@ async fn native_unknown_collection_carries_collection_not_found_code() {
 async fn native_permission_denial_carries_authorization_code() {
     let server = NativeTestServer::start_authenticated().await;
 
-    let admin_token = create_api_key(&server.shared, "nodedb", vec![Role::Superuser]);
+    let admin_token = create_api_key(
+        &server.shared,
+        "native_err_private_admin",
+        vec![Role::Superuser],
+    );
     let mut admin = authenticated_stream(&server, admin_token).await;
     let create = send_sql(&mut admin, 2, "CREATE COLLECTION native_err_private").await;
     assert_eq!(create.status, ResponseStatus::Ok, "create the target");
