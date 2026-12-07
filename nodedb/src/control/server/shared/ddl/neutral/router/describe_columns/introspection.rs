@@ -19,7 +19,7 @@ pub(super) fn describe(upper: &str) -> Option<&'static [ColumnSpec]> {
     if upper == "SHOW ROLES" || upper.starts_with("SHOW ROLES ") {
         return Some(inspect::ROLES_COLUMNS);
     }
-    if upper.starts_with("SHOW SESSION") && !upper.starts_with("SHOW SESSIONS") {
+    if upper.starts_with("SHOW SESSION") && !session_admin::matches_show_sessions(upper) {
         return Some(inspect::SESSION_COLUMNS);
     }
     if upper.starts_with("SHOW AUDIT IN DATABASE")
@@ -38,7 +38,7 @@ pub(super) fn describe(upper: &str) -> Option<&'static [ColumnSpec]> {
     if upper.starts_with("SHOW DELEGATIONS") {
         return Some(impersonation::SHOW_DELEGATIONS_COLUMNS);
     }
-    if upper.starts_with("SHOW SESSIONS") {
+    if session_admin::matches_show_sessions(upper) {
         return Some(session_admin::SHOW_SESSIONS_COLUMNS);
     }
     if upper.starts_with("VERIFY AUDIT CHAIN") {

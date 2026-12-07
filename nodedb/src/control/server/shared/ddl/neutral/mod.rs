@@ -77,6 +77,7 @@ pub mod scope_query_ddl;
 pub mod sequence;
 pub mod service_account;
 pub mod session_admin;
+mod session_filter;
 pub mod show_changes;
 pub mod spatial;
 pub mod spatial_ref_sys;
