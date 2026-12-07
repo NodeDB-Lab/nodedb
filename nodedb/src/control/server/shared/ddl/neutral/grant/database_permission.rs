@@ -25,6 +25,7 @@ use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
+use super::super::auth_support::require_superuser_for_target;
 use super::support::{require_tenant_admin, status};
 
 /// Expand `privilege` into the canonical keys persisted in `_system.database_grants`.
@@ -65,10 +66,11 @@ pub async fn grant_database(
         .map_err(|e| DdlError::from_error_in_context("catalog lookup", &e))?
         .ok_or_else(|| DdlError::new("42704", format!("database '{db_name}' does not exist")))?;
 
-    // Resolve the target user_id from the grantee name, as this statement
-    // sees it: a user created earlier in the transaction counts.
-    let user_record = super::super::role_checks::visible_user(state, grantee)
+    // Resolve the target user_id from the grantee name, scoped to the caller's
+    // tenant unless superuser. A user created earlier in the transaction counts.
+    let user_record = super::super::role_checks::visible_user_in(state, identity, grantee)
         .ok_or_else(|| DdlError::new("42704", format!("user '{grantee}' does not exist")))?;
+    require_superuser_for_target(identity, &user_record, "grant database permissions to")?;
 
     let privileges = resolve_database_privileges(privilege);
 
@@ -112,8 +114,9 @@ pub async fn revoke_database(
         .map_err(|e| DdlError::from_error_in_context("catalog lookup", &e))?
         .ok_or_else(|| DdlError::new("42704", format!("database '{db_name}' does not exist")))?;
 
-    let user_record = super::super::role_checks::visible_user(state, grantee)
+    let user_record = super::super::role_checks::visible_user_in(state, identity, grantee)
         .ok_or_else(|| DdlError::new("42704", format!("user '{grantee}' does not exist")))?;
+    require_superuser_for_target(identity, &user_record, "revoke database permissions from")?;
 
     let privileges = resolve_database_privileges(privilege);
 
