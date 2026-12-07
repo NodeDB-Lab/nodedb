@@ -11,6 +11,7 @@ pub mod exists;
 pub mod extract;
 pub mod in_correlated;
 pub mod in_list;
+pub mod quantified;
 pub mod scalar;
 pub mod scalar_correlated;
 pub mod select_list;

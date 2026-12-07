@@ -28,6 +28,9 @@ pub(crate) enum SubqueryForm {
     Exists,
     Scalar,
     In,
+    Any,
+    Some,
+    All,
 }
 
 impl SubqueryForm {
@@ -37,6 +40,21 @@ impl SubqueryForm {
             Self::Exists => "inside EXISTS",
             Self::Scalar => "inside a scalar subquery",
             Self::In => "inside IN",
+            Self::Any => "inside ANY",
+            Self::Some => "inside SOME",
+            Self::All => "inside ALL",
+        }
+    }
+
+    /// Short name of the subquery construct.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Exists => "EXISTS",
+            Self::Scalar => "a scalar subquery",
+            Self::In => "IN",
+            Self::Any => "ANY",
+            Self::Some => "SOME",
+            Self::All => "ALL",
         }
     }
 }

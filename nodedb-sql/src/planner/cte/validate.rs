@@ -101,11 +101,15 @@ fn expr_contains_subquery_ref(expr: &ast::Expr, cte_name: &str) -> bool {
             query_references_cte(subquery, cte_name)
         }
         ast::Expr::Subquery(q) => query_references_cte(q, cte_name),
-        ast::Expr::BinaryOp { left, right, .. } => {
+        ast::Expr::BinaryOp { left, right, .. }
+        | ast::Expr::AnyOp { left, right, .. }
+        | ast::Expr::AllOp { left, right, .. } => {
             expr_contains_subquery_ref(left, cte_name)
                 || expr_contains_subquery_ref(right, cte_name)
         }
-        ast::Expr::Nested(inner) => expr_contains_subquery_ref(inner, cte_name),
+        ast::Expr::Nested(inner) | ast::Expr::UnaryOp { expr: inner, .. } => {
+            expr_contains_subquery_ref(inner, cte_name)
+        }
         _ => false,
     }
 }
