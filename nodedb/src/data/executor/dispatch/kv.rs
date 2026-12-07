@@ -170,6 +170,7 @@ mod tests {
             value: nodedb_types::value_to_msgpack(&row).expect("encode row"),
             ttl_ms: 0,
             surrogate,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             returning: None,
             rls_filters: Vec::new(),
             provenance,

@@ -13,6 +13,7 @@ use super::context::StageCtx;
 use super::stage_kv_predicate::{StageKvPredicateDeleteParams, StageKvPredicateUpdateParams};
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::kv::rls::admit_kv_row;
 use crate::data::executor::handlers::transaction::overlay::Staged;
 use crate::data::executor::handlers::write_match_cut::write_match_cut;
 use crate::data::executor::task::ExecutionTask;
@@ -66,10 +67,11 @@ impl CoreLoop {
                 value,
                 ttl_ms,
                 surrogate,
+                rls_write_check,
                 ..
             } => {
                 let ctx = self.kv_stage_ctx(task, tid, txn_id, collection.as_str(), key, *surrogate);
-                self.stage_kv_put(&ctx, key, value, *ttl_ms)
+                self.stage_kv_put(&ctx, key, value, *ttl_ms, rls_write_check)
             }
             KvOp::Insert {
                 collection,
@@ -77,10 +79,11 @@ impl CoreLoop {
                 value,
                 ttl_ms,
                 surrogate,
+                rls_write_check,
                 ..
             } => {
                 let ctx = self.kv_stage_ctx(task, tid, txn_id, collection.as_str(), key, *surrogate);
-                self.stage_kv_insert(&ctx, key, value, *ttl_ms)
+                self.stage_kv_insert(&ctx, key, value, *ttl_ms, rls_write_check)
             }
             KvOp::InsertIfAbsent {
                 collection,
@@ -273,7 +276,7 @@ impl CoreLoop {
         )
     }
 
-    // ── Put: upsert, no existence check ─────────────────────────────────────
+    // ── Put: upsert, checks incoming and replaced row under RLS ─────────────
 
     fn stage_kv_put(
         &mut self,
@@ -281,7 +284,39 @@ impl CoreLoop {
         key: &[u8],
         value: &[u8],
         ttl_ms: u64,
+        rls_write_check: &nodedb_types::RlsWriteCheck,
     ) -> Response {
+        if let Err(e) = admit_kv_row(
+            rls_write_check,
+            value,
+            key,
+            ctx.tid,
+            ctx.collection,
+            &self.crs_context(),
+        ) {
+            return self.response_error(ctx.task, e);
+        }
+        if !matches!(
+            rls_write_check.decision(),
+            nodedb_types::WriteGateDecision::AdmitAll
+        ) {
+            match self.resolve_kv_current(ctx, key) {
+                Ok(Some(existing)) => {
+                    if let Err(e) = admit_kv_row(
+                        rls_write_check,
+                        &existing,
+                        key,
+                        ctx.tid,
+                        ctx.collection,
+                        &self.crs_context(),
+                    ) {
+                        return self.response_error(ctx.task, e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return self.response_error(ctx.task, e),
+            }
+        }
         if let Err(e) =
             self.check_kv_constraints(ctx.database_id, ctx.tid, ctx.collection, value, key)
         {
@@ -308,7 +343,18 @@ impl CoreLoop {
         key: &[u8],
         value: &[u8],
         ttl_ms: u64,
+        rls_write_check: &nodedb_types::RlsWriteCheck,
     ) -> Response {
+        if let Err(e) = admit_kv_row(
+            rls_write_check,
+            value,
+            key,
+            ctx.tid,
+            ctx.collection,
+            &self.crs_context(),
+        ) {
+            return self.response_error(ctx.task, e);
+        }
         match self.stage_kv_pk_present(ctx, key) {
             Ok(true) => {
                 return self.response_error(
@@ -443,7 +489,7 @@ impl CoreLoop {
     ) -> crate::Result<Option<Vec<u8>>> {
         let staged = match self.txn_overlays.get(&ctx.txn_id) {
             Some(o) => o
-                .get(&ctx.coll_key, ctx.surrogate.0)?
+                .get_by_doc_id(&ctx.coll_key, &ctx.document_id)?
                 .map(std::borrow::Cow::into_owned),
             None => None,
         };
@@ -521,7 +567,7 @@ mod tests {
 
     #[test]
     fn stage_put_with_ttl_stages_absolute_expiry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
         // Fixed deterministic clock -- the same one `stage_kv_ttl_side_effect`
         // reads (`epoch_system_ms`), never a fresh wall-clock read.
@@ -531,7 +577,13 @@ mod tests {
         let txn_id = TxnId::new(1);
         let ctx = core.kv_stage_ctx(&task, 1, txn_id, "cache", b"k1", Surrogate::new(5));
 
-        let resp = core.stage_kv_put(&ctx, b"k1", b"v1", 30_000);
+        let resp = core.stage_kv_put(
+            &ctx,
+            b"k1",
+            b"v1",
+            30_000,
+            &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        );
         assert_eq!(resp.status, Status::Ok);
 
         assert_eq!(
@@ -545,7 +597,7 @@ mod tests {
 
     #[test]
     fn stage_put_without_ttl_stages_no_expiry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
         core.epoch_system_ms = Some(1_000_000);
 
@@ -553,7 +605,13 @@ mod tests {
         let txn_id = TxnId::new(1);
         let ctx = core.kv_stage_ctx(&task, 1, txn_id, "cache", b"k1", Surrogate::new(5));
 
-        let resp = core.stage_kv_put(&ctx, b"k1", b"v1", 0);
+        let resp = core.stage_kv_put(
+            &ctx,
+            b"k1",
+            b"v1",
+            0,
+            &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        );
         assert_eq!(resp.status, Status::Ok);
 
         assert_eq!(
@@ -570,7 +628,7 @@ mod tests {
         // Read-your-own-writes: a `Put ... WITH ttl` staged this transaction
         // must be visible to a `Get` later in the same transaction, via
         // `execute_kv_get`, not a hand-rolled predicate.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
         // Set expiry far in the past so it's already behind wall-clock,
         // proving the TTL was recorded without sleeping past a real TTL.
@@ -579,7 +637,13 @@ mod tests {
         let txn_id = TxnId::new(1);
         let stage_task = make_task(None);
         let ctx = core.kv_stage_ctx(&stage_task, 1, txn_id, "cache", b"k1", Surrogate::new(5));
-        let put_resp = core.stage_kv_put(&ctx, b"k1", b"v1", 5_000);
+        let put_resp = core.stage_kv_put(
+            &ctx,
+            b"k1",
+            b"v1",
+            5_000,
+            &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        );
         assert_eq!(put_resp.status, Status::Ok);
 
         // `txn_id` set so `execute_kv_get` consults the overlay first.
@@ -611,14 +675,20 @@ mod tests {
     fn staged_put_with_no_ttl_remains_readable_same_transaction() {
         // ttl_ms == 0 must still round-trip the staged value (no StagedTtl
         // entry means "persistent", not "invisible").
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
         core.epoch_system_ms = Some(1_000_000);
 
         let txn_id = TxnId::new(1);
         let stage_task = make_task(None);
         let ctx = core.kv_stage_ctx(&stage_task, 1, txn_id, "cache", b"k1", Surrogate::new(5));
-        let put_resp = core.stage_kv_put(&ctx, b"k1", b"v1", 0);
+        let put_resp = core.stage_kv_put(
+            &ctx,
+            b"k1",
+            b"v1",
+            0,
+            &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        );
         assert_eq!(put_resp.status, Status::Ok);
 
         let read_task = make_task(Some(txn_id));
@@ -636,5 +706,98 @@ mod tests {
         );
         assert_eq!(resp.status, Status::Ok);
         assert_eq!(resp.payload.as_bytes(), b"v1");
+    }
+
+    #[test]
+    fn staged_put_blocks_owner_takeover_over_base_and_staged_rows() {
+        use crate::bridge::scan_filter::{FilterOp, ScanFilter};
+        use nodedb_types::{RlsWriteCheck, Value};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        let bob_check = RlsWriteCheck::Predicate(
+            zerompk::to_msgpack_vec(&vec![ScanFilter {
+                field: "owner".into(),
+                op: FilterOp::Eq,
+                value: Value::String("bob".into()),
+                clauses: Vec::new(),
+                expr: None,
+            }])
+            .expect("predicate"),
+        );
+        let row = |owner: &str, note: &str| {
+            nodedb_types::value_to_msgpack(&Value::Object(std::collections::HashMap::from([
+                ("owner".to_string(), Value::String(owner.into())),
+                ("note".to_string(), Value::String(note.into())),
+            ])))
+            .expect("msgpack")
+        };
+        let alice_body = row("alice", "orig");
+        core.kv_engine
+            .put(crate::engine::kv::KvPutParams {
+                database_id: DatabaseId::DEFAULT.as_u64(),
+                tenant_id: 1,
+                collection: "cache",
+                key: b"k_alice",
+                value: &alice_body,
+                ttl_ms: 0,
+                now_ms: crate::engine::kv::current_ms(),
+                surrogate: Surrogate::new(1),
+            })
+            .expect("seed alice");
+
+        let txn_id = TxnId::new(9);
+        let stage_task = make_task(None);
+        let hijack_body = row("bob", "hijacked");
+        let ctx_alice = core.kv_stage_ctx(
+            &stage_task,
+            1,
+            txn_id,
+            "cache",
+            b"k_alice",
+            Surrogate::new(1),
+        );
+        let refused = core.stage_kv_put(&ctx_alice, b"k_alice", &hijack_body, 0, &bob_check);
+        assert_eq!(refused.status, Status::Error);
+        assert!(matches!(
+            refused.error_code.as_deref(),
+            Some(crate::bridge::envelope::ErrorCode::RejectedAuthz { .. })
+        ));
+
+        // Own key stages and updates cleanly under the same write policy.
+        let ctx_bob =
+            core.kv_stage_ctx(&stage_task, 1, txn_id, "cache", b"k_bob", Surrogate::new(2));
+        let ok = core.stage_kv_put(&ctx_bob, b"k_bob", &hijack_body, 0, &bob_check);
+        assert_eq!(ok.status, Status::Ok);
+
+        // A staged row owned by alice also refuses takeover in the same transaction.
+        let ctx_staged_alice = core.kv_stage_ctx(
+            &stage_task,
+            1,
+            txn_id,
+            "cache",
+            b"k_staged_alice",
+            Surrogate::new(3),
+        );
+        let seed_staged = core.stage_kv_put(
+            &ctx_staged_alice,
+            b"k_staged_alice",
+            &alice_body,
+            0,
+            &RlsWriteCheck::NoPolicyApplies,
+        );
+        assert_eq!(seed_staged.status, Status::Ok);
+        let refused_staged = core.stage_kv_put(
+            &ctx_staged_alice,
+            b"k_staged_alice",
+            &hijack_body,
+            0,
+            &bob_check,
+        );
+        assert_eq!(refused_staged.status, Status::Error);
+        assert!(matches!(
+            refused_staged.error_code.as_deref(),
+            Some(crate::bridge::envelope::ErrorCode::RejectedAuthz { .. })
+        ));
     }
 }

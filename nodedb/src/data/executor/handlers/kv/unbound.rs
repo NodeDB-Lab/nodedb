@@ -126,6 +126,7 @@ mod tests {
             value: b"v".to_vec(),
             ttl_ms: 0,
             surrogate,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
@@ -143,6 +144,7 @@ mod tests {
             ttl_ms: 0,
             intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
             surrogates,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             returning: None,
             rls_filters: Vec::new(),
         }

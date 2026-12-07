@@ -68,11 +68,19 @@ impl PhysicalPlan {
             | PhysicalPlan::Document(DocumentOp::BatchUpsert {
                 rls_write_check, ..
             })
+            | PhysicalPlan::Kv(KvOp::Put {
+                rls_write_check, ..
+            })
+            | PhysicalPlan::Kv(KvOp::Insert {
+                rls_write_check, ..
+            })
             | PhysicalPlan::Kv(KvOp::BatchPut {
                 intent:
-                    KvBatchIntent::Merge {
-                        rls_write_check, ..
-                    },
+                    KvBatchIntent::Put
+                    | KvBatchIntent::Upsert
+                    | KvBatchIntent::Insert
+                    | KvBatchIntent::InsertIfAbsent,
+                rls_write_check,
                 ..
             })
             | PhysicalPlan::Document(DocumentOp::UpdateFromJoin {
@@ -146,7 +154,11 @@ impl PhysicalPlan {
             }) => Some(rls_write_check),
 
             // Carries two checks, not one — see `rls_write_checks`.
-            PhysicalPlan::Kv(KvOp::TransferItem { .. }) => None,
+            PhysicalPlan::Kv(KvOp::TransferItem { .. })
+            | PhysicalPlan::Kv(KvOp::BatchPut {
+                intent: KvBatchIntent::Merge { .. },
+                ..
+            }) => None,
 
             // Read-only: the wrapped op holds the live predicate instead.
             PhysicalPlan::Kv(KvOp::ResolveWrite(_)) => None,
@@ -176,9 +188,9 @@ impl PhysicalPlan {
     }
 
     /// Every RLS write check this plan carries. Most write-class ops carry
-    /// one; `KvOp::TransferItem` carries two (source + dest); a non-write
-    /// plan returns empty. Use over `sole_rls_write_check` whenever every
-    /// slot must be checked — e.g. the un-injected-write dispatch guard.
+    /// one; `KvOp::TransferItem` and `KvOp::BatchPut` with `Merge` carry two;
+    /// a non-write plan returns empty. Use over `sole_rls_write_check` whenever
+    /// every slot must be checked — e.g. the un-injected-write dispatch guard.
     pub fn rls_write_checks(&self) -> Vec<&RlsWriteCheck> {
         if let PhysicalPlan::Kv(KvOp::TransferItem {
             source_rls_write_check,
@@ -187,6 +199,18 @@ impl PhysicalPlan {
         }) = self
         {
             return vec![source_rls_write_check, dest_rls_write_check];
+        }
+        if let PhysicalPlan::Kv(KvOp::BatchPut {
+            rls_write_check,
+            intent:
+                KvBatchIntent::Merge {
+                    rls_write_check: merge_check,
+                    ..
+                },
+            ..
+        }) = self
+        {
+            return vec![rls_write_check, merge_check];
         }
         // Every other op carries at most one check (`sole_rls_write_check`
         // is itself exhaustive over `PhysicalPlan`).

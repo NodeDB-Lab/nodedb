@@ -207,6 +207,7 @@ impl CoreLoop {
                 entries,
                 ttl_ms,
                 intent,
+                rls_write_check,
                 ..
             } => {
                 let declared = match self.kv_op_columns(task, declared_columns, collection.as_str())
@@ -223,6 +224,7 @@ impl CoreLoop {
                         entries,
                         ttl_ms: *ttl_ms,
                         intent,
+                        rls_write_check,
                         declared,
                     },
                 )

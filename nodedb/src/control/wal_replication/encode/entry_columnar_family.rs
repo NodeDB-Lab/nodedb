@@ -34,27 +34,25 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             // every replica's funnel stamps that run.
             system_from: _,
             restored_versions,
-            // Plain insert: policy decided at plan time. ON CONFLICT DO UPDATE defers —
-            // its merged row exists only in the handler, so the guard below refuses it.
+            // Ship the bound write predicate so every replica evaluates
+            // incoming, merged, and replaced rows consistently.
             rls_write_check,
             returning,
             rls_filters,
-        } => {
-            refuse_governed_merge(collection.as_str(), on_conflict_updates, rls_write_check)?;
-            columnar::columnar_ingest(ColumnarIngestFields {
-                collection: collection.as_str(),
-                payload,
-                format,
-                intent: *intent,
-                on_conflict_updates,
-                surrogates,
-                schema_bytes,
-                restored_versions,
-                provenance: encode_provenance(provenance),
-                returning: encode_returning(returning),
-                rls_filters,
-            })
-        }
+        } => columnar::columnar_ingest(ColumnarIngestFields {
+            collection: collection.as_str(),
+            payload,
+            format,
+            intent: *intent,
+            on_conflict_updates,
+            surrogates,
+            schema_bytes,
+            restored_versions,
+            provenance: encode_provenance(provenance),
+            returning: encode_returning(returning),
+            rls_filters,
+            rls_write_check,
+        }),
         // A governed predicate needs a writing identity a follower lacks — must
         // resolve to a concrete row set before reaching this encoder.
         ColumnarOp::Delete {
@@ -156,30 +154,6 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
     }))
 }
 
-/// Refuse `INSERT ... ON CONFLICT DO UPDATE` on a governed collection: its
-/// merged row exists only in the handler, and a follower has no writing
-/// identity to evaluate the compiled predicate against.
-fn refuse_governed_merge(
-    collection: &str,
-    on_conflict_updates: &[(String, nodedb_physical::physical_plan::UpdateValue)],
-    rls_write_check: &nodedb_types::RlsWriteCheck,
-) -> crate::Result<()> {
-    if on_conflict_updates.is_empty() || !rls_write_check.has_predicate() {
-        return Ok(());
-    }
-    Err(crate::Error::PlanError {
-        detail: format!(
-            "INSERT ... ON CONFLICT DO UPDATE on '{collection}' cannot be replicated because it \
-             carries an RLS write policy: the merged row exists only where it is persisted, and a \
-             follower has no writing identity to evaluate the policy against. It must be resolved \
-             to a concrete row set before it is proposed."
-        ),
-    })
-}
-
-/// Refuse a predicate `UPDATE` / `DELETE` on a collection that carries an RLS
-/// write policy — see [`columnar_write`]'s `Delete` / `Update` arms for the
-/// full reasoning.
 /// Refuse a columnar predicate UPDATE/DELETE that matches at any scope but
 /// the current state. Every replica re-derives the matches over its current
 /// state, so a snapshot-scoped match cannot replicate as a predicate. A

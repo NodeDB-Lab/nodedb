@@ -20,6 +20,7 @@ use super::context::StageCtx;
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::conflict_merge::merge_kv_conflict_body;
+use crate::data::executor::handlers::kv::rls::admit_kv_row;
 
 impl CoreLoop {
     // ── InsertOnConflictUpdate: resolve current, merge, tag by outcome ──────
@@ -37,6 +38,18 @@ impl CoreLoop {
             Ok(existing) => existing,
             Err(e) => return self.response_error(ctx.task, e),
         };
+        if let Some(prior) = existing.as_deref()
+            && let Err(e) = admit_kv_row(
+                rls_write_check,
+                prior,
+                key,
+                ctx.tid,
+                ctx.collection,
+                &self.crs_context(),
+            )
+        {
+            return self.response_error(ctx.task, e);
+        }
         let op = if existing.is_some() {
             "update"
         } else {
@@ -53,16 +66,15 @@ impl CoreLoop {
             Err(e) => return self.response_error(ctx.task, e),
         };
 
-        // Staging is where an in-transaction statement's row image is produced,
-        // so it is where the write policy has to decide it -- COMMIT installs
-        // what the overlay holds rather than re-deriving it.
-        if let Err(e) = self.stage_admit_write(
+        // Staging decides both the replaced row above and the merged image
+        // COMMIT installs.
+        if let Err(e) = admit_kv_row(
             rls_write_check,
             &stored_bytes,
-            &ctx.document_id,
-            ctx.database_id,
+            key,
             ctx.tid,
             ctx.collection,
+            &self.crs_context(),
         ) {
             return self.response_error(ctx.task, e);
         }

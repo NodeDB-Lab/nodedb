@@ -60,6 +60,7 @@ pub(super) fn put(
     put: PutFields<'_>,
     returning: ReturningFields<'_>,
     provenance: Option<SyncProvenance>,
+    rls_write_check: &RlsWriteCheck,
 ) -> crate::Result<PhysicalPlan> {
     let PutFields {
         target,
@@ -76,6 +77,7 @@ pub(super) fn put(
         value: value.to_vec(),
         ttl_ms,
         surrogate,
+        rls_write_check: rls_write_check.clone(),
         // Carried on the record — a replay re-executes for the originating request.
         returning: returning.returning,
         rls_filters: returning.rls_filters.to_vec(),
@@ -108,6 +110,7 @@ pub(super) fn insert(
     database_id: DatabaseId,
     row: PutFields<'_>,
     returning: ReturningFields<'_>,
+    rls_write_check: &RlsWriteCheck,
 ) -> crate::Result<PhysicalPlan> {
     let PutFields {
         target,
@@ -124,6 +127,7 @@ pub(super) fn insert(
         value: value.to_vec(),
         ttl_ms,
         surrogate,
+        rls_write_check: rls_write_check.clone(),
         // Carried on the record — see `put`.
         returning: returning.returning,
         rls_filters: returning.rls_filters.to_vec(),
@@ -169,28 +173,36 @@ pub(super) fn insert_on_conflict_update(
     }))
 }
 
+/// Decoded batch put payload carried off the replication wire.
+pub(super) struct BatchPutFields<'a> {
+    pub target: Target<'a>,
+    pub entries: &'a [(Vec<u8>, Vec<u8>)],
+    pub ttl_ms: u64,
+    pub intent: KvBatchIntent,
+    pub surrogates: &'a [u32],
+    pub returning: ReturningFields<'a>,
+    pub rls_write_check: &'a RlsWriteCheck,
+}
+
 pub(super) fn batch_put(
     database_id: DatabaseId,
-    target: Target<'_>,
-    entries: &[(Vec<u8>, Vec<u8>)],
-    ttl_ms: u64,
-    intent: KvBatchIntent,
-    surrogates: &[u32],
-    returning: ReturningFields<'_>,
+    fields: BatchPutFields<'_>,
 ) -> crate::Result<PhysicalPlan> {
     Ok(PhysicalPlan::Kv(KvOp::BatchPut {
-        collection: target.qualified(database_id)?,
-        declared_columns: target.columns(),
-        entries: entries.to_vec(),
-        ttl_ms,
-        intent,
-        surrogates: surrogates
+        collection: fields.target.qualified(database_id)?,
+        declared_columns: fields.target.columns(),
+        entries: fields.entries.to_vec(),
+        ttl_ms: fields.ttl_ms,
+        intent: fields.intent,
+        surrogates: fields
+            .surrogates
             .iter()
             .map(|&raw| nodedb_types::Surrogate::new(raw))
             .collect(),
+        rls_write_check: fields.rls_write_check.clone(),
         // Carried on the record — see `put`.
-        returning: returning.returning,
-        rls_filters: returning.rls_filters.to_vec(),
+        returning: fields.returning.returning,
+        rls_filters: fields.returning.rls_filters.to_vec(),
     }))
 }
 
@@ -566,6 +578,7 @@ mod tests {
             value: b"v1".to_vec(),
             ttl_ms: 0,
             surrogate: Surrogate::new(1),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
             returning: None,
             rls_filters: Vec::new(),
             provenance: Some(prov.clone()),
@@ -613,6 +626,7 @@ mod tests {
             value: b"v1".to_vec(),
             ttl_ms: 0,
             surrogate: Surrogate::new(1),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
             returning: Some(spec.clone()),
             rls_filters: b"rls-predicate".to_vec(),
             provenance: None,

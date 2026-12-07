@@ -71,21 +71,29 @@ pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
              so the row filter cannot be evaluated",
         ),
 
-        // Admit now: a single-scalar `value` write has no field to name,
-        // so it fails the same evaluation rather than a carve-out.
+        // Admit the incoming value now and ship the predicate so the Data Plane
+        // also evaluates any existing stored row overwritten at `key` (and
+        // fails closed on `PendingInjection`).
         KvOp::Put {
             collection,
             value,
             rls_filters,
+            rls_write_check,
             ..
         }
         | KvOp::Insert {
             collection,
             value,
             rls_filters,
+            rls_write_check,
             ..
+        } => {
+            ctx.admit_write_image(collection, value)?;
+            ctx.set_write_check(collection, rls_write_check)?;
+            ctx.set_post_filters(collection, rls_filters)
         }
-        | KvOp::InsertIfAbsent {
+
+        KvOp::InsertIfAbsent {
             collection,
             value,
             rls_filters,
@@ -99,18 +107,22 @@ pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
         // only where it is persisted. `RETURNING` output is a read.
         KvOp::BatchPut {
             collection,
-            intent: KvBatchIntent::Merge {
-                rls_write_check, ..
-            },
+            intent:
+                KvBatchIntent::Merge {
+                    rls_write_check: merge_check,
+                    ..
+                },
             rls_filters,
+            rls_write_check,
             ..
         } => {
             ctx.set_write_check(collection, rls_write_check)?;
+            ctx.set_write_check(collection, merge_check)?;
             ctx.set_post_filters(collection, rls_filters)
         }
 
-        // Admit every entry: a silently dropped row will report a write
-        // that never happened.
+        // Admit every incoming entry now and ship the predicate so the Data
+        // Plane also gates any existing stored row overwritten at each key.
         KvOp::BatchPut {
             collection,
             entries,
@@ -120,11 +132,13 @@ pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
                 | KvBatchIntent::Insert
                 | KvBatchIntent::InsertIfAbsent,
             rls_filters,
+            rls_write_check,
             ..
         } => {
             for (_, value) in entries.iter() {
                 ctx.admit_write_image(collection, value)?;
             }
+            ctx.set_write_check(collection, rls_write_check)?;
             ctx.set_post_filters(collection, rls_filters)
         }
 
@@ -302,6 +316,7 @@ mod tests {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         })
     }
 
@@ -322,7 +337,16 @@ mod tests {
     /// The compiled write predicate a plan carries into the Data Plane.
     fn write_check(plan: &PhysicalPlan) -> &nodedb_types::RlsWriteCheck {
         match plan {
-            PhysicalPlan::Kv(KvOp::Delete {
+            PhysicalPlan::Kv(KvOp::Put {
+                rls_write_check, ..
+            })
+            | PhysicalPlan::Kv(KvOp::Insert {
+                rls_write_check, ..
+            })
+            | PhysicalPlan::Kv(KvOp::BatchPut {
+                rls_write_check, ..
+            })
+            | PhysicalPlan::Kv(KvOp::Delete {
                 rls_write_check, ..
             })
             | PhysicalPlan::Kv(KvOp::Expire {
@@ -341,21 +365,64 @@ mod tests {
         }
     }
 
-    /// A multi-column KV row is a MessagePack map, exactly like a document
-    /// body, so the write policy decides it at plan time: a conforming row is
-    /// admitted and a violating one fails the statement.
+    /// A multi-column KV row is a MessagePack map, so the incoming write image
+    /// is checked at plan time AND the compiled write predicate ships on the
+    /// plan so the Data Plane can also check any existing stored row at `key`.
     #[test]
-    fn kv_put_is_admitted_or_rejected_on_its_own_post_image() {
+    fn kv_put_is_admitted_or_rejected_and_ships_write_predicate() {
         let store = store_with_write_policy("sessions");
 
         let mut conforming = kv_put_row("sessions", "42");
         assert!(inject(&mut conforming, &store).is_ok());
+        assert!(
+            write_check(&conforming).has_predicate(),
+            "conforming KvOp::Put must carry the write predicate to check replaced rows"
+        );
 
         let mut violating = kv_put_row("sessions", "99");
         assert!(matches!(
             inject(&mut violating, &store),
             Err(crate::Error::RejectedAuthz { .. })
         ));
+    }
+
+    /// `KvOp::Insert` and `KvOp::BatchPut` also populate `rls_write_check`.
+    #[test]
+    fn kv_insert_and_batch_put_carry_write_predicate() {
+        let store = store_with_write_policy("sessions");
+        let mut insert_plan = PhysicalPlan::Kv(KvOp::Insert {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "sessions",
+            ),
+            key: b"k1".to_vec(),
+            value: body("42"),
+            ttl_ms: 0,
+            surrogate: nodedb_types::Surrogate::new(1),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        });
+        assert!(inject(&mut insert_plan, &store).is_ok());
+        assert!(write_check(&insert_plan).has_predicate());
+
+        let mut batch_plan = PhysicalPlan::Kv(KvOp::BatchPut {
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            collection: nodedb_types::QualifiedCollection::new(
+                nodedb_types::DatabaseId::DEFAULT,
+                "sessions",
+            ),
+            entries: vec![(b"k1".to_vec(), body("42"))],
+            ttl_ms: 0,
+            intent: nodedb_physical::physical_plan::KvBatchIntent::Upsert,
+            surrogates: Vec::new(),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        });
+        assert!(inject(&mut batch_plan, &store).is_ok());
+        assert!(write_check(&batch_plan).has_predicate());
     }
 
     /// A single-column `value` write stores one opaque scalar: it carries no
@@ -377,6 +444,7 @@ mod tests {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         });
         assert!(matches!(
             inject(&mut plan, &store),
@@ -417,6 +485,7 @@ mod tests {
             surrogates: Vec::new(),
             returning: None,
             rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         });
         assert!(matches!(
             inject(&mut plan, &store),
@@ -688,12 +757,21 @@ mod tests {
         assert!(inject(&mut plan, &store).is_ok());
     }
 
-    /// With no policy the write is untouched.
+    /// With no policy the slot records `NoPolicyApplies` and nothing else changes.
     #[test]
-    fn kv_put_without_a_policy_is_untouched() {
+    fn kv_put_without_a_policy_records_no_policy_applies() {
         let mut plan = kv_put_row("sessions", "99");
         let before = plan.clone();
         assert!(inject_without_policy(&mut plan).is_ok());
+        assert_eq!(
+            write_check(&before),
+            &nodedb_types::RlsWriteCheck::PendingInjection
+        );
+        assert_eq!(
+            write_check(&plan),
+            &nodedb_types::RlsWriteCheck::NoPolicyApplies
+        );
+        super::super::plan::test_support::reset_write_check(&mut plan);
         assert_eq!(plan, before);
     }
 

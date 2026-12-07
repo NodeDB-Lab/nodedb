@@ -61,6 +61,7 @@ fn single_core_cross_type_hash_join() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             }),
         );
     }
@@ -182,6 +183,7 @@ fn single_core_left_join_with_nulls() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             }),
         );
     }

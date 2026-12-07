@@ -31,6 +31,7 @@ fn put(ctx: &mut TestCtx, key: &str, body: serde_json::Value) {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 }

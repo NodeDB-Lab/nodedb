@@ -890,6 +890,7 @@ mod tests {
                 value: b"x",
                 ttl_ms: 0,
                 surrogate: Surrogate::new(1),
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
                 returning: None,
                 rls_filters: &[],
             },

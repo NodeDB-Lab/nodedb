@@ -70,4 +70,7 @@ pub(in crate::data::executor) struct KvWriteParams<'a> {
     pub returning: Option<&'a nodedb_physical::physical_plan::ReturningSpec>,
     /// Compiled read policy bounding which of those rows may be shown back.
     pub rls_filters: &'a [u8],
+    /// Compiled write policy evaluated against both the incoming value and any
+    /// existing stored row overwritten at `key`.
+    pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
 }

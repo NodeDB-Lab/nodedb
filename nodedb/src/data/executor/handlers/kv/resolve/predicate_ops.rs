@@ -41,6 +41,7 @@ impl CoreLoop {
 
         let mut writes: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::with_capacity(matched.len());
         for (key, body) in matched {
+            admit_kv_row(rls_write_check, &body, &key, tid, collection, &crs)?;
             let computed = merge_field_updates(
                 collection,
                 &key,

@@ -35,6 +35,7 @@ fn kv_cross_tenant_put_does_not_overwrite() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -58,6 +59,7 @@ fn kv_cross_tenant_put_does_not_overwrite() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -114,6 +116,7 @@ fn kv_cross_tenant_delete_does_not_affect_owner() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 

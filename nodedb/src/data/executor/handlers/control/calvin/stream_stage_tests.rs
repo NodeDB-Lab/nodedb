@@ -44,6 +44,7 @@ fn kv_put(key: &[u8], val: &[u8], surrogate: u32) -> PhysicalPlan {
         value: val.to_vec(),
         ttl_ms: 0,
         surrogate: Surrogate::new(surrogate),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,

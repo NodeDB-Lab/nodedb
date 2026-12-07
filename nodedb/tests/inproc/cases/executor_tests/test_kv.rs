@@ -33,6 +33,7 @@ fn kv_put_get_delete() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -114,6 +115,7 @@ fn kv_overwrite_returns_ok() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -135,6 +137,7 @@ fn kv_overwrite_returns_ok() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -186,6 +189,7 @@ fn kv_batch_put_and_get() {
             surrogates,
             returning: None,
             rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
     let json = payload_value(&payload);
@@ -237,6 +241,7 @@ fn kv_scan_returns_entries() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             }),
         );
     }
@@ -293,6 +298,7 @@ fn kv_scan_with_match_pattern() {
                     returning: None,
                     rls_filters: Vec::new(),
                     provenance: None,
+                    rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 }),
             );
         }
@@ -352,6 +358,7 @@ fn kv_expire_and_persist() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -442,6 +449,7 @@ fn kv_register_index_and_lookup() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
     send_ok(
@@ -461,6 +469,7 @@ fn kv_register_index_and_lookup() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -522,6 +531,7 @@ fn kv_drop_index() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -566,6 +576,7 @@ fn kv_tenant_isolation() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }))
     };
     tx.try_push(nodedb::bridge::dispatch::BridgeRequest::unfloored(req))
@@ -590,6 +601,7 @@ fn kv_tenant_isolation() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }))
     };
     tx.try_push(nodedb::bridge::dispatch::BridgeRequest::unfloored(req))

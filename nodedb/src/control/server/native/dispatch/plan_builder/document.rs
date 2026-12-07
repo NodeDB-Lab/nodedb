@@ -83,6 +83,7 @@ pub(crate) async fn build_point_put(
                 value,
                 ttl_ms: 0,
                 surrogate,
+                rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,

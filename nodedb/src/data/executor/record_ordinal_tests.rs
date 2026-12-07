@@ -111,6 +111,7 @@ fn a_local_kv_put_stamps_its_record_ordinal_live_and_on_replay() {
         value: b"v".to_vec(),
         ttl_ms: 0,
         surrogate: Surrogate::new(5),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,

@@ -9,7 +9,7 @@
 
 use super::super::types::ReplicatedWrite;
 use super::kv;
-use super::kv::{WirePut, WireReturning, WireTarget};
+use super::kv::{WireBatchPut, WirePut, WireReturning, WireTarget};
 use nodedb_physical::physical_plan::{KvDeclaredColumns, KvOp};
 use nodedb_types::QualifiedCollection;
 
@@ -38,6 +38,7 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
             value,
             ttl_ms,
             surrogate,
+            rls_write_check,
             returning,
             rls_filters,
             provenance,
@@ -54,6 +55,7 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
                 rls_filters,
             },
             provenance,
+            rls_write_check,
         ),
         // The compiled RLS predicate is absent from the durable record, so a
         // replay re-applies the already-admitted write, not re-deciding it.
@@ -81,6 +83,7 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
             value,
             ttl_ms,
             surrogate,
+            rls_write_check,
             returning,
             rls_filters,
         } => kv::insert(
@@ -95,6 +98,7 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
                 returning,
                 rls_filters,
             },
+            rls_write_check,
         ),
         // Whether the row is written depends on stored state, so the write
         // resolves to a mutation list first. A record of the bare op would
@@ -146,19 +150,21 @@ pub(super) fn kv_write(op: &KvOp) -> crate::Result<Option<ReplicatedWrite>> {
             ttl_ms,
             intent,
             surrogates,
+            rls_write_check,
             returning,
             rls_filters,
-        } => kv::batch_put(
-            target(collection, declared_columns)?,
+        } => kv::batch_put(WireBatchPut {
+            target: target(collection, declared_columns)?,
             entries,
-            *ttl_ms,
-            intent.clone(),
+            ttl_ms: *ttl_ms,
+            intent: intent.clone(),
             surrogates,
-            WireReturning {
+            returning: WireReturning {
                 returning,
                 rls_filters,
             },
-        ),
+            rls_write_check,
+        }),
         // A follower has no writing identity; decode stamps `already_decided_elsewhere()`.
         KvOp::Expire {
             collection,

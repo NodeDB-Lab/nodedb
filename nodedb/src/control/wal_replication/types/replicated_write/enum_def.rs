@@ -277,6 +277,9 @@ pub enum ReplicatedWrite {
         returning: Option<Vec<u8>>,
         /// Read filters (`Vec<ScanFilter>`) gating what `returning` can show.
         rls_filters: Vec<u8>,
+        /// Compiled write policy predicate decided against both any replaced
+        /// row at the target key and the incoming or merged row image.
+        rls_write_check: nodedb_types::RlsWriteCheck,
     },
     TimeseriesIngest {
         collection: String,
@@ -394,6 +397,9 @@ pub enum ReplicatedWrite {
         rls_filters: Vec<u8>,
         /// Sync provenance of a Lite KV push, encoded as zerompk bytes.
         provenance: Option<Vec<u8>>,
+        /// Compiled write policy predicate decided against both the incoming
+        /// row and any existing replaced row at `key`.
+        rls_write_check: nodedb_types::RlsWriteCheck,
     },
     KvDelete {
         collection: String,
@@ -420,6 +426,8 @@ pub enum ReplicatedWrite {
         returning: Option<Vec<u8>>,
         /// See `ReplicatedWrite::PointPut::rls_filters`.
         rls_filters: Vec<u8>,
+        /// Compiled write policy predicate decided against the incoming row.
+        rls_write_check: nodedb_types::RlsWriteCheck,
     },
     KvInsertOnConflictUpdate {
         collection: String,
@@ -453,6 +461,9 @@ pub enum ReplicatedWrite {
         returning: Option<Vec<u8>>,
         /// See `ReplicatedWrite::PointPut::rls_filters`.
         rls_filters: Vec<u8>,
+        /// Compiled write policy predicate decided against both any replaced
+        /// row at `key` and each incoming row.
+        rls_write_check: nodedb_types::RlsWriteCheck,
     },
     KvExpire {
         collection: String,

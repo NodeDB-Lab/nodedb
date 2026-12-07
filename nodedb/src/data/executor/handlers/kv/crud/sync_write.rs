@@ -115,6 +115,10 @@ mod tests {
     }
 
     fn put<'a>(value: &'a [u8]) -> KvWriteParams<'a> {
+        put_checked(value, &RlsWriteCheck::NoPolicyApplies)
+    }
+
+    fn put_checked<'a>(value: &'a [u8], rls_write_check: &'a RlsWriteCheck) -> KvWriteParams<'a> {
         KvWriteParams {
             did: DatabaseId::DEFAULT.as_u64(),
             tid: TID,
@@ -123,6 +127,7 @@ mod tests {
             value,
             ttl_ms: 0,
             surrogate: Surrogate::new(1),
+            rls_write_check,
             returning: None,
             rls_filters: &[],
         }
@@ -271,5 +276,53 @@ mod tests {
             zero_refused.error_code.as_deref(),
             Some(ErrorCode::ProgramLimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn sync_put_blocks_owner_takeover_without_overwriting_existing_row() {
+        use crate::bridge::scan_filter::{FilterOp, ScanFilter};
+        use nodedb_types::Value;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let doc = |owner: &str| {
+            nodedb_types::value_to_msgpack(&Value::Object(std::collections::HashMap::from([(
+                "owner".to_string(),
+                Value::String(owner.into()),
+            )])))
+            .expect("msgpack")
+        };
+        let alice_doc = doc("alice");
+        assert_eq!(
+            applied_seq(&core.execute_kv_sync_put(&task, put(&alice_doc), &prov(1))),
+            1
+        );
+
+        let bob_check = RlsWriteCheck::Predicate(
+            zerompk::to_msgpack_vec(&vec![ScanFilter {
+                field: "owner".into(),
+                op: FilterOp::Eq,
+                value: Value::String("bob".into()),
+                clauses: Vec::new(),
+                expr: None,
+            }])
+            .expect("predicate"),
+        );
+        let hijack = doc("bob");
+        let refused = core.execute_kv_sync_put(&task, put_checked(&hijack, &bob_check), &prov(2));
+        assert!(
+            matches!(
+                refused.error_code.as_deref(),
+                Some(ErrorCode::SyncRejected {
+                    applied_seq: 2,
+                    violation: ViolationType::RlsPolicyViolation { .. },
+                    ..
+                })
+            ),
+            "sync takeover must fail with SyncRejected(RlsPolicyViolation): {:?}",
+            refused.error_code
+        );
+        assert_eq!(stored(&core).as_deref(), Some(alice_doc.as_slice()));
     }
 }

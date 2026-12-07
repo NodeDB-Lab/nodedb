@@ -10,7 +10,7 @@
 use super::super::decode_sync_engines::{decode_provenance, decode_returning};
 use super::super::types::ReplicatedWrite;
 use super::ctx::DecodeCtx;
-use super::kv::{PutFields, ReturningFields, Target};
+use super::kv::{BatchPutFields, PutFields, ReturningFields, Target};
 use super::{kv, kv_resolved};
 use crate::bridge::envelope::PhysicalPlan;
 
@@ -36,6 +36,7 @@ pub(super) fn decode_arm(
             returning,
             rls_filters,
             provenance,
+            rls_write_check,
         } => {
             resolved_now_ms = *rn;
             kv::put(
@@ -55,6 +56,7 @@ pub(super) fn decode_arm(
                     rls_filters,
                 },
                 decode_provenance(provenance)?,
+                rls_write_check,
             )?
         }
         ReplicatedWrite::KvDelete {
@@ -83,6 +85,7 @@ pub(super) fn decode_arm(
             resolved_now_ms: rn,
             returning,
             rls_filters,
+            rls_write_check,
         } => {
             resolved_now_ms = *rn;
             kv::insert(
@@ -101,6 +104,7 @@ pub(super) fn decode_arm(
                     returning: decode_returning(returning)?,
                     rls_filters,
                 },
+                rls_write_check,
             )?
         }
         ReplicatedWrite::KvInsertOnConflictUpdate {
@@ -145,21 +149,25 @@ pub(super) fn decode_arm(
             resolved_now_ms: rn,
             returning,
             rls_filters,
+            rls_write_check,
         } => {
             resolved_now_ms = *rn;
             kv::batch_put(
                 database_id,
-                Target {
-                    collection,
-                    declared_columns,
-                },
-                entries,
-                *ttl_ms,
-                intent.clone(),
-                surrogates,
-                ReturningFields {
-                    returning: decode_returning(returning)?,
-                    rls_filters,
+                BatchPutFields {
+                    target: Target {
+                        collection,
+                        declared_columns,
+                    },
+                    entries,
+                    ttl_ms: *ttl_ms,
+                    intent: intent.clone(),
+                    surrogates,
+                    returning: ReturningFields {
+                        returning: decode_returning(returning)?,
+                        rls_filters,
+                    },
+                    rls_write_check,
                 },
             )?
         }
@@ -378,6 +386,7 @@ mod tests {
     use crate::control::wal_replication::types::ReplicatedEntry;
     use crate::types::{DatabaseId, TenantId, VShardId};
     use nodedb_physical::physical_plan::KvOp;
+    use nodedb_types::RlsWriteCheck;
 
     /// Decide + encode in one call, so each test names only the plan it encodes.
     fn to_replicated_entry(
@@ -417,6 +426,7 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: RlsWriteCheck::NoPolicyApplies,
             },
         );
         let bytes = entry.to_bytes();
@@ -465,6 +475,7 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: RlsWriteCheck::NoPolicyApplies,
             },
         );
         let bytes = entry.to_bytes();
@@ -591,6 +602,7 @@ mod tests {
             value: b"v1".to_vec(),
             ttl_ms: 5_000,
             surrogate: nodedb_types::Surrogate::new(1),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
@@ -615,6 +627,7 @@ mod tests {
             value: b"v2".to_vec(),
             ttl_ms: 0,
             surrogate: nodedb_types::Surrogate::new(2),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
@@ -679,6 +692,7 @@ mod tests {
                 value: b"1.005".to_vec(),
                 ttl_ms: 0,
                 surrogate: Surrogate::new(1),
+                rls_write_check: RlsWriteCheck::NoPolicyApplies,
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
@@ -733,6 +747,7 @@ mod tests {
             value: b"v".to_vec(),
             ttl_ms: 0,
             surrogate: nodedb_types::Surrogate::new(1),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
@@ -745,5 +760,65 @@ mod tests {
         )
         .expect_err("pending columns never reach the Raft wire");
         assert!(matches!(err, crate::Error::Internal { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn kv_put_insert_and_batch_put_preserve_write_predicate_across_replication() {
+        use nodedb_physical::physical_plan::{KvBatchIntent, KvDeclaredColumns};
+        use nodedb_types::{QualifiedCollection, RlsWriteCheck, Surrogate};
+
+        let predicate = RlsWriteCheck::from_injected(vec![9, 8, 7]);
+        let coll = QualifiedCollection::new(DatabaseId::DEFAULT, "kv_guarded");
+        let tenant = TenantId::new(1);
+        let vshard = VShardId::new(0);
+
+        for plan in [
+            PhysicalPlan::Kv(KvOp::Put {
+                collection: coll.clone(),
+                declared_columns: KvDeclaredColumns::none(),
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+                ttl_ms: 0,
+                surrogate: Surrogate::new(1),
+                rls_write_check: predicate.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+                provenance: None,
+            }),
+            PhysicalPlan::Kv(KvOp::Insert {
+                collection: coll.clone(),
+                declared_columns: KvDeclaredColumns::none(),
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+                ttl_ms: 0,
+                surrogate: Surrogate::new(1),
+                rls_write_check: predicate.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Kv(KvOp::BatchPut {
+                collection: coll,
+                declared_columns: KvDeclaredColumns::none(),
+                entries: vec![(b"k".to_vec(), b"v".to_vec())],
+                ttl_ms: 0,
+                intent: KvBatchIntent::Upsert,
+                surrogates: vec![Surrogate::new(1)],
+                rls_write_check: predicate.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+        ] {
+            let entry = to_replicated_entry(tenant, DatabaseId::DEFAULT, vshard, &plan)
+                .expect("encode must succeed")
+                .expect("KV write produces ReplicatedEntry");
+            let (_, _, decoded, _) = decode::decode_replicated_entry(&entry.to_bytes())
+                .expect("decode must succeed")
+                .expect("decoded plan present");
+            assert_eq!(
+                decoded.rls_write_checks(),
+                vec![&predicate],
+                "write predicate must survive Raft roundtrip for {plan:?}"
+            );
+        }
     }
 }

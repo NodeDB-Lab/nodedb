@@ -146,6 +146,7 @@ fn a_sync_frame_of_the_installs_stream_waits_from_another_database() {
         value: crate::data::executor::doc_format::encode_to_msgpack(&serde_json::json!({"n": 1})),
         ttl_ms: 0,
         surrogate: Surrogate::new(31_103),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
         provenance: Some(frame(PRODUCER, STREAM, 2)),

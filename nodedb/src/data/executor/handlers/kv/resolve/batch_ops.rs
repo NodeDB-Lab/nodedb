@@ -19,7 +19,7 @@ use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::batch_plan::{merge_batch_verb, plan_kv_batch};
 use crate::data::executor::handlers::kv::batch_put::stored_rows;
-use crate::data::executor::handlers::kv::rls::admit_kv_row;
+use crate::data::executor::handlers::kv::rls::admit_kv_batch_rows;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 
@@ -32,6 +32,7 @@ pub(super) struct ResolveKvBatch<'a> {
     pub ttl_ms: u64,
     pub intent: &'a KvBatchIntent,
     pub surrogates: &'a [Surrogate],
+    pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
     pub returning: Option<&'a ReturningSpec>,
     pub rls_filters: &'a [u8],
     /// The declared columns the wrapped op carries.
@@ -84,6 +85,7 @@ impl CoreLoop {
                 ttl_ms,
                 intent: &KvBatchIntent::InsertIfAbsent,
                 surrogates: std::slice::from_ref(&surrogate),
+                rls_write_check: &nodedb_types::RlsWriteCheck::decided_earlier_in_request(),
                 returning,
                 rls_filters,
                 declared,
@@ -108,6 +110,7 @@ impl CoreLoop {
             ttl_ms,
             intent,
             surrogates,
+            rls_write_check,
             returning,
             rls_filters,
             declared,
@@ -135,21 +138,14 @@ impl CoreLoop {
                 Ok(body)
             },
         )?;
-        if let KvBatchIntent::Merge {
-            rls_write_check, ..
-        } = intent
-        {
-            for row in &rows {
-                admit_kv_row(
-                    rls_write_check,
-                    &row.stored,
-                    row.key,
-                    tid,
-                    collection,
-                    &self.crs_context(),
-                )?;
-            }
-        }
+        admit_kv_batch_rows(
+            rls_write_check,
+            intent,
+            &rows,
+            tid,
+            collection,
+            &self.crs_context(),
+        )?;
         for row in &rows {
             self.check_kv_constraints(did, tid, collection, &row.stored, row.key)?;
         }

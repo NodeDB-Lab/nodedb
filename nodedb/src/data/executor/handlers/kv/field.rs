@@ -179,6 +179,21 @@ impl CoreLoop {
             };
         }
 
+        // If updating an existing row, the stored pre-image must also satisfy
+        // the write policy so a caller cannot take over another owner's key.
+        if let Some(existing) = current.as_deref()
+            && let Err(e) = super::rls::admit_kv_row(
+                rls_write_check,
+                existing,
+                key,
+                tid,
+                collection,
+                &self.crs_context(),
+            )
+        {
+            return self.response_error(task, e);
+        }
+
         // Merge field updates via the pure computation shared with the
         // in-transaction staging handler (`stage_kv_transfer.rs`), so a
         // staged value and its COMMIT-time durable replay never diverge.

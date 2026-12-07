@@ -159,6 +159,7 @@ fn put(key: &[u8], value: Vec<u8>, surrogate: u32, declared: KvDeclaredColumns) 
         value,
         ttl_ms: 0,
         surrogate: Surrogate::new(surrogate),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
@@ -322,6 +323,7 @@ fn a_batch_put_replays_under_the_columns_it_carries() {
         ttl_ms: 0,
         intent: KvBatchIntent::Upsert,
         surrogates: vec![Surrogate::new(1), Surrogate::new(2)],
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
     });

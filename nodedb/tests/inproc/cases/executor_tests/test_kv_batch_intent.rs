@@ -32,6 +32,7 @@ fn batch(intent: KvBatchIntent, entries: &[(&[u8], &[u8])]) -> PhysicalPlan {
         surrogates,
         returning: None,
         rls_filters: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     })
 }
 

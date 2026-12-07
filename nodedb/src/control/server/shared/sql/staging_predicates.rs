@@ -628,6 +628,7 @@ mod tests {
             ttl_ms: 0,
             intent: KvBatchIntent::Put,
             surrogates: vec![nodedb_types::Surrogate::new(1)],
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             returning: None,
             rls_filters: Vec::new(),
         })));
@@ -693,6 +694,7 @@ mod tests {
             value: Vec::new(),
             ttl_ms: 0,
             surrogate: nodedb_types::Surrogate::new(1),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
@@ -713,6 +715,7 @@ mod tests {
             ttl_ms: 0,
             intent,
             surrogates: vec![nodedb_types::Surrogate::new(1)],
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             returning: None,
             rls_filters: Vec::new(),
         };
