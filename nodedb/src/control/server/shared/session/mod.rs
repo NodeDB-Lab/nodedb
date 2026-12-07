@@ -59,6 +59,7 @@ mod txn_ctx;
 pub mod txn_expand;
 pub mod txn_mode_cmd;
 pub mod txn_snapshot;
+pub mod use_database;
 
 pub mod plan_cache;
 pub mod prepared_cache;

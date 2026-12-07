@@ -98,6 +98,54 @@ pub async fn try_dispatch(
     {
         return Some(r);
     }
+    if upper == "SHOW CONNECTIONS" {
+        if !identity.is_superuser {
+            return Some(Err(DdlError::new(
+                "42501",
+                "permission denied: superuser required",
+            )));
+        }
+        let sessions = txn_ctx.sessions.connection_snapshot_with_state();
+        let mut rows = Vec::with_capacity(sessions.len());
+        for (connection_id, metadata, transaction_state) in sessions {
+            let mut row = serde_json::Map::new();
+            row.insert(
+                "connection_id".to_owned(),
+                serde_json::Value::String(connection_id.to_string()),
+            );
+            row.insert(
+                "peer_address".to_owned(),
+                serde_json::Value::String(metadata.peer_addr.to_string()),
+            );
+            row.insert(
+                "local_address".to_owned(),
+                serde_json::Value::String(metadata.local_addr.to_string()),
+            );
+            let state_str = match transaction_state {
+                crate::control::server::shared::session::TransactionState::Idle => "idle",
+                crate::control::server::shared::session::TransactionState::InBlock => {
+                    "in_transaction"
+                }
+                crate::control::server::shared::session::TransactionState::Failed => "failed",
+            };
+            row.insert(
+                "transaction_state".to_owned(),
+                serde_json::Value::String(state_str.to_owned()),
+            );
+            rows.push(row);
+        }
+        return Some(Ok(vec![DdlResult::Rows(
+            crate::control::server::response_shape::types::ShapedRows::text_rows(
+                vec![
+                    "connection_id".to_owned(),
+                    "peer_address".to_owned(),
+                    "local_address".to_owned(),
+                    "transaction_state".to_owned(),
+                ],
+                rows,
+            ),
+        )]));
+    }
     if let Some(r) =
         string_introspection::try_string(state, identity, sql, &upper, database_id, read_only).await
     {

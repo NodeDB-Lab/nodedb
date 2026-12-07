@@ -161,6 +161,25 @@ async fn handle_sql_inner(
         sessions: ctx.sessions,
         session_id: ctx.peer_addr.into(),
     };
+    if upper.starts_with("USE DATABASE ")
+        && let Some(Ok(nodedb_sql::ddl_ast::NodedbStatement::Database(
+            nodedb_sql::ddl_ast::DatabaseStmt::UseDatabase { name },
+        ))) = nodedb_sql::ddl_ast::parse(sql_trimmed)
+    {
+        let dp = super::transaction::NativeTxnDp { state: ctx.state };
+        return match crate::control::server::shared::session::use_database::use_database(
+            ctx.state,
+            ctx.identity,
+            &txn_ctx,
+            &name,
+            &dp,
+        )
+        .await
+        {
+            Ok(_) => resp(NativeResponse::status_row(seq, "USE DATABASE")),
+            Err(e) => resp(sqlstate_error(seq, &e.sqlstate, e.message)),
+        };
+    }
     if let Some(result) = crate::control::server::shared::ddl::dispatch(
         ctx.state,
         ctx.identity,

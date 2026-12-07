@@ -180,13 +180,12 @@ pub(super) async fn try_typed(
             "use `COPY tenant_restore(<id>) FROM STDIN` to stream backup bytes from the client",
         ))),
 
-        // USE DATABASE is intercepted in `execute_single_sql` before the DDL
-        // router runs; reaching this arm means the intercept did not fire.
-        NodedbStatement::Database(DatabaseStmt::UseDatabase { name }) => {
-            Some(Err(DdlError::internal(format!(
-                "USE DATABASE {name}: reached router after expected intercept"
-            ))))
-        }
+        // USE DATABASE requires a stateful session (intercepted in pgwire and
+        // native before the DDL router runs).
+        NodedbStatement::Database(DatabaseStmt::UseDatabase { .. }) => Some(Err(DdlError::new(
+            "0A000",
+            "USE DATABASE requires a stateful session",
+        ))),
 
         _ => None,
     }
