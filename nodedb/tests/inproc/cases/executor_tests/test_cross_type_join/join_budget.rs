@@ -60,6 +60,7 @@ fn batch_kv(ctx: &mut TestCtx, collection: &str, count: usize) -> String {
             surrogates,
             returning: None,
             rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
     format!("k{}", count - 1)
@@ -99,6 +100,7 @@ fn hash_join_completeness_past_50k_cap() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -172,6 +174,7 @@ fn sort_merge_join_completeness_past_50k_cap() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 
@@ -235,6 +238,7 @@ fn nested_loop_join_completeness_past_50k_cap() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 

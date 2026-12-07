@@ -50,6 +50,21 @@ impl CoreLoop {
         let now_ms = self.kv_ttl_now_ms(task);
         let existing_bytes = self.kv_engine.get(did, tid, collection, key, now_ms);
 
+        // If a live row already exists at `key`, the write policy must also
+        // admit that replaced row before an upsert/merge can claim it.
+        if let Some(existing) = existing_bytes.as_deref()
+            && let Err(e) = super::super::rls::admit_kv_row(
+                rls_write_check,
+                existing,
+                key,
+                tid,
+                collection,
+                &self.crs_context(),
+            )
+        {
+            return self.response_error(task, e);
+        }
+
         let stored_bytes: Vec<u8> = match super::super::conflict_merge::merge_kv_conflict_body(
             existing_bytes.as_deref(),
             value,

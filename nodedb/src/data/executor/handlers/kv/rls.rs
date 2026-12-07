@@ -61,3 +61,69 @@ pub(in crate::data::executor) fn admit_kv_row(
         crs,
     )
 }
+
+/// Reject a write whose `rls_write_check` never ran through planner injection.
+pub(in crate::data::executor) fn require_kv_injected(
+    rls_write_check: &nodedb_types::RlsWriteCheck,
+    collection: &str,
+) -> crate::Result<()> {
+    if matches!(
+        rls_write_check.decision(),
+        nodedb_types::WriteGateDecision::DenyNotInjected
+    ) {
+        return Err(crate::Error::Internal {
+            detail: format!(
+                "write plan for '{collection}' reached the Data Plane RLS write gate before \
+                 RLS injection ran; this is an internal invariant break, not a policy rejection"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Enforce `rls_write_check` (and any `Merge` check) on every row of a planned KV batch.
+///
+/// Overwriting intents evaluate both any live prior row and the stored post-image so
+/// a caller cannot overwrite another owner's row by naming themselves in the new body.
+pub(in crate::data::executor) fn admit_kv_batch_rows(
+    rls_write_check: &nodedb_types::RlsWriteCheck,
+    intent: &nodedb_physical::physical_plan::KvBatchIntent,
+    rows: &[super::batch_plan::PlannedKvRow<'_>],
+    tid: u64,
+    collection: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<()> {
+    require_kv_injected(rls_write_check, collection)?;
+    let merge_check = match intent {
+        nodedb_physical::physical_plan::KvBatchIntent::Merge {
+            rls_write_check: merge_check,
+            ..
+        } => {
+            require_kv_injected(merge_check, collection)?;
+            Some(merge_check)
+        }
+        nodedb_physical::physical_plan::KvBatchIntent::Put
+        | nodedb_physical::physical_plan::KvBatchIntent::Upsert
+        | nodedb_physical::physical_plan::KvBatchIntent::Insert
+        | nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent => None,
+    };
+    let check_prior = matches!(
+        intent,
+        nodedb_physical::physical_plan::KvBatchIntent::Put
+            | nodedb_physical::physical_plan::KvBatchIntent::Upsert
+            | nodedb_physical::physical_plan::KvBatchIntent::Merge { .. }
+    );
+    for row in rows {
+        if check_prior && let Some(prior) = row.prior.as_deref() {
+            admit_kv_row(rls_write_check, prior, row.key, tid, collection, crs)?;
+            if let Some(mc) = merge_check {
+                admit_kv_row(mc, prior, row.key, tid, collection, crs)?;
+            }
+        }
+        admit_kv_row(rls_write_check, &row.stored, row.key, tid, collection, crs)?;
+        if let Some(mc) = merge_check {
+            admit_kv_row(mc, &row.stored, row.key, tid, collection, crs)?;
+        }
+    }
+    Ok(())
+}

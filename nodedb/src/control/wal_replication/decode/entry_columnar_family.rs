@@ -34,6 +34,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
             restored_versions,
             returning,
             rls_filters,
+            rls_write_check,
         } => decode_sync_engines::columnar_ingest(
             database_id,
             ColumnarIngestWire {
@@ -48,6 +49,7 @@ pub(super) fn decode_arm(ctx: &DecodeCtx, write: &ReplicatedWrite) -> crate::Res
                 prov_bytes: provenance,
                 returning_bytes: returning,
                 rls_filters,
+                rls_write_check,
             },
         ),
         ReplicatedWrite::TimeseriesIngest {

@@ -63,6 +63,7 @@ fn multi_core_broadcast_inner_join() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             }),
         );
     }
@@ -230,6 +231,7 @@ fn multi_core_broadcast_left_join() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             }),
         );
     }
@@ -395,6 +397,7 @@ fn multi_core_broadcast_merge_simulation() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             }),
         );
     }
@@ -417,6 +420,7 @@ fn multi_core_broadcast_merge_simulation() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             }),
         );
     }

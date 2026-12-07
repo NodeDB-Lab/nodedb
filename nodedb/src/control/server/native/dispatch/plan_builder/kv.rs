@@ -154,6 +154,7 @@ pub(crate) async fn build_batch_put(
         ttl_ms,
         intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
         surrogates,
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         returning: None,
         rls_filters: Vec::new(),
     }))

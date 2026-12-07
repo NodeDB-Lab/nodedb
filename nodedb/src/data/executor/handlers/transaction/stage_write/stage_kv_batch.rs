@@ -9,6 +9,7 @@ use super::context::StageCtx;
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::kv::batch_plan::{merge_batch_verb, plan_kv_batch};
+use crate::data::executor::handlers::kv::rls::admit_kv_batch_rows;
 use crate::data::executor::handlers::transaction::overlay::StagedTtl;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
@@ -22,6 +23,7 @@ pub(super) struct StageKvBatch<'a> {
     pub(super) entries: &'a [(Vec<u8>, Vec<u8>)],
     pub(super) ttl_ms: u64,
     pub(super) intent: &'a KvBatchIntent,
+    pub(super) rls_write_check: &'a nodedb_types::RlsWriteCheck,
     /// The declared columns the plan carries.
     pub(super) declared: &'a [DeclaredColumn],
 }
@@ -42,6 +44,7 @@ impl CoreLoop {
             entries,
             ttl_ms,
             intent,
+            rls_write_check,
             declared,
         } = batch;
         let did = task.request.database_id.as_u64();
@@ -61,28 +64,15 @@ impl CoreLoop {
             Ok(rows) => rows,
             Err(e) => return self.response_error(task, e),
         };
-        if let KvBatchIntent::Merge {
-            rls_write_check, ..
-        } = intent
-        {
-            // Staging produces the row images COMMIT installs, so the write
-            // policy decides them here.
-            for row in &rows {
-                let ctx = match self.kv_atomic_stage_ctx(task, tid, txn_id, collection, row.key) {
-                    Ok(ctx) => ctx,
-                    Err(e) => return self.response_error(task, e),
-                };
-                if let Err(e) = self.stage_admit_write(
-                    rls_write_check,
-                    &row.stored,
-                    &ctx.document_id,
-                    did,
-                    tid,
-                    collection,
-                ) {
-                    return self.response_error(task, e);
-                }
-            }
+        if let Err(e) = admit_kv_batch_rows(
+            rls_write_check,
+            intent,
+            &rows,
+            tid,
+            collection,
+            &self.crs_context(),
+        ) {
+            return self.response_error(task, e);
         }
         // Every row meets the collection's CHECK constraints before any row stages.
         for row in &rows {

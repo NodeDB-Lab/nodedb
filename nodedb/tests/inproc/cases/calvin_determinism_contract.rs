@@ -187,6 +187,7 @@ fn kv_no_ttl_byte_identical() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             })
         })
         .collect();
@@ -375,6 +376,7 @@ fn kv_with_ttl_byte_identical() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             })
         })
         .collect();

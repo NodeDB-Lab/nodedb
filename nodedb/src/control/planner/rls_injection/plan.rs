@@ -139,6 +139,17 @@ pub(super) mod test_support {
             | PhysicalPlan::Graph(GraphOp::EdgeDelete {
                 rls_write_check, ..
             })
+            | PhysicalPlan::Kv(
+                nodedb_physical::physical_plan::KvOp::Put {
+                    rls_write_check, ..
+                }
+                | nodedb_physical::physical_plan::KvOp::Insert {
+                    rls_write_check, ..
+                }
+                | nodedb_physical::physical_plan::KvOp::BatchPut {
+                    rls_write_check, ..
+                },
+            )
             | PhysicalPlan::Document(
                 DocumentOp::PointPut {
                     rls_write_check, ..

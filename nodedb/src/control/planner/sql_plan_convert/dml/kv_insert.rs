@@ -110,6 +110,8 @@ pub(in super::super) fn convert_kv_insert(
             ttl_ms,
             intent: batch_intent,
             surrogates,
+            // Filled by the RLS injection pass, which runs after conversion.
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             // Both filled in after conversion: the RETURNING spec by the
             // protocol layer's injection pass, the read filter by the RLS
             // injection pass.
@@ -140,6 +142,8 @@ pub(in super::super) fn convert_kv_insert(
                 value,
                 ttl_ms,
                 surrogate,
+                // Filled by the RLS injection pass, which runs after conversion.
+                rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
                 // Both filled in after conversion: the RETURNING spec by
                 // the protocol layer's injection pass, the read filter by the
                 // RLS injection pass.
@@ -185,6 +189,8 @@ pub(in super::super) fn convert_kv_insert(
                 value,
                 ttl_ms,
                 surrogate,
+                // Filled by the RLS injection pass, which runs after conversion.
+                rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
                 // Both filled in after conversion: the RETURNING spec by
                 // the protocol layer's injection pass, the read filter by the
                 // RLS injection pass.

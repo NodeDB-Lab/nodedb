@@ -117,6 +117,7 @@ pub(super) fn kv_put(name: &str, provenance: Option<SyncProvenance>) -> Physical
         value: crate::data::executor::doc_format::encode_to_msgpack(&serde_json::json!({"n": 1})),
         ttl_ms: 0,
         surrogate: Surrogate::new(31_001),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
         provenance,

@@ -77,6 +77,7 @@ async fn resp_gateway_migration_single_node_set_get() {
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     });
     let put_checked = common::authorize_gateway_plan(&node.shared, &ctx, put_plan).await;
     let put_result = gateway.execute(&ctx, put_checked).await;
@@ -152,6 +153,7 @@ async fn resp_gateway_migration_cross_node_get() {
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     });
     let put_checked =
         common::authorize_gateway_plan(&cluster.nodes[0].shared, &ctx, put_plan).await;

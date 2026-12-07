@@ -145,6 +145,7 @@ pub(in crate::control::server::resp) async fn handle_set(
         value,
         ttl_ms,
         surrogate,
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,

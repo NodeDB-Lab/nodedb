@@ -356,6 +356,7 @@ impl CoreLoop {
                 ttl_ms,
                 intent,
                 surrogates,
+                rls_write_check,
                 returning,
                 rls_filters,
             } => self.resolve_kv_batch_put(
@@ -368,6 +369,7 @@ impl CoreLoop {
                     ttl_ms: *ttl_ms,
                     intent,
                     surrogates,
+                    rls_write_check,
                     returning: returning.as_ref(),
                     rls_filters,
                     declared,

@@ -75,6 +75,9 @@ pub enum KvOp {
         /// the sync idempotency gate. `None` for every other write.
         #[serde(default)]
         provenance: Option<nodedb_types::sync::wire::SyncProvenance>,
+        /// Write policy evaluated against both the incoming value and any
+        /// existing stored row replaced at `key`.
+        rls_write_check: RlsWriteCheck,
     },
 
     /// SQL `INSERT` semantics: write only if the key does not already exist.
@@ -95,6 +98,9 @@ pub enum KvOp {
         /// See `Put::rls_filters`.
         #[serde(default)]
         rls_filters: Vec<u8>,
+        /// Write policy evaluated against the incoming value (and any replaced
+        /// row if ever applied over a key).
+        rls_write_check: RlsWriteCheck,
     },
 
     /// SQL `INSERT ... ON CONFLICT DO NOTHING` semantics: write if the key
@@ -280,6 +286,9 @@ pub enum KvOp {
         /// `Put::rls_filters`.
         #[serde(default)]
         rls_filters: Vec<u8>,
+        /// Write policy evaluated against both the incoming values and any
+        /// existing stored rows replaced by overwriting intents.
+        rls_write_check: RlsWriteCheck,
     },
 
     /// Register a secondary index on a value field (DDL).

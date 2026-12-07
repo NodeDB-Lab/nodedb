@@ -91,6 +91,7 @@ pub(super) fn kv_put(collection: &str, key: &[u8]) -> PhysicalPlan {
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     })
 }
 

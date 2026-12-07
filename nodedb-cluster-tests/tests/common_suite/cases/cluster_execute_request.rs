@@ -44,6 +44,7 @@ fn make_kv_put_request(
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     });
 
     let plan_bytes = plan_wire::encode(&plan).expect("encode plan");
@@ -298,6 +299,7 @@ async fn execute_request_cross_node_dispatch() {
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: None,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             });
             plan_wire::encode(&plan).expect("encode plan")
         },

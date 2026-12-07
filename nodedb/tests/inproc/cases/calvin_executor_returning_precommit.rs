@@ -121,6 +121,7 @@ fn kv_put(key: &[u8]) -> PhysicalPlan {
         returning: star(),
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     })
 }
 

@@ -3,6 +3,7 @@
 //! Multi-key commands: MGET, MSET.
 
 use crate::bridge::envelope::{PhysicalPlan, Status};
+use crate::control::server::shared::response_payload::payload_or_typed_error;
 use crate::control::state::SharedState;
 use nodedb_physical::physical_plan::KvOp;
 use nodedb_types::{DatabaseId, QualifiedCollection};
@@ -114,11 +115,15 @@ pub(in crate::control::server::resp) async fn handle_mset(
         ttl_ms: 0,
         intent: nodedb_physical::physical_plan::KvBatchIntent::Put,
         surrogates,
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
         returning: None,
         rls_filters: Vec::new(),
     });
 
-    match dispatch_kv_write(state, session, plan).await {
+    match dispatch_kv_write(state, session, plan)
+        .await
+        .and_then(payload_or_typed_error)
+    {
         Ok(_) => RespValue::ok(),
         Err(e) => RespValue::from_error(&e),
     }

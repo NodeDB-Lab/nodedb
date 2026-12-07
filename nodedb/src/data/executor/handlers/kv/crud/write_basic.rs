@@ -5,6 +5,7 @@
 
 use tracing::debug;
 
+use super::super::rls::admit_kv_row;
 use super::super::search_index::KvSearchTarget;
 use super::types::KvWriteParams;
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -41,6 +42,38 @@ impl CoreLoop {
             ));
         }
 
+        // See `CoreLoop::kv_ttl_now_ms` for the precedence this resolves.
+        let now_ms: u64 = self.kv_ttl_now_ms(task);
+        if let Err(e) = admit_kv_row(
+            params.rls_write_check,
+            params.value,
+            params.key,
+            params.tid,
+            params.collection,
+            &self.crs_context(),
+        ) {
+            return Err(self.response_error(task, e));
+        }
+        if !matches!(
+            params.rls_write_check.decision(),
+            nodedb_types::WriteGateDecision::AdmitAll
+        ) && let Some(existing) = self.kv_engine.get(
+            params.did,
+            params.tid,
+            params.collection,
+            params.key,
+            now_ms,
+        ) && let Err(e) = admit_kv_row(
+            params.rls_write_check,
+            &existing,
+            params.key,
+            params.tid,
+            params.collection,
+            &self.crs_context(),
+        ) {
+            return Err(self.response_error(task, e));
+        }
+
         if let Err(e) = self.check_kv_constraints(
             params.did,
             params.tid,
@@ -51,8 +84,6 @@ impl CoreLoop {
             return Err(self.response_error(task, e));
         }
 
-        // See `CoreLoop::kv_ttl_now_ms` for the precedence this resolves.
-        let now_ms: u64 = self.kv_ttl_now_ms(task);
         let search_target = KvSearchTarget::new(params.did, params.tid, params.collection);
         let undo = self.begin_kv_search_undo(search_target, params.key);
         let old = match self.kv_engine.put(crate::engine::kv::KvPutParams {
@@ -152,6 +183,7 @@ impl CoreLoop {
             surrogate,
             returning,
             rls_filters,
+            rls_write_check,
         } = params;
         debug!(core = self.core_id, %collection, "kv insert");
 
@@ -162,6 +194,17 @@ impl CoreLoop {
                     detail: "KV memory budget exceeded, retry later".into(),
                 },
             );
+        }
+
+        if let Err(e) = admit_kv_row(
+            rls_write_check,
+            value,
+            key,
+            tid,
+            collection,
+            &self.crs_context(),
+        ) {
+            return self.response_error(task, e);
         }
 
         // See `CoreLoop::kv_ttl_now_ms` for the precedence this resolves.
@@ -242,6 +285,7 @@ impl CoreLoop {
             surrogate,
             returning,
             rls_filters,
+            rls_write_check,
         } = params;
         debug!(core = self.core_id, %collection, "kv insert-if-absent");
 
@@ -252,6 +296,17 @@ impl CoreLoop {
                     detail: "KV memory budget exceeded, retry later".into(),
                 },
             );
+        }
+
+        if let Err(e) = admit_kv_row(
+            rls_write_check,
+            value,
+            key,
+            tid,
+            collection,
+            &self.crs_context(),
+        ) {
+            return self.response_error(task, e);
         }
 
         // See `CoreLoop::kv_ttl_now_ms` for the precedence this resolves.
@@ -355,5 +410,192 @@ impl CoreLoop {
             Some(crate::data::executor::core_loop::write_note::KeyRepr::KvKey(Box::from(key))),
             stamp,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use nodedb_types::{DatabaseId, RlsWriteCheck, Surrogate, Value};
+
+    use super::*;
+    use crate::bridge::envelope::Status;
+    use crate::bridge::scan_filter::{FilterOp, ScanFilter};
+    use crate::data::executor::core_loop::tests::{make_core_with_dir, make_default_task};
+
+    const TID: u64 = 1;
+    const COLL: &str = "kv_takeover";
+
+    fn doc(owner: &str, note: &str) -> Vec<u8> {
+        nodedb_types::value_to_msgpack(&Value::Object(HashMap::from([
+            ("owner".to_string(), Value::String(owner.into())),
+            ("note".to_string(), Value::String(note.into())),
+        ])))
+        .expect("encode kv doc")
+    }
+
+    fn bob_check() -> RlsWriteCheck {
+        RlsWriteCheck::Predicate(
+            zerompk::to_msgpack_vec(&vec![ScanFilter {
+                field: "owner".into(),
+                op: FilterOp::Eq,
+                value: Value::String("bob".into()),
+                clauses: Vec::new(),
+                expr: None,
+            }])
+            .expect("predicate"),
+        )
+    }
+
+    fn read_key(core: &CoreLoop, key: &[u8]) -> Option<Vec<u8>> {
+        core.kv_engine.get(
+            DatabaseId::DEFAULT.as_u64(),
+            TID,
+            COLL,
+            key,
+            crate::engine::kv::current_ms(),
+        )
+    }
+
+    #[test]
+    fn put_and_insert_enforce_write_policy_on_new_and_replaced_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+        let task = make_default_task();
+        let did = DatabaseId::DEFAULT.as_u64();
+
+        let alice_body = doc("alice", "secret");
+        let bob_orig = doc("bob", "mine");
+        let seed_alice = core.execute_kv_put(
+            &task,
+            KvWriteParams {
+                did,
+                tid: TID,
+                collection: COLL,
+                key: b"k_alice",
+                value: &alice_body,
+                ttl_ms: 0,
+                surrogate: Surrogate::new(1),
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(seed_alice.status, Status::Ok);
+
+        let check = bob_check();
+        let hijack_body = doc("bob", "hijacked");
+        // Overwriting Alice's row with Bob's own body must refuse and leave Alice's row intact.
+        let takeover = core.execute_kv_put(
+            &task,
+            KvWriteParams {
+                did,
+                tid: TID,
+                collection: COLL,
+                key: b"k_alice",
+                value: &hijack_body,
+                ttl_ms: 0,
+                surrogate: Surrogate::new(1),
+                rls_write_check: &check,
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(takeover.status, Status::Error);
+        assert!(matches!(
+            takeover.error_code.as_deref(),
+            Some(ErrorCode::RejectedAuthz { .. })
+        ));
+        assert_eq!(
+            read_key(&core, b"k_alice").as_deref(),
+            Some(alice_body.as_slice())
+        );
+
+        // Fresh key with non-matching owner also fails on Insert.
+        let bad_insert = core.execute_kv_insert(
+            &task,
+            KvWriteParams {
+                did,
+                tid: TID,
+                collection: COLL,
+                key: b"k_forged",
+                value: &alice_body,
+                ttl_ms: 0,
+                surrogate: Surrogate::new(2),
+                rls_write_check: &check,
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(bad_insert.status, Status::Error);
+        assert!(matches!(
+            bad_insert.error_code.as_deref(),
+            Some(ErrorCode::RejectedAuthz { .. })
+        ));
+        assert_eq!(read_key(&core, b"k_forged"), None);
+
+        // Fresh key and own key overwrite both succeed under Bob's write policy.
+        let own_put = core.execute_kv_put(
+            &task,
+            KvWriteParams {
+                did,
+                tid: TID,
+                collection: COLL,
+                key: b"k_bob",
+                value: &bob_orig,
+                ttl_ms: 0,
+                surrogate: Surrogate::new(3),
+                rls_write_check: &check,
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(own_put.status, Status::Ok, "{:?}", own_put.error_code);
+
+        let own_overwrite = core.execute_kv_put(
+            &task,
+            KvWriteParams {
+                did,
+                tid: TID,
+                collection: COLL,
+                key: b"k_bob",
+                value: &hijack_body,
+                ttl_ms: 0,
+                surrogate: Surrogate::new(3),
+                rls_write_check: &check,
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(
+            own_overwrite.status,
+            Status::Ok,
+            "{:?}",
+            own_overwrite.error_code
+        );
+        assert_eq!(
+            read_key(&core, b"k_bob").as_deref(),
+            Some(hijack_body.as_slice())
+        );
+
+        // PendingInjection fails closed.
+        let pending = core.execute_kv_put(
+            &task,
+            KvWriteParams {
+                did,
+                tid: TID,
+                collection: COLL,
+                key: b"k_pending",
+                value: &bob_orig,
+                ttl_ms: 0,
+                surrogate: Surrogate::new(4),
+                rls_write_check: &RlsWriteCheck::pending_injection(),
+                returning: None,
+                rls_filters: &[],
+            },
+        );
+        assert_eq!(pending.status, Status::Error);
+        assert_eq!(read_key(&core, b"k_pending"), None);
     }
 }

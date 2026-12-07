@@ -35,6 +35,7 @@ fn kv_put(key: &[u8], value: &[u8]) -> PhysicalPlan {
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     })
 }
 
@@ -256,6 +257,7 @@ fn rollback_matrix_kv_batch_put_then_doc_fail() {
                     .collect(),
                 returning: None,
                 rls_filters: Vec::new(),
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             }),
             doc_insert_conflict("docs"),
         ],

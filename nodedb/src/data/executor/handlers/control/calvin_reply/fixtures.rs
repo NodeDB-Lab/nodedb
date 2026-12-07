@@ -92,6 +92,7 @@ pub(super) fn kv_put_at(key: &[u8], surrogate: u32, value: &str) -> PhysicalPlan
         value: object(&[("v", text(value))]),
         ttl_ms: 0,
         surrogate: Surrogate::new(surrogate),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
         returning: returning(&["v"]),
         rls_filters: Vec::new(),
         provenance: None,

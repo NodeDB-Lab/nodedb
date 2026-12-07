@@ -65,6 +65,7 @@ pub struct ColumnarIngestWire<'a> {
     pub prov_bytes: &'a Option<Vec<u8>>,
     pub returning_bytes: &'a Option<Vec<u8>>,
     pub rls_filters: &'a [u8],
+    pub rls_write_check: &'a RlsWriteCheck,
 }
 
 pub fn columnar_ingest(
@@ -93,9 +94,9 @@ pub fn columnar_ingest(
         wal_lsn: None,
         system_from: None,
         restored_versions: wire.restored_versions.to_vec(),
-        // No predicate here: this node applies an already-committed sync
-        // write. The writing identity is not available on this node.
-        rls_write_check: RlsWriteCheck::already_decided_elsewhere(),
+        // Carried from the proposer so every replica evaluates the write policy
+        // against incoming, merged, and replaced rows consistently.
+        rls_write_check: wire.rls_write_check.clone(),
         returning,
         rls_filters: wire.rls_filters.to_vec(),
     }))
@@ -650,6 +651,52 @@ mod tests {
             }) => {
                 assert_eq!(intent, ColumnarInsertIntent::Restore);
                 assert_eq!(restored_versions, versions);
+            }
+            other => panic!("expected Columnar(Insert), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn columnar_ingest_preserves_write_predicate_on_upsert_replication() {
+        let check = RlsWriteCheck::from_injected(vec![10, 20, 30]);
+        let updates = vec![("note".to_string(), UpdateValue::Literal(vec![0xa1, b'x']))];
+        let plan = PhysicalPlan::Columnar(ColumnarOp::Insert {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "metrics"),
+            payload: b"[{}]".to_vec(),
+            format: "msgpack".into(),
+            intent: ColumnarInsertIntent::Put,
+            on_conflict_updates: updates.clone(),
+            surrogates: vec![nodedb_types::Surrogate::new(7)],
+            schema_bytes: Vec::new(),
+            provenance: None,
+            wal_lsn: None,
+            system_from: None,
+            restored_versions: Vec::new(),
+            rls_write_check: check.clone(),
+            returning: None,
+            rls_filters: Vec::new(),
+        });
+        let entry = to_replicated_entry(
+            TenantId::new(1),
+            DatabaseId::DEFAULT,
+            VShardId::new(0),
+            &plan,
+        )
+        .expect("encode must not error")
+        .expect("ColumnarIngest should produce a ReplicatedEntry");
+        let (_, _, decoded_plan, _) = decode::decode_replicated_entry(&entry.to_bytes())
+            .expect("decode_replicated_entry error")
+            .expect("decode_replicated_entry returned None");
+        match decoded_plan {
+            PhysicalPlan::Columnar(ColumnarOp::Insert {
+                intent,
+                on_conflict_updates: decoded_updates,
+                rls_write_check: decoded_check,
+                ..
+            }) => {
+                assert_eq!(intent, ColumnarInsertIntent::Put);
+                assert_eq!(decoded_updates, updates);
+                assert_eq!(decoded_check, check);
             }
             other => panic!("expected Columnar(Insert), got {other:?}"),
         }

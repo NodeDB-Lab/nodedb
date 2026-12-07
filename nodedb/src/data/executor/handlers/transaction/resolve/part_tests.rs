@@ -75,6 +75,7 @@ fn kv_write_plan() -> PhysicalPlan {
         value: Vec::new(),
         ttl_ms: 0,
         surrogate: Surrogate::new(1),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,

@@ -51,6 +51,7 @@ fn absent_kv_key_phantom_insert_causes_abort() {
                 surrogate: nodedb_test_support::kv_rows::kv_row_surrogate(b"newkey".as_ref()),
                 returning: None,
                 rls_filters: Vec::new(),
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             })],
             lsn: 8,
         },

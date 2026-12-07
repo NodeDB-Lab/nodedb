@@ -199,6 +199,7 @@ pub async fn weighted_pick(
             value: audit_value,
             ttl_ms: 0,
             surrogate: audit_surrogate,
+            rls_write_check: nodedb_types::RlsWriteCheck::SystemInternalCollection,
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,

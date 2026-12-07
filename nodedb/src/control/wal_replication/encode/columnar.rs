@@ -23,6 +23,7 @@ pub(super) struct ColumnarIngestFields<'a> {
     pub provenance: Option<Vec<u8>>,
     pub returning: Option<Vec<u8>>,
     pub rls_filters: &'a [u8],
+    pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
 }
 
 pub(super) fn columnar_ingest(fields: ColumnarIngestFields<'_>) -> ReplicatedWrite {
@@ -38,6 +39,7 @@ pub(super) fn columnar_ingest(fields: ColumnarIngestFields<'_>) -> ReplicatedWri
         restored_versions: fields.restored_versions.to_vec(),
         returning: fields.returning,
         rls_filters: fields.rls_filters.to_vec(),
+        rls_write_check: fields.rls_write_check.clone(),
     }
 }
 

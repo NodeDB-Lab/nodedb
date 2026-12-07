@@ -51,6 +51,7 @@ pub(super) fn put(
     put: WirePut<'_>,
     returning: WireReturning<'_>,
     provenance: &Option<SyncProvenance>,
+    rls_write_check: &nodedb_types::RlsWriteCheck,
 ) -> ReplicatedWrite {
     let WirePut {
         target,
@@ -70,6 +71,7 @@ pub(super) fn put(
         returning: encode_returning(returning.returning),
         rls_filters: returning.rls_filters.to_vec(),
         provenance: encode_provenance(provenance),
+        rls_write_check: rls_write_check.clone(),
     }
 }
 
@@ -88,7 +90,11 @@ pub(super) fn delete(
     }
 }
 
-pub(super) fn insert(row: WirePut<'_>, returning: WireReturning<'_>) -> ReplicatedWrite {
+pub(super) fn insert(
+    row: WirePut<'_>,
+    returning: WireReturning<'_>,
+    rls_write_check: &nodedb_types::RlsWriteCheck,
+) -> ReplicatedWrite {
     let WirePut {
         target,
         key,
@@ -106,6 +112,7 @@ pub(super) fn insert(row: WirePut<'_>, returning: WireReturning<'_>) -> Replicat
         resolved_now_ms: resolve_now_ms(ttl_ms),
         returning: encode_returning(returning.returning),
         rls_filters: returning.rls_filters.to_vec(),
+        rls_write_check: rls_write_check.clone(),
     }
 }
 
@@ -135,24 +142,29 @@ pub(super) fn insert_on_conflict_update(
     }
 }
 
-pub(super) fn batch_put(
-    target: WireTarget<'_>,
-    entries: &[(Vec<u8>, Vec<u8>)],
-    ttl_ms: u64,
-    intent: KvBatchIntent,
-    surrogates: &[Surrogate],
-    returning: WireReturning<'_>,
-) -> ReplicatedWrite {
+/// Bundled fields for encoding `ReplicatedWrite::KvBatchPut`.
+pub(super) struct WireBatchPut<'a> {
+    pub target: WireTarget<'a>,
+    pub entries: &'a [(Vec<u8>, Vec<u8>)],
+    pub ttl_ms: u64,
+    pub intent: KvBatchIntent,
+    pub surrogates: &'a [Surrogate],
+    pub returning: WireReturning<'a>,
+    pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
+}
+
+pub(super) fn batch_put(fields: WireBatchPut<'_>) -> ReplicatedWrite {
     ReplicatedWrite::KvBatchPut {
-        collection: target.collection.to_owned(),
-        declared_columns: target.declared_columns,
-        entries: entries.to_vec(),
-        ttl_ms,
-        intent,
-        surrogates: surrogates.iter().map(|s| s.as_u32()).collect(),
-        resolved_now_ms: resolve_now_ms(ttl_ms),
-        returning: encode_returning(returning.returning),
-        rls_filters: returning.rls_filters.to_vec(),
+        collection: fields.target.collection.to_owned(),
+        declared_columns: fields.target.declared_columns,
+        entries: fields.entries.to_vec(),
+        ttl_ms: fields.ttl_ms,
+        intent: fields.intent,
+        surrogates: fields.surrogates.iter().map(|s| s.as_u32()).collect(),
+        resolved_now_ms: resolve_now_ms(fields.ttl_ms),
+        returning: encode_returning(fields.returning.returning),
+        rls_filters: fields.returning.rls_filters.to_vec(),
+        rls_write_check: fields.rls_write_check.clone(),
     }
 }
 

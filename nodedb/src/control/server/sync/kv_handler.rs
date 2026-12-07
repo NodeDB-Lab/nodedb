@@ -119,6 +119,7 @@ impl KvPushDispatcher for SharedStateKvDispatcher<'_> {
                 value: body,
                 ttl_ms,
                 surrogate: nodedb_types::Surrogate::new(0),
+                rls_write_check: RlsWriteCheck::pending_injection(),
                 returning: None,
                 rls_filters: Vec::new(),
                 provenance: Some(provenance.clone()),

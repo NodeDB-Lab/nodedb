@@ -280,6 +280,7 @@ fn one_savepoint_reverts_value_and_graph_overlays_together() {
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         }),
     );
 

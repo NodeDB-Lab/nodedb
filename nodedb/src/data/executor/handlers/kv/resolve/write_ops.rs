@@ -57,6 +57,17 @@ impl CoreLoop {
         let now_ms = self.kv_ttl_now_ms(task);
         let existing_bytes = self.kv_resolve_read(did, tid, collection, key, now_ms);
 
+        if let Some(existing) = existing_bytes.as_deref() {
+            admit_kv_row(
+                rls_write_check,
+                existing,
+                key,
+                tid,
+                collection,
+                &self.crs_context(),
+            )?;
+        }
+
         let stored_bytes = merge_kv_conflict_body(
             existing_bytes.as_deref(),
             value,
@@ -270,6 +281,17 @@ impl CoreLoop {
                 mutations: Vec::new(),
                 response_payload,
             });
+        }
+
+        if let Some(existing) = current.as_deref() {
+            admit_kv_row(
+                rls_write_check,
+                existing,
+                key,
+                tid,
+                collection,
+                &self.crs_context(),
+            )?;
         }
 
         let computed = crate::data::executor::handlers::kv::field_compute::merge_field_updates(

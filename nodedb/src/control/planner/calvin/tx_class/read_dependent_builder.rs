@@ -164,6 +164,7 @@ mod tests {
                     value: b"item".to_vec(),
                     ttl_ms: 0,
                     surrogate: Surrogate::new(3),
+                    rls_write_check: RlsWriteCheck::NoPolicyApplies,
                     returning: None,
                     rls_filters: Vec::new(),
                     provenance: None,

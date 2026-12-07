@@ -133,6 +133,7 @@ fn the_control_plane_refuses_a_put_over_the_limit_before_the_append() {
         value: vec![0u8; MAX_ROW_IMAGE_BYTES],
         ttl_ms: 0,
         surrogate: Surrogate::new(7),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,

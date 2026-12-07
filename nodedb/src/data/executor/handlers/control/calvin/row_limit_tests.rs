@@ -77,6 +77,7 @@ fn large_kv_put(len: usize) -> PhysicalPlan {
         value: vec![0u8; len],
         ttl_ms: 0,
         surrogate: Surrogate::new(1),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,

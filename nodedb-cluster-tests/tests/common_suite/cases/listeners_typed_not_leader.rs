@@ -185,6 +185,7 @@ async fn pgwire_not_leader_retry_uses_shared_gateway() {
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     });
     let ctx = test_ctx();
     let checked = common::authorize_gateway_plan(&node.shared, &ctx, put_plan).await;
@@ -252,6 +253,7 @@ async fn http_not_leader_gateway_error_mapping() {
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     });
     let ctx = test_ctx();
     let checked = common::authorize_gateway_plan(&node.shared, &ctx, put_plan).await;
@@ -326,6 +328,7 @@ async fn resp_not_leader_gateway_error_mapping() {
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     });
     let ctx = test_ctx();
     let checked = common::authorize_gateway_plan(&node.shared, &ctx, put_plan).await;
@@ -464,6 +467,7 @@ async fn native_not_leader_gateway_error_mapping() {
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     });
     let ctx = test_ctx();
     let checked = common::authorize_gateway_plan(&node.shared, &ctx, put_plan).await;

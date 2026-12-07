@@ -79,6 +79,7 @@ async fn gateway_execute_kv_put_get_single_node() {
         returning: None,
         rls_filters: Vec::new(),
         provenance: None,
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
     });
     let put_checked = common::authorize_gateway_plan(&node.shared, &ctx, put_plan).await;
     let put_result = gateway.execute(&ctx, put_checked).await;

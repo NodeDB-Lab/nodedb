@@ -354,6 +354,7 @@ mod tests {
             value: nodedb_types::value_to_msgpack(&row).expect("encode kv"),
             ttl_ms: 0,
             surrogate: Surrogate::new(1),
+            rls_write_check: RlsWriteCheck::pending_injection(),
             returning: None,
             rls_filters: Vec::new(),
             provenance: None,

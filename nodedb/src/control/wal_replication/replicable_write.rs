@@ -81,7 +81,7 @@ impl<'a> ReplicableWrite<'a> {
 /// or subquery input, so every replica reaches the same verdict. Every other op drops its check on the wire and must resolve
 /// before it is proposed. Exhaustive so a new op decides here.
 fn record_carries_write_policy(plan: &PhysicalPlan) -> bool {
-    use nodedb_physical::physical_plan::DocumentOp;
+    use nodedb_physical::physical_plan::{ColumnarOp, DocumentOp, KvOp};
     match plan {
         PhysicalPlan::Document(op) => match op {
             DocumentOp::PointPut { .. }
@@ -111,11 +111,57 @@ fn record_carries_write_policy(plan: &PhysicalPlan) -> bool {
             | DocumentOp::MaterializeScan { .. }
             | DocumentOp::ApplyBalanceDelta { .. } => false,
         },
+        PhysicalPlan::Columnar(op) => match op {
+            ColumnarOp::Insert { .. } => true,
+            ColumnarOp::Scan { .. }
+            | ColumnarOp::Update { .. }
+            | ColumnarOp::Delete { .. }
+            | ColumnarOp::ResolvedUpdate { .. }
+            | ColumnarOp::ResolvedDelete { .. }
+            | ColumnarOp::ResolveDml { .. }
+            | ColumnarOp::MaterializeScan { .. }
+            | ColumnarOp::Truncate { .. } => false,
+        },
+        PhysicalPlan::Kv(op) => match op {
+            KvOp::Put { .. } | KvOp::Insert { .. } => true,
+            KvOp::BatchPut { intent, .. } => !intent.depends_on_stored_rows(),
+            KvOp::Get { .. }
+            | KvOp::InsertIfAbsent { .. }
+            | KvOp::InsertOnConflictUpdate { .. }
+            | KvOp::Delete { .. }
+            | KvOp::Scan { .. }
+            | KvOp::Expire { .. }
+            | KvOp::Persist { .. }
+            | KvOp::GetTtl { .. }
+            | KvOp::BatchGet { .. }
+            | KvOp::RegisterIndex { .. }
+            | KvOp::DropIndex { .. }
+            | KvOp::FieldGet { .. }
+            | KvOp::FieldSet { .. }
+            | KvOp::Truncate { .. }
+            | KvOp::Incr { .. }
+            | KvOp::IncrFloat { .. }
+            | KvOp::Cas { .. }
+            | KvOp::GetSet { .. }
+            | KvOp::RegisterSortedIndex { .. }
+            | KvOp::DropSortedIndex { .. }
+            | KvOp::SortedIndexRank { .. }
+            | KvOp::SortedIndexTopK { .. }
+            | KvOp::SortedIndexRange { .. }
+            | KvOp::SortedIndexCount { .. }
+            | KvOp::SortedIndexScore { .. }
+            | KvOp::SortedIndexTxnRead { .. }
+            | KvOp::Transfer { .. }
+            | KvOp::TransferItem { .. }
+            | KvOp::MaterializeScan { .. }
+            | KvOp::PredicateUpdate { .. }
+            | KvOp::PredicateDelete { .. }
+            | KvOp::ResolveWrite(_)
+            | KvOp::ResolvedWrite { .. } => false,
+        },
         PhysicalPlan::Vector(_)
         | PhysicalPlan::Graph(_)
-        | PhysicalPlan::Kv(_)
         | PhysicalPlan::Text(_)
-        | PhysicalPlan::Columnar(_)
         | PhysicalPlan::Timeseries(_)
         | PhysicalPlan::Spatial(_)
         | PhysicalPlan::Crdt(_)
@@ -176,6 +222,93 @@ mod tests {
                 valid_time: Default::default(),
             });
         assert!(ReplicableWrite::decide_for_replication(&plan).is_ok());
+    }
+
+    #[test]
+    fn a_columnar_insert_with_predicate_and_upsert_carries_its_policy() {
+        use nodedb_physical::physical_plan::{ColumnarInsertIntent, UpdateValue};
+        let predicate = RlsWriteCheck::from_injected(vec![1, 2, 3]);
+        for (intent, on_conflict_updates) in [
+            (ColumnarInsertIntent::Insert, Vec::new()),
+            (
+                ColumnarInsertIntent::Put,
+                vec![("note".to_string(), UpdateValue::Literal(vec![0xc0]))],
+            ),
+        ] {
+            let plan = PhysicalPlan::Columnar(ColumnarOp::Insert {
+                collection: nodedb_types::QualifiedCollection::new(
+                    nodedb_types::DatabaseId::DEFAULT,
+                    "orders",
+                ),
+                payload: vec![0x90],
+                format: "msgpack".into(),
+                intent,
+                on_conflict_updates,
+                surrogates: Vec::new(),
+                schema_bytes: Vec::new(),
+                provenance: None,
+                wal_lsn: None,
+                system_from: None,
+                restored_versions: Vec::new(),
+                rls_write_check: predicate.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+            });
+            assert!(
+                ReplicableWrite::decide_for_replication(&plan).is_ok(),
+                "{intent:?} carrying its write predicate must replicate cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn kv_put_insert_and_unconditional_batch_put_carry_their_policy() {
+        use nodedb_physical::physical_plan::{KvBatchIntent, KvDeclaredColumns, KvOp};
+        use nodedb_types::{DatabaseId, QualifiedCollection, Surrogate};
+
+        let predicate = RlsWriteCheck::from_injected(vec![1, 2, 3]);
+        let kv = || QualifiedCollection::new(DatabaseId::DEFAULT, "kv_orders");
+        for plan in [
+            PhysicalPlan::Kv(KvOp::Put {
+                collection: kv(),
+                declared_columns: KvDeclaredColumns::none(),
+                key: b"k1".to_vec(),
+                value: b"v1".to_vec(),
+                ttl_ms: 0,
+                surrogate: Surrogate::new(1),
+                rls_write_check: predicate.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+                provenance: None,
+            }),
+            PhysicalPlan::Kv(KvOp::Insert {
+                collection: kv(),
+                declared_columns: KvDeclaredColumns::none(),
+                key: b"k1".to_vec(),
+                value: b"v1".to_vec(),
+                ttl_ms: 0,
+                surrogate: Surrogate::new(1),
+                rls_write_check: predicate.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+            PhysicalPlan::Kv(KvOp::BatchPut {
+                collection: kv(),
+                declared_columns: KvDeclaredColumns::none(),
+                entries: vec![(b"k1".to_vec(), b"v1".to_vec())],
+                ttl_ms: 0,
+                intent: KvBatchIntent::Upsert,
+                surrogates: vec![Surrogate::new(1)],
+                rls_write_check: predicate.clone(),
+                returning: None,
+                rls_filters: Vec::new(),
+            }),
+        ] {
+            assert!(
+                ReplicableWrite::decide_for_replication(&plan).is_ok(),
+                "KV write carrying its policy must replicate cleanly: {plan:?}"
+            );
+        }
     }
 
     /// An un-injected slot is refused separately: that write was never
