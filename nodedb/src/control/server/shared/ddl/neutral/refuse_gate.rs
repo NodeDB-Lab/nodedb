@@ -95,6 +95,20 @@ impl<'a> RefusingReadGate<'a> {
         self.inner.refuse_if_read_policy(collection, what)
     }
 
+    /// Fail closed while a permission tree governs `collection` for a non-superuser caller.
+    pub async fn refuse_if_permission_tree(
+        &self,
+        collection: &str,
+        what: &str,
+    ) -> Result<(), DdlError> {
+        self.inner.refuse_if_permission_tree(collection, what).await
+    }
+
+    /// Borrow the underlying [`CollectionReadGate`].
+    pub fn collection_gate(&self) -> &CollectionReadGate<'a> {
+        &self.inner
+    }
+
     /// Fail closed while any read policy applies to this identity anywhere in
     /// the tenant.
     ///
