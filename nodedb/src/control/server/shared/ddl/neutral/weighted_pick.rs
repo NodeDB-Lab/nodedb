@@ -232,15 +232,29 @@ pub async fn weighted_pick(
         .map_err(|e| DdlError::from_error_in_context("WEIGHTED_PICK: audit write", &e))?;
     }
 
-    // Step 5: Build response rows.
+    // Step 5: Build response rows, redacting `"key"` when the collection's key
+    // or declared primary key is covered by a redaction policy.
+    let redaction = gate.redaction_for([collection.as_str()]);
+    let declared_pk = crate::control::server::response_shape::redaction::kv_declared_pk_column(
+        state,
+        database_id,
+        tenant_id,
+        &collection,
+    );
     let mut rows = Vec::with_capacity(selected_indices.len());
     for (pick_idx, &item_idx) in selected_indices.iter().enumerate() {
+        let masked_key = crate::control::server::response_shape::redaction::redact_kv_key_json(
+            &state.redaction,
+            &redaction,
+            &keys[item_idx],
+            declared_pk.as_deref(),
+        );
         let mut row = Map::new();
         row.insert(
             "pick_index".to_string(),
             JsonValue::String((pick_idx + 1).to_string()),
         );
-        row.insert("key".to_string(), JsonValue::String(keys[item_idx].clone()));
+        row.insert("key".to_string(), masked_key);
         row.insert(
             "weight".to_string(),
             JsonValue::String(weights[item_idx].to_string()),
@@ -290,6 +304,7 @@ async fn scan_all_entries(
         sync_envelopes: false,
     });
     gate.inject_rls(&mut plan)?;
+    gate.inject_permission_tree(&mut plan).await?;
 
     // A refused scan is not an empty collection: a pick from it draws from
     // rows the scan never returned. It keeps its SQLSTATE and code.

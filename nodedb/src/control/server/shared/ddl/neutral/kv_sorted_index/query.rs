@@ -57,8 +57,9 @@ pub(crate) async fn run_read(
     txn_ctx: &DmlTxnCtx<'_>,
     index_name: &str,
     read: SortedIndexRead,
-) -> Result<(PhysicalPlan, Response), DdlError> {
-    let collection = gate_read(state, identity, database_id, index_name, what(&read))?;
+) -> Result<(String, PhysicalPlan, Response), DdlError> {
+    let collection =
+        gate_read(state, identity, database_id, index_name, what(&read), &read).await?;
     // Inside a client block the read ranks the block's snapshot.
     let snapshot = txn_ctx.txn_snapshot(state).await.map_err(|error| {
         let (_, sqlstate, message) =
@@ -87,7 +88,7 @@ pub(crate) async fn run_read(
         sorted,
     )
     .await?;
-    Ok((plan, response))
+    Ok((collection, plan, response))
 }
 
 /// Handle `SELECT RANK(index_name, 'key_value')`
@@ -112,7 +113,8 @@ pub async fn select_rank(
     let primary_key = unquote(&args[1]).into_bytes();
 
     let read = SortedIndexRead::Rank { primary_key };
-    let (_, response) = run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
+    let (_, _, response) =
+        run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
     Ok(respond_json(&response, RANK_COLUMNS[0].name))
 }
 
@@ -143,8 +145,9 @@ pub async fn select_topk(
     })?;
 
     let read = SortedIndexRead::TopK { k };
-    let (_, response) = run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
-    respond_rows(&response)
+    let (collection, _, response) =
+        run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
+    respond_rows(state, identity, database_id, &collection, &response)
 }
 
 /// Handle `SELECT * FROM RANGE(index_name, score_min, score_max)`
@@ -170,8 +173,9 @@ pub async fn select_range(
         score_min: parse_score_arg(&args[1]),
         score_max: parse_score_arg(&args[2]),
     };
-    let (_, response) = run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
-    respond_rows(&response)
+    let (collection, _, response) =
+        run_read(state, identity, database_id, txn_ctx, &index_name, read).await?;
+    respond_rows(state, identity, database_id, &collection, &response)
 }
 
 /// Handle `SELECT SORTED_COUNT(index_name)`
@@ -193,7 +197,7 @@ pub async fn select_sorted_count(
     // A string literal is data: the index name resolves exactly as written,
     // with no case folding.
     let index_name = unquote(&args[0]);
-    let (_, response) = run_read(
+    let (_, _, response) = run_read(
         state,
         identity,
         database_id,

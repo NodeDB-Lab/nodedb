@@ -52,6 +52,25 @@ pub(super) fn apply_kv(ctx: &PermCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
              carries no subtree filter",
         ),
 
+        // Refuse: compares `expected` against the stored row and returns
+        // `current_value` with no row-filter slot.
+        KvOp::Cas { collection, .. } => ctx.refuse_if_tree(
+            collection,
+            "KV_CAS compares against and returns stored values without a row filter slot",
+        ),
+
+        // Inject read filter for `old_value` and check write access on the
+        // target collection: rows outside the readable subtree report `null`
+        // as `old_value`, matching RLS.
+        KvOp::GetSet {
+            collection,
+            rls_filters,
+            ..
+        } => {
+            ctx.filter_into(collection, PermTreeLevel::Read, rls_filters)?;
+            ctx.authorize(collection, PermTreeLevel::Write)
+        }
+
         // Blanket write level: each writes a value at a key named directly,
         // no predicate to narrow.
         KvOp::Put { collection, .. }
@@ -64,8 +83,6 @@ pub(super) fn apply_kv(ctx: &PermCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
         | KvOp::Persist { collection, .. }
         | KvOp::Incr { collection, .. }
         | KvOp::IncrFloat { collection, .. }
-        | KvOp::Cas { collection, .. }
-        | KvOp::GetSet { collection, .. }
         | KvOp::Transfer { collection, .. }
         // A predicate update writes rows a scan selects, so no subtree filter
         // can narrow it: the identity must hold write access somewhere.
@@ -217,5 +234,39 @@ mod tests {
         let before = plan.clone();
         assert!(apply_without_tree(&mut plan).is_ok());
         assert_eq!(plan, before);
+    }
+
+    #[test]
+    fn getset_receives_subtree_filter_and_cas_is_refused_under_tree() {
+        let cache = cache_with_tree("sessions");
+        let coll =
+            nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, "sessions");
+        let mut getset = PhysicalPlan::Kv(KvOp::GetSet {
+            collection: coll.clone(),
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            new_value: b"v2".to_vec(),
+            surrogate: nodedb_types::Surrogate(1),
+            rls_filters: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        });
+        assert!(apply(&mut getset, &cache).is_ok());
+        match &getset {
+            PhysicalPlan::Kv(KvOp::GetSet { rls_filters, .. }) => {
+                assert_eq!(sorted(injected_resources(rls_filters)), readable());
+            }
+            other => panic!("plan shape changed: {other:?}"),
+        }
+
+        let mut cas = PhysicalPlan::Kv(KvOp::Cas {
+            collection: coll,
+            declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+            key: b"k1".to_vec(),
+            expected: b"v1".to_vec(),
+            new_value: b"v2".to_vec(),
+            surrogate: nodedb_types::Surrogate(1),
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        });
+        assert_refused(apply(&mut cas, &cache), "sessions");
     }
 }
