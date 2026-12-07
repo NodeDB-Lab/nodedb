@@ -316,6 +316,7 @@ pub(super) fn convert_plan(
                 rows: Vec::new(),
                 sources: Vec::new(),
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 projection: Vec::new(),
                 computed_columns: Vec::new(),
                 window_functions: Vec::new(),

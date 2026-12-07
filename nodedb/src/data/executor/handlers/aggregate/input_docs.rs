@@ -46,8 +46,8 @@ impl CoreLoop {
         }
     }
 
-    /// Scan every row of `collection` on this core for an aggregate, under
-    /// the scan byte budget.
+    /// Scan every row of `collection` on this core for an aggregate that passes
+    /// `rls_filters` (fail-closed), under the scan byte budget.
     ///
     /// Reads the current version of every row, as `(doc_id, msgpack)`, in
     /// [`CoreLoop::scan_collection`] order. Each kept row is charged to the
@@ -57,6 +57,7 @@ impl CoreLoop {
         task: &ExecutionTask,
         tid: u64,
         collection: &str,
+        rls_filters: &[u8],
     ) -> Result<AggregateDocs, Box<Response>> {
         let did = task.request.database_id.as_u64();
         if let Err(e) = self.prepare_collection_scan(did, tid, collection) {
@@ -67,6 +68,7 @@ impl CoreLoop {
             database_id: did,
             tenant_id: tid,
             collection,
+            rls_filters,
             filters: &[],
             budget_bytes: self.query_tuning.max_scan_result_bytes,
             deadline: &deadline,

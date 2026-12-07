@@ -665,3 +665,101 @@ fn binary_3vl_parity_with_value_evaluator() {
         );
     }
 }
+
+#[test]
+fn rls_then_where_binary_gates_errors_to_visible_rows() {
+    use crate::expr::{BinaryOp, SqlExpr};
+    let div_zero = ScanFilter {
+        field: String::new(),
+        op: FilterOp::Expr,
+        value: nodedb_types::Value::Null,
+        clauses: vec![],
+        expr: Some(SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Literal(nodedb_types::Value::Integer(1))),
+                op: BinaryOp::Div,
+                right: Box::new(SqlExpr::Column("val".into())),
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(SqlExpr::Literal(nodedb_types::Value::Integer(1))),
+        }),
+    };
+    let rls_alice = [filter(
+        "owner",
+        "eq",
+        nodedb_types::Value::String("alice".into()),
+    )];
+    let where_div = [div_zero.clone()];
+
+    // Hidden by RLS (false), unknown RLS (null owner), and erroring RLS: all return Ok(false).
+    for hidden_doc in [
+        encode(&json!({"owner": "bob", "val": 0})),
+        encode(&json!({"owner": null, "val": 0})),
+        encode(&json!({"val": 0})),
+    ] {
+        let idx = FieldIndex::build(&hidden_doc, 0).unwrap();
+        assert!(
+            !ScanFilter::rls_then_where_binary(&rls_alice, &where_div, &hidden_doc, &crs())
+                .unwrap()
+        );
+        assert!(
+            !ScanFilter::rls_then_where_binary_indexed(
+                &rls_alice,
+                &where_div,
+                &hidden_doc,
+                &idx,
+                &crs(),
+            )
+            .unwrap()
+        );
+    }
+
+    // Erroring RLS policy itself fails closed without touching WHERE.
+    let erroring_rls = [div_zero];
+    let zero_doc = encode(&json!({"owner": "alice", "val": 0}));
+    let zero_idx = FieldIndex::build(&zero_doc, 0).unwrap();
+    assert!(
+        !ScanFilter::rls_then_where_binary(&erroring_rls, &where_div, &zero_doc, &crs()).unwrap()
+    );
+    assert!(
+        !ScanFilter::rls_then_where_binary_indexed(
+            &erroring_rls,
+            &where_div,
+            &zero_doc,
+            &zero_idx,
+            &crs(),
+        )
+        .unwrap()
+    );
+
+    // Visible by RLS (owner == "alice"): WHERE error propagates cleanly.
+    assert!(matches!(
+        ScanFilter::rls_then_where_binary(&rls_alice, &where_div, &zero_doc, &crs()),
+        Err(EvalError::DivisionByZero)
+    ));
+    assert!(matches!(
+        ScanFilter::rls_then_where_binary_indexed(
+            &rls_alice,
+            &where_div,
+            &zero_doc,
+            &zero_idx,
+            &crs()
+        ),
+        Err(EvalError::DivisionByZero)
+    ));
+
+    // Visible with non-zero val returns Ok(true).
+    let one_doc = encode(&json!({"owner": "alice", "val": 1}));
+    let one_idx = FieldIndex::build(&one_doc, 0).unwrap();
+    assert!(ScanFilter::rls_then_where_binary(&rls_alice, &where_div, &one_doc, &crs()).unwrap());
+    assert!(
+        ScanFilter::rls_then_where_binary_indexed(
+            &rls_alice,
+            &where_div,
+            &one_doc,
+            &one_idx,
+            &crs()
+        )
+        .unwrap()
+    );
+}

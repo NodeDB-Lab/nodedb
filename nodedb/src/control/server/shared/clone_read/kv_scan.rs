@@ -175,6 +175,7 @@ fn envelope_leaf(scan: PlainKvScan<'_>) -> crate::Result<(PhysicalPlan, KvScanTa
         // fails loudly past it.
         count: usize::MAX,
         filters: scan.filters.to_vec(),
+        rls_filters: scan.rls_filters.to_vec(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
         match_pattern: scan.match_pattern.cloned(),
@@ -226,6 +227,7 @@ impl KvScanTail {
             // The clone read authorized every collection these rows came from.
             sources: Vec::new(),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             projection: self.projection,
             computed_columns: self.computed_columns,
             window_functions: Vec::new(),
@@ -306,6 +308,7 @@ mod tests {
             cursor: Vec::new(),
             count,
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             projection: Vec::new(),
             computed_columns: Vec::new(),
             match_pattern: None,
@@ -380,6 +383,7 @@ mod tests {
         let PhysicalPlan::Kv(KvOp::Scan {
             collection,
             filters,
+            rls_filters,
             ..
         }) = plain_scan(usize::MAX, Vec::new())
         else {
@@ -390,6 +394,7 @@ mod tests {
             cursor: Vec::new(),
             count: usize::MAX,
             filters,
+            rls_filters,
             projection: Vec::new(),
             computed_columns: Vec::new(),
             match_pattern: None,

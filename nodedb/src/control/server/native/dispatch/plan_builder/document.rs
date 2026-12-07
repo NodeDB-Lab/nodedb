@@ -420,6 +420,7 @@ pub(crate) async fn build_scan(
         offset: 0,
         sort_keys: Vec::new(),
         filters,
+        rls_filters: Vec::new(),
         distinct: false,
         projection: Vec::new(),
         computed_columns: Vec::new(),

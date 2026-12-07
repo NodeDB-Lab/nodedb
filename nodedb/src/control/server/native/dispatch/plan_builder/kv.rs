@@ -24,6 +24,7 @@ pub(crate) async fn build_scan(
         cursor,
         count,
         filters,
+        rls_filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
         match_pattern,

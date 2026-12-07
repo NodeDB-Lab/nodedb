@@ -66,6 +66,7 @@ pub(super) fn convert_constant_result(
             // Constant rows read no relation: the tenant-wide fallback applies.
             sources: Vec::new(),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             projection: Vec::new(),
             computed_columns: Vec::new(),
             window_functions: Vec::new(),

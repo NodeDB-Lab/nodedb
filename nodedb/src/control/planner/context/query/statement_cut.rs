@@ -98,6 +98,7 @@ mod tests {
                 limit: usize::MAX,
                 offset: 0,
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 sort_keys: Vec::new(),
                 distinct: false,
                 projection: Vec::new(),

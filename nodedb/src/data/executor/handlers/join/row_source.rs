@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use nodedb_query::msgpack_scan::{array_header, resolve_qualified_key, skip_value};
 
 use super::grace_repartition::FrameStreamReader;
-use crate::bridge::scan_filter::decode_scan_filters;
+use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
 
 /// One side of a join consumed through a uniform interface.
@@ -154,12 +154,10 @@ impl RowSource {
                 if rls_filters.is_empty() && scan_filters.is_empty() {
                     return core.scan_collection_for_each(*database_id, *tenant_id, collection, f);
                 }
-                let mut filters = decode_scan_filters(rls_filters, "RLS filter (join side)")?;
-                filters.extend(decode_scan_filters(scan_filters, "join side predicate")?);
+                let rls = decode_scan_filters(rls_filters, "RLS filter (join side)")?;
+                let scan = decode_scan_filters(scan_filters, "join side predicate")?;
                 core.scan_collection_for_each(*database_id, *tenant_id, collection, |id, bytes| {
-                    if crate::bridge::scan_filter::ScanFilter::all_match_binary(
-                        &filters, bytes, &crs,
-                    )? {
+                    if ScanFilter::rls_then_where_binary(&rls, &scan, bytes, &crs)? {
                         f(id, bytes)?;
                     }
                     Ok(())

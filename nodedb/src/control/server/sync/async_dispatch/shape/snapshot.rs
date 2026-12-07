@@ -205,6 +205,7 @@ pub(super) async fn document_snapshot(
             cursor: Vec::new(),
             count: usize::MAX,
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             projection: Vec::new(),
             computed_columns: Vec::new(),
             match_pattern: None,

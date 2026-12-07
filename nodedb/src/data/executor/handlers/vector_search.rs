@@ -164,11 +164,11 @@ pub(in crate::data::executor) struct VectorSearchParams<'a> {
     pub metric: DistanceMetric,
     pub filter_bitmap: Option<&'a nodedb_types::SurrogateBitmap>,
     pub field_name: &'a str,
-    /// Residual row filters: the statement's `WHERE` conjuncts and any read
-    /// policy, as `ScanFilter` msgpack. The Control Plane applies them to
-    /// the ranked candidates. The candidate window widens until `top_k`
-    /// candidates pass them.
+    /// RLS / permission-tree post-candidate filters (`Vec<ScanFilter>` msgpack).
+    /// Evaluated fail-closed before `filters`.
     pub rls_filters: &'a [u8],
+    /// Residual user `WHERE` filters (`Vec<ScanFilter>` msgpack).
+    pub filters: &'a [u8],
     /// Cross-engine prefilter sub-plan: when `Some`, executed locally and
     /// its output rows materialized into a `SurrogateBitmap` that is
     /// intersected with `filter_bitmap` before HNSW search.
@@ -196,8 +196,10 @@ pub(in crate::data::executor) struct VectorMultiSearchParams<'a> {
     pub top_k: usize,
     pub ef_search: usize,
     pub filter_bitmap: Option<&'a nodedb_types::SurrogateBitmap>,
-    /// RLS post-candidate filters (evaluated per-candidate after RRF fusion).
+    /// RLS post-candidate filters (evaluated fail-closed before `filters`).
     pub rls_filters: &'a [u8],
+    /// User `WHERE` post-candidate filters (evaluated after `rls_filters`).
+    pub filters: &'a [u8],
     /// The system time every field's search reads at.
     pub system_time: nodedb_types::SystemTimeScope,
 }

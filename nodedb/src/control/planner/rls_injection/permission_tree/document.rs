@@ -11,21 +11,20 @@ use super::context::{PermCtx, PermTreeLevel};
 /// decision between filtering, refusing, and no-op.
 pub(super) fn apply_document(ctx: &PermCtx<'_>, op: &mut DocumentOp) -> crate::Result<()> {
     match op {
-        // Filter: the scan pushes its predicate into storage, so the subtree
-        // filter ANDs into the same slot the user's WHERE clause occupies.
+        // Filter: subtree filters land in `rls_filters` and run fail-closed
+        // before user WHERE predicates.
         DocumentOp::Scan {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.filter_into(collection, PermTreeLevel::Read, filters),
+        } => ctx.filter_into(collection, PermTreeLevel::Read, rls_filters),
 
-        // Filter: fetched bodies are tested against the residual
-        // post-filter slot the subtree filter ANDs into.
+        // Filter: fetched bodies run `rls_filters` fail-closed before `filters`.
         DocumentOp::IndexedFetch {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.filter_into(collection, PermTreeLevel::Read, filters),
+        } => ctx.filter_into(collection, PermTreeLevel::Read, rls_filters),
 
         // Filter: no pushdown slot, so the handler evaluates post-fetch.
         // A row outside the subtree reads back as absent.
@@ -175,7 +174,7 @@ pub(super) fn apply_document(ctx: &PermCtx<'_>, op: &mut DocumentOp) -> crate::R
 fn apply_row_source(ctx: &PermCtx<'_>, source: &mut RowSource) -> crate::Result<()> {
     match source {
         RowSource::DocumentPages(page) => {
-            ctx.filter_into(&page.collection, PermTreeLevel::Read, &mut page.filters)
+            ctx.filter_into(&page.collection, PermTreeLevel::Read, &mut page.rls_filters)
         }
         RowSource::Query(query) => super::plan::walk(ctx, &mut query.plan),
     }

@@ -35,13 +35,12 @@ pub(super) fn apply_vector(ctx: &PermCtx<'_>, op: &mut VectorOp) -> crate::Resul
             ..
         } => ctx.filter_into(collection, PermTreeLevel::Read, rls_filters),
 
-        // Filter: the subtree joins the sparse search's filter, which narrows
-        // the candidates before the top-k cut.
+        // Filter: the subtree lands in `rls_filters`, separate from `filters`.
         VectorOp::SparseSearch {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.filter_into(collection, PermTreeLevel::Read, filters),
+        } => ctx.filter_into(collection, PermTreeLevel::Read, rls_filters),
 
         // Refuse: the search returns scored document identities with no
         // filter slot, so rows outside the caller's subtree will be ranked.
@@ -138,6 +137,7 @@ mod tests {
             filter_bitmap: None,
             field_name: String::new(),
             rls_filters: Vec::new(),
+            filters: Vec::new(),
             inline_prefilter_plan: prefilter.map(Box::new),
             ann_options: Default::default(),
             skip_payload_fetch: false,
@@ -196,12 +196,18 @@ mod tests {
             query_entries: vec![(1, 1.0)],
             top_k: 5,
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
         });
         assert!(apply(&mut plan, &cache).is_ok());
         match &plan {
-            PhysicalPlan::Vector(VectorOp::SparseSearch { filters, .. }) => {
-                assert_eq!(sorted(injected_resources(filters)), readable());
+            PhysicalPlan::Vector(VectorOp::SparseSearch {
+                rls_filters,
+                filters,
+                ..
+            }) => {
+                assert!(filters.is_empty(), "user filters must remain untouched");
+                assert_eq!(sorted(injected_resources(rls_filters)), readable());
             }
             other => panic!("plan shape changed: {other:?}"),
         }

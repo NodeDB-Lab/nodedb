@@ -49,16 +49,16 @@ impl<'c> TextRowGate<'c> {
         self.filters.is_empty() && self.rls.is_empty()
     }
 
-    /// Whether the row image passes every residual filter and every RLS
-    /// filter. A residual filter that fails to evaluate fails the query. An
-    /// RLS filter that fails to evaluate denies the row: RLS fails closed and
-    /// never tells an erroring row from a missing one.
+    /// Whether `rls` admits the row image (fail-closed) and every residual
+    /// filter passes. Errors in `rls` collapse to `false`; errors in
+    /// residual `filters` propagate on RLS-visible rows.
     pub(in crate::data::executor) fn admits(&self, image: &[u8]) -> crate::Result<bool> {
-        if !ScanFilter::all_match_binary(&self.filters, image, &self.crs)? {
-            return Ok(false);
-        }
-        Ok(self.rls.is_empty()
-            || ScanFilter::all_match_binary(&self.rls, image, &self.crs).unwrap_or(false))
+        Ok(ScanFilter::rls_then_where_binary(
+            &self.rls,
+            &self.filters,
+            image,
+            &self.crs,
+        )?)
     }
 }
 

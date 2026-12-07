@@ -68,6 +68,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
                 rows: Vec::new(),
                 sources: Vec::new(),
                 filters: filter_bytes,
+                rls_filters: Vec::new(),
                 projection: proj_names,
                 computed_columns: computed_bytes,
                 window_functions: window_bytes,
@@ -148,6 +149,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
                 offset: tail.offset,
                 sort_keys: tail.sort_keys,
                 filters: serialize_filters(filters)?,
+                rls_filters: Vec::new(),
                 distinct: tail.distinct,
                 projection: tail.projection,
                 computed_columns: tail.computed_columns,
@@ -271,6 +273,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_document_index_look
             })
             .collect(),
         filters: filter_bytes,
+        rls_filters: Vec::new(),
         projection: proj_names,
         // No LIMIT fetches every matching row under the byte budget.
         limit: limit.unwrap_or(usize::MAX),

@@ -509,6 +509,7 @@ fn rollback_matrix_columnar_count_after_rollback() {
                 param: None,
             }],
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             having: Vec::new(),
             limit: 10,

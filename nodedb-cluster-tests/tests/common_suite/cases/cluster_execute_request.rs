@@ -158,6 +158,7 @@ async fn execute_request_read_carries_watermark_lsn() {
         offset: 0,
         sort_keys: vec![],
         filters: vec![],
+        rls_filters: vec![],
         distinct: false,
         projection: vec![],
         computed_columns: vec![],

@@ -125,15 +125,26 @@ impl CoreLoop {
         let identity_column =
             self.identity_column(task.request.database_id.as_u64(), tid, collection);
 
-        // Predicate: decode each stored or staged body, extract `field`, keep
-        // in-range rows. `extract_index_values(_, field, false)` yields the
-        // scalar string form for the path (0 or 1 value for a non-array
-        // field). An undecodable body fails the scan. A dropped row shrinks
-        // the answer with nothing saying a row is missing.
+        // Predicate: evaluate RLS fail-closed before range bounds, then test
+        // `field` bounds on the decoded body.
         let matches = |doc_id: &nodedb_types::StorageKey, body: &[u8]| -> crate::Result<bool> {
             let doc = decode_body(body, strict_schema.as_ref())?;
-            // An empty `field` names no column, so every row is in range.
-            // The whole body is no scalar, so a bounds test drops every row.
+            if let Some(filters) = &rls {
+                let mp = nodedb_types::json_msgpack::json_to_msgpack(&doc).map_err(|e| {
+                    crate::Error::Serialization {
+                        format: "msgpack".into(),
+                        detail: format!("range scan row for RLS: {e}"),
+                    }
+                })?;
+                let mp = crate::data::executor::row_shape::inject_row_identity(
+                    &mp,
+                    doc_id,
+                    &identity_column,
+                );
+                if !crate::bridge::scan_filter::ScanFilter::rls_admits_binary(filters, &mp, &crs) {
+                    return Ok(false);
+                }
+            }
             if ranged {
                 let values =
                     crate::engine::document::store::extract_index_values(&doc, field, false);
@@ -141,30 +152,7 @@ impl CoreLoop {
                     return Ok(false);
                 }
             }
-            // Row-level security decides on the same decoded body. A filter
-            // that errors fails the scan. An admitted row leaks, and a
-            // dropped row shrinks the answer.
-            let Some(filters) = &rls else {
-                return Ok(true);
-            };
-            // The filters evaluate against the normalized msgpack form, the
-            // encoding every other RLS site filters on. A strict body is a
-            // Binary Tuple until it is decoded here. A row that lacks its
-            // identity column carries its identity only in its storage key.
-            // The identity is injected under that column before the check.
-            let mp = nodedb_types::json_msgpack::json_to_msgpack(&doc).map_err(|e| {
-                crate::Error::Serialization {
-                    format: "msgpack".into(),
-                    detail: format!("range scan row for RLS: {e}"),
-                }
-            })?;
-            let mp = crate::data::executor::row_shape::inject_row_identity(
-                &mp,
-                doc_id,
-                &identity_column,
-            );
-            crate::bridge::scan_filter::ScanFilter::all_match_binary(filters, &mp, &crs)
-                .map_err(Into::into)
+            Ok(true)
         };
 
         // A ranged scan sorts its rows by `field` below, so it reads every

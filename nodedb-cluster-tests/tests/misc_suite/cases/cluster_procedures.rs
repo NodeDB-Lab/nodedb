@@ -66,6 +66,7 @@ fn procedure_reads_not_replicated() {
         offset: 0,
         sort_keys: vec![],
         filters: vec![],
+        rls_filters: vec![],
         distinct: false,
         projection: vec![],
         computed_columns: vec![],

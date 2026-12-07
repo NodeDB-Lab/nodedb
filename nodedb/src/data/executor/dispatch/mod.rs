@@ -18,6 +18,7 @@ pub mod meta;
 mod meta_newest;
 pub mod meta_retention;
 pub mod query;
+mod query_tail;
 pub mod spatial;
 pub mod text;
 pub mod timeseries;

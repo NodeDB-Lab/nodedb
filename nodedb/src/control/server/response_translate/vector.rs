@@ -45,90 +45,96 @@ struct Hit {
 
 /// The residual filter and row bound a vector search's hits are cut to.
 pub struct VectorHitCut<'a> {
-    /// Serialized `Vec<ScanFilter>`: the statement's `WHERE` conjuncts and
-    /// any read policy. Empty when none applies.
+    /// Serialized `Vec<ScanFilter>`: read policy / permission tree predicates.
+    /// Evaluated fail-closed before `where_filters`.
     pub rls_filters: &'a [u8],
+    /// Serialized `Vec<ScanFilter>`: the statement's `WHERE` conjuncts.
+    /// Evaluated on RLS-admitted hits, propagating expression errors.
+    pub where_filters: &'a [u8],
     pub top_k: usize,
     /// Drop each body after the filter. `true` when the Data Plane attached
     /// the body only for the predicate, as the pure-vector fast path does.
     pub strip_bodies: bool,
 }
 
-/// Apply the residual filter, then truncate to `top_k`. With
-/// `strip_bodies`, drop the body bytes the Data Plane attached only for the
-/// predicate. A no-op when `rls_filters` is empty.
-fn apply_rls_filter(
+/// Apply `rls_filters` (fail-closed) then `where_filters` (`?`), then truncate
+/// to `top_k`. With `strip_bodies`, drop the body bytes the Data Plane attached
+/// only for the predicate. A no-op when both filter slices are empty.
+fn apply_hit_filters(
     hits: &mut Vec<Hit>,
     rls_filters: &[u8],
+    where_filters: &[u8],
     top_k: usize,
     strip_bodies: bool,
     crs: &nodedb_crs::CrsContext<'_>,
-) {
-    // When filters are empty the Data Plane ranks exactly `top_k` and
-    // attaches a body only for projection, so there is nothing to do.
-    if rls_filters.is_empty() {
-        return;
+) -> crate::Result<()> {
+    if rls_filters.is_empty() && where_filters.is_empty() {
+        return Ok(());
     }
-    admit_hits(hits, rls_filters, top_k, crs);
+    admit_hits(hits, rls_filters, where_filters, top_k, crs)?;
     if strip_bodies {
         for h in hits.iter_mut() {
             h.body = None;
         }
     }
+    Ok(())
 }
 
-/// Keep the hits whose body passes `rls_filters`, nearest first, cut to
-/// `top_k`.
-///
-/// The Data Plane ranks a wider window when a residual filter applies: the
-/// statement's `WHERE` conjuncts and any read policy. The filter and the cut
-/// run here, on the Control Plane.
+/// Keep hits passing `rls_filters` (fail-closed) then `where_filters` (`?`),
+/// nearest first, cut to `top_k`.
 fn admit_hits(
     hits: &mut Vec<Hit>,
     rls_filters: &[u8],
+    where_filters: &[u8],
     top_k: usize,
     crs: &nodedb_crs::CrsContext<'_>,
-) {
-    let filters: Vec<ScanFilter> = match zerompk::from_msgpack(rls_filters) {
-        Ok(f) => f,
-        Err(_) => {
-            // fail-closed: drop everything if filters are corrupt.
-            tracing::warn!("RLS filter decode failed at CP boundary — denying all hits");
-            hits.clear();
-            return;
+) -> crate::Result<()> {
+    let rls: Vec<ScanFilter> = if rls_filters.is_empty() {
+        Vec::new()
+    } else {
+        match zerompk::from_msgpack(rls_filters) {
+            Ok(f) => f,
+            Err(_) => {
+                // Fail-closed: drop everything if RLS filters are corrupt.
+                tracing::warn!("RLS filter decode failed at CP boundary — denying all hits");
+                hits.clear();
+                return Ok(());
+            }
         }
     };
-    // RLS is a security boundary: fail closed. A division/modulo-by-zero
-    // evaluating a filter against one hit drops that hit rather than
-    // showing it, the same way a filter that evaluates to
-    // `false` already excludes it — matching the "deny on any doubt"
-    // posture the corrupt-filter branch above already uses. This
-    // response-translation layer has no natural way to fail the whole
-    // request without larger dispatch-chain changes, and dropping hits is
-    // the strictly safer outcome for an RLS filter regardless.
-    hits.retain(|h| match h.body.as_deref() {
-        Some(body) => ScanFilter::all_match_binary(&filters, body, crs).unwrap_or(false),
-        None => false,
-    });
-    if hits.len() > top_k {
-        hits.truncate(top_k);
+    let residual: Vec<ScanFilter> = if where_filters.is_empty() {
+        Vec::new()
+    } else {
+        zerompk::from_msgpack(where_filters).map_err(|e| crate::Error::Serialization {
+            format: "msgpack".into(),
+            detail: format!("vector search WHERE filter decode: {e}"),
+        })?
+    };
+    let mut kept = Vec::with_capacity(hits.len());
+    for h in hits.drain(..) {
+        let pass = match h.body.as_deref() {
+            Some(body) => ScanFilter::rls_then_where_binary(&rls, &residual, body, crs)?,
+            None => false,
+        };
+        if pass {
+            kept.push(h);
+        }
     }
+    kept.truncate(top_k);
+    *hits = kept;
+    Ok(())
 }
 
-/// Apply a vector search's residual filter and `top_k` cut to its raw hit
-/// payload, keeping each body for the rows built from it.
-///
-/// A search read as the body of a post-processing tail reaches the gather
-/// path, not the response translator. The gather path calls this so the
-/// tail sees the rows a root search returns. A payload that does not decode
-/// fails the statement while a filter applies: no hit can be vouched for.
+/// Apply a vector search's RLS + residual filters and `top_k` cut to its raw
+/// hit payload, keeping each body for the rows built from it.
 pub(crate) fn filter_vector_hits(
     payload: &[u8],
     rls_filters: &[u8],
+    where_filters: &[u8],
     top_k: usize,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Vec<u8>> {
-    if rls_filters.is_empty() {
+    if rls_filters.is_empty() && where_filters.is_empty() {
         return Ok(payload.to_vec());
     }
     let mut hits: Vec<Hit> =
@@ -136,7 +142,7 @@ pub(crate) fn filter_vector_hits(
             format: "msgpack".into(),
             detail: format!("vector search hits do not decode: {e}"),
         })?;
-    admit_hits(&mut hits, rls_filters, top_k, crs);
+    admit_hits(&mut hits, rls_filters, where_filters, top_k, crs)?;
     zerompk::to_msgpack_vec(&hits).map_err(|e| crate::Error::Serialization {
         format: "msgpack".into(),
         detail: format!("vector search hits do not encode: {e}"),
@@ -171,13 +177,14 @@ pub async fn translate_vector_search_payload(
             detail: format!("vector search hits do not decode: {e}"),
         })?;
 
-    apply_rls_filter(
+    apply_hit_filters(
         &mut hits,
         cut.rls_filters,
+        cut.where_filters,
         cut.top_k,
         cut.strip_bodies,
         &crate::control::crs_context::crs_context_for(state),
-    );
+    )?;
 
     let FlattenedHits { mut rows, unnamed } = flatten_hits(&hits)?;
     let keys = resolve_surrogate_pks(

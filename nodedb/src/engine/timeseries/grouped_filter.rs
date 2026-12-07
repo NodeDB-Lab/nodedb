@@ -112,6 +112,38 @@ pub fn eval_filters_to_bitmask<'a>(
     Ok(truth_mask.true_mask)
 }
 
+/// Evaluate RLS predicates fail-closed FIRST, then user `WHERE` filters with `?`.
+///
+/// If evaluating `rls_filters` fails (for example, an unlowerable predicate or
+/// missing column), every row in the batch is treated as hidden so policy errors
+/// cannot leak schema/row state and user `WHERE` filters never inspect hidden rows.
+/// If `rls_filters` hides every row in the batch, `where_filters` is skipped.
+pub fn eval_rls_then_where_bitmask<'a>(
+    rls_filters: &[ScanFilter],
+    where_filters: &[ScanFilter],
+    schema: &[(String, ColumnType)],
+    columns: &[Option<&'a ColumnData>],
+    sym_lookup: &dyn Fn(usize) -> Option<&'a nodedb_types::timeseries::SymbolDictionary>,
+    row_count: usize,
+) -> Result<Vec<u64>, UnsupportedPredicate> {
+    let rt = simd_filter::filter_runtime();
+    let mut mask = if rls_filters.is_empty() {
+        simd_filter::bitmask_all(row_count)
+    } else {
+        match eval_group_truth_mask(rt, rls_filters, schema, columns, sym_lookup, row_count) {
+            Ok(truth) => truth.true_mask,
+            Err(_) => return Ok(vec![0u64; simd_filter::words_for(row_count)]),
+        }
+    };
+    if !where_filters.is_empty() && simd_filter::popcount(&mask) > 0 {
+        let where_mask =
+            eval_group_truth_mask(rt, where_filters, schema, columns, sym_lookup, row_count)?
+                .true_mask;
+        mask = simd_filter::bitmask_and(&mask, &where_mask);
+    }
+    Ok(mask)
+}
+
 fn eval_group_truth_mask<'a>(
     rt: &FilterSimdRuntime,
     filters: &[ScanFilter],
@@ -451,5 +483,74 @@ mod tests {
         };
         let mask = eval_filters_to_bitmask(&[not_eq_5], &schema, &cols, &sym, 3).unwrap();
         assert_eq!(mask[0] & 0b111, 0b001);
+    }
+
+    #[test]
+    fn rls_fail_closed_hides_rows_and_skips_where_errors() {
+        let schema = vec![("v".to_string(), ColumnType::Float64)];
+        let col = ColumnData::Float64(vec![1.0, 2.0]);
+        let cols = vec![Some(&col)];
+        let sym = |_: usize| None;
+
+        let hide_all_rls = ScanFilter {
+            field: "v".into(),
+            op: FilterOp::Gt,
+            value: Value::Float(100.0),
+            clauses: Vec::new(),
+            expr: None,
+        };
+        let invalid_where = ScanFilter {
+            field: "missing_col".into(),
+            op: FilterOp::Eq,
+            value: Value::Float(1.0),
+            clauses: Vec::new(),
+            expr: None,
+        };
+
+        let mask = eval_rls_then_where_bitmask(
+            &[hide_all_rls],
+            std::slice::from_ref(&invalid_where),
+            &schema,
+            &cols,
+            &sym,
+            2,
+        )
+        .expect("hidden rows must not evaluate WHERE");
+        assert_eq!(mask[0] & 0b11, 0);
+
+        let err_rls = ScanFilter {
+            field: "missing_rls_col".into(),
+            op: FilterOp::Eq,
+            value: Value::Float(1.0),
+            clauses: Vec::new(),
+            expr: None,
+        };
+        let mask_err = eval_rls_then_where_bitmask(
+            &[err_rls],
+            std::slice::from_ref(&invalid_where),
+            &schema,
+            &cols,
+            &sym,
+            2,
+        )
+        .expect("failing RLS predicate must fail closed");
+        assert_eq!(mask_err[0] & 0b11, 0);
+
+        let admit_one_rls = ScanFilter {
+            field: "v".into(),
+            op: FilterOp::Eq,
+            value: Value::Float(1.0),
+            clauses: Vec::new(),
+            expr: None,
+        };
+        let err = eval_rls_then_where_bitmask(
+            &[admit_one_rls],
+            &[invalid_where],
+            &schema,
+            &cols,
+            &sym,
+            2,
+        );
+        assert!(err.is_err(), "visible batch must surface WHERE errors");
     }
 }

@@ -29,55 +29,50 @@ pub(super) fn inject_query(ctx: &RlsCtx<'_>, op: &mut QueryOp) -> crate::Result<
 
         // Inject or recurse: a catalog aggregate (`input: Some`) sources rows
         // from the embedded sub-plan, so the policy belongs in that input
-        // rather than in the aggregate's own (empty) filters. A legacy
-        // aggregate (`input: None`) scans the named collection and merges the
-        // policy into its `filters`.
+        // rather than in the aggregate's own filters. A per-shard
+        // aggregate (`input: None`) scans the named collection and stores the
+        // policy in `rls_filters`, keeping it separate from user WHERE `filters`.
         QueryOp::Aggregate {
             collection,
             input,
-            filters,
+            rls_filters,
             ..
         }
         | QueryOp::PartialAggregateState {
             collection,
             input,
-            filters,
+            rls_filters,
             ..
         } => match input {
             Some(child) => walk(ctx, child),
-            None => ctx.merge_into(collection, filters),
+            None => ctx.set_post_filters(collection, rls_filters),
         },
 
         // Inject: the map-side producer scans the named collection directly,
-        // so the policy ANDs into the same predicate the accumulation uses.
+        // so the policy goes into `rls_filters` for fail-closed evaluation
+        // before user `filters`.
         QueryOp::PartialAggregate {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.merge_into(collection, filters),
+        } => ctx.set_post_filters(collection, rls_filters),
 
         // Inject: facet counts are computed over the filtered row set, so
-        // merging the policy into `filters` makes every facet count exclude
-        // the rows the policy hides.
+        // placing the policy in `rls_filters` evaluates it fail-closed before
+        // user `filters`.
         QueryOp::FacetCounts {
             collection,
-            filters,
+            rls_filters,
             ..
-        } => ctx.merge_into(collection, filters),
+        } => ctx.set_post_filters(collection, rls_filters),
 
-        // Inject: the fixed-point iteration seeds from `base_filters` and
-        // re-scans the collection each round through `recursive_filters`, so
-        // both predicates carry the policy or a later round reintroduces the
-        // rows the first round excluded.
+        // Inject: the fixed-point iteration evaluates `rls_filters` fail-closed
+        // before `base_filters` and before every `recursive_filters` round.
         QueryOp::RecursiveScan {
             collection,
-            base_filters,
-            recursive_filters,
+            rls_filters,
             ..
-        } => {
-            ctx.merge_into(collection, base_filters)?;
-            ctx.merge_into(collection, recursive_filters)
-        }
+        } => ctx.set_post_filters(collection, rls_filters),
 
         // Inject and recurse per side, wherever that side's rows come from.
         // A `Some` input is the actual source and receives the policy by
@@ -133,20 +128,21 @@ pub(super) fn inject_query(ctx: &RlsCtx<'_>, op: &mut QueryOp) -> crate::Result<
         }
 
         // Recurse and inject: `outer_plan` is a fully-formed plan producing the
-        // driving rows, while `inner_collection` is scanned per outer row using
-        // `inner_filters` — so both halves need the policy. Each ON subquery
-        // plan reads its own rows, so the policy reaches it too.
+        // driving rows, while `inner_collection` is scanned per outer row, so
+        // the inner policy goes into `inner_rls_filters` for fail-closed
+        // evaluation before `inner_filters`. Each ON subquery plan reads its
+        // own rows, so the policy reaches it too.
         QueryOp::LateralTopK {
             outer_plan,
             inner_collection,
-            inner_filters,
+            inner_rls_filters,
             on_subqueries,
             ..
         }
         | QueryOp::LateralLoop {
             outer_plan,
             inner_collection,
-            inner_filters,
+            inner_rls_filters,
             on_subqueries,
             ..
         } => {
@@ -154,20 +150,21 @@ pub(super) fn inject_query(ctx: &RlsCtx<'_>, op: &mut QueryOp) -> crate::Result<
             for on in on_subqueries.iter_mut() {
                 walk(ctx, &mut on.plan)?;
             }
-            ctx.merge_into(inner_collection, inner_filters)
+            ctx.set_post_filters(inner_collection, inner_rls_filters)
         }
 
         // A named provider is a relation the coordinator materializes: a
         // catalog table or a continuous aggregate. A read policy keyed on its
-        // name joins the provider's filters. A catalog table carries no
-        // policy, so this is a no-op there.
+        // name goes into `rls_filters` (evaluated fail-closed before user
+        // `filters`). A catalog table carries no policy, so this is a no-op
+        // there.
         QueryOp::ProviderScan {
             provider: Some(name),
-            filters,
+            rls_filters,
             ..
-        } => ctx.merge_into(
+        } => ctx.set_post_filters(
             &nodedb_types::QualifiedCollection::new(ctx.database_id, name),
-            filters,
+            rls_filters,
         ),
         // No-op: a constant SELECT names no relation a policy could be keyed
         // on.
@@ -202,6 +199,7 @@ mod tests {
                 nodedb_types::DatabaseId::DEFAULT,
                 "tree",
             ),
+            rls_filters: Vec::new(),
             base_filters: Vec::new(),
             recursive_filters: Vec::new(),
             join_link: None,
@@ -213,22 +211,27 @@ mod tests {
         assert!(inject(&mut plan, &store).is_ok());
         match &plan {
             PhysicalPlan::Query(QueryOp::RecursiveScan {
+                rls_filters,
                 base_filters,
                 recursive_filters,
                 ..
             }) => {
-                assert!(!base_filters.is_empty(), "seed must carry the policy");
+                assert!(!rls_filters.is_empty(), "policy must populate rls_filters");
                 assert!(
-                    !recursive_filters.is_empty(),
-                    "each recursive round must carry the policy"
+                    base_filters.is_empty(),
+                    "user base_filters must remain clean"
+                );
+                assert!(
+                    recursive_filters.is_empty(),
+                    "user recursive_filters must remain clean"
                 );
             }
             other => panic!("plan shape changed: {other:?}"),
         }
     }
 
-    /// Facet counts are computed over the filtered rows, so the policy merges
-    /// into the shared predicate.
+    /// Facet counts are computed over the filtered rows, so the policy goes
+    /// into `rls_filters`.
     #[test]
     fn facet_counts_receive_the_policy_filter() {
         let store = store_with_read_policy("items");
@@ -238,14 +241,20 @@ mod tests {
                 "items",
             ),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             fields: vec!["colour".into()],
             limit_per_facet: 0,
             system_time: nodedb_types::SystemTimeScope::Current,
         });
         assert!(inject(&mut plan, &store).is_ok());
         match &plan {
-            PhysicalPlan::Query(QueryOp::FacetCounts { filters, .. }) => {
-                assert!(!filters.is_empty(), "policy filter must be injected")
+            PhysicalPlan::Query(QueryOp::FacetCounts {
+                filters,
+                rls_filters,
+                ..
+            }) => {
+                assert!(!rls_filters.is_empty(), "policy filter must be injected");
+                assert!(filters.is_empty(), "user filters must remain untouched");
             }
             other => panic!("plan shape changed: {other:?}"),
         }

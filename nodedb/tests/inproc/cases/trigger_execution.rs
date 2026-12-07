@@ -238,6 +238,7 @@ fn classify_scan_returns_none() {
         offset: 0,
         sort_keys: vec![],
         filters: vec![],
+        rls_filters: vec![],
         distinct: false,
         projection: vec![],
         computed_columns: vec![],

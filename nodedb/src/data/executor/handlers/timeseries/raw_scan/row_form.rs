@@ -17,7 +17,6 @@ use nodedb_types::Value;
 use nodedb_types::columnar::schema::{TS_SERIES, TS_SYSTEM, TS_VALID_FROM};
 
 use crate::bridge::scan_filter::ScanFilter;
-use crate::data::executor::handlers::columnar_read::filter::value_matches_filters;
 use crate::data::executor::handlers::timeseries::cell_read::{TsCell, read_ts_cell};
 use crate::data::executor::handlers::timeseries::partition_read::partition_corrupt;
 use crate::engine::timeseries::columnar_memtable::{ColumnData, ColumnType, ColumnarMemtable};
@@ -222,8 +221,12 @@ impl TsRowForm for TypedTsRow {
             return Ok(true);
         }
         let doc = self.clone().into_value();
-        Ok(value_matches_filters(&doc, where_predicates, crs)?
-            && value_matches_filters(&doc, rls_predicates, crs)?)
+        Ok(ScanFilter::rls_then_where_value(
+            rls_predicates,
+            where_predicates,
+            &doc,
+            crs,
+        )?)
     }
 
     fn render_system_time(&mut self) {

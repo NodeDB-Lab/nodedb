@@ -112,22 +112,29 @@ fn classify_hit_shape(plan: &PhysicalPlan) -> HitShape {
 /// leaves the filter and the cut to the Control Plane. A body read under a
 /// tail reaches the gather path, not the response translator, so the cut
 /// runs here.
-fn vector_hit_cut(plan: &PhysicalPlan) -> Option<(Vec<u8>, usize)> {
+fn vector_hit_cut(plan: &PhysicalPlan) -> Option<(Vec<u8>, Vec<u8>, usize)> {
     if let PhysicalPlan::Vector(
         VectorOp::Search {
-            rls_filters, top_k, ..
+            rls_filters,
+            filters,
+            top_k,
+            ..
         }
         | VectorOp::MultiSearch {
-            rls_filters, top_k, ..
+            rls_filters,
+            filters,
+            top_k,
+            ..
         }
         | VectorOp::SparseSearch {
-            filters: rls_filters,
+            rls_filters,
+            filters,
             top_k,
             ..
         },
     ) = plan
     {
-        return Some((rls_filters.clone(), *top_k));
+        return Some((rls_filters.clone(), filters.clone(), *top_k));
     }
     None
 }
@@ -163,6 +170,7 @@ pub(crate) fn provider_scan_of_rows(rows: Vec<u8>, sources: Vec<GatheredSource>)
         rows,
         sources,
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
         window_functions: Vec::new(),
@@ -187,6 +195,7 @@ pub(crate) fn provider_scan_of_spill(
         rows: Vec::new(),
         sources,
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
         window_functions: Vec::new(),
@@ -209,7 +218,7 @@ pub(in crate::control::server::exchange::resolve) struct ChildRows {
 struct HitMeta {
     kind: HitShape,
     row_context: RowContext,
-    cut: Option<(Vec<u8>, usize)>,
+    cut: Option<(Vec<u8>, Vec<u8>, usize)>,
     collection: String,
 }
 
@@ -232,9 +241,10 @@ async fn flatten_child_payload(
     match meta.kind {
         HitShape::Vector => {
             let merged = match &meta.cut {
-                Some((rls_filters, top_k)) => filter_vector_hits(
+                Some((rls_filters, where_filters, top_k)) => filter_vector_hits(
                     &merged,
                     rls_filters,
+                    where_filters,
                     *top_k,
                     &crate::control::crs_context::crs_context_for(state),
                 )?,
@@ -444,6 +454,7 @@ pub(super) async fn resolve_post_process(
             rows,
             sources,
             filters,
+            rls_filters: Vec::new(),
             projection,
             computed_columns,
             window_functions,

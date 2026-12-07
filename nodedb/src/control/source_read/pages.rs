@@ -20,6 +20,7 @@ use super::shape::RowShaper;
 pub(crate) struct PageReader {
     collection: String,
     system_time: nodedb_types::SystemTimeScope,
+    rls_filters: Vec<ScanFilter>,
     filters: Vec<ScanFilter>,
     shaper: RowShaper,
     cursor: Vec<u8>,
@@ -32,6 +33,14 @@ pub(crate) struct PageReader {
 
 impl PageReader {
     pub(crate) fn new(page: &DocumentPageSource) -> crate::Result<Self> {
+        let rls_filters: Vec<ScanFilter> = if page.rls_filters.is_empty() {
+            Vec::new()
+        } else {
+            zerompk::from_msgpack(&page.rls_filters).map_err(|e| crate::Error::Serialization {
+                format: "msgpack".into(),
+                detail: format!("source RLS filters: {e}"),
+            })?
+        };
         let filters: Vec<ScanFilter> = if page.filters.is_empty() {
             Vec::new()
         } else {
@@ -43,6 +52,7 @@ impl PageReader {
         Ok(Self {
             collection: page.collection.as_str().to_owned(),
             system_time: page.system_time,
+            rls_filters,
             filters,
             shaper: RowShaper::decode(&page.column_map)?,
             cursor: Vec::new(),
@@ -78,9 +88,7 @@ impl PageReader {
             if self.remaining == Some(0) {
                 break;
             }
-            if !self.filters.is_empty()
-                && !ScanFilter::all_match_binary(&self.filters, &body, &crs)?
-            {
+            if !ScanFilter::rls_then_where_binary(&self.rls_filters, &self.filters, &body, &crs)? {
                 continue;
             }
             if self.skip > 0 {
@@ -109,6 +117,7 @@ mod tests {
         DocumentPageSource {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "src"),
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             offset,
             limit,

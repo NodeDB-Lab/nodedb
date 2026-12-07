@@ -78,6 +78,60 @@ impl ScanFilter {
         Ok(Edge::Filter.admits(Self::all_truth_binary_indexed(group, doc, idx, crs)?))
     }
 
+    /// Evaluate `rls` fail-closed before user `WHERE` evaluation on MessagePack
+    /// bytes. `False`, `Unknown`, and evaluation errors collapse to `false`.
+    pub fn rls_admits_binary(rls: &[ScanFilter], doc: &[u8], crs: &CrsContext<'_>) -> bool {
+        if rls.is_empty() {
+            return true;
+        }
+        Self::all_truth_binary(rls, doc, crs)
+            .map(|truth| Edge::Policy.admits(truth))
+            .unwrap_or(false)
+    }
+
+    /// Indexed counterpart of [`ScanFilter::rls_admits_binary`].
+    pub fn rls_admits_binary_indexed(
+        rls: &[ScanFilter],
+        doc: &[u8],
+        idx: &FieldIndex,
+        crs: &CrsContext<'_>,
+    ) -> bool {
+        if rls.is_empty() {
+            return true;
+        }
+        Self::all_truth_binary_indexed(rls, doc, idx, crs)
+            .map(|truth| Edge::Policy.admits(truth))
+            .unwrap_or(false)
+    }
+
+    /// Evaluate `rls` fail-closed first; evaluate `where_filters` with `?`
+    /// only when `rls` admits the row.
+    pub fn rls_then_where_binary(
+        rls: &[ScanFilter],
+        where_filters: &[ScanFilter],
+        doc: &[u8],
+        crs: &CrsContext<'_>,
+    ) -> Result<bool, EvalError> {
+        if !Self::rls_admits_binary(rls, doc, crs) {
+            return Ok(false);
+        }
+        Self::all_match_binary(where_filters, doc, crs)
+    }
+
+    /// Indexed counterpart of [`ScanFilter::rls_then_where_binary`].
+    pub fn rls_then_where_binary_indexed(
+        rls: &[ScanFilter],
+        where_filters: &[ScanFilter],
+        doc: &[u8],
+        idx: &FieldIndex,
+        crs: &CrsContext<'_>,
+    ) -> Result<bool, EvalError> {
+        if !Self::rls_admits_binary_indexed(rls, doc, idx, crs) {
+            return Ok(false);
+        }
+        Self::all_match_binary_indexed(where_filters, doc, idx, crs)
+    }
+
     /// Evaluate this filter against raw MessagePack bytes in three-valued logic.
     pub fn eval_binary_truth(&self, doc: &[u8], crs: &CrsContext<'_>) -> Result<Truth, EvalError> {
         let view =

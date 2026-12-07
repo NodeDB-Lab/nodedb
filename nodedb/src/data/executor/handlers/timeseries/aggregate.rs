@@ -8,10 +8,9 @@
 //! single metadata read per partition. Every partition reads on the core
 //! thread: a core spawns no scan thread and never waits on one.
 //!
-//! The caller's read policy travels as part of `filter_predicates`: the
-//! grouped scan lowers every predicate onto typed column vectors before any
-//! row is aggregated, and a predicate it cannot lower fails the statement.
-//! An unlowerable policy therefore never aggregates the rows it governs.
+//! The caller's read policy travels separately in `rls_predicates`: the
+//! grouped scan evaluates `rls_predicates` fail-closed first on every
+//! memtable and partition before any `filter_predicates` or accumulator sees a row.
 
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
@@ -31,9 +30,9 @@ pub(in crate::data::executor) struct TsAggregateParams<'a> {
     pub collection: &'a str,
     pub time_range: (i64, i64),
     pub limit: usize,
-    /// The query's WHERE predicates followed by the caller's read policy.
-    /// Every predicate is pushed into the grouped scan, so the policy
-    /// excludes rows before they reach an accumulator.
+    /// The caller's read policy predicates, evaluated fail-closed first.
+    pub rls_predicates: &'a [crate::bridge::scan_filter::ScanFilter],
+    /// The query's WHERE predicates, evaluated after `rls_predicates`.
     pub filter_predicates: &'a [crate::bridge::scan_filter::ScanFilter],
     pub bucket_interval_ms: i64,
     pub group_by: &'a [String],
@@ -75,6 +74,7 @@ impl CoreLoop {
             collection,
             time_range,
             limit,
+            rls_predicates,
             filter_predicates,
             bucket_interval_ms,
             group_by,
@@ -113,6 +113,7 @@ impl CoreLoop {
                 mt,
                 group_by,
                 aggregates,
+                rls_predicates,
                 filter_predicates,
                 time_range,
                 bucket_interval_ms,
@@ -163,6 +164,7 @@ impl CoreLoop {
                         partition_dir: dir,
                         group_by,
                         aggregates,
+                        rls_filters: rls_predicates,
                         filters: filter_predicates,
                         time_range,
                         needed_columns,
@@ -194,6 +196,7 @@ impl CoreLoop {
                     rows: &staged.rows,
                     group_by,
                     aggregates,
+                    rls_predicates,
                     filter_predicates,
                     time_range,
                     bucket_interval_ms,

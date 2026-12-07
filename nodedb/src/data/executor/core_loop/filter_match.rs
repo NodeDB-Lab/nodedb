@@ -64,52 +64,42 @@ impl HeldEvalError {
     }
 }
 
-/// Evaluate `filters` against a stored row `body`, given the row's ALREADY
-/// RESOLVED strict schema (`Some` for a strict collection, `None` for
-/// schemaless). Callers that check many rows against the same
-/// collection/filters (a scan, a bulk staging match) must resolve the schema
-/// ONCE outside the per-row loop via [`CoreLoop::resolve_strict_schema`] or
-/// [`CoreLoop::strict_aware_matcher`] — this function does no lookup itself,
-/// so it never re-pays the `doc_configs` hash lookup per row.
-///
-/// Returns `Ok(false)` for a strict body that fails to decode against its
-/// own schema (a malformed or stale Binary Tuple never matches, mirroring
-/// the base scan's behavior). Returns `Err(EvalError::DivisionByZero)` when
-/// `filters` contains a `FilterOp::Expr` predicate that divides or takes a
-/// modulus by zero — this is the base document scan's WHERE predicate, so
-/// the behavior-flip rule applies: the query fails instead of the row being
-/// silently excluded. Geo functions in an expression filter resolve SRIDs
-/// through `crs`.
-///
-/// `row_key` is the row's storage key. A row that lacks its identity column
-/// carries its identity only in that key, so the image is matched with the
-/// identity injected under `identity_column` — the same injection
-/// [`super::super::row_shape::sparse_row_to_doc`] applies to a materialized
-/// row, so a predicate on the identity column sees the identity a reader of
-/// the same row sees. A declared-key row holds its key and gains no `id`.
-pub(in crate::data::executor) fn matches_with_resolved_schema(
+/// Evaluate `rls` (fail-closed) then `filters` (with error propagation)
+/// against a stored row `body`, given the row's resolved `strict_schema`.
+pub(in crate::data::executor) fn rls_then_where_with_resolved_schema(
     strict_schema: Option<&StrictSchema>,
+    rls: &[ScanFilter],
     filters: &[ScanFilter],
     row_key: &StorageKey,
     body: &[u8],
     identity_column: &str,
     crs: &CrsContext<'_>,
 ) -> Result<bool, EvalError> {
+    if rls.is_empty() && filters.is_empty() {
+        return Ok(true);
+    }
     let mut doc = match strict_schema {
         Some(schema) => match strict_format::binary_tuple_to_row_value(body, schema) {
             Some(value) => value,
             None => return Ok(false),
         },
-        None => crate::data::executor::doc_format::decode_document_value(body).map_err(|_| {
-            EvalError::ArgumentType {
-                function: "stored document predicate",
-                position: 1,
-                expected: "readable document body",
-                got: "malformed document body",
+        None => match crate::data::executor::doc_format::decode_document_value(body) {
+            Ok(doc) => doc,
+            Err(_) if !rls.is_empty() => return Ok(false),
+            Err(_) => {
+                return Err(EvalError::ArgumentType {
+                    function: "stored document predicate",
+                    position: 1,
+                    expected: "readable document body",
+                    got: "malformed document body",
+                });
             }
-        })?,
+        },
     };
     if !matches!(doc, nodedb_types::Value::Object(_)) {
+        if !rls.is_empty() {
+            return Ok(false);
+        }
         return Err(EvalError::ArgumentType {
             function: "stored document predicate",
             position: 1,
@@ -118,7 +108,7 @@ pub(in crate::data::executor) fn matches_with_resolved_schema(
         });
     }
     super::super::row_shape::attach_sparse_row_identity(&mut doc, row_key, identity_column);
-    ScanFilter::all_match_value(filters, &doc, crs)
+    ScanFilter::rls_then_where_value(rls, filters, &doc, crs)
 }
 
 impl CoreLoop {
@@ -149,11 +139,36 @@ impl CoreLoop {
     }
 
     /// Build a reusable `Fn(&StorageKey, &[u8]) -> Result<bool, EvalError>`
+    /// closure evaluating `rls` fail-closed then `filters` against a stored
+    /// row's `(row_key, body)`.
+    pub(in crate::data::executor) fn strict_aware_rls_where_matcher<'a>(
+        &self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        rls: &'a [ScanFilter],
+        filters: &'a [ScanFilter],
+        crs: &'a CrsContext<'a>,
+    ) -> impl Fn(&StorageKey, &[u8]) -> Result<bool, EvalError> + 'a {
+        let strict_schema = self.resolve_strict_schema(database_id, tid, collection);
+        let identity_column = self.identity_column(database_id, tid, collection);
+        move |row_key: &StorageKey, body: &[u8]| {
+            rls_then_where_with_resolved_schema(
+                strict_schema.as_ref(),
+                rls,
+                filters,
+                row_key,
+                body,
+                &identity_column,
+                crs,
+            )
+        }
+    }
+
+    /// Build a reusable `Fn(&StorageKey, &[u8]) -> Result<bool, EvalError>`
     /// closure evaluating `filters` against a stored row's `(row_key, body)`,
     /// resolving `collection`'s strict schema ONCE up front (not per row) and
-    /// capturing it in the closure. A scan that takes an infallible predicate
-    /// wraps it with [`HeldEvalError::check`]. Geo functions resolve SRIDs
-    /// through `crs`.
+    /// capturing it in the closure.
     pub(in crate::data::executor) fn strict_aware_matcher<'a>(
         &self,
         database_id: u64,
@@ -162,18 +177,7 @@ impl CoreLoop {
         filters: &'a [ScanFilter],
         crs: &'a CrsContext<'a>,
     ) -> impl Fn(&StorageKey, &[u8]) -> Result<bool, EvalError> + 'a {
-        let strict_schema = self.resolve_strict_schema(database_id, tid, collection);
-        let identity_column = self.identity_column(database_id, tid, collection);
-        move |row_key: &StorageKey, body: &[u8]| {
-            matches_with_resolved_schema(
-                strict_schema.as_ref(),
-                filters,
-                row_key,
-                body,
-                &identity_column,
-                crs,
-            )
-        }
+        self.strict_aware_rls_where_matcher(database_id, tid, collection, &[], filters, crs)
     }
 }
 
@@ -213,8 +217,9 @@ mod tests {
             },
         ];
         assert!(
-            matches_with_resolved_schema(
+            rls_then_where_with_resolved_schema(
                 None,
+                &[],
                 &filters,
                 &key,
                 &bytes,
@@ -224,8 +229,9 @@ mod tests {
             .expect("predicate")
         );
         assert!(
-            matches_with_resolved_schema(
+            rls_then_where_with_resolved_schema(
                 None,
+                &[],
                 &filters,
                 &key,
                 &[0x92, 0x01],

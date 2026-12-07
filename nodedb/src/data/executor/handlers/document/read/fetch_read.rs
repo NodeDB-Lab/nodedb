@@ -44,6 +44,7 @@ pub(super) struct DocScanRead<'a> {
     /// The number of kept rows the read stops at. `usize::MAX` keeps every
     /// matching row.
     pub keep: usize,
+    pub rls: &'a [ScanFilter],
     pub filters: &'a [ScanFilter],
     /// The surrogates a cross-engine prefilter admits. `None` admits all.
     pub prefilter: Option<&'a SurrogateBitmap>,
@@ -114,6 +115,7 @@ impl RowShaper<'_> {
 /// The prefilter, the filter and the bound every row offered to the read
 /// passes through.
 struct RowSink<'a> {
+    rls: &'a [ScanFilter],
     filters: &'a [ScanFilter],
     prefilter: Option<&'a SurrogateBitmap>,
     crs: &'a CrsContext<'static>,
@@ -124,7 +126,7 @@ struct RowSink<'a> {
 }
 
 impl RowSink<'_> {
-    /// Keep the row `key` when it passes the prefilter and the filter.
+    /// Keep the row `key` when it passes the prefilter, RLS, and WHERE filter.
     /// `stored` is the row in its stored encoding, which the filter reads.
     /// `shape` builds the kept row. Returns whether the row is kept.
     fn offer(
@@ -140,10 +142,14 @@ impl RowSink<'_> {
         {
             return Ok(false);
         }
-        if !shaper
-            .stored
-            .matches(self.filters, key, stored, shaper.identity_column, self.crs)?
-        {
+        if !shaper.stored.matches_governed(
+            self.rls,
+            self.filters,
+            key,
+            stored,
+            shaper.identity_column,
+            self.crs,
+        )? {
             return Ok(false);
         }
         let row = shape()?;
@@ -218,6 +224,7 @@ impl CoreLoop {
             sys_cutoff,
             valid_at_ms,
             keep,
+            rls,
             filters,
             prefilter,
             stored,
@@ -243,6 +250,7 @@ impl CoreLoop {
             at: sys_cutoff,
         };
         let mut sink = RowSink {
+            rls,
             filters,
             prefilter,
             crs: &crs,

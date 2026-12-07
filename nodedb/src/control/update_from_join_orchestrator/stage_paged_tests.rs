@@ -73,6 +73,7 @@ fn uf_task(target: &str, returning: Option<ReturningSpec>) -> PhysicalTask {
             source: RowSource::DocumentPages(DocumentPageSource {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "src"),
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,
                 offset: 0,
                 limit: Some(0),

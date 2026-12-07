@@ -59,6 +59,7 @@ pub(super) async fn execute_facet_counts_sql(
         plan: PhysicalPlan::Query(QueryOp::FacetCounts {
             collection: nodedb_types::QualifiedCollection::new(database_id, &parsed.collection),
             filters: filter_bytes,
+            rls_filters: Vec::new(),
             fields: parsed.fields,
             limit_per_facet: parsed.limit_per_facet,
             system_time,
@@ -135,6 +136,7 @@ pub(super) async fn execute_search_with_facets_sql(
         plan: PhysicalPlan::Query(QueryOp::FacetCounts {
             collection: nodedb_types::QualifiedCollection::new(database_id, &collection),
             filters: filter_bytes,
+            rls_filters: Vec::new(),
             fields: parsed.facets,
             limit_per_facet: 0, // All values.
             system_time,

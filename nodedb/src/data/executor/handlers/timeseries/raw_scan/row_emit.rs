@@ -8,7 +8,6 @@ use std::path::Path;
 use nodedb_types::columnar::schema::{TS_SERIES, TS_SYSTEM, TS_VALID_FROM};
 
 use crate::bridge::scan_filter::ScanFilter;
-use crate::data::executor::handlers::columnar_read::filter::value_matches_filters;
 use crate::data::executor::handlers::columnar_read::{emit_column_value, rmpv_time_cell};
 use crate::data::executor::handlers::timeseries::cell_read::{
     TsCell, exact_cell_value, read_ts_cell,
@@ -20,15 +19,10 @@ const SITE: &str = "timeseries_raw_scan";
 use crate::engine::timeseries::columnar_memtable::{ColumnData, ColumnType};
 use crate::util::rmpv_value::{rmpv_to_value, value_to_rmpv};
 
-/// Whether an emitted row passes `where_predicates` and then the caller's
-/// read policy.
+/// Evaluate the caller's read policy fail-closed first, then `where_predicates`.
 ///
-/// Both sets empty admits the row without touching it. Otherwise the row is
-/// converted once and both sets are evaluated by the predicate matcher the
-/// columnar read path and the write gate use, so a policy means one thing
-/// on every engine. `where_predicates` carries the WHERE clause only when
-/// the typed-column evaluator could not lower it. `Err` when a predicate
-/// expression divides by zero.
+/// Errors in `rls_predicates` collapse to `false` without evaluating `where_predicates`;
+/// errors in `where_predicates` propagate on RLS-visible rows.
 pub(super) fn row_admitted(
     row: &rmpv::Value,
     where_predicates: &[ScanFilter],
@@ -39,8 +33,12 @@ pub(super) fn row_admitted(
         return Ok(true);
     }
     let doc = rmpv_to_value(row);
-    Ok(value_matches_filters(&doc, where_predicates, crs)?
-        && value_matches_filters(&doc, rls_predicates, crs)?)
+    Ok(ScanFilter::rls_then_where_value(
+        rls_predicates,
+        where_predicates,
+        &doc,
+        crs,
+    )?)
 }
 
 /// Extract the `_ts_system` value from an rmpv-encoded row for audit-log

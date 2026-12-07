@@ -223,6 +223,7 @@ async fn handle_dbsize(session: &RespSession, state: &SharedState) -> RespValue 
         cursor: Vec::new(),
         count: usize::MAX,
         filters: Vec::new(),
+        rls_filters: Vec::new(),
         projection: vec!["key".to_string()],
         computed_columns: Vec::new(),
         match_pattern: None,

@@ -22,6 +22,7 @@ pub(in crate::data::executor) struct AggregateOverDocsParams<'a> {
     pub group_by: &'a [GroupKeySpec],
     pub aggregates: &'a [AggregateSpec],
     pub filters: &'a [u8],
+    pub rls_filters: &'a [u8],
     pub having: &'a [u8],
     pub limit: usize,
     pub sub_group_by: &'a [String],
@@ -63,6 +64,7 @@ impl CoreLoop {
             group_by,
             aggregates,
             filters,
+            rls_filters,
             having,
             limit,
             sub_group_by,
@@ -77,6 +79,7 @@ impl CoreLoop {
                 group_by,
                 aggregates,
                 filters,
+                rls_filters,
                 sub_group_by,
                 sub_aggregates,
                 database_id: task.request.database_id,
@@ -109,6 +112,7 @@ impl CoreLoop {
         }) {
             Ok(payload) => {
                 if let Some(tid) = cache_tid
+                    && rls_filters.is_empty()
                     && filters.is_empty()
                     && having.is_empty()
                 {

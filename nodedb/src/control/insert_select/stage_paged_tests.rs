@@ -68,6 +68,7 @@ fn insert_select_task(target: &str) -> PhysicalTask {
             source: RowSource::DocumentPages(DocumentPageSource {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "src"),
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
                 offset: 0,
                 limit: None,
@@ -435,6 +436,7 @@ async fn paged_driver_errors_before_marker_and_handles_empty_sources() {
             source: RowSource::DocumentPages(DocumentPageSource {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "src"),
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
                 offset: 0,
                 limit: Some(0),

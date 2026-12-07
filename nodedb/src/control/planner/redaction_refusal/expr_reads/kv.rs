@@ -138,6 +138,7 @@ mod tests {
             cursor,
             count: 10,
             filters,
+            rls_filters: Vec::new(),
             projection: Vec::new(),
             computed_columns: Vec::new(),
             match_pattern: match_pattern.map(str::to_string),

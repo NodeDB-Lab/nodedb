@@ -47,6 +47,7 @@ pub(in crate::data::executor) struct DocFetchParams<'a> {
     pub mode: &'a DocScanMode,
     pub limit: usize,
     pub offset: usize,
+    pub rls_predicates: &'a [ScanFilter],
     pub filter_predicates: &'a [ScanFilter],
     pub strict_schema: Option<&'a StrictSchema>,
     /// The fetch may not stop at `limit`: a downstream ORDER BY or DISTINCT

@@ -2,15 +2,26 @@
 
 //! Dispatch for QueryOp variants (aggregates, joins, recursive scans, facets).
 
-use crate::bridge::envelope::Response;
-use nodedb_physical::physical_plan::{GroupKeySpec, QueryOp};
+use crate::bridge::envelope::{ErrorCode, Payload, Response, Status};
+use nodedb_physical::physical_plan::QueryOp;
 
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::join::{
-    HashJoinParams, JoinParams, NestedLoopJoinParams, ShuffleJoinInputs, SortMergeJoinParams,
-    lateral::{LateralLoopParams, LateralTopKParams},
+use crate::data::executor::handlers::{
+    aggregate::exec::AggregateExecInputs,
+    facet::FacetCountsParams,
+    join::{
+        HashJoinParams, JoinParams, NestedLoopJoinParams, ShuffleJoinInputs, SortMergeJoinParams,
+    },
+    provider_scan::ProviderScanParams,
+    recursive::RecursiveScanParams,
+    recursive_value::RecursiveValueParams,
 };
 use crate::data::executor::task::ExecutionTask;
+use crate::util::row_rename::{group_key_renames, rename_row_keys};
+
+pub(super) fn coordinator_only_error(msg: &str) -> ErrorCode {
+    ErrorCode::Internal { detail: msg.into() }
+}
 
 impl CoreLoop {
     pub(super) fn dispatch_query(
@@ -26,6 +37,7 @@ impl CoreLoop {
                 group_by,
                 aggregates,
                 filters,
+                rls_filters,
                 system_time,
                 having,
                 limit,
@@ -35,39 +47,33 @@ impl CoreLoop {
                 sort_keys,
                 group_key_aliases,
             } => {
-                let response = self.execute_aggregate(
-                    crate::data::executor::handlers::aggregate::exec::AggregateExecInputs {
-                        task,
-                        tid,
-                        collection: collection.as_str(),
-                        input: input.as_deref(),
-                        system_time: *system_time,
-                        group_by,
-                        aggregates,
-                        filters,
-                        having,
-                        limit: *limit,
-                        sub_group_by,
-                        sub_aggregates,
-                        grouping_sets,
-                        sort_keys,
-                    },
-                );
+                let response = self.execute_aggregate(AggregateExecInputs {
+                    task,
+                    tid,
+                    collection: collection.as_str(),
+                    input: input.as_deref(),
+                    system_time: *system_time,
+                    group_by,
+                    aggregates,
+                    filters,
+                    rls_filters,
+                    having,
+                    limit: *limit,
+                    sub_group_by,
+                    sub_aggregates,
+                    grouping_sets,
+                    sort_keys,
+                });
                 // Every aggregate path finalizes, filters, sorts, and cuts
                 // under the keys' row names. The aliases apply to the final
                 // rows, so a derived table or an outer query reads them.
-                let renames = crate::util::row_rename::group_key_renames(
-                    group_by,
-                    group_key_aliases,
-                    aggregates,
-                );
-                if renames.is_empty() || response.status != crate::bridge::envelope::Status::Ok {
+                let renames = group_key_renames(group_by, group_key_aliases, aggregates);
+                if renames.is_empty() || response.status != Status::Ok {
                     return response;
                 }
-                match crate::util::row_rename::rename_row_keys(response.payload.as_bytes(), &renames)
-                {
-                    Ok(payload) => crate::bridge::envelope::Response {
-                        payload: crate::bridge::envelope::Payload::from_vec(payload),
+                match rename_row_keys(response.payload.as_bytes(), &renames) {
+                    Ok(payload) => Response {
+                        payload: Payload::from_vec(payload),
                         ..response
                     },
                     Err(e) => self.response_error(task, e),
@@ -76,10 +82,9 @@ impl CoreLoop {
 
             QueryOp::Exchange(_) => self.response_error(
                 task,
-                crate::bridge::envelope::ErrorCode::Internal {
-                    detail: "Exchange must be resolved by the coordinator before dispatch"
-                        .to_string(),
-                },
+                coordinator_only_error(
+                    "Exchange must be resolved by the coordinator before dispatch",
+                ),
             ),
 
             QueryOp::UnbudgetedScan(inner) => {
@@ -92,25 +97,24 @@ impl CoreLoop {
 
             QueryOp::PostProcess { .. } => self.response_error(
                 task,
-                crate::bridge::envelope::ErrorCode::Internal {
-                    detail: "PostProcess must be resolved by the coordinator (gathered and \
-                             lowered to a ProviderScan) before dispatch"
-                        .to_string(),
-                },
+                coordinator_only_error(
+                    "PostProcess must be resolved by the coordinator (gathered and \
+                     lowered to a ProviderScan) before dispatch",
+                ),
             ),
 
             QueryOp::SetOp { .. } => self.response_error(
                 task,
-                crate::bridge::envelope::ErrorCode::Internal {
-                    detail: "SetOp must be resolved by the coordinator (materialized and \
-                             merged into a ProviderScan) before dispatch"
-                        .to_string(),
-                },
+                coordinator_only_error(
+                    "SetOp must be resolved by the coordinator (materialized and \
+                     merged into a ProviderScan) before dispatch",
+                ),
             ),
 
             QueryOp::ProviderScan {
                 rows,
                 filters,
+                rls_filters,
                 projection,
                 computed_columns,
                 window_functions,
@@ -122,10 +126,11 @@ impl CoreLoop {
                 ..
             } => self.execute_provider_scan(
                 task,
-                crate::data::executor::handlers::provider_scan::ProviderScanParams {
+                ProviderScanParams {
                     rows_bytes: rows,
                     spill_path: spill_path.as_deref(),
                     filters_bytes: filters,
+                    rls_filters_bytes: rls_filters,
                     projection,
                     computed_columns_bytes: computed_columns,
                     window_functions_bytes: window_functions,
@@ -277,6 +282,7 @@ impl CoreLoop {
 
             QueryOp::RecursiveScan {
                 collection,
+                rls_filters,
                 base_filters,
                 recursive_filters,
                 join_link,
@@ -286,9 +292,10 @@ impl CoreLoop {
                 system_time,
             } => self.execute_recursive_scan(
                 task,
-                crate::data::executor::handlers::recursive::RecursiveScanParams {
+                RecursiveScanParams {
                     tid,
                     collection: collection.as_str(),
+                    rls_filters,
                     base_filters,
                     recursive_filters,
                     join_link: join_link.as_ref(),
@@ -309,7 +316,7 @@ impl CoreLoop {
                 distinct,
             } => self.execute_recursive_value(
                 task,
-                crate::data::executor::handlers::recursive_value::RecursiveValueParams {
+                RecursiveValueParams {
                     cte_name,
                     columns,
                     init_exprs,
@@ -323,170 +330,28 @@ impl CoreLoop {
             QueryOp::FacetCounts {
                 collection,
                 filters,
+                rls_filters,
                 fields,
                 limit_per_facet,
                 system_time,
             } => self.execute_facet_counts(
                 task,
-                crate::data::executor::handlers::facet::FacetCountsParams {
+                FacetCountsParams {
                     tid,
                     collection: collection.as_str(),
                     filter_bytes: filters,
+                    rls_bytes: rls_filters,
                     fields,
                     limit_per_facet: *limit_per_facet,
                     system_time,
                 },
             ),
 
-            QueryOp::PartialAggregate {
-                collection,
-                group_by,
-                aggregates,
-                filters,
-                system_time,
-            } => {
-                // This variant still carries plain column-name keys; lift them
-                // to bare-column specs for the shared executor entry point.
-                let group_specs: Vec<GroupKeySpec> = group_by
-                    .iter()
-                    .map(|s| GroupKeySpec::column(s.as_str()))
-                    .collect();
-                self.execute_aggregate(
-                    crate::data::executor::handlers::aggregate::exec::AggregateExecInputs {
-                        task,
-                        tid,
-                        collection: collection.as_str(),
-                        input: None,
-                        system_time: *system_time,
-                        group_by: &group_specs,
-                        aggregates,
-                        filters,
-                        having: &[],
-                        limit: usize::MAX,
-                        sub_group_by: &[],
-                        sub_aggregates: &[],
-                        grouping_sets: &[],
-                        sort_keys: &[],
-                    },
-                )
-            }
-
-            QueryOp::PartialAggregateState {
-                collection,
-                input,
-                group_by,
-                aggregates,
-                filters,
-                system_time,
-            } => self.execute_partial_aggregate_state(
-                crate::data::executor::handlers::aggregate::state_emit::PartialAggregateStateParams {
-                    task,
-                    tid,
-                    collection: collection.as_str(),
-                    input: input.as_deref(),
-                    system_time: *system_time,
-                    group_by,
-                    aggregates,
-                    filters,
-                },
-            ),
-
-            QueryOp::ShuffleAggregateConsume {
-                state_path,
-                group_by,
-                aggregates,
-                having,
-                limit,
-                sort_keys,
-            } => {
-                // This variant still carries plain column-name keys; lift them
-                // to bare-column specs for the consumer's merge + finalize.
-                let group_specs: Vec<GroupKeySpec> = group_by
-                    .iter()
-                    .map(|s| GroupKeySpec::column(s.as_str()))
-                    .collect();
-                self.execute_shuffle_aggregate(
-                    crate::data::executor::handlers::aggregate::shuffle_merge::ShuffleAggregateParams {
-                        task,
-                        state_path,
-                        group_by: &group_specs,
-                        aggregates,
-                        having,
-                        limit: *limit,
-                        sort_keys,
-                    },
-                )
-            }
-
-            QueryOp::LateralTopK {
-                outer_plan,
-                outer_alias,
-                inner_collection,
-                inner_filters,
-                inner_order_by,
-                inner_limit,
-                inner_computed,
-                correlation_keys,
-                lateral_alias,
-                projection,
-                join_filters,
-                on_subqueries,
-                left_join,
-                inner_system_time,
-            } => self.execute_lateral_top_k(LateralTopKParams {
-                task,
-                tid,
-                outer_plan,
-                outer_alias,
-                inner_collection: inner_collection.as_str(),
-                inner_filters,
-                inner_order_by,
-                inner_limit: *inner_limit,
-                inner_computed,
-                correlation_keys,
-                lateral_alias,
-                projection,
-                join_filters,
-                on_subqueries,
-                left_join: *left_join,
-                inner_system_time: *inner_system_time,
-            }),
-
-            QueryOp::LateralLoop {
-                outer_plan,
-                outer_alias,
-                inner_collection,
-                inner_filters,
-                inner_order_by,
-                inner_limit,
-                inner_computed,
-                correlation_predicates,
-                lateral_alias,
-                projection,
-                join_filters,
-                on_subqueries,
-                left_join,
-                outer_row_cap,
-                inner_system_time,
-            } => self.execute_lateral_loop(LateralLoopParams {
-                task,
-                tid,
-                outer_plan,
-                outer_alias,
-                inner_collection: inner_collection.as_str(),
-                inner_filters,
-                inner_order_by,
-                inner_limit: *inner_limit,
-                inner_computed,
-                correlation_predicates,
-                lateral_alias,
-                projection,
-                join_filters,
-                on_subqueries,
-                left_join: *left_join,
-                outer_row_cap: *outer_row_cap,
-                inner_system_time: *inner_system_time,
-            }),
+            op @ (QueryOp::PartialAggregate { .. }
+            | QueryOp::PartialAggregateState { .. }
+            | QueryOp::ShuffleAggregateConsume { .. }
+            | QueryOp::LateralTopK { .. }
+            | QueryOp::LateralLoop { .. }) => self.dispatch_query_tail(task, tid, op),
         }
     }
 }

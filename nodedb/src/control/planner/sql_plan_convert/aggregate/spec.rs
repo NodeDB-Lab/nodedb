@@ -442,6 +442,7 @@ pub(in crate::control::planner::sql_plan_convert) fn build_input_sourced_aggrega
             // The child carries its own WHERE / ProviderScan filters; the
             // aggregate node applies none of its own.
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             having: having_bytes,
             limit,

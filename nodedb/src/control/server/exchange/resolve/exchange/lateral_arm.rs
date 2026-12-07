@@ -153,6 +153,7 @@ mod tests {
             outer_alias: "o".into(),
             inner_collection: QualifiedCollection::new(DB, inner),
             inner_filters: Vec::new(),
+            inner_rls_filters: Vec::new(),
             inner_order_by: Vec::new(),
             inner_limit: usize::MAX,
             inner_computed: Vec::new(),
