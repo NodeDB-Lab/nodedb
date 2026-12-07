@@ -68,14 +68,20 @@ pub(crate) fn split_values(s: &str) -> Result<Vec<&str>, String> {
             Mark::Open => depth += 1,
             Mark::Close => depth = depth.saturating_sub(1),
             Mark::Comma if depth == 0 => {
-                pieces.push(&s[start..at]);
+                pieces.push(
+                    s.get(start..at)
+                        .ok_or_else(|| "malformed VALUES list bounds".to_string())?,
+                );
                 start = at + 1;
             }
             Mark::Comma | Mark::Other => {}
         }
     }
     if start < s.len() {
-        pieces.push(&s[start..]);
+        pieces.push(
+            s.get(start..)
+                .ok_or_else(|| "malformed VALUES list tail".to_string())?,
+        );
     }
     Ok(pieces)
 }
@@ -96,7 +102,10 @@ pub(crate) fn split_value_tuples(s: &str) -> Result<Vec<&str>, String> {
                 Mark::Close => {
                     depth -= 1;
                     if depth == 0 {
-                        tuples.push(&s[open_at + 1..at]);
+                        tuples.push(
+                            s.get(open_at + 1..at)
+                                .ok_or_else(|| "malformed VALUES tuple bounds".to_string())?,
+                        );
                         expect_comma = true;
                     }
                 }
@@ -106,14 +115,20 @@ pub(crate) fn split_value_tuples(s: &str) -> Result<Vec<&str>, String> {
         }
         match mark {
             Mark::Comma if expect_comma => expect_comma = false,
-            Mark::Open if !expect_comma && s[at..].starts_with('(') => {
+            Mark::Open
+                if !expect_comma && s.get(at..).is_some_and(|rest| rest.starts_with('(')) =>
+            {
                 depth = 1;
                 open_at = at;
             }
             _ => {
                 return Err(format!(
                     "unexpected text in VALUES list at '{}'",
-                    s[at..].chars().take(24).collect::<String>()
+                    s.get(at..)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(24)
+                        .collect::<String>()
                 ));
             }
         }

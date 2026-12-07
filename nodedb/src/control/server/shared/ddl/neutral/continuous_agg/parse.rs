@@ -195,11 +195,15 @@ fn parse_single_aggregate(s: &str) -> Result<AggregateExpr, DdlError> {
     // The function word is matched against a fixed set, so it lowercases as a
     // keyword. The first argument names a column, or `*` for `count(*)`. The
     // sketch functions take a second, numeric argument.
-    let func_name = func_part[..open].trim().to_lowercase();
-    let args: Vec<&str> = func_part[open + 1..close]
-        .split(',')
-        .map(str::trim)
-        .collect();
+    let func_name = func_part
+        .get(..open)
+        .ok_or_else(|| err("42601", format!("expected function(column) syntax: {s}")))?
+        .trim()
+        .to_lowercase();
+    let args_inner = func_part
+        .get(open + 1..close)
+        .ok_or_else(|| err("42601", format!("expected function(column) syntax: {s}")))?;
+    let args: Vec<&str> = args_inner.split(',').map(str::trim).collect();
     let col_name = parse_ident_or_wildcard_token(args.first().copied().unwrap_or_default())?;
     let arity = |expected: usize| {
         if args.len() == expected {

@@ -34,7 +34,7 @@ pub async fn estimate_count(
     // Parse: SELECT ESTIMATE_COUNT('collection', 'field')
     let inner = sql
         .find('(')
-        .and_then(|start| sql.rfind(')').map(|end| &sql[start + 1..end]));
+        .and_then(|start| sql.rfind(')').and_then(|end| sql.get(start + 1..end)));
     if let Some(args_str) = inner {
         let args: Vec<&str> = args_str
             .split(',')

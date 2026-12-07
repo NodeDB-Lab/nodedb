@@ -33,14 +33,17 @@ pub fn execute_chunk_text(sql: &str) -> Result<Vec<DdlResult>, DdlError> {
     let fn_pos = find_ascii_case_insensitive(sql, "NDB_CHUNK_TEXT(")
         .ok_or_else(|| err("42601", "expected NDB_CHUNK_TEXT(...)"))?;
     let paren_start = fn_pos
-        + sql[fn_pos..]
-            .find('(')
+        + sql
+            .get(fn_pos..)
+            .and_then(|s| s.find('('))
             .ok_or_else(|| err("42601", "expected NDB_CHUNK_TEXT(...)"))?;
     let paren_end = sql
         .rfind(')')
         .ok_or_else(|| err("42601", "expected closing ) for NDB_CHUNK_TEXT"))?;
 
-    let inner = &sql[paren_start + 1..paren_end];
+    let inner = sql
+        .get(paren_start + 1..paren_end)
+        .ok_or_else(|| err("42601", "expected closing ) for NDB_CHUNK_TEXT"))?;
 
     // Parse named or positional arguments.
     let mut text_val = String::new();
