@@ -57,7 +57,7 @@ pub fn collection_constraints(stored: &StoredCollection) -> Vec<Constraint> {
     match typed_schema_columns(&stored.collection_type) {
         Some(columns) => {
             for col in columns {
-                if !col.nullable {
+                if !col.nullable && !col.primary_key {
                     out.push(not_null(&names, &col.name));
                 }
             }
@@ -66,7 +66,7 @@ pub fn collection_constraints(stored: &StoredCollection) -> Vec<Constraint> {
             for (name, type_str) in &stored.fields {
                 let (_, is_pk, is_not_null, _) =
                     nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_str);
-                if is_not_null || is_pk {
+                if is_not_null && !is_pk {
                     out.push(not_null(&names, name));
                 }
             }
@@ -201,10 +201,11 @@ mod tests {
     }
 
     #[test]
-    fn primary_key_column_yields_notnull() {
+    fn primary_key_column_omits_notnull_for_crdt_deltas() {
         let schema = StrictSchema {
             columns: vec![
                 ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+                ColumnDef::required("title", ColumnType::String),
                 ColumnDef::nullable("note", ColumnType::String),
             ],
             version: 1,
@@ -215,7 +216,7 @@ mod tests {
         c.collection_type = CollectionType::strict(schema);
         let got = collection_constraints(&c);
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].name, "rows_id_notnull");
+        assert_eq!(got[0].name, "rows_title_notnull");
         assert_eq!(got[0].kind, ConstraintKind::NotNull);
     }
 
