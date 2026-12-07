@@ -73,7 +73,7 @@ pub(super) async fn try_string(
     if upper == "SHOW ROLES" || upper.starts_with("SHOW ROLES ") {
         return Some(inspect::show_roles(state, identity));
     }
-    if upper.starts_with("SHOW SESSION") && !upper.starts_with("SHOW SESSIONS") {
+    if upper.starts_with("SHOW SESSION") && !session_admin::matches_show_sessions(upper) {
         return Some(inspect::show_session(identity));
     }
     if upper.starts_with("EXPORT AUDIT") {
@@ -161,9 +161,8 @@ pub(super) async fn try_string(
     // the observability `SHOW SESSION` prefix below); the
     // `SHOW SESSION` guard below already excludes `SHOW SESSIONS` explicitly,
     // so the two never race regardless of which is checked first.
-    if upper.starts_with("SHOW SESSIONS") {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        return Some(session_admin::show_sessions(state, identity, &parts));
+    if session_admin::matches_show_sessions(upper) {
+        return Some(session_admin::show_sessions(state, identity, sql));
     }
     if upper.starts_with("KILL SESSION ") {
         let parts: Vec<&str> = sql.split_whitespace().collect();

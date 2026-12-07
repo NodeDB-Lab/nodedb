@@ -65,17 +65,34 @@ pub(crate) const SHOW_SESSIONS_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::new("token_expires_in_secs", DdlColType::Text),
 ];
 
-/// SHOW SESSIONS
+/// Whether trimmed, uppercased SQL is a `SHOW SESSIONS` command.
+pub(crate) fn matches_show_sessions(upper: &str) -> bool {
+    let Some(rest) = upper.strip_prefix("SHOW") else {
+        return false;
+    };
+    let Some(after_ws) = rest.strip_prefix(char::is_whitespace) else {
+        return false;
+    };
+    let Some(tail) = after_ws.trim_start().strip_prefix("SESSIONS") else {
+        return false;
+    };
+    tail.is_empty() || tail.starts_with(';') || tail.starts_with(char::is_whitespace)
+}
+
+/// SHOW SESSIONS [IN|FOR DATABASE <db>] [IN|FOR TENANT <tenant>] [FOR [AUTH] USER <user>] [WHERE <expr>] [LIMIT <n>]
 pub fn show_sessions(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
-    _parts: &[&str],
+    sql: &str,
 ) -> Result<Vec<DdlResult>, DdlError> {
     if !identity.is_superuser {
         return Err(err("42501", "permission denied: requires superuser"));
     }
 
-    let sessions = state.session_registry.list_all();
+    let spec = super::session_filter::parse_query(sql)?;
+    let filter = super::session_filter::resolve_filter(state, spec)?;
+    let sessions =
+        super::session_filter::apply_filter(state, &filter, state.session_registry.list_all())?;
 
     let columns = ColumnSpec::names(SHOW_SESSIONS_COLUMNS);
 
