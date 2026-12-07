@@ -30,6 +30,11 @@ impl Drop for Subscription {
 }
 
 impl Subscription {
+    /// Database filter associated with this subscription, if scoped to one database.
+    pub fn database_filter(&self) -> Option<DatabaseId> {
+        self.database_filter
+    }
+
     /// The cursor a consumer of this subscription starts from.
     pub fn start_cursor(&self) -> &ChangeCursor {
         &self.start

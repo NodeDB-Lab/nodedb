@@ -305,8 +305,18 @@ impl NodeDbPgHandler {
 
         // ── Special query forms ───────────────────────────────────────
 
-        if upper.starts_with("LIVE SELECT ") {
-            return self.handle_live_select(identity, session_id, sql_trimmed);
+        if sql_trimmed
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"LIVE"))
+            && sql_trimmed[4..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == ';')
+        {
+            return self
+                .handle_live_select(identity, session_id, sql_trimmed)
+                .await;
         }
 
         // ── LISTEN / NOTIFY / UNLISTEN ────────────────────────────────

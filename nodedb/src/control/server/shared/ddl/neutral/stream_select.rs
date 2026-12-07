@@ -15,14 +15,13 @@
 //! short-circuit on `ConsumeError::BufferEmpty`, and the column layout are
 //! run here. The result is the protocol-neutral [`DdlResult`] / [`DdlError`].
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value as JsonValue};
 use sonic_rs;
 
-use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::identity::{AuthenticatedIdentity, Permission};
-use crate::control::security::request_scope::RequestAuthScope;
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::types::ShapedRows;
-use crate::control::server::shared::authorization::authorize_collection;
 use crate::control::server::shared::ddl::sql_parse::{parse_ident_token, parse_stream_ident_token};
 use crate::control::state::SharedState;
 use crate::event::cdc::CdcSubscriberScope;
@@ -30,6 +29,7 @@ use crate::event::cdc::consume::{ConsumeError, ConsumeParams, consume_stream};
 use crate::types::DatabaseId;
 
 use super::super::result::{DdlError, DdlResult};
+use super::change_read_gate;
 
 fn err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -86,40 +86,17 @@ pub async fn select_from_stream(
         }
     }
 
-    // A change stream's events are protected by Read access to its source
-    // collection. Resolve it in the selected database and caller tenant before
-    // consumption can be forwarded to a remote partition. `topic:` names have
-    // no source collection and intentionally retain their existing semantics.
-    if let Some(topic_name) = stream_name.strip_prefix("topic:") {
-        let emitter = ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
-        authorize_collection(
-            identity,
-            database_id,
-            &format!("topic:{topic_name}"),
-            Permission::Read,
-            &state.permissions,
-            &state.roles,
-            &emitter,
-        )
-        .map_err(crate::Error::from)
-        .map_err(|error| err("42501", error.to_string()))?;
-    } else if let Some(stream_def) = state
-        .stream_registry
-        .get(database_id, tenant_id, &stream_name)
-    {
-        let emitter = ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
-        authorize_collection(
-            identity,
-            database_id,
-            &stream_def.collection,
-            Permission::Read,
-            &state.permissions,
-            &state.roles,
-            &emitter,
-        )
-        .map_err(crate::Error::from)
-        .map_err(|error| err("42501", error.to_string()))?;
-    }
+    // Authorize database + Read grant + RLS + permission tree + PK redaction
+    // before buffer/remote consume. Any permission-cache guard is dropped inside
+    // `gate_change_stream_target` before returning, never held across `.await`.
+    let subscriber_roles = change_read_gate::gate_change_stream_target(
+        state,
+        identity,
+        database_id,
+        &stream_name,
+        "SELECT * FROM STREAM",
+    )
+    .await?;
 
     let consume_params = ConsumeParams {
         database_id,
@@ -160,17 +137,27 @@ pub async fn select_from_stream(
         }
     };
 
+    if !stream_name.starts_with("topic:") && !result.events.is_empty() {
+        let mut checked = HashSet::new();
+        for event in &result.events {
+            if checked.insert(event.collection.clone()) {
+                change_read_gate::gate_change_collection(
+                    state,
+                    identity,
+                    database_id,
+                    &event.collection,
+                    "SELECT * FROM STREAM",
+                )
+                .await?;
+            }
+        }
+    }
+
     // A stream event carries the written row, so the caller's column
     // redaction rules apply to it exactly as they do to a SELECT of the
     // source collection. The reader here is the authenticated caller, so the
     // scope is its own resolved roles rather than the subscription's.
-    let mut subscriber = CdcSubscriberScope::new(
-        identity.tenant_id,
-        RequestAuthScope::for_database(identity, state.auth_stores(), database_id)?
-            .auth()
-            .roles
-            .clone(),
-    );
+    let mut subscriber = CdcSubscriberScope::new(identity.tenant_id, subscriber_roles);
     subscriber.retain_deliverable(&state.redaction, &mut result.events);
 
     let columns = result_columns();

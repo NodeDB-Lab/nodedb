@@ -384,3 +384,161 @@ async fn ws_query_rejects_collection_without_permission() {
         "WebSocket collection read without a PermissionStore grant",
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ws_live_halts_when_role_is_revoked_or_read_policy_is_added() {
+    let srv = TestServer::start().await;
+    srv.exec(
+        "CREATE COLLECTION ws_halt_docs (id TEXT PRIMARY KEY, owner TEXT) \
+         WITH (engine='document_strict')",
+    )
+    .await
+    .expect("create ws_halt_docs");
+    let username = "ws_live_revoke_reader";
+    let token = create_ws_api_key_with_roles(
+        &srv.shared,
+        username,
+        TenantId::new(1),
+        vec![Role::ReadOnly],
+    );
+    let endpoint = start_authenticated_ws(Arc::clone(&srv.shared)).await;
+    let baseline_subs = srv.shared.change_stream.subscriber_count();
+
+    // Subscribe to LIVE SELECT while authorized.
+    let mut ws = connect_authenticated_ws(&endpoint, &token).await;
+    ws.send(Message::Text(
+        serde_json::json!({
+            "id": 1,
+            "method": "live",
+            "params": {"sql": "LIVE SELECT * FROM ws_halt_docs"}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send LIVE SELECT");
+    let ack = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("ack timeout")
+        .expect("stream ended")
+        .expect("ws frame");
+    let Message::Text(ack_text) = ack else {
+        panic!("expected text ack, got {ack:?}");
+    };
+    let ack_json: serde_json::Value = sonic_rs::from_str(&ack_text).expect("json");
+    assert!(
+        ack_json.get("result").is_some(),
+        "expected LIVE SELECT ack, got: {ack_json}"
+    );
+
+    srv.exec("INSERT INTO ws_halt_docs (id, owner) VALUES ('before-revoke', 'alice')")
+        .await
+        .expect("insert before-revoke");
+    let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("live delivery timeout")
+        .expect("stream ended")
+        .expect("ws frame");
+    let Message::Text(first_text) = first else {
+        panic!("expected text frame, got {first:?}");
+    };
+    let first_json: serde_json::Value = sonic_rs::from_str(&first_text).expect("json");
+    assert_eq!(first_json["method"], "live");
+    assert_eq!(first_json["params"]["document_id"], "before-revoke");
+
+    // Revoke read role while LIVE SELECT stays open, then write another row.
+    srv.shared
+        .credentials
+        .update_roles(username, vec![Role::Custom("revoked_role".into())])
+        .expect("revoke ReadOnly role");
+    srv.exec("INSERT INTO ws_halt_docs (id, owner) VALUES ('after-revoke', 'alice')")
+        .await
+        .expect("insert after-revoke");
+
+    let halted = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("halted error frame timeout")
+        .expect("stream ended")
+        .expect("ws frame");
+    let Message::Text(halted_text) = halted else {
+        panic!("expected text error frame, got {halted:?}");
+    };
+    let halted_json: serde_json::Value = sonic_rs::from_str(&halted_text).expect("json");
+    assert_eq!(
+        halted_json["method"], "error",
+        "role revocation must emit error frame and halt feed: {halted_json}"
+    );
+    assert_eq!(halted_json["params"]["sqlstate"], "42501");
+
+    for _ in 0..40 {
+        if srv.shared.change_stream.subscriber_count() == baseline_subs {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        srv.shared.change_stream.subscriber_count(),
+        baseline_subs,
+        "halted WS LIVE subscription must drop cleanly"
+    );
+
+    // Restore ReadOnly role and test halting when a read RLS policy is added.
+    srv.shared
+        .credentials
+        .update_roles(username, vec![Role::ReadOnly])
+        .expect("restore ReadOnly role");
+    ws.send(Message::Text(
+        serde_json::json!({
+            "id": 2,
+            "method": "live",
+            "params": {"sql": "LIVE SELECT * FROM ws_halt_docs"}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("re-subscribe LIVE SELECT");
+    let ack2 = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("ack2 timeout")
+        .expect("stream ended")
+        .expect("ws frame");
+    let Message::Text(ack2_text) = ack2 else {
+        panic!("expected text ack2, got {ack2:?}");
+    };
+    let ack2_json: serde_json::Value = sonic_rs::from_str(&ack2_text).expect("json");
+    assert!(ack2_json.get("result").is_some(), "{ack2_json}");
+
+    srv.exec(
+        "CREATE RLS POLICY ws_halt_rls ON ws_halt_docs FOR READ \
+         USING (owner = $auth.username)",
+    )
+    .await
+    .expect("create ws_halt_rls");
+    srv.exec("INSERT INTO ws_halt_docs (id, owner) VALUES ('after-rls', 'alice')")
+        .await
+        .expect("insert after-rls");
+
+    let halted_rls = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("RLS halted error frame timeout")
+        .expect("stream ended")
+        .expect("ws frame");
+    let Message::Text(halted_rls_text) = halted_rls else {
+        panic!("expected text RLS error frame, got {halted_rls:?}");
+    };
+    let halted_rls_json: serde_json::Value = sonic_rs::from_str(&halted_rls_text).expect("json");
+    assert_eq!(
+        halted_rls_json["method"], "error",
+        "late read RLS policy must emit error frame and halt feed: {halted_rls_json}"
+    );
+    assert_eq!(halted_rls_json["params"]["sqlstate"], "0A000");
+
+    for _ in 0..40 {
+        if srv.shared.change_stream.subscriber_count() == baseline_subs {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(srv.shared.change_stream.subscriber_count(), baseline_subs);
+}
