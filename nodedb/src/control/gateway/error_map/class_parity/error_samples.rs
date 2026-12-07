@@ -388,6 +388,7 @@ pub(crate) fn error_samples() -> Vec<crate::Error> {
         E::CrossShardInExplicitTransaction,
         E::SequencerUnavailable,
         E::SessionCapExceeded { cap: 8 },
+        E::UserConnectionCapExceeded { cap: 2 },
         E::SessionIdleTimeout,
         E::SessionTokenExpired,
         E::SessionKilledByAdmin,

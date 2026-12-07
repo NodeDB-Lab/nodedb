@@ -341,4 +341,37 @@ mod tests {
              still apply after threading the configured RateLimitConfig"
         );
     }
+
+    #[test]
+    fn configured_max_connections_per_user_is_wired_into_session_registry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_config = crate::config::auth::AuthConfig {
+            max_connections_per_user: 2,
+            ..Default::default()
+        };
+        let state = open_with_auth_config(dir.path(), &auth_config);
+        assert_eq!(state.session_registry.per_user_cap(), 2);
+
+        let params = crate::control::security::sessions::SessionParams {
+            user_id: 7,
+            username: "alice".to_string(),
+            db_user: "alice".to_string(),
+            peer_addr: "127.0.0.1:1".to_string(),
+            protocol: "pgwire".to_string(),
+            auth_method: "scram_sha_256".to_string(),
+            tenant_id: 1,
+            credential_version: 0,
+            current_database: None,
+            token_expiry_ms: None,
+            api_key_id: None,
+        };
+        state.session_registry.register("s1", &params).expect("s1");
+        state.session_registry.register("s2", &params).expect("s2");
+        let err = state
+            .session_registry
+            .register("s3", &params)
+            .expect_err("3rd connection for user exceeds configured cap=2");
+        assert!(err.is_per_user());
+        assert_eq!(err.cap, 2);
+    }
 }

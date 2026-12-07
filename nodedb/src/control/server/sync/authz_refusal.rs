@@ -180,6 +180,7 @@ pub(super) fn deterministic_refusal(
         | crate::Error::SequencerUnavailable
         | crate::Error::CrossShardInExplicitTransaction
         | crate::Error::SessionCapExceeded { .. }
+        | crate::Error::UserConnectionCapExceeded { .. }
         | crate::Error::SessionIdleTimeout
         | crate::Error::SessionTokenExpired
         | crate::Error::SessionKilledByAdmin
