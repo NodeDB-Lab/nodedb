@@ -230,12 +230,20 @@ impl SimpleQueryHandler for NodeDbPgHandler {
             session_id,
         );
 
-        // Drain pending LIVE SELECT notifications and send as pgwire
-        // async NotificationResponse messages. This is the standard
-        // PostgreSQL notification delivery model: notifications are
-        // delivered between queries.
+        // Re-check identity/policy/redaction gates and drain pending LIVE SELECT
+        // notifications as pgwire async NotificationResponse messages.
         if self.sessions.has_live_subscriptions(session_id) {
-            let notifications = self.sessions.drain_live_notifications(session_id);
+            let (notifications, halted_channels) = self
+                .drain_authorized_live_notifications(&identity, session_id)
+                .await;
+            for channel in halted_channels {
+                let notice = super::super::super::types::notice_warning(&format!(
+                    "LIVE SELECT subscription on channel '{channel}' halted: authorization or policy changed"
+                ));
+                let _ = client
+                    .send(PgWireBackendMessage::NoticeResponse(notice))
+                    .await;
+            }
             for (channel, payload) in notifications {
                 let notification = pgwire::messages::response::NotificationResponse::new(
                     0, // backend PID (not meaningful for NodeDB)

@@ -7,6 +7,8 @@
 //! Returns a JSON batch of events from the stream buffer, starting after
 //! the consumer group's committed offsets. Does NOT auto-commit.
 
+use std::collections::HashSet;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -14,13 +16,13 @@ use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 
 use super::super::admission::admit;
-use super::super::auth::{ApiError, AppState, ResolvedIdentity};
+use super::super::auth::{AppState, ResolvedIdentity};
 use super::super::peer::PeerAddr;
 use super::query::{DatabaseQueryParam, resolve_database_id};
-use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::identity::Permission;
-use crate::control::security::request_scope::RequestAuthScope;
-use crate::control::server::shared::authorization::authorize_collection;
+use super::result_shape::ddl_error_to_api;
+use crate::control::server::shared::ddl::neutral::change_read_gate::{
+    gate_change_collection, gate_change_stream_target,
+};
 use crate::event::cdc::CdcSubscriberScope;
 use crate::event::cdc::consume::{ConsumeError, ConsumeParams, ConsumeResult, consume_stream};
 
@@ -122,42 +124,21 @@ pub async fn poll_stream(
     let limit = params.limit.unwrap_or(100).min(10_000);
     let stream_name = stream_name.to_lowercase();
 
-    // A change stream exposes events from its source collection. Resolve the
-    // definition in the caller's selected database and tenant before either a
-    // local consume or remote forwarding can expose those events. Durable
-    // topics are protected by the corresponding logical topic resource.
-    if let Some(topic_name) = stream_name.strip_prefix("topic:") {
-        let emitter = ArcAuditEmitter(std::sync::Arc::clone(&state.shared.audit));
-        if let Err(error) = authorize_collection(
-            &identity.0,
-            database_id,
-            &format!("topic:{topic_name}"),
-            Permission::Read,
-            &state.shared.permissions,
-            &state.shared.roles,
-            &emitter,
-        ) {
-            return ApiError::from(crate::Error::from(error)).into_response();
-        }
-    } else if let Some(stream_def) =
-        state
-            .shared
-            .stream_registry
-            .get(database_id, tenant_id, &stream_name)
+    // Gate database access, Read permission, RLS, permission tree, and PK
+    // redaction before buffer or remote consumption. All read guards are
+    // dropped inside `gate_change_stream_target` before `.await`.
+    let subscriber_roles = match gate_change_stream_target(
+        &state.shared,
+        &identity.0,
+        database_id,
+        &stream_name,
+        "change stream poll",
+    )
+    .await
     {
-        let emitter = ArcAuditEmitter(std::sync::Arc::clone(&state.shared.audit));
-        if let Err(error) = authorize_collection(
-            &identity.0,
-            database_id,
-            &stream_def.collection,
-            Permission::Read,
-            &state.shared.permissions,
-            &state.shared.roles,
-            &emitter,
-        ) {
-            return ApiError::from(crate::Error::from(error)).into_response();
-        }
-    }
+        Ok(roles) => roles,
+        Err(err) => return ddl_error_to_api(err).into_response(),
+    };
 
     let consume_params = ConsumeParams {
         database_id,
@@ -212,16 +193,26 @@ pub async fn poll_stream(
         }
     };
 
+    if !stream_name.starts_with("topic:") && !result.events.is_empty() {
+        let mut checked = HashSet::new();
+        for event in &result.events {
+            if checked.insert(event.collection.clone())
+                && let Err(err) = gate_change_collection(
+                    &state.shared,
+                    &identity.0,
+                    database_id,
+                    &event.collection,
+                    "change stream poll",
+                )
+                .await
+            {
+                return ddl_error_to_api(err).into_response();
+            }
+        }
+    }
+
     // Events carry the written row, so the poller's column redaction rules
     // apply to them exactly as they do to a SELECT of the source collection.
-    let subscriber_roles = match RequestAuthScope::for_database(
-        &identity.0,
-        state.shared.auth_stores(),
-        database_id,
-    ) {
-        Ok(scope) => scope.auth().roles.clone(),
-        Err(error) => return ApiError::from(error).into_response(),
-    };
     let mut subscriber = CdcSubscriberScope::new(identity.tenant_id(), subscriber_roles);
     subscriber.retain_deliverable(&state.shared.redaction, &mut result.events);
 

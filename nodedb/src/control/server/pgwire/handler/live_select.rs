@@ -1,77 +1,50 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! `LIVE SELECT` — create a change-stream subscription bound to the
+//! `LIVE SELECT` — create and gate change-stream subscriptions bound to the
 //! current pgwire session.
 
 use std::sync::Arc;
 
 use pgwire::api::results::{DataRowEncoder, QueryResponse, Response};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::PgWireResult;
 
-use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::identity::{AuthenticatedIdentity, Permission};
-use crate::control::server::shared::authorization::authorize_collection;
+use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::pgwire::ddl_encode::ddl_results_to_pgwire;
+use crate::control::server::pgwire::types::wire_type::TEXT_RESULTS;
+use crate::control::server::shared::ddl::neutral::change_read_gate::{
+    current_delivery_identity, gate_change_collection, gate_change_wildcard,
+};
+use crate::control::server::shared::ddl::neutral::live_select::subscribe_live_select;
 use crate::control::server::shared::session::SessionId;
 
 use super::super::types::text_field;
-use super::auth::pgwire_authorization_error;
 use super::core::NodeDbPgHandler;
 
 impl NodeDbPgHandler {
-    /// Handle `LIVE SELECT`: subscribe to the collection's change stream
-    /// and return a single-row description of the new subscription.
-    pub(super) fn handle_live_select(
+    /// Handle `LIVE SELECT`: parse via `nodedb-sql`, gate against RBAC / RLS /
+    /// permission trees / redacted primary keys, subscribe to the collection's
+    /// change stream, and return a single-row description.
+    pub(super) async fn handle_live_select(
         &self,
         identity: &AuthenticatedIdentity,
         session_id: SessionId,
         sql: &str,
     ) -> PgWireResult<Vec<Response>> {
-        let coll_token =
-            crate::control::server::shared::ddl::sql_parse::extract_collection_token_after(
-                sql, " FROM ",
-            )
-            .ok_or_else(|| {
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
-                    "42601".to_owned(),
-                    "syntax: LIVE SELECT [*|fields] FROM <collection> [WHERE ...]".to_owned(),
-                )))
-            })?;
-        let coll_name = nodedb_sql::reserved::check_identifier(coll_token).map_err(|error| {
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "42602".to_owned(),
-                error.to_string(),
-            )))
-        })?;
-
         let database_id = self
             .sessions
             .get_current_database(session_id)
             .unwrap_or(crate::types::DatabaseId::DEFAULT);
-        let emitter = ArcAuditEmitter(Arc::clone(&self.state.audit));
-        authorize_collection(
-            identity,
-            database_id,
-            &coll_name,
-            Permission::Read,
-            &self.state.permissions,
-            &self.state.roles,
-            &emitter,
-        )
-        .map_err(pgwire_authorization_error)?;
 
-        let tenant_id = identity.tenant_id;
-        let sub = self.state.change_stream.subscribe_in_database(
-            Some(coll_name.clone()),
-            Some(tenant_id),
-            database_id,
-        );
-        let sub_id = sub.id;
-        let channel = format!("live_{coll_name}");
+        let live = match subscribe_live_select(&self.state, identity, database_id, sql).await {
+            Ok(live) => live,
+            Err(err) => return ddl_results_to_pgwire(Err(err), &TEXT_RESULTS),
+        };
 
+        let sub_id = live.subscription_id;
+        let channel = live.channel;
+        let coll_name = live.collection;
         self.sessions
-            .add_live_subscription(session_id, channel.clone(), sub);
+            .add_live_subscription(session_id, channel.clone(), live.subscription);
 
         tracing::info!(
             sub_id,
@@ -97,5 +70,63 @@ impl NodeDbPgHandler {
             schema,
             stream::iter(vec![Ok(row)]),
         ))])
+    }
+
+    /// Re-check authorization, identity validity, policies, permission trees,
+    /// and primary-key redaction before draining pending LIVE notifications.
+    ///
+    /// Disallowed subscriptions are dropped from `SessionStore` before draining
+    /// so buffered events are never delivered after a revocation or policy
+    /// change. Never holds `SessionStore` or `permission_cache` locks across
+    /// `.await`.
+    pub(super) async fn drain_authorized_live_notifications(
+        &self,
+        identity: &AuthenticatedIdentity,
+        session_id: SessionId,
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        let targets = self.sessions.live_subscription_targets(session_id);
+        if targets.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let current = current_delivery_identity(&self.state, identity);
+        let mut disallowed = Vec::new();
+        match current {
+            None => disallowed = targets,
+            Some(ref current_identity) => {
+                for (database_id, collection) in targets {
+                    let allowed = if collection.is_empty() {
+                        gate_change_wildcard(
+                            &self.state,
+                            current_identity,
+                            database_id,
+                            "LIVE SELECT",
+                        )
+                        .await
+                    } else {
+                        gate_change_collection(
+                            &self.state,
+                            current_identity,
+                            database_id,
+                            &collection,
+                            "LIVE SELECT",
+                        )
+                        .await
+                    };
+                    if allowed.is_err() {
+                        disallowed.push((database_id, collection));
+                    }
+                }
+            }
+        }
+
+        let halted_channels = if disallowed.is_empty() {
+            Vec::new()
+        } else {
+            self.sessions
+                .remove_live_subscriptions_for(session_id, &disallowed)
+        };
+        let notifications = self.sessions.drain_live_notifications(session_id);
+        (notifications, halted_channels)
     }
 }

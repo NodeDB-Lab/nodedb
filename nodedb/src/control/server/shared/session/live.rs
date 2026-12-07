@@ -14,6 +14,8 @@ const LIVE_RESET_REQUIRED_CONTINUITY: &str = "RESET_REQUIRED:continuity";
 /// the continuity contract explicit and prevents accidental tuple-field swaps.
 pub struct LiveSubscription {
     pub channel: String,
+    pub database_id: crate::types::DatabaseId,
+    pub collection: String,
     pub subscription: Subscription,
     cursor: ChangeCursor,
 }
@@ -21,8 +23,14 @@ pub struct LiveSubscription {
 impl LiveSubscription {
     fn new(channel: String, subscription: Subscription) -> Self {
         let cursor = subscription.start_cursor().clone();
+        let database_id = subscription
+            .database_filter()
+            .unwrap_or(crate::types::DatabaseId::DEFAULT);
+        let collection = subscription.collection_filter.clone().unwrap_or_default();
         Self {
             channel,
+            database_id,
+            collection,
             subscription,
             cursor,
         }
@@ -151,6 +159,55 @@ impl SessionStore {
     pub fn has_live_subscriptions(&self, addr: impl Into<SessionId>) -> bool {
         self.read_session(addr, |s| !s.live_subscriptions.is_empty())
             .unwrap_or(false)
+    }
+
+    /// Unique `(database_id, collection)` targets of all active LIVE SELECT
+    /// subscriptions for a connection. Releases the session lock immediately so
+    /// callers can run async authorization checks without holding any guard.
+    pub fn live_subscription_targets(
+        &self,
+        addr: impl Into<SessionId>,
+    ) -> Vec<(crate::types::DatabaseId, String)> {
+        self.read_session(addr, |s| {
+            let mut targets = Vec::with_capacity(s.live_subscriptions.len());
+            for live in &s.live_subscriptions {
+                let target = (live.database_id, live.collection.clone());
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+            targets
+        })
+        .unwrap_or_default()
+    }
+
+    /// Remove and drop all LIVE SELECT subscriptions matching `disallowed`
+    /// `(database_id, collection)` pairs, returning their channel names.
+    pub fn remove_live_subscriptions_for(
+        &self,
+        addr: impl Into<SessionId>,
+        disallowed: &[(crate::types::DatabaseId, String)],
+    ) -> Vec<String> {
+        self.write_session(addr, |session| {
+            let mut removed_channels = Vec::new();
+            let mut index = 0;
+            while index < session.live_subscriptions.len() {
+                let is_disallowed = {
+                    let live = &session.live_subscriptions[index];
+                    disallowed
+                        .iter()
+                        .any(|(db, coll)| *db == live.database_id && *coll == live.collection)
+                };
+                if is_disallowed {
+                    let removed = session.live_subscriptions.remove(index);
+                    removed_channels.push(removed.channel);
+                } else {
+                    index += 1;
+                }
+            }
+            removed_channels
+        })
+        .unwrap_or_default()
     }
 }
 

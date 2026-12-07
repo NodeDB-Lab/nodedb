@@ -358,3 +358,318 @@ async fn query_stream_rejects_write_without_permission_or_mutation() {
         "NDJSON writes require an explicit write permission before dispatch"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_consumption_refuses_read_rls_permission_tree_and_redacted_pk() {
+    use nodedb::control::security::predicate::{CompareOp, PredicateValue, RlsPredicate};
+    use nodedb::control::security::rls::{PolicyType, RlsPolicy};
+
+    let srv = TestServer::start().await;
+    srv.exec(
+        "CREATE COLLECTION policed_stream_src (id TEXT PRIMARY KEY, owner TEXT, ssn TEXT) \
+         WITH (engine='document_strict')",
+    )
+    .await
+    .expect("create policed_stream_src");
+    srv.exec("CREATE CHANGE STREAM policed_src_stream ON policed_stream_src")
+        .await
+        .expect("create policed_src_stream");
+    srv.exec("CREATE CONSUMER GROUP policed_src_group ON policed_src_stream")
+        .await
+        .expect("create consumer group");
+
+    srv.exec(
+        "CREATE COLLECTION pt_stream_src (id TEXT PRIMARY KEY, title TEXT) \
+         WITH (engine='document_strict')",
+    )
+    .await
+    .expect("create pt_stream_src");
+    srv.exec("CREATE COLLECTION pt_stream_grants")
+        .await
+        .expect("create pt_stream_grants");
+    srv.exec(
+        "ALTER COLLECTION pt_stream_src SET PERMISSION_TREE = '{\
+            \"resource_column\":\"id\",\
+            \"graph_index\":\"pt_stream_tree\",\
+            \"permission_table\":\"pt_stream_grants\"\
+         }'",
+    )
+    .await
+    .expect("set permission tree");
+    srv.exec("CREATE CHANGE STREAM pt_src_stream ON pt_stream_src")
+        .await
+        .expect("create pt_src_stream");
+    srv.exec("CREATE CONSUMER GROUP pt_src_group ON pt_src_stream")
+        .await
+        .expect("create pt_src_group");
+
+    srv.exec("CREATE CHANGE STREAM wild_policed_stream ON *")
+        .await
+        .expect("create wildcard stream");
+    srv.exec("CREATE CONSUMER GROUP wild_policed_group ON wild_policed_stream")
+        .await
+        .expect("create wildcard consumer group");
+
+    srv.shared
+        .rls
+        .create_policy(RlsPolicy {
+            name: "policed_src_read".into(),
+            collection: "policed_stream_src".into(),
+            display_collection: "policed_stream_src".into(),
+            tenant_id: 1,
+            policy_type: PolicyType::Read,
+            compiled_predicate: Some(RlsPredicate::Compare {
+                field: "owner".into(),
+                op: CompareOp::Eq,
+                value: PredicateValue::AuthRef("username".into()),
+            }),
+            mode: Default::default(),
+            on_deny: Default::default(),
+            enabled: true,
+            created_by: "nodedb".into(),
+            created_at: 0,
+        })
+        .expect("install read RLS policy");
+
+    let token = create_api_key(
+        &srv.shared,
+        "http_policy_stream_reader",
+        vec![Role::ReadOnly],
+    );
+    let http = start_authenticated_http(Arc::clone(&srv.shared)).await;
+    let client = reqwest::Client::new();
+
+    for path in [
+        "/v1/streams/policed_src_stream/poll?group=policed_src_group",
+        "/v1/streams/policed_src_stream/events?group=policed_src_group",
+        "/v1/streams/pt_src_stream/poll?group=pt_src_group",
+        "/v1/streams/pt_src_stream/events?group=pt_src_group",
+        "/v1/streams/wild_policed_stream/poll?group=wild_policed_group",
+    ] {
+        let resp = client
+            .get(format!("http://{}{}", http.local_addr, path))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("GET policed stream");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::NOT_IMPLEMENTED,
+            "{path} must return 501 Not Implemented over read RLS/permission tree"
+        );
+    }
+
+    let select_stream_err = post_query(
+        &http,
+        &token,
+        "/v1/query",
+        "SELECT * FROM STREAM policed_src_stream CONSUMER GROUP policed_src_group LIMIT 1",
+    )
+    .await;
+    assert_eq!(
+        select_stream_err.status(),
+        reqwest::StatusCode::NOT_IMPLEMENTED,
+        "SELECT * FROM STREAM over read RLS policy must fail with 501 (0A000)"
+    );
+
+    // Non-PK redaction permits polling, whereas PK redaction refuses with 501.
+    srv.exec(
+        "CREATE COLLECTION pk_redact_stream_src (id TEXT PRIMARY KEY, ssn TEXT) \
+         WITH (engine='document_strict')",
+    )
+    .await
+    .expect("create pk_redact_stream_src");
+    srv.exec("CREATE CHANGE STREAM pk_redact_stream ON pk_redact_stream_src")
+        .await
+        .expect("create pk_redact_stream");
+    srv.exec("CREATE CONSUMER GROUP pk_redact_group ON pk_redact_stream")
+        .await
+        .expect("create pk_redact_group");
+    srv.exec(
+        "CREATE REDACTION POLICY stream_non_pk_mask ON pk_redact_stream_src \
+         FOR ROLE readonly (ssn MASK '***')",
+    )
+    .await
+    .expect("create non-PK mask");
+
+    let ok_poll = client
+        .get(format!(
+            "http://{}/v1/streams/pk_redact_stream/poll?group=pk_redact_group",
+            http.local_addr
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("poll with non-PK redaction");
+    assert_eq!(ok_poll.status(), reqwest::StatusCode::OK);
+
+    srv.exec("DROP REDACTION POLICY ON pk_redact_stream_src FOR ROLE readonly")
+        .await
+        .expect("drop non-PK mask");
+    srv.exec(
+        "CREATE REDACTION POLICY stream_pk_mask ON pk_redact_stream_src \
+         FOR ROLE readonly (id MASK '***')",
+    )
+    .await
+    .expect("create PK mask");
+    let refused_poll = client
+        .get(format!(
+            "http://{}/v1/streams/pk_redact_stream/poll?group=pk_redact_group",
+            http.local_addr
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("poll with PK redaction");
+    assert_eq!(refused_poll.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_cdc_and_stream_sse_feeds_halt_when_read_policy_is_added() {
+    use nodedb::control::change_stream::ReplayStart;
+
+    let srv = TestServer::start().await;
+    srv.exec(
+        "CREATE COLLECTION live_sse_docs (id TEXT PRIMARY KEY, owner TEXT) \
+         WITH (engine='document_strict')",
+    )
+    .await
+    .expect("create live_sse_docs");
+    srv.exec("CREATE CHANGE STREAM live_sse_stream ON live_sse_docs")
+        .await
+        .expect("create live_sse_stream");
+    srv.exec("CREATE CONSUMER GROUP live_sse_group ON live_sse_stream")
+        .await
+        .expect("create live_sse_group");
+    srv.exec("INSERT INTO live_sse_docs (id, owner) VALUES ('first-doc', 'alice')")
+        .await
+        .expect("insert first-doc");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while srv
+        .shared
+        .change_stream
+        .query_changes(
+            TenantId::new(1),
+            Some("live_sse_docs"),
+            ReplayStart::Timestamp(0),
+            1,
+        )
+        .expect("query cdc")
+        .events
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "CDC event not settled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let token = create_api_key(&srv.shared, "sse_live_reader", vec![Role::ReadOnly]);
+    let http = start_authenticated_http(Arc::clone(&srv.shared)).await;
+    let client = reqwest::Client::new();
+
+    // Open CDC SSE stream and verify first-doc replays cleanly.
+    let mut cdc_resp = client
+        .get(format!(
+            "http://{}/v1/cdc/live_sse_docs?since_ms=0",
+            http.local_addr
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("open CDC SSE stream");
+    assert_eq!(cdc_resp.status(), reqwest::StatusCode::OK);
+    let first_cdc = tokio::time::timeout(Duration::from_secs(2), cdc_resp.chunk())
+        .await
+        .expect("CDC initial chunk timeout")
+        .expect("CDC stream error")
+        .expect("CDC stream ended prematurely");
+    let first_cdc_text = std::str::from_utf8(&first_cdc).expect("utf8");
+    assert!(
+        first_cdc_text.contains("first-doc"),
+        "expected first-doc on open CDC SSE: {first_cdc_text}"
+    );
+
+    // Open Stream SSE feed (already has first-doc or catches up cleanly).
+    let mut stream_resp = client
+        .get(format!(
+            "http://{}/v1/streams/live_sse_stream/events?group=live_sse_group",
+            http.local_addr
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("open stream SSE");
+    assert_eq!(stream_resp.status(), reqwest::StatusCode::OK);
+    let first_stream = tokio::time::timeout(Duration::from_secs(3), stream_resp.chunk())
+        .await
+        .expect("stream SSE initial chunk timeout")
+        .expect("stream SSE error")
+        .expect("stream SSE ended prematurely");
+    let first_stream_text = std::str::from_utf8(&first_stream).expect("utf8");
+    assert!(
+        first_stream_text.contains("first-doc"),
+        "expected first-doc on open stream SSE: {first_stream_text}"
+    );
+
+    // Add read RLS policy while both SSE streams stay open, then insert second-doc.
+    srv.exec(
+        "CREATE RLS POLICY live_sse_guard ON live_sse_docs FOR READ \
+         USING (owner = $auth.username)",
+    )
+    .await
+    .expect("create live_sse_guard");
+    srv.exec("INSERT INTO live_sse_docs (id, owner) VALUES ('second-doc', 'alice')")
+        .await
+        .expect("insert second-doc");
+
+    // CDC SSE must halt with an `error` event and never deliver second-doc.
+    let mut cdc_tail = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(Some(bytes)) = cdc_resp.chunk().await {
+            cdc_tail.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    })
+    .await;
+    assert!(
+        cdc_tail.contains("event: error") && !cdc_tail.contains("second-doc"),
+        "open CDC SSE must emit error and halt without leaking second-doc: {cdc_tail}"
+    );
+
+    // Stream SSE must emit `error`, halt, drop its consumer assignment, and not deliver second-doc.
+    let mut stream_tail = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(Some(bytes)) = stream_resp.chunk().await {
+            stream_tail.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    })
+    .await;
+    assert!(
+        stream_tail.contains("event: error") && !stream_tail.contains("second-doc"),
+        "open stream SSE must emit error and halt without leaking second-doc: {stream_tail}"
+    );
+    for _ in 0..20 {
+        if srv.shared.consumer_assignments.consumer_count(
+            DatabaseId::DEFAULT,
+            1,
+            "live_sse_stream",
+            "live_sse_group",
+        ) == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        srv.shared.consumer_assignments.consumer_count(
+            DatabaseId::DEFAULT,
+            1,
+            "live_sse_stream",
+            "live_sse_group",
+        ),
+        0,
+        "halted stream SSE must release its consumer assignment"
+    );
+}

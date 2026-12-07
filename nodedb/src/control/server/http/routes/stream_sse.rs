@@ -23,14 +23,16 @@ use super::super::admission::admit_without_rate_limit;
 use super::super::auth::{ApiError, AppState, ResolvedIdentity};
 use super::super::peer::PeerAddr;
 use super::query::{DatabaseQueryParam, resolve_database_id};
-use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::identity::Permission;
-use crate::control::security::request_scope::RequestAuthScope;
+use super::result_shape::ddl_error_to_api;
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::sessions::{SessionBindRequest, bind_session, stream_until_ended};
-use crate::control::server::shared::authorization::authorize_collection;
+use crate::control::server::shared::ddl::neutral::change_read_gate::{
+    current_delivery_identity, gate_change_collection, gate_change_stream_target,
+};
 use crate::control::state::SharedState;
 use crate::event::cdc::CdcSubscriberScope;
 use crate::event::cdc::consume::{ConsumeError, ConsumeParams, consume_stream};
+use crate::types::DatabaseId;
 
 /// Query parameters.
 #[derive(Deserialize, Default)]
@@ -50,7 +52,7 @@ pub struct SseParams {
 /// on ALL exit paths (normal close, error, panic, task cancellation).
 struct ConsumerGuard {
     shared: Arc<SharedState>,
-    database_id: crate::types::DatabaseId,
+    database_id: DatabaseId,
     tenant_id: u64,
     stream_name: String,
     group: String,
@@ -106,63 +108,27 @@ pub async fn stream_events(
     // claimed.
     admit_without_rate_limit(&state, &identity.0, database_id, peer.as_str())?;
 
-    // Authorize the source collection before constructing the SSE body. This
-    // ensures a denied request cannot claim a consumer-group assignment while
-    // waiting for the stream to be polled. Topics are authorized against
-    // their logical topic resources instead of a source collection.
-    if let Some(topic_name) = stream_name.strip_prefix("topic:") {
-        let emitter = ArcAuditEmitter(Arc::clone(&state.shared.audit));
-        authorize_collection(
-            &identity.0,
-            database_id,
-            &format!("topic:{topic_name}"),
-            Permission::Read,
-            &state.shared.permissions,
-            &state.shared.roles,
-            &emitter,
-        )
-        .map_err(crate::Error::from)
-        .map_err(ApiError::from)?;
-    } else if let Some(stream_def) =
-        state
-            .shared
-            .stream_registry
-            .get(database_id, tenant_id, &stream_name)
-    {
-        let emitter = ArcAuditEmitter(Arc::clone(&state.shared.audit));
-        authorize_collection(
-            &identity.0,
-            database_id,
-            &stream_def.collection,
-            Permission::Read,
-            &state.shared.permissions,
-            &state.shared.roles,
-            &emitter,
-        )
-        .map_err(crate::Error::from)
-        .map_err(ApiError::from)?;
-    }
+    // Gate database access, Read permission, RLS, permission tree, and PK
+    // redaction before opening the SSE response or claiming a consumer slot.
+    let _ = gate_change_stream_target(
+        &state.shared,
+        &identity.0,
+        database_id,
+        &stream_name,
+        "change stream SSE",
+    )
+    .await
+    .map_err(ddl_error_to_api)?;
 
-    // Events carry the written row, so the subscriber's column redaction rules
-    // apply to them exactly as they do to a SELECT of the source collection.
-    // The roles belong to the request, not to any one batch, so they are
-    // resolved once here and moved into the long-lived SSE body.
     let subscriber_tenant = identity.tenant_id();
-    let subscriber_roles =
-        RequestAuthScope::for_database(&identity.0, state.shared.auth_stores(), database_id)?
-            .auth()
-            .roles
-            .clone();
-
     let binding = bind_session(
         &state.shared,
         SessionBindRequest::new(&identity.0, "sse", peer.as_str()).in_database(database_id),
     )
     .map_err(ApiError::from)?;
+    let mut feed_identity = identity.0;
 
     let stream = async_stream::stream! {
-        let mut subscriber = CdcSubscriberScope::new(subscriber_tenant, subscriber_roles);
-
         if group.is_empty() {
             yield Ok(Event::default()
                 .event("error")
@@ -191,6 +157,21 @@ pub async fn stream_events(
         };
 
         loop {
+            let subscriber_roles = match recheck_stream_poll(
+                &state.shared,
+                &mut feed_identity,
+                database_id,
+                &stream_name,
+            )
+            .await
+            {
+                Ok(roles) => roles,
+                Err(reason) => {
+                    yield Ok(Event::default().event("error").data(reason));
+                    return;
+                }
+            };
+
             let consume_params = ConsumeParams {
                 database_id,
                 tenant_id,
@@ -243,9 +224,23 @@ pub async fn stream_events(
                     return; // _guard dropped here → leave() called.
                 }
             };
+            let mut subscriber =
+                CdcSubscriberScope::new(subscriber_tenant, subscriber_roles);
             subscriber.retain_deliverable(&state.shared.redaction, &mut result.events);
             if !result.events.is_empty() {
                 for event in &result.events {
+                    if let Err(reason) = recheck_stream_event_delivery(
+                        &state.shared,
+                        &mut feed_identity,
+                        database_id,
+                        &stream_name,
+                        &event.collection,
+                    )
+                    .await
+                    {
+                        yield Ok(Event::default().event("error").data(reason));
+                        return;
+                    }
                     let json = sonic_rs::to_string(event).unwrap_or_default();
                     yield Ok(Event::default()
                         .event("change")
@@ -260,6 +255,49 @@ pub async fn stream_events(
     };
 
     Ok(Sse::new(stream_until_ended(stream, binding)).keep_alive(KeepAlive::default()))
+}
+
+async fn recheck_stream_poll(
+    shared: &Arc<SharedState>,
+    identity: &mut AuthenticatedIdentity,
+    database_id: DatabaseId,
+    stream_name: &str,
+) -> Result<Vec<String>, String> {
+    let current = current_delivery_identity(shared, identity)
+        .ok_or_else(|| "change stream closed: identity revoked or expired".to_string())?;
+    *identity = current;
+    gate_change_stream_target(
+        shared,
+        identity,
+        database_id,
+        stream_name,
+        "change stream SSE",
+    )
+    .await
+    .map_err(|err| err.message)
+}
+
+async fn recheck_stream_event_delivery(
+    shared: &Arc<SharedState>,
+    identity: &mut AuthenticatedIdentity,
+    database_id: DatabaseId,
+    stream_name: &str,
+    event_collection: &str,
+) -> Result<(), String> {
+    recheck_stream_poll(shared, identity, database_id, stream_name).await?;
+    if !stream_name.starts_with("topic:") {
+        gate_change_collection(
+            shared,
+            identity,
+            database_id,
+            event_collection,
+            "change stream SSE",
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| err.message)?;
+    }
+    Ok(())
 }
 
 /// Generate a unique consumer ID using process ID + monotonic counter.

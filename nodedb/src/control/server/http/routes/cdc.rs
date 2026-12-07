@@ -18,16 +18,20 @@ use super::super::admission::{admit, admit_without_rate_limit};
 use super::super::auth::{ApiError, AppState, ResolvedIdentity};
 use super::super::peer::PeerAddr;
 use super::query::{DatabaseQueryParam, resolve_database_id};
+use super::result_shape::ddl_error_to_api;
 use crate::control::change_stream::stream::catch_up::{
     CATCH_UP_EVENTS, ReplayRequest, replay_blocking,
 };
 use crate::control::change_stream::{
     ChangeCursor, CursorStep, ReplayError, ReplayStart, SequencedChangeEvent,
 };
-use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::identity::Permission;
+use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::security::sessions::{SessionBindRequest, bind_session, stream_until_ended};
-use crate::control::server::shared::authorization::{authorize_collection, authorize_database};
+use crate::control::server::shared::ddl::neutral::change_read_gate::{
+    current_delivery_identity, gate_change_collection,
+};
+use crate::control::state::SharedState;
+use crate::types::DatabaseId;
 
 #[derive(Deserialize, Default)]
 pub struct SseParams {
@@ -75,7 +79,16 @@ pub async fn sse_stream(
         &collection,
     )
     .map_err(ApiError::from)?;
-    authorize(&identity, &state, database_id, &collection)?;
+    gate_change_collection(
+        &state.shared,
+        &identity.0,
+        database_id,
+        &collection,
+        "CDC SSE stream",
+    )
+    .await
+    .map_err(ddl_error_to_api)?;
+
     let cursor = parse_last_event_id(&headers)?;
     if cursor.is_some() && params.since_ms.is_some() {
         return Err(ApiError::BadRequest(
@@ -113,11 +126,21 @@ pub async fn sse_stream(
         SessionBindRequest::new(&identity.0, "sse", peer.as_str()).in_database(database_id),
     )
     .map_err(ApiError::from)?;
+    let mut feed_identity = identity.0;
     let stream = async_stream::stream! {
         let mut page = first;
         let mut cursor = loop {
             let has_more = page.has_more;
-            for replayed in page.events { yield Ok(format_sse_event(&replayed.event, &replayed.cursor)); }
+            for replayed in page.events {
+                if let Err(reason) =
+                    recheck_cdc_delivery(&shared, &mut feed_identity, database_id, &collection)
+                        .await
+                {
+                    yield Ok(Event::default().event("error").data(reason));
+                    return;
+                }
+                yield Ok(format_sse_event(&replayed.event, &replayed.cursor));
+            }
             if !has_more {
                 break Some(page.cursor);
             }
@@ -137,7 +160,19 @@ pub async fn sse_stream(
             match subscription.recv_sequenced().await {
                 Ok(event) => match held.accept(&event) {
                     CursorStep::Deliver => {
-                        yield Ok(format_sse_event(&event, held));
+                        if let Err(reason) = recheck_cdc_delivery(
+                            &shared,
+                            &mut feed_identity,
+                            database_id,
+                            &collection,
+                        )
+                        .await
+                        {
+                            yield Ok(Event::default().event("error").data(reason));
+                            cursor = None;
+                        } else {
+                            yield Ok(format_sse_event(&event, held));
+                        }
                     }
                     CursorStep::Skip => {}
                     CursorStep::Reset => {
@@ -186,7 +221,16 @@ pub async fn poll_changes(
         &collection,
     )
     .map_err(ApiError::from)?;
-    authorize(&identity, &state, database_id, &collection)?;
+    gate_change_collection(
+        &state.shared,
+        &identity.0,
+        database_id,
+        &collection,
+        "CDC poll",
+    )
+    .await
+    .map_err(ddl_error_to_api)?;
+
     let cursor = params.cursor.as_deref().map(parse_cursor).transpose()?;
     if cursor.is_some() && params.since_ms.is_some() {
         return Err(ApiError::BadRequest(
@@ -225,35 +269,27 @@ pub async fn poll_changes(
         .into_response())
 }
 
+async fn recheck_cdc_delivery(
+    shared: &Arc<SharedState>,
+    identity: &mut AuthenticatedIdentity,
+    database_id: DatabaseId,
+    collection: &str,
+) -> Result<(), String> {
+    let current = current_delivery_identity(shared, identity)
+        .ok_or_else(|| "CDC stream closed: identity revoked or expired".to_string())?;
+    *identity = current;
+    gate_change_collection(shared, identity, database_id, collection, "CDC SSE stream")
+        .await
+        .map(|_| ())
+        .map_err(|err| err.message)
+}
+
 fn reject_tenant_override(tenant_id: Option<u64>) -> Result<(), ApiError> {
     if tenant_id.is_some() {
         Err(ApiError::Forbidden("tenant_id must not be supplied as a query parameter; tenant is determined from the bearer token".into()))
     } else {
         Ok(())
     }
-}
-
-fn authorize(
-    identity: &ResolvedIdentity,
-    state: &AppState,
-    database_id: nodedb_types::DatabaseId,
-    collection: &str,
-) -> Result<(), ApiError> {
-    let emitter = ArcAuditEmitter(Arc::clone(&state.shared.audit));
-    authorize_database(&identity.0, database_id, &emitter)
-        .map_err(crate::Error::from)
-        .map_err(ApiError::from)?;
-    authorize_collection(
-        &identity.0,
-        database_id,
-        collection,
-        Permission::Read,
-        &state.shared.permissions,
-        &state.shared.roles,
-        &emitter,
-    )
-    .map_err(crate::Error::from)
-    .map_err(ApiError::from)
 }
 
 fn parse_cursor(token: &str) -> Result<ChangeCursor, ApiError> {
