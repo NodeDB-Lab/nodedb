@@ -69,6 +69,12 @@ pub async fn create_continuous_aggregate(
         with_clause_raw,
         database_id,
     } = *req;
+    crate::control::server::shared::ddl::neutral::object_permission::require_create_permission(
+        state,
+        identity,
+        database_id,
+        "continuous aggregates",
+    )?;
     // Reconstruct minimal SQL for parse_create_sql reuse.
     // This avoids duplicating the complex AggregateExpr parsing logic.
     let reconstructed = format!(
@@ -151,6 +157,15 @@ pub async fn create_continuous_aggregate(
         }
     }
     authorize_source(state, identity, database_id, &def.source)?;
+    let qualified_source = nodedb_types::QualifiedCollection::new(database_id, &def.source);
+    crate::control::planner::redaction_refusal::refuse_redacted_aggregate_columns(
+        &state.redaction,
+        tenant_id.as_u64(),
+        qualified_source.as_str(),
+        &def.group_by,
+        &def.aggregates,
+    )
+    .map_err(|e| DdlError::from_error(&e))?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
