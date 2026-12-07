@@ -185,7 +185,8 @@ pub async fn revoke_role(
 
     if let Some(target_user) = super::super::role_checks::visible_user_in(state, identity, grantee)
     {
-        if is_own_account(identity, target_user.user_id) && revokes_superuser {
+        if is_own_account(identity, target_user.user_id, &target_user.username) && revokes_superuser
+        {
             return Err(DdlError::new(
                 "42501",
                 "cannot revoke your own superuser role",

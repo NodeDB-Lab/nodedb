@@ -43,7 +43,7 @@ pub async fn revoke_api_key(
         .filter(|k| identity.is_superuser || k.tenant_id == identity.tenant_id);
     let is_owner = key_record
         .as_ref()
-        .is_some_and(|k| is_own_account(identity, k.user_id));
+        .is_some_and(|k| is_own_account(identity, k.user_id, &k.username));
     if !is_owner {
         require_tenant_admin(identity, "revoke API keys for other users")?;
     }
@@ -107,7 +107,7 @@ pub fn list_api_keys(
         let user_opt = super::super::role_checks::visible_user_in(state, identity, target);
         let is_own = user_opt
             .as_ref()
-            .is_some_and(|u| is_own_account(identity, u.user_id));
+            .is_some_and(|u| is_own_account(identity, u.user_id, &u.username));
         if !is_own {
             require_tenant_admin(identity, "list API keys for other users")?;
         }
@@ -117,10 +117,17 @@ pub fn list_api_keys(
         state.api_keys.list_keys_for_user_id(target_user.user_id)
     } else if identity.is_superuser {
         state.api_keys.list_all_keys()
-    } else if matches!(identity.auth_method, AuthMethod::OidcBearer) {
+    } else if matches!(identity.auth_method, AuthMethod::OidcBearer)
+        || identity.is_internal_service()
+    {
         Vec::new()
     } else {
-        state.api_keys.list_keys_for_user_id(identity.user_id)
+        state
+            .api_keys
+            .list_keys_for_user_id(identity.user_id)
+            .into_iter()
+            .filter(|k| k.username == identity.username)
+            .collect()
     };
     // A caller without the superuser flag lists keys of its own tenant only.
     if !identity.is_superuser {

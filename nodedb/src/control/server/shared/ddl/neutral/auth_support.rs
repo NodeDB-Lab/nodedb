@@ -78,12 +78,21 @@ pub(super) fn require_superuser_for_target(
     Ok(())
 }
 
-/// True when `identity` authenticates as local account `target_user_id`.
+/// True when `identity` authenticates as local account `(target_user_id, target_username)`.
 ///
-/// Excludes `AuthMethod::OidcBearer` because external bearer claims do not
-/// prove ownership of a local credential-store account.
-pub(super) fn is_own_account(identity: &AuthenticatedIdentity, target_user_id: u64) -> bool {
-    !matches!(identity.auth_method, AuthMethod::OidcBearer) && identity.user_id == target_user_id
+/// Excludes `AuthMethod::OidcBearer` (external bearer claims do not prove
+/// ownership of a local credential-store account) and internal service
+/// identities, and checks both `user_id` and `username` so synthetic
+/// identities outside the catalog cannot collide by ID.
+pub(super) fn is_own_account(
+    identity: &AuthenticatedIdentity,
+    target_user_id: u64,
+    target_username: &str,
+) -> bool {
+    !matches!(identity.auth_method, AuthMethod::OidcBearer)
+        && !identity.is_internal_service()
+        && identity.user_id == target_user_id
+        && identity.username == target_username
 }
 
 /// Require `username` to resolve to an active user in the caller's tenant
@@ -190,10 +199,21 @@ mod tests {
             None,
             AuthenticatedIdentity::default_database_set(false),
         );
+        let internal = AuthenticatedIdentity::new_internal_service(
+            42,
+            "alice",
+            TenantId::new(1),
+            vec![Role::ReadWrite],
+            false,
+            None,
+            AuthenticatedIdentity::default_database_set(false),
+        );
 
-        assert!(is_own_account(&scram, 42));
-        assert!(!is_own_account(&scram, 43));
-        assert!(!is_own_account(&oidc, 42));
+        assert!(is_own_account(&scram, 42, "alice"));
+        assert!(!is_own_account(&scram, 43, "alice"));
+        assert!(!is_own_account(&scram, 42, "bob"));
+        assert!(!is_own_account(&oidc, 42, "alice"));
+        assert!(!is_own_account(&internal, 42, "alice"));
     }
 
     #[test]
