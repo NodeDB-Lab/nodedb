@@ -13,7 +13,9 @@ pub mod refuse;
 pub mod response;
 pub mod write;
 
-pub(crate) use authorize::authorize_and_dispatch;
+pub(crate) use authorize::{
+    apply_write_policy, authorize_and_dispatch, authorize_and_dispatch_with_auth,
+};
 pub use authorize::{authorize_sync_collection, authorize_sync_task};
 pub use outcome::SyncDispatchOutcome;
 pub(crate) use refuse::dispatch_sync_refusal;

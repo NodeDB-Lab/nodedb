@@ -245,10 +245,9 @@ impl<'a> ColumnarDispatcher for SharedStateColumnarDispatcher<'a> {
             wal_lsn: None,
             system_from: None,
             restored_versions: Vec::new(),
-            // Edge-to-origin sync replays rows already decided by the policy
-            // where they were written; the writing device's session is not
-            // present here to resolve `$auth.*` against.
-            rls_write_check: nodedb_types::RlsWriteCheck::already_decided_elsewhere(),
+            // Evaluated before dispatch by `apply_write_policy` against the
+            // session principal's write RLS predicate and permission tree.
+            rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             // Sync answers with an ack, never a row set, for the same reason:
             // there is no requesting identity here to project or gate rows for.
             returning: None,
