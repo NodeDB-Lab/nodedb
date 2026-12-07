@@ -215,13 +215,7 @@ mod tests {
     use super::*;
 
     fn fresh_test_secret() -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        format!("{:x}-{:x}-{:x}", std::process::id(), n, nanos)
+        uuid::Uuid::new_v4().to_string()
     }
 
     fn auth_state(
