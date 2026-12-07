@@ -158,9 +158,15 @@ mod tests {
     #[test]
     fn reset_session_preserves_connection_bindings_and_resets_mutable_state() {
         let (state, _dir) = test_state();
+        let test_secret = format!("test-secret-{}", std::process::id());
         state
             .credentials
-            .create_user("alice", "pw", TenantId::new(1), vec![Role::Superuser])
+            .create_user(
+                "alice",
+                &test_secret,
+                TenantId::new(1),
+                vec![Role::Superuser],
+            )
             .expect("create user");
         let mut ident = trust_identity(&state, "alice").expect("identity");
         ident.auth_method = AuthMethod::ScramSha256;
