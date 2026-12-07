@@ -29,9 +29,9 @@ use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
 
 use crate::control::backup;
-use crate::control::backup::CopyIntent;
 use crate::control::backup::state::AppendError;
-use crate::control::security::audit::ArcAuditEmitter;
+use crate::control::backup::{CopyIntent, CopyTenantTarget};
+use crate::control::security::audit::{ArcAuditEmitter, AuditEvent};
 use crate::control::security::identity::{AuthenticatedIdentity, Permission};
 use crate::control::security::request_scope::RequestAuthScope;
 use crate::control::server::shared::backup_metering::{
@@ -96,45 +96,42 @@ impl NodeDbPgHandler {
 
         // Backup and restore both operate on a whole tenant — authorize
         // against the tenant-scoped `Backup` permission. Superuser bypasses
-        // the grant check; everyone else needs `GRANT BACKUP ON TENANT`.
-        let tenant_id = match &intent {
-            CopyIntent::BackupTenant { tenant_id } => *tenant_id,
-            CopyIntent::RestoreTenant { tenant_id, .. } => *tenant_id,
+        // the grant check; everyone else is held to their own tenant and
+        // needs `GRANT BACKUP ON TENANT`.
+        let tenant_target = match &intent {
+            CopyIntent::BackupTenant { tenant } | CopyIntent::RestoreTenant { tenant, .. } => {
+                tenant
+            }
         };
-        if !identity.is_superuser {
-            // A tenant is backed up or restored by its own tenant only.
-            if TenantId::new(tenant_id) != identity.tenant_id {
-                return Err(sqlstate(
-                    ss::INSUFFICIENT_PRIVILEGE,
-                    "permission denied: backup and restore of another tenant require superuser",
-                ));
-            }
-            let emitter = ArcAuditEmitter(Arc::clone(&self.state.audit));
-            let allowed = self.state.permissions.check_tenant(
-                identity,
-                Permission::Backup,
-                TenantId::new(tenant_id),
-                &self.state.roles,
-                &emitter,
-            );
-            if !allowed {
-                return Err(sqlstate(
-                    ss::INSUFFICIENT_PRIVILEGE,
-                    "permission denied: BACKUP permission on the tenant required",
-                ));
-            }
-        }
+        let tenant_id = self.resolve_copy_tenant(identity, tenant_target)?;
 
         match intent {
-            CopyIntent::BackupTenant { tenant_id } => {
+            CopyIntent::BackupTenant { .. } => {
                 // A spent hard quota refuses the backup before it reads a
                 // byte. The charge below is on the success path and so can
                 // never be where a cap blocks anything.
                 admit_backup_restore_quota(&self.state, request.scope(), tenant_id)
                     .map_err(typed)?;
+                let tid = TenantId::new(tenant_id);
+                let action = format!("COPY (BACKUP TENANT {tenant_id}) TO STDOUT");
+                self.state
+                    .audit_record_strict(
+                        AuditEvent::ActionIntent,
+                        Some(tid),
+                        &identity.username,
+                        &action,
+                    )
+                    .map_err(typed)?;
+                self.state.audit_record(
+                    AuditEvent::SnapshotBegin,
+                    Some(tid),
+                    &identity.username,
+                    &action,
+                );
                 let bytes = backup::backup_tenant(&self.state, tenant_id)
                     .await
                     .map_err(typed)?;
+                let size = bytes.len();
                 // Metered here, on the success path, before the response is
                 // built below — there is no `PhysicalPlan` for a whole-tenant
                 // backup, so the collection dimension is a synthetic
@@ -142,15 +139,17 @@ impl NodeDbPgHandler {
                 // `rows: None` — the backup produces a byte blob, not a row
                 // count; `meter_dispatch` charges one unit for `None`.
                 meter_backup_restore(&self.state, request.scope(), tenant_id, None);
+                self.state.audit_record(
+                    AuditEvent::SnapshotEnd,
+                    Some(tid),
+                    &identity.username,
+                    &format!("{action} wrote {size} bytes"),
+                );
                 let copy_data = Ok(CopyData::new(bytes));
                 let stream = stream::once(async move { copy_data });
                 Ok(Response::CopyOut(CopyResponse::new(0, 0, stream)))
             }
-            CopyIntent::RestoreTenant {
-                tenant_id,
-                dry_run,
-                force,
-            } => {
+            CopyIntent::RestoreTenant { dry_run, force, .. } => {
                 if !dry_run && self.sessions.is_read_only_transaction(session_id) {
                     self.sessions.fail_transaction(session_id);
                     return Err(crate::control::server::pgwire::types::error_to_pg(
@@ -181,6 +180,78 @@ impl NodeDbPgHandler {
                 // Empty out-stream — server tells client "send me bytes".
                 let empty = stream::empty();
                 Ok(Response::CopyIn(CopyResponse::new(0, 0, empty)))
+            }
+        }
+    }
+
+    /// Resolve the target tenant for a wire `COPY` backup/restore.
+    ///
+    /// Non-superusers are restricted to their own tenant; an unknown tenant
+    /// name produces the identical cross-tenant refusal so callers cannot
+    /// enumerate tenant names.
+    fn resolve_copy_tenant(
+        &self,
+        identity: &AuthenticatedIdentity,
+        target: &CopyTenantTarget,
+    ) -> PgWireResult<u64> {
+        if !identity.is_superuser {
+            let matches_own = match target {
+                CopyTenantTarget::Id(id) => TenantId::new(*id) == identity.tenant_id,
+                CopyTenantTarget::Name(name) => self
+                    .state
+                    .credentials
+                    .catalog()
+                    .load_all_tenants()
+                    .map_err(typed)?
+                    .into_iter()
+                    .any(|t| t.tenant_id == identity.tenant_id.as_u64() && t.name == *name),
+            };
+            if !matches_own {
+                self.state.audit_record(
+                    AuditEvent::PermissionDenied,
+                    Some(identity.tenant_id),
+                    &identity.username,
+                    "backup and restore of another tenant require superuser",
+                );
+                return Err(sqlstate(
+                    ss::INSUFFICIENT_PRIVILEGE,
+                    "permission denied: backup and restore of another tenant require superuser",
+                ));
+            }
+            let tenant_id = identity.tenant_id;
+            let emitter = ArcAuditEmitter(Arc::clone(&self.state.audit));
+            let allowed = self.state.permissions.check_tenant(
+                identity,
+                Permission::Backup,
+                tenant_id,
+                &self.state.roles,
+                &emitter,
+            );
+            if !allowed {
+                return Err(sqlstate(
+                    ss::INSUFFICIENT_PRIVILEGE,
+                    "permission denied: BACKUP permission on the tenant required",
+                ));
+            }
+            return Ok(tenant_id.as_u64());
+        }
+
+        match target {
+            CopyTenantTarget::Id(id) => Ok(*id),
+            CopyTenantTarget::Name(name) => {
+                let stored = self
+                    .state
+                    .credentials
+                    .catalog()
+                    .find_tenant_by_name(name)
+                    .map_err(typed)?
+                    .ok_or_else(|| {
+                        sqlstate(
+                            ss::UNDEFINED_OBJECT,
+                            &format!("tenant '{name}' does not exist"),
+                        )
+                    })?;
+                Ok(stored.tenant_id)
             }
         }
     }
@@ -289,6 +360,25 @@ impl CopyHandler for NodeDbCopyHandler {
         .map_err(typed)?;
         admit_backup_restore_quota(&self.state, &scope, pending.tenant_id).map_err(typed)?;
 
+        let tid = TenantId::new(pending.tenant_id);
+        let action = format!("COPY tenant_restore({}) FROM STDIN", pending.tenant_id);
+        if !pending.dry_run {
+            self.state
+                .audit_record_strict(
+                    AuditEvent::ActionIntent,
+                    Some(tid),
+                    &pending.identity.username,
+                    &action,
+                )
+                .map_err(typed)?;
+            self.state.audit_record(
+                AuditEvent::RestoreBegin,
+                Some(tid),
+                &pending.identity.username,
+                &action,
+            );
+        }
+
         let stats = backup::restore_tenant(
             &self.state,
             pending.tenant_id,
@@ -310,6 +400,14 @@ impl CopyHandler for NodeDbCopyHandler {
         // back in `intent_to_response`, carried through `RestorePending`
         // since this per-connection `CopyHandler` has no identity of its own.
         meter_backup_restore(&self.state, &scope, pending.tenant_id, Some(rows as u64));
+        if !pending.dry_run {
+            self.state.audit_record(
+                AuditEvent::RestoreEnd,
+                Some(tid),
+                &pending.identity.username,
+                &format!("{action} verified {} rows", stats.verified_rows),
+            );
+        }
         complete_copy_in(client, Tag::new("RESTORE TENANT").with_rows(rows)).await
     }
 }
@@ -403,7 +501,9 @@ mod tests {
             .intent_to_response(
                 &identity,
                 handler.session_id,
-                CopyIntent::BackupTenant { tenant_id: 1 },
+                CopyIntent::BackupTenant {
+                    tenant: CopyTenantTarget::Id(1),
+                },
             )
             .await;
 
@@ -442,7 +542,9 @@ mod tests {
             .intent_to_response(
                 &identity,
                 handler.session_id,
-                CopyIntent::BackupTenant { tenant_id: 1 },
+                CopyIntent::BackupTenant {
+                    tenant: CopyTenantTarget::Id(1),
+                },
             )
             .await;
 
@@ -551,9 +653,11 @@ mod tests {
             .expect("grant tenant backup");
 
         for intent in [
-            CopyIntent::BackupTenant { tenant_id: 2 },
+            CopyIntent::BackupTenant {
+                tenant: CopyTenantTarget::Id(2),
+            },
             CopyIntent::RestoreTenant {
-                tenant_id: 2,
+                tenant: CopyTenantTarget::Id(2),
                 dry_run: false,
                 force: false,
             },
@@ -567,5 +671,149 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+    }
+
+    fn pg_code_and_message(err: PgWireError) -> (String, String) {
+        match err {
+            PgWireError::UserError(info) => (info.code.clone(), info.message.clone()),
+            other => panic!("expected PgWireError::UserError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_superuser_by_name_matches_only_own_tenant_with_no_oracle() {
+        use crate::control::security::catalog::StoredTenant;
+
+        let (handler, _dir) = test_handler();
+        let catalog = handler.state.credentials.catalog();
+        for (id, name, admin) in [(1, "alpha", "alpha_admin"), (2, "beta", "beta_admin")] {
+            catalog
+                .put_tenant(&StoredTenant {
+                    tenant_id: id,
+                    name: name.to_string(),
+                    created_at: 0,
+                    is_active: true,
+                    admin_username: admin.to_string(),
+                })
+                .expect("put tenant");
+        }
+        let user = identity(104);
+        handler
+            .state
+            .permissions
+            .grant(
+                &crate::control::security::permission::tenant_target(TenantId::new(2)),
+                &format!("user:{}", user.username),
+                Permission::Backup,
+                "nodedb",
+                None,
+            )
+            .expect("grant tenant 2 backup");
+
+        // Foreign tenant name and unknown tenant name must produce identical
+        // refusals for both backup and restore.
+        let b_foreign = pg_code_and_message(
+            handler
+                .intent_to_response(
+                    &user,
+                    handler.session_id,
+                    CopyIntent::BackupTenant {
+                        tenant: CopyTenantTarget::Name("beta".into()),
+                    },
+                )
+                .await
+                .expect_err("foreign tenant backup must fail"),
+        );
+        let b_unknown = pg_code_and_message(
+            handler
+                .intent_to_response(
+                    &user,
+                    handler.session_id,
+                    CopyIntent::BackupTenant {
+                        tenant: CopyTenantTarget::Name("nonexistent".into()),
+                    },
+                )
+                .await
+                .expect_err("unknown tenant backup must fail"),
+        );
+        assert_eq!(b_foreign, b_unknown);
+        assert_eq!(b_foreign.0, "42501");
+
+        let r_foreign = pg_code_and_message(
+            handler
+                .intent_to_response(
+                    &user,
+                    handler.session_id,
+                    CopyIntent::RestoreTenant {
+                        tenant: CopyTenantTarget::Name("beta".into()),
+                        dry_run: false,
+                        force: false,
+                    },
+                )
+                .await
+                .expect_err("foreign tenant restore must fail"),
+        );
+        let r_unknown = pg_code_and_message(
+            handler
+                .intent_to_response(
+                    &user,
+                    handler.session_id,
+                    CopyIntent::RestoreTenant {
+                        tenant: CopyTenantTarget::Name("nonexistent".into()),
+                        dry_run: false,
+                        force: false,
+                    },
+                )
+                .await
+                .expect_err("unknown tenant restore must fail"),
+        );
+        assert_eq!(r_foreign, r_unknown);
+        assert_eq!(r_foreign.0, "42501");
+
+        // Own tenant name passes the cross-tenant gate and reaches the
+        // `Permission::Backup` check (no grant on tenant 1 yet).
+        let own_no_grant = pg_code_and_message(
+            handler
+                .intent_to_response(
+                    &user,
+                    handler.session_id,
+                    CopyIntent::BackupTenant {
+                        tenant: CopyTenantTarget::Name("alpha".into()),
+                    },
+                )
+                .await
+                .expect_err("without Backup grant, own tenant backup must fail"),
+        );
+        assert_eq!(own_no_grant.0, "42501");
+        assert!(
+            own_no_grant
+                .1
+                .contains("BACKUP permission on the tenant required"),
+            "own tenant name must resolve and hit BACKUP permission gate: {own_no_grant:?}"
+        );
+
+        // Superuser gets 42704 on unknown tenant name.
+        let su = AuthenticatedIdentity::new_internal_service(
+            0,
+            "nodedb",
+            TenantId::new(1),
+            vec![Role::Superuser],
+            true,
+            None,
+            DatabaseSet::All,
+        );
+        let su_unknown = pg_code_and_message(
+            handler
+                .intent_to_response(
+                    &su,
+                    handler.session_id,
+                    CopyIntent::BackupTenant {
+                        tenant: CopyTenantTarget::Name("nonexistent".into()),
+                    },
+                )
+                .await
+                .expect_err("superuser unknown tenant must return 42704"),
+        );
+        assert_eq!(su_unknown.0, "42704");
     }
 }

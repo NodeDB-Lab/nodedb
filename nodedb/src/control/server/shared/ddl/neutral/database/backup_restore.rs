@@ -105,9 +105,10 @@ pub async fn backup_database(
     for &tenant_id in &tenants {
         meter_backup_restore(state, &scope, tenant_id, None);
     }
-    state.audit_record(
-        crate::control::security::audit::AuditEvent::AdminAction,
+    state.audit_record_with_db(
+        crate::control::security::audit::AuditEvent::DatabaseBackedUp,
         None,
+        Some(db_id),
         &identity.username,
         &format!(
             "BACKUP DATABASE {name} TO '{}' wrote {size} bytes",
@@ -207,9 +208,18 @@ pub async fn restore_database(
     }
     let stats = restored.total;
     if !dry_run {
-        state.audit_record(
-            crate::control::security::audit::AuditEvent::AdminAction,
+        let restored_db_id = db_id.or_else(|| {
+            state
+                .credentials
+                .catalog()
+                .get_database_id_by_name(name)
+                .ok()
+                .flatten()
+        });
+        state.audit_record_with_db(
+            crate::control::security::audit::AuditEvent::DatabaseRestored,
             None,
+            restored_db_id,
             &identity.username,
             &format!(
                 "RESTORE DATABASE {name} FROM '{}' verified {} rows",
