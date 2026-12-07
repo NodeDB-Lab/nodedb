@@ -113,15 +113,35 @@ pub async fn evaluate_to_value(
     if let Ok(n) = trimmed.parse::<f64>() {
         return Ok(nodedb_types::Value::Float(n));
     }
-    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        return Ok(nodedb_types::Value::String(inner.replace("''", "'")));
+    if let Some(literal) = parse_single_quoted_literal(trimmed) {
+        return Ok(nodedb_types::Value::String(literal));
     }
 
     match try_eval_constant(trimmed)? {
         Some(val) => Ok(val),
         None => Ok(nodedb_types::Value::Null),
     }
+}
+
+/// Parse `trimmed` only when it is one complete SQL single-quoted string
+/// literal (with `''` escapes). Compound expressions like `'a' || 'b'` or
+/// `'a' = 'b'` contain an unescaped interior quote and return `None` so
+/// `try_eval_constant` evaluates them via `sqlparser`.
+fn parse_single_quoted_literal(trimmed: &str) -> Option<String> {
+    let inner = trimmed.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.next() != Some('\'') {
+                return None;
+            }
+            out.push('\'');
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
 }
 
 /// Try to evaluate a constant SQL expression without a query dispatch.

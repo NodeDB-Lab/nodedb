@@ -69,14 +69,23 @@ impl<'a> StatementExecutor<'a> {
                     level: RaiseLevel::Exception,
                     message,
                 } => {
-                    let msg = bindings.substitute(&message.sql);
+                    let effective = self.effective_bindings(bindings);
+                    let msg = effective.substitute(&message.sql);
                     let clean_msg = msg.trim().trim_matches('\'').to_string();
                     Err(crate::Error::BadRequest {
                         detail: format!("raised exception: {clean_msg}"),
                     })
                 }
                 Statement::Raise { .. } => Ok(Flow::Continue),
-                Statement::Declare { .. } => Ok(Flow::Continue),
+                Statement::Declare {
+                    name,
+                    data_type,
+                    default,
+                } => {
+                    self.execute_declare(name, data_type, default.as_ref(), bindings)
+                        .await?;
+                    Ok(Flow::Continue)
+                }
                 Statement::Assign { target, expr } => {
                     self.execute_assign(target, expr, bindings).await?;
                     Ok(Flow::Continue)
