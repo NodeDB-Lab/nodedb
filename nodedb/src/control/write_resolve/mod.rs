@@ -26,7 +26,10 @@ pub use kv::KvWriteResolver;
 pub(crate) use log_resolve::{resolve_for_log, resolve_tasks_for_log};
 pub use resolved_rows::ResolvedRows;
 pub use resolver::{EngineWriteResolver, WriteResolveContext};
-pub use run::{MAX_WRITE_RESOLVE_RETRIES, run_authorized_write_resolve, run_write_resolve};
+pub use run::{
+    MAX_WRITE_RESOLVE_RETRIES, resolve_checked_write, run_authorized_write_resolve,
+    run_authorized_write_resolve_traced, run_write_resolve,
+};
 pub use select::resolver_for_plan;
 pub use timeseries::TimeseriesWriteResolver;
 pub(crate) use timeseries::{is_unresolved_ingest, rejected_lines, resolve_ingest_plan};

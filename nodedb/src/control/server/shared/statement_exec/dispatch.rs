@@ -103,16 +103,6 @@ pub(crate) async fn dispatch_statement_task(
         });
     }
 
-    // A governed predicate resolves to a concrete row set before proposing.
-    if let Some(resolver) = crate::control::write_resolve::resolver_for_plan(&task.plan) {
-        let authorized = authorize_one_task(state, identity, &task)?;
-        let response = crate::control::write_resolve::run_authorized_write_resolve(
-            state, authorized, resolver,
-        )
-        .await?;
-        return Ok(DispatchedTask::answered(response));
-    }
-
     // Array DDL proposes a replicated catalog entry.
     if crate::control::array_catalog::ddl::is_array_ddl(&task.plan) {
         let authorized = authorize_one_task(state, identity, &task)?;
@@ -219,6 +209,17 @@ pub(crate) async fn dispatch_task_via_gateway(
         CloneCheckedOutcome::Handled(response) => return Ok(response),
         CloneCheckedOutcome::Proceed(checked) => checked,
     };
+    if checked.txn_id().is_none()
+        && let Some(resolver) = crate::control::write_resolve::resolver_for_plan(checked.plan())
+    {
+        return crate::control::write_resolve::resolve_checked_write(
+            state,
+            checked,
+            resolver,
+            TraceId::generate(),
+        )
+        .await;
+    }
     let database_id = checked.database_id();
     let txn_id = checked.txn_id();
 

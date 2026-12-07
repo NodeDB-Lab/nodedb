@@ -155,7 +155,6 @@ impl NodeDbPgHandler {
                 let tag_role = statement_tag.role_of(&plan);
                 let task_database_id = task.database_id;
                 let hooks = execute_dml_hooks::PreDispatchContext {
-                    identity,
                     auth: auth_ctx,
                     tenant_id,
                     database_id: task_database_id,
@@ -313,46 +312,10 @@ impl NodeDbPgHandler {
                 continue;
             }
 
-            // --- Pre-dispatch hooks: truncate restart-identity extraction and
-            // clone write-path interception (`execute_dml_hooks.rs`).
-            let (dml_info, truncate_restart_collection) = match self
-                .run_pre_dispatch_hooks(
-                    execute_dml_hooks::PreDispatchContext {
-                        identity,
-                        auth: auth_ctx,
-                        tenant_id,
-                        database_id: task.database_id,
-                        session_id,
-                        plan_kind,
-                        projection,
-                        result_formats,
-                    },
-                    task,
-                )
-                .await?
-            {
-                execute_dml_hooks::PreDispatchOutcome::Handled(PreDispatchHandled::Rows(
-                    response,
-                )) => {
-                    responses.push(response);
-                    continue;
-                }
-                execute_dml_hooks::PreDispatchOutcome::Handled(PreDispatchHandled::Write(
-                    handled,
-                )) => {
-                    handled.fold_into(&mut statement_tag, tag_role)?;
-                    continue;
-                }
-                execute_dml_hooks::PreDispatchOutcome::Proceed(proceed) => {
-                    let execute_dml_hooks::PreDispatchProceed {
-                        task: proceeding_task,
-                        dml_info,
-                        truncate_restart_collection,
-                    } = *proceed;
-                    task = proceeding_task;
-                    (dml_info, truncate_restart_collection)
-                }
-            };
+            // --- Pre-dispatch hooks: DML classification and truncate
+            // restart-identity extraction (`execute_dml_hooks.rs`). Clone CoW
+            // write interception runs once inside `routing::dispatch_task_inner`.
+            let (dml_info, truncate_restart_collection) = self.run_pre_dispatch_hooks(&task);
 
             // --- Normal dispatch ---
             let user_id: Option<std::sync::Arc<str>> =

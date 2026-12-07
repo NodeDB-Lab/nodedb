@@ -23,6 +23,34 @@ pub(super) struct ProbeTarget<'a> {
     pub txn_id: Option<TxnId>,
 }
 
+/// Fetch the raw normalized bytes for a row in target storage, as the caller
+/// may see it. Returns `None` when the key is unbound or absent/hidden.
+pub(super) async fn fetch_target_row(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    target: ProbeTarget<'_>,
+    document_id: &str,
+    surrogate: Option<Surrogate>,
+) -> crate::Result<Option<Vec<u8>>> {
+    if surrogate.is_none() {
+        return Ok(None);
+    }
+    fetch_document_row(
+        state,
+        identity,
+        DocRowFetch {
+            tenant_id: target.tenant_id,
+            db_id: target.db_id,
+            collection_qualified: target.collection_qualified,
+            document_id,
+            surrogate,
+            system_time: SystemTimeScope::Current,
+            txn_id: target.txn_id,
+        },
+    )
+    .await
+}
+
 /// Probe whether `document_id` exists in target storage.
 ///
 /// Issues a synchronous PointGet to the local Data Plane and returns `true`
@@ -37,39 +65,11 @@ pub(super) async fn probe_row_in_target(
     document_id: &str,
     surrogate: Option<Surrogate>,
 ) -> crate::Result<bool> {
-    if surrogate.is_none() {
-        return Ok(false);
-    }
-    let ProbeTarget {
-        tenant_id,
-        db_id,
-        collection_qualified,
-        txn_id,
-    } = target;
-    let plan = PhysicalPlan::Document(DocumentOp::PointGet {
-        collection: QualifiedCollection::from_stored(db_id, collection_qualified.to_string())?,
-        document_id: document_id.to_string(),
-        surrogate,
-        pk_bytes: document_id.as_bytes().to_vec(),
-        rls_filters: Vec::new(),
-        system_time: nodedb_types::SystemTimeScope::Current,
-        valid_at_ms: None,
-    });
-    let plan = with_caller_rls(state, identity, tenant_id, db_id, plan).await?;
-    let vshard_id =
-        nodedb_types::CollectionKey::from_qualified_str(db_id, collection_qualified)?.vshard();
-    let resp = dispatch_data_plane_raw(
-        state,
-        RawTarget {
-            tenant_id,
-            vshard_id,
-            database_id: db_id,
-            txn_id,
-        },
-        plan,
+    Ok(
+        fetch_target_row(state, identity, target, document_id, surrogate)
+            .await?
+            .is_some(),
     )
-    .await?;
-    Ok(!resp.payload.is_empty() && resp.status == Status::Ok)
 }
 
 /// The source collection a clone reads, and the cut it reads it at.
@@ -96,70 +96,54 @@ pub(super) async fn fetch_source_row(
     document_id: &str,
     surrogate: Surrogate,
 ) -> crate::Result<Option<Vec<u8>>> {
-    let SourceView {
+    fetch_document_row(
+        state,
+        identity,
+        DocRowFetch {
+            tenant_id: view.tenant_id,
+            db_id: view.source_db_id,
+            collection_qualified: view.source_coll_qualified,
+            document_id,
+            surrogate: Some(surrogate),
+            system_time: view.system_time,
+            txn_id: None,
+        },
+    )
+    .await
+}
+
+struct DocRowFetch<'a> {
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    collection_qualified: &'a str,
+    document_id: &'a str,
+    surrogate: Option<Surrogate>,
+    system_time: SystemTimeScope,
+    txn_id: Option<TxnId>,
+}
+
+async fn fetch_document_row(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    fetch: DocRowFetch<'_>,
+) -> crate::Result<Option<Vec<u8>>> {
+    let DocRowFetch {
         tenant_id,
-        source_db_id,
-        source_coll_qualified,
+        db_id,
+        collection_qualified,
+        document_id,
+        surrogate,
         system_time,
-        kv_surrogate_ceiling: _,
-    } = view;
+        txn_id,
+    } = fetch;
     let plan = PhysicalPlan::Document(DocumentOp::PointGet {
-        collection: QualifiedCollection::from_stored(
-            source_db_id,
-            source_coll_qualified.to_string(),
-        )?,
+        collection: QualifiedCollection::from_stored(db_id, collection_qualified.to_string())?,
         document_id: document_id.to_string(),
-        surrogate: Some(surrogate),
+        surrogate,
         pk_bytes: document_id.as_bytes().to_vec(),
         rls_filters: Vec::new(),
         system_time,
         valid_at_ms: None,
-    });
-    let plan = with_caller_rls(state, identity, tenant_id, source_db_id, plan).await?;
-    let vshard_id =
-        nodedb_types::CollectionKey::from_qualified_str(source_db_id, source_coll_qualified)?
-            .vshard();
-    let resp = dispatch_data_plane_raw(
-        state,
-        RawTarget {
-            tenant_id,
-            vshard_id,
-            database_id: source_db_id,
-            txn_id: None,
-        },
-        plan,
-    )
-    .await?;
-    if resp.payload.is_empty() || resp.status != Status::Ok {
-        return Ok(None);
-    }
-    Ok(Some(resp.payload.as_ref().to_vec()))
-}
-
-/// Probe whether `kv_key` exists in target KV storage.
-///
-/// Issues a KvOp::Get to the local Data Plane and returns `true` if the key
-/// is present. Inside a transaction the probe reads its overlay.
-pub(super) async fn probe_kv_key_in_target(
-    state: &SharedState,
-    identity: &AuthenticatedIdentity,
-    target: ProbeTarget<'_>,
-    kv_key: &[u8],
-) -> crate::Result<bool> {
-    let ProbeTarget {
-        tenant_id,
-        db_id,
-        collection_qualified,
-        txn_id,
-    } = target;
-    let plan = PhysicalPlan::Kv(KvOp::Get {
-        collection: QualifiedCollection::from_stored(db_id, collection_qualified.to_string())?,
-        key: kv_key.to_vec(),
-        rls_filters: Vec::new(),
-        // Internal probe of the clone's own target collection — never
-        // delegated to source, so no isolation ceiling applies.
-        surrogate_ceiling: None,
-        system_time: nodedb_types::SystemTimeScope::Current,
     });
     let plan = with_caller_rls(state, identity, tenant_id, db_id, plan).await?;
     let vshard_id =
@@ -175,7 +159,36 @@ pub(super) async fn probe_kv_key_in_target(
         plan,
     )
     .await?;
-    Ok(!resp.payload.is_empty() && resp.status == Status::Ok)
+    if resp.payload.is_empty() || resp.status != Status::Ok {
+        return Ok(None);
+    }
+    Ok(Some(resp.payload.as_ref().to_vec()))
+}
+
+/// Fetch the raw value bytes for a KV row from target storage, as the caller
+/// may see it. Inside a transaction the fetch reads its overlay.
+pub(super) async fn fetch_kv_target_value(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    target: ProbeTarget<'_>,
+    kv_key: &[u8],
+) -> crate::Result<Option<Vec<u8>>> {
+    fetch_kv_row(
+        state,
+        identity,
+        KvRowFetch {
+            tenant_id: target.tenant_id,
+            db_id: target.db_id,
+            collection_qualified: target.collection_qualified,
+            kv_key,
+            // Internal probe of the clone's own target collection — never
+            // delegated to source, so no isolation ceiling applies.
+            surrogate_ceiling: None,
+            system_time: SystemTimeScope::Current,
+            txn_id: target.txn_id,
+        },
+    )
+    .await
 }
 
 /// Fetch the raw value bytes for a KV row from the source collection, as the
@@ -188,36 +201,65 @@ pub(super) async fn fetch_kv_source_value(
     view: SourceView<'_>,
     kv_key: &[u8],
 ) -> crate::Result<Option<Vec<u8>>> {
-    let SourceView {
+    fetch_kv_row(
+        state,
+        identity,
+        KvRowFetch {
+            tenant_id: view.tenant_id,
+            db_id: view.source_db_id,
+            collection_qualified: view.source_coll_qualified,
+            kv_key,
+            // A key bound in the source after the clone point is not part of
+            // the clone, so a copy-up or a delete count never reaches it.
+            surrogate_ceiling: view.kv_surrogate_ceiling,
+            system_time: view.system_time,
+            txn_id: None,
+        },
+    )
+    .await
+}
+
+struct KvRowFetch<'a> {
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    collection_qualified: &'a str,
+    kv_key: &'a [u8],
+    surrogate_ceiling: Option<u32>,
+    system_time: SystemTimeScope,
+    txn_id: Option<TxnId>,
+}
+
+async fn fetch_kv_row(
+    state: &SharedState,
+    identity: &AuthenticatedIdentity,
+    fetch: KvRowFetch<'_>,
+) -> crate::Result<Option<Vec<u8>>> {
+    let KvRowFetch {
         tenant_id,
-        source_db_id,
-        source_coll_qualified,
+        db_id,
+        collection_qualified,
+        kv_key,
+        surrogate_ceiling,
         system_time,
-        kv_surrogate_ceiling,
-    } = view;
+        txn_id,
+    } = fetch;
     let plan = PhysicalPlan::Kv(KvOp::Get {
-        collection: QualifiedCollection::from_stored(
-            source_db_id,
-            source_coll_qualified.to_string(),
-        )?,
+        collection: QualifiedCollection::from_stored(db_id, collection_qualified.to_string())?,
         key: kv_key.to_vec(),
         rls_filters: Vec::new(),
-        // A key bound in the source after the clone point is not part of
-        // the clone, so a copy-up or a delete count never reaches it.
-        surrogate_ceiling: kv_surrogate_ceiling,
+        surrogate_ceiling,
         system_time,
     });
-    let plan = with_caller_rls(state, identity, tenant_id, source_db_id, plan).await?;
+    let plan = with_caller_rls(state, identity, tenant_id, db_id, plan).await?;
     let vshard_id =
-        nodedb_types::CollectionKey::from_qualified_str(source_db_id, source_coll_qualified)?
-            .vshard();
+        nodedb_types::CollectionKey::from_qualified_str(db_id, collection_qualified)?.vshard();
     let resp = dispatch_data_plane_raw(
         state,
         RawTarget {
             tenant_id,
             vshard_id,
-            database_id: source_db_id,
-            txn_id: None,
+            database_id: db_id,
+            txn_id,
         },
         plan,
     )

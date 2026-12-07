@@ -65,7 +65,7 @@ pub(crate) async fn try_edge_recon(
     authorized: AuthorizedTaskSet,
     reads: &[ReadSetEntry],
 ) -> crate::Result<EdgeRecon> {
-    if in_txn_block {
+    if in_txn_block || super::several_writes::writes_unmaterialized_clone(state, &tasks) {
         return Ok(EdgeRecon::NotFired(tasks, authorized));
     }
     let tenant_id: TenantId = identity.tenant_id;
@@ -91,7 +91,10 @@ pub(crate) async fn try_settled_recon(
     authorized: AuthorizedTaskSet,
     reads: &[ReadSetEntry],
 ) -> crate::Result<EdgeRecon> {
-    if in_txn_block || reads.is_empty() {
+    if in_txn_block
+        || reads.is_empty()
+        || super::several_writes::writes_unmaterialized_clone(state, &tasks)
+    {
         return Ok(EdgeRecon::NotFired(tasks, authorized));
     }
     let read_vshards = read_vshards_of(reads)?;
@@ -128,6 +131,9 @@ pub(crate) async fn try_multi_shard_predicate_recon(
     authorized: AuthorizedTaskSet,
     reads: &[ReadSetEntry],
 ) -> crate::Result<EdgeRecon> {
+    if super::several_writes::writes_unmaterialized_clone(state, &tasks) {
+        return Ok(EdgeRecon::NotFired(tasks, authorized));
+    }
     let Some(database_id) = tasks
         .iter()
         .find(|task| is_edge_recon_plan(&task.plan))

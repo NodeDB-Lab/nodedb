@@ -24,7 +24,7 @@ pub(crate) use edge_recon::{
 pub(crate) use error::StatementError;
 pub use error::{RequestError, StatementAt};
 pub(crate) use read_rows::{ReadStatement, collect_read_rows};
-pub(crate) use several_writes::{SeveralWrites, several_writes_route};
+pub(crate) use several_writes::{SeveralWrites, several_writes_route, writes_unmaterialized_clone};
 pub use statement_map::{StatementGroups, StatementMap};
 pub(crate) use task_loop::{
     PlannedStatement, StatementExec, run_implicit_statement, run_statement_loop,

@@ -3,10 +3,13 @@
 //! The one resolve -> apply -> propose -> retry-on-drift loop.
 
 use nodedb_types::TenantId;
+use tracing::Instrument;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::control::server::shared::authorization::AuthorizedTask;
+use crate::control::server::shared::clone_write::CloneCheckedTask;
 use crate::control::state::SharedState;
+use crate::types::TraceId;
 
 use super::propose::{ProposeOutcome, propose_resolved};
 use super::resolver::{EngineWriteResolver, WriteResolveContext};
@@ -15,13 +18,25 @@ use super::resolver::{EngineWriteResolver, WriteResolveContext};
 /// is reported rather than retried forever.
 pub const MAX_WRITE_RESOLVE_RETRIES: u32 = 8;
 
+/// Resolve a clone-checked write inside a [`CloneCheckedTask`], holding its
+/// descriptor lease across the resolve and propose steps.
+pub async fn resolve_checked_write(
+    state: &SharedState,
+    checked: CloneCheckedTask,
+    resolver: Box<dyn EngineWriteResolver>,
+    trace_id: TraceId,
+) -> crate::Result<Response> {
+    let (authorized, _lease) = checked.into_parts();
+    run_authorized_write_resolve_traced(state, authorized, resolver, trace_id).await
+}
+
 /// Consume an authorized, governed, replicated predicate write at the
-/// orchestration boundary. `resolver` is built by the caller via
-/// [`super::resolver_for_plan`] before authorizing, never rebuilt here.
-pub async fn run_authorized_write_resolve(
+/// orchestration boundary with a traced span for correlation.
+pub async fn run_authorized_write_resolve_traced(
     state: &SharedState,
     authorized: AuthorizedTask,
     resolver: Box<dyn EngineWriteResolver>,
+    trace_id: TraceId,
 ) -> crate::Result<Response> {
     let user_roles = authorized.identity().role_names();
     let task = authorized.into_physical_task();
@@ -29,9 +44,28 @@ pub async fn run_authorized_write_resolve(
         tenant_id: task.tenant_id,
         database_id: task.database_id,
     };
+    let span = tracing::info_span!(
+        "write_resolve",
+        trace_id = %trace_id,
+        tenant_id = ctx.tenant_id.as_u64(),
+        database_id = ctx.database_id.as_u64(),
+        collection = resolver.collection(),
+    );
     run_write_resolve(state, ctx, &*resolver, &user_roles)
+        .instrument(span)
         .await
         .map_err(|e| surface_policy_refusal(e, ctx.tenant_id))
+}
+
+/// Consume an authorized, governed, replicated predicate write at the
+/// orchestration boundary. `resolver` is built by the caller via
+/// [`super::resolver_for_plan`] after clone-write interception, never rebuilt here.
+pub async fn run_authorized_write_resolve(
+    state: &SharedState,
+    authorized: AuthorizedTask,
+    resolver: Box<dyn EngineWriteResolver>,
+) -> crate::Result<Response> {
+    run_authorized_write_resolve_traced(state, authorized, resolver, TraceId::ZERO).await
 }
 
 /// Drive `resolver` through resolve -> apply -> propose, re-resolving on

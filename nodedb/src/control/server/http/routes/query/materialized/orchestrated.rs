@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Plans that run on the Control Plane instead of the gateway route:
+//! Plans that run on the Control Plane instead of the clone-write + gateway route:
 //!
 //! - array DDL, which proposes a replicated catalog entry;
 //! - a cluster array op, which this node's array coordinator routes to the
 //!   shards that own its cells;
-//! - an unresolved `MERGE` or `UPDATE ... FROM`, and a governed columnar
-//!   predicate write, which issue their own writes.
+//! - an unresolved `MERGE` or `UPDATE ... FROM`, rejected when autocommit.
 //!
-//! None of these is a clone-write shape, so each is authorized without the
-//! clone-write check.
+//! Predicate writes go through the clone-write gate first and then resolve in
+//! `shape::run_task_loop`.
 
 use std::sync::Arc;
 
@@ -80,15 +79,7 @@ pub(super) async fn run_orchestrated(
         }));
     }
 
-    let response = if let Some(resolver) =
-        crate::control::write_resolve::resolver_for_plan(&task.plan)
-    {
-        crate::control::write_resolve::run_authorized_write_resolve(shared, authorize()?, resolver)
-            .await
-    } else {
-        return Ok(None);
-    };
-    answered(response.map_err(gateway_error)?, true)
+    Ok(None)
 }
 
 /// The payload of an orchestrated response. A refusal becomes the HTTP error

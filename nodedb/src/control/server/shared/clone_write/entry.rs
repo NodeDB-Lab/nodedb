@@ -5,17 +5,22 @@
 //! of those protocols claims is refused outright on a `Shadowed`/
 //! `Materializing` clone (see [`refuse_unsupported_clone_write`]).
 
-use nodedb_types::{CloneStatus, CollectionType, Lsn, TenantId};
+use nodedb_types::{CollectionType, Lsn, TenantId};
 
 use crate::bridge::envelope::Response;
+use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::authorization::authorize_task_set;
 use crate::control::server::shared::plan_util::extract_collection;
 use crate::control::server::shared::write_admission::plan_is_write;
 use crate::control::state::SharedState;
 use nodedb_physical::physical_plan::{DocumentOp, KvOp, PhysicalPlan};
 use nodedb_physical::physical_task::PhysicalTask;
 
-use super::util::{synthetic_affected_response, write_err};
+use super::util::{
+    clone_engine_name, clone_write_requires_materialize, load_shadowed_clone,
+    synthetic_affected_response,
+};
 use crate::types::TxnId;
 
 /// Outcome of write-path clone interception.
@@ -88,19 +93,29 @@ pub(in crate::control::server) async fn maybe_intercept_clone_write_in_txn(
     match intercept(state, task, identity, tenant_id, Some(txn_id)).await? {
         CloneStep::Passthrough => Ok(TxnCloneWriteOutcome::Passthrough),
         CloneStep::Handled(resp) => Ok(TxnCloneWriteOutcome::Handled(resp)),
-        CloneStep::KvDelete(delete) => match delete.narrowed {
-            None => Ok(TxnCloneWriteOutcome::Handled(synthetic_affected_response(
-                state.next_request_id(),
-                Lsn::new(0),
-                delete.source_only_hidden,
-            ))),
-            Some(narrowed) => {
-                task.plan = *narrowed;
-                Ok(TxnCloneWriteOutcome::Narrowed {
-                    hidden: delete.source_only_hidden,
-                })
+        CloneStep::KvDelete(delete) => {
+            super::kv::record_kv_tombstones(
+                state,
+                tenant_id,
+                task.database_id,
+                &delete.target_collection,
+                delete.tombstones,
+            )
+            .await?;
+            match delete.narrowed {
+                None => Ok(TxnCloneWriteOutcome::Handled(synthetic_affected_response(
+                    state.next_request_id(),
+                    Lsn::new(0),
+                    delete.source_only_hidden,
+                ))),
+                Some(narrowed) => {
+                    task.plan = *narrowed;
+                    Ok(TxnCloneWriteOutcome::Narrowed {
+                        hidden: delete.source_only_hidden,
+                    })
+                }
             }
-        },
+        }
     }
 }
 
@@ -112,6 +127,17 @@ async fn intercept(
     tenant_id: TenantId,
     txn_id: Option<TxnId>,
 ) -> crate::Result<CloneStep> {
+    if plan_is_write(&task.plan) {
+        let emitter = ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
+        let _ = authorize_task_set(
+            identity,
+            std::slice::from_ref(task),
+            &state.permissions,
+            &state.roles,
+            &emitter,
+        )
+        .map_err(crate::Error::from)?;
+    }
     // Classify first: the shape check borrows the plan, and the document
     // arm needs it mutably (a copy-up retargets the plan's surrogate).
     enum Shape {
@@ -154,7 +180,8 @@ async fn intercept(
                 });
         }
         Shape::KvInsert => {
-            super::kv_insert::intercept_kv_clone_insert(state, task, tenant_id).await?
+            super::kv_insert::intercept_kv_clone_insert(state, task, identity, tenant_id, txn_id)
+                .await?
         }
         Shape::None => refuse_unsupported_clone_write(state, task, tenant_id)?,
     };
@@ -182,29 +209,10 @@ fn refuse_unsupported_clone_write(
     };
 
     let db_id = task.database_id;
-    // A plan names a collection qualified and an array bare.
-    let coll_name = nodedb_types::CollectionKey::from_relation_name(db_id, qualified)?.name();
-    let catalog = state.credentials.catalog();
-
-    let Some(desc) = catalog
-        .get_collection(db_id, tenant_id.as_u64(), coll_name)
-        .map_err(|e| write_err(format!("clone write gate: get_collection: {e}")))?
+    let Some(clone) = load_shadowed_clone(state, tenant_id, db_id, qualified, "clone write gate")?
     else {
         return Ok(CloneWriteOutcome::Passthrough);
     };
-    if desc.cloned_from.is_none() {
-        return Ok(CloneWriteOutcome::Passthrough);
-    }
-    match desc.clone_status {
-        CloneStatus::Materialized => return Ok(CloneWriteOutcome::Passthrough),
-        CloneStatus::Shadowed | CloneStatus::Materializing { .. } => {}
-    }
-
-    let database = catalog
-        .get_database(db_id)
-        .map_err(|e| write_err(format!("clone write gate: get_database: {e}")))?
-        .map(|d| d.name)
-        .unwrap_or_else(|| db_id.to_string());
 
     // Document/KV DO have a CoW module (`document.rs`/`kv.rs`) — reaching
     // here for one of them means the op shape is outside its point-op
@@ -213,25 +221,23 @@ fn refuse_unsupported_clone_write(
     // `CollectionType` forces a decision here too.
     // A vector-primary collection stores its rows in a document sidecar, but
     // its writes are vector writes, which have no CoW module.
-    if matches!(desc.primary, nodedb_types::PrimaryEngine::Vector) {
-        return Err(crate::Error::CloneWriteRequiresMaterialize {
-            collection: coll_name.to_string(),
-            engine: "vector".to_string(),
-            database,
-            reason: "has no copy-on-write support",
-        });
-    }
-    let reason = match desc.collection_type {
-        CollectionType::Document(_) | CollectionType::KeyValue(_) => {
-            "supports copy-on-write for point writes only; this write's shape is outside that protocol"
+    let reason = if matches!(clone.desc.primary, nodedb_types::PrimaryEngine::Vector) {
+        "has no copy-on-write support"
+    } else {
+        match clone.desc.collection_type {
+            CollectionType::Document(_) | CollectionType::KeyValue(_) => {
+                "supports copy-on-write for point writes only; this write's shape is outside \
+                 that protocol"
+            }
+            CollectionType::Columnar(_) => "has no copy-on-write support",
         }
-        CollectionType::Columnar(_) => "has no copy-on-write support",
     };
 
-    Err(crate::Error::CloneWriteRequiresMaterialize {
-        collection: coll_name.to_string(),
-        engine: desc.collection_type.as_str().to_string(),
-        database,
+    Err(clone_write_requires_materialize(
+        state,
+        db_id,
+        &clone.coll_name,
+        clone_engine_name(&clone.desc),
         reason,
-    })
+    )?)
 }

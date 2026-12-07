@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Pre-dispatch hooks for the `dispatch_task_loop` autocommit write path:
-//! truncate `restart_identity` extraction and clone CoW write-path
-//! interception. A statement in a transaction routes each task through the
-//! shared `txn_route` instead, which fires its triggers and takes its clone
-//! copy-on-write steps inside the transaction.
+//! DML classification for auto-analyze and truncate `restart_identity`
+//! extraction, plus shaping answers produced by in-transaction clone writes.
+//! Clone CoW write interception runs once at `routing::intercept_and_authorize_for_dispatch`.
 
 use pgwire::api::portal::Format;
 use pgwire::api::results::Response;
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::PgWireResult;
 
 use crate::control::security::auth_context::AuthContext;
-use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::response_shape::schema::OutputSchema;
 use crate::control::server::response_shape::types::{
     DmlOutcome, StatementTag, TaskTagRole, payload_to_dml_outcome,
@@ -21,9 +19,7 @@ use crate::control::trigger::dml_hook::DmlWriteInfo;
 use crate::types::TenantId;
 use nodedb_physical::physical_task::PhysicalTask;
 
-use super::super::super::types::{
-    dml_fold_error_to_pg, error_to_pg, error_to_sqlstate, shape_error_to_pg,
-};
+use super::super::super::types::{dml_fold_error_to_pg, error_to_pg, shape_error_to_pg};
 use super::super::core::NodeDbPgHandler;
 use super::super::plan::PlanKind;
 
@@ -58,7 +54,7 @@ impl HandledWrite {
     }
 }
 
-/// What a pre-dispatch hook answered the task with.
+/// What a clone write in a transaction answered the task with.
 pub(super) enum PreDispatchHandled {
     /// A clone write's `RETURNING` rows, encoded. Caller pushes the response.
     Rows(Response),
@@ -66,33 +62,13 @@ pub(super) enum PreDispatchHandled {
     Write(HandledWrite),
 }
 
-/// Outcome of running the pre-dispatch hooks for a single task.
-pub(super) enum PreDispatchOutcome {
-    /// The task was fully handled by clone write interception. Caller emits
-    /// the answer and continues the loop.
-    Handled(PreDispatchHandled),
-    /// No interception occurred; caller proceeds to normal dispatch with the
-    /// (possibly retargeted) task and its write classification.
-    /// Boxed: `PhysicalTask` makes this variant far larger than `Handled`,
-    /// which will otherwise bloat every `PreDispatchOutcome` on the stack.
-    Proceed(Box<PreDispatchProceed>),
-}
-
-/// Payload for [`PreDispatchOutcome::Proceed`], boxed to keep the enum small.
-pub(super) struct PreDispatchProceed {
-    pub(super) task: PhysicalTask,
-    pub(super) dml_info: Option<DmlWriteInfo>,
-    pub(super) truncate_restart_collection: Option<String>,
-}
-
-/// Per-statement inputs the pre-dispatch hooks need alongside the task.
+/// Per-statement inputs `clone_write_answer` needs alongside the task.
 ///
-/// Grouped rather than passed positionally: the hooks need the requester, the
+/// Grouped rather than passed positionally: shaping needs the requester, the
 /// session, the plan's response classification and the statement's announced
-/// output columns, and a positional list that long is easy to transpose.
+/// output columns.
 #[derive(Clone, Copy)]
 pub(super) struct PreDispatchContext<'a> {
-    pub(super) identity: &'a AuthenticatedIdentity,
     pub(super) auth: &'a AuthContext,
     pub(super) tenant_id: TenantId,
     /// The database the task runs in, which qualifies the provider
@@ -111,62 +87,18 @@ pub(super) struct PreDispatchContext<'a> {
 }
 
 impl NodeDbPgHandler {
-    /// Run clone write-path interception for a single write task, before it
-    /// reaches normal dispatch.
-    pub(super) async fn run_pre_dispatch_hooks(
+    /// Classify a write task for post-dispatch auto-analyze and extract any
+    /// `TRUNCATE ... RESTART IDENTITY` target collection before dispatch moves `task`.
+    pub(super) fn run_pre_dispatch_hooks(
         &self,
-        context: PreDispatchContext<'_>,
-        mut task: PhysicalTask,
-    ) -> PgWireResult<PreDispatchOutcome> {
-        let PreDispatchContext {
-            identity,
-            tenant_id,
-            ..
-        } = context;
-        // A write whose collection fires a BEFORE, INSTEAD OF or SYNC AFTER
-        // body never reaches this path: it runs in its statement's
-        // transaction (`txn_route`). The classification feeds the
-        // post-dispatch auto-analyze.
+        task: &PhysicalTask,
+    ) -> (Option<DmlWriteInfo>, Option<String>) {
         let dml_info = crate::control::trigger::dml_hook::classify_dml_write(&task.plan);
-
-        // Extract truncate restart_identity info before task is moved.
-        // Engine-neutral: `truncate_target` names every truncate-shaped op.
         let truncate_restart_collection = match task.plan.truncate_target() {
             Some((collection, true)) => Some(collection.to_string()),
             Some((_, false)) | None => None,
         };
-
-        // --- Clone write-path interception ---
-        // Protocol-neutral hook (`shared::clone_write`); native, RESP, and
-        // HTTP each run it once at their own dispatch entry point instead.
-        {
-            use crate::control::server::shared::clone_write::{
-                CloneWriteOutcome, maybe_intercept_clone_write,
-            };
-            match maybe_intercept_clone_write(&self.state, &mut task, identity, tenant_id)
-                .await
-                .map_err(|e| {
-                    let (severity, code, message) = error_to_sqlstate(&e);
-                    PgWireError::UserError(Box::new(ErrorInfo::new(
-                        severity.to_owned(),
-                        code.to_owned(),
-                        message,
-                    )))
-                })? {
-                CloneWriteOutcome::Handled(resp) => {
-                    return Ok(PreDispatchOutcome::Handled(
-                        self.clone_write_answer(context, &task.plan, &resp)?,
-                    ));
-                }
-                CloneWriteOutcome::Passthrough => {}
-            }
-        }
-
-        Ok(PreDispatchOutcome::Proceed(Box::new(PreDispatchProceed {
-            task,
-            dml_info,
-            truncate_restart_collection,
-        })))
+        (dml_info, truncate_restart_collection)
     }
 }
 
@@ -191,7 +123,6 @@ impl NodeDbPgHandler {
             plan_kind,
             projection,
             result_formats,
-            ..
         } = context;
         // A clone write can carry RETURNING rows, which deliver stored column
         // values as a SELECT does.

@@ -4,54 +4,60 @@
 //!
 //! On a `Shadowed`/`Materializing` clone: UPDATE copies the source row up then
 //! applies; DELETE tombstones the source surrogate; INSERT/PUT/UPSERT tombstones
-//! the same-key source row without a copy-up.
+//! or copies up after target/source preconditions pass.
 
-use std::sync::Arc;
+use std::collections::HashSet;
 
-use nodedb_types::{CloneStatus, DatabaseId, Lsn, Surrogate, TenantId};
+use nodedb_types::{Lsn, Surrogate, TenantId};
 
 use crate::control::clone::copyup::{CopyUpParams, perform_clone_copyup};
 use crate::control::clone::tombstone::{TombstoneParams, perform_clone_tombstone};
-use crate::control::security::audit::ArcAuditEmitter;
-use crate::control::security::identity::{AuthenticatedIdentity, Permission};
-use crate::control::server::shared::authorization::authorize_collection;
+use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::ddl_buffer::buffered_clone_suppressions;
 use crate::control::state::SharedState;
+use crate::types::TxnId;
 use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan};
 use nodedb_physical::physical_task::PhysicalTask;
 
 use super::copy_source::{clone_source_view, copy_source_row};
 use super::entry::CloneWriteOutcome;
+use super::policy::target_write_predicate;
 use super::probes::{ProbeTarget, fetch_source_row, probe_row_in_target};
-use super::util::{synthetic_affected_response, write_err};
-use crate::control::server::shared::session::ddl_buffer::buffered_clone_suppressions;
-use crate::types::TxnId;
+use super::util::{
+    ShadowedClone, authorize_source_read, load_shadowed_clone, synthetic_affected_response,
+    write_err,
+};
 
-/// The clone-relevant shape of one document write.
-enum DocWriteKind<'a> {
+#[derive(Clone, Copy)]
+pub(super) enum DocInsertMode {
+    Put,
+    Insert { if_absent: bool },
+    Upsert,
+}
+
+pub(super) enum DocWriteKind {
     Update {
-        document_id: &'a str,
-        /// Target-side surrogate carried by the plan, used to probe the clone.
-        /// `None` when the key has no target binding.
+        document_id: String,
         surrogate: Option<Surrogate>,
     },
     Delete {
-        document_id: &'a str,
-        /// See `Update::surrogate`.
+        document_id: String,
         surrogate: Option<Surrogate>,
+        has_returning: bool,
     },
-    /// Insert / put / upsert. Carries one id per row the statement writes.
-    Insert { document_ids: Vec<&'a str> },
+    Insert {
+        mode: DocInsertMode,
+        has_returning: bool,
+        rows: Vec<(String, Option<Surrogate>)>,
+    },
 }
 
-/// One document write reduced to what the CoW protocol needs.
-struct DocWrite<'a> {
-    collection_qualified: &'a str,
-    kind: DocWriteKind<'a>,
+struct DocWrite {
+    collection_qualified: String,
+    kind: DocWriteKind,
 }
 
-/// Classify a plan into the CoW shape it needs, or `None` when the clone write
-/// path has nothing to do for it.
-fn classify(plan: &PhysicalPlan) -> Option<DocWrite<'_>> {
+fn classify(plan: &PhysicalPlan) -> Option<DocWrite> {
     match plan {
         PhysicalPlan::Document(DocumentOp::PointUpdate {
             collection,
@@ -59,9 +65,9 @@ fn classify(plan: &PhysicalPlan) -> Option<DocWrite<'_>> {
             surrogate,
             ..
         }) => Some(DocWrite {
-            collection_qualified: collection.as_str(),
+            collection_qualified: collection.as_str().to_string(),
             kind: DocWriteKind::Update {
-                document_id: document_id.as_str(),
+                document_id: document_id.clone(),
                 surrogate: *surrogate,
             },
         }),
@@ -69,71 +75,116 @@ fn classify(plan: &PhysicalPlan) -> Option<DocWrite<'_>> {
             collection,
             document_id,
             surrogate,
+            returning,
             ..
         }) => Some(DocWrite {
-            collection_qualified: collection.as_str(),
+            collection_qualified: collection.as_str().to_string(),
             kind: DocWriteKind::Delete {
-                document_id: document_id.as_str(),
+                document_id: document_id.clone(),
                 surrogate: *surrogate,
+                has_returning: returning.is_some(),
             },
         }),
-        PhysicalPlan::Document(
-            DocumentOp::PointInsert {
-                collection,
-                document_id,
-                ..
-            }
-            | DocumentOp::PointPut {
-                collection,
-                document_id,
-                ..
-            }
-            | DocumentOp::Upsert {
-                collection,
-                document_id,
-                ..
-            },
-        ) => Some(DocWrite {
-            collection_qualified: collection.as_str(),
+        PhysicalPlan::Document(DocumentOp::PointPut {
+            collection,
+            document_id,
+            surrogate,
+            returning,
+            ..
+        }) => Some(DocWrite {
+            collection_qualified: collection.as_str().to_string(),
             kind: DocWriteKind::Insert {
-                document_ids: vec![document_id.as_str()],
+                mode: DocInsertMode::Put,
+                has_returning: returning.is_some(),
+                rows: vec![(document_id.clone(), Some(*surrogate))],
             },
         }),
-        PhysicalPlan::Document(
-            DocumentOp::BatchInsert {
-                collection,
-                documents,
-                ..
-            }
-            | DocumentOp::BatchUpsert {
-                collection,
-                documents,
-                ..
-            },
-        ) => Some(DocWrite {
-            collection_qualified: collection.as_str(),
+        PhysicalPlan::Document(DocumentOp::PointInsert {
+            collection,
+            document_id,
+            if_absent,
+            surrogate,
+            returning,
+            ..
+        }) => Some(DocWrite {
+            collection_qualified: collection.as_str().to_string(),
             kind: DocWriteKind::Insert {
-                document_ids: documents.iter().map(|(id, _)| id.as_str()).collect(),
+                mode: DocInsertMode::Insert {
+                    if_absent: *if_absent,
+                },
+                has_returning: returning.is_some(),
+                rows: vec![(document_id.clone(), Some(*surrogate))],
+            },
+        }),
+        PhysicalPlan::Document(DocumentOp::Upsert {
+            collection,
+            document_id,
+            surrogate,
+            returning,
+            ..
+        }) => Some(DocWrite {
+            collection_qualified: collection.as_str().to_string(),
+            kind: DocWriteKind::Insert {
+                mode: DocInsertMode::Upsert,
+                has_returning: returning.is_some(),
+                rows: vec![(document_id.clone(), Some(*surrogate))],
+            },
+        }),
+        PhysicalPlan::Document(DocumentOp::BatchInsert {
+            collection,
+            documents,
+            if_absent,
+            surrogates,
+            returning,
+            ..
+        }) => Some(DocWrite {
+            collection_qualified: collection.as_str().to_string(),
+            kind: DocWriteKind::Insert {
+                mode: DocInsertMode::Insert {
+                    if_absent: *if_absent,
+                },
+                has_returning: returning.is_some(),
+                rows: documents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, _))| (id.clone(), surrogates.get(i).copied()))
+                    .collect(),
+            },
+        }),
+        PhysicalPlan::Document(DocumentOp::BatchUpsert {
+            collection,
+            documents,
+            surrogates,
+            returning,
+            ..
+        }) => Some(DocWrite {
+            collection_qualified: collection.as_str().to_string(),
+            kind: DocWriteKind::Insert {
+                mode: DocInsertMode::Upsert,
+                has_returning: returning.is_some(),
+                rows: documents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, _))| (id.clone(), surrogates.get(i).copied()))
+                    .collect(),
             },
         }),
         _ => None,
     }
 }
 
-/// Resolve the surrogate the source database bound to `document_id`, at the
-/// source collection's home through the async routed exchange.
-///
-/// `None` means the source never held that primary key.
-async fn source_surrogate(
+pub(super) async fn source_surrogate(
     state: &SharedState,
     tenant_id: TenantId,
-    source_db_id: DatabaseId,
-    source_coll_qualified: &str,
+    clone: &ShadowedClone,
     document_id: &str,
 ) -> crate::Result<Option<Surrogate>> {
     crate::control::server::surrogate_exchange::lookup_surrogate_routed(
         state,
-        nodedb_types::CollectionKey::from_qualified_str(source_db_id, source_coll_qualified)?,
+        nodedb_types::CollectionKey::from_qualified_str(
+            clone.origin.source_database,
+            &clone.source_coll_qualified,
+        )?,
         tenant_id,
         document_id.as_bytes(),
         crate::types::TraceId::ZERO,
@@ -142,12 +193,55 @@ async fn source_surrogate(
     .map_err(|e| write_err(format!("clone write source surrogate lookup: {e}")))
 }
 
-/// Point a `PointUpdate` plan at the surrogate the copy-up bound in the target
-/// database. The plan resolved the pk read-only, so before the copy-up there
-/// was no target binding to carry and the plan holds `None`.
-fn retarget_point_update(plan: &mut PhysicalPlan, target: Surrogate) {
-    if let PhysicalPlan::Document(DocumentOp::PointUpdate { surrogate, .. }) = plan {
+pub(super) fn retarget_point_surrogate(plan: &mut PhysicalPlan, target: Surrogate) {
+    if let PhysicalPlan::Document(
+        DocumentOp::PointUpdate { surrogate, .. } | DocumentOp::PointDelete { surrogate, .. },
+    ) = plan
+    {
         *surrogate = Some(target);
+    }
+}
+
+pub(super) fn duplicate_doc_error(collection: &str, document_id: &str) -> crate::Error {
+    crate::Error::RejectedConstraint {
+        collection: collection.to_string(),
+        constraint: "unique".to_string(),
+        detail: format!(
+            "duplicate key value '{document_id}' violates primary-key uniqueness on '{collection}'"
+        ),
+    }
+}
+
+pub(super) fn prune_skipped_doc_batch(plan: &mut PhysicalPlan, skip_indices: &HashSet<usize>) {
+    if skip_indices.is_empty() {
+        return;
+    }
+    if let PhysicalPlan::Document(DocumentOp::BatchInsert {
+        documents,
+        surrogates,
+        valid_times,
+        ..
+    }) = plan
+    {
+        let keep = |idx: &usize| !skip_indices.contains(idx);
+        *documents = documents
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep(i))
+            .map(|(_, d)| d.clone())
+            .collect();
+        *surrogates = surrogates
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep(i))
+            .map(|(_, s)| *s)
+            .collect();
+        *valid_times = valid_times
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep(i))
+            .map(|(_, v)| *v)
+            .collect();
     }
 }
 
@@ -165,88 +259,92 @@ pub(super) async fn intercept_doc_clone_write(
         return Ok(CloneWriteOutcome::Passthrough);
     };
 
-    let catalog = state.credentials.catalog();
-
     let db_id = task.database_id;
-    let coll_name =
-        nodedb_types::CollectionKey::from_qualified_str(db_id, write.collection_qualified)?.name();
-
-    let desc = catalog
-        .get_collection(db_id, tenant_id.as_u64(), coll_name)
-        .map_err(|e| write_err(format!("clone write: get_collection: {e}")))?;
-    let Some(desc) = desc else {
+    let Some(clone) = load_shadowed_clone(
+        state,
+        tenant_id,
+        db_id,
+        &write.collection_qualified,
+        "clone write",
+    )?
+    else {
         return Ok(CloneWriteOutcome::Passthrough);
     };
 
-    let Some(ref origin) = desc.cloned_from else {
-        return Ok(CloneWriteOutcome::Passthrough);
-    };
-    match desc.clone_status {
-        CloneStatus::Materialized => return Ok(CloneWriteOutcome::Passthrough),
-        CloneStatus::Shadowed | CloneStatus::Materializing { .. } => {}
-    }
-
-    let emitter = ArcAuditEmitter(Arc::clone(&state.audit));
-    authorize_collection(
+    authorize_source_read(state, identity, &clone.origin)?;
+    let write_predicate = target_write_predicate(
+        state,
         identity,
-        origin.source_database,
-        &origin.source_collection,
-        Permission::Read,
-        &state.permissions,
-        &state.roles,
-        &emitter,
+        tenant_id,
+        db_id,
+        &clone.qualified,
+        &task.plan,
     )?;
 
-    let source_db_id = origin.source_database;
-    let source_coll_qualified = crate::control::planner::sql_plan_convert::convert::db_qualified(
-        source_db_id,
-        origin.source_collection.as_str(),
-    );
-    // Source rows this transaction's buffered tombstones and copy-ups hide,
-    // and source rows a committed delete tombstoned.
-    let target_qualified =
-        crate::control::planner::sql_plan_convert::convert::db_qualified(db_id, coll_name);
-    let mut hidden = buffered_clone_suppressions(&target_qualified).surrogates;
+    let catalog = state.credentials.catalog();
+    let mut hidden = buffered_clone_suppressions(&clone.qualified).surrogates;
     hidden.extend(
         catalog
-            .list_clone_tombstones(&target_qualified)
+            .list_clone_tombstones(&clone.qualified)
             .map_err(|e| write_err(format!("clone write: tombstone list: {e}")))?,
+    );
+    hidden.extend(
+        catalog
+            .list_clone_copyups(&clone.qualified)
+            .map_err(|e| write_err(format!("clone write: copyup list: {e}")))?,
     );
     let view = clone_source_view(
         state,
         tenant_id,
-        origin,
-        desc.bitemporal,
-        &source_coll_qualified,
+        &clone.origin,
+        clone.desc.bitemporal,
+        &clone.source_coll_qualified,
     );
     let target = ProbeTarget {
         tenant_id,
         db_id,
-        collection_qualified: write.collection_qualified,
+        collection_qualified: &write.collection_qualified,
         txn_id,
     };
 
-    match write.kind {
-        DocWriteKind::Insert { document_ids } => {
-            for document_id in document_ids {
-                let Some(surrogate) = source_surrogate(
-                    state,
-                    tenant_id,
-                    source_db_id,
-                    &source_coll_qualified,
-                    document_id,
-                )
-                .await?
+    let Some(predicate) = write_predicate else {
+        return intercept_unpoliced(
+            state, task, identity, tenant_id, &clone, &hidden, view, target, write.kind,
+        )
+        .await;
+    };
+    super::doc_policed::intercept_policed(
+        state, task, identity, tenant_id, &clone, &hidden, view, target, &predicate, write.kind,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn intercept_unpoliced(
+    state: &SharedState,
+    task: &mut PhysicalTask,
+    identity: &AuthenticatedIdentity,
+    tenant_id: TenantId,
+    clone: &ShadowedClone,
+    hidden: &HashSet<u32>,
+    view: super::probes::SourceView<'_>,
+    target: ProbeTarget<'_>,
+    kind: DocWriteKind,
+) -> crate::Result<CloneWriteOutcome> {
+    let db_id = target.db_id;
+    match kind {
+        DocWriteKind::Insert { rows, .. } => {
+            for (document_id, _) in rows {
+                let Some(surrogate) =
+                    source_surrogate(state, tenant_id, clone, &document_id).await?
                 else {
                     continue;
                 };
-                // A binding without a live row makes the tombstone a read no-op —
-                // not worth a probe round trip per inserted key.
                 perform_clone_tombstone(TombstoneParams {
                     tenant_id,
                     state,
                     target_db_id: db_id,
-                    target_collection: coll_name,
+                    target_collection: &clone.coll_name,
                     source_surrogate: surrogate,
                 })
                 .await
@@ -254,113 +352,76 @@ pub(super) async fn intercept_doc_clone_write(
             }
             Ok(CloneWriteOutcome::Passthrough)
         }
-
         DocWriteKind::Delete {
             document_id,
             surrogate,
+            ..
         } => {
             let row_in_target =
-                probe_row_in_target(state, identity, target, document_id, surrogate)
+                probe_row_in_target(state, identity, target, &document_id, surrogate)
                     .await
                     .map_err(|e| write_err(format!("clone write probe: {e}")))?;
-
-            let src = source_surrogate(
-                state,
-                tenant_id,
-                source_db_id,
-                &source_coll_qualified,
-                document_id,
-            )
-            .await?;
-
-            // Tombstone regardless of target residency — after DELETE the clone
-            // must never show the source copy again.
+            let src = source_surrogate(state, tenant_id, clone, &document_id).await?;
             if let Some(src) = src {
                 perform_clone_tombstone(TombstoneParams {
                     tenant_id,
                     state,
                     target_db_id: db_id,
-                    target_collection: coll_name,
+                    target_collection: &clone.coll_name,
                     source_surrogate: src,
                 })
                 .await
                 .map_err(|e| write_err(format!("clone tombstone: {e}")))?;
             }
-
             if row_in_target {
                 return Ok(CloneWriteOutcome::Passthrough);
             }
-
-            // The source read decides rows-affected (1 or 0) — a resolved surrogate
-            // is not evidence the row exists, since a surrogate outlives its row.
-            // A row this transaction already hid is gone from the clone.
-            let source_row = match src.filter(|src| !hidden.contains(&src.as_u32())) {
-                Some(src) => fetch_source_row(state, identity, view, document_id, src)
+            let source_row = match src.filter(|s| !hidden.contains(&s.as_u32())) {
+                Some(s) => fetch_source_row(state, identity, view, &document_id, s)
                     .await
                     .map_err(|e| write_err(format!("clone delete source probe: {e}")))?,
                 None => None,
             };
-
             Ok(CloneWriteOutcome::Handled(synthetic_affected_response(
                 state.next_request_id(),
                 Lsn::new(0),
                 u64::from(source_row.is_some()),
             )))
         }
-
         DocWriteKind::Update {
             document_id,
             surrogate,
         } => {
-            let row_in_target =
-                probe_row_in_target(state, identity, target, document_id, surrogate)
-                    .await
-                    .map_err(|e| write_err(format!("clone write probe: {e}")))?;
-
-            if row_in_target {
+            if probe_row_in_target(state, identity, target, &document_id, surrogate)
+                .await
+                .map_err(|e| write_err(format!("clone write probe: {e}")))?
+            {
                 return Ok(CloneWriteOutcome::Passthrough);
             }
-
-            let Some(src) = source_surrogate(
-                state,
-                tenant_id,
-                source_db_id,
-                &source_coll_qualified,
-                document_id,
-            )
-            .await?
-            else {
+            let Some(src) = source_surrogate(state, tenant_id, clone, &document_id).await? else {
                 return Ok(CloneWriteOutcome::Passthrough);
             };
-            // A row this transaction already hid updates nothing.
             if hidden.contains(&src.as_u32()) {
                 return Ok(CloneWriteOutcome::Passthrough);
             }
-
-            let source_row = copy_source_row(state, identity, view, document_id, src)
+            let Some(source_row) = copy_source_row(state, identity, view, &document_id, src)
                 .await
-                .map_err(|e| write_err(format!("clone write fetch source: {e}")))?;
-
-            let Some(source_row) = source_row else {
+                .map_err(|e| write_err(format!("clone write fetch source: {e}")))?
+            else {
                 return Ok(CloneWriteOutcome::Passthrough);
             };
-
             let target_surrogate = perform_clone_copyup(CopyUpParams {
                 state,
                 tenant_id,
                 target_db_id: db_id,
-                target_collection: coll_name,
+                target_collection: &clone.coll_name,
                 source_surrogate: src,
-                source_doc_id: document_id.to_string(),
+                source_doc_id: document_id,
                 source_row,
             })
             .await
             .map_err(|e| write_err(format!("clone copyup: {e}")))?;
-
-            // The copied-up row lives under a target surrogate the plan
-            // cannot know: hand it to the passthrough dispatch so the
-            // UPDATE lands on that row instead of an unbound key.
-            retarget_point_update(&mut task.plan, target_surrogate);
+            retarget_point_surrogate(&mut task.plan, target_surrogate);
             Ok(CloneWriteOutcome::Passthrough)
         }
     }

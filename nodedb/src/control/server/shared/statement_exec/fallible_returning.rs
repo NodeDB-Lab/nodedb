@@ -41,7 +41,9 @@ pub(crate) fn returning_commits_through_calvin(
     tenant_id: TenantId,
     tasks: &[PhysicalTask],
 ) -> bool {
-    if !tasks_carry_returning_contract(tasks) {
+    if super::several_writes::writes_unmaterialized_clone(state, tasks)
+        || !tasks_carry_returning_contract(tasks)
+    {
         return false;
     }
     let announced = announced_returning();

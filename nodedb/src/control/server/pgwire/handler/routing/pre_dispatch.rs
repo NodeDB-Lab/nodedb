@@ -73,7 +73,12 @@ impl NodeDbPgHandler {
         sum_target_reads: &[crate::control::server::shared::session::read_set::ReadSetEntry],
     ) -> PgWireResult<Option<Vec<Response>>> {
         let tx_state = self.sessions.transaction_state(session.session_id);
-        if tx_state == TransactionState::InBlock {
+        if tx_state == TransactionState::InBlock
+            || crate::control::server::shared::statement_exec::writes_unmaterialized_clone(
+                &self.state,
+                tasks,
+            )
+        {
             return Ok(None);
         }
 

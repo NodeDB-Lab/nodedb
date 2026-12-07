@@ -293,45 +293,6 @@ pub(super) async fn execute_sql_rpc(
                 });
             }
 
-            // A governed columnar predicate UPDATE/DELETE resolves to a concrete row set
-            // before proposing.
-            if let Some(resolver) = crate::control::write_resolve::resolver_for_plan(&task.plan) {
-                let authorized_task = authorize_one_task(shared, identity, &task)?;
-                match crate::control::write_resolve::run_authorized_write_resolve(
-                    shared,
-                    authorized_task,
-                    resolver,
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        let payload = resp.payload.to_vec();
-                        if !payload.is_empty() {
-                            let json =
-                                crate::data::executor::response_codec::decode_row_payload_to_json(
-                                    &payload,
-                                    row_context,
-                                )?;
-                            match sonic_rs::from_str::<serde_json::Value>(&json) {
-                                Ok(mut v) => {
-                                    redact_decoded_value(
-                                        Some(&redaction),
-                                        &shared.redaction,
-                                        row_context,
-                                        &mut v,
-                                    );
-                                    results.push(v);
-                                }
-                                Err(_) => results.push(serde_json::Value::String(json)),
-                            }
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-                meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
-                continue;
-            }
-
             // A provider relation's rows are filled here, where the identity
             // is. The node the gateway runs the task on cannot fill them.
             let task = crate::control::server::exchange::resolve::materialize_task_providers(
@@ -339,7 +300,7 @@ pub(super) async fn execute_sql_rpc(
             )
             .await?;
             // Clone CoW write-path interception, then authorization, run once per
-            // task before dispatch — same protocol-neutral gate every transport runs.
+            // task before dispatch or predicate write resolution.
             let emitter =
                 crate::control::security::audit::ArcAuditEmitter(Arc::clone(&shared.audit));
             let checked =
@@ -359,26 +320,13 @@ pub(super) async fn execute_sql_rpc(
                     crate::control::server::shared::clone_write::CloneCheckedOutcome::Handled(
                         resp,
                     ) => {
-                        let payload = resp.payload.to_vec();
-                        if !payload.is_empty() {
-                            let json =
-                                crate::data::executor::response_codec::decode_row_payload_to_json(
-                                    &payload,
-                                    row_context,
-                                )?;
-                            match sonic_rs::from_str::<serde_json::Value>(&json) {
-                                Ok(mut v) => {
-                                    redact_decoded_value(
-                                        Some(&redaction),
-                                        &shared.redaction,
-                                        row_context,
-                                        &mut v,
-                                    );
-                                    results.push(v);
-                                }
-                                Err(_) => results.push(serde_json::Value::String(json)),
-                            }
-                        }
+                        push_decoded_payload(
+                            &resp.payload,
+                            row_context,
+                            &redaction,
+                            &shared.redaction,
+                            &mut results,
+                        )?;
                         meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
                         continue;
                     }
@@ -386,6 +334,25 @@ pub(super) async fn execute_sql_rpc(
                         checked,
                     ) => checked,
                 };
+
+            if checked.txn_id().is_none()
+                && let Some(resolver) =
+                    crate::control::write_resolve::resolver_for_plan(checked.plan())
+            {
+                let resp = crate::control::write_resolve::resolve_checked_write(
+                    shared, checked, resolver, trace_id,
+                )
+                .await?;
+                push_decoded_payload(
+                    &resp.payload,
+                    row_context,
+                    &redaction,
+                    &shared.redaction,
+                    &mut results,
+                )?;
+                meter_task(shared, &scope, &plan_metering_info, rows_before, &results);
+                continue;
+            }
 
             // WebSocket RPC has no session transaction (no BEGIN / COMMIT), so
             // every task is autocommit and forwards with no transaction id.
@@ -416,25 +383,13 @@ pub(super) async fn execute_sql_rpc(
                         )?;
                     }
                     for payload in vecs {
-                        if !payload.is_empty() {
-                            let json =
-                                crate::data::executor::response_codec::decode_row_payload_to_json(
-                                    &payload,
-                                    row_context,
-                                )?;
-                            match sonic_rs::from_str::<serde_json::Value>(&json) {
-                                Ok(mut v) => {
-                                    redact_decoded_value(
-                                        Some(&redaction),
-                                        &shared.redaction,
-                                        row_context,
-                                        &mut v,
-                                    );
-                                    results.push(v);
-                                }
-                                Err(_) => results.push(serde_json::Value::String(json)),
-                            }
-                        }
+                        push_decoded_payload(
+                            &payload,
+                            row_context,
+                            &redaction,
+                            &shared.redaction,
+                            &mut results,
+                        )?;
                     }
                 }
                 Err(e) => return Err(e),
@@ -459,6 +414,28 @@ pub(super) async fn execute_sql_rpc(
         }
         Ok(answer)
     }
+}
+
+fn push_decoded_payload(
+    payload: &[u8],
+    row_context: crate::data::executor::response_codec::RowContext,
+    redaction: &QueryRedaction,
+    store: &crate::control::security::redaction::RedactionStore,
+    results: &mut Vec<serde_json::Value>,
+) -> crate::Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    let json =
+        crate::data::executor::response_codec::decode_row_payload_to_json(payload, row_context)?;
+    match sonic_rs::from_str::<serde_json::Value>(&json) {
+        Ok(mut v) => {
+            redact_decoded_value(Some(redaction), store, row_context, &mut v);
+            results.push(v);
+        }
+        Err(_) => results.push(serde_json::Value::String(json)),
+    }
+    Ok(())
 }
 
 /// The RPC result for a statement's JSON rows: `null` for none, the row
