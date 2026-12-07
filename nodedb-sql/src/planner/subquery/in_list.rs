@@ -7,60 +7,48 @@ use sqlparser::ast::{self, Expr, SetExpr, VisitMut, VisitorMut};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::{SCHEMA_QUALIFIED_MSG, normalize_ident};
-use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
 use crate::types::*;
 
-use super::correlated_side::{is_ungrouped_aggregate, single_item};
+use super::correlate::SubqueryForm;
 use super::extract::SubqueryJoin;
-use super::in_correlated::{CorrelatedIn, CorrelatedInLhs, in_side_qualifier, in_value_key};
+use super::in_correlated::{CorrelatedIn, CorrelatedInLhs};
+use super::quantified::{
+    convert_lhs_expr, plan_aliased_subquery, quantified_condition, scalar_comparison_for,
+};
 use super::scalar::qualified_side;
 
 /// `x IN (SELECT <aggregate> ...)` as `x = (SELECT <aggregate> ...)`, and
 /// `NOT IN` as `<>`, when the subquery is an aggregate with no GROUP BY.
-///
-/// Such a subquery yields exactly one row, so the IN list holds exactly its
-/// value and the comparison gives the same result, NULLs included. The
-/// scalar path then decorrelates it. `None` for any other subquery.
-///
-/// HAVING or a row bound can leave the list empty. An empty `IN` is false,
-/// which a NULL comparison also drops, so `IN` still rewrites. An empty
-/// `NOT IN` is true, so `NOT IN` keeps its anti join there.
 pub(super) fn scalar_comparison(
     outer_expr: &Expr,
     subquery: &ast::Query,
     negated: bool,
     functions: &FunctionRegistry,
 ) -> Option<Expr> {
-    let SetExpr::Select(select) = subquery.body.as_ref() else {
-        return None;
+    let op = if negated {
+        ast::BinaryOperator::NotEq
+    } else {
+        ast::BinaryOperator::Eq
     };
-    if !is_ungrouped_aggregate(select, functions) || single_item(select).is_none() {
-        return None;
-    }
-    let may_be_empty =
-        select.having.is_some() || subquery.limit_clause.is_some() || subquery.fetch.is_some();
-    if negated && may_be_empty {
-        return None;
-    }
-    Some(Expr::BinaryOp {
-        left: Box::new(outer_expr.clone()),
-        op: if negated {
-            ast::BinaryOperator::NotEq
-        } else {
-            ast::BinaryOperator::Eq
-        },
-        right: Box::new(Expr::Subquery(Box::new(subquery.clone()))),
-    })
+    scalar_comparison_for(outer_expr, subquery, op, negated, functions)
+}
+
+/// Inputs for planning an equi-equivalent subquery predicate (`IN` / `NOT IN`,
+/// `= ANY` / `= SOME`, or `<> ALL`).
+pub(super) struct EquiSubquery<'a> {
+    pub outer_expr: &'a Expr,
+    pub subquery: &'a ast::Query,
+    pub negated: bool,
+    pub in_index: usize,
+    pub form: SubqueryForm,
+    pub outer: &'a TableScope,
+    pub catalog: &'a dyn SqlCatalog,
+    pub functions: &'a FunctionRegistry,
+    pub temporal: crate::TemporalScope,
 }
 
 /// Try to plan `expr IN (SELECT ...)` / `expr NOT IN (SELECT ...)` as a semi/anti join.
-///
-/// Bare or parenthesized column operands (`col`, `(col)`, `((col))`, `(t.col)`)
-/// take the equi-join fast path so bitmap prefilters, index lookups, shuffle, and
-/// `LEFT JOIN LATERAL` continue to apply. General scalar expressions (`n + 0`,
-/// `lower(id)`, constants) join with a residual condition evaluating full
-/// three-valued SQL `IN` / `NOT IN` semantics.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_plan_in_subquery(
     outer_expr: &Expr,
@@ -72,13 +60,48 @@ pub(super) fn try_plan_in_subquery(
     functions: &FunctionRegistry,
     temporal: crate::TemporalScope,
 ) -> Result<Option<SubqueryJoin>> {
+    try_plan_equi_subquery(EquiSubquery {
+        outer_expr,
+        subquery,
+        negated,
+        in_index,
+        form: SubqueryForm::In,
+        outer,
+        catalog,
+        functions,
+        temporal,
+    })
+    .map(Some)
+}
+
+/// Plan `IN`, `NOT IN`, `= ANY`, `= SOME`, or `<> ALL` as a semi or null-aware
+/// anti join.
+///
+/// Bare or parenthesized column operands take the equi-join fast path; general
+/// scalar expressions evaluate the residual condition per merged row.
+pub(super) fn try_plan_equi_subquery(args: EquiSubquery<'_>) -> Result<SubqueryJoin> {
+    let EquiSubquery {
+        outer_expr,
+        subquery,
+        negated,
+        in_index,
+        form,
+        outer,
+        catalog,
+        functions,
+        temporal,
+    } = args;
+    let op = if negated { BinaryOp::Ne } else { BinaryOp::Eq };
+
     if let Some((outer_col, outer_qualifier)) = outer_operand(outer_expr, outer)? {
         let outer_field =
             crate::planner::select::qualified_name(outer_qualifier.as_deref(), &outer_col);
 
         if let Some(join) = super::in_correlated::try_plan_correlated_in(CorrelatedIn {
             subquery,
-            negated,
+            op,
+            all: negated,
+            form,
             in_index,
             lhs: CorrelatedInLhs::Column {
                 outer_col: &outer_col,
@@ -89,66 +112,46 @@ pub(super) fn try_plan_in_subquery(
             functions,
             temporal,
         })? {
-            return Ok(Some(join));
+            return Ok(join);
         }
 
         if let Some(inner_col) = try_single_projected_column(subquery)? {
             let inner_plan =
                 crate::planner::select::plan_query(subquery, catalog, functions, temporal)?;
-            return Ok(Some(SubqueryJoin {
+            return Ok(SubqueryJoin {
                 on: vec![(outer_col, inner_col)],
                 outer_fields: vec![outer_field],
                 inner_plan,
-                // `NOT IN` is null-aware: a NULL on either side makes the predicate
-                // unknown, unlike `NOT EXISTS`.
                 join_type: if negated {
                     JoinType::AntiNullAware
                 } else {
                     JoinType::Semi
                 },
                 condition: None,
-            }));
+            });
         }
 
-        // Single-item inner expression or set operation paired with a column LHS:
-        // alias the inner item to the working key and keep the equi-join fast path.
-        let value_key = in_value_key();
-        let qualifier = in_side_qualifier(in_index, subquery);
-        let aliased = alias_in_item(subquery, &value_key)?;
-        let inner_plan =
-            crate::planner::select::plan_query(&aliased, catalog, functions, temporal)?;
-        let inner_plan = isolate_working_columns(inner_plan, std::slice::from_ref(&value_key));
-        return Ok(Some(SubqueryJoin {
-            on: vec![(outer_col, value_key)],
+        let rhs = plan_aliased_subquery(subquery, in_index, catalog, functions, temporal, form)?;
+        return Ok(SubqueryJoin {
+            on: vec![(outer_col, rhs.value_key)],
             outer_fields: vec![outer_field],
-            inner_plan: qualified_side(&qualifier, inner_plan),
+            inner_plan: qualified_side(&rhs.qualifier, rhs.inner_plan),
             join_type: if negated {
                 JoinType::AntiNullAware
             } else {
                 JoinType::Semi
             },
             condition: None,
-        }));
-    }
-
-    if crate::planner::lateral::predicate_walk::holds_subquery(outer_expr) {
-        return Err(SqlError::FeatureNotSupported {
-            detail: "subquery inside the left-hand expression of IN is not supported".into(),
         });
     }
-    let mut lhs_expr =
-        crate::resolver::expr::convert_expr(outer_expr, &ColumnScope::Relations(outer))?;
-    if crate::planner::session_substitute::resolve_session_expr(
-        &mut lhs_expr,
-        &catalog.session_context(),
-        &catalog.crs_context(),
-    ) {
-        catalog.mark_session_dependent();
-    }
+
+    let lhs_expr = convert_lhs_expr(outer_expr, outer, catalog, form.label())?;
 
     if let Some(join) = super::in_correlated::try_plan_correlated_in(CorrelatedIn {
         subquery,
-        negated,
+        op,
+        all: negated,
+        form,
         in_index,
         lhs: CorrelatedInLhs::Expr(&lhs_expr),
         outer,
@@ -156,64 +159,30 @@ pub(super) fn try_plan_in_subquery(
         functions,
         temporal,
     })? {
-        return Ok(Some(join));
+        return Ok(join);
     }
 
-    let value_key = in_value_key();
-    let qualifier = in_side_qualifier(in_index, subquery);
-    let aliased = alias_in_item(subquery, &value_key)?;
-    let inner_plan = crate::planner::select::plan_query(&aliased, catalog, functions, temporal)?;
-    let inner_plan = isolate_working_columns(inner_plan, std::slice::from_ref(&value_key));
+    let rhs = plan_aliased_subquery(subquery, in_index, catalog, functions, temporal, form)?;
     let rhs_ref = SqlExpr::Column {
-        table: Some(qualifier.clone()),
-        name: value_key,
+        table: Some(rhs.qualifier.clone()),
+        name: rhs.value_key,
     };
 
-    Ok(Some(SubqueryJoin {
+    Ok(SubqueryJoin {
         on: Vec::new(),
         outer_fields: Vec::new(),
-        inner_plan: qualified_side(&qualifier, inner_plan),
+        inner_plan: qualified_side(&rhs.qualifier, rhs.inner_plan),
         join_type: if negated {
             JoinType::Anti
         } else {
             JoinType::Semi
         },
-        condition: Some(in_condition(lhs_expr, rhs_ref, negated)),
-    }))
+        condition: Some(quantified_condition(lhs_expr, op, negated, rhs_ref)),
+    })
 }
 
-/// Residual ON predicate comparing general scalar LHS against right value key.
-///
-/// For `IN`: `lhs = rhs`, kept by `Semi` join when true.
-/// For `NOT IN`: `CASE WHEN lhs <> rhs THEN false ELSE true END`, rejected by
-/// `Anti` join whenever `lhs <> rhs` is `false` OR `UNKNOWN` (NULL on either
-/// side or incomparable types), and kept when every inner row produces `true`
-/// or the inner group is empty.
-pub(super) fn in_condition(lhs_expr: SqlExpr, rhs_ref: SqlExpr, negated: bool) -> SqlExpr {
-    if !negated {
-        SqlExpr::BinaryOp {
-            left: Box::new(lhs_expr),
-            op: BinaryOp::Eq,
-            right: Box::new(rhs_ref),
-        }
-    } else {
-        SqlExpr::Case {
-            operand: None,
-            when_then: vec![(
-                SqlExpr::BinaryOp {
-                    left: Box::new(lhs_expr),
-                    op: BinaryOp::Ne,
-                    right: Box::new(rhs_ref),
-                },
-                SqlExpr::Literal(SqlValue::Bool(false)),
-            )],
-            else_expr: Some(Box::new(SqlExpr::Literal(SqlValue::Bool(true)))),
-        }
-    }
-}
-
-/// Isolate KV and timeseries inner scans to `working_cols` so raw stored fields
-/// (such as `key` or `value`) never leak into merged join rows under `with_bare_names`.
+/// Isolate inner scans whose physical operators keep unprojected columns so raw
+/// fields never leak into merged join rows under `with_bare_names`.
 pub(super) fn isolate_working_columns(inner_plan: SqlPlan, working_cols: &[String]) -> SqlPlan {
     if !may_emit_extra_fields(&inner_plan) {
         return inner_plan;
@@ -235,10 +204,18 @@ pub(super) fn isolate_working_columns(inner_plan: SqlPlan, working_cols: &[Strin
 
 fn may_emit_extra_fields(plan: &SqlPlan) -> bool {
     match plan {
-        SqlPlan::Scan { engine, .. } | SqlPlan::PointGet { engine, .. } => {
-            matches!(engine, EngineType::KeyValue | EngineType::Timeseries)
-        }
-        SqlPlan::TimeseriesScan(_) => true,
+        SqlPlan::Scan { engine, .. } => matches!(
+            engine,
+            EngineType::KeyValue
+                | EngineType::Timeseries
+                | EngineType::Columnar
+                | EngineType::Spatial
+        ),
+        SqlPlan::PointGet { .. }
+        | SqlPlan::TimeseriesScan(_)
+        | SqlPlan::DocumentIndexLookup(_)
+        | SqlPlan::RangeScan(_)
+        | SqlPlan::SpatialScan { .. } => true,
         SqlPlan::Cte(cte) => may_emit_extra_fields(&cte.outer),
         SqlPlan::Subquery { input, .. } => may_emit_extra_fields(input),
         SqlPlan::Union { inputs, .. } => inputs.iter().any(may_emit_extra_fields),
@@ -249,8 +226,6 @@ fn may_emit_extra_fields(plan: &SqlPlan) -> bool {
             may_emit_extra_fields(left) || may_emit_extra_fields(right)
         }
         SqlPlan::ConstantResult { .. }
-        | SqlPlan::DocumentIndexLookup(_)
-        | SqlPlan::RangeScan(_)
         | SqlPlan::Insert(_)
         | SqlPlan::KvInsert(_)
         | SqlPlan::Upsert(_)
@@ -267,7 +242,6 @@ fn may_emit_extra_fields(plan: &SqlPlan) -> bool {
         | SqlPlan::TextSearch(_)
         | SqlPlan::HybridSearch(_)
         | SqlPlan::HybridSearchTriple(_)
-        | SqlPlan::SpatialScan { .. }
         | SqlPlan::CreateIndex { .. }
         | SqlPlan::DropIndex { .. }
         | SqlPlan::CreateArray(_)
@@ -379,9 +353,14 @@ fn try_single_projected_column(query: &ast::Query) -> Result<Option<String>> {
 }
 
 /// Alias the single projected item of `subquery` to `value_key`.
-fn alias_in_item(subquery: &ast::Query, value_key: &str) -> Result<ast::Query> {
+pub(super) fn alias_in_item(
+    subquery: &ast::Query,
+    value_key: &str,
+    form: SubqueryForm,
+) -> Result<ast::Query> {
     let mut aliased = subquery.clone();
-    if let Some((old_alias, value_expr)) = alias_set_expr(aliased.body.as_mut(), value_key, true)?
+    if let Some((old_alias, value_expr)) =
+        alias_set_expr(aliased.body.as_mut(), value_key, true, form)?
         && let Some(alias) = old_alias
         && let Some(order_by) = aliased.order_by.as_mut()
     {
@@ -399,6 +378,7 @@ fn alias_set_expr(
     body: &mut SetExpr,
     value_key: &str,
     rename_leftmost: bool,
+    form: SubqueryForm,
 ) -> Result<Option<(Option<String>, Expr)>> {
     match body {
         SetExpr::Select(select) => {
@@ -446,13 +426,18 @@ fn alias_set_expr(
             Ok(Some((old_alias, expr)))
         }
         SetExpr::SetOperation { left, right, .. } => {
-            let left_res = alias_set_expr(left, value_key, rename_leftmost)?;
-            let _ = alias_set_expr(right, value_key, false)?;
+            let left_res = alias_set_expr(left, value_key, rename_leftmost, form)?;
+            let _ = alias_set_expr(right, value_key, false, form)?;
             Ok(left_res)
         }
-        SetExpr::Query(inner) => alias_set_expr(inner.body.as_mut(), value_key, rename_leftmost),
+        SetExpr::Query(inner) => {
+            alias_set_expr(inner.body.as_mut(), value_key, rename_leftmost, form)
+        }
         _ => Err(SqlError::Unsupported {
-            detail: "subquery in IN must be a SELECT or set operation".into(),
+            detail: format!(
+                "subquery in {} must be a SELECT or set operation",
+                form.label()
+            ),
         }),
     }
 }

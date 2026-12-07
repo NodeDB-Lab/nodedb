@@ -5,7 +5,7 @@ use sqlparser::ast::{self, UnaryOperator};
 use crate::error::{Result, SqlError};
 use crate::types::*;
 
-pub(super) fn convert_binary_op(op: &ast::BinaryOperator) -> Result<BinaryOp> {
+pub(crate) fn convert_binary_op(op: &ast::BinaryOperator) -> Result<BinaryOp> {
     match op {
         ast::BinaryOperator::Plus => Ok(BinaryOp::Add),
         ast::BinaryOperator::Minus => Ok(BinaryOp::Sub),
