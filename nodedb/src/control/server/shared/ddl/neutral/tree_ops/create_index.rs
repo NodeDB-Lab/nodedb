@@ -82,6 +82,29 @@ pub async fn create_graph_index(
 
     let (parent_col, id_col) = parse_edge_columns(sql)?;
 
+    // Creating a graph index modifies collection-level derived index state and
+    // scans every document in the collection, so require owner/admin access (per
+    // ddl_authorization) and collection read permission before inspecting catalog state.
+    crate::control::server::shared::ddl::neutral::object_permission::require_owner_or_admin(
+        state,
+        identity,
+        database_id,
+        &collection,
+        "create a graph index",
+    )?;
+    let audit =
+        crate::control::security::audit::ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
+    crate::control::server::shared::authorization::authorize_collection(
+        identity,
+        database_id,
+        &collection,
+        crate::control::security::identity::Permission::Read,
+        &state.permissions,
+        &state.roles,
+        &audit,
+    )
+    .map_err(|error| ddl_err("42501", format!("permission denied: {}", error.resource())))?;
+
     // The index is built from a document scan, which reads the sparse store
     // only, so a KV or columnar-family collection is refused rather than
     // indexed from zero rows.
@@ -100,37 +123,25 @@ pub async fn create_graph_index(
         ));
     }
 
-    // Building the index reads every row of the collection, so the caller must
-    // be allowed to read it.
-    let audit =
-        crate::control::security::audit::ArcAuditEmitter(std::sync::Arc::clone(&state.audit));
-    crate::control::server::shared::authorization::authorize_collection(
-        identity,
-        database_id,
-        &collection,
-        crate::control::security::identity::Permission::Read,
-        &state.permissions,
-        &state.roles,
-        &audit,
-    )
-    .map_err(|error| ddl_err("42501", format!("permission denied: {}", error.resource())))?;
-
     // A read policy on the collection makes the index unbuildable rather than
     // partially built: the index is shared by every reader, so deriving it from
     // one principal's filtered view will answer other principals' queries from
     // rows that were never indexed. Refuse instead of silently indexing a
     // subset.
     let scope = RequestAuthScope::for_database(identity, state.auth_stores(), database_id)?;
+    let qualified = nodedb_types::QualifiedCollection::new(database_id, &collection);
     if state
         .rls
-        .combined_read_predicate_with_auth(tenant_id.as_u64(), &collection, scope.auth())
+        .combined_read_predicate_with_auth(tenant_id.as_u64(), qualified.as_str(), scope.auth())
         .map_err(|e| DdlError::from_error_in_context("rls compile", &e))?
         .is_none_or(|filters| !filters.is_empty())
     {
         return Err(ddl_err(
             "0A000",
             format!(
-                "cannot build a graph index on '{collection}': it carries a row-level security                  read policy, and an index derived from one principal's visible rows would be                  incomplete for every other principal"
+                "cannot build a graph index on '{collection}': it carries a row-level security \
+                 read policy, and an index derived from one principal's visible rows would be \
+                 incomplete for every other principal"
             ),
         ));
     }
